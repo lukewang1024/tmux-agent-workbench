@@ -10,6 +10,27 @@ function sameImages(left = [], right = []) {
   return left.length === right.length && left.every((image, index) => image.content === right[index].content);
 }
 
+function matchingDelivery(entries, message) {
+  const text = normalizeText(message.text);
+  const images = message.images || 0;
+  const time = Date.parse(message.time);
+  let selected = -1;
+  let closest = -Infinity;
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (text !== entry.match || images !== (entry.images?.length || 0)) continue;
+    const eligible = entry.after === null
+      ? entry.state !== 'sending' && time >= entry.startedAt
+      : message.id >= entry.after;
+    // Older pages may arrive after newer ones. Claim the closest preceding receipt.
+    const offset = entry.after ?? -1;
+    if (!eligible || offset <= closest) continue;
+    closest = offset;
+    selected = index;
+  }
+  return selected;
+}
+
 export function normalizeHistoryMessage(message) {
   const { role, images } = message;
   if (role !== 'user' || !Number.isSafeInteger(images) || images < 1) return message;
@@ -213,9 +234,7 @@ export class ChatState {
     if (!queue?.entries.length) return result;
     for (const message of messages) {
       if (message.role !== 'user' || queue.matched.has(message.id)) continue;
-      const text = normalizeText(message.text);
-      const index = queue.entries.findIndex((entry) => text === entry.match && (entry.images?.length || 0) === (message.images || 0) && (entry.after !== null
-        ? message.id >= entry.after : entry.state !== 'sending' && Date.parse(message.time) >= entry.startedAt));
+      const index = matchingDelivery(queue.entries, message);
       if (index < 0) continue;
       const [entry] = queue.entries.splice(index, 1);
       this.#persist(deliveryPrefix + entry.id, null);

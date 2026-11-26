@@ -1,4 +1,4 @@
-import { openDiagramViewer } from './diagram-viewer.js?v=WORKBENCH_CACHE_VERSION';
+import { openImageViewer } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const maxSource = 24_000;
@@ -81,7 +81,9 @@ export function diagramFigure(text, t) {
     image.width = size.width;
     image.height = size.height;
     const label = t('openDiagram');
-    const imageView = button('', 'diagram-image', () => openDiagramViewer(image, { ...size, t, opener: imageView }));
+    const imageView = button('', 'diagram-image', () => openImageViewer(image, {
+      ...size, t, opener: imageView, label: image.alt, closeLabel: t('closeDiagram'),
+    }));
     imageView.title = label;
     imageView.setAttribute('aria-label', label);
     imageView.setAttribute('aria-haspopup', 'dialog');

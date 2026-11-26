@@ -1,4 +1,5 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { openImageViewer } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 
 const maximum = 3;
 const maxBytes = 256 * 1024;
@@ -37,11 +38,20 @@ async function prepareImage(file) {
   } finally { bitmap.close(); }
 }
 
-export function imagePreview(image, fallback) {
+export function imagePreview(image, t, canOpen) {
   const element = make('img');
   element.src = image.src || 'data:' + image.mime + ';base64,' + image.content;
-  element.alt = image.name || fallback;
-  return element;
+  element.alt = image.name || t('attachedImage');
+  element.draggable = false;
+  const preview = button('', 'image-preview', () => {
+    if (canOpen && !canOpen()) return;
+    openImageViewer(element, { label: element.alt, closeLabel: t('closeImage'), opener: preview, t });
+  });
+  preview.title = t('openImage');
+  preview.setAttribute('aria-label', preview.title);
+  preview.setAttribute('aria-haspopup', 'dialog');
+  preview.append(element);
+  return preview;
 }
 
 export function mountComposerImages(attach, picker, input, strip, { t, context, getImages, setImages, canAttach, onUpdate, onError }) {
@@ -82,7 +92,7 @@ export function mountComposerImages(attach, picker, input, strip, { t, context, 
       remove.setAttribute('aria-label', t('removeImage'));
       remove.title = t('removeImage');
       remove.append(glyph('close'));
-      card.append(imagePreview(image, t('attachedImage')), remove);
+      card.append(imagePreview(image, t), remove);
       return card;
     }));
   }

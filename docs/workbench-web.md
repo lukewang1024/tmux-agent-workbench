@@ -60,7 +60,7 @@ Use **Preview diagram** on a Mermaid code block in a conversation to open the
 diagram in the sidebar. Markdown previews render Mermaid diagrams inline, and
 workspace `.mmd` and `.mermaid` files open as diagrams. Select the diagram to
 open a larger viewer. Pinch or use the zoom controls, then drag to move around.
-Use **Fit diagram** to see the whole diagram again. Expand **Diagram source**
+Use **Fit to view** to see the whole diagram again. Expand **Diagram source**
 to read the original Mermaid text.
 
 The provider marks identify the Agent CLIs in the list and belong to their
@@ -251,12 +251,15 @@ conversation. `terminal.js` owns the xterm view, socket lifecycle, and PTY input
 ```mermaid
 flowchart TD
     App["app.js<br/>Navigation and active view"]
-    App --> Chat["Conversation<br/>chat-state.js<br/>composer-focus.js<br/>message-tools.js"]
+    App --> Chat["Conversation<br/>chat-state.js · composer-images.js<br/>composer-focus.js · message-tools.js"]
+    App --> Filters["Agent state filters<br/>state-filters.js"]
     App --> Panel["Preview pane<br/>link-panel.js<br/>link-tabs.js · link-policy.js"]
     App --> Runtime["Terminal and status<br/>terminal.js · connection.js<br/>done-notifications.js"]
     Panel --> Content["Preview content<br/>link-preview.js<br/>reader-preview.js · file-preview.js"]
-    Content --> Diagram["Diagram preview<br/>mermaid-preview.js<br/>diagram-viewer.js"]
+    Content --> Diagram["Diagram preview<br/>mermaid-preview.js"]
     Chat -.-> Diagram
+    Chat --> Viewer["Image viewer<br/>image-viewer.js"]
+    Diagram --> Viewer
     Diagram --> Renderer["Isolated renderer<br/>mermaid-renderer.js"]
 ```
 

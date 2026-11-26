@@ -12,35 +12,37 @@ function iconButton(icon, label, action) {
   return control;
 }
 
-export function openDiagramViewer(image, { width, height, t, opener }) {
-  const dialog = make('dialog', 'diagram-viewer');
-  const label = t('mermaidDiagram');
+export function openImageViewer(image, { width = image.naturalWidth, height = image.naturalHeight, label, closeLabel, t, opener }) {
+  if (!(width > 0 && height > 0)) return;
+  const dialog = make('dialog', 'image-viewer');
   dialog.setAttribute('aria-label', label);
-  const header = make('header', 'toolbar diagram-toolbar');
+  const header = make('header', 'toolbar image-viewer-toolbar');
   const back = make('button');
   back.type = 'button';
-  back.setAttribute('aria-label', t('closeDiagram'));
+  back.setAttribute('aria-label', closeLabel);
   bindBackButton(back, () => dialog.close());
-  const name = make('h2', 'diagram-title', label);
-  const controls = make('div', 'diagram-controls');
+  const name = make('h2', 'image-viewer-title', label);
+  const controls = make('div', 'image-viewer-controls');
   controls.setAttribute('role', 'group');
-  controls.setAttribute('aria-label', t('diagramZoom'));
-  const zoomOut = iconButton('minus', t('diagramZoomOut'), () => zoom(zoomState.getScale() / zoomStep));
-  const zoomIn = iconButton('plus', t('diagramZoomIn'), () => zoom(zoomState.getScale() * zoomStep));
-  const actual = button('1:1', 'row-action diagram-actual', () => zoom(1));
-  actual.title = t('diagramActualSize');
+  controls.setAttribute('aria-label', t('viewerZoom'));
+  const zoomOut = iconButton('minus', t('viewerZoomOut'), () => zoom(zoomState.getScale() / zoomStep));
+  const zoomIn = iconButton('plus', t('viewerZoomIn'), () => zoom(zoomState.getScale() * zoomStep));
+  const actual = button('1:1', 'row-action image-viewer-actual', () => zoom(1));
+  actual.title = t('viewerActualSize');
   actual.setAttribute('aria-label', actual.title);
-  const fitButton = iconButton('fit-diagram', t('diagramFit'), fit);
-  const scaleLabel = make('output', 'diagram-scale');
+  const fitButton = iconButton('fit-diagram', t('viewerFit'), fit);
+  const scaleLabel = make('output', 'image-viewer-scale');
   const percent = new Intl.NumberFormat(document.documentElement.lang, { style: 'percent' });
   controls.append(zoomOut, scaleLabel, zoomIn, actual, fitButton);
   header.append(back, name, controls);
 
-  const viewport = make('div', 'diagram-viewport');
+  const viewport = make('div', 'image-viewer-viewport');
   viewport.tabIndex = 0;
   viewport.setAttribute('aria-label', label);
   const plane = image.cloneNode();
-  plane.className = 'diagram-plane';
+  plane.className = 'image-viewer-plane';
+  plane.width = width;
+  plane.height = height;
   plane.draggable = false;
   viewport.append(plane);
   dialog.append(header, viewport);

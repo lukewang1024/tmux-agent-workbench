@@ -10,6 +10,7 @@ import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActivity } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { bindScrollEdges } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
+import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -93,6 +94,15 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
 });
 const setDetailBackLabel = bindBackButton(byId('back'), back);
 const doneNotifications = mountDoneNotifications(app, { t, openAgent: openCompletedAgent });
+const stateFilters = mountStateFilters(byId('state-filter-slot'), {
+  states, names: stateNames,
+  onToggle(state) {
+    if (hiddenStates.has(state)) hiddenStates.delete(state);
+    else hiddenStates.add(state);
+    paintStateFilters();
+    refresh(true);
+  },
+});
 const updateRunningTools = mountRunningTools(byId('running-tools'), { t, sheet });
 const toolDetails = mountToolDetails(byId('tool-detail'), t);
 const composerImages = mountComposerImages(byId('attach-image'), byId('image-picker'), chatInput, byId('draft-images'), {
@@ -174,6 +184,7 @@ function setDisconnected(value) {
   disconnected = value;
   if (value) {
     doneNotifications.hide();
+    stateFilters.close();
     linkPanel.closeTabPicker();
     placeConnectionOverlay();
     hideSuggestions();
@@ -319,6 +330,7 @@ function paintHeader() {
   if (hidden || !isWorkspace()) doneNotifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !isWorkspace();
+  stateFilters.setVisible(route === 'agents' && !hidden);
   const machine = machines.find(({ id }) => id === scope);
   const scopeName = machine?.name || t('allMachines');
   byId('scope').textContent = machine?.name || t('allShort');
@@ -457,27 +469,12 @@ function stateDot(state, machine) {
 }
 
 function paintStateFilters() {
-  const filters = byId('state-filters');
-  filters.hidden = route !== 'agents';
-  if (filters.hidden) return;
+  if (route !== 'agents') return;
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
-  const activeFilter = document.activeElement?.dataset.filter;
-  filters.replaceChildren(...states.map((state) => {
+  stateFilters.render(states.map((state) => {
     const count = nodes.reduce((sum, machine) => sum + (machine.sidebar?.stats?.find((item) => item.state === state)?.count
       ?? machine.agents?.filter((agent) => agent.state === state).length ?? 0), 0);
-    const chip = button('', 'filter-chip', () => {
-      if (hiddenStates.has(state)) hiddenStates.delete(state);
-      else hiddenStates.add(state);
-      paintStateFilters();
-      refresh(true);
-    });
-    chip.dataset.filter = state;
-    chip.title = stateNames[state];
-    chip.setAttribute('aria-pressed', String(!hiddenStates.has(state)));
-    chip.setAttribute('aria-label', stateNames[state] + ', ' + count);
-    chip.append(stateDot(state, nodes[0]), make('b', '', String(count)));
-    if (state === activeFilter) restoreFocusOnFrame(chip);
-    return chip;
+    return { state, count, color: stateToken(state, nodes[0]), enabled: !hiddenStates.has(state) };
   }));
 }
 
@@ -1499,7 +1496,7 @@ function messageContent(text, human, images = []) {
   for (const block of body.querySelectorAll('pre, table')) block.classList.add('scrollable');
   if (images.length) {
     const gallery = make('div', 'message-images');
-    gallery.append(...images.map((image) => imagePreview(image, t('attachedImage'))));
+    gallery.append(...images.map((image) => imagePreview(image, t, () => !transcript?.selected)));
     body.prepend(gallery);
   }
   for (const link of body.querySelectorAll('a')) {

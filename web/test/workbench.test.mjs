@@ -225,6 +225,27 @@ test('a restored image delivery matches the saved Codex caption and leaves one h
   assert.equal(normalizeHistoryMessage({ role: 'assistant', images: 1, text }).text, text);
 });
 
+test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
+  const state = new ChatState(() => ({
+    getItem() {}, setItem() {}, removeItem() {},
+  }));
+  const key = 'fixture';
+  const text = 'Repeated image caption';
+  const images = [{ content: 'image' }];
+  for (const after of [10, 30]) {
+    const { entry } = state.beginDelivery(key, { text, images, after, replaceDraft: true });
+    state.sent(entry, { after });
+  }
+  const failed = state.beginDelivery(key, { text, images, after: 50, replaceDraft: true }).entry;
+  state.failed(failed, 'Network unavailable');
+  for (const id of [32, 12]) {
+    const row = normalizeHistoryMessage({ role: 'user', id, images: 1, text: '[Image #1] ' + text });
+    assert.equal(state.reconcile(key, [row]).changed, true);
+  }
+  assert.deepEqual(state.deliveries(key), [failed]);
+  assert.deepEqual(state.draftImages(key), images);
+});
+
 test('completion notifications only add observed working-to-done transitions', () => {
   const notifications = new DoneNotifications();
   const item = (id, state) => ({ id, title: id, state, pane: { key: id + '.pane' } });
@@ -739,7 +760,7 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
       assert.ok(panel.includes('./dom.js?v=' + version));
       assert.ok(panel.includes('./link-preview.js?v=' + version));
       assert.ok(panel.includes('./link-tabs.js?v=' + version));
-      for (const module of ['/link-preview.js', '/link-tabs.js', '/reader-preview.js', '/file-preview.js', '/diagram-viewer.js',
+      for (const module of ['/link-preview.js', '/link-tabs.js', '/reader-preview.js', '/file-preview.js', '/image-viewer.js', '/state-filters.js',
         '/vendor/markdown-it.js', '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js']) {
         assert.ok(worker.includes(module));
         assert.equal((await fetch(address + module + '?v=' + version)).status, 200);
