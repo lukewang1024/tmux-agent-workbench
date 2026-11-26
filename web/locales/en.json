@@ -15,7 +15,7 @@
     "openLinks": "Open web links",
     "linkMode_balanced": "Smart preview",
     "linkMode_browser": "Always use browser",
-    "linkMode_iframe": "Always use iframe (testing)",
+    "linkMode_iframe": "Try iframe (testing)",
     "linkTabs": "Link tabs",
     "openLinkPreview": "Open link preview",
     "closeLinkPreview": "Close link preview",

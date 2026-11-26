@@ -1,6 +1,14 @@
 export const linkModes = ['balanced', 'browser', 'iframe'];
 const preferenceKey = 'workbench.link-opening';
 export const webDevMirror = 'web.developers.google.cn';
+const larkDomains = ['feishu.cn', 'larkoffice.com', 'larksuite.com'];
+
+export function requiresBrowser(url) {
+  // These document URLs need the provider's top-level session to load reliably.
+  const host = url.hostname.replace(/\.$/, '');
+  return /^\/(?:wiki|docx|docs)\/[^/]+/i.test(url.pathname)
+    && larkDomains.some((domain) => host === domain || host.endsWith('.' + domain));
+}
 
 export function linkPreference() {
   try {

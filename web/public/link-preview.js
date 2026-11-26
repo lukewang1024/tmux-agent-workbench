@@ -1,5 +1,5 @@
 import { renderWorkspaceFile } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
-import { githubMarkdownURL, readerURL } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
+import { githubMarkdownURL, readerURL, requiresBrowser } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { readerArticle } from './reader-preview.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -62,7 +62,8 @@ function structuredSource(url) {
 }
 
 export function linkPreviewSource(url, mode = 'balanced') {
-  if (mode === 'browser' || url.username || url.password || !['https:', 'http:'].includes(url.protocol)) return null;
+  if (mode === 'browser' || url.username || url.password || !['https:', 'http:'].includes(url.protocol)
+      || requiresBrowser(url)) return null;
   return structuredSource(url) || (mode === 'iframe' ? { kind: 'iframe' } : null);
 }
 

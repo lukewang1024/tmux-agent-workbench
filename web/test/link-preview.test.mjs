@@ -66,6 +66,26 @@ test('unrecognized HTTPS links and Android app intents are left to the browser',
   assert.equal(source('http://github.com/owner/repository'), null);
 });
 
+test('Lark Wiki and cloud documents open in the browser even in iframe testing mode', () => {
+  for (const address of [
+    'https://team.larkoffice.com/wiki/example?from=chat#heading',
+    'https://team.feishu.cn/docx/example',
+    'https://team.larksuite.com/docs/example',
+  ]) {
+    for (const mode of ['balanced', 'browser', 'iframe']) {
+      assert.equal(linkPreviewSource(new URL(address), mode), null, address + ' ' + mode);
+    }
+  }
+  for (const address of [
+    'https://team.larkoffice.com.example/wiki/example',
+    'https://otherlarkoffice.com/wiki/example',
+    'https://example.org/wiki/example',
+    'https://team.larkoffice.com/other',
+  ]) {
+    assert.deepEqual(linkPreviewSource(new URL(address), 'iframe'), { kind: 'iframe' });
+  }
+});
+
 test('reader view is limited to approved public article paths', () => {
   const guide = new URL('https://web.dev/articles/manifest-updates?hl=zh-cn&unrelated=1#android');
   const preview = linkPreviewSource(guide);

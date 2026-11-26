@@ -15,7 +15,7 @@
     "openLinks": "网页链接打开方式",
     "linkMode_balanced": "智能预览",
     "linkMode_browser": "始终用浏览器",
-    "linkMode_iframe": "始终用 iframe（测试）",
+    "linkMode_iframe": "尝试用 iframe（测试）",
     "linkTabs": "链接标签页",
     "openLinkPreview": "展开链接预览",
     "closeLinkPreview": "关闭链接预览",
