@@ -197,6 +197,8 @@ button:disabled { opacity: .51; cursor: default; }
 .message-content :is(ul, ol) { padding-inline-start: 1.42em; }
 .message-content li + li { margin-block-start: .18em; }
 .message-content a { color: var(--accent); text-underline-offset: 2px; }
+.message-content a[data-link-actions] { -webkit-touch-callout: none; }
+.message-content a[data-link-actions][aria-expanded="true"] { border-radius: 3px; background: var(--active); text-decoration-thickness: 2px; }
 .message-content blockquote { padding-inline-start: 10px; border-inline-start: 3px solid var(--outline); color: var(--muted); }
 .message-content pre { max-width: 100%; overflow-x: auto; padding: 8px 10px; border-radius: 7px; background: var(--quiet); }
 .message-content pre code { padding: 0; background: transparent; }
@@ -331,6 +333,7 @@ button:disabled { opacity: .51; cursor: default; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .secondary.danger { border-color: var(--danger-line); }
 .sheet-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 4px 7px; border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; }
+a.sheet-row { color: inherit; text-decoration: none; }
 .sheet-row[aria-current="true"] { color: var(--accent); background: var(--wash); border-radius: 8px; }
 .sheet-row small { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; color: var(--muted); font-size: 11px; text-align: end; text-overflow: ellipsis; white-space: nowrap; }
 .choice { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; }
@@ -667,6 +670,8 @@ button { touch-action: manipulation; }
   overflow: hidden;
 }
 .overlay[open] { display: grid; place-items: center; }
+.overlay[data-drawer][open] { place-items: end center; }
+.overlay[data-drawer] > .sheet { border-radius: 15px 15px 0 0; }
 .overlay::backdrop { background: var(--backdrop); }
 .sheet { width: min(100% - 32px, 425px); border: 1px solid var(--line); border-radius: 17px; }
 .sheet-head .icon { display: grid; place-items: center; }

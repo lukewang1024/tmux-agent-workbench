@@ -34,6 +34,7 @@ export function mountActionMenu(dialog) {
 
   function reset() {
     invoker?.setAttribute('aria-expanded', 'false');
+    delete dialog.dataset.drawer;
     anchor = undefined;
     invoker = undefined;
   }
@@ -51,10 +52,13 @@ export function mountActionMenu(dialog) {
   });
   return {
     reset,
-    open(target, trigger) {
+    open(target, trigger, { drawer = false } = {}) {
       invoker = trigger;
       invoker?.setAttribute('aria-expanded', 'true');
-      if (!target) return;
+      if (!target) {
+        dialog.toggleAttribute('data-drawer', drawer);
+        return;
+      }
       anchor = target;
       dialog.dataset.position = 'anchored';
       place();

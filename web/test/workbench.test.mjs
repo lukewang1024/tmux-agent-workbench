@@ -751,7 +751,8 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
       assert.equal((await fetch(badMarkdown)).status, 401);
       assert.equal((await fetch(badMarkdown, { headers: { Cookie: cookie } })).status, 400);
       const worker = await fetch(address + '/sw.js').then((response) => response.text());
-      for (const module of ['chat-state.js', 'composer-focus.js', 'connection.js', 'dom.js', 'done-notifications.js', 'link-panel.js', 'link-policy.js', 'mermaid-preview.js', 'message-tools.js', 'terminal.js']) {
+      for (const module of ['chat-state.js', 'composer-focus.js', 'connection.js', 'dom.js', 'done-notifications.js', 'link-actions.js',
+        'link-panel.js', 'link-policy.js', 'mermaid-preview.js', 'message-tools.js', 'terminal.js']) {
         assert.ok(script.includes('./' + module + '?v=' + version));
         assert.ok(worker.includes('/' + module));
         assert.equal((await fetch(address + '/' + module + '?v=' + version)).status, 200);

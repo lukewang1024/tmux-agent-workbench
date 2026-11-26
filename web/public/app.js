@@ -5,6 +5,7 @@ import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBE
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { bindBackButton, button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountDoneNotifications } from './done-notifications.js?v=WORKBENCH_CACHE_VERSION';
+import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -86,6 +87,7 @@ const terminalView = new TerminalView(byId('term'), {
   translate: t, mobile, available: () => !disconnected && !reauthRequired, requirePasskey, reportError: toast,
 });
 let suppressHoldClick = false;
+const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast });
 const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), {
   t, markdown, fileMarkdown, getMode: () => linkMode, onVisibilityChange: updateLinkHistory,
   fullScreen: mobile, onLayoutChange: workspaceLayout.refresh,
@@ -223,9 +225,9 @@ function sheet(title, ...contents) {
   byId('close').focus();
 }
 
-function actionSheet(title, actions, anchor, trigger) {
+function actionSheet(title, actions, anchor, trigger, options) {
   sheet(title, ...actions);
-  actionMenu.open(anchor, trigger);
+  actionMenu.open(anchor, trigger, options);
 }
 
 function closeSheet() {
@@ -489,22 +491,21 @@ function onHold(row, activate, mouseMenu, setPressed) {
     if (start) setPressed?.(false);
     start = null;
   };
-  const run = () => {
-    if (held || !row.isConnected || overlay.open) return;
+  const run = (event) => {
+    if (held || !row.isConnected || overlay.open || activate(event) === false) return;
     held = true;
     suppressHoldClick = true;
-    activate();
   };
   row.addEventListener('pointerdown', (event) => {
     stop();
     held = false;
     if (event.pointerType === 'mouse' || !event.isPrimary || event.target.closest('input')) return;
-    start = [event.clientX, event.clientY];
+    start = event;
     setPressed?.(true);
-    timer = setTimeout(run, 480);
+    timer = setTimeout(() => run(event), 480);
   });
   row.addEventListener('pointermove', (event) => {
-    if (start && Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 9) stop();
+    if (start && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) > 9) stop();
   });
   for (const event of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(event, stop);
   row.addEventListener('contextmenu', (event) => {
@@ -1468,7 +1469,7 @@ function exitMessageSelection() {
 }
 
 function messageMenu(event, select) {
-  if (transcript.selected || window.getSelection()?.toString()) return;
+  if (transcript?.selected || window.getSelection()?.toString()) return;
   event.preventDefault();
   const action = choice(t('selectMessages'), '', () => {
     closeSheet();
@@ -1476,6 +1477,18 @@ function messageMenu(event, select) {
   });
   action.prepend(glyph('select'));
   actionSheet(t('messageActions'), [action], actionMenuAnchor(event, event.currentTarget));
+}
+
+function bindChatPress(region, selectMessage) {
+  const openLinkMenu = (event) => !transcript?.selected && linkActions.open(event);
+  onHold(region, (event) => {
+    if (openLinkMenu(event)) return true;
+    if (!selectMessage) return false;
+    selectMessage();
+    return true;
+  }, (event) => {
+    if (!openLinkMenu(event) && selectMessage) messageMenu(event, selectMessage);
+  });
 }
 
 function updateLinkHistory(visible) {
@@ -1516,10 +1529,7 @@ function messageContent(text, human, images = []) {
     gallery.append(...images.map((image) => imagePreview(image, t, () => !transcript?.selected)));
     body.prepend(gallery);
   }
-  for (const link of body.querySelectorAll('a')) {
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-  }
+  for (const link of body.querySelectorAll('a')) linkActions.prepare(link);
   addDiagramButtons(body, t, (source, trigger) => {
     if (!transcript?.selected) linkPanel.openDiagram(source, trigger);
   });
@@ -1567,6 +1577,7 @@ function paintOutgoing() {
       row.append(indicator);
     }
     row.append(messageContent(entry.text, true, entry.images));
+    bindChatPress(row);
     row.addEventListener('click', followChatLink);
     article.append(make('div', 'message-meta', t('you')), row);
     return article;
@@ -1612,9 +1623,7 @@ function renderHistory(target, added, older) {
       }
       select(true);
     };
-    onHold(element, startSelection, (event) => {
-      if (target === transcript) messageMenu(event, startSelection);
-    });
+    bindChatPress(element, startSelection);
     element.addEventListener('click', (event) => {
       if (target.selected && !event.target.closest('input')) {
         event.preventDefault();
