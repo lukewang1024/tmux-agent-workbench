@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readWorkspaceFile } from '../file-preview.mjs';
-import { githubMarkdownURL, readerURL, workspaceLink } from '../public/link-policy.js';
-import { linkPreviewSource, previewResponseError } from '../public/link-preview.js';
+import { githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
+import { previewResponseError } from '../public/link-preview.js';
 import { androidDocURL } from '../android-docs.mjs';
 
 const source = (url) => linkPreviewSource(new URL(url));
@@ -66,11 +66,14 @@ test('unrecognized HTTPS links and Android app intents are left to the browser',
   assert.equal(source('http://github.com/owner/repository'), null);
 });
 
-test('Lark Wiki and cloud documents open in the browser even in iframe testing mode', () => {
+test('browser-only domains and their subdomains bypass previews in every mode', () => {
   for (const address of [
     'https://team.larkoffice.com/wiki/example?from=chat#heading',
     'https://team.feishu.cn/docx/example',
     'https://team.larksuite.com/docs/example',
+    'https://larkoffice.com/',
+    'https://nested.team.feishu.cn/sheets/example',
+    'https://team.larksuite.com./messenger',
   ]) {
     for (const mode of ['balanced', 'browser', 'iframe']) {
       assert.equal(linkPreviewSource(new URL(address), mode), null, address + ' ' + mode);
@@ -80,7 +83,6 @@ test('Lark Wiki and cloud documents open in the browser even in iframe testing m
     'https://team.larkoffice.com.example/wiki/example',
     'https://otherlarkoffice.com/wiki/example',
     'https://example.org/wiki/example',
-    'https://team.larkoffice.com/other',
   ]) {
     assert.deepEqual(linkPreviewSource(new URL(address), 'iframe'), { kind: 'iframe' });
   }
@@ -96,7 +98,7 @@ test('reader view is limited to approved public article paths', () => {
     'https://web.dev/articles/%2fevil', 'https://login@web.dev/articles/test']) assert.equal(readerURL(new URL(url)), null);
 });
 
-test('smart and forced iframe share every structured source and differ only on unrecognized web links', () => {
+test('smart and iframe modes share the allowlisted preview routes', () => {
   for (const [address, kind] of [
     ['https://github.com/owner/repository/pull/42/files#change', 'diff'],
     ['https://github.com/owner/repository', 'readme'],
@@ -112,10 +114,18 @@ test('smart and forced iframe share every structured source and differ only on u
     assert.deepEqual(linkPreviewSource(url, 'iframe'), balanced);
     assert.equal(linkPreviewSource(url, 'browser'), null);
   }
-  const other = new URL('http://example.com/');
-  assert.equal(linkPreviewSource(other), null);
-  assert.deepEqual(linkPreviewSource(other, 'iframe'), { kind: 'iframe' });
-  assert.equal(linkPreviewSource(new URL('intent://maps/#Intent;end'), 'iframe'), null);
+});
+
+test('only iframe mode previews regular web links outside the allowlist', () => {
+  for (const address of ['http://example.com/', 'https://github.com/owner/project/issues', 'https://web.dev/']) {
+    const url = new URL(address);
+    assert.equal(linkPreviewSource(url, 'balanced'), null);
+    assert.equal(linkPreviewSource(url, 'browser'), null);
+    assert.deepEqual(linkPreviewSource(url, 'iframe'), { kind: 'iframe' });
+  }
+  for (const address of ['intent://maps/#Intent;end', 'https://user:pass@example.com/']) {
+    assert.equal(linkPreviewSource(new URL(address), 'iframe'), null);
+  }
 });
 
 test('file links preserve the path and supported line anchors', () => {

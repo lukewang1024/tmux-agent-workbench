@@ -1,13 +1,31 @@
 export const linkModes = ['balanced', 'browser', 'iframe'];
 const preferenceKey = 'workbench.link-opening';
 export const webDevMirror = 'web.developers.google.cn';
-const larkDomains = ['feishu.cn', 'larkoffice.com', 'larksuite.com'];
+export const androidOrigin = 'https://developer.android.com';
+export const androidMirrorHost = 'developer.android.google.cn';
+const androidMirror = 'https://' + androidMirrorHost;
+const githubOrigin = 'https://github.com';
+const githubDocsOrigin = 'https://docs.github.com';
+const mdnOrigin = 'https://developer.mozilla.org';
+const readerOrigins = ['https://web.dev', 'https://' + webDevMirror];
+const githubSections = new Set(['apps', 'collections', 'features', 'marketplace', 'orgs', 'settings', 'topics']);
 
-export function requiresBrowser(url) {
-  // These document URLs need the provider's top-level session to load reliably.
+// Browser-only rules apply to the domain and all of its subdomains.
+const browserOnlyDomains = ['feishu.cn', 'larkoffice.com', 'larksuite.com'];
+const previewAllowlist = new Map([
+  [githubOrigin, githubSource],
+  [githubDocsOrigin, githubDocsSource],
+  [mdnOrigin, mdnSource],
+  [androidOrigin, androidSource],
+  [androidMirror, androidSource],
+  ...readerOrigins.map((origin) => [origin, readerSource]),
+]);
+
+export function linkPreviewSource(url, mode = 'balanced') {
+  if (mode === 'browser' || url.username || url.password || !['https:', 'http:'].includes(url.protocol)) return null;
   const host = url.hostname.replace(/\.$/, '');
-  return /^\/(?:wiki|docx|docs)\/[^/]+/i.test(url.pathname)
-    && larkDomains.some((domain) => host === domain || host.endsWith('.' + domain));
+  if (browserOnlyDomains.some((domain) => host === domain || host.endsWith('.' + domain))) return null;
+  return previewAllowlist.get(url.origin)?.(url) ?? (mode === 'iframe' ? { kind: 'iframe' } : null);
 }
 
 export function linkPreference() {
@@ -23,7 +41,7 @@ export function saveLinkPreference(mode) {
 }
 
 export function readerURL(url) {
-  if (!['https://web.dev', 'https://' + webDevMirror].includes(url.origin) || url.username || url.password
+  if (!readerOrigins.includes(url.origin) || url.username || url.password
       || url.pathname.length > 1024 || !/^\/(?:articles|learn)(?:\/[a-z\d_-]+)+\/?$/i.test(url.pathname)) return null;
   const result = new URL(url.pathname, url.origin);
   const language = url.searchParams.get('hl');
@@ -38,6 +56,54 @@ export function githubMarkdownURL(path) {
   const rawPath = '/' + match[1] + '/' + match[2];
   const url = new URL(rawPath, 'https://raw.githubusercontent.com');
   return url.pathname === rawPath ? url : null;
+}
+
+export function githubMarkdownEndpoint(path) {
+  return '/api/github-markdown?' + new URLSearchParams({ path });
+}
+
+function githubSource({ pathname }) {
+  const raw = githubMarkdownURL(pathname);
+  if (raw) {
+    const repository = raw.pathname.split('/').slice(1, 3).join('/');
+    return { kind: 'article', endpoint: githubMarkdownEndpoint(pathname),
+      mime: 'text/plain', imageRoot: raw.origin + '/' + repository + '/', raw: raw.href };
+  }
+  const match = /^\/([a-z\d-]{1,39})\/([a-z\d_.-]{1,100})(?:\/pull\/([1-9]\d{0,14})\/files)?\/?$/i.exec(pathname);
+  if (!match) return null;
+  const [, owner, repo, pull] = match;
+  if (githubSections.has(owner.toLowerCase())) return null;
+  const endpoint = 'https://api.github.com/repos/' + owner + '/' + repo;
+  if (!pull) return { kind: 'readme', endpoint: endpoint + '/readme' };
+  return { kind: 'diff', label: owner + '/' + repo + ' #' + pull,
+    endpoint: endpoint + '/pulls/' + pull + '/files' };
+}
+
+function githubDocsSource({ pathname }) {
+  if (!/^\/[a-z]{2}(?:-[a-z]{2})?(?:\/[a-z\d][a-z\d.@_-]*){2,}\/?$/i.test(pathname)) return null;
+  const endpoint = githubDocsOrigin + '/api/article/body?' + new URLSearchParams({ pathname: pathname.replace(/\/$/, '') });
+  return { kind: 'article', endpoint, mime: 'text/markdown', imageRoot: githubDocsOrigin + '/assets/images/' };
+}
+
+function mdnSource({ pathname }) {
+  const match = /^\/([a-z]{2}(?:-[a-z]{2})?)\/docs\/([a-z\d_-]+(?:\/[a-z\d_.-]+)*)\/?$/i.exec(pathname);
+  if (!match) return null;
+  const [, language, slug] = match.map((part) => part.toLowerCase());
+  const repo = language === 'en-us' ? 'content' : 'translated-content';
+  const imageRoot = 'https://raw.githubusercontent.com/mdn/' + repo + '/main/files/';
+  return { kind: 'article', endpoint: imageRoot + language + '/' + slug + '/index.md',
+    mime: 'text/plain', imageRoot, mdn: true };
+}
+
+function androidSource({ pathname }) {
+  const endpoint = '/api/android-doc?' + new URLSearchParams({ path: pathname });
+  return { kind: 'article', endpoint, mime: 'text/markdown', imageRoot: androidMirror + '/static/', android: true };
+}
+
+function readerSource(url) {
+  const reader = readerURL(url);
+  if (!reader) return null;
+  return { kind: 'reader', endpoint: '/api/reader-source?' + new URLSearchParams({ url: reader.href }) };
 }
 
 export function workspaceLink(href) {

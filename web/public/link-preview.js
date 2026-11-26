@@ -1,71 +1,11 @@
 import { renderWorkspaceFile } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
-import { githubMarkdownURL, readerURL, requiresBrowser } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
+import { androidMirrorHost, androidOrigin, githubMarkdownEndpoint } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { readerArticle } from './reader-preview.js?v=WORKBENCH_CACHE_VERSION';
 
-const githubOrigin = 'https://github.com';
-const docsOrigin = 'https://docs.github.com';
-const mdnOrigin = 'https://developer.mozilla.org';
-const rawOrigin = 'https://raw.githubusercontent.com';
-const androidOrigin = 'https://developer.android.com';
-const androidMirror = 'https://developer.android.google.cn';
-const githubImages = docsOrigin + '/assets/images/';
-const githubSections = new Set(['apps', 'collections', 'features', 'marketplace', 'orgs', 'settings', 'topics']);
 const filesPerPage = 30;
 const maxDiffPages = 3000 / filesPerPage;
 const temporaryStatuses = new Set([408, 500, 502, 503, 504]);
-
-function githubMarkdownEndpoint(path) {
-  return '/api/github-markdown?' + new URLSearchParams({ path });
-}
-
-function githubSource(path) {
-  const raw = githubMarkdownURL(path);
-  if (raw) {
-    const repository = raw.pathname.split('/').slice(1, 3).join('/');
-    return { kind: 'article', endpoint: githubMarkdownEndpoint(path),
-      mime: 'text/plain', imageRoot: raw.origin + '/' + repository + '/', raw: raw.href };
-  }
-  const match = /^\/([a-z\d-]{1,39})\/([a-z\d_.-]{1,100})(?:\/pull\/([1-9]\d{0,14})\/files)?\/?$/i.exec(path);
-  if (!match) return null;
-  const [, owner, repo, pull] = match;
-  if (githubSections.has(owner.toLowerCase())) return null;
-  const endpoint = 'https://api.github.com/repos/' + owner + '/' + repo;
-  if (!pull) return { kind: 'readme', endpoint: endpoint + '/readme' };
-  return { kind: 'diff', label: owner + '/' + repo + ' #' + pull,
-    endpoint: endpoint + '/pulls/' + pull + '/files' };
-}
-
-function structuredSource(url) {
-  if (url.protocol !== 'https:' || url.port) return null;
-  const reader = readerURL(url);
-  if (reader) return { kind: 'reader', endpoint: '/api/reader-source?' + new URLSearchParams({ url: reader.href }) };
-  if (url.origin === githubOrigin) return githubSource(url.pathname);
-  if (url.origin === docsOrigin) {
-    if (!/^\/[a-z]{2}(?:-[a-z]{2})?(?:\/[a-z\d][a-z\d.@_-]*){2,}\/?$/i.test(url.pathname)) return null;
-    return { kind: 'article', endpoint: docsOrigin + '/api/article/body?' +
-      new URLSearchParams({ pathname: url.pathname.replace(/\/$/, '') }),
-    mime: 'text/markdown', imageRoot: githubImages };
-  }
-  if (url.origin === androidOrigin || url.origin === androidMirror) {
-    const endpoint = '/api/android-doc?' + new URLSearchParams({ path: url.pathname });
-    return { kind: 'article', endpoint, mime: 'text/markdown', imageRoot: androidMirror + '/static/', android: true };
-  }
-  if (url.origin !== mdnOrigin) return null;
-  const match = /^\/([a-z]{2}(?:-[a-z]{2})?)\/docs\/([a-z\d_-]+(?:\/[a-z\d_.-]+)*)\/?$/i.exec(url.pathname);
-  if (!match) return null;
-  const [, language, slug] = match.map((part) => part.toLowerCase());
-  const repo = language === 'en-us' ? 'content' : 'translated-content';
-  const imageRoot = rawOrigin + '/mdn/' + repo + '/main/files/';
-  return { kind: 'article', endpoint: imageRoot + language + '/' + slug + '/index.md',
-    mime: 'text/plain', imageRoot, mdn: true };
-}
-
-export function linkPreviewSource(url, mode = 'balanced') {
-  if (mode === 'browser' || url.username || url.password || !['https:', 'http:'].includes(url.protocol)
-      || requiresBrowser(url)) return null;
-  return structuredSource(url) || (mode === 'iframe' ? { kind: 'iframe' } : null);
-}
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -263,7 +203,7 @@ function prepareImages(fragment, source, origin) {
     let url;
     const base = source.raw || (source.mdn ? source.endpoint : origin);
     try { url = new URL(image.getAttribute('src'), base); } catch { /* Fall back to the image description. */ }
-    if (source.android && url?.origin === androidOrigin) url.hostname = 'developer.android.google.cn';
+    if (source.android && url?.origin === androidOrigin) url.hostname = androidMirrorHost;
     if (!source.imageRoot || !url || url.username || url.password || !url.href.startsWith(source.imageRoot)) {
       image.replaceWith(document.createTextNode(image.alt));
       continue;
@@ -290,13 +230,13 @@ function renderReadme(raw, base) {
 async function readGitHubReadme(source, url) {
   const repository = url.pathname.replace(/\/$/, '');
   const path = repository + '/blob/HEAD/README.md';
-  const base = new URL(path, githubOrigin);
+  const base = new URL(path, url.origin);
   try {
     const response = await publicContent(source.endpoint, 'application/vnd.github+json', 'application/json');
     const { content, encoding, size, name, html_url: htmlURL } = await response.json();
     if (encoding !== 'base64' || !content || size > 512 * 1024) throw new PreviewError('linkPreviewUnavailable');
     const raw = new TextDecoder().decode(Uint8Array.from(atob(content), (char) => char.charCodeAt(0)));
-    const documentURL = typeof htmlURL === 'string' && htmlURL.toLowerCase().startsWith((githubOrigin + repository + '/blob/').toLowerCase())
+    const documentURL = typeof htmlURL === 'string' && htmlURL.toLowerCase().startsWith((url.origin + repository + '/blob/').toLowerCase())
       ? new URL(htmlURL) : base;
     if (!/\.(?:md|markdown|mdown|mkdn|mkd|mdwn)$/i.test(name)) return { plain: raw, base: documentURL };
     return renderReadme(raw, documentURL);

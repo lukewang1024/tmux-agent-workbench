@@ -1,6 +1,6 @@
 import { bindBackButton } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
-import { createLinkPage, linkPreviewSource, syncFrameAppearance } from './link-preview.js?v=WORKBENCH_CACHE_VERSION';
+import { linkPreviewSource, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
+import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
