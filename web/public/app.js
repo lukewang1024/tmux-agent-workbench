@@ -258,7 +258,8 @@ function promoteChats(nodes) {
 function focus(id) { byId(id).focus({ preventScroll: true }); }
 
 function historyView(up) {
-  return { workbench: true, route, scope, opened, minePage, selected: activeKey, up };
+  const selected = selection.get(route) === null ? null : activeKey;
+  return { workbench: true, route, scope, opened, minePage, selected, up };
 }
 
 function save(method, up = false) {
@@ -444,7 +445,8 @@ function paintWorkspace() {
     current = visibleMachines.flatMap((machine) => (machine.agents || []).map((item) => withMachine(item, machine)))
       .find((item) => recordKey(item) === selected);
   }
-  active = current || rows[0] || null;
+  // An explicit empty selection keeps the detail closed across catalog refreshes.
+  active = selected === null ? null : current || rows[0] || null;
   activeKey = recordKey(active);
   if (previous !== conversationKey()) {
     transcript = null;
@@ -535,14 +537,29 @@ function itemMenu(container, open) {
 
 function confirmClose(title, machine, payload) {
   const agent = payload.scope === 'agent';
+  const matchesCurrentAgent = () => agent && route === 'agents' && active?.node === payload.node
+    && active.id === payload.agent && active.pane?.key === payload.pane;
   const label = t(agent ? 'closeAgent' : 'closePane');
   const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
   const submit = button(label, 'secondary danger', async () => {
     submit.disabled = true;
+    const wasCurrent = matchesCurrentAgent();
+    const closingScope = scope;
+    const closingSelection = selection.get('agents');
     try {
       await api('/api/close', 'POST', payload);
       if (submit.isConnected) closeSheet();
+      // A catalog refresh may already have removed the Agent. Keep any newer selection.
+      if (matchesCurrentAgent() || (wasCurrent && route === 'agents' && scope === closingScope
+        && selection.get('agents') === closingSelection)) {
+        toolDetails.close();
+        opened = false;
+        selection.set('agents', null);
+        paintWorkspace();
+        save('replaceState');
+        focus('list-heading');
+      }
       if (!agent) {
         for (const [record, pane] of selectedPane) {
           if (record.startsWith(payload.node + '/') && pane === payload.pane) selectedPane.delete(record);
@@ -2286,7 +2303,7 @@ window.addEventListener('popstate', (event) => {
     scope = saved.scope;
     opened = saved.opened;
     minePage = saved.minePage;
-    if (saved.selected) selection.set(route, saved.selected);
+    if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
     paint();
   }
   if (route === 'agents' && transcript && saved.messageSelection === transcript.key) {
