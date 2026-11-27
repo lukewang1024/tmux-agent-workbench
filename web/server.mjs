@@ -330,6 +330,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       res.writeHead(200, { 'content-type': image.mime, 'content-length': content.length });
       return res.end(content);
     }
+    if (path === '/api/history-tool-result' && method === 'GET') {
+      const args = Object.fromEntries(['agent', 'thread', 'call', 'result'].map((key) => [key, request.searchParams.get(key)]));
+      return json(res, await node(request.searchParams.get('node') || 'local').request('history-tool-result', args));
+    }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
       const kind = request.searchParams.get('kind');

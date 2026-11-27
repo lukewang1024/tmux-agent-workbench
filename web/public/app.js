@@ -106,7 +106,11 @@ const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   },
 });
 const updateRunningTools = mountRunningTools(byId('running-tools'), { t, sheet });
-const toolDetails = mountToolDetails(byId('tool-detail'), t);
+const toolDetails = mountToolDetails(byId('tool-detail'), {
+  t, readResult: (context, tool) => api(pathWith('/api/history-tool-result', {
+    ...context, call: tool.id, result: tool.resultOffset,
+  })),
+});
 const composerImages = mountComposerImages(byId('attach-image'), byId('image-picker'), chatInput, byId('draft-images'), {
   t, context: imageContext, getImages: (key) => chatState.draftImages(key),
   canAttach: () => !disconnected && !reauthRequired && !submitting,
@@ -1344,7 +1348,7 @@ async function readHistory(target, query, older) {
     const added = messages.filter(({ id }) => !target.rows.has(id));
     for (const { id, tools } of messages) {
       const element = target.elements.get(id);
-      if (element) paintMessageTools(element, tools, t, language, toolDetails);
+      if (element) paintMessageTools(element, tools, t, language, toolDetails, query);
     }
     for (const message of added) {
       target.rows.set(message.id, message);
@@ -1638,7 +1642,9 @@ function renderHistory(target, added, older) {
       src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
     }));
     element.append(meta, messageContent(row.text, human, images));
-    if (!human) paintMessageTools(element, row.tools, t, language, toolDetails);
+    if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
+      node: active.node, agent: active.id, thread: active.thread,
+    });
     return element;
   });
   if (older) {

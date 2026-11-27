@@ -329,8 +329,12 @@ test('Codex history groups tool metadata by message and counts unfinished calls 
   let page = await history.page(id);
   assert.equal(page.runningTools, 2);
   assert.deepEqual(page.runningToolNames, ['read', 'inspect']);
-  assert.deepEqual(page.messages[1].tools, [{ name: 'old_tool', state: 'unconfirmed' }]);
-  assert.deepEqual(page.messages[3].tools, [
+  const metadata = ({ id, ...tool }) => {
+    assert.ok(Number.isSafeInteger(id) && id > 0);
+    return tool;
+  };
+  assert.deepEqual(page.messages[1].tools.map(metadata), [{ name: 'old_tool', state: 'unconfirmed' }]);
+  assert.deepEqual(page.messages[3].tools.map(metadata), [
     { name: 'search', state: 'finished', elapsed: 1000 }, { name: 'read', state: 'running' }, { name: 'inspect', state: 'running' },
   ]);
   await appendFile(filename, encode([output('third'), output('second'), message('assistant', 'Done', 'final_answer'), event('task_complete')]));
@@ -351,32 +355,58 @@ test('Codex history groups tool metadata by message and counts unfinished calls 
   assert.equal(page.messages.flatMap(({ tools = [] }) => tools).some(({ state }) => state === 'running'), false);
 });
 
-test('Codex history exposes the input of exec calls without their output or other arguments', async (t) => {
+test('Codex history keeps tool output on demand and resolves only matching exec records', async (t) => {
   const directory = await scratch(t);
   const id = '6091f405-efc0-47e2-8511-f26b0c5a436c';
   const sessions = join(directory, 'sessions');
   await mkdir(sessions);
   const item = (payload) => ({ type: 'response_item', payload });
   const snippet = 'text(await tools.exec_command({ cmd: "pwd" }));';
-  await writeFile(join(sessions, 'rollout-exec-' + id + '.jsonl'), [
+  const filename = join(sessions, 'rollout-exec-' + id + '.jsonl');
+  const longOutput = 'bound'.repeat(5000);
+  const encode = (row) => JSON.stringify(row) + '\n';
+  const rows = [
     { type: 'session_meta', payload: { id } },
     item({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Checking files' }] }),
     item({ type: 'custom_tool_call', call_id: 'one', name: 'exec', input: snippet }),
-    item({ type: 'custom_tool_call_output', call_id: 'one', output: 'hidden output' }),
+    item({ type: 'custom_tool_call_output', call_id: 'one', output: [
+      { type: 'input_text', text: 'Script completed\nWall time: 1 seconds\nOutput:\n' + JSON.stringify({
+        chunk_id: 'fixture', wall_time_seconds: 1, exit_code: 0, output: 'fixture stdout',
+      }) },
+      { type: 'input_image', image_url: 'hidden image data' },
+    ] }),
     item({ type: 'function_call', call_id: 'two', name: 'exec_command',
       arguments: JSON.stringify({ cmd: 'ls -la', workdir: 'hidden directory' }) }),
+    item({ type: 'function_call_output', call_id: 'two',
+      output: 'Chunk ID: fixture\nWall time: 0.1 seconds\nProcess exited with code 7\nFinal output:\n' + longOutput }),
     item({ type: 'function_call', call_id: 'three', name: 'other',
       arguments: JSON.stringify({ cmd: 'hidden argument' }) }),
+    item({ type: 'function_call_output', call_id: 'three', output: 'hidden non-exec result' }),
     item({ type: 'custom_tool_call', call_id: 'four', name: 'exec', input: 'x'.repeat(12_001) }),
-  ].map((row) => JSON.stringify(row)).join('\n') + '\n');
-  const page = await new History(directory).page(id);
+  ];
+  await writeFile(filename, rows.map(encode).join(''));
+  const history = new History(directory);
+  const page = await history.page(id);
   const tools = page.messages[0].tools;
   assert.deepEqual(tools.map(({ name, invocation }) => [name, invocation]), [
     ['exec', snippet], ['exec_command', 'ls -la'], ['other', undefined], ['exec', 'x'.repeat(12_000)],
   ]);
   assert.equal(tools[0].state, 'finished');
+  assert.equal(tools[2].resultOffset, undefined);
+  assert.equal(tools[3].state, 'running');
   assert.equal(tools[3].invocationTruncated, true);
-  assert.doesNotMatch(JSON.stringify(page), /hidden |call_id/);
+  assert.doesNotMatch(JSON.stringify(page), /hidden |call_id|fixture stdout|boundbound/);
+  const result = (tool) => history.toolResult(id, tool.id, tool.resultOffset);
+  assert.deepEqual(await result(tools[0]), { output: 'fixture stdout', exitCode: 0 });
+  assert.deepEqual(await result(tools[1]), { output: longOutput.slice(0, 24_000), outputTruncated: true, exitCode: 7 });
+  await assert.rejects(history.toolResult(id, tools[0].id, tools[1].resultOffset), { status: 404 });
+  await assert.rejects(history.toolResult(id, tools[0].id + 1, tools[0].resultOffset), { status: 404 });
+  await assert.rejects(history.toolResult(id, tools[2].id, tools[2].id + Buffer.byteLength(encode(rows[6]))), { status: 404 });
+  await appendFile(filename, encode(item({ type: 'custom_tool_call_output', call_id: 'four',
+    output: 'Script error: fixture failure' })));
+  const updated = (await history.page(id)).messages[0].tools.at(-1);
+  assert.equal(updated.id, tools[3].id);
+  assert.deepEqual(await result(updated), { output: 'Script error: fixture failure', failed: true });
 });
 
 test('image-only Codex messages stay in history and their image is fetched by exact record', async (t) => {
@@ -795,6 +825,7 @@ test('gateway protects data and accepts an outbound node handshake only after en
   try {
     assert.equal(gateway.address.address, '127.0.0.1');
     assert.equal((await fetch(address + '/api/workspace')).status, 401);
+    assert.equal((await fetch(address + '/api/history-tool-result')).status, 401);
     const invitationEndpoint = address + '/api/passkeys/invitations';
     for (const [requestOrigin, expected] of [[origin, 401], ['https://untrusted.example', 403]]) {
       for (const endpoint of [invitationEndpoint, address + '/api/close', address + '/api/file-preview']) {
@@ -834,11 +865,13 @@ test('gateway protects data and accepts an outbound node handshake only after en
     await assert.rejects(enrollNode(address, invite), { status: 403 });
     const fileReply = { path: '/fixture/example.md', name: 'example.md', mime: 'text/markdown', content: 'IyBFeGFtcGxl' };
     const fileRequest = { node: 'remote', agent: 'fixture', pane: '1.2.3.4', thread: 'fixture-thread', path: 'example.md' };
+    const resultRequest = { agent: 'fixture', thread: 'fixture-thread', call: '123', result: '456' };
+    const resultReply = { output: 'fixture command output', exitCode: 0 };
     const requests = [];
     const connected = new Promise((resolve) => {
       connector = runConnector(config, { ...local, close: resolve, request(method, args) {
         requests.push({ method, args });
-        return fileReply;
+        return method === 'history-tool-result' ? resultReply : fileReply;
       } }, controller.signal);
     });
     await delay(130);
@@ -849,7 +882,15 @@ test('gateway protects data and accepts an outbound node handshake only after en
     assert.equal(preview.status, 200);
     assert.deepEqual(await preview.json(), fileReply);
     const { node, ...expectedArgs } = fileRequest;
-    assert.deepEqual(requests, [{ method: 'file-preview', args: expectedArgs }]);
+    const endpoint = address + '/api/history-tool-result?' + new URLSearchParams({ node, ...resultRequest });
+    const result = await fetch(endpoint, { headers: { Cookie: cookie } });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await result.json(), resultReply);
+    assert.deepEqual(requests, [
+      { method: 'file-preview', args: expectedArgs },
+      { method: 'history-tool-result', args: resultRequest },
+    ]);
     controller.abort();
     await connected;
   } finally {

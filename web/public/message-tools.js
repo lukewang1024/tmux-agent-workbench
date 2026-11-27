@@ -30,10 +30,24 @@ export function mountRunningTools(trigger, { t, sheet }) {
   };
 }
 
-export function mountToolDetails(popover, t) {
-  const text = popover.querySelector('pre');
-  const note = popover.querySelector('p');
+function toolStatus(t, state, duration) {
+  const label = Object.hasOwn(states, state) ? states[state] : 'toolUnconfirmed';
+  return [t(label), duration].filter(Boolean).join(' · ');
+}
+
+export function mountToolDetails(popover, { t, readResult }) {
+  const name = popover.querySelector('#tool-detail-name');
+  const state = popover.querySelector('#tool-detail-state');
+  const command = popover.querySelector('#tool-detail-command');
+  const invocation = command.querySelector('pre');
+  const invocationNote = command.querySelector('p');
+  const resultSection = popover.querySelector('#tool-detail-result');
+  const exit = resultSection.querySelector('#tool-result-exit');
+  const output = resultSection.querySelector('pre');
+  const note = resultSection.querySelector('#tool-result-note');
+  const views = new WeakMap();
   let source;
+  let read;
   const isOpen = () => popover.matches(':popover-open');
   function place() {
     if (!source?.isConnected || !source.getClientRects().length) return close();
@@ -53,24 +67,62 @@ export function mountToolDetails(popover, t) {
     popover.hidePopover();
     return true;
   }
+  function paint({ tool, duration, context }) {
+    const resultOffset = Number.isSafeInteger(tool.resultOffset) ? tool.resultOffset : null;
+    if (resultOffset !== null && read?.offset !== resultOffset) {
+      const request = { offset: resultOffset };
+      read = request;
+      const settle = (result) => {
+        if (read !== request || !isOpen()) return;
+        request.result = result;
+        paint(views.get(source));
+      };
+      readResult(context, tool).then(settle, () => settle(null));
+    } else if (resultOffset === null) read = undefined;
+    const result = read?.result;
+    name.textContent = tool.name;
+    const failed = result?.failed || Number.isSafeInteger(result?.exitCode) && result.exitCode !== 0;
+    state.textContent = failed ? [t('toolFailed'), duration].filter(Boolean).join(' · ')
+      : toolStatus(t, tool.state, duration);
+    command.hidden = !tool.invocation;
+    invocation.textContent = tool.invocation || '';
+    invocationNote.hidden = !tool.invocationTruncated;
+    resultSection.hidden = command.hidden && resultOffset === null;
+    exit.hidden = !Number.isSafeInteger(result?.exitCode);
+    exit.textContent = exit.hidden ? '' : t('toolExitCode', { code: result.exitCode });
+    const text = result?.output || '';
+    if (output.textContent !== text) output.textContent = text;
+    output.hidden = !text;
+    let reason;
+    if (result) reason = result.outputTruncated ? 'toolOutputTruncated' : !text ? 'toolOutputEmpty' : '';
+    else if (read) reason = result === null ? 'toolOutputUnavailable' : 'toolOutputLoading';
+    else reason = tool.state === 'running' ? 'toolOutputPending' : 'toolOutputUnavailable';
+    note.hidden = resultSection.hidden || !reason;
+    note.textContent = note.hidden ? '' : t(reason);
+  }
   popover.addEventListener('toggle', () => {
     if (isOpen()) return;
     source?.setAttribute('aria-expanded', 'false');
     source = undefined;
-    text.textContent = '';
+    read = undefined;
+    invocation.textContent = '';
+    output.textContent = '';
   });
   window.addEventListener('resize', () => { if (isOpen()) place(); });
   window.addEventListener('scroll', ({ target }) => {
     if (isOpen() && target.contains?.(source)) place();
   }, true);
   return {
-    open(trigger, invocation, truncated) {
+    update(trigger, view) {
+      views.set(trigger, view);
+      if (source === trigger && isOpen()) paint(view);
+    },
+    open(trigger) {
       if (source === trigger && close()) return;
       source?.setAttribute('aria-expanded', 'false');
       source = trigger;
-      text.textContent = invocation;
-      note.hidden = !truncated;
-      note.textContent = truncated ? t('toolInvocationTruncated') : '';
+      read = undefined;
+      paint(views.get(trigger));
       place();
       if (!isOpen()) popover.showPopover({ source: trigger });
       trigger.setAttribute('aria-expanded', 'true');
@@ -79,7 +131,7 @@ export function mountToolDetails(popover, t) {
   };
 }
 
-export function paintMessageTools(message, tools, t, language, toolDetails) {
+export function paintMessageTools(message, tools, t, language, toolDetails, context) {
   if (!Array.isArray(tools) || !tools.length) return;
   let disclosure = message.querySelector('.message-tools');
   const revision = JSON.stringify(tools);
@@ -93,26 +145,33 @@ export function paintMessageTools(message, tools, t, language, toolDetails) {
   }
   disclosure.dataset.revision = revision;
   disclosure.querySelector('summary span').textContent = t('messageToolCount', { count: tools.length });
+  const list = disclosure.querySelector('ul');
+  const previous = [...list.children];
+  const existing = new Map(previous.map((row) => [row.dataset.tool, row]));
   const seconds = new Intl.NumberFormat(language, { style: 'unit', unit: 'second', maximumFractionDigits: 1 });
-  const entries = tools.map(({ name, state, elapsed, invocation, invocationTruncated }) => {
-    const row = make('li');
-    const label = Object.hasOwn(states, state) ? states[state] : 'toolUnconfirmed';
-    const text = [t(label), Number.isFinite(elapsed) && seconds.format(elapsed / 1000)].filter(Boolean).join(' · ');
-    const nameLabel = make('span', 'tool-name', name);
-    const stateLabel = make('span', 'tool-state', text);
-    if (typeof invocation !== 'string' || !invocation) {
-      row.append(nameLabel, stateLabel);
-      return row;
+  const entries = tools.map((tool, index) => {
+    const key = Number.isSafeInteger(tool.id) ? 'call-' + tool.id : 'row-' + index;
+    let row = existing.get(key);
+    if (!row) {
+      row = make('li');
+      row.dataset.tool = key;
+      const trigger = button('', 'tool-detail-trigger', (event) => {
+        event.stopPropagation();
+        toolDetails.open(trigger);
+      });
+      trigger.setAttribute('aria-controls', 'tool-detail');
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.append(make('span', 'tool-name'), make('span', 'tool-state'), glyph('next'));
+      row.append(trigger);
     }
-    const trigger = button('', 'tool-detail-trigger', (event) => {
-      event.stopPropagation();
-      toolDetails.open(trigger, invocation, invocationTruncated);
-    });
-    trigger.setAttribute('aria-controls', 'tool-detail');
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.append(nameLabel, stateLabel, glyph('next'));
-    row.append(trigger);
+    const trigger = row.firstElementChild;
+    const duration = Number.isFinite(tool.elapsed) ? seconds.format(tool.elapsed / 1000) : '';
+    trigger.children[0].textContent = tool.name;
+    trigger.children[1].textContent = toolStatus(t, tool.state, duration);
+    toolDetails.update(trigger, { tool, duration, context });
     return row;
   });
-  disclosure.querySelector('ul').replaceChildren(...entries);
+  if (previous.length !== entries.length || entries.some((row, index) => row !== previous[index])) {
+    list.replaceChildren(...entries);
+  }
 }

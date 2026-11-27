@@ -821,6 +821,7 @@ export class LocalNode {
       case 'launch': return this.launch(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'history-image': return this.transcriptImage(args);
+      case 'history-tool-result': return this.transcriptToolResult(args);
       case 'file-preview': return this.previewFile(args);
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
       case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
@@ -849,5 +850,11 @@ export class LocalNode {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && item.thread === thread);
     if (!entry) throw new Failure(404, 'Image is unavailable.');
     return this.history.image(thread, Number(message), Number(index));
+  }
+
+  async transcriptToolResult({ agent, thread, call, result }) {
+    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && item.thread === thread);
+    if (!entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
+    return this.history.toolResult(thread, Number(call), Number(result));
   }
 }

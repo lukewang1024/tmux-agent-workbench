@@ -5,7 +5,7 @@ import { basename, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
-import { HistoryTools } from './history-tools.mjs';
+import { execResult, HistoryTools } from './history-tools.mjs';
 import { Failure } from './state.mjs';
 
 const maxRead = 4 * 1024 * 1024;
@@ -43,6 +43,14 @@ async function findRollout(directory, suffix, depth) {
 
 function decode(line) {
   try { return JSON.parse(line.toString('utf8')); } catch { return null; }
+}
+
+async function rolloutRecord(file, offset, size) {
+  if (!Number.isSafeInteger(offset) || offset < 1 || offset >= size) return null;
+  const block = Buffer.alloc(Math.min(maxRead, size - offset + 1));
+  const { bytesRead } = await file.read(block, 0, block.length, offset - 1);
+  const end = block.subarray(0, bytesRead).indexOf(10, 1);
+  return block[0] === 10 && end > 0 ? decode(block.subarray(1, end)) : null;
 }
 
 async function rolloutId(file) {
@@ -269,7 +277,7 @@ export class History {
         const message = visibleMessage(row);
         const pastPage = records.length === 35;
         if (pastPage && message?.role === 'assistant') break;
-        tools.observe(row, message);
+        tools.observe(row, message, start + lineStart);
         if (pastPage && message) break;
         if (message) records.push(Object.assign(message, { id: start + lineStart }));
         last = previous;
@@ -292,13 +300,7 @@ export class History {
     const file = await open(await this.locate(id), 'r');
     try {
       if (await rolloutId(file) !== id) throw unavailable();
-      const { size } = await file.stat();
-      if (message >= size) throw unavailable();
-      const block = Buffer.alloc(Math.min(maxRead, size - message + 1));
-      const { bytesRead } = await file.read(block, 0, block.length, message - 1);
-      const end = block.subarray(0, bytesRead).indexOf(10, 1);
-      if (block[0] !== 10 || end < 1) throw unavailable();
-      const row = decode(block.subarray(1, end));
+      const row = await rolloutRecord(file, message, (await file.stat()).size);
       if (row?.type !== 'response_item' || row.payload?.type !== 'message') throw unavailable();
       const data = imageItems(row.payload)[index]?.image_url;
       if (!data) throw unavailable();
@@ -307,6 +309,22 @@ export class History {
       const mime = imageType(bytes);
       if (!mime || bytes.length > maxHistoryImage || bytes.toString('base64') !== content) throw unavailable();
       return { mime, content };
+    } finally { await file.close(); }
+  }
+
+  async toolResult(id, callOffset, resultOffset) {
+    const unavailable = () => new Failure(404, 'Tool result is unavailable.');
+    if (!Number.isSafeInteger(callOffset) || !Number.isSafeInteger(resultOffset)
+        || callOffset < 1 || resultOffset <= callOffset) throw unavailable();
+    const file = await open(await this.locate(id), 'r');
+    try {
+      if (await rolloutId(file) !== id) throw unavailable();
+      const { size } = await file.stat();
+      const call = await rolloutRecord(file, callOffset, size);
+      const output = await rolloutRecord(file, resultOffset, size);
+      const result = execResult(call, output);
+      if (!result) throw unavailable();
+      return result;
     } finally { await file.close(); }
   }
 }

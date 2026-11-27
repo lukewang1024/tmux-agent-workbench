@@ -323,10 +323,22 @@
       </section>
     </dialog>
     <div class="toast" id="toast" role="status" hidden></div>
-    <aside class="tool-detail scrollable" id="tool-detail" popover="auto" aria-label="{{toolInvocation}}">
-      <h2>{{toolInvocation}}</h2>
-      <pre class="scrollable" tabindex="0"></pre>
-      <p hidden></p>
+    <aside class="tool-detail scrollable" id="tool-detail" popover="auto" aria-labelledby="tool-detail-name">
+      <header>
+        <h2 class="tool-name" id="tool-detail-name"></h2>
+        <p id="tool-detail-state"></p>
+      </header>
+      <section id="tool-detail-command" aria-labelledby="tool-command-label" hidden>
+        <h3 id="tool-command-label">{{toolInvocation}}</h3>
+        <pre class="scrollable" tabindex="0" aria-labelledby="tool-command-label"></pre>
+        <p hidden>{{toolInvocationTruncated}}</p>
+      </section>
+      <section id="tool-detail-result" aria-labelledby="tool-result-label" hidden>
+        <h3 id="tool-result-label">{{toolOutput}}</h3>
+        <p id="tool-result-exit" hidden></p>
+        <pre class="scrollable" tabindex="0" aria-labelledby="tool-result-label" hidden></pre>
+        <p id="tool-result-note" role="status" hidden></p>
+      </section>
     </aside>
     <section class="done-popover scrollable" id="done-popover" popover="auto" aria-label="{{completionNotifications}}">
       <header><h2>{{completionNotifications}}</h2><button class="plain" id="done-clear" type="button">{{clearCompletions}}</button></header>
