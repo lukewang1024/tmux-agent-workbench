@@ -37,9 +37,6 @@ export function bindFollowBottom(scroller) {
   function positionChanged() {
     if (!scroller.clientHeight) return;
     const currentEnd = end();
-    // A resize can queue a scroll event before the observer realigns the end.
-    if (following && currentEnd !== previousEnd
-        && Math.abs(scroller.scrollTop - Math.min(previousEnd, currentEnd)) <= tolerance) return;
     setFollowing(currentEnd - scroller.scrollTop <= tolerance);
     previousEnd = currentEnd;
   }
@@ -47,10 +44,17 @@ export function bindFollowBottom(scroller) {
   const observer = new ResizeObserver(align);
   observer.observe(scroller);
   for (const content of scroller.children) observer.observe(content);
-  scroller.addEventListener('scroll', positionChanged, { passive: true });
+  // Replacing an image can briefly shrink and clamp the scroller, even if
+  // the final content has the same height and never triggers ResizeObserver.
+  new MutationObserver(align).observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  scroller.addEventListener('scroll', () => {
+    if (following && end() !== previousEnd) align();
+    else positionChanged();
+  }, { passive: true });
   setFollowing(true);
   return {
     follow() { setFollowing(true); align(); },
+    layoutChanged: align,
     positionChanged,
   };
 }

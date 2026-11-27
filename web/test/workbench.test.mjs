@@ -473,6 +473,55 @@ test('Codex without hooks uses the rollout open in the verified live process', {
   }
 });
 
+test('a missing Codex hook ID resolves to a single verified CLI rollout', {
+  skip: !['darwin', 'linux'].includes(process.platform),
+}, async (t) => {
+  const directory = await scratch(t);
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const hook = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const other = 'e5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const rollout = async (id) => {
+    const filename = join(sessions, 'rollout-date-' + id + '.jsonl');
+    const records = [{ type: 'session_meta', payload: { id, source: 'cli', thread_source: 'user' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'First message' }] } }];
+    await writeFile(filename, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
+    return filename;
+  };
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const pane = { pane: '%1', key: '1.2.3.4' };
+  const agent = {
+    instance_id: 'codex', kind: 'codex', hook_session_id: hook,
+    target: { pane_id: pane.pane }, process: { pid: process.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 },
+  };
+  const node = new LocalNode({});
+  node.history = new History(directory);
+  node.snapshot = async () => ({ agents: [agent], sessions: [] });
+  node.panes = async () => [pane];
+  node.tmux = async () => '';
+  const current = await open(await rollout(thread));
+  t.after(() => current.close());
+
+  const [entry] = (await node.catalog(true)).agents;
+  assert.equal(entry.thread, thread);
+  assert.equal(entry.threadAlias, hook);
+  assert.equal((await node.transcript(agent.instance_id, null, hook)).messages[0].text, 'First message');
+  assert.equal((await node.chatAgent(agent.instance_id, hook, pane.key)).thread, thread);
+  await assert.rejects(node.chatAgent(agent.instance_id, other, pane.key), { status: 409 });
+
+  const competing = await open(await rollout(other));
+  try {
+    assert.equal((await node.history.activeThreads([agent])).has(agent.instance_id), false);
+    assert.equal((await node.history.activeThreads([{ ...agent, hook_session_id: thread }])).get(agent.instance_id), thread);
+  } finally { await competing.close(); }
+
+  await rollout(hook);
+  assert.equal((await new History(directory).activeThreads([agent])).has(agent.instance_id), false);
+});
+
 test('tmux control mode streams a background Pane and sends input to that exact PTY', async (t) => {
   const directory = await scratch(t);
   const socket = join(directory, 't');

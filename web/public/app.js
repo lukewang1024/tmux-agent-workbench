@@ -260,7 +260,9 @@ function promoteChats(nodes) {
     for (const agent of machine.agents || []) {
       if (!agent.thread) continue;
       const item = withMachine(agent, machine);
-      chatState.promote(recordKey(item), conversationKey(item));
+      const key = conversationKey(item);
+      chatState.promote(recordKey(item), key);
+      if (item.threadAlias) chatState.promote(conversationKey({ ...item, thread: item.threadAlias }), key);
     }
   }
 }
@@ -2364,6 +2366,7 @@ function fitViewport() {
   if (reduced) app.style.setProperty('--ime-height', height + 'px');
   else app.style.removeProperty('--ime-height');
   resizeComposer();
+  chatScroll.layoutChanged();
 }
 window.addEventListener('resize', fitViewport);
 window.addEventListener('pageshow', fitViewport);

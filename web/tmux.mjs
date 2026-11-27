@@ -44,6 +44,10 @@ function closableAgent(agent) {
     && agent.base_state === 'idle' && closeStates.includes(agent.display_state);
 }
 
+function matchesThread(agent, thread) {
+  return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
+}
+
 function paneFrom(line) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, ...windowName] = line.split('|');
@@ -171,7 +175,7 @@ export class LocalNode {
       windows.get(pane.window).panes.push(pane);
     }
     const agents = [];
-    const missingThreads = [];
+    const threadCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
       const target = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id)
@@ -181,9 +185,7 @@ export class LocalNode {
       const thread = runningCodex && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
-      if (runningCodex && !thread && observedProcess) {
-        missingThreads.push(agent);
-      }
+      if (runningCodex && observedProcess) threadCandidates.push(agent);
       const record = {
         id: agent.instance_id, title: agent.label || agent.target.window_name || agent.kind,
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
@@ -196,16 +198,18 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (missingThreads.length) {
+    if (threadCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
-        task = this.history.activeThreads(missingThreads).catch(() => new Map());
+        task = this.history.activeThreads(threadCandidates).catch(() => new Map());
         this.recentThreads.set(data, task);
       }
       const threads = await task;
       for (const agent of agents) {
-        if (!threads.has(agent.id)) continue;
-        agent.thread = threads.get(agent.id);
+        const thread = threads.get(agent.id);
+        if (!thread) continue;
+        if (agent.thread && agent.thread !== thread) agent.threadAlias = agent.thread;
+        agent.thread = thread;
         agent.structured = true;
       }
     }
@@ -396,7 +400,7 @@ export class LocalNode {
   async transcript(agentId, before, thread) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agentId && item.chat);
     if (!entry) throw new Failure(404, 'No structured history for this running agent.');
-    if (thread && entry.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
+    if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
     if (!entry.thread) return { messages: [], before: null };
     try {
       return await this.history.page(entry.thread, before);
@@ -408,7 +412,7 @@ export class LocalNode {
 
   async chatAgent(agentId, thread, paneKey) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agentId && item.chat);
-    if (!entry || entry.thread !== (thread ?? null) || entry.pane.key !== paneKey) {
+    if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     const process = this.agentProcesses.get(entry);
@@ -898,14 +902,14 @@ export class LocalNode {
   }
 
   async transcriptImage({ agent, thread, message, index }) {
-    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && item.thread === thread);
-    if (!entry) throw new Failure(404, 'Image is unavailable.');
-    return this.history.image(thread, Number(message), Number(index));
+    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
+    if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
+    return this.history.image(entry.thread, Number(message), Number(index));
   }
 
   async transcriptToolResult({ agent, thread, call, result }) {
-    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && item.thread === thread);
-    if (!entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
-    return this.history.toolResult(thread, Number(call), Number(result));
+    const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
+    if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
+    return this.history.toolResult(entry.thread, Number(call), Number(result));
   }
 }

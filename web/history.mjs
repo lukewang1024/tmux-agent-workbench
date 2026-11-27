@@ -53,13 +53,15 @@ async function rolloutRecord(file, offset, size) {
   return block[0] === 10 && end > 0 ? decode(block.subarray(1, end)) : null;
 }
 
-async function rolloutId(file) {
+async function rolloutMetadata(file) {
   const head = Buffer.alloc(64 * 1024);
   const { bytesRead } = await file.read(head, 0, head.length, 0);
   const newline = head.subarray(0, bytesRead).indexOf(10);
   const meta = newline < 0 ? null : decode(head.subarray(0, newline));
-  return meta?.type === 'session_meta' ? meta.payload?.id : null;
+  return meta?.type === 'session_meta' ? meta.payload : null;
 }
+
+async function rolloutId(file) { return (await rolloutMetadata(file))?.id; }
 
 async function openRollouts(pids) {
   const files = new Map(pids.map((pid) => [pid, []]));
@@ -134,6 +136,7 @@ function visibleMessage(row) {
 
 export class History {
   filenames = new Map();
+  #missingHints = new Map();
   #settings = new Map();
 
   constructor(codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')) {
@@ -142,6 +145,7 @@ export class History {
 
   remember(id, filename) {
     this.filenames.set(id, filename);
+    this.#missingHints.delete(id);
     if (this.filenames.size > 100) this.filenames.delete(this.filenames.keys().next().value);
   }
 
@@ -164,23 +168,42 @@ export class History {
       const matches = new Map();
       for (const name of new Set(files.get(agent.process.pid))) {
         const id = basename(name).match(rolloutPattern)?.[1];
-        if (!hasThread(id) || (hint && (hint.length < 29 || !id.startsWith(hint)))) continue;
+        if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
         const filename = await realpath(name).catch(() => null);
         if (!filename || !roots.some((root) => root && filename.startsWith(root + sep))) continue;
         const file = await open(filename, 'r').catch(() => null);
         if (!file) continue;
         try {
-          if (await rolloutId(file) === id) matches.set(id, filename);
+          const meta = await rolloutMetadata(file);
+          if (meta?.id === id) matches.set(id, { filename, primary: meta.source === 'cli'
+            && (meta.thread_source == null || meta.thread_source === 'user') });
         } catch {
           // The process can replace or close the rollout during observation.
         } finally { await file.close(); }
       }
-      if (matches.size !== 1) continue;
-      const [[id, filename]] = matches;
+      const id = matches.has(hint) ? hint : matches.size === 1 ? matches.keys().next().value : null;
+      if (!id) continue;
+      const { filename, primary } = matches.get(id);
+      // An exact hook ID can exist before Codex writes that thread. Only
+      // correct a missing ID using one verified, interactive CLI rollout.
+      if (hasThread(hint) && id !== hint && (!primary || !await this.#missingHint(hint))) continue;
       this.remember(id, filename);
       threads.set(agent.instance_id, id);
     }
     return threads;
+  }
+
+  async #missingHint(id) {
+    if ((this.#missingHints.get(id) || 0) > Date.now()) return true;
+    try {
+      await this.locate(id);
+      return false;
+    } catch (error) {
+      if (error.status !== 404) return false;
+      this.#missingHints.set(id, Date.now() + 15_000);
+      if (this.#missingHints.size > 100) this.#missingHints.delete(this.#missingHints.keys().next().value);
+      return true;
+    }
   }
 
   async locate(id) {
