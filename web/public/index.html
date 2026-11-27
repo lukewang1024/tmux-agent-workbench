@@ -78,7 +78,7 @@
         <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
           <div class="state-filters" id="state-filters" role="group" aria-label="{{agentStates}}"></div>
           <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
-            aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{agentStates}}" title="{{agentStates}}">
+            aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{agentStates}}" data-tooltip="{{agentStates}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
           </button>
           <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
@@ -87,15 +87,15 @@
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
         </button>
-        <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" title="{{newAgent}}" aria-haspopup="dialog">
+        <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" data-tooltip="{{newAgent}}" aria-haspopup="dialog">
           <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
         </button>
-        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" title="{{notifications}}">
+        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>
         </button>
         <button class="row-action profile-trigger" id="profile-trigger" type="button" aria-controls="profile-dialog"
-          aria-haspopup="dialog" aria-expanded="false" aria-label="{{profile}}" title="{{profile}}">
+          aria-haspopup="dialog" aria-expanded="false" aria-label="{{profile}}" data-tooltip="{{profile}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-mine"></use></svg>
         </button>
       </div>
@@ -116,28 +116,28 @@
             <span class="detail-provider" id="detail-provider" role="img" hidden></span>
             <div class="detail-heading"><h2 id="detail-name" tabindex="-1"></h2><p id="detail-context"></p></div>
             <div class="message-navigation" id="message-navigation" role="group" aria-label="{{jumpBetweenMessages}}" hidden>
-              <button class="row-action" id="previous-message" type="button" aria-label="{{previousUserMessage}}" title="{{previousUserMessage}}">
+              <button class="row-action" id="previous-message" type="button" aria-label="{{previousUserMessage}}" data-tooltip="{{previousUserMessage}}">
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
-              <button class="row-action" id="next-message" type="button" aria-label="{{nextUserMessage}}" title="{{nextUserMessage}}">
+              <button class="row-action" id="next-message" type="button" aria-label="{{nextUserMessage}}" data-tooltip="{{nextUserMessage}}">
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
             </div>
-            <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" title="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
+            <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" data-tooltip="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-more"></use></svg>
             </button>
             <div class="chat-actions" id="chat-actions" hidden>
               <button class="plain icon" type="button" id="copy-selection" hidden>
                 <svg class="glyph" aria-hidden="true"><use href="#icon-copy"></use></svg><span id="selection-count" aria-hidden="true"></span>
               </button>
-              <button class="plain icon" type="button" id="share-selection" aria-label="{{shareSelectedMessages}}" title="{{shareSelectedMessages}}" hidden>
+              <button class="plain icon" type="button" id="share-selection" aria-label="{{shareSelectedMessages}}" data-tooltip="{{shareSelectedMessages}}" hidden>
                 <svg class="glyph" aria-hidden="true"><use href="#icon-share"></use></svg>
               </button>
-              <button class="plain icon" type="button" id="exit-selection" aria-label="{{cancelMessageSelection}}" title="{{cancelMessageSelection}}">
+              <button class="plain icon" type="button" id="exit-selection" aria-label="{{cancelMessageSelection}}" data-tooltip="{{cancelMessageSelection}}">
                 <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
               </button>
             </div>
-            <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openLinkPreview}}" title="{{openLinkPreview}}" hidden>
+            <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openLinkPreview}}" data-tooltip="{{openLinkPreview}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-preview-panel"></use></svg>
             </button>
             <button class="secondary" id="new-shell" type="button" hidden><svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>{{newTerminal}}</button>
@@ -184,14 +184,14 @@
                 <div class="draft-images" id="draft-images" hidden></div>
                 <form class="composer" id="chat-form">
                   <input type="file" id="image-picker" accept="image/*" multiple hidden>
-                  <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" title="{{attachImages}}" hidden>
+                  <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" data-tooltip="{{attachImages}}" hidden>
                     <svg class="glyph" aria-hidden="true"><use href="#icon-attach"></use></svg>
                   </button>
                   <textarea class="scrollable" rows="1" id="chat-input" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
-                  <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" title="{{stopCurrentTurn}}" hidden>
+                  <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
                     <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
                   </button>
-                  <button class="composer-send" type="submit" id="send" aria-label="{{send}}" title="{{send}}" aria-keyshortcuts="Enter">
+                  <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter">
                     <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
                   </button>
                 </form>
@@ -233,7 +233,7 @@
         <aside class="link-panel" id="link-panel" aria-label="{{linkPreview}}" hidden>
           <header class="toolbar link-bar">
             <button id="back-link-panel" type="button" aria-label="{{backToConversation}}"></button>
-            <button class="row-action link-panel-close" id="close-link-panel" type="button" aria-label="{{closeLinkPreview}}" title="{{closeLinkPreview}}">
+            <button class="row-action link-panel-close" id="close-link-panel" type="button" aria-label="{{closeLinkPreview}}" data-tooltip="{{closeLinkPreview}}">
               <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
             </button>
             <div class="link-tab-slot">
@@ -244,7 +244,7 @@
               </button>
               <div class="link-tab-picker scrollable" id="link-tab-picker" popover="auto" role="group" aria-label="{{linkTabs}}"></div>
             </div>
-            <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" title="{{openInBrowser}}" hidden>
+            <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" data-tooltip="{{openInBrowser}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-external"></use></svg>
             </a>
           </header>
@@ -345,7 +345,7 @@
           </button>
         </header>
         <div class="search-results scrollable" id="workspace-search-results" role="listbox" aria-label="{{searchWorkspace}}" hidden></div>
-        <p class="empty" role="status" hidden></p>
+        <p class="search-empty" role="status"></p>
       </section>
     </dialog>
     <aside class="tool-detail scrollable" id="tool-detail" popover="auto" aria-labelledby="tool-detail-name">
@@ -373,7 +373,7 @@
       <span class="notification-icon" id="notification-icon" aria-hidden="true"></span>
       <span class="notification-title" id="notification-title" role="status"></span>
       <button type="button" class="plain notification-action" id="notification-action" hidden></button>
-      <button type="button" class="row-action" id="notification-dismiss" aria-label="{{dismissNotification}}" title="{{dismissNotification}}">
+      <button type="button" class="row-action" id="notification-dismiss" aria-label="{{dismissNotification}}" data-tooltip="{{dismissNotification}}">
         <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
       </button>
     </div>

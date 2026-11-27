@@ -48,7 +48,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab }) {
         if (vertical) closePicker();
         selectTab(key);
       });
-      title.title = tab.url?.href || tab.source.path || tab.label;
+      title.dataset.tooltip = tab.url?.href || tab.source.path || tab.label;
       if (vertical) {
         title.setAttribute('aria-current', String(current));
       } else {
@@ -60,8 +60,8 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab }) {
       }
       if (tab.page) title.setAttribute('aria-controls', tab.id);
       const remove = button('', 'link-tab-close', () => closeTab(key));
-      remove.title = t('closeLinkTab', { page: tab.label });
-      remove.setAttribute('aria-label', remove.title);
+      remove.dataset.tooltip = t('closeLinkTab', { page: tab.label });
+      remove.setAttribute('aria-label', remove.dataset.tooltip);
       remove.append(glyph('close'));
       controls.append(title, remove);
       return controls;
@@ -106,7 +106,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab }) {
       selected = current;
       const label = tabs.get(current)?.label || '';
       triggerLabel.textContent = label;
-      trigger.title = label;
+      trigger.dataset.tooltip = label;
       trigger.setAttribute('aria-label', t('linkTabs') + ' · ' + label);
       strip.replaceChildren(...rows(false));
       fit();

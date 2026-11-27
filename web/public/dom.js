@@ -31,7 +31,7 @@ export function glyph(name, { inline = false } = {}) {
 export function bindBackButton(element, onBack) {
   function setLabel(label) {
     element.setAttribute('aria-label', label);
-    element.title = label;
+    element.dataset.tooltip = label;
   }
   element.classList.add('back-button');
   element.replaceChildren(glyph('back'));

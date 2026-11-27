@@ -25,7 +25,7 @@ function searchIndex(machines) {
   return [...entries.values()];
 }
 
-export function mountWorkspaceSearch(dialog, trigger, { t, language, mobile, canOpen, beforeOpen, openRecord, mark }) {
+export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, beforeOpen, openRecord, mark }) {
   const sheet = mountSheet(dialog);
   const input = dialog.querySelector('input');
   const list = dialog.querySelector('[role="listbox"]');
@@ -33,7 +33,7 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, mobile, can
   const closeButton = dialog.querySelector('#search-close');
   const collator = new Intl.Collator(language, { sensitivity: 'base', numeric: true });
   const shortcut = primaryShortcut('k');
-  trigger.title = t('searchWorkspace') + ' · ' + shortcut.label;
+  trigger.dataset.tooltip = t('searchWorkspace') + ' · ' + shortcut.label;
   trigger.setAttribute('aria-keyshortcuts', shortcut.aria);
   let entries = [];
   let results = [];
@@ -77,8 +77,8 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, mobile, can
       return row;
     }));
     list.hidden = !results.length;
-    status.hidden = !query || Boolean(results.length);
-    status.textContent = status.hidden ? '' : t('noSearchResults');
+    status.hidden = Boolean(results.length);
+    status.textContent = status.hidden ? '' : t(query ? 'noSearchResults' : 'searchAcrossMachines');
     input.setAttribute('aria-expanded', String(Boolean(results.length)));
     selected = -1;
     select(results.length ? Math.max(0, results.findIndex(({ key }) => key === previous)) : -1);
@@ -91,10 +91,7 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, mobile, can
     beforeOpen();
     input.value = '';
     render(true);
-    const visibleTrigger = trigger.getClientRects().length > 0;
-    const width = parseFloat(getComputedStyle(dialog).getPropertyValue('--search-width'));
-    const anchor = mobile.matches ? null : visibleTrigger ? trigger : { x: Math.max(8, (innerWidth - width) / 2), y: 56 };
-    sheet.open({ anchor, trigger: visibleTrigger ? trigger : undefined });
+    sheet.open({ trigger });
   }
 
   trigger.addEventListener('click', open);
@@ -127,7 +124,7 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, mobile, can
     event.stopPropagation();
     if (!event.repeat) open();
   }, true);
-  const reset = () => {
+  dialog.addEventListener('close', () => {
     if (sheet.isOpen) return;
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
@@ -135,9 +132,7 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, mobile, can
     list.replaceChildren();
     results = [];
     selected = -1;
-  };
-  dialog.addEventListener('close', reset);
-  dialog.addEventListener('toggle', reset);
+  });
 
   return {
     get isOpen() { return sheet.isOpen; },

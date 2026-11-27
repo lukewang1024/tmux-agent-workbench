@@ -23,8 +23,8 @@ export function imagePreviewButton(image, t, canOpen) {
   const preview = button('', 'image-preview', () => {
     if (!canOpen || canOpen()) viewImage(image, preview, t);
   });
-  preview.title = t('openImage');
-  preview.setAttribute('aria-label', preview.title);
+  preview.dataset.tooltip = t('openImage');
+  preview.setAttribute('aria-label', preview.dataset.tooltip);
   preview.setAttribute('aria-haspopup', 'dialog');
   image.draggable = false;
   image.replaceWith(preview);
@@ -52,7 +52,7 @@ export function bindMarkdownImage(image, t) {
 
 function iconButton(icon, label, action) {
   const control = button('', 'row-action', action);
-  control.title = label;
+  control.dataset.tooltip = label;
   control.setAttribute('aria-label', label);
   control.append(glyph(icon));
   return control;
@@ -74,8 +74,8 @@ export function openImageViewer(image, { width = image.naturalWidth, height = im
   const zoomOut = iconButton('minus', t('viewerZoomOut'), () => zoom(zoomState.getScale() / zoomStep));
   const zoomIn = iconButton('plus', t('viewerZoomIn'), () => zoom(zoomState.getScale() * zoomStep));
   const actual = button('1:1', 'row-action image-viewer-actual', () => zoom(1));
-  actual.title = t('viewerActualSize');
-  actual.setAttribute('aria-label', actual.title);
+  actual.dataset.tooltip = t('viewerActualSize');
+  actual.setAttribute('aria-label', actual.dataset.tooltip);
   const fitButton = iconButton('fit-diagram', t('viewerFit'), fit);
   const scaleLabel = make('output', 'image-viewer-scale');
   const percent = new Intl.NumberFormat(document.documentElement.lang, { style: 'percent' });

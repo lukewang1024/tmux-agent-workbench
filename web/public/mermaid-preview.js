@@ -84,7 +84,7 @@ export function diagramFigure(text, t) {
     const imageView = button('', 'diagram-image', () => openImageViewer(image, {
       ...size, t, opener: imageView, label: image.alt, closeLabel: t('closeDiagram'),
     }));
-    imageView.title = label;
+    imageView.dataset.tooltip = label;
     imageView.setAttribute('aria-label', label);
     imageView.setAttribute('aria-haspopup', 'dialog');
     const expand = make('span', 'diagram-expand');

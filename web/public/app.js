@@ -16,6 +16,8 @@ import { mountProfile } from './profile-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
+import { catalogConfirmationMs, WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceSearch } from './workspace-search.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -26,9 +28,11 @@ const plurals = new Intl.PluralRules(language);
 const percentage = new Intl.NumberFormat(language, { style: 'percent' });
 const byId = (id) => document.getElementById(id);
 const app = byId('app');
+const hideTooltip = mountTooltips();
 const overlay = byId('overlay');
 const pickerDialog = byId('picker-dialog');
 const profileDialog = byId('profile-dialog');
+const searchDialog = byId('workspace-search');
 const mainSheet = mountSheet(overlay);
 const pickerSheet = mountSheet(pickerDialog);
 const connectionOverlay = byId('connection-overlay');
@@ -69,6 +73,7 @@ let authGeneration = 0;
 let route = 'login';
 let scope = 'all';
 let opened = false;
+let viewRevision = 0;
 let machines = [];
 let machinePaletteIndexes = new Map();
 let overview = '';
@@ -81,6 +86,7 @@ let installPrompt;
 let enrollment = readEnrollment();
 const selection = new Map();
 const selectedPane = new Map();
+const workspaceChanges = new WorkspaceChanges();
 const hiddenStates = new Set();
 const expandedTeams = new Set();
 const expandedSessions = new Set();
@@ -125,8 +131,8 @@ const toolDetails = mountToolDetails(byId('tool-detail'), {
     ...context, call: tool.id, result: tool.resultOffset,
   })),
 });
-const workspaceSearch = mountWorkspaceSearch(byId('workspace-search'), byId('search-trigger'), {
-  t, language, mobile,
+const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'), {
+  t, language,
   canOpen: () => signedIn && !disconnected && !reauthRequired,
   beforeOpen() {
     closeTransientPanels();
@@ -158,7 +164,7 @@ const invalidateComposerFocus = bindComposerFocus(chatInput, {
   canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen
     && !workspaceSearch.isOpen && !profile.isOpen,
   isComposing: () => composingPrompt,
-  dialogs: [overlay, pickerDialog, profileDialog],
+  dialogs: [overlay, pickerDialog, profileDialog, searchDialog],
 });
 
 function t(key, values = {}) {
@@ -218,6 +224,7 @@ function setDisconnected(value) {
   if (disconnected === value) return;
   disconnected = value;
   if (value) {
+    hideTooltip();
     notifications.hide();
     workspaceSearch.close();
     stateFilters.close();
@@ -282,6 +289,7 @@ function closeSheet() {
 }
 
 function closeTransientPanels() {
+  hideTooltip();
   closeSheet();
   notifications.hide();
   stateFilters.close();
@@ -327,12 +335,14 @@ function save(method, up = false) {
     method = 'replaceState';
   }
   history[method](historyView(up), '');
+  viewRevision++;
 }
 
 function pushChatLayer(layer) {
   const view = { ...history.state, ...historyView(Boolean(history.state?.up)) };
   history.replaceState(view, '');
   history.pushState({ ...view, ...layer }, '');
+  viewRevision++;
 }
 
 function navigate(target, node = scope) {
@@ -386,7 +396,7 @@ function paintHeader() {
   const machine = machines.find(({ id }) => id === scope);
   const scopeName = machine?.name || t('allMachines');
   byId('scope').textContent = machine?.name || t('allShort');
-  byId('machine').title = scopeName;
+  byId('machine').dataset.tooltip = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
   stateFilters.setVisible(route === 'agents' && !hidden);
 }
@@ -479,10 +489,14 @@ function records(machine) {
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
   const rows = [];
   let teamOpen = false;
+  let heading;
   for (const item of machine.sidebar?.agentRows || [...agents.values()].filter(({ state }) => !hiddenStates.has(state))) {
-    if (item.group !== undefined) { rows.push(item); continue; }
+    if (item.group !== undefined) { heading = item; continue; }
     if (item.team) teamOpen = expandedTeams.has(machine.id + '/' + item.id);
-    if (agents.has(item.id) && (!item.worker || teamOpen)) rows.push({ ...agents.get(item.id), ...item });
+    if (agents.has(item.id) && (!item.worker || teamOpen)) {
+      if (heading) { rows.push(heading); heading = undefined; }
+      rows.push({ ...agents.get(item.id), ...item });
+    }
   }
   return { rows, pinned: (machine.pinnedAgents || []).map((item) => withMachine(item, machine)) };
 }
@@ -583,8 +597,8 @@ function itemMenu(container, open) {
     show(event);
   }, (pressed) => container.classList.toggle('is-pressed', pressed));
   const trigger = button('', 'row-action item-menu', show);
-  trigger.title = t('itemActions');
-  trigger.setAttribute('aria-label', trigger.title);
+  trigger.dataset.tooltip = t('itemActions');
+  trigger.setAttribute('aria-label', trigger.dataset.tooltip);
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
   trigger.append(glyph('more'));
@@ -593,39 +607,38 @@ function itemMenu(container, open) {
 
 function confirmClose(title, machine, payload) {
   const agent = payload.scope === 'agent';
-  const matchesCurrentAgent = () => agent && route === 'agents' && active?.node === payload.node
-    && active.id === payload.agent && active.pane?.key === payload.pane;
   const label = t(agent ? 'closeAgent' : 'closePane');
   const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
   const submit = button(label, 'secondary danger', async () => {
     submit.disabled = true;
-    const wasCurrent = matchesCurrentAgent();
-    const closingScope = scope;
-    const closingSelection = selection.get('agents');
-    try {
-      await api('/api/close', 'POST', payload);
-      if (submit.isConnected) closeSheet();
-      // A catalog refresh may already have removed the Agent. Keep any newer selection.
-      if (matchesCurrentAgent() || (wasCurrent && route === 'agents' && scope === closingScope
-        && selection.get('agents') === closingSelection)) {
-        toolDetails.close();
-        opened = false;
-        selection.set('agents', null);
-        paintWorkspace();
-        save('replaceState');
-        focus('list-heading');
-      }
+    const currentAgent = agent && route === 'agents' && active?.node === payload.node
+      && active.id === payload.agent && active.pane?.key === payload.pane;
+    const currentSession = !agent && route === 'sessions' && active?.node === payload.node
+      && (active.pane?.key === payload.pane || active.windows?.some((window) => window.panes.some((pane) => pane.key === payload.pane)));
+    const previous = currentAgent || currentSession ? { record: activeKey, opened, up: Boolean(history.state?.up) } : null;
+    closeSheet();
+    if (currentAgent) {
+      toolDetails.close();
+      opened = false;
+      selection.set('agents', null);
+      save('replaceState');
+    }
+    const revision = viewRevision;
+    const change = changeWorkspace('close', payload, { confirmed() {
       if (!agent) {
         for (const [record, pane] of selectedPane) {
           if (record.startsWith(payload.node + '/') && pane === payload.pane) selectedPane.delete(record);
         }
       }
-      await refresh(true);
-    } catch (error) {
-      if (submit.isConnected) closeSheet();
-      await refresh();
-      toast(error.message);
+    } });
+    if (currentAgent) focus('list-heading');
+    const closed = await change;
+    if (!closed && previous && revision === viewRevision) {
+      selection.set(route, previous.record);
+      opened = previous.opened;
+      paintWorkspace();
+      save('replaceState', previous.up);
     }
   });
   form.append(cancel, submit);
@@ -642,7 +655,7 @@ function closeChoice(title, machine, payload, allowed, exited = false) {
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
-  if (!allowed) row.title = t(exited ? 'agentExited' : 'closeIdleOnly');
+  if (!allowed) row.dataset.tooltip = t(exited ? 'agentExited' : 'closeIdleOnly');
   return row;
 }
 
@@ -653,17 +666,14 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   if (machine.sidebar && item.pane && !item.worker) {
     const target = session ? item.id : item.pane.window;
     const assistant = !session && machine.pinnedAgents?.some((card) => card.pane?.window === target && card.assistant);
+    const payload = { node: machine.id, scope: session ? 'session' : 'agent', target, pane: item.pane.key, pinned: !pinned };
     const pin = choice(t(pinned ? 'unpin' : 'pin'), assistant ? t('assistantPinned') : '', async () => {
+      if (workspaceChanges.pinPending(payload)) return;
       closeSheet();
-      try {
-        await api('/api/pins', 'POST', {
-          node: machine.id, scope: session ? 'session' : 'agent', target, pane: item.pane.key, pinned: !pinned,
-        });
-        await refresh(true);
-      } catch (error) { toast(error.message); }
+      await changeWorkspace('pin', payload);
     });
     pin.prepend(glyph('pin'));
-    pin.disabled = Boolean(assistant);
+    pin.disabled = Boolean(assistant) || workspaceChanges.pinPending(payload);
     actions.push(pin);
   }
   if (!session && item.pane && item.kind !== 'shell') {
@@ -701,8 +711,8 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   copy.append(make('b', '', title), make('span', 'agent-meta', subtype));
   if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
   const badge = make('span', 'record-state');
-  badge.title = stateNames[item.state] || '';
-  badge.append(stateDot(item.state, machine), make('span', 'sr-only', badge.title));
+  badge.dataset.tooltip = stateNames[item.state] || '';
+  badge.append(stateDot(item.state, machine), make('span', 'sr-only', badge.dataset.tooltip));
   row.append(agentTag(item.kind, session ? 'sessions' : 'terminal'), copy, badge);
   container.append(row);
   if (row.dataset.record === focusKey) restoreFocusOnFrame(row);
@@ -719,8 +729,8 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
     });
     toggle.append(glyph('next'));
     toggle.dataset.session = key;
-    toggle.title = t(expanded ? 'collapseSession' : 'expandSession', { session: item.title });
-    toggle.setAttribute('aria-label', toggle.title);
+    toggle.dataset.tooltip = t(expanded ? 'collapseSession' : 'expandSession', { session: item.title });
+    toggle.setAttribute('aria-label', toggle.dataset.tooltip);
     toggle.setAttribute('aria-expanded', String(expanded));
     container.prepend(toggle);
   }
@@ -749,6 +759,18 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   return container;
 }
 
+function workspacePending(label, detail = '') {
+  const row = make('div', 'workspace-pending');
+  row.setAttribute('role', 'status');
+  const spinner = make('span', 'operation-pending');
+  spinner.setAttribute('aria-hidden', 'true');
+  const copy = make('span', 'row-copy');
+  copy.append(make('b', '', label));
+  if (detail) copy.append(make('small', '', detail));
+  row.append(spinner, copy);
+  return row;
+}
+
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
   byId('new-agent').disabled = !machines.some(canLaunchAgent);
@@ -772,7 +794,7 @@ function paintCollection() {
         count: (route === 'agents' ? machine.agents : machine.sessions)?.length || 0,
       }) : nodeStates[machine.state];
     const name = make('span', 'group-name', machine.name);
-    name.title = machine.name;
+    name.dataset.tooltip = machine.name;
     heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', count));
     if (machine.sidebar) {
       const prioritized = machine.sidebar.sort === 'prioritized';
@@ -787,7 +809,7 @@ function paintCollection() {
       });
       const label = t('sortOrder', { machine: machine.name });
       sort.dataset.sortMachine = machine.id;
-      sort.title = label + ' · ' + t(prioritized ? 'prioritized' : route === 'agents' ? 'groupBySession' : 'sortByName');
+      sort.dataset.tooltip = label + ' · ' + t(prioritized ? 'prioritized' : route === 'agents' ? 'groupBySession' : 'sortByName');
       sort.setAttribute('aria-label', label + ' · ' + t('prioritized'));
       sort.setAttribute('aria-pressed', String(prioritized));
       sort.append(glyph(prioritized ? 'priority-sort' : 'grouped-sort'));
@@ -797,8 +819,8 @@ function paintCollection() {
     if (route === 'agents') {
       const create = button('', 'row-action group-new-agent', () => newAgentSheet(create, machine.id));
       create.disabled = !canLaunchAgent(machine);
-      create.title = t('newAgentOnMachine', { machine: machine.name });
-      create.setAttribute('aria-label', create.title);
+      create.dataset.tooltip = t('newAgentOnMachine', { machine: machine.name });
+      create.setAttribute('aria-label', create.dataset.tooltip);
       create.setAttribute('aria-haspopup', 'dialog');
       create.append(glyph('plus'));
       heading.append(create);
@@ -812,7 +834,9 @@ function paintCollection() {
       header.append(rack);
     }
     group.append(header);
-    if (!rows.length && !pinned.length) {
+    const pending = route === 'agents' ? machine.pendingAgents || [] : [];
+    for (const launch of pending) group.append(workspacePending(t('startingAgent'), launch));
+    if (!rows.length && !pinned.length && !pending.length) {
       const message = machine.state === 'pending' ? 'waitingForPairing' : machine.state === 'offline' ? 'nodeReconnect'
         : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions' ? 'noSessions'
           : machine.agents?.length ? 'noMatchingAgents' : 'noAgents';
@@ -894,8 +918,8 @@ function paintDetail() {
   provider.hidden = !kind;
   if (kind && provider.dataset.kind !== kind) {
     provider.dataset.kind = kind;
-    provider.title = kindNames[kind];
-    provider.setAttribute('aria-label', provider.title);
+    provider.dataset.tooltip = kindNames[kind];
+    provider.setAttribute('aria-label', provider.dataset.tooltip);
     provider.replaceChildren(agentTag(kind));
   }
   byId('detail-context').textContent = [active.host, active.session || active.branch].filter(Boolean).join(' / ');
@@ -947,6 +971,7 @@ function renderSessionTree(session) {
     }
     tree.append(group);
   }
+  for (let index = 0; index < (session.pendingPanes || 0); index++) tree.append(workspacePending(t('creatingPane')));
   return tree;
 }
 
@@ -955,7 +980,7 @@ function paintSessionPanes(empty) {
   const selected = selectedPane.get(activeKey);
   const pane = windows.flatMap((window) => window.panes).find((item) => item.key === selected);
   const tree = byId('session-tree');
-  tree.hidden = Boolean(pane) || !windows.length;
+  tree.hidden = Boolean(pane) || (!windows.length && !(opened && active.pendingPanes));
   if (!tree.hidden) tree.replaceChildren(renderSessionTree(active));
   empty.hidden = Boolean(pane) || !tree.hidden;
   byId('term').hidden = !pane;
@@ -1006,7 +1031,7 @@ function paintComposer() {
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
   paintRunningTools();
-  display.title = active.state === 'blocked' ? t('agentBlocked') : ready ? '' : t('agentInputUnavailable');
+  display.dataset.tooltip = active.state === 'blocked' ? t('agentBlocked') : ready ? '' : t('agentInputUnavailable');
   const stop = byId('stop-agent');
   const pendingStop = stopping?.key === activeKey;
   if (pendingStop && !working) stopping = null;
@@ -1014,7 +1039,7 @@ function paintComposer() {
   stop.disabled = pendingStop || submitting || reauthRequired || disconnected;
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
-  stop.title = stopLabel;
+  stop.dataset.tooltip = stopLabel;
   sendButton.hidden = !stop.hidden && !chatInput.value.trim() && !chatState.draftImages(key).length;
   stop.classList.toggle('secondary-stop', !sendButton.hidden);
   const settings = byId('chat-settings');
@@ -1025,8 +1050,8 @@ function paintComposer() {
   const modelText = model ? modelStatusLabel(model) : t(reading ? 'loadingModelStatus' : 'modelStatusUnavailable');
   byId('chat-settings-label').textContent = modelText;
   settings.classList.toggle('next-setting', Boolean(queued?.model));
-  settings.title = [modelText, queued?.model && t('queuedSetting', { value: modelStatusLabel(queued) })].filter(Boolean).join('\n');
-  settings.setAttribute('aria-label', t('modelAndThinking') + ' · ' + settings.title.replace('\n', ' · '));
+  settings.dataset.tooltip = [modelText, queued?.model && t('queuedSetting', { value: modelStatusLabel(queued) })].filter(Boolean).join('\n');
+  settings.setAttribute('aria-label', t('modelAndThinking') + ' · ' + settings.dataset.tooltip.replace('\n', ' · '));
   const permissions = byId('chat-permission');
   permissions.hidden = !active.chat;
   permissions.disabled = reauthRequired || disconnected;
@@ -1034,11 +1059,11 @@ function paintComposer() {
   const permissionText = permission ? activePermissionLabel(permission) : t(reading ? 'permission' : 'permissionStatusUnavailable');
   const shortPermission = permissionShortLabels[permission?.mode];
   byId('chat-permission-label').textContent = shortPermission ? t(shortPermission) : permissionText;
-  permissions.title = [
+  permissions.dataset.tooltip = [
     permissionText,
     queued?.permission && t('queuedSetting', { value: permissionProfileLabel(queued.permission) }),
   ].filter(Boolean).join('\n');
-  permissions.setAttribute('aria-label', t('permission') + ' · ' + permissions.title.replace('\n', ' · '));
+  permissions.setAttribute('aria-label', t('permission') + ' · ' + permissions.dataset.tooltip.replace('\n', ' · '));
   byId('chat-next-turn').hidden = !queued?.model && !queued?.permission;
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(active.state, { id: active.node }));
@@ -1611,7 +1636,7 @@ function paintMessageSelection() {
   byId('share-selection').disabled = !count;
   const copyLabel = t('copySelectedMessages', { count });
   byId('copy-selection').setAttribute('aria-label', copyLabel);
-  byId('copy-selection').title = copyLabel;
+  byId('copy-selection').dataset.tooltip = copyLabel;
   byId('selection-count').textContent = String(count);
   paintMessageNavigation();
 }
@@ -1680,12 +1705,12 @@ function paintDelivery(article, entry) {
         : make('span', 'delivery-pending');
       if (failed) {
         indicator.prepend(glyph('close'));
-        indicator.title = entry.error || t('messageSendFailed');
+        indicator.dataset.tooltip = entry.error || t('messageSendFailed');
         indicator.setAttribute('aria-label', t('retrySend'));
       } else {
         indicator.setAttribute('role', 'img');
         indicator.setAttribute('aria-label', t('messageSending'));
-        indicator.title = t('messageSending');
+        indicator.dataset.tooltip = t('messageSending');
       }
       slot.append(indicator);
     }
@@ -1914,16 +1939,18 @@ function switchMachine() {
 function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope) {
   const form = newAgentForm({ t, machines, preferred, active, setPicker, toolName: (tool) => kindNames[tool] || tool,
     async launch(node, target) {
-      const result = await api('/api/agents', 'POST', { node: node.id, ...target });
       if (mainSheet.isOpen && form.isConnected) closeSheet();
-      if (route === 'agents' && scope === node.id) {
-        opened = false;
-        paintWorkspace();
-        save('replaceState');
-      } else navigate('agents', node.id);
-      if (result.pane) launching = { node: node.id, pane: result.pane.key, expires: Date.now() + 15_000 };
-      toast(t('agentStarted'));
-      await refresh(true);
+      const revision = viewRevision;
+      const visible = route === 'agents' && (scope === 'all' || scope === node.id);
+      if (!visible) toast(t('startingAgentOnMachine', { machine: node.name }));
+      const destination = target.newSession || node.sessions?.find(({ id }) => id === target.session)?.title;
+      await changeWorkspace('agent', { node: node.id, ...target }, { detail: destination, confirmed(result) {
+        if (revision === viewRevision) {
+          if (!visible) navigate('agents', node.id);
+          if (result.pane) launching = { node: node.id, pane: result.pane.key, expires: Date.now() + catalogConfirmationMs };
+        }
+        if (!result.pane) toast(t('agentStarted'));
+      } });
     },
   });
   anchoredSheet(trigger, t('newAgent'), form);
@@ -1950,15 +1977,50 @@ function shellSheet() {
     event.preventDefault();
     if (submit.disabled) return;
     submit.disabled = true;
-    try {
-      const pane = await api('/api/panes', 'POST', { node: item.node, session: item.id, anchor: anchor.key, split: placement.value === 'split' });
-      selectedPane.set(key, pane.key);
-      closeSheet();
-      await refresh(true);
-    } catch (error) { summary.textContent = error.message; }
-    finally { submit.disabled = false; }
+    closeSheet();
+    const previous = selectedPane.get(key);
+    selectedPane.delete(key);
+    const revision = viewRevision;
+    const unchanged = () => revision === viewRevision && activeKey === key && !selectedPane.has(key);
+    const created = await changeWorkspace('pane', {
+      node: item.node, session: item.id, anchor: anchor.key, split: placement.value === 'split',
+    }, { confirmed(pane) { if (unchanged()) selectedPane.set(key, pane.key); } });
+    if (!created && previous && unchanged()) {
+      selectedPane.set(key, previous);
+      paintDetail();
+    }
   });
   anchoredSheet(byId('new-shell'), t('newTerminal'), form);
+}
+
+const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/api/agents', pane: '/api/panes' };
+
+function paintWorkspaceCatalog() {
+  machines = workspaceChanges.view();
+  workspaceSearch.update(machines);
+  if (isWorkspace()) paintWorkspace();
+  else paintPalette();
+}
+
+async function changeWorkspace(kind, payload, { detail, confirmed } = {}) {
+  const edit = workspaceChanges.begin(kind, payload, detail);
+  paintWorkspaceCatalog();
+  let receipt;
+  try {
+    receipt = await api(workspaceOperations[kind], 'POST', payload);
+  } catch (error) {
+    if (workspaceChanges.rollback(edit)) {
+      paintWorkspaceCatalog();
+      toast(error.message);
+      refresh();
+    }
+    return false;
+  }
+  if (!workspaceChanges.commit(edit, receipt)) return false;
+  confirmed?.(receipt);
+  paintWorkspaceCatalog();
+  await refresh(true);
+  return true;
 }
 
 async function refresh(force = false) {
@@ -1970,20 +2032,18 @@ async function refresh(force = false) {
     const result = await api('/api/workspace' + (query.size ? '?' + query : ''));
     if (!signedIn || revision !== refreshing) return;
     const fingerprint = JSON.stringify(result);
-    if (fingerprint !== overview || force) {
+    const settled = workspaceChanges.observe(result.nodes);
+    if (fingerprint !== overview || force || settled) {
       promoteChats(result.nodes);
-      machines = result.nodes;
-      workspaceSearch.update(machines);
-      notifications.observeAgents(machines);
+      notifications.observeAgents(result.nodes);
       overview = fingerprint;
-      if (isWorkspace()) paintWorkspace();
-      else paintPalette();
+      paintWorkspaceCatalog();
     }
     if (launching?.expires < Date.now()) launching = null;
     if (launching && route === 'agents') {
       const machine = machines.find(({ id }) => id === launching.node);
       const agent = machine?.agents?.find(({ pane }) => pane.key === launching.pane);
-      if (agent && records(machine).rows.some(({ id }) => id === agent.id)) openRecord(withMachine(agent, machine));
+      if (agent && !agent.exited && (scope === 'all' || scope === machine.id)) openRecord(withMachine(agent, machine));
     }
   } catch (error) {
     if (signedIn && force) toast(error.message);
@@ -2135,6 +2195,7 @@ function signedOut() {
   reauthRequired = false;
   signedIn = false;
   route = 'login';
+  workspaceChanges.clear();
   machines = [];
   workspaceSearch.close();
   workspaceSearch.update(machines);
@@ -2382,6 +2443,8 @@ window.addEventListener('hashchange', () => {
 });
 window.addEventListener('popstate', (event) => {
   if (!signedIn || !event.state?.workbench) return;
+  viewRevision++;
+  launching = null;
   workspaceSearch.close();
   closeSheet();
   profile.close();

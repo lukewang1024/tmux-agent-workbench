@@ -81,7 +81,7 @@ export function mountComposerImages(attach, picker, input, strip, { t, context, 
         input.focus({ preventScroll: true });
       });
       remove.setAttribute('aria-label', t('removeImage'));
-      remove.title = t('removeImage');
+      remove.dataset.tooltip = t('removeImage');
       remove.append(glyph('close'));
       card.append(imagePreview(image, t), remove);
       return card;

@@ -49,8 +49,8 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     panel.inert = false;
     if (!visible) tabBar.closePicker();
     toggle.setAttribute('aria-expanded', String(visible));
-    toggle.title = t(visible ? 'closeLinkPreview' : 'openLinkPreview');
-    toggle.setAttribute('aria-label', toggle.title);
+    toggle.dataset.tooltip = t(visible ? 'closeLinkPreview' : 'openLinkPreview');
+    toggle.setAttribute('aria-label', toggle.dataset.tooltip);
     const animate = document.documentElement.dataset.motion === 'full';
     const rest = { opacity: 1, transform: 'translateX(0)' };
     const away = { opacity: 0, transform: 'translateX(8px)' };
