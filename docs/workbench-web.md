@@ -78,7 +78,9 @@ the [Anthropic press kit], [OpenCode's brand assets], and the [TRAE website].
 [TRAE website]: https://www.trae.ai/
 
 **New Agent** asks for the target machine and tmux session. It starts the
-Agent in that session using the machine's saved Sidebar launch settings. On a
+Agent in that session using the machine's saved Sidebar launch settings.
+Choose **New tmux Session** and enter a name to start in a new session, with
+the machine's home directory as the starting directory. On a
 machine with no saved setup, it uses the first installed Agent CLI in the
 Sidebar's tool order.
 

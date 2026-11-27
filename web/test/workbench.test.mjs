@@ -689,6 +689,38 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
+test('Agent launch can create a named tmux session and only removes its temporary pane', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  tmux('-f', '/dev/null', 'new-session', '-ds', 'existing', 'exec sleep 30');
+  const node = new LocalNode({ socket });
+  node.coreCommand = async ([command, paneOption, anchor, sessionOption, session]) => {
+    assert.deepEqual([command, paneOption, sessionOption], ['web-launch-agent', '--pane', '--session']);
+    assert.equal(tmux('display-message', '-p', '-t', anchor, '#{session_id}'), session);
+    const name = tmux('display-message', '-p', '-t', anchor, '#{session_name}');
+    if (name === 'Failed launch') throw Error('fixture launcher failure');
+    const pane = tmux('new-window', '-dPt', session, '-F', '#{pane_id}', 'exec sleep 30');
+    return JSON.stringify({ pane: name === 'Team launch' ? null : pane });
+  };
+  try {
+    const { pane } = await node.request('launch', { newSession: '  工作台 notes  ' });
+    assert.equal(tmux('display-message', '-p', '-t', pane.pane, '#{session_name}'), '工作台 notes');
+    assert.equal(tmux('list-panes', '-s', '-t', pane.session, '-F', '#{pane_id}'), pane.pane);
+    assert.deepEqual(await node.request('launch', { newSession: 'Team launch' }), { pane: null });
+    assert.equal(tmux('list-windows', '-t', '=Team launch', '-F', '#{window_id}').split('\n').length, 1);
+    await assert.rejects(node.request('launch', { newSession: 'existing' }), { status: 409 });
+    await assert.rejects(node.request('launch', { newSession: 'Failed launch' }), { status: 502 });
+    for (const name of ['', 'bad.name', 'bad;', '#{session_name}', '__workbench_manager_reserved']) {
+      await assert.rejects(node.request('launch', { newSession: name }), { status: 400 });
+    }
+    await assert.rejects(node.request('launch', { newSession: 'ambiguous', session: pane.session }), { status: 400 });
+    assert.deepEqual(tmux('list-sessions', '-F', '#{session_name}').split('\n').sort(), ['Team launch', 'existing', '工作台 notes']);
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
 test('locale follows LOCALE, the Workbench override, and system message settings', () => {
   for (const [env, language] of [
     [{}, 'en'],

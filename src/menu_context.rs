@@ -59,18 +59,20 @@ impl Context {
             "-p",
             "-t",
             pane,
-            "#{pane_id}\n#{pane_pid}\n#{session_id}\n#{window_id}\n#{pane_current_path}\n#{pane_dead}",
+            "#{pane_id}|#{pane_pid}|#{session_id}|#{window_id}|#{pane_dead}|#{pane_current_path}",
         ])?;
-        let lines: Vec<_> = info.split('\n').collect();
-        if lines.len() != 6 || lines[0] != pane || lines[5] != "0" {
+        // tmux 3.8 replaces control characters in format arguments. Keep
+        // the path last so a delimiter in a directory name remains intact.
+        let fields: Vec<_> = info.splitn(6, '|').collect();
+        if fields.len() != 6 || fields[0] != pane || fields[4] != "0" {
             return Err("pane disappeared".into());
         }
-        let _: u32 = lines[1].parse()?;
+        let _: u32 = fields[1].parse()?;
         Ok(Self {
             pane: pane.into(),
-            session: lines[2].into(),
-            window: lines[3].into(),
-            cwd: lines[4].into(),
+            session: fields[2].into(),
+            window: fields[3].into(),
+            cwd: fields[5].into(),
             guard: format!("{:x}", Sha256::digest(format!("launch:{info}"))),
             agent: None,
             state: BaseState::Unknown,

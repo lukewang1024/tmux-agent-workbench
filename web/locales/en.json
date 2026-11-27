@@ -293,6 +293,8 @@
     "collapseSession": "Collapse {session}",
     "agentBlocked": "Agent needs attention on its machine.",
     "tmuxSession": "tmux Session",
+    "newTmuxSession": "New tmux Session",
+    "sessionName": "Session name",
     "noAgentLauncher": "No Agent launcher is available on this machine.",
     "launchUsing": "Starts {tool} using this machine’s launch settings.",
     "agentStarted": "Agent launch requested."

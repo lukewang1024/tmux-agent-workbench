@@ -9,8 +9,9 @@ import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActivity } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
+import { newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
-import { bindScrollEdges } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
+import { bindFollowBottom, bindScrollEdges } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
@@ -29,6 +30,7 @@ const connectionOverlay = byId('connection-overlay');
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
+const chatScroll = bindFollowBottom(byId('history'));
 const workspace = byId('workspace');
 const workspaceLayout = mountWorkspaceLayout(workspace);
 const markdownOptions = { html: false, breaks: true, linkify: true };
@@ -834,6 +836,7 @@ function paintDetail() {
     byId('history-progress').hidden = true;
     paintMessageNavigation();
     paintOutgoing();
+    chatScroll.follow();
     loadHistory();
   }
 }
@@ -1420,6 +1423,7 @@ async function jumpToUserMessage(direction) {
     }
     if (row) {
       scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+      chatScroll.positionChanged();
       target.messageAnchor = { row, scrollTop: scroller.scrollTop };
       if (document.documentElement.dataset.motion !== 'reduce') {
         row.animate([{ backgroundColor: 'var(--active)' }, { backgroundColor: 'transparent' }], 700);
@@ -1593,7 +1597,6 @@ function paintOutgoing() {
 function renderHistory(target, added, older) {
   const messages = byId('messages');
   const scroller = byId('history');
-  const nearBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 60;
   const height = scroller.scrollHeight;
   const top = scroller.scrollTop;
   const deliveriesChanged = reconcileDeliveries(target.key, added);
@@ -1658,7 +1661,6 @@ function renderHistory(target, added, older) {
     if (deliveriesChanged) paintOutgoing();
   } else {
     messages.append(...rows);
-    if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
   }
 }
 
@@ -1687,8 +1689,7 @@ async function send(text = chatInput.value, retry = null) {
   submitting = true;
   paintComposer();
   paintOutgoing();
-  const scroller = byId('history');
-  scroller.scrollTop = scroller.scrollHeight;
+  chatScroll.follow();
   try {
     const receipt = await api('/api/prompt', 'POST', {
       ...chatTarget(item), text, requestId: entry.id, settings: requestedSettings,
@@ -1707,11 +1708,9 @@ async function send(text = chatInput.value, retry = null) {
   } catch (error) {
     if (!chatState.failed(entry, error.message)) return;
     if (current()) {
-      const nearBottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 60;
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();
-      if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
     }
   } finally {
     submitting = false;
@@ -1794,43 +1793,11 @@ function switchMachine() {
 }
 
 function newAgentSheet() {
-  const online = machines.filter((item) => item.state === 'online');
-  const form = make('form', 'workspace-form');
-  const machine = make('button', 'picker-button');
-  const session = make('button', 'picker-button');
-  const summary = make('p', 'sheet-note');
-  const submit = make('button', 'primary', t('newAgent'));
-  submit.type = 'submit';
   const preferred = scope === 'all' ? active?.node : scope;
-  const eligible = online.find((item) => item.sidebar?.launchTool && item.sessions?.some((entry) => entry.pane));
-  const initialMachine = online.some(({ id }) => id === preferred) ? preferred : eligible?.id;
-  const sessionLabel = make('label', '', t('tmuxSession'));
-  sessionLabel.append(session);
-  const machineLabel = make('label', '', t('machine'));
-  machineLabel.append(machine);
-  form.append(machineLabel, sessionLabel, summary, submit);
-  function locations() {
-    const node = online.find(({ id }) => id === machine.value);
-    const sessions = (node?.sessions || []).filter((item) => item.pane);
-    const initialSession = machine.value === active?.node ? active.pane?.session : undefined;
-    setPicker(session, t('tmuxSession'), sessions.map((item) => ({ value: item.id, label: item.title })), initialSession);
-    const tool = node?.sidebar?.launchTool;
-    summary.textContent = !node ? t('noOnlineMachines') : !tool ? t('noAgentLauncher')
-      : !sessions.length ? t('noSessions') : t('launchUsing', { tool: kindNames[tool] || tool });
-    submit.disabled = !tool || !sessions.length;
-  }
-  setPicker(machine, t('machine'), online.map((item) => ({ value: item.id, label: item.name })), initialMachine, locations);
-  locations();
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const node = online.find(({ id }) => id === machine.value);
-    const target = node?.sessions?.find(({ id }) => id === session.value);
-    if (submit.disabled || !target?.pane) return;
-    machine.disabled = session.disabled = true;
-    submit.disabled = true;
-    try {
-      const result = await api('/api/agents', 'POST', { node: node.id, session: target.id, pane: target.pane.key });
-      closeSheet();
+  const form = newAgentForm({ t, machines, preferred, active, setPicker, toolName: (tool) => kindNames[tool] || tool,
+    async launch(node, target) {
+      const result = await api('/api/agents', 'POST', { node: node.id, ...target });
+      if (overlay.open && form.isConnected) closeSheet();
       if (route === 'agents' && scope === node.id) {
         opened = false;
         paintWorkspace();
@@ -1839,8 +1806,7 @@ function newAgentSheet() {
       if (result.pane) launching = { node: node.id, pane: result.pane.key, expires: Date.now() + 15_000 };
       toast(t('agentStarted'));
       await refresh(true);
-    } catch (error) { summary.textContent = error.message; }
-    finally { machine.disabled = session.disabled = submit.disabled = false; }
+    },
   });
   sheet(t('newAgent'), form);
 }

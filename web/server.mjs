@@ -22,7 +22,7 @@ const run = promisify(execFile);
 const browserModules = ['action-menu.js', 'appearance.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'connection.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-tools.js',
-  'notifications.js', 'reader-preview.js', 'scrollable.js', 'state-filters.js', 'terminal.js', 'workspace-layout.js'];
+  'new-agent-form.js', 'notifications.js', 'reader-preview.js', 'scrollable.js', 'state-filters.js', 'terminal.js', 'workspace-layout.js'];
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';

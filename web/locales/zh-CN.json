@@ -281,6 +281,8 @@
     "collapseSession": "折叠 {session}",
     "agentBlocked": "请在目标机器上处理智能体的确认请求。",
     "tmuxSession": "tmux 会话",
+    "newTmuxSession": "新建 tmux 会话",
+    "sessionName": "会话名称",
     "noAgentLauncher": "这台机器上没有可用的智能体启动器。",
     "launchUsing": "按目标机器的启动配置运行 {tool}。",
     "agentStarted": "已请求启动智能体。"
@@ -372,6 +374,11 @@
     "The personal assistant stays pinned.": "个人助理始终置顶。",
     "Invalid Sidebar sort.": "Sidebar 排序方式无效。",
     "No Agent launcher is available on this machine.": "这台机器上没有可用的智能体启动器。",
-    "Could not start the Agent. Check the machine before trying again.": "无法启动智能体。请先检查目标机器，再重试。"
+    "Could not start the Agent. Check the machine before trying again.": "无法启动智能体。请先检查目标机器，再重试。",
+    "Choose an existing tmux Session or create a new one.": "请选择一个已有的 tmux 会话，或新建一个会话。",
+    "Enter a tmux Session name of 1–64 characters, without dots, colons, semicolons, or tmux formats.": "请输入 1–64 字符的 tmux 会话名称，避开句点、冒号、分号和 tmux 格式表达式。",
+    "A tmux Session with that name already exists.": "已有同名的 tmux 会话。",
+    "Could not create the tmux Session.": "无法新建 tmux 会话。",
+    "The new Agent exited before it could be opened.": "新智能体在打开前已退出。"
   }
 }

@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -28,6 +29,15 @@ const ttl = 20_000;
 const sidebarStates = ['blocked', 'done', 'working', 'idle'];
 const promptStates = ['idle', 'done', 'working'];
 const closeStates = ['idle', 'done'];
+
+function newSessionName(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || [...name].length > 64 || /^-|[.:;\p{Cc}\p{Zl}\p{Zp}]|#[{\[]/u.test(name)
+      || name === webSession || name.startsWith('__workbench_manager_')) {
+    throw new Failure(400, 'Enter a tmux Session name of 1–64 characters, without dots, colons, semicolons, or tmux formats.');
+  }
+  return name;
+}
 
 function closableAgent(agent) {
   return !agent.exited && !agent.stale && Boolean(agent.process)
@@ -225,7 +235,7 @@ export class LocalNode {
     const catalog = {
       agents, sessions, terminals, pinnedAgents,
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
-      imagePrompts: true,
+      imagePrompts: true, agentSessionCreation: true,
     };
     if (sidebar) {
       const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool } = sidebar;
@@ -320,22 +330,63 @@ export class LocalNode {
     return {};
   }
 
-  async launch({ session, pane }) {
+  async launch({ session, pane, newSession }) {
+    if (newSession !== undefined) {
+      if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
+      return this.launchInNewSession(newSessionName(newSession));
+    }
     const catalog = await this.catalog(true);
     if (!catalog.sidebar?.launchTool) throw new Failure(503, 'No Agent launcher is available on this machine.');
     const target = catalog.sessions.find((item) => item.id === session && item.pane?.key === pane);
     if (!target) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
+    return this.launchFrom(live);
+  }
+
+  async launchInNewSession(name) {
+    let id;
+    try {
+      id = (await this.tmux(['new-session', '-d', '-s', name, '-n', 'Launch',
+        '-c', homedir(), '-P', '-F', '#{pane_id}', 'exec sleep 45'])).trim();
+    } catch (error) {
+      if (/^duplicate session:/m.test(error.stderr || '')) {
+        throw new Failure(409, 'A tmux Session with that name already exists.');
+      }
+      throw new Failure(502, 'Could not create the tmux Session.');
+    }
+    if (!/^%\d+$/.test(id)) throw new Failure(502, 'tmux did not return a Pane ID.');
+    const anchor = (await this.panes()).find(({ pane }) => pane === id);
+    if (!anchor) throw new Failure(502, 'The new Pane exited before it could be opened.');
+    try {
+      const result = await this.launchFrom(await this.verify(anchor));
+      if (!result.pane && !(await this.panes()).some(({ pane, session }) => pane !== id && session === anchor.session)) {
+        throw new Failure(502, 'The new Agent exited before it could be opened.');
+      }
+      return result;
+    } finally {
+      // Removing only the launch pane preserves other windows created in the meantime.
+      await this.verify(anchor).then(() => this.tmux(['kill-pane', '-t', id])).catch(() => {});
+      this.recentSnapshot = null;
+    }
+  }
+
+  async launchFrom(live) {
     let result;
     try {
       result = JSON.parse(await this.coreCommand(['web-launch-agent', '--pane', live.pane, '--session', live.session]));
-    } catch {
+    } catch (error) {
+      const reason = (error.stderr || '').trim().replace(/^tmux-agent-workbench: /, '');
+      if (reason === 'no available Agent launcher') throw new Failure(503, 'No Agent launcher is available on this machine.');
+      if (reason === 'pane disappeared' || reason === 'target session changed') {
+        throw new Failure(409, 'The target changed. Refresh the list and try again.');
+      }
       throw new Failure(502, 'Could not start the Agent. Check the machine before trying again.');
+    } finally {
+      this.recentSnapshot = null;
     }
-    this.recentSnapshot = null;
     if (!/^%\d+$/.test(result.pane || '')) return { pane: null };
-    const created = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && item.session === session);
+    const created = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && item.session === live.session);
     if (!created || created.key.split('.').slice(0, 2).join('.') !== live.key.split('.').slice(0, 2).join('.')) {
       return { pane: null };
     }
