@@ -713,10 +713,15 @@ function paintCollection() {
   paintStateFilters();
   const groups = byId('groups');
   const focusKey = document.activeElement?.dataset.record;
+  const pinnedScroll = new Map();
+  for (const rack of groups.querySelectorAll('.pinned-records')) {
+    if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
+  }
   groups.replaceChildren();
 
   for (const machine of scopedMachines()) {
     const group = make('section', 'group');
+    const header = make('div', 'group-header');
     const { rows, pinned } = records(machine);
     const heading = make('h3');
     const count = machine.state === 'online' && machine.snapshotAvailable
@@ -754,13 +759,15 @@ function paintCollection() {
       create.append(glyph('plus'));
       heading.append(create);
     }
-    group.append(heading);
+    header.append(heading);
     const pinnedIds = new Set(pinned.map((item) => route === 'sessions' ? item.id : item.pane?.window));
-    if (pinned.length) {
-      const rack = make('div', 'pinned-records');
+    const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
+    if (rack) {
+      rack.dataset.pinnedFor = route + '/' + machine.id;
       rack.append(make('h4', 'subheading', t('pinned')), ...pinned.map((item) => recordRow(item, machine, true, focusKey, false)));
-      group.append(rack);
+      header.append(rack);
     }
+    group.append(header);
     if (!rows.length && !pinned.length) {
       const message = machine.state === 'pending' ? 'waitingForPairing' : machine.state === 'offline' ? 'nodeReconnect'
         : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions' ? 'noSessions'
@@ -773,6 +780,7 @@ function paintCollection() {
       if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }
     groups.append(group);
+    if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
   if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
 }
