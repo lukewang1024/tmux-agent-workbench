@@ -119,6 +119,8 @@
     "endBrowserSession": "结束当前浏览器会话",
     "signInTitle": "登录工作台",
     "signInDescription": "用设备的屏幕锁验证身份。",
+    "browserPasskeyHelp": "要使用 Apple 密码，请在安装 Workbench 所用的浏览器配置中，用普通标签页打开 {address} 并登录，然后切回应用。",
+    "signInOptions": "登录方式",
     "usePasskey": "使用通行密钥",
     "firstDevice": "首次绑定设备",
     "close": "关闭弹窗",

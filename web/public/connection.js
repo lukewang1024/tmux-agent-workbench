@@ -1,9 +1,10 @@
-export function monitorGateway(report) {
+export function monitorGateway(report, authGeneration) {
   let checking = false;
 
   async function check() {
     if (checking) return;
     checking = true;
+    const generation = authGeneration();
     let session = null;
     try {
       const response = await fetch('/api/session', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
@@ -14,11 +15,12 @@ export function monitorGateway(report) {
     } catch {
       // The Web app can outlive its SSH tunnel or gateway.
     } finally { checking = false; }
-    report(session);
+    if (generation === authGeneration()) report(session);
   }
 
   function checkVisible() { if (!document.hidden) check(); }
   window.addEventListener('online', check);
+  window.addEventListener('focus', checkVisible);
   window.addEventListener('offline', () => { report(null); check(); });
   document.addEventListener('visibilitychange', checkVisible);
   setInterval(checkVisible, 3000);

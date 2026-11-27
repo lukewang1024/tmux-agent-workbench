@@ -37,6 +37,9 @@ const fileMarkdown = window.markdownit(markdownOptions);
 fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.test(href) && Boolean(workspaceLink(href)));
 let linkMode = linkPreference();
 const passkeys = window.SimpleWebAuthnBrowser;
+const macChromiumApp = window.matchMedia('(display-mode: standalone)').matches
+  && /^mac/i.test(navigator.userAgentData?.platform || navigator.platform)
+  && /\b(?:Chrome|Edg)\//.test(navigator.userAgent);
 const loopback = location.protocol === 'http:' && location.hostname === 'localhost';
 const connectionError = t(loopback ? 'sshTunnelUnavailable' : 'gatewayUnavailable');
 const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working'), done: t('done'), unknown: t('unknownStatus') };
@@ -202,6 +205,10 @@ function connectionChanged(session) {
     checkedSession = true;
     if (session.authenticated) signedOn();
     if (enrollment) registerSheet();
+  } else if (macChromiumApp && session.authenticated && !signedIn) {
+    signedOn();
+  } else if (macChromiumApp && session.authenticated && reauthRequired) {
+    resumeAfterSignIn();
   } else if (restored && signedIn && !reauthRequired) {
     invalidateComposerFocus();
     refresh(true).then(() => {
@@ -2069,9 +2076,11 @@ function registerSheet() {
 }
 
 function signedOn() {
+  if (signedIn) return;
   chatState.restore(t('sendUnconfirmed'));
   authGeneration++;
   signedIn = true;
+  status('login-error');
   route = 'agents';
   overview = '';
   scope = 'all';
@@ -2120,6 +2129,7 @@ function signedOut() {
 
 function requirePasskey() {
   if (!signedIn || reauthRequired) return;
+  authGeneration++;
   reauthRequired = true;
   showPasskeyNotice();
   if (route === 'agents' && supportsChat()) paintComposer();
@@ -2127,7 +2137,31 @@ function requirePasskey() {
 
 function showPasskeyNotice(title = t('passkeyRequired'), busy = false) {
   notifications.publish({ key: 'passkey', title, icon: 'key', required: true, busy,
-    actionLabel: t('continueWithPasskey'), action: reauthenticate });
+    actionLabel: t(macChromiumApp ? 'signInOptions' : 'continueWithPasskey'),
+    action: macChromiumApp ? showBrowserPasskeyHelp : reauthenticate });
+}
+
+function browserPasskeyInstructions() {
+  return t('browserPasskeyHelp', { address: location.origin });
+}
+
+function showBrowserPasskeyHelp() {
+  const instructions = make('p', 'sheet-copy', browserPasskeyInstructions());
+  instructions.dataset.browserPasskeyHelp = '';
+  sheet(t('signInTitle'), instructions, button(t('usePasskey'), 'primary', () => {
+    closeSheet();
+    reauthenticate();
+  }));
+}
+
+function resumeAfterSignIn() {
+  authGeneration++;
+  reauthRequired = false;
+  notifications.remove('passkey');
+  if (overlay.open && byId('sheet-body').querySelector('[data-browser-passkey-help]')) closeSheet();
+  if (route === 'agents' && supportsChat()) paintComposer();
+  terminalView.resume();
+  refresh(true);
 }
 
 async function reauthenticate() {
@@ -2136,12 +2170,7 @@ async function reauthenticate() {
   try {
     await authenticate();
     if (!signedIn || authGeneration !== generation) return;
-    authGeneration++;
-    reauthRequired = false;
-    notifications.remove('passkey');
-    if (route === 'agents' && supportsChat()) paintComposer();
-    terminalView.resume();
-    refresh(true);
+    resumeAfterSignIn();
   } catch (error) {
     if (signedIn && authGeneration === generation) showPasskeyNotice(error.message);
   }
@@ -2272,6 +2301,7 @@ byId('mine-preferences').addEventListener('click', () => openMine('settings'));
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
 byId('add-key').addEventListener('click', registerSheet);
 byId('invite-device').addEventListener('click', inviteDevice);
+if (macChromiumApp) status('browser-passkey-help', browserPasskeyInstructions());
 byId('passkey').addEventListener('click', async (event) => {
   event.currentTarget.disabled = true;
   status('login-error');
@@ -2400,7 +2430,7 @@ function watchAppUpdates() {
 }
 
 watchAppUpdates();
-const checkConnection = monitorGateway(connectionChanged);
+const checkConnection = monitorGateway(connectionChanged, () => authGeneration);
 setInterval(() => {
   if (document.hidden) return;
   refresh();
