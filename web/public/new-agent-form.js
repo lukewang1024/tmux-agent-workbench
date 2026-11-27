@@ -3,10 +3,14 @@ import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 const createSession = 'new-session';
 const canCreateSession = (node) => node?.agentSessionCreation && (node.sidebar?.launchTool || !node.snapshotAvailable);
 
+export function canLaunchAgent(node) {
+  return node.state === 'online' && Boolean(canCreateSession(node)
+    || (node.sidebar?.launchTool && node.sessions?.some(({ pane }) => pane)));
+}
+
 export function newAgentForm({ t, machines, preferred, active, setPicker, toolName, launch }) {
   const online = machines.filter(({ state }) => state === 'online');
-  const eligible = online.find((node) => canCreateSession(node) || (node.sidebar?.launchTool
-    && node.sessions?.some((entry) => entry.pane)));
+  const eligible = online.find(canLaunchAgent);
   const initialMachine = online.some(({ id }) => id === preferred) ? preferred : eligible?.id;
   const form = make('form', 'workspace-form');
   const machine = make('button', 'picker-button');

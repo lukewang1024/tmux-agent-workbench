@@ -9,7 +9,7 @@ import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActivity } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
-import { newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
+import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { bindFollowBottom, bindScrollEdges } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
@@ -703,7 +703,7 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
 
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
-  byId('new-agent').disabled = !machines.some((machine) => machine.sidebar?.launchTool && machine.sessions?.some((session) => session.pane));
+  byId('new-agent').disabled = !machines.some(canLaunchAgent);
   paintStateFilters();
   const groups = byId('groups');
   const focusKey = document.activeElement?.dataset.record;
