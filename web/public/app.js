@@ -661,7 +661,7 @@ function closeChoice(title, machine, payload, allowed, exited = false) {
 
 function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
-  const title = item.worker?.name || item.title;
+  const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
   if (machine.sidebar && item.pane && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
@@ -706,7 +706,7 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   row.dataset.record = recordKey(item);
   if (row.dataset.record === activeKey && (opened || !mobile.matches)) row.setAttribute('aria-current', 'true');
   const copy = make('span', 'record-copy');
-  const title = item.worker ? item.worker.name : item.title;
+  const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const subtype = session ? [t('agentCount', { count: item.agentCount }), item.branch].filter(Boolean).join(' · ')
     : [item.expert ? t('directionExpert') : item.worker?.direction ? t('subagent') : item.worker?.title || kindNames[item.kind],
       !item.expert && machine.sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');

@@ -8,7 +8,7 @@ function searchIndex(machines) {
   const entries = new Map();
   for (const machine of machines) {
     const workerNames = new Map((machine.sidebar?.agentRows || [])
-      .filter(({ worker }) => worker?.name).map(({ id, worker }) => [id, worker.name]));
+      .filter(({ worker }) => worker?.name).map(({ id, worker }) => [id, worker.direction ? worker.title : worker.name]));
     for (const [route, records] of [
       ['agents', [...(machine.pinnedAgents || []), ...(machine.agents || [])]],
       ['sessions', machine.sessions || []],
