@@ -154,15 +154,19 @@ export function codexSettings(screen, cursorY, models) {
   const normalized = (value) => value.trim().toLowerCase().replace(/[\s-]+/g, '-');
   // The status line below the composer reflects the current session setting.
   for (const line of lines.slice(cursorY + 1).reverse()) {
-    for (const segment of line.split(/\s+[·•]\s+/)) {
-      const label = normalized(segment.replace(/\s+(?:⚡.*|ultrafast|fast)$/iu, ''));
+    const segments = line.split(/\s+[·•]\s+/).map((segment) => segment.trim());
+    const separateSpeed = segments.find((segment) => /^(?:Standard|Fast|Ultrafast|Flex)$/.test(segment))?.toLowerCase();
+    for (const segment of segments) {
+      const suffix = /\s+(?:(?:⚡\uFE0F?\s*)?(standard|ultrafast|fast|flex)|⚡\uFE0F?)$/iu.exec(segment);
+      const label = normalized(suffix ? segment.slice(0, suffix.index) : segment);
+      const speed = suffix ? suffix[1]?.toLowerCase() || 'fast' : separateSpeed;
       for (const model of models) {
         for (const name of [model.id, model.label]) {
           const prefix = normalized(name);
-          if (label === prefix) return { model: model.id, effort: null };
+          if (label === prefix) return { model: model.id, effort: null, speed };
           if (label.startsWith(prefix + '-')) {
             const effort = label.slice(prefix.length + 1);
-            if (effort === 'default' || effortId.test(effort)) return { model: model.id, effort };
+            if (effort === 'default' || effortId.test(effort)) return { model: model.id, effort, speed: speed || 'standard' };
           }
         }
       }
@@ -174,6 +178,10 @@ export function codexSettings(screen, cursorY, models) {
 export function codexRuntimeSettings(settings) {
   const model = typeof settings.model === 'string' && modelId.test(settings.model) ? settings.model : null;
   const effort = settings.reasoning_effort ?? settings.effort;
+  const tier = settings.service_tier;
+  const speed = tier === 'priority' ? 'fast'
+    : tier === null || tier === 'default' ? 'standard'
+      : ['standard', 'fast', 'ultrafast', 'flex'].includes(tier) ? tier : undefined;
   const policy = settings.approval_policy;
   const profile = settings.active_permission_profile?.id;
   const id = typeof profile === 'string' && profileId.test(profile) ? profile : null;
@@ -190,7 +198,8 @@ export function codexRuntimeSettings(settings) {
   else if (id && id !== ':workspace') mode = 'custom';
   else if (policy === 'never') mode = 'noApprovals';
   else if (policy) mode = 'askForApproval';
-  return { model, effort: effortId.test(effort) ? effort : null, permission: mode ? { mode, id } : null };
+  return { model, effort: effortId.test(effort) ? effort : null, permission: mode ? { mode, id } : null,
+    ...(speed && { speed }) };
 }
 
 export async function codexLaunchPermission(pid) {

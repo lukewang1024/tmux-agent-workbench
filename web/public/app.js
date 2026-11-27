@@ -1,4 +1,4 @@
-import { actionMenuAnchor, mountActionMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
+import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, normalizeHistoryMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
@@ -25,8 +25,9 @@ const percentage = new Intl.NumberFormat(language, { style: 'percent' });
 const byId = (id) => document.getElementById(id);
 const app = byId('app');
 const overlay = byId('overlay');
-const actionMenu = mountActionMenu(overlay);
 const pickerDialog = byId('picker-dialog');
+const mainSheet = mountSheet(overlay);
+const pickerSheet = mountSheet(pickerDialog);
 const connectionOverlay = byId('connection-overlay');
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
@@ -86,6 +87,7 @@ let chatStatusRead = null;
 const suggestionCache = new Map();
 let suggestionIndex = 0;
 let suggestionItems = [];
+let suggestionPreview;
 let composingPrompt = false;
 let transcript = null;
 let submitting = false;
@@ -113,7 +115,9 @@ const stateFilters = mountStateFilters(byId('state-filter-slot'), {
     refresh(true);
   },
 });
-const updateRunningTools = mountRunningTools(byId('running-tools'), { t, sheet });
+const updateRunningTools = mountRunningTools(byId('running-tools'), {
+  t, show: (trigger, title, ...contents) => anchoredSheet(trigger, title, ...contents),
+});
 const toolDetails = mountToolDetails(byId('tool-detail'), {
   t, readResult: (context, tool) => api(pathWith('/api/history-tool-result', {
     ...context, call: tool.id, result: tool.resultOffset,
@@ -131,7 +135,7 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onError: toast,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
-  canEdit: () => route === 'agents' && !disconnected && !overlay.open && !pickerDialog.open,
+  canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen,
   isComposing: () => composingPrompt,
   dialogs: [overlay, pickerDialog],
 });
@@ -196,6 +200,8 @@ function setDisconnected(value) {
     notifications.hide();
     stateFilters.close();
     linkPanel.closeTabPicker();
+    if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
+    if (mainSheet.isOpen && !overlay.open) mainSheet.close();
     placeConnectionOverlay();
     hideSuggestions();
   }
@@ -228,23 +234,28 @@ function pathWith(path, query) {
   return path + '?' + new URLSearchParams(query);
 }
 
-function sheet(title, ...contents) {
-  actionMenu.reset();
-  delete overlay.dataset.position;
+function showSheet(title, contents, options) {
+  pickerSheet.close();
   byId('sheet-title').textContent = title;
   byId('sheet-body').replaceChildren(...contents);
-  if (!overlay.open) overlay.showModal();
-  byId('close').focus();
+  mainSheet.open(options);
 }
 
-function actionSheet(title, actions, anchor, trigger, options) {
-  sheet(title, ...actions);
-  actionMenu.open(anchor, trigger, options);
+function sheet(title, ...contents) {
+  showSheet(title, contents);
+}
+
+function anchoredSheet(trigger, title, ...contents) {
+  showSheet(title, contents, { anchor: mobile.matches ? null : trigger, trigger });
+}
+
+function actionSheet(title, actions, anchor, trigger, { drawer, position } = {}) {
+  showSheet(title, actions, { anchor, trigger, drawer, position, menu: true });
 }
 
 function closeSheet() {
-  if (pickerDialog.open) pickerDialog.close();
-  if (overlay.open) overlay.close();
+  pickerSheet.close();
+  mainSheet.close();
 }
 
 function isWorkspace() { return route === 'agents' || route === 'sessions'; }
@@ -506,7 +517,7 @@ function onHold(row, activate, mouseMenu, setPressed) {
     start = null;
   };
   const run = (event) => {
-    if (held || !row.isConnected || overlay.open || activate(event) === false) return;
+    if (held || !row.isConnected || mainSheet.isOpen || activate(event) === false) return;
     held = true;
     suppressHoldClick = true;
   };
@@ -524,7 +535,7 @@ function onHold(row, activate, mouseMenu, setPressed) {
   for (const event of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(event, stop);
   row.addEventListener('contextmenu', (event) => {
     if (!start && !held) {
-      if (event.pointerType !== 'touch' && !overlay.open) mouseMenu?.(event);
+      if (event.pointerType !== 'touch' && !mainSheet.isOpen) mouseMenu?.(event);
       return;
     }
     event.preventDefault();
@@ -588,8 +599,9 @@ function confirmClose(title, machine, payload) {
     }
   });
   form.append(cancel, submit);
-  sheet(label, make('p', 'sheet-target', title + ' · ' + machine),
-    make('p', 'sheet-copy', t(agent ? 'confirmAgentClose' : 'confirmPaneClose')), form);
+  const target = make('p', 'sheet-target', title + ' · ' + machine);
+  const copy = make('p', 'sheet-copy', t(agent ? 'confirmAgentClose' : 'confirmPaneClose'));
+  showSheet(label, [target, copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
   cancel.focus();
 }
 
@@ -713,6 +725,7 @@ function paintCollection() {
   paintStateFilters();
   const groups = byId('groups');
   const focusKey = document.activeElement?.dataset.record;
+  const focusedSort = document.activeElement?.dataset.sortMachine;
   const pinnedScroll = new Map();
   for (const rack of groups.querySelectorAll('.pinned-records')) {
     if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
@@ -728,30 +741,31 @@ function paintCollection() {
       ? t(route === 'agents' ? 'agentCount' : 'sessionCount', {
         count: (route === 'agents' ? machine.agents : machine.sessions)?.length || 0,
       }) : nodeStates[machine.state];
-    heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), make('span', 'group-name', machine.name), make('span', 'count', count));
+    const name = make('span', 'group-name', machine.name);
+    name.title = machine.name;
+    heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', count));
     if (machine.sidebar) {
-      const sort = make('button', 'picker-button sort-picker');
-      const label = t('sortOrder', { machine: machine.name });
-      const options = [
-        { value: 'grouped', label: t(route === 'agents' ? 'groupBySession' : 'sortByName') },
-        { value: 'prioritized', label: t('prioritized') },
-      ];
-      const updateSort = async (value) => {
-        sort.disabled = true;
+      const prioritized = machine.sidebar.sort === 'prioritized';
+      const sort = button('', 'row-action group-sort', async () => {
+        if (sort.getAttribute('aria-disabled') === 'true') return;
+        sort.setAttribute('aria-disabled', 'true');
         try {
-          await api('/api/sidebar-sort', 'POST', { node: machine.id, sort: value });
+          await api('/api/sidebar-sort', 'POST', { node: machine.id, sort: prioritized ? 'grouped' : 'prioritized' });
           await refresh(true);
-        } catch (error) {
-          setPicker(sort, label, options, machine.sidebar.sort, updateSort);
-          toast(error.message);
-        }
-        finally { sort.disabled = false; }
-      };
-      setPicker(sort, label, options, machine.sidebar.sort, updateSort);
+        } catch (error) { toast(error.message); }
+        finally { sort.removeAttribute('aria-disabled'); }
+      });
+      const label = t('sortOrder', { machine: machine.name });
+      sort.dataset.sortMachine = machine.id;
+      sort.title = label + ' · ' + t(prioritized ? 'prioritized' : route === 'agents' ? 'groupBySession' : 'sortByName');
+      sort.setAttribute('aria-label', label + ' · ' + t('prioritized'));
+      sort.setAttribute('aria-pressed', String(prioritized));
+      sort.append(glyph(prioritized ? 'priority-sort' : 'grouped-sort'));
+      if (focusedSort === machine.id) restoreFocusOnFrame(sort);
       heading.append(sort);
     }
     if (route === 'agents') {
-      const create = button('', 'row-action group-new-agent', () => newAgentSheet(machine.id));
+      const create = button('', 'row-action group-new-agent', () => newAgentSheet(create, machine.id));
       create.disabled = !canLaunchAgent(machine);
       create.title = t('newAgentOnMachine', { machine: machine.name });
       create.setAttribute('aria-label', create.title);
@@ -989,12 +1003,12 @@ function paintComposer() {
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(active.state, { id: active.node }));
   composerLabel.toggleAttribute('data-working', working);
-  if (overlay.open && modelEditor?.form.isConnected) modelEditor.update();
+  if (mainSheet.isOpen && modelEditor?.form.isConnected) modelEditor.update();
   resizeComposer();
 }
 
-function modelStatusLabel({ model, label, effort }) {
-  return [label || model, effort && t('effort_' + effort)].filter(Boolean).join(' · ');
+function modelStatusLabel({ model, label, effort, speed }) {
+  return [label || model, effort && t('effort_' + effort), speed && t('speed_' + speed)].filter(Boolean).join(' · ');
 }
 
 function refreshChatStatus(force = false) {
@@ -1055,10 +1069,10 @@ async function showChatSettings() {
   const { node, id: agent, thread, pane: { key: pane } } = active;
   const target = { node, agent, pane, thread };
   const wait = make('p', 'sheet-note', t('loadingModelOptions'));
-  sheet(t('modelAndThinking'), wait);
+  anchoredSheet(control, t('modelAndThinking'), wait);
   try {
     const status = await api(pathWith('/api/chat-settings', { node, agent, pane, ...(thread ? { thread } : {}) }));
-    if (!overlay.open || !wait.isConnected || key !== conversationKey()) return;
+    if (!mainSheet.isOpen || !wait.isConnected || key !== conversationKey()) return;
     const { models, model, effort } = status;
     chatState.observeSettings(key, status);
     paintComposer();
@@ -1150,6 +1164,9 @@ function suggestionToken() {
   if (composingPrompt || reauthRequired || disconnected || route !== 'agents' || !active?.chat
       || chatInput.selectionStart !== chatInput.selectionEnd) return null;
   const end = chatInput.selectionStart;
+  if (suggestionPreview?.value === chatInput.value && suggestionPreview.end === end) {
+    return { ...suggestionPreview.token, end };
+  }
   const before = chatInput.value.slice(0, end);
   const command = /^\/([a-z0-9-]*)$/i.exec(before);
   const skill = /(?:^|\s)\$([a-z][a-z0-9._:/-]*)?$/i.exec(before);
@@ -1163,17 +1180,22 @@ function hideSuggestions() {
   chatInput.removeAttribute('aria-activedescendant');
   suggestionItems = [];
   suggestionIndex = 0;
+  suggestionPreview = undefined;
 }
 
-function chooseSuggestion(item) {
+function chooseSuggestion(item, preview = false) {
   const token = suggestionToken();
   if (!token) return;
   const prefix = token.kind === 'commands' ? '/' : '$';
+  const previous = suggestionPreview?.value === chatInput.value && suggestionPreview.end === token.end
+    ? suggestionPreview : { token, original: chatInput.value.slice(token.start, token.end) };
   chatInput.setRangeText(prefix + item.name + ' ', token.start, token.end, 'end');
   chatState.saveDraft(conversationKey(), chatInput.value);
-  hideSuggestions();
+  if (preview) {
+    suggestionPreview = { ...previous, value: chatInput.value, end: chatInput.selectionStart };
+  } else hideSuggestions();
   paintComposer();
-  chatInput.focus({ preventScroll: true });
+  if (!preview) chatInput.focus({ preventScroll: true });
 }
 
 function updateSuggestions() {
@@ -1252,7 +1274,7 @@ async function runSlash(text) {
     byId('command-result-text').textContent = output || t(queued ? 'commandQueued' : 'commandSent');
     byId('command-result').hidden = false;
     refresh(true);
-    if (/^\/(?:model|reasoning|permissions)\b/i.test(command)) refreshChatStatus(true);
+    if (/^\/(?:model|reasoning|permissions|fast)\b/i.test(command)) refreshChatStatus(true);
   } catch (error) { if (signedIn && conversationKey() === key) toast(error.message); }
   finally {
     submitting = false;
@@ -1281,14 +1303,15 @@ function activePermissionLabel({ id, mode }) {
 }
 
 async function showPermissionSettings() {
-  if (!active?.chat || byId('chat-permission').disabled) return;
+  const control = byId('chat-permission');
+  if (!active?.chat || control.disabled) return;
   const key = conversationKey();
   const target = chatTarget();
   const loading = make('p', 'sheet-note', t('loadingPermissions'));
-  sheet(t('permission'), loading);
+  anchoredSheet(control, t('permission'), loading);
   try {
     const { profiles } = await api(pathWith('/api/chat-capabilities', chatQuery(target, 'permissions')));
-    if (!overlay.open || !loading.isConnected || conversationKey() !== key) return;
+    if (!mainSheet.isOpen || !loading.isConnected || conversationKey() !== key) return;
     const options = profiles.map(({ id }) => ({ value: id, label: permissionProfileLabel(id) }));
     if (!options.length) { loading.textContent = t('noPermissions'); return; }
     const form = make('form', 'workspace-form');
@@ -1793,7 +1816,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
     trigger.replaceChildren(make('span', 'picker-value', selected?.label || label), glyph('down'));
   }
   trigger.onclick = () => {
-    if (pickerDialog.open) return;
+    if (pickerSheet.isOpen) return;
     byId('picker-title').textContent = label;
     const list = byId('picker-options');
     list.replaceChildren();
@@ -1802,7 +1825,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
       if (option.group && option.group !== group) list.append(make('h3', 'subheading', option.group));
       group = option.group;
       const row = choice(option.label, '', () => {
-        pickerDialog.close();
+        pickerSheet.close();
         if (option.value === trigger.value) return;
         setPicker(trigger, label, options, option.value, update, { selectFirst });
         update?.(option.value);
@@ -1810,8 +1833,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
       row.setAttribute('aria-current', String(option.value === trigger.value));
       list.append(row);
     }
-    pickerDialog.showModal();
-    (list.querySelector('[aria-current="true"]') || list.firstElementChild)?.focus();
+    pickerSheet.open({ anchor: mobile.matches ? null : trigger, trigger, menu: true });
   };
 }
 
@@ -1823,13 +1845,13 @@ function switchModule() {
     if (name === route) row.append(glyph('next'));
     return row;
   });
-  sheet(t('mainNavigation'), ...rows);
-  overlay.dataset.position = 'start';
+  const trigger = byId('modules');
+  actionSheet(t('mainNavigation'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
 
 function switchMachine() {
   const all = { id: 'all', name: t('allMachines') };
-  sheet(t('switchMachine'), ...[all, ...machines].map((item) => {
+  const rows = [all, ...machines].map((item) => {
     const row = choice(item.name, nodeStates[item.state] || t('machineCount', { count: machines.length }), () => {
       scope = item.id;
       opened = false;
@@ -1841,16 +1863,17 @@ function switchMachine() {
     row.setAttribute('aria-current', String(scope === item.id));
     if (item.state) row.prepend(make('span', item.state === 'online' ? 'dot' : 'dot off'));
     return row;
-  }));
+  });
   overlay.style.setProperty('--menu-end', Math.max(8, innerWidth - byId('home-bar').getBoundingClientRect().right + 8) + 'px');
-  overlay.dataset.position = 'end';
+  const trigger = byId('machine');
+  actionSheet(t('switchMachine'), rows, mobile.matches ? null : trigger, trigger, { position: 'end' });
 }
 
-function newAgentSheet(preferred = scope === 'all' ? active?.node : scope) {
+function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope) {
   const form = newAgentForm({ t, machines, preferred, active, setPicker, toolName: (tool) => kindNames[tool] || tool,
     async launch(node, target) {
       const result = await api('/api/agents', 'POST', { node: node.id, ...target });
-      if (overlay.open && form.isConnected) closeSheet();
+      if (mainSheet.isOpen && form.isConnected) closeSheet();
       if (route === 'agents' && scope === node.id) {
         opened = false;
         paintWorkspace();
@@ -1861,7 +1884,7 @@ function newAgentSheet(preferred = scope === 'all' ? active?.node : scope) {
       await refresh(true);
     },
   });
-  sheet(t('newAgent'), form);
+  anchoredSheet(trigger, t('newAgent'), form);
 }
 
 function shellSheet() {
@@ -1893,7 +1916,7 @@ function shellSheet() {
     } catch (error) { summary.textContent = error.message; }
     finally { submit.disabled = false; }
   });
-  sheet(t('newTerminal'), form);
+  anchoredSheet(byId('new-shell'), t('newTerminal'), form);
 }
 
 function paintMachines() {
@@ -2180,7 +2203,7 @@ async function reauthenticate() {
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
-byId('new-agent').addEventListener('click', () => newAgentSheet());
+byId('new-agent').addEventListener('click', (event) => newAgentSheet(event.currentTarget));
 byId('new-shell').addEventListener('click', shellSheet);
 byId('chat-menu').addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
@@ -2189,17 +2212,7 @@ byId('chat-menu').addEventListener('click', (event) => {
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
 bindBackButton(byId('mine-back'), back);
-byId('picker-close').addEventListener('click', () => pickerDialog.close());
-pickerDialog.addEventListener('click', (event) => { if (event.target === pickerDialog) pickerDialog.close(); });
-pickerDialog.addEventListener('keydown', (event) => {
-  const options = [...pickerDialog.querySelectorAll('.sheet-row')];
-  const current = options.indexOf(document.activeElement);
-  const index = { ArrowUp: Math.max(0, current - 1), ArrowDown: Math.min(options.length - 1, current + 1),
-    Home: 0, End: options.length - 1 }[event.key];
-  if (!options[index]) return;
-  event.preventDefault();
-  options[index].focus();
-});
+byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('previous-message').addEventListener('click', () => jumpToUserMessage('previous'));
 byId('next-message').addEventListener('click', () => jumpToUserMessage('next'));
 byId('history').addEventListener('scroll', () => {
@@ -2213,7 +2226,7 @@ byId('exit-selection').addEventListener('click', () => {
 byId('copy-selection').addEventListener('click', () => copyMessages(selectedMessages()));
 byId('share-selection').addEventListener('click', shareMessages);
 function handleChatEscape(event) {
-  if (event.key !== 'Escape' || disconnected || route !== 'agents' || overlay.open || pickerDialog.open
+  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen
       || (!transcript?.selected && !linkPanel.isOpen)) return false;
   event.preventDefault();
   if (linkPanel.closeTabPicker()) return true;
@@ -2222,7 +2235,7 @@ function handleChatEscape(event) {
 }
 
 document.addEventListener('keydown', (event) => {
-  if (route !== 'agents' || overlay.open || pickerDialog.open) return;
+  if (route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen) return;
   if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
   if (handleChatEscape(event)) return;
   if (transcript?.selected && !event.repeat && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c'
@@ -2248,6 +2261,7 @@ byId('command-open-pane').addEventListener('click', () => {
   openRecord(record);
 });
 chatInput.addEventListener('input', () => {
+  suggestionPreview = undefined;
   chatState.saveDraft(conversationKey(), chatInput.value);
   if (route === 'agents' && supportsChat()) paintComposer();
   suggestionIndex = 0;
@@ -2282,6 +2296,13 @@ chatInput.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     event.preventDefault();
     event.stopPropagation();
+    if (suggestionPreview?.value === chatInput.value && suggestionPreview.end === chatInput.selectionStart
+        && chatInput.selectionStart === chatInput.selectionEnd) {
+      const { token, original, end } = suggestionPreview;
+      chatInput.setRangeText(original, token.start, end, 'end');
+      chatState.saveDraft(conversationKey(), chatInput.value);
+      paintComposer();
+    }
     hideSuggestions();
   } else if (suggestionItems.length && event.key === 'Tab' && !event.shiftKey) {
     event.preventDefault();
@@ -2290,8 +2311,13 @@ chatInput.addEventListener('keydown', (event) => {
     event.preventDefault();
     const step = event.key === 'ArrowUp' ? -1 : 1;
     suggestionIndex = (suggestionIndex + step + suggestionItems.length) % suggestionItems.length;
-    updateSuggestions();
-    byId('suggestion-' + suggestionIndex)?.scrollIntoView({ block: 'nearest' });
+    chooseSuggestion(suggestionItems[suggestionIndex], true);
+    const list = byId('chat-suggestions');
+    list.querySelector('[aria-selected="true"]')?.setAttribute('aria-selected', 'false');
+    const selected = byId('suggestion-' + suggestionIndex);
+    selected.setAttribute('aria-selected', 'true');
+    chatInput.setAttribute('aria-activedescendant', selected.id);
+    selected.scrollIntoView({ block: 'nearest' });
   }
 });
 chatInput.addEventListener('beforeinput', (event) => {
@@ -2301,7 +2327,6 @@ chatInput.addEventListener('beforeinput', (event) => {
   submitComposer();
 });
 byId('close').addEventListener('click', closeSheet);
-overlay.addEventListener('click', (event) => { if (event.target === overlay) closeSheet(); });
 document.addEventListener('pointerdown', () => { suppressHoldClick = false; }, true);
 document.addEventListener('click', (event) => {
   // The release can land on a dialog or a message moved by the selection UI.

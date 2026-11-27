@@ -10,13 +10,13 @@ export function runningToolActivity({ messages, runningTools, runningToolNames }
   return { count: runningTools, names };
 }
 
-export function mountRunningTools(trigger, { t, sheet }) {
+export function mountRunningTools(trigger, { t, show }) {
   const label = trigger.querySelector('span');
   const list = make('ul', 'running-tool-list');
   const note = make('p', 'sheet-note');
   let revision;
 
-  trigger.addEventListener('click', () => sheet(t('runningTools'), list, note));
+  trigger.addEventListener('click', () => show(trigger, t('runningTools'), list, note));
   return ({ count = 0, names = [] } = {}) => {
     const next = JSON.stringify([count, names]);
     if (revision === next) return;

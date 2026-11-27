@@ -43,6 +43,8 @@
     <symbol id="icon-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 6-3 7-3 9h18c0-2-3-3-3-9m-8 12a2 2 0 0 0 4 0"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></symbol>
+    <symbol id="icon-grouped-sort" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="5" rx="1"/><path d="M12 8.5V12m-7 3.5V12h14v3.5"/><rect x="2" y="15.5" width="6" height="5" rx="1"/><rect x="16" y="15.5" width="6" height="5" rx="1"/></symbol>
+    <symbol id="icon-priority-sort" viewBox="0 0 24 24"><path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9L12 3Z"/></symbol>
     <symbol id="icon-preview-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14 5v14"/></symbol>
     <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m8 0v4H6V6h4"/></symbol>
     <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -315,7 +317,7 @@
       </section>
     </dialog>
     <dialog class="overlay" id="picker-dialog" aria-labelledby="picker-title">
-      <section class="sheet scrollable">
+      <section class="sheet scrollable" tabindex="-1">
         <header class="sheet-head">
           <h2 id="picker-title"></h2>
           <button class="plain icon" type="button" id="picker-close" aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>

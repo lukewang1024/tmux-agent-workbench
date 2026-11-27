@@ -514,9 +514,10 @@ export class LocalNode {
     const footer = screen && codexSettings(screen.text, screen.cursor, models);
     const model = footer?.model || recorded?.model || null;
     const effort = footer?.effort ?? (model === recorded?.model ? recorded.effort : null);
+    const speed = footer?.speed ?? (model === recorded?.model ? recorded?.speed : null);
     const label = models.find((candidate) => candidate.id === model)?.label || model;
     const permission = recorded?.permission || await codexLaunchPermission(this.agentProcesses.get(entry)?.pid);
-    return { model, effort, label, permission, ...(summary ? {} : { models }) };
+    return { model, effort, label, speed, permission, ...(summary ? {} : { models }) };
   }
 
   async changeSettings({ agent, thread, pane, model, effort }) {

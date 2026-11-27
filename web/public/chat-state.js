@@ -120,8 +120,8 @@ export class ChatState {
 
   observeModel(key, model) { this.#models.set(key, model); }
 
-  observeSettings(key, { model, effort, label, models, permission }) {
-    if (model) this.observeModel(key, { model, effort, label: label || models?.find((item) => item.id === model)?.label || model });
+  observeSettings(key, { model, effort, label, speed, models, permission }) {
+    if (model) this.observeModel(key, { model, effort, speed, label: label || models?.find((item) => item.id === model)?.label || model });
     if (permission?.mode) this.#permissions.set(key, permission);
   }
 
@@ -138,7 +138,8 @@ export class ChatState {
   applySettings(key, { model, effort, label, permission }) {
     const pending = { ...this.#pendingSettings.get(key) };
     if (model) {
-      this.observeModel(key, { model, effort, label });
+      const current = this.#models.get(key);
+      this.observeModel(key, { model, effort, label, speed: current?.model === model ? current.speed : undefined });
       delete pending.model;
       delete pending.effort;
       delete pending.label;

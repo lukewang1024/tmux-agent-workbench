@@ -75,11 +75,15 @@ test('Codex settings read the live footer and distinguish the placeholder from t
   const footer = '  GPT-6.1 Terra max · fixture';
   const placeholder = '\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m';
   const screen = ['  GPT-6.2-Sol high · earlier command', placeholder, footer].join('\n');
-  assert.deepEqual(codexSettings(screen, 1, models), { model: 'gpt-6.1-terra', effort: 'max' });
+  assert.deepEqual(codexSettings(screen, 1, models), { model: 'gpt-6.1-terra', effort: 'max', speed: 'standard' });
   assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol default · fixture', 0, models),
-    { model: 'gpt-6.2-sol', effort: 'default' });
+    { model: 'gpt-6.2-sol', effort: 'default', speed: 'standard' });
   assert.deepEqual(codexSettings(placeholder + '\n  repo · GPT-6.2-Sol high · fixture', 0, models),
-    { model: 'gpt-6.2-sol', effort: 'high' });
+    { model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' });
+  assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol xhigh fast · fixture', 0, models),
+    { model: 'gpt-6.2-sol', effort: 'xhigh', speed: 'fast' });
+  assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol · Ultrafast', 0, models),
+    { model: 'gpt-6.2-sol', effort: null, speed: 'ultrafast' });
   assert.equal(codexComposer(screen, 1), '');
   assert.equal(codexComposer('› Ask Codex to do anything\n' + footer, 0), 'Ask Codex to do anything');
   assert.equal(codexComposer('› A native draft\n  continued\n' + footer, 1), 'A native draft continued');
@@ -106,7 +110,7 @@ test('current Codex settings follow authenticated thread events without projecti
     { model: 'gpt-6.2-sol', effort: 'medium', permission: { mode: 'yolo', id: null } });
   rows.push({
     type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: id,
-      thread_settings: { model: 'gpt-6.2-astra', reasoning_effort: 'high', approval_policy: 'on-request',
+      thread_settings: { model: 'gpt-6.2-astra', reasoning_effort: 'high', approval_policy: 'on-request', service_tier: 'priority',
         approvals_reviewer: 'auto_review', active_permission_profile: { id: ':workspace' },
         collaboration_mode: { settings: { developer_instructions: 'Fixture instructions' } },
         cwd: '/workspace/example', runtime_workspace_roots: ['/workspace/example'] },
@@ -114,7 +118,7 @@ test('current Codex settings follow authenticated thread events without projecti
   });
   await write();
   assert.deepEqual(await history.latestSettings(id),
-    { model: 'gpt-6.2-astra', effort: 'high', permission: { mode: 'approveForMe', id: ':workspace' } });
+    { model: 'gpt-6.2-astra', effort: 'high', speed: 'fast', permission: { mode: 'approveForMe', id: ':workspace' } });
 });
 
 test('node invites are scoped to one identity, single-use, and revocable', async (t) => {
