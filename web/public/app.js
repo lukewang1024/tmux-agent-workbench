@@ -12,10 +12,12 @@ import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActi
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
+import { mountProfile } from './profile-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
+import { mountWorkspaceSearch } from './workspace-search.js?v=WORKBENCH_CACHE_VERSION';
 
 const { language, messages } = WORKBENCH_LOCALE;
 const autoSizeComposer = CSS.supports('field-sizing', 'content');
@@ -26,6 +28,7 @@ const byId = (id) => document.getElementById(id);
 const app = byId('app');
 const overlay = byId('overlay');
 const pickerDialog = byId('picker-dialog');
+const profileDialog = byId('profile-dialog');
 const mainSheet = mountSheet(overlay);
 const pickerSheet = mountSheet(pickerDialog);
 const connectionOverlay = byId('connection-overlay');
@@ -53,7 +56,7 @@ const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working
 const nodeStates = { pending: t('pending'), offline: t('offline'), online: t('online') };
 const kindNames = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', trae: 'Trae', traex: 'Trae', shell: t('terminal') };
 const providerMarks = { codex: 'chatgpt.svg', claude: 'claude.svg', opencode: 'opencode.svg', trae: 'trae.png' };
-const labels = { agents: t('agents'), sessions: t('sessions'), machines: t('machines'), mine: t('profile') };
+const labels = { agents: t('agents'), sessions: t('sessions') };
 const states = ['blocked', 'done', 'working', 'idle'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
@@ -66,7 +69,6 @@ let authGeneration = 0;
 let route = 'login';
 let scope = 'all';
 let opened = false;
-let minePage = 'home';
 let machines = [];
 let machinePaletteIndexes = new Map();
 let overview = '';
@@ -123,6 +125,24 @@ const toolDetails = mountToolDetails(byId('tool-detail'), {
     ...context, call: tool.id, result: tool.resultOffset,
   })),
 });
+const workspaceSearch = mountWorkspaceSearch(byId('workspace-search'), byId('search-trigger'), {
+  t, language, mobile,
+  canOpen: () => signedIn && !disconnected && !reauthRequired,
+  beforeOpen() {
+    closeTransientPanels();
+    profile.close();
+  },
+  openRecord: openSearchResult,
+  mark: ({ kind, route }) => agentTag(kind, route === 'sessions' ? 'sessions' : 'agents'),
+});
+const profile = mountProfile(profileDialog, byId('profile-trigger'), {
+  t, canOpen: () => signedIn && !disconnected && !reauthRequired,
+  beforeOpen() {
+    closeTransientPanels();
+    workspaceSearch.close();
+  },
+  loadUsage, loadKeys, configureSettings,
+});
 const composerImages = mountComposerImages(byId('attach-image'), byId('image-picker'), chatInput, byId('draft-images'), {
   t, context: imageContext, getImages: (key) => chatState.draftImages(key),
   canAttach: () => !disconnected && !reauthRequired && !submitting,
@@ -135,9 +155,10 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onError: toast,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
-  canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen,
+  canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen
+    && !workspaceSearch.isOpen && !profile.isOpen,
   isComposing: () => composingPrompt,
-  dialogs: [overlay, pickerDialog],
+  dialogs: [overlay, pickerDialog, profileDialog],
 });
 
 function t(key, values = {}) {
@@ -189,7 +210,7 @@ function connectionFailed() {
 }
 
 function placeConnectionOverlay() {
-  const layer = pickerDialog.open ? pickerDialog : overlay.open ? overlay : document.body;
+  const layer = pickerDialog.open ? pickerDialog : overlay.open ? overlay : profileDialog.open ? profileDialog : document.body;
   if (connectionOverlay.parentElement !== layer) layer.append(connectionOverlay);
 }
 
@@ -198,6 +219,7 @@ function setDisconnected(value) {
   disconnected = value;
   if (value) {
     notifications.hide();
+    workspaceSearch.close();
     stateFilters.close();
     linkPanel.closeTabPicker();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
@@ -235,6 +257,7 @@ function pathWith(path, query) {
 }
 
 function showSheet(title, contents, options) {
+  workspaceSearch.close();
   pickerSheet.close();
   byId('sheet-title').textContent = title;
   byId('sheet-body').replaceChildren(...contents);
@@ -256,6 +279,14 @@ function actionSheet(title, actions, anchor, trigger, { drawer, position } = {})
 function closeSheet() {
   pickerSheet.close();
   mainSheet.close();
+}
+
+function closeTransientPanels() {
+  closeSheet();
+  notifications.hide();
+  stateFilters.close();
+  linkPanel.closeTabPicker();
+  toolDetails.close();
 }
 
 function isWorkspace() { return route === 'agents' || route === 'sessions'; }
@@ -286,7 +317,7 @@ function focus(id) { byId(id).focus({ preventScroll: true }); }
 
 function historyView(up) {
   const selected = selection.get(route) === null ? null : activeKey;
-  return { workbench: true, route, scope, opened, minePage, selected, up };
+  return { workbench: true, route, scope, opened, selected, up };
 }
 
 function save(method, up = false) {
@@ -306,7 +337,7 @@ function pushChatLayer(layer) {
 
 function navigate(target, node = scope) {
   if (target === route && node === scope) {
-    if ((isWorkspace() && opened) || (route === 'mine' && minePage !== 'home')) back();
+    if (isWorkspace() && opened) back();
     return;
   }
   closeSheet();
@@ -315,11 +346,9 @@ function navigate(target, node = scope) {
   route = target;
   scope = node;
   opened = false;
-  minePage = 'home';
   paint();
   save('pushState');
-  focus(isWorkspace() ? 'list-heading' : route === 'mine' ? 'mine-heading' : 'machines-heading');
-  if (route === 'mine') loadUsage();
+  focus('list-heading');
 }
 
 function back() {
@@ -328,22 +357,19 @@ function back() {
   if (history.state?.linkPreview) { history.back(); return; }
   if (history.state?.up) { history.back(); return; }
   opened = false;
-  minePage = 'home';
   paint();
   save('replaceState');
-  focus(route === 'mine' ? 'mine-heading' : 'list-heading');
+  focus('list-heading');
 }
 
 function paint() {
   app.dataset.route = route;
   workspace.hidden = !isWorkspace();
-  for (const name of ['machines', 'mine', 'login']) byId(name).hidden = name !== route;
+  byId('login').hidden = route !== 'login';
   if (isWorkspace()) paintWorkspace();
   else {
     paintPalette();
     terminalView.close();
-    if (route === 'machines') paintMachines();
-    if (route === 'mine') paintMine();
     paintHeader();
   }
 }
@@ -352,18 +378,17 @@ function paintHeader() {
   const toolbar = byId('home-bar');
   const parent = isWorkspace() ? byId('list') : app;
   if (toolbar.parentElement !== parent) parent.insertBefore(toolbar, isWorkspace() ? parent.firstChild : byId('app-body'));
-  const hidden = !signedIn || (isWorkspace() && opened && mobile.matches)
-    || (route === 'mine' && minePage !== 'home');
+  const hidden = !signedIn || (opened && mobile.matches);
   toolbar.hidden = hidden;
   if (hidden || !isWorkspace()) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !isWorkspace();
-  stateFilters.setVisible(route === 'agents' && !hidden);
   const machine = machines.find(({ id }) => id === scope);
   const scopeName = machine?.name || t('allMachines');
   byId('scope').textContent = machine?.name || t('allShort');
   byId('machine').title = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
+  stateFilters.setVisible(route === 'agents' && !hidden);
 }
 
 function scopedMachines() {
@@ -437,6 +462,11 @@ function withMachine(item, machine) {
   return { ...item, node: machine.id, host: machine.name };
 }
 
+function workspaceRecords(machine, targetRoute) {
+  if (targetRoute === 'sessions') return (machine.sessions || []).map((item) => ({ ...item, sessionRecord: true }));
+  return [...(machine.agents || []), ...(machine.pinnedAgents || [])];
+}
+
 function records(machine) {
   if (route === 'sessions') {
     const sessions = new Map((machine.sessions || []).map((item) => [item.id, withMachine({ ...item, sessionRecord: true }, machine)]));
@@ -467,9 +497,9 @@ function paintWorkspace() {
   const previous = conversationKey();
   const selected = selection.get(route);
   let current = rows.find((item) => recordKey(item) === selected);
-  if (!current && opened && route === 'agents') {
-    // A filter can hide a row when its state changes. Keep the opened chat.
-    current = visibleMachines.flatMap((machine) => (machine.agents || []).map((item) => withMachine(item, machine)))
+  if (!current && opened) {
+    // Search can open records outside the sidebar filters or inside a collapsed team.
+    current = visibleMachines.flatMap((machine) => workspaceRecords(machine, route).map((item) => withMachine(item, machine)))
       .find((item) => recordKey(item) === selected);
   }
   // An explicit empty selection keeps the detail closed across catalog refreshes.
@@ -818,6 +848,16 @@ function openCompletedAgent({ node, id, pane }) {
   const targetScope = scope === 'all' || scope === node ? scope : node;
   if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
   openRecord(withMachine(agent, machine));
+}
+
+function openSearchResult({ node, id, pane, route: target }) {
+  const machine = machines.find((item) => item.id === node);
+  const record = machine && workspaceRecords(machine, target).find((item) => item.id === id && item.pane?.key === pane);
+  if (!record) return;
+  const targetScope = scope === 'all' || scope === node ? scope : node;
+  if (route !== target || scope !== targetScope) navigate(target, targetScope);
+  openRecord(withMachine(record, machine));
+  if (!mobile.matches) focus('detail-name');
 }
 
 async function acknowledgeOpened(item, pane) {
@@ -1833,6 +1873,8 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
       row.setAttribute('aria-current', String(option.value === trigger.value));
       list.append(row);
     }
+    const host = trigger.closest('dialog[open]') || app;
+    if (pickerDialog.parentElement !== host) host.append(pickerDialog);
     pickerSheet.open({ anchor: mobile.matches ? null : trigger, trigger, menu: true });
   };
 }
@@ -1919,27 +1961,6 @@ function shellSheet() {
   anchoredSheet(byId('new-shell'), t('newTerminal'), form);
 }
 
-function paintMachines() {
-  byId('machine-summary').textContent = t('machineSummary', {
-    machines: t('machineCount', { count: machines.length }),
-    online: t('onlineCount', { count: machines.filter(({ state }) => state === 'online').length }),
-  });
-  byId('node-list').replaceChildren(...machines.map((item) => {
-    const row = button('', 'node-button', () => navigate('agents', item.id));
-    const icon = make('span', 'row-glyph');
-    icon.append(glyph('machines'));
-    const copy = make('span', 'row-copy');
-    copy.append(make('b', '', item.name));
-    if (item.state === 'online') {
-      copy.append(make('small', '', item.snapshotAvailable ? t('agentCount', { count: item.agents?.length || 0 }) : t('snapshotUnavailable')));
-    }
-    const trailing = make('span', 'trailing');
-    trailing.append(make('span', item.state === 'online' ? 'dot' : 'dot off'), nodeStates[item.state], glyph('next'));
-    row.append(icon, copy, trailing);
-    return row;
-  }));
-}
-
 async function refresh(force = false) {
   if (!signedIn || reauthRequired || disconnected || (syncing && !force)) return;
   const revision = ++refreshing;
@@ -1952,13 +1973,11 @@ async function refresh(force = false) {
     if (fingerprint !== overview || force) {
       promoteChats(result.nodes);
       machines = result.nodes;
+      workspaceSearch.update(machines);
       notifications.observeAgents(machines);
       overview = fingerprint;
       if (isWorkspace()) paintWorkspace();
-      else {
-        paintPalette();
-        if (route === 'machines') paintMachines();
-      }
+      else paintPalette();
     }
     if (launching?.expires < Date.now()) launching = null;
     if (launching && route === 'agents') {
@@ -1971,31 +1990,17 @@ async function refresh(force = false) {
   } finally { if (revision === refreshing) syncing = false; }
 }
 
-function paintMine() {
-  for (const section of ['home', 'keys', 'settings']) byId('mine-' + section).hidden = minePage !== section;
-  byId('mine-back').hidden = minePage === 'home';
-  byId('mine-heading').textContent = t({ home: 'profile', keys: 'passkeys', settings: 'settings' }[minePage]);
-  if (minePage === 'settings') {
-    const choices = linkModes.map((value) => ({ value, label: t('linkMode_' + value) }));
-    setPicker(byId('link-preference'), t('openLinks'), choices, linkMode, (mode) => {
-      linkMode = mode;
-      saveLinkPreference(mode);
-    });
-    const modes = workbenchAppearance.modes.map((value) => ({ value, label: t('appearance_' + value) }));
-    for (const [setting, label] of [['theme', 'darkMode'], ['motion', 'reduceMotion']]) {
-      setPicker(byId(setting + '-preference'), t(label), modes, workbenchAppearance.get(setting),
-        (value) => workbenchAppearance.set(setting, value));
-    }
+function configureSettings() {
+  const choices = linkModes.map((value) => ({ value, label: t('linkMode_' + value) }));
+  setPicker(byId('link-preference'), t('openLinks'), choices, linkMode, (mode) => {
+    linkMode = mode;
+    saveLinkPreference(mode);
+  });
+  const modes = workbenchAppearance.modes.map((value) => ({ value, label: t('appearance_' + value) }));
+  for (const [setting, label] of [['theme', 'darkMode'], ['motion', 'reduceMotion']]) {
+    setPicker(byId(setting + '-preference'), t(label), modes, workbenchAppearance.get(setting),
+      (value) => workbenchAppearance.set(setting, value));
   }
-}
-
-function openMine(page) {
-  minePage = page;
-  paintMine();
-  paintHeader();
-  save('pushState', true);
-  focus('mine-heading');
-  if (page === 'keys') loadKeys();
 }
 
 async function loadUsage(refreshNow = false) {
@@ -2056,7 +2061,7 @@ async function inviteDevice(event) {
   trigger.disabled = true;
   try {
     const { url, expiresInMinutes } = await api('/api/passkeys/invitations', 'POST');
-    if (!signedIn || route !== 'mine' || minePage !== 'keys') return;
+    if (!signedIn || !profile.isOpen || profile.page !== 'keys') return;
     const panel = make('div', 'pane-form');
     const label = make('label', '', t('enrollmentLink'));
     const input = make('input');
@@ -2131,6 +2136,8 @@ function signedOut() {
   signedIn = false;
   route = 'login';
   machines = [];
+  workspaceSearch.close();
+  workspaceSearch.update(machines);
   overview = '';
   active = null;
   activeKey = '';
@@ -2150,7 +2157,6 @@ function signedOut() {
   notifications.resetAccount();
   byId('messages').replaceChildren();
   byId('groups').replaceChildren();
-  byId('node-list').replaceChildren();
   byId('usage-windows').replaceChildren();
   byId('key-list').replaceChildren();
   byId('detail-name').textContent = '';
@@ -2158,6 +2164,7 @@ function signedOut() {
   delete chatInput.dataset.thread;
   chatInput.value = '';
   closeSheet();
+  profile.close();
   paint();
   save('replaceState');
 }
@@ -2166,6 +2173,7 @@ function requirePasskey() {
   if (!signedIn || reauthRequired) return;
   authGeneration++;
   reauthRequired = true;
+  workspaceSearch.close();
   showPasskeyNotice();
   if (route === 'agents' && supportsChat()) paintComposer();
 }
@@ -2211,7 +2219,6 @@ byId('chat-menu').addEventListener('click', (event) => {
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
-bindBackButton(byId('mine-back'), back);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('previous-message').addEventListener('click', () => jumpToUserMessage('previous'));
 byId('next-message').addEventListener('click', () => jumpToUserMessage('next'));
@@ -2226,7 +2233,7 @@ byId('exit-selection').addEventListener('click', () => {
 byId('copy-selection').addEventListener('click', () => copyMessages(selectedMessages()));
 byId('share-selection').addEventListener('click', shareMessages);
 function handleChatEscape(event) {
-  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen
+  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || profile.isOpen
       || (!transcript?.selected && !linkPanel.isOpen)) return false;
   event.preventDefault();
   if (linkPanel.closeTabPicker()) return true;
@@ -2235,7 +2242,7 @@ function handleChatEscape(event) {
 }
 
 document.addEventListener('keydown', (event) => {
-  if (route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen) return;
+  if (route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || profile.isOpen) return;
   if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
   if (handleChatEscape(event)) return;
   if (transcript?.selected && !event.repeat && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c'
@@ -2335,8 +2342,6 @@ document.addEventListener('click', (event) => {
   event.preventDefault();
   event.stopImmediatePropagation();
 }, true);
-byId('mine-passkeys').addEventListener('click', () => openMine('keys'));
-byId('mine-preferences').addEventListener('click', () => openMine('settings'));
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
 byId('add-key').addEventListener('click', registerSheet);
 byId('invite-device').addEventListener('click', inviteDevice);
@@ -2377,7 +2382,9 @@ window.addEventListener('hashchange', () => {
 });
 window.addEventListener('popstate', (event) => {
   if (!signedIn || !event.state?.workbench) return;
+  workspaceSearch.close();
   closeSheet();
+  profile.close();
   const saved = event.state;
   const sameChat = route === 'agents' && saved.route === route && saved.scope === scope
     && saved.opened === opened && saved.selected === activeKey;
@@ -2388,10 +2395,9 @@ window.addEventListener('popstate', (event) => {
   }
   if (!sameChat) {
     clearMessageSelection();
-    route = saved.route === 'login' ? 'agents' : saved.route;
+    route = Object.hasOwn(labels, saved.route) ? saved.route : 'agents';
     scope = saved.scope;
     opened = saved.opened;
-    minePage = saved.minePage;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
     paint();
   }
@@ -2400,7 +2406,6 @@ window.addEventListener('popstate', (event) => {
     paintMessageSelection();
   } else clearMessageSelection();
   linkPanel.restore(route === 'agents' && Boolean(saved.linkPreview), sameChat);
-  if (route === 'mine') { if (minePage === 'keys') loadKeys(); else loadUsage(); }
 });
 mobile.addEventListener('change', () => { if (isWorkspace()) paintWorkspace(); });
 workbenchAppearance.subscribe(({ themeChanged }) => {
@@ -2412,7 +2417,7 @@ workbenchAppearance.subscribe(({ themeChanged }) => {
   linkPanel.updateAppearance(themeChanged);
 });
 syncInstallTheme();
-for (const dialog of [overlay, pickerDialog]) {
+for (const dialog of [overlay, pickerDialog, profileDialog]) {
   dialog.addEventListener('close', () => { if (disconnected) placeConnectionOverlay(); });
   dialog.addEventListener('cancel', (event) => { if (disconnected) event.preventDefault(); });
 }

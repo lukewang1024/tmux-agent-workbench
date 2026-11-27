@@ -1,13 +1,15 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-const machineLabelWidth = 104;
+const maxMachineWidth = 104;
 
 export function mountStateFilters(root, { states, names, onToggle }) {
   const toolbar = root.parentElement;
   const strip = root.querySelector('#state-filters');
   const trigger = root.querySelector('#state-filter-trigger');
   const popover = root.querySelector('#state-filter-popover');
-  const fixedControls = [toolbar.querySelector('#new-agent'), toolbar.querySelector('#notification-trigger')];
+  const machine = toolbar.querySelector('#machine');
+  const machineName = machine.querySelector('b');
+  const fixedControls = [...toolbar.children].filter((control) => control !== root && control !== machine);
   const isOpen = () => popover.matches(':popover-open');
 
   function close() {
@@ -25,7 +27,8 @@ export function mountStateFilters(root, { states, names, onToggle }) {
     const gap = parseFloat(getComputedStyle(toolbar).columnGap) || 0;
     const occupied = fixedControls.reduce((width, control) => width + control.offsetWidth, 0);
     // Leave room for the machine label before offering four inline counts.
-    const compact = toolbar.clientWidth < strip.offsetWidth + occupied + 3 * gap + machineLabelWidth;
+    const machineWidth = Math.min(maxMachineWidth, machine.offsetWidth - machineName.offsetWidth + machineName.scrollWidth);
+    const compact = toolbar.clientWidth < strip.offsetWidth + occupied + (fixedControls.length + 1) * gap + machineWidth;
     const focus = document.activeElement;
     const changed = compact !== root.hasAttribute('data-compact');
     root.toggleAttribute('data-compact', compact);

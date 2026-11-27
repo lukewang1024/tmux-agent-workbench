@@ -2,8 +2,12 @@
   "messages": {
     "description": "Agent sessions, machines, and tmux panes",
     "mainNavigation": "Main navigation",
+    "searchWorkspace": "Search Workbench",
+    "searchPlaceholder": "Search Agents and Sessions",
+    "noSearchResults": "No matching Agents or Sessions",
+    "agent": "Agent",
+    "session": "Session",
     "agents": "Agents",
-    "machines": "Machines",
     "profile": "Profile",
     "backToAgents": "Back to agents",
     "conversation": "Chat",
@@ -155,7 +159,6 @@
     "requestFailed": "Couldn’t complete the request.",
     "allMachines": "All machines",
     "allShort": "All",
-    "onlineCount": "{count} online",
     "agentCount": {
       "one": "{count} Agent",
       "other": "{count} Agents"
@@ -228,7 +231,6 @@
     "newWindow": "New window",
     "machine": "Machine",
     "placement": "Placement",
-    "machineSummary": "{machines}, {online}",
     "weeklyWindow": "Weekly window",
     "hourWindow": "{count}-hour window",
     "minuteWindow": "{count}-minute window",

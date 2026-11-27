@@ -97,7 +97,7 @@ export function mountSheet(dialog) {
       }
       place();
       const initial = menu ? choices().find((row) => row.getAttribute('aria-current') === 'true') || choices()[0]
-        : panel.querySelector('.sheet-head button');
+        : panel.querySelector('[autofocus]') || panel.querySelector('.sheet-head button');
       (initial || panel).focus({ preventScroll: true });
     },
   };
