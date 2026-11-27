@@ -228,7 +228,7 @@ export class ChatState {
     return true;
   }
 
-  reconcile(key, messages) {
+  reconcile(key, messages, onMatch) {
     const queue = this.#deliveries.get(key);
     const result = { changed: false, draftCleared: false };
     if (!queue?.entries.length) return result;
@@ -237,6 +237,7 @@ export class ChatState {
       const index = matchingDelivery(queue.entries, message);
       if (index < 0) continue;
       const [entry] = queue.entries.splice(index, 1);
+      onMatch?.(message, entry);
       this.#persist(deliveryPrefix + entry.id, null);
       if (this.#drafts.get(key)?.retry === entry.id) {
         this.clearDraft(key);

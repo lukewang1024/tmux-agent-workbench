@@ -11,7 +11,8 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActivity } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
-import { bindFollowBottom, bindScrollEdges } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
+import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
+import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
@@ -30,18 +31,21 @@ const connectionOverlay = byId('connection-overlay');
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
-const chatScroll = bindFollowBottom(byId('history'));
+const chatScroll = mountScrollableContainer(byId('history'), { fadeBelow: true, followBottom: true });
 const workspace = byId('workspace');
+mountScrollableContainer(workspace.querySelector('.list-content'), { balanceInline: true });
 const workspaceLayout = mountWorkspaceLayout(workspace);
 const markdownOptions = { html: false, breaks: true, linkify: true };
 const markdown = window.markdownit(markdownOptions);
 const fileMarkdown = window.markdownit(markdownOptions);
 fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.test(href) && Boolean(workspaceLink(href)));
 let linkMode = linkPreference();
-const passkeys = window.SimpleWebAuthnBrowser;
 const macChromiumApp = window.matchMedia('(display-mode: standalone)').matches
   && /^mac/i.test(navigator.userAgentData?.platform || navigator.platform)
   && /\b(?:Chrome|Edg)\//.test(navigator.userAgent);
+const postAuth = (path, payload) => api(path, 'POST', payload);
+const openBrowserSignIn = macChromiumApp
+  ? browserSignInLauncher(postAuth, () => checkConnection(), t('browserTabBlocked')) : null;
 const loopback = location.protocol === 'http:' && location.hostname === 'localhost';
 const connectionError = t(loopback ? 'sshTunnelUnavailable' : 'gatewayUnavailable');
 const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working'), done: t('done'), unknown: t('unknownStatus') };
@@ -1234,10 +1238,10 @@ async function runSlash(text) {
   try {
     await suggestionCache.get(key + '/commands')?.job;
     if (!signedIn || conversationKey() !== key) return;
-    const { output } = await api('/api/chat-command', 'POST', { ...chatTarget(item), text: command });
+    const { output, queued } = await api('/api/chat-command', 'POST', { ...chatTarget(item), text: command });
     if (conversationKey() !== key) return;
     clear();
-    byId('command-result-text').textContent = output || t('commandSent');
+    byId('command-result-text').textContent = output || t(queued ? 'commandQueued' : 'commandSent');
     byId('command-result').hidden = false;
     refresh(true);
     if (/^\/(?:model|reasoning|permissions)\b/i.test(command)) refreshChatStatus(true);
@@ -1541,11 +1545,12 @@ function paintMessageSelection() {
   paintMessageNavigation();
 }
 
-function messageContent(text, human, images = []) {
+function messageContent(text, human, images = [], preview) {
   const body = make('div', human ? 'message-content bubble' : 'message-content');
   body.innerHTML = fileMarkdown.render(text);
   for (const block of body.querySelectorAll('pre, table')) block.classList.add('scrollable');
-  if (images.length) {
+  if (preview) body.prepend(preview);
+  else if (images.length) {
     const gallery = make('div', 'message-images');
     gallery.append(...images.map((image) => imagePreview(image, t, () => !transcript?.selected)));
     body.prepend(gallery);
@@ -1564,13 +1569,58 @@ function followChatLink(event) {
 }
 
 function reconcileDeliveries(key, messages) {
-  const { changed, draftCleared } = chatState.reconcile(key, messages);
+  const previews = new Map();
+  const { changed, draftCleared } = chatState.reconcile(key, messages, (message, entry) => {
+    if (!entry.images?.length) return;
+    const outgoing = byId('outgoing-messages');
+    const preview = outgoing.querySelector('[data-delivery="' + CSS.escape(entry.id) + '"] .message-images');
+    if (!preview) return;
+    const durable = transcript?.key === key && transcript.elements.get(message.id);
+    if (durable) durable.querySelector('.message-images')?.replaceWith(preview);
+    else previews.set(message.id, preview);
+  });
   if (draftCleared && chatInput.dataset.thread === key) {
     chatInput.value = '';
     resizeComposer();
     composerImages.paint(imageContext());
   }
-  return changed;
+  return { changed, previews };
+}
+
+function outgoingMessage(entry) {
+  const article = make('article', 'message human');
+  article.dataset.delivery = entry.id;
+  const row = make('div', 'outgoing-row');
+  row.append(make('span', 'delivery-slot'), messageContent(entry.text, true, entry.images));
+  bindChatPress(row);
+  row.addEventListener('click', followChatLink);
+  article.append(make('div', 'message-meta', t('you')), row);
+  return article;
+}
+
+function paintDelivery(article, entry) {
+  const slot = article.querySelector('.delivery-slot');
+  if (article.dataset.deliveryState !== entry.state) {
+    article.dataset.deliveryState = entry.state;
+    slot.replaceChildren();
+    if (entry.state !== 'sent') {
+      const failed = entry.state === 'failed';
+      const indicator = failed ? button('', 'delivery-failed', () => send(entry.text, entry))
+        : make('span', 'delivery-pending');
+      if (failed) {
+        indicator.prepend(glyph('close'));
+        indicator.title = entry.error || t('messageSendFailed');
+        indicator.setAttribute('aria-label', t('retrySend'));
+      } else {
+        indicator.setAttribute('role', 'img');
+        indicator.setAttribute('aria-label', t('messageSending'));
+        indicator.title = t('messageSending');
+      }
+      slot.append(indicator);
+    }
+  }
+  const retry = slot.querySelector('button');
+  if (retry) retry.disabled = byId('send').disabled;
 }
 
 function paintOutgoing() {
@@ -1579,30 +1629,16 @@ function paintOutgoing() {
   container.hidden = !entries.length;
   byId('messages').toggleAttribute('data-outgoing', Boolean(entries.length));
   status('chat-error', entries.findLast((entry) => entry.state === 'failed')?.error);
-  container.replaceChildren(...entries.map((entry) => {
-    const article = make('article', 'message human');
-    const row = make('div', 'outgoing-row');
-    if (entry.state !== 'sent') {
-      const failed = entry.state === 'failed';
-      const indicator = failed ? button(t('retrySend'), 'delivery-failed', () => send(entry.text, entry))
-        : make('span', 'delivery-pending');
-      if (failed) {
-        indicator.disabled = byId('send').disabled;
-        indicator.prepend(glyph('close'));
-        indicator.title = entry.error || t('messageSendFailed');
-      } else {
-        indicator.setAttribute('role', 'img');
-        indicator.setAttribute('aria-label', t('messageSending'));
-        indicator.title = t('messageSending');
-      }
-      row.append(indicator);
-    }
-    row.append(messageContent(entry.text, true, entry.images));
-    bindChatPress(row);
-    row.addEventListener('click', followChatLink);
-    article.append(make('div', 'message-meta', t('you')), row);
-    return article;
-  }));
+  const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
+  let cursor = container.firstElementChild;
+  for (const entry of entries) {
+    const article = previous.get(entry.id) || outgoingMessage(entry);
+    previous.delete(entry.id);
+    paintDelivery(article, entry);
+    if (article !== cursor) container.insertBefore(article, cursor);
+    cursor = article.nextElementSibling;
+  }
+  for (const article of previous.values()) article.remove();
 }
 
 function renderHistory(target, added, older) {
@@ -1610,8 +1646,7 @@ function renderHistory(target, added, older) {
   const scroller = byId('history');
   const height = scroller.scrollHeight;
   const top = scroller.scrollTop;
-  const deliveriesChanged = reconcileDeliveries(target.key, added);
-  if (deliveriesChanged && !older) paintOutgoing();
+  const { changed: deliveriesChanged, previews } = reconcileDeliveries(target.key, added);
   paintMessageSelection();
   if (!target.rows.size) {
     messages.replaceChildren(make('div', 'empty', t('noMessages')));
@@ -1657,7 +1692,7 @@ function renderHistory(target, added, older) {
     const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
       src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
     }));
-    element.append(meta, messageContent(row.text, human, images));
+    element.append(meta, messageContent(row.text, human, images, previews.get(row.id)));
     if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
       node: active.node, agent: active.id, thread: active.thread,
     });
@@ -1669,10 +1704,10 @@ function renderHistory(target, added, older) {
     if (target.messageAnchor && Math.abs(top - target.messageAnchor.scrollTop) < 1) {
       target.messageAnchor.scrollTop = scroller.scrollTop;
     }
-    if (deliveriesChanged) paintOutgoing();
   } else {
     messages.append(...rows);
   }
+  if (deliveriesChanged) paintOutgoing();
 }
 
 async function send(text = chatInput.value, retry = null) {
@@ -2014,15 +2049,8 @@ async function inviteDevice(event) {
   } finally { trigger.disabled = false; }
 }
 
-async function authenticate(invite = null, label = null) {
-  if (!passkeys?.browserSupportsWebAuthn()) throw new Error(t('passkeyBrowser'));
-  const registering = Boolean(invite || label);
-  const base = '/api/auth/' + (registering ? 'register' : 'login');
-  const { options, ticket } = await api(base + '/options', 'POST', { invite, label });
-  const response = registering
-    ? await passkeys.startRegistration({ optionsJSON: options })
-    : await passkeys.startAuthentication({ optionsJSON: options });
-  await api(base + '/finish', 'POST', { ticket, response });
+function authenticate(invite = null, label = null) {
+  return authenticatePasskey(postAuth, t('passkeyBrowser'), { invite, label });
 }
 
 function registerSheet() {
@@ -2113,28 +2141,13 @@ function requirePasskey() {
 
 function showPasskeyNotice(title = t('passkeyRequired'), busy = false) {
   notifications.publish({ key: 'passkey', title, icon: 'key', required: true, busy,
-    actionLabel: t(macChromiumApp ? 'signInOptions' : 'continueWithPasskey'),
-    action: macChromiumApp ? showBrowserPasskeyHelp : reauthenticate });
-}
-
-function browserPasskeyInstructions() {
-  return t('browserPasskeyHelp', { address: location.origin });
-}
-
-function showBrowserPasskeyHelp() {
-  const instructions = make('p', 'sheet-copy', browserPasskeyInstructions());
-  instructions.dataset.browserPasskeyHelp = '';
-  sheet(t('signInTitle'), instructions, button(t('usePasskey'), 'primary', () => {
-    closeSheet();
-    reauthenticate();
-  }));
+    actionLabel: t(openBrowserSignIn ? 'signInInBrowser' : 'continueWithPasskey'), action: reauthenticate });
 }
 
 function resumeAfterSignIn() {
   authGeneration++;
   reauthRequired = false;
   notifications.remove('passkey');
-  if (overlay.open && byId('sheet-body').querySelector('[data-browser-passkey-help]')) closeSheet();
   if (route === 'agents' && supportsChat()) paintComposer();
   terminalView.resume();
   refresh(true);
@@ -2144,6 +2157,11 @@ async function reauthenticate() {
   const generation = authGeneration;
   showPasskeyNotice(t('passkeyRequired'), true);
   try {
+    if (openBrowserSignIn) {
+      await openBrowserSignIn();
+      if (signedIn && authGeneration === generation) showPasskeyNotice();
+      return;
+    }
     await authenticate();
     if (!signedIn || authGeneration !== generation) return;
     resumeAfterSignIn();
@@ -2181,7 +2199,6 @@ byId('history').addEventListener('scroll', () => {
   paintMessageNavigation();
 }, { passive: true });
 new ResizeObserver(paintMessageNavigation).observe(byId('history'));
-bindScrollEdges(byId('history'));
 byId('exit-selection').addEventListener('click', () => {
   if (transcript?.selected) exitMessageSelection();
 });
@@ -2277,11 +2294,17 @@ byId('mine-preferences').addEventListener('click', () => openMine('settings'));
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
 byId('add-key').addEventListener('click', registerSheet);
 byId('invite-device').addEventListener('click', inviteDevice);
-if (macChromiumApp) status('browser-passkey-help', browserPasskeyInstructions());
+if (openBrowserSignIn) {
+  byId('passkey').textContent = t('signInInBrowser');
+  status('browser-passkey-help', t('browserPasskeyHelp'));
+}
 byId('passkey').addEventListener('click', async (event) => {
   event.currentTarget.disabled = true;
   status('login-error');
-  try { await authenticate(); signedOn(); }
+  try {
+    if (openBrowserSignIn) await openBrowserSignIn();
+    else { await authenticate(); signedOn(); }
+  }
   catch (error) { status('login-error', error.message); }
   finally { byId('passkey').disabled = false; }
 });

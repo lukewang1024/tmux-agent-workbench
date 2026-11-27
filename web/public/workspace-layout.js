@@ -2,7 +2,7 @@ const chatMinimum = 430;
 const separatorSize = 1;
 const limits = {
   list: { min: 304, max: 480, fraction: 0.25 },
-  preview: { min: 320, max: 760, fraction: 0.36 },
+  preview: { min: 320, max: Infinity, fraction: 0.36 },
 };
 const twoColumnsAt = Math.max(768, chatMinimum + Math.max(limits.list.min, limits.preview.min) + separatorSize);
 const threeColumnsAt = chatMinimum + limits.list.min + limits.preview.min + 2 * separatorSize;

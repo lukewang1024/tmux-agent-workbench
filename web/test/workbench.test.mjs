@@ -41,6 +41,20 @@ test('Codex permission choices use distinct reviewers and respect host constrain
   assert.equal(codexFullAccessConfirmation(confirmation.replace('› 1.', '  1.')), false);
 });
 
+test('a browser sign-in ticket can only start one WebAuthn challenge', async (t) => {
+  const origin = 'http://localhost:7080';
+  const auth = new Auth(new Store(await scratch(t)), new URL(origin));
+  const ticket = auth.issuePending('browser-sign-in');
+  const { ticket: challenge, options } = await auth.authenticationOptions(ticket);
+  assert.equal(options.rpId, 'localhost');
+  assert.equal(options.userVerification, 'required');
+  assert.notEqual(ticket, challenge);
+  assert.equal(auth.sessions.size, 0);
+  await assert.rejects(auth.authenticationOptions(ticket), { status: 400 });
+  await assert.rejects(auth.login({ ticket: challenge, response: {} }), { status: 403 });
+  assert.equal(auth.sessions.size, 0);
+});
+
 test('tmux palette preserves indexed and true colors while discarding invalid roles', () => {
   const line = 'dark|full|||' + JSON.stringify({
     version: 1, background: '#282c34', accent: 'colour0', warning: 'color231',
@@ -589,6 +603,42 @@ test('a working Codex thread accepts a follow-up in the same Pane', async (t) =>
     node.close();
     tmux('kill-server');
   }
+});
+
+test('working Codex exposes its slash menu without Escape and accepts commands or native queueing', async () => {
+  const node = new LocalNode({});
+  const entry = { id: 'fixture', thread: null, state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  let draft = '';
+  let notice = '';
+  const keys = [];
+  node.chatAgent = async () => entry;
+  node.verify = async (pane) => pane;
+  node.codexScreen = async () => {
+    const lines = draft === '/' ? [' › /fast  Toggle Fast mode', ' › /']
+      : notice ? [notice, ' › ' + draft] : [' › ' + draft];
+    return { text: lines.join('\n'), cursor: lines.length - 1 };
+  };
+  node.waitCodexScreen = async (pane, check) => Boolean(check(await node.codexScreen(pane)));
+  node.paste = async (_pane, bytes, { check }) => { await check(); draft = bytes.toString(); };
+  node.tmux = async (args) => {
+    keys.push(...args.slice(3));
+    if (args.includes('BSpace')) draft = '';
+    if (args.includes('/')) draft = '/';
+    if (args.includes('Enter')) {
+      if (draft === '/compact') notice = "'/compact' is disabled while a task is in progress.";
+      if (draft === '/fast') { draft = ''; notice = 'Fast mode enabled'; }
+    }
+    if (args.includes('Tab')) draft = '';
+  };
+  assert.deepEqual(await node.commands(entry), [{ name: 'fast', label: '/fast', description: 'Toggle Fast mode' }]);
+  assert.equal(draft, '');
+  assert.ok(keys.includes('BSpace'));
+  assert.ok(!keys.includes('Escape'));
+  const target = { agent: entry.id, pane: entry.pane.key };
+  assert.deepEqual(await node.slashCommand({ ...target, text: '/fast' }), { output: 'Fast mode enabled' });
+  assert.deepEqual(await node.slashCommand({ ...target, text: '/compact' }), { queued: true });
+  assert.equal(draft, '');
+  assert.ok(keys.includes('Tab'));
 });
 
 test('an empty live Codex Pane accepts the first prompt and enforces the thread once it binds', async (t) => {

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="{{language}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{signInTitle}}</title>
+  <link rel="icon" href="/icon-192.png?v=WORKBENCH_CACHE_VERSION">
+  <link rel="stylesheet" href="/reset.css?v=WORKBENCH_CACHE_VERSION">
+  <link rel="stylesheet" href="/style.css?v=WORKBENCH_CACHE_VERSION">
+  <script src="/appearance.js?v=WORKBENCH_CACHE_VERSION"></script>
+  <script src="/vendor/passkeys.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script type="module" src="/browser-sign-in.js?v=WORKBENCH_CACHE_VERSION"></script>
+</head>
+<body>
+  <main class="screen login browser-sign-in">
+    <div class="login-inner">
+      <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Workbench Web</span>
+      <h1>{{signInTitle}}</h1>
+      <p>{{signInDescription}}</p>
+      <p class="message-error" id="sign-in-error" role="alert" data-unavailable="{{passkeyBrowser}}" data-request-failed="{{requestFailed}}" hidden></p>
+      <button class="primary" id="sign-in" type="button">{{usePasskey}}</button>
+      <section id="signed-in" hidden>
+        <p role="status">{{browserSignInComplete}}</p>
+        <a id="return" href="/">{{returnToWorkbench}}</a>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

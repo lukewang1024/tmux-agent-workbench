@@ -96,11 +96,15 @@ export class Auth {
     return this.cookieHeader(token);
   }
 
-  challenge(kind, options, extra = {}) {
+  issuePending(kind, extra = {}) {
     this.cleanup();
     const ticket = secret();
-    this.pending.set(hash(ticket), { kind, challenge: options.challenge, until: Date.now() + CHALLENGE_AGE, ...extra });
-    return { ticket, options };
+    this.pending.set(hash(ticket), { kind, until: Date.now() + CHALLENGE_AGE, ...extra });
+    return ticket;
+  }
+
+  challenge(kind, options, extra = {}) {
+    return { ticket: this.issuePending(kind, { challenge: options.challenge, ...extra }), options };
   }
 
   take(ticket, kind) {
@@ -164,7 +168,8 @@ export class Auth {
     return pending.session ? null : this.issueSession(credential.id);
   }
 
-  async authenticationOptions() {
+  async authenticationOptions(browserTicket) {
+    if (browserTicket !== undefined) this.take(browserTicket, 'browser-sign-in');
     const options = await generateAuthenticationOptions({ rpID: this.rpID, userVerification: 'required' });
     return this.challenge('login', options);
   }

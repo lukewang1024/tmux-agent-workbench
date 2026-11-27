@@ -87,7 +87,14 @@ button:disabled { opacity: .51; cursor: default; }
 .primary { color: var(--light-ink); background: var(--primary-fill); border-color: var(--primary-fill); }
 .secondary { color: var(--accent); background: var(--paper); border-color: var(--outline); }
 
-.list-content { flex: 1; overflow: auto; padding: 0 10px 10px; scrollbar-gutter: stable; overscroll-behavior: contain; }
+.list-content { --scroll-padding-inline: 10px; flex: 1; overflow: auto; padding: 0 10px 10px; scrollbar-gutter: stable; overscroll-behavior: contain; }
+[data-balanced-scroll-padding] {
+  --scroll-gutter-start: 0px;
+  --scroll-gutter-end: 0px;
+  --scroll-inline-inset: max(var(--scroll-padding-inline, 0px), calc(2px + max(var(--scroll-gutter-start), var(--scroll-gutter-end))));
+  padding-inline-start: calc(max(var(--scroll-inline-inset), var(--scroll-safe-start, 0px)) - var(--scroll-gutter-start));
+  padding-inline-end: calc(max(var(--scroll-inline-inset), var(--scroll-safe-end, 0px)) - var(--scroll-gutter-end));
+}
 .group + .group { margin-top: 10px; }
 .group h3 { display: flex; align-items: center; gap: 6px; min-height: 35px; padding: 0 3px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 700; }
 .group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -213,11 +220,11 @@ button:disabled { opacity: .51; cursor: default; }
 .message-meta { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
 .message.human { margin-left: 26px; }
 .message.human .message-meta { justify-content: flex-end; }
-.outgoing-row { display: flex; align-items: flex-end; justify-content: flex-end; gap: 6px; }
-.message.human .outgoing-row .bubble { margin-left: 0; }
+.outgoing-row { position: relative; inline-size: fit-content; max-inline-size: 100%; margin-inline-start: auto; }
+.delivery-slot { position: absolute; inset-inline-end: 100%; inset-block-end: 0; display: grid; justify-items: center; inline-size: 24px; }
 .delivery-pending, .delivery-failed { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-block-end: 5px; border-radius: 50%; }
 .delivery-pending::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--muted); border-inline-end-color: transparent; border-radius: 50%; }
-.delivery-failed { display: inline-flex; gap: 2px; width: auto; min-height: 25px; border: 0; padding: 0 6px; border-radius: 7px; color: var(--danger); background: var(--danger-wash); font-size: 11px; font-weight: 650; }
+.delivery-failed { width: 22px; min-height: 25px; border: 0; padding: 0; border-radius: 7px; color: var(--danger); background: var(--danger-wash); }
 .delivery-failed .glyph { width: 13px; height: 13px; stroke-width: 2.2; }
 #messages[data-outgoing] > .empty { display: none; }
 :root[data-motion="full"] .delivery-pending::before { animation: sending 800ms linear infinite; }
@@ -423,6 +430,7 @@ button { touch-action: manipulation; }
 .app-body { display: grid; min-width: 0; min-height: 0; grid-row: 2; }
 .app[data-route="agents"] .app-body, .app[data-route="sessions"] .app-body { grid-row: 1 / -1; }
 .login { align-items: center; }
+.browser-sign-in { min-block-size: 100dvh; justify-content: center; padding: 16px; }
 .login-inner { width: min(100%, 365px); }
 .login .plain { margin-left: -8px; }
 
@@ -709,7 +717,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .app[data-ime] { height: var(--ime-height, 100dvh); }
   .composer textarea, .term-entry input, .pane-form input { font-size: 16px; }
   #list { background: var(--paper); }
-  .list-content { padding-inline: max(9px, env(safe-area-inset-left)) max(9px, env(safe-area-inset-right)); }
+  .list-content { --scroll-padding-inline: 9px; --scroll-safe-start: env(safe-area-inset-left); --scroll-safe-end: env(safe-area-inset-right); }
   .list-content { padding-bottom: max(9px, env(safe-area-inset-bottom)); }
   .agent-row[aria-current="true"]::before { display: none; }
   .detail-bar { --toolbar-inset: env(safe-area-inset-top); padding-inline: max(4px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right)); }

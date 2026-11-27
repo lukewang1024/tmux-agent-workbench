@@ -19,15 +19,17 @@ import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['action-menu.js', 'appearance.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['action-menu.js', 'appearance.js', 'browser-sign-in.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'connection.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-tools.js',
-  'new-agent-form.js', 'notifications.js', 'reader-preview.js', 'scrollable.js', 'state-filters.js', 'terminal.js', 'workspace-layout.js'];
+  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'reader-preview.js', 'scrollable.js', 'state-filters.js', 'terminal.js', 'workspace-layout.js'];
+const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
 const assets = new Map([
   ['/', ['public/index.html', 'text/html; charset=utf-8']],
+  [browserSignIn, ['public/browser-sign-in.html', 'text/html; charset=utf-8']],
   ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
   ...browserModules.map((name) => ['/' + name, ['public/' + name, 'text/javascript; charset=utf-8']]),
   ['/reset.css', ['public/reset.css', 'text/css; charset=utf-8']],
@@ -113,6 +115,8 @@ async function cachedAssets(locale, palettes) {
   index.data = Buffer.from(renderDocument(index.data.toString(), locale)
     .replaceAll('WORKBENCH_THEME_LIGHT', sidebarPalettes.light.paper)
     .replaceAll('WORKBENCH_THEME_DARK', sidebarPalettes.dark.paper));
+  const signIn = loaded.get(browserSignIn);
+  signIn.data = Buffer.from(renderDocument(signIn.data.toString(), locale));
   const reset = loaded.get('/reset.css');
   const normalize = await readFile(new URL('node_modules/modern-normalize/modern-normalize.css', import.meta.url));
   reset.data = Buffer.concat([normalize, Buffer.from('\n'), reset.data]);
@@ -138,7 +142,7 @@ async function cachedAssets(locale, palettes) {
   const fingerprint = createHash('sha256');
   for (const { data } of loaded.values()) fingerprint.update(data);
   const version = fingerprint.digest('hex').slice(0, 16);
-  for (const path of ['/', '/app.js', '/sw.js', diagramRenderer, ...browserModules.map((name) => '/' + name)]) {
+  for (const path of ['/', browserSignIn, '/app.js', '/sw.js', diagramRenderer, ...browserModules.map((name) => '/' + name)]) {
     const asset = loaded.get(path);
     asset.data = Buffer.from(asset.data.toString().replaceAll('WORKBENCH_CACHE_VERSION', version));
   }
@@ -255,7 +259,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
         if (cookie) res.setHeader('Set-Cookie', cookie);
         return json(res, {});
       }
-      if (path === '/api/auth/login/options') return json(res, await auth.authenticationOptions());
+      if (path === '/api/auth/browser/start') return json(res, { ticket: auth.issuePending('browser-sign-in') });
+      if (path === '/api/auth/login/options') {
+        const input = req.headers['content-length'] > 0 || req.headers['transfer-encoding'] ? await body(req) : {};
+        return json(res, await auth.authenticationOptions(input.browserTicket));
+      }
       if (path === '/api/auth/login/finish') {
         res.setHeader('Set-Cookie', await auth.login(await body(req)));
         return json(res, {});

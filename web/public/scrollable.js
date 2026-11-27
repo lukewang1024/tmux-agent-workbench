@@ -1,60 +1,64 @@
-// Observe the scroll box and its content so the fade follows pagination and streaming.
-export function bindScrollEdges(scroller) {
-  const edge = scroller.parentElement;
-  let frame;
-  function update() {
-    if (frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = undefined;
-      const bottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      edge.toggleAttribute('data-more-below', scroller.clientHeight > 0 && bottom > 1);
-    });
-  }
-  const observer = new ResizeObserver(update);
-  observer.observe(scroller);
-  for (const content of scroller.children) observer.observe(content);
-  scroller.addEventListener('scroll', update, { passive: true });
-  update();
+const bottomGap = 2;
+
+function measureInlineGutters(scroller) {
+  const style = getComputedStyle(scroller);
+  const leftBorder = parseFloat(style.borderLeftWidth) || 0;
+  const rightBorder = parseFloat(style.borderRightWidth) || 0;
+  const left = Math.max(0, scroller.clientLeft - leftBorder);
+  const right = Math.max(0, scroller.offsetWidth - scroller.clientWidth - leftBorder - rightBorder - left);
+  const [start, end] = style.direction === 'rtl' ? [right, left] : [left, right];
+  scroller.style.setProperty('--scroll-gutter-start', start + 'px');
+  scroller.style.setProperty('--scroll-gutter-end', end + 'px');
 }
 
-export function bindFollowBottom(scroller) {
-  const tolerance = 2;
-  let following = true;
-  let previousEnd = 0;
+export function mountScrollableContainer(scroller, { balanceInline = false, fadeBelow = false, followBottom = false } = {}) {
+  const edge = scroller.parentElement;
   const end = () => scroller.scrollHeight - scroller.clientHeight;
+  let following = followBottom;
+  let previousEnd = 0;
 
   function setFollowing(value) {
     following = value;
     scroller.toggleAttribute('data-follow-bottom', value);
   }
 
-  function align() {
-    if (!scroller.clientHeight) return;
-    previousEnd = end();
-    if (following && scroller.scrollTop !== previousEnd) scroller.scrollTop = previousEnd;
+  function paintFade() {
+    if (fadeBelow) edge.toggleAttribute('data-more-below', scroller.clientHeight > 0 && end() - scroller.scrollTop > 1);
+  }
+
+  function layoutChanged() {
+    if (balanceInline && scroller.clientWidth) measureInlineGutters(scroller);
+    if (followBottom && scroller.clientHeight) {
+      previousEnd = end();
+      if (following && scroller.scrollTop !== previousEnd) scroller.scrollTop = previousEnd;
+    }
+    paintFade();
   }
 
   function positionChanged() {
-    if (!scroller.clientHeight) return;
-    const currentEnd = end();
-    setFollowing(currentEnd - scroller.scrollTop <= tolerance);
-    previousEnd = currentEnd;
+    if (followBottom && scroller.clientHeight) {
+      previousEnd = end();
+      setFollowing(previousEnd - scroller.scrollTop <= bottomGap);
+    }
+    paintFade();
   }
 
-  const observer = new ResizeObserver(align);
+  const observer = new ResizeObserver(layoutChanged);
   observer.observe(scroller);
-  for (const content of scroller.children) observer.observe(content);
-  // Replacing an image can briefly shrink and clamp the scroller, even if
-  // the final content has the same height and never triggers ResizeObserver.
-  new MutationObserver(align).observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
-  scroller.addEventListener('scroll', () => {
-    if (following && end() !== previousEnd) align();
-    else positionChanged();
-  }, { passive: true });
-  setFollowing(true);
-  return {
-    follow() { setFollowing(true); align(); },
-    layoutChanged: align,
-    positionChanged,
-  };
+  if (fadeBelow || followBottom) {
+    for (const content of scroller.children) observer.observe(content);
+    scroller.addEventListener('scroll', () => {
+      if (following && end() !== previousEnd) layoutChanged();
+      else positionChanged();
+    }, { passive: true });
+  }
+  if (balanceInline) scroller.setAttribute('data-balanced-scroll-padding', '');
+  if (followBottom) {
+    // A transient shrink can clamp scrollTop even if the layout has the same
+    // final height and ResizeObserver never sees the change.
+    new MutationObserver(layoutChanged).observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+    setFollowing(true);
+  }
+  layoutChanged();
+  return { follow() { setFollowing(true); layoutChanged(); }, layoutChanged, positionChanged };
 }
