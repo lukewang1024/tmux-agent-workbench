@@ -205,6 +205,7 @@ impl Tmux {
 
     fn output(&self, args: &[&str]) -> Result<String, TmuxError> {
         let output = crate::command::new("tmux")
+            .arg("-u")
             .arg("-S")
             .arg(&self.server.socket_path)
             .args(args)
@@ -226,6 +227,7 @@ impl Tmux {
             return Err(TmuxError::Interrupted);
         }
         let mut child = crate::command::new("tmux")
+            .arg("-u")
             .arg("-S")
             .arg(&self.server.socket_path)
             .args(args)

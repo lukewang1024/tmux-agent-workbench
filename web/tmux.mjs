@@ -97,7 +97,7 @@ export class LocalNode {
   }
 
   arguments(args) {
-    return this.socket ? ['-S', this.socket, ...args] : args;
+    return this.socket ? ['-u', '-S', this.socket, ...args] : ['-u', ...args];
   }
 
   async tmux(args, encoding = 'utf8') {

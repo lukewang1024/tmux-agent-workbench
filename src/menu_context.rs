@@ -35,6 +35,7 @@ pub(crate) struct Member {
 
 pub(crate) fn tmux(args: &[&str]) -> Result<String> {
     let mut cmd = crate::command::new("tmux");
+    cmd.arg("-u");
     if let Ok(server) = ServerIdentity::discover() {
         cmd.args(server.tmux_args());
     }
