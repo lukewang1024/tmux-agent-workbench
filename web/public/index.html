@@ -176,11 +176,11 @@
                   <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" title="{{attachImages}}" hidden>
                     <svg class="glyph" aria-hidden="true"><use href="#icon-attach"></use></svg>
                   </button>
-                  <textarea class="scrollable" rows="1" id="chat-input" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
+                  <textarea class="scrollable" rows="1" id="chat-input" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
                   <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" title="{{stopCurrentTurn}}" hidden>
                     <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
                   </button>
-                  <button class="composer-send" type="submit" id="send" aria-label="{{send}}" title="{{send}}" aria-keyshortcuts="Meta+Enter Control+Enter">
+                  <button class="composer-send" type="submit" id="send" aria-label="{{send}}" title="{{send}}" aria-keyshortcuts="Enter">
                     <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
                   </button>
                 </form>

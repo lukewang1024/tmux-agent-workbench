@@ -17,10 +17,11 @@ is idle, working or done. Codex handles submitting the message in the active
 conversation. Respond to permission prompts on the Agent's machine.
 Use **Attach images** or paste an image into the composer to send up to three
 images with an optional caption. Remote Agents need an updated Web connector.
-Press **Command+Enter** or **Control+Enter** to send from the composer. Expand
-an Agent message's tool activity and select an entry to view its status and
-recorded duration. For exec calls, the detail also shows the command,
-available text output and any recorded exit code. Output is fetched when the
+Press **Enter** to send from the composer. Hold **Shift**, **Ctrl**, **Alt**, or
+**Cmd** with **Enter** to insert a newline. Press **Tab** to accept a command or
+skill suggestion. Expand an Agent message's tool activity and select an entry
+to view its status and recorded duration. For exec calls, the detail also shows
+the command, available text output and any recorded exit code. Output is fetched when the
 detail opens. Remote output requires a connector that supports tool results.
 
 Drag the separators to resize the list, conversation and preview. You can also

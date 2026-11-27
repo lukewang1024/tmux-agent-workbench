@@ -2256,11 +2256,18 @@ chatInput.addEventListener('compositionend', () => {
   chatState.saveDraft(conversationKey(), chatInput.value);
   updateSuggestions();
 });
+function submitComposer() {
+  if (!byId('send').disabled) chatForm.requestSubmit();
+}
+
 chatInput.addEventListener('keydown', (event) => {
-  if (event.isComposing || composingPrompt) return;
-  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+  if (event.isComposing || composingPrompt || event.keyCode === 229) return;
+  if (event.key === 'Enter') {
     event.preventDefault();
-    if (!event.repeat && !byId('send').disabled) chatForm.requestSubmit();
+    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
+      chatInput.setRangeText('\n', chatInput.selectionStart, chatInput.selectionEnd, 'end');
+      chatInput.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak' }));
+    } else if (!event.repeat) submitComposer();
     return;
   }
   if (byId('chat-suggestions').hidden) return;
@@ -2268,7 +2275,7 @@ chatInput.addEventListener('keydown', (event) => {
     event.preventDefault();
     event.stopPropagation();
     hideSuggestions();
-  } else if (suggestionItems.length && ['Enter', 'Tab'].includes(event.key)) {
+  } else if (suggestionItems.length && event.key === 'Tab' && !event.shiftKey) {
     event.preventDefault();
     chooseSuggestion(suggestionItems[suggestionIndex]);
   } else if (suggestionItems.length && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
@@ -2278,6 +2285,12 @@ chatInput.addEventListener('keydown', (event) => {
     updateSuggestions();
     byId('suggestion-' + suggestionIndex)?.scrollIntoView({ block: 'nearest' });
   }
+});
+chatInput.addEventListener('beforeinput', (event) => {
+  // Some on-screen keyboards send an editing event without an Enter keydown.
+  if (event.inputType !== 'insertLineBreak' || !event.cancelable || event.isComposing || composingPrompt) return;
+  event.preventDefault();
+  submitComposer();
 });
 byId('close').addEventListener('click', closeSheet);
 overlay.addEventListener('click', (event) => { if (event.target === overlay) closeSheet(); });
