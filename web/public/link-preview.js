@@ -1,4 +1,5 @@
 import { renderWorkspaceFile } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
+import { bindMarkdownImage, embeddedImageURL } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { androidMirrorHost, androidOrigin, githubMarkdownEndpoint } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { readerArticle } from './reader-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -142,7 +143,7 @@ export function syncFrameAppearance(frameDocument) {
   root.dataset.motion = document.documentElement.dataset.motion;
 }
 
-function renderContentFrame(page, source, { label, onEscape }, render) {
+function renderContentFrame(page, { label, onEscape }, render) {
   // The parent builds the preview and owns its interactions. The frame runs no scripts.
   const frame = linkFrame(label, 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
   frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -156,8 +157,7 @@ function renderContentFrame(page, source, { label, onEscape }, render) {
     syncFrameAppearance(frameDocument);
     const policy = frameDocument.createElement('meta');
     policy.httpEquiv = 'Content-Security-Policy';
-    policy.content = "default-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; img-src data:"
-      + (source.imageRoot ? ' ' + source.imageRoot : '');
+    policy.content = "default-src 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; img-src data: https:";
     const style = frameDocument.createElement('link');
     style.rel = 'stylesheet';
     style.href = new URL('./style.css?v=WORKBENCH_CACHE_VERSION', import.meta.url).href;
@@ -198,20 +198,18 @@ function mdnMarkdown(raw) {
   return title ? '# ' + title + '\n\n' + body : body;
 }
 
-function prepareImages(fragment, source, origin) {
+function prepareImages(fragment, source, origin, t) {
   for (const image of fragment.querySelectorAll('img[src]')) {
-    let url;
     const base = source.raw || (source.mdn ? source.endpoint : origin);
-    try { url = new URL(image.getAttribute('src'), base); } catch { /* Fall back to the image description. */ }
+    let url = embeddedImageURL(image.getAttribute('src'), base);
     if (source.android && url?.origin === androidOrigin) url.hostname = androidMirrorHost;
-    if (!source.imageRoot || !url || url.username || url.password || !url.href.startsWith(source.imageRoot)) {
-      image.replaceWith(document.createTextNode(image.alt));
-      continue;
+    if (url?.origin === 'https://github.com') {
+      const rawPath = url.pathname.match(/^(\/[^/]+\/[^/]+)\/(?:blob|raw)(\/.+)$/);
+      if (rawPath) url = new URL(rawPath[1] + rawPath[2], 'https://raw.githubusercontent.com');
     }
+    if (!url) { image.replaceWith(image.alt); continue; }
+    bindMarkdownImage(image, t);
     image.src = url.href;
-    image.referrerPolicy = 'no-referrer';
-    image.loading = 'lazy';
-    image.decoding = 'async';
   }
 }
 
@@ -298,7 +296,7 @@ function renderArticle(page, source, url, { t, markdown, openLink }) {
     }
     const template = element('template');
     template.innerHTML = html;
-    prepareImages(template.content, source, base);
+    prepareImages(template.content, source, base, t);
     renderMarkdownDiagrams(template.content, t);
     article.append(template.content);
     bindArticleLinks(article, url, base, openLink);
@@ -335,7 +333,7 @@ export function createLinkPage(url, source, options) {
     }, options.t);
     return page;
   }
-  renderContentFrame(page, source, options, (content) => {
+  renderContentFrame(page, options, (content) => {
     if (source.kind === 'diff') renderDiff(content, source, url, options.t);
     else renderArticle(content, source, url, options);
   });

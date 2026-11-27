@@ -72,7 +72,7 @@ function security(res) {
   res.setHeader('X-Frame-Options', 'DENY');
   const mdnContent = 'https://raw.githubusercontent.com/mdn/content/main/files/ https://raw.githubusercontent.com/mdn/translated-content/main/files/';
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    + "img-src 'self' data: https://docs.github.com/assets/images/ https://developer.android.google.cn/static/ https://raw.githubusercontent.com/; "
+    + "img-src 'self' data: https:; "
     + "connect-src 'self' https://api.github.com/repos/ https://docs.github.com/api/article/body " + mdnContent + "; "
     + "frame-src https: http:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
 }

@@ -4,6 +4,52 @@ const inset = 16;
 const maxZoom = 4;
 const zoomStep = 1.4;
 
+export function embeddedImageURL(href, base) {
+  if (typeof href !== 'string' || !href) return null;
+  try {
+    const url = new URL(href, base);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url;
+    if (url.protocol === 'data:' && href.length <= 1024 * 1024
+        && /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z\d+/=]+$/i.test(href)) return url;
+  } catch { /* Leave the alternative text in the preview. */ }
+  return null;
+}
+
+function viewImage(image, opener, t) {
+  openImageViewer(image, { label: image.alt || t('attachedImage'), closeLabel: t('closeImage'), opener, t });
+}
+
+export function imagePreviewButton(image, t, canOpen) {
+  const preview = button('', 'image-preview', () => {
+    if (!canOpen || canOpen()) viewImage(image, preview, t);
+  });
+  preview.title = t('openImage');
+  preview.setAttribute('aria-label', preview.title);
+  preview.setAttribute('aria-haspopup', 'dialog');
+  image.draggable = false;
+  image.replaceWith(preview);
+  preview.append(image);
+  return preview;
+}
+
+export function bindMarkdownImage(image, t) {
+  image.referrerPolicy = 'no-referrer';
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  const link = image.closest('a[href]');
+  if (!link) return imagePreviewButton(image, t);
+  image.classList.add('linked-preview-image');
+  if (link.childElementCount === 1 && !link.textContent.trim()) link.setAttribute('aria-haspopup', 'dialog');
+  link.addEventListener('click', (event) => {
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !image.naturalWidth) return;
+    if (event.target !== image && (event.detail || link.childElementCount !== 1 || link.textContent.trim())) return;
+    event.preventDefault();
+    event.stopPropagation();
+    viewImage(image, link, t);
+  });
+  return image;
+}
+
 function iconButton(icon, label, action) {
   const control = button('', 'row-action', action);
   control.title = label;
@@ -43,14 +89,19 @@ export function openImageViewer(image, { width = image.naturalWidth, height = im
   plane.className = 'image-viewer-plane';
   plane.width = width;
   plane.height = height;
+  plane.loading = 'eager';
   plane.draggable = false;
   viewport.append(plane);
   dialog.append(header, viewport);
-  dialog.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') event.stopPropagation();
-  });
   document.body.append(dialog);
   dialog.showModal();
+  const shortcuts = new AbortController();
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !dialog.open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dialog.close();
+  }, { capture: true, signal: shortcuts.signal });
 
   let fitScale;
   const zoomState = window.Panzoom(plane, {
@@ -116,6 +167,7 @@ export function openImageViewer(image, { width = image.naturalWidth, height = im
   resize();
 
   dialog.addEventListener('close', () => {
+    shortcuts.abort();
     observer.disconnect();
     zoomState.destroy();
     dialog.remove();

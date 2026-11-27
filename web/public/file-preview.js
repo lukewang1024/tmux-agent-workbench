@@ -1,4 +1,5 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindMarkdownImage, embeddedImageURL } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -32,7 +33,39 @@ function renderSourceFile(text, name, line) {
   return view;
 }
 
-export function renderWorkspaceFile(file, source, { fileMarkdown, openLink, t }) {
+function workspaceImages(article, fragment, base, { source, readFile, t }) {
+  const pending = [];
+  for (const image of fragment.querySelectorAll('img[src]')) {
+    const href = image.getAttribute('src');
+    const external = embeddedImageURL(href, base);
+    if (external) {
+      bindMarkdownImage(image, t);
+      image.src = external.href;
+      continue;
+    }
+    const local = workspaceLink(href);
+    if (!local) { image.replaceWith(image.alt); continue; }
+    const url = new URL(encodePath(local.path), base);
+    image.removeAttribute('src');
+    pending.push({ image, preview: bindMarkdownImage(image, t), path: decodeURIComponent(url.pathname) });
+  }
+  if (!pending.length) return;
+  requestAnimationFrame(async () => {
+    for (const { image, preview, path } of pending) {
+      if (!article.isConnected) return;
+      try {
+        const file = await readFile(source.target, path);
+        if (!article.isConnected) return;
+        if (imageTypes.has(file.mime)) image.src = 'data:' + file.mime + ';base64,' + file.content;
+        else preview.replaceWith(image.alt);
+      } catch {
+        if (article.isConnected) preview.replaceWith(image.alt);
+      }
+    }
+  });
+}
+
+export function renderWorkspaceFile(file, source, { fileMarkdown, openLink, readFile, t }) {
   if (imageTypes.has(file.mime)) {
     const image = make('img', 'workspace-file-image');
     image.alt = file.name;
@@ -46,7 +79,7 @@ export function renderWorkspaceFile(file, source, { fileMarkdown, openLink, t })
     const template = make('template');
     template.innerHTML = fileMarkdown.render(text);
     const base = 'file://' + encodePath(file.path);
-    for (const image of template.content.querySelectorAll('img')) image.replaceWith(image.alt);
+    workspaceImages(article, template.content, base, { source, readFile, t });
     for (const link of template.content.querySelectorAll('a[href]')) {
       const href = link.getAttribute('href');
       const local = workspaceLink(href);

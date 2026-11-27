@@ -5,10 +5,21 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { readWorkspaceFile } from '../file-preview.mjs';
 import { githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
+import { embeddedImageURL } from '../public/image-viewer.js';
 import { previewResponseError } from '../public/link-preview.js';
 import { androidDocURL } from '../android-docs.mjs';
 
 const source = (url) => linkPreviewSource(new URL(url));
+
+test('Markdown image URLs allow HTTPS and embedded raster images', () => {
+  const base = 'https://example.org/docs/charts.md';
+  assert.equal(embeddedImageURL('./charts/share%20rate.png', base).href, 'https://example.org/docs/charts/share%20rate.png');
+  assert.equal(embeddedImageURL('data:image/png;base64,AA==', base).href, 'data:image/png;base64,AA==');
+  for (const href of ['', 'file:///tmp/example.png', 'javascript:alert(1)', 'http://example.org/image.png',
+    'https://user:secret@example.org/image.png', 'data:image/svg+xml;base64,AA==']) {
+    assert.equal(embeddedImageURL(href, base), null);
+  }
+});
 
 test('web preview failures distinguish rate limits, temporary service errors, and unavailable content', () => {
   const github = 'https://api.github.com/repos/owner/project/readme';
@@ -47,7 +58,6 @@ test('GitHub links resolve only to the public preview endpoints', () => {
   assert.equal(markdown.kind, 'article');
   assert.equal(new URL(markdown.endpoint, 'http://localhost').searchParams.get('path'), blob);
   assert.equal(markdown.raw, 'https://raw.githubusercontent.com/owner/project/feature/docs/diagram%20notes.md');
-  assert.equal(markdown.imageRoot, 'https://raw.githubusercontent.com/owner/project/');
   for (const path of ['//remote.example/note.md', '/owner/repo/blob/main/a.js',
     '/owner/repo/blob/main/%2e%2e/note.md', '/owner/repo/blob/main/%2fnote.md']) assert.equal(githubMarkdownURL(path), null);
   assert.equal(source('https://github.com/owner/repository/issues'), null);

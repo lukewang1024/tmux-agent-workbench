@@ -264,6 +264,7 @@ button:disabled { opacity: .51; cursor: default; }
 .draft-image { position: relative; }
 .image-preview { display: inline-grid; place-items: center; min-inline-size: 0; max-inline-size: 100%; padding: 0; border: 0; border-radius: 7px; background: transparent; cursor: zoom-in; }
 .image-preview img { display: block; inline-size: auto; block-size: auto; max-inline-size: 100%; border-radius: inherit; }
+.linked-preview-image { cursor: zoom-in; }
 .draft-image .image-preview { min-inline-size: 32px; min-block-size: 28px; max-inline-size: 76px; }
 .draft-image img { max-block-size: 52px; }
 .message-images .image-preview { max-inline-size: min(100%, 360px); }

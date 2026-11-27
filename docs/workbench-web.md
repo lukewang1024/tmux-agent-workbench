@@ -58,6 +58,8 @@ text, Markdown and PNG, JPEG, GIF or WebP files up to 768 KiB from the Agent's
 workspace. Source previews show line numbers and highlight recognized languages.
 A line suffix such as `src/example.js:24` opens and highlights that line.
 Remote file previews require a connector that supports the file preview command.
+Markdown previews show embedded images from the Agent workspace, HTTPS links
+and raster data URLs. Select an image to open the zoomable image viewer.
 
 Use **Preview diagram** on a Mermaid code block in a conversation to open the
 diagram in the sidebar. Markdown previews render Mermaid diagrams inline, and

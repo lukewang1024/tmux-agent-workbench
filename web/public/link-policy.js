@@ -65,9 +65,8 @@ export function githubMarkdownEndpoint(path) {
 function githubSource({ pathname }) {
   const raw = githubMarkdownURL(pathname);
   if (raw) {
-    const repository = raw.pathname.split('/').slice(1, 3).join('/');
     return { kind: 'article', endpoint: githubMarkdownEndpoint(pathname),
-      mime: 'text/plain', imageRoot: raw.origin + '/' + repository + '/', raw: raw.href };
+      mime: 'text/plain', raw: raw.href };
   }
   const match = /^\/([a-z\d-]{1,39})\/([a-z\d_.-]{1,100})(?:\/pull\/([1-9]\d{0,14})\/files)?\/?$/i.exec(pathname);
   if (!match) return null;
@@ -82,7 +81,7 @@ function githubSource({ pathname }) {
 function githubDocsSource({ pathname }) {
   if (!/^\/[a-z]{2}(?:-[a-z]{2})?(?:\/[a-z\d][a-z\d.@_-]*){2,}\/?$/i.test(pathname)) return null;
   const endpoint = githubDocsOrigin + '/api/article/body?' + new URLSearchParams({ pathname: pathname.replace(/\/$/, '') });
-  return { kind: 'article', endpoint, mime: 'text/markdown', imageRoot: githubDocsOrigin + '/assets/images/' };
+  return { kind: 'article', endpoint, mime: 'text/markdown' };
 }
 
 function mdnSource({ pathname }) {
@@ -90,14 +89,13 @@ function mdnSource({ pathname }) {
   if (!match) return null;
   const [, language, slug] = match.map((part) => part.toLowerCase());
   const repo = language === 'en-us' ? 'content' : 'translated-content';
-  const imageRoot = 'https://raw.githubusercontent.com/mdn/' + repo + '/main/files/';
-  return { kind: 'article', endpoint: imageRoot + language + '/' + slug + '/index.md',
-    mime: 'text/plain', imageRoot, mdn: true };
+  const endpoint = 'https://raw.githubusercontent.com/mdn/' + repo + '/main/files/' + language + '/' + slug + '/index.md';
+  return { kind: 'article', endpoint, mime: 'text/plain', mdn: true };
 }
 
 function androidSource({ pathname }) {
   const endpoint = '/api/android-doc?' + new URLSearchParams({ path: pathname });
-  return { kind: 'article', endpoint, mime: 'text/markdown', imageRoot: androidMirror + '/static/', android: true };
+  return { kind: 'article', endpoint, mime: 'text/markdown', android: true };
 }
 
 function readerSource(url) {
