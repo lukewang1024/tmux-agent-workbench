@@ -83,9 +83,9 @@
         <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" title="{{newAgent}}" aria-haspopup="dialog">
           <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
         </button>
-        <button class="row-action done-trigger" id="done-trigger" type="button" popovertarget="done-popover" aria-controls="done-popover" aria-expanded="false" aria-label="{{completionNotifications}}" title="{{completionNotifications}}">
+        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" title="{{notifications}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
-          <span id="done-count" aria-hidden="true" hidden></span>
+          <span id="notification-count" aria-hidden="true" hidden></span>
         </button>
       </div>
     </header>
@@ -322,7 +322,6 @@
         <div id="picker-options"></div>
       </section>
     </dialog>
-    <div class="toast" id="toast" role="status" hidden></div>
     <aside class="tool-detail scrollable" id="tool-detail" popover="auto" aria-labelledby="tool-detail-name">
       <header>
         <h2 class="tool-name" id="tool-detail-name"></h2>
@@ -340,24 +339,15 @@
         <p id="tool-result-note" role="status" hidden></p>
       </section>
     </aside>
-    <section class="done-popover scrollable" id="done-popover" popover="auto" aria-label="{{completionNotifications}}">
-      <header><h2>{{completionNotifications}}</h2><button class="plain" id="done-clear" type="button">{{clearCompletions}}</button></header>
-      <div id="done-list"></div>
+    <section class="notification-center scrollable" id="notification-center" popover="auto" aria-labelledby="notification-heading">
+      <header><h2 id="notification-heading">{{notifications}}</h2><button class="plain" id="notification-clear" type="button">{{clearNotifications}}</button></header>
+      <div id="notification-list"></div>
     </section>
-    <div class="done-toast" id="done-toast" hidden>
-      <button class="done-toast-open" id="done-toast-open" type="button">
-        <svg class="glyph" aria-hidden="true"><use href="#icon-check"></use></svg>
-        <span id="done-toast-title" role="status"></span>
-      </button>
-      <button class="row-action" id="done-toast-dismiss" type="button" aria-label="{{dismissCompletionToast}}" title="{{dismissCompletionToast}}">
-        <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
-      </button>
-    </div>
-    <button class="toast reauth" id="reauth" type="button" hidden>{{continueWithPasskey}}</button>
-    <div class="toast update-toast" id="update-toast" hidden>
-      <span role="status">{{updateReady}}</span>
-      <button type="button" class="update-refresh" id="update-refresh">{{reloadApp}}</button>
-      <button type="button" class="update-dismiss" id="update-dismiss" aria-label="{{dismissUpdate}}" title="{{dismissUpdate}}">
+    <div class="notification-toast" id="toast" hidden>
+      <span class="notification-icon" id="notification-icon" aria-hidden="true"></span>
+      <span class="notification-title" id="notification-title" role="status"></span>
+      <button type="button" class="plain notification-action" id="notification-action" hidden></button>
+      <button type="button" class="row-action" id="notification-dismiss" aria-label="{{dismissNotification}}" title="{{dismissNotification}}">
         <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
       </button>
     </div>

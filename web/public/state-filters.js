@@ -7,7 +7,7 @@ export function mountStateFilters(root, { states, names, onToggle }) {
   const strip = root.querySelector('#state-filters');
   const trigger = root.querySelector('#state-filter-trigger');
   const popover = root.querySelector('#state-filter-popover');
-  const fixedControls = [toolbar.querySelector('#new-agent'), toolbar.querySelector('#done-trigger')];
+  const fixedControls = [toolbar.querySelector('#new-agent'), toolbar.querySelector('#notification-trigger')];
   const isOpen = () => popover.matches(':popover-open');
 
   function close() {

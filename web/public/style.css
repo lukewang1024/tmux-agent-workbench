@@ -40,8 +40,6 @@
   --shadow: #17191e25;
   --handle: var(--raised);
   --scrollbar-thumb: color-mix(in srgb, var(--muted), transparent 45%);
-  --toast-fill: var(--primary-fill);
-  --toast-button: color-mix(in srgb, var(--toast-fill), var(--light-ink) 16%);
   --terminal-line: color-mix(in srgb, var(--terminal), var(--terminal-ink) 22%);
   --terminal-control: color-mix(in srgb, var(--terminal), var(--terminal-ink) 9%);
   --good: color-mix(in srgb, var(--state-idle), var(--ink) 50%);
@@ -391,7 +389,7 @@ button { touch-action: manipulation; }
 .module-trigger .brand-mark { width: 22px; height: 22px; flex: none; }
 .module-trigger .glyph, .machine-trigger .glyph, .sheet-row > .glyph { width: 16px; height: 16px; color: var(--muted); }
 .workspace-actions { --toolbar-control-size: 30px; display: flex; justify-content: flex-end; align-items: center; min-width: 0; gap: 5px; }
-.workspace-actions :is(.machine-trigger, .new-agent, .done-trigger, .filter-chip, .state-filter-trigger) {
+.workspace-actions :is(.machine-trigger, .new-agent, .notification-trigger, .filter-chip, .state-filter-trigger) {
   min-block-size: var(--toolbar-control-size);
   block-size: var(--toolbar-control-size);
   border: 1px solid var(--line);
@@ -404,19 +402,22 @@ button { touch-action: manipulation; }
 .machine-trigger .machine-mark { display: none; }
 .new-agent { display: inline-grid; place-items: center; flex: none; width: var(--toolbar-control-size); padding: 0; color: var(--accent); }
 .new-agent .glyph { width: 17px; height: 17px; }
-.done-trigger { position: relative; flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
-#done-count { position: absolute; inset-block-start: 1px; inset-inline-end: 0; min-inline-size: 15px; padding: 0 3px; border-radius: 9px; background: var(--primary-fill); color: var(--light-ink); font-size: 10px; line-height: 15px; }
-.done-popover { position: fixed; inset: var(--done-top) auto auto var(--done-left); width: min(330px, calc(100% - 16px)); max-height: min(60dvh, 480px); overflow: auto; overscroll-behavior: contain; margin: 0; padding: 6px; border: 1px solid var(--outline); border-radius: 12px; background: var(--paper); color: var(--ink); box-shadow: 0 8px 26px var(--shadow); }
-.done-popover header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-inline: 6px; }
-.done-popover h2 { font-size: 14px; }
-.done-popover .plain { min-height: 34px; font-size: 12px; }
-.done-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-height: 42px; padding: 5px 7px; border: 0; border-radius: 6px; background: transparent; text-align: start; font-size: 13px; }
-.done-row .glyph { width: 14px; height: 14px; color: var(--muted); }
-.done-toast { position: fixed; z-index: 7; inset-block-start: calc(var(--toolbar-height) + env(safe-area-inset-top) + 6px); inset-inline: 8px; display: flex; width: fit-content; max-width: calc(100% - 16px); margin-inline: auto; padding: 2px 3px; border: 1px solid var(--outline); border-radius: 11px; background: var(--paper); box-shadow: 0 4px 18px var(--shadow); }
-.done-toast-open { display: flex; align-items: center; gap: 6px; min-width: 0; padding-inline: 6px; border: 0; border-radius: 7px; background: transparent; text-align: start; font-size: 13px; }
-.done-toast-open .glyph { width: 16px; height: 16px; color: var(--good); }
-.done-toast-open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.done-toast > .row-action { flex: none; }
+.notification-trigger { position: relative; flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
+#notification-count { position: absolute; inset-block-start: 1px; inset-inline-end: 0; min-inline-size: 15px; padding: 0 3px; border-radius: 9px; background: var(--primary-fill); color: var(--light-ink); font-size: 10px; line-height: 15px; }
+.notification-center { position: fixed; inset: var(--notice-top) auto auto var(--notice-left); width: min(330px, calc(100% - 16px)); max-height: min(60dvh, 480px); overflow: auto; overscroll-behavior: contain; margin: 0; padding: 6px; border: 1px solid var(--outline); border-radius: 12px; background: var(--paper); color: var(--ink); box-shadow: 0 8px 26px var(--shadow); }
+.notification-center header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-inline: 6px; }
+.notification-center h2 { font-size: 14px; }
+.notification-center .plain { min-height: 34px; font-size: 12px; }
+.notification-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 42px; padding: 5px 7px; border: 0; border-radius: 6px; background: transparent; text-align: start; font-size: 13px; }
+.notification-row .row-copy { min-width: 0; flex: 1; }
+.notification-row .row-copy b { white-space: normal; overflow-wrap: anywhere; }
+.notification-row .glyph { flex: none; width: 14px; height: 14px; color: var(--muted); }
+.notification-toast { position: fixed; z-index: 7; inset-block-start: calc(var(--toolbar-height) + env(safe-area-inset-top) + 6px); inset-inline: 8px; display: flex; align-items: center; gap: 6px; width: fit-content; max-width: min(425px, calc(100% - 16px)); margin-inline: auto; padding: 3px 4px 3px 8px; border: 1px solid var(--outline); border-radius: 11px; background: var(--paper); box-shadow: 0 4px 18px var(--shadow); font-size: 13px; }
+.notification-icon { display: grid; flex: none; color: var(--accent); }
+.notification-icon .glyph { width: 16px; height: 16px; }
+.notification-title { display: -webkit-box; min-width: 0; overflow: hidden; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.notification-toast :is(.notification-action, .row-action) { flex: none; min-height: 31px; }
+.notification-toast .notification-action { padding-inline: 6px; font-size: 12px; white-space: nowrap; }
 .app-body { display: grid; min-width: 0; min-height: 0; grid-row: 2; }
 .app[data-route="agents"] .app-body, .app[data-route="sessions"] .app-body { grid-row: 1 / -1; }
 .login { align-items: center; }
@@ -692,12 +693,12 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .module-trigger:hover, .machine-trigger:hover, .new-agent:not(:disabled):hover, .filter-chip:hover, .plain:hover, .back-button:hover, .row-action:not(.has-item-menu > .row-action):hover { background: var(--control-hover); }
   .record-row:hover, .pane-actions:hover { background: var(--hover); }
   .record-row:has(.agent-row[aria-current="true"]):hover { background: var(--active); }
-  .node-button:hover, .profile-row:hover, .sheet-row:hover, .done-row:hover, .done-toast-open:hover { background: var(--hover); }
+  .node-button:hover, .profile-row:hover, .sheet-row:hover, button.notification-row:hover { background: var(--hover); }
   .picker-button:hover { background: var(--quiet); }
   .terminal-bar .picker-button:hover { background: var(--terminal-control); }
   .primary:hover { background: var(--primary-hover); }
   .composer-send:not(:disabled):hover { background: var(--send-hover); }
-  .workspace-actions :is(.machine-trigger, .new-agent, .done-trigger, .filter-chip, .state-filter-trigger):not(:disabled):hover { background: var(--control-hover); }
+  .workspace-actions :is(.machine-trigger, .new-agent, .notification-trigger, .filter-chip, .state-filter-trigger):not(:disabled):hover { background: var(--control-hover); }
 }
 .has-item-menu:is(.is-pressed, :has(> .item-menu[aria-expanded="true"])) { background: var(--active); }
 :root[data-motion="full"] .overlay[open]:not([data-position="anchored"]) > .sheet { animation: sheet-in 160ms ease-out; }
@@ -765,8 +766,6 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .quota-toolbar { display: flex; margin-top: 8px; align-items: center; gap: 8px; justify-content: space-between; }
 .quota-note { font-size: 12px; color: var(--muted); }
 .message-error { color: var(--danger); font-size: 13px; margin-bottom: 8px; }
-.toast { position: fixed; z-index: 6; bottom: max(18px, env(safe-area-inset-bottom)); right: 19px; max-width: min(90%, 410px); padding: 9px 13px; border-radius: 9px; color: var(--light-ink); background: var(--toast-fill); font-size: 13px; overflow-wrap: anywhere; }
-.toast.reauth { inset: max(5px, env(safe-area-inset-top)) 8px auto auto; border: 0; font-weight: 650; }
 .connection-overlay {
   position: fixed; z-index: 8; inset: 0; display: grid; place-items: center;
   padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
@@ -785,13 +784,3 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   border-top-color: var(--accent); border-radius: 50%;
 }
 :root[data-motion="full"] .connection-progress { animation: sending 950ms linear infinite; }
-.toast.update-toast { inset-block-start: calc(var(--toolbar-height) + env(safe-area-inset-top) + 4px); bottom: auto; display: flex; align-items: center; gap: 7px; padding: 5px 6px 5px 10px; background: var(--toast-fill); }
-.update-toast span { flex: 1; }
-.update-toast button { min-height: 31px; padding: 0 7px; border: 0; border-radius: 5px; background: var(--toast-button); color: var(--light-ink); white-space: nowrap; font-size: 12px; }
-.update-toast .update-dismiss { display: grid; place-items: center; min-width: 30px; padding: 0; background: transparent; }
-.update-dismiss .glyph { width: 17px; height: 17px; }
-@media (max-width: 767px) {
-  .toast { bottom: max(8px, env(safe-area-inset-bottom)); left: 12px; right: 12px; margin-inline: auto; }
-  .app[data-ime] .toast { bottom: 12px; }
-  .app[data-ime] .toast.update-toast { bottom: auto; }
-}

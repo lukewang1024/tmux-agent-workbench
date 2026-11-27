@@ -156,9 +156,11 @@ localhost as a secure context for Service Workers and WebAuthn.
 Complete Passkey enrollment and choose Add to home screen, then Install in
 Chrome. You can also use the installation control in Profile → Settings. Keep the
 tunnel running whenever you open or use the installed app. The service worker
-caches the app shell and provider icons. When an update is ready, choose
-**Refresh** or dismiss the notification. Conversation history and terminal
-data are fetched on demand.
+caches the app shell and provider icons. The top banner shows one notification
+at a time. The bell keeps updates, Agent completions and recent operation
+feedback after the banner closes. Choose **Refresh** from either the banner
+or the notification center when an update is ready. Conversation history and
+terminal data are fetched on demand.
 
 If an older installed app still shows its previous interface, open
 http://localhost:7080/?refresh=1 with the tunnel running. This uses the
@@ -259,7 +261,7 @@ flowchart TD
     App --> Chat["Conversation<br/>chat-state.js · composer-images.js<br/>composer-focus.js · message-tools.js"]
     App --> Filters["Agent state filters<br/>state-filters.js"]
     App --> Panel["Preview pane<br/>link-panel.js<br/>link-tabs.js · link-policy.js"]
-    App --> Runtime["Terminal and status<br/>terminal.js · connection.js<br/>done-notifications.js"]
+    App --> Runtime["Terminal and status<br/>terminal.js · connection.js<br/>notifications.js"]
     Panel --> Content["Preview content<br/>link-preview.js<br/>reader-preview.js · file-preview.js"]
     Content --> Diagram["Diagram preview<br/>mermaid-preview.js"]
     Chat -.-> Diagram

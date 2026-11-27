@@ -4,12 +4,12 @@ import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { bindBackButton, button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { mountDoneNotifications } from './done-notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActivity } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
+import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { bindScrollEdges } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
@@ -62,7 +62,6 @@ let machinePaletteIndexes = new Map();
 let overview = '';
 let active = null;
 let activeKey = '';
-let toastTimer;
 let refreshing = 0;
 let syncing = false;
 let launching = null;
@@ -95,7 +94,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
   readFile: (target, path) => api('/api/file-preview', 'POST', { ...target, path }),
 });
 const setDetailBackLabel = bindBackButton(byId('back'), back);
-const doneNotifications = mountDoneNotifications(app, { t, openAgent: openCompletedAgent });
+const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   states, names: stateNames,
   onToggle(state) {
@@ -140,11 +139,7 @@ function status(id, message = '') {
   element.hidden = !message;
 }
 
-function toast(message) {
-  clearTimeout(toastTimer);
-  status('toast', message);
-  toastTimer = setTimeout(() => status('toast'), 4800);
-}
+function toast(message) { notifications.feedback(message); }
 
 function readEnrollment() {
   const invite = new URLSearchParams(location.hash.slice(1)).get('invite');
@@ -189,7 +184,7 @@ function setDisconnected(value) {
   if (disconnected === value) return;
   disconnected = value;
   if (value) {
-    doneNotifications.hide();
+    notifications.hide();
     stateFilters.close();
     linkPanel.closeTabPicker();
     placeConnectionOverlay();
@@ -334,7 +329,7 @@ function paintHeader() {
   const hidden = !signedIn || (isWorkspace() && opened && mobile.matches)
     || (route === 'mine' && minePage !== 'home');
   toolbar.hidden = hidden;
-  if (hidden || !isWorkspace()) doneNotifications.hide();
+  if (hidden || !isWorkspace()) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !isWorkspace();
   stateFilters.setVisible(route === 'agents' && !hidden);
@@ -784,7 +779,7 @@ async function acknowledgeOpened(item, pane) {
   const agent = item.sessionRecord
     ? machine?.agents?.find((record) => record.pane.key === pane && record.completion && !record.exited)
     : item;
-  if (agent?.pane) doneNotifications.read(item.node, agent.id, agent.pane.key);
+  if (agent?.pane) notifications.readAgent(item.node, agent.id, agent.pane.key);
   if (!agent?.completion) return;
   try {
     await api('/api/attention', 'POST', { node: item.node, pane: agent.pane.key, agent: agent.id, event: agent.completion });
@@ -1908,7 +1903,7 @@ async function refresh(force = false) {
     if (fingerprint !== overview || force) {
       promoteChats(result.nodes);
       machines = result.nodes;
-      doneNotifications.observe(machines);
+      notifications.observeAgents(machines);
       overview = fingerprint;
       if (isWorkspace()) paintWorkspace();
       else {
@@ -2089,7 +2084,6 @@ function signedOn() {
 function signedOut() {
   authGeneration++;
   reauthRequired = false;
-  byId('reauth').hidden = true;
   signedIn = false;
   route = 'login';
   machines = [];
@@ -2109,7 +2103,7 @@ function signedOut() {
   stopping = null;
   byId('outgoing-messages').replaceChildren();
   linkPanel.reset();
-  doneNotifications.reset();
+  notifications.resetAccount();
   byId('messages').replaceChildren();
   byId('groups').replaceChildren();
   byId('node-list').replaceChildren();
@@ -2127,26 +2121,31 @@ function signedOut() {
 function requirePasskey() {
   if (!signedIn || reauthRequired) return;
   reauthRequired = true;
-  byId('reauth').hidden = false;
+  showPasskeyNotice();
   if (route === 'agents' && supportsChat()) paintComposer();
 }
 
-byId('reauth').addEventListener('click', async (event) => {
-  const trigger = event.currentTarget;
-  if (trigger.disabled) return;
-  trigger.disabled = true;
+function showPasskeyNotice(title = t('passkeyRequired'), busy = false) {
+  notifications.publish({ key: 'passkey', title, icon: 'key', required: true, busy,
+    actionLabel: t('continueWithPasskey'), action: reauthenticate });
+}
+
+async function reauthenticate() {
+  const generation = authGeneration;
+  showPasskeyNotice(t('passkeyRequired'), true);
   try {
     await authenticate();
-    if (!signedIn) return;
+    if (!signedIn || authGeneration !== generation) return;
     authGeneration++;
     reauthRequired = false;
-    trigger.hidden = true;
+    notifications.remove('passkey');
     if (route === 'agents' && supportsChat()) paintComposer();
     terminalView.resume();
     refresh(true);
-  } catch (error) { toast(error.message); }
-  finally { trigger.disabled = false; }
-});
+  } catch (error) {
+    if (signedIn && authGeneration === generation) showPasskeyNotice(error.message);
+  }
+}
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
@@ -2374,21 +2373,17 @@ chatForm.addEventListener('pointerdown', (event) => {
 function watchAppUpdates() {
   const worker = navigator.serviceWorker;
   if (!worker) return;
-  const updateToast = byId('update-toast');
-  let dismissed;
-  let available;
+  let reportedVersion;
   function checkVersion() { worker.controller?.postMessage('workbench-version'); }
   worker.addEventListener('message', (event) => {
     const { type, version } = event.data || {};
-    if (event.source !== worker.controller || type !== 'workbench-version' || typeof version !== 'string') return;
-    available = version;
-    updateToast.hidden = version === appVersion || version === dismissed;
+    if (event.source !== worker.controller || type !== 'workbench-version' || typeof version !== 'string'
+        || version === reportedVersion) return;
+    reportedVersion = version;
+    if (version === appVersion) notifications.remove('app-update');
+    else notifications.publish({ key: 'app-update', title: t('updateReady'), icon: 'download', public: true,
+      actionLabel: t('reloadApp'), action: () => location.reload() });
   });
-  byId('update-dismiss').addEventListener('click', () => {
-    dismissed = available;
-    updateToast.hidden = true;
-  });
-  byId('update-refresh').addEventListener('click', () => window.location.reload());
   worker.addEventListener('controllerchange', checkVersion);
   worker.register('/sw.js', { updateViaCache: 'none' }).then((registration) => {
     checkVersion();

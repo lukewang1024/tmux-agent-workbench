@@ -14,7 +14,7 @@ import { enrollNode, runConnector } from '../connector.mjs';
 import { History } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { ChatState, normalizeHistoryMessage } from '../public/chat-state.js';
-import { DoneNotifications } from '../public/done-notifications.js';
+import { CompletionTracker } from '../public/notifications.js';
 import { startServer } from '../server.mjs';
 import { hash, readJson, Store } from '../state.mjs';
 import { tmuxPalette } from '../theme.mjs';
@@ -247,25 +247,22 @@ test('out-of-order history clears repeated image deliveries while retaining an u
 });
 
 test('completion notifications only add observed working-to-done transitions', () => {
-  const notifications = new DoneNotifications();
+  const tracker = new CompletionTracker();
   const item = (id, state) => ({ id, title: id, state, pane: { key: id + '.pane' } });
   const node = (id, ...agents) => ({ id, name: id, state: 'online', snapshotAvailable: true, agents });
   const initial = [node('local', item('a', 'working'), item('old', 'done')), node('remote', item('b', 'working'))];
-  assert.deepEqual(notifications.observe(initial), []);
+  assert.deepEqual(tracker.observe(initial), { added: [], removed: [] });
   const completed = [node('local', item('a', 'done'), item('old', 'done')), node('remote', item('b', 'done'))];
-  assert.equal(notifications.observe(completed).length, 2);
-  assert.deepEqual(notifications.items.map(({ id }) => id), ['b', 'a']);
-  assert.deepEqual(notifications.observe(completed), []);
-  assert.equal(notifications.read('remote', 'b', 'b.pane'), true);
-  assert.deepEqual(notifications.items.map(({ id }) => id), ['a']);
-  notifications.clear();
-  assert.deepEqual(notifications.observe(completed), []);
-  assert.deepEqual(notifications.items, []);
-  notifications.observe(initial);
-  notifications.observe([initial[0], { id: 'remote', state: 'offline' }]);
-  assert.equal(notifications.observe(completed).length, 2);
-  notifications.observe([node('local', item('a', 'idle'))]);
-  assert.deepEqual(notifications.items, []);
+  assert.deepEqual(tracker.observe(completed).added.map(({ id }) => id), ['a', 'b']);
+  assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
+  tracker.observe(initial);
+  tracker.observe([initial[0], { id: 'remote', state: 'offline' }]);
+  const { added } = tracker.observe(completed);
+  assert.equal(added.length, 2);
+  const { removed } = tracker.observe([node('local', item('a', 'idle'), item('old', 'done'))]);
+  assert.deepEqual(removed, added.map(({ key }) => key));
+  tracker.reset();
+  assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
 });
 
 test('Codex history is tied to an exact rollout and only returns visible text', async (t) => {
@@ -781,8 +778,8 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
       assert.equal((await fetch(badMarkdown)).status, 401);
       assert.equal((await fetch(badMarkdown, { headers: { Cookie: cookie } })).status, 400);
       const worker = await fetch(address + '/sw.js').then((response) => response.text());
-      for (const module of ['chat-state.js', 'composer-focus.js', 'connection.js', 'dom.js', 'done-notifications.js', 'link-actions.js',
-        'link-panel.js', 'link-policy.js', 'mermaid-preview.js', 'message-tools.js', 'terminal.js']) {
+      for (const module of ['chat-state.js', 'composer-focus.js', 'connection.js', 'dom.js', 'link-actions.js',
+        'link-panel.js', 'link-policy.js', 'mermaid-preview.js', 'message-tools.js', 'notifications.js', 'terminal.js']) {
         assert.ok(script.includes('./' + module + '?v=' + version));
         assert.ok(worker.includes('/' + module));
         assert.equal((await fetch(address + '/' + module + '?v=' + version)).status, 200);
