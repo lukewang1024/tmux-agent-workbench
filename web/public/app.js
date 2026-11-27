@@ -663,7 +663,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.name || item.title;
   const actions = [];
-  if (machine.sidebar && item.pane && !item.worker) {
+  if (machine.sidebar && item.pane && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
     const assistant = !session && machine.pinnedAgents?.some((card) => card.pane?.window === target && card.assistant);
     const payload = { node: machine.id, scope: session ? 'session' : 'agent', target, pane: item.pane.key, pinned: !pinned };
@@ -701,13 +701,15 @@ function agentTag(kind, fallback = 'terminal') {
 function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   const session = item.sessionRecord;
   const container = make('div', 'record-row' + (item.worker ? ' worker-row' : ''));
+  container.classList.toggle('expert-row', Boolean(item.expert));
   const row = button('', 'agent-row', () => openRecord(item));
   row.dataset.record = recordKey(item);
   if (row.dataset.record === activeKey && (opened || !mobile.matches)) row.setAttribute('aria-current', 'true');
   const copy = make('span', 'record-copy');
   const title = item.worker ? item.worker.name : item.title;
   const subtype = session ? [t('agentCount', { count: item.agentCount }), item.branch].filter(Boolean).join(' · ')
-    : [item.worker?.title || kindNames[item.kind], machine.sidebar?.sort === 'grouped' ? '' : item.session].filter(Boolean).join(' · ');
+    : [item.expert ? t('directionExpert') : item.worker?.direction ? t('subagent') : item.worker?.title || kindNames[item.kind],
+      !item.expert && machine.sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
   copy.append(make('b', '', title), make('span', 'agent-meta', subtype));
   if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
   const badge = make('span', 'record-state');
@@ -743,10 +745,11 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
     });
     team.prepend(glyph('down'));
     team.setAttribute('aria-expanded', String(expandedTeams.has(key)));
-    team.setAttribute('aria-label', t('teamWorkers', { count: item.team.workers, blocked: item.team.blocked, done: item.team.done }));
+    team.setAttribute('aria-label', t(item.team.direction ? 'directionWorkers' : 'teamWorkers',
+      { count: item.team.workers, blocked: item.team.blocked, done: item.team.done }));
     container.append(team);
   }
-  const canPin = machine.sidebar && item.pane && !item.worker;
+  const canPin = machine.sidebar && item.pane && (!item.worker || item.worker.direction);
   const hasAgent = !session && item.pane && item.kind !== 'shell';
   if (pinned) {
     const marker = glyph('pin');

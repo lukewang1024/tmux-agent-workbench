@@ -456,6 +456,8 @@ enum ActionCommand {
     Navigate(StatusMenuKind, MenuOptions),
     Tmux(Vec<String>),
     NewSession,
+    NewDirection,
+    NewSubagent,
     Switch(crate::switcher::Kind),
     Kill(KillTarget),
     SidebarToggle,
@@ -1276,6 +1278,22 @@ fn actions(
         }
         View::Create => {
             title = tr("Create", "创建").into();
+            if kind == StatusMenuKind::Menu {
+                actions.extend([
+                    Action::new(
+                        "new-direction",
+                        tr("Direction", "方向"),
+                        'd',
+                        ActionCommand::NewDirection,
+                    ),
+                    Action::new(
+                        "new-subagent",
+                        tr("Subagent in this direction", "当前方向的子智能体"),
+                        'u',
+                        ActionCommand::NewSubagent,
+                    ),
+                ]);
+            }
             if kind == StatusMenuKind::Menu {
                 actions.extend([
                     nav(
@@ -3168,6 +3186,31 @@ fn execute_action(
                 &format!("exec ssh-connect connect {}", shell_quote(host)),
             ])?;
         }
+        ActionCommand::NewDirection => {
+            let executable = std::env::current_exe()?;
+            let command = format!(
+                "sh -c 'printf \"Direction name: \"; IFS= read -r name && exec \"$1\" direction create --name \"$name\"' _ {}",
+                shell_quote(&executable.to_string_lossy())
+            );
+            tmux(&[
+                "display-popup",
+                "-E",
+                "-c",
+                client,
+                "-w",
+                "65%",
+                "-h",
+                "30%",
+                &command,
+            ])?;
+        }
+        ActionCommand::NewSubagent => {
+            crate::direction::spawn(
+                &Paths::discover()?,
+                &crate::server::ServerIdentity::discover()?,
+                &context.session,
+            )?;
+        }
         ActionCommand::Launch(settings) => {
             let options = settings.options(options);
             start_agent(&context, &options, &launch_argv(&options)?, false)?;
@@ -3867,7 +3910,14 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Agent", "Pane", "Window", "Session"]
+            [
+                "Direction",
+                "Subagent in this direction",
+                "Agent",
+                "Pane",
+                "Window",
+                "Session"
+            ]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,

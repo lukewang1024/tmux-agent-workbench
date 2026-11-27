@@ -392,6 +392,9 @@ pub(crate) fn request_placement(
     }
     let server = ServerIdentity::from_socket(PathBuf::from(&snapshot.server))
         .map_err(|error| error.to_string())?;
+    if crate::direction::managed(&server, &target.session_id) {
+        return Ok(None);
+    }
     let info = crate::tmux::Tmux::new(server.clone())
         .output_with_timeout(
             &[

@@ -4,9 +4,17 @@ Workbench owns these conventions. Read them with `tmux-agent-workbench conventio
 before operating tmux windows, agents, workspaces, or persistent dev servers.
 Global agent instructions need only point to that command; keep the rules here.
 
-## Automatic direction splits
+## Direction experts
 
-When a direction is full, `title set` leaves the caller in its current window
+A managed direction has one expert in its first tmux window. Its other agents
+stay in the same session. When working in a managed direction, keep the task
+there and send progress to the expert with `tmux-agent-workbench direction report`.
+Open the work of a specific subagent directly when the user asks.
+
+## Automatic direction splits for unmanaged sessions
+
+When legacy auto-split is configured and an unmanaged direction is full,
+`title set` leaves the caller in its current window
 and queues a ticket for Workbench's single machine-wide coding-agent manager
 session. Do not spawn a native subagent or move tmux windows for that ticket.
 Continue the user's task, check `tmux-agent-workbench auto-split status` when

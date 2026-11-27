@@ -304,7 +304,9 @@ without modifying TOML. Older binaries ignore the file, so rollback remains
 safe. To restore normal intervals, set the option to `false` and remove the
 marker file if present; restart sidebars after changing the setting.
 
-Automatic direction splitting is disabled by default. When enabled, a task's
+Managed directions keep their agents together under a direction expert. Legacy
+automatic direction splitting is disabled by default. When enabled for an
+unmanaged direction, a task's
 own agent chooses its direction by meaning, using existing direction names and
 task titles. `title set` counts distinct windows with live local agents in the
 selected direction. Five tasks fit by default. If another placement would
@@ -365,15 +367,28 @@ its own pinned items, which also remain in its scrolling list. Keyboard, wheel,
 and touch navigation can move between pinned cards and ordinary rows. On short
 screens, the pinned menu still contains every pinned item.
 
-Window-scoped `@agent_focus` markers follow Agent window moves; session pins use
-a session-scoped `@workbench_session_focus` marker. A designated personal
-assistant stays first in the Agents view and is automatically pinned again
-when the same thread resumes in another window. The view and sort selection are
+Window-scoped `@agent_focus` markers follow Agent window moves, and session pins
+use a session-scoped `@workbench_session_focus` marker. Legacy personal-assistant
+pinning is available with `[sidebar] personal_assistant = true`. The view and sort selection are
 remembered across sidebars. Agents can be sorted by `grouped` (stable
 session/window/pane order) or `prioritized` (blocked > done > working > idle >
 unknown). Sessions can be sorted by name or priority. Press `d` to toggle
 more detail, including Agent kind, human-readable window/pane indices, process id, state source, hook
 health, and matched rule. Click an item or use the arrow keys to select it.
+
+Use **Create → Direction** in tmux or **New Direction** in Workbench Web to
+open a new session with an expert. **New Subagent** adds a Codex Agent to an
+existing direction. Adopt an existing session with
+`tmux-agent-workbench direction ensure --session '$1'`, using its tmux session
+ID. Workbench inserts the expert as the first window and groups the other agents
+under it, including agents started manually. Expand the expert to see its
+subagents. Their windows can still be opened and pinned individually.
+
+Experts and subagents can see the current roster with
+`tmux-agent-workbench direction status`. An expert can queue an assignment to a
+subagent with `direction assign --pane %123 --message '…'`. A subagent can send
+a progress report with `direction report --message '…'`. Message delivery uses
+the live recipient's Codex thread.
 Mouse hover previews an item and keeps the current selection. Press Enter or
 click the selected item to focus its pane. This also applies to pinned cards.
 The bar on the left spans both lines of the foreground Agent's card and uses

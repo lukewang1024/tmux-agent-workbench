@@ -49,6 +49,12 @@ struct TeamSummary {
     done: usize,
 }
 
+impl TeamSummary {
+    fn direction(&self) -> bool {
+        self.key.starts_with("direction:")
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct TeamMember {
     key: String,
@@ -64,6 +70,7 @@ struct TeamMember {
 struct WorkerDisplay {
     name: String,
     title: String,
+    direction: bool,
 }
 
 type TeamIndex = HashMap<String, TeamMember>;
@@ -428,6 +435,13 @@ fn task_title(text: &str) -> Option<String> {
 }
 
 fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
+    if member.key.starts_with("direction:") {
+        return WorkerDisplay {
+            name: crate::ui_language::text("Subagent", "子智能体").into(),
+            title: agent_topic(agent).into(),
+            direction: true,
+        };
+    }
     let thread = agent
         .thread_name
         .as_deref()
@@ -442,6 +456,50 @@ fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
     WorkerDisplay {
         name: member.name.clone(),
         title,
+        direction: false,
+    }
+}
+
+fn group_directions(
+    snapshot: &Snapshot,
+    roles: &[crate::direction::PaneRole],
+    teams: &mut TeamIndex,
+) {
+    let experts: HashMap<_, _> = roles
+        .iter()
+        .filter(|pane| pane.is_expert() && !pane.dead)
+        .map(|pane| (pane.session.as_str(), pane.pane.as_str()))
+        .collect();
+    for agent in &snapshot.agents {
+        if agent.exited
+            || agent.stale
+            || teams
+                .get(&agent.target.pane_id)
+                .is_some_and(|member| member.team_closed || member.pane_missing)
+        {
+            continue;
+        }
+        let session = agent.target.session_id.as_str();
+        let Some(expert) = experts.get(session) else {
+            continue;
+        };
+        teams.insert(
+            agent.target.pane_id.clone(),
+            TeamMember {
+                key: format!("direction:{session}"),
+                window: agent.target.window_id.clone(),
+                name: if *expert == agent.target.pane_id {
+                    "lead"
+                } else {
+                    "subagent"
+                }
+                .into(),
+                brief: None,
+                assignment: None,
+                pane_missing: false,
+                team_closed: false,
+            },
+        );
     }
 }
 
@@ -499,7 +557,13 @@ fn read_inventory(
     let mut all_panes = HashSet::new();
     let mut focused = FocusWindows::new();
     let mut focused_sessions = FocusSessions::new();
-    let saved_assistant = assistant_window(paths, snapshot);
+    let assistant_enabled = Config::load(&paths.config_file())
+        .unwrap_or_default()
+        .sidebar
+        .personal_assistant;
+    let saved_assistant = assistant_enabled
+        .then(|| assistant_window(paths, snapshot))
+        .flatten();
     for line in inventory.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() == 14 {
@@ -507,7 +571,8 @@ fn read_inventory(
             if fields[13] == "1" && safe_target(fields[5], '$') {
                 focused_sessions.insert(fields[5].to_owned());
             }
-            let assistant = fields[12] == "1" || saved_assistant.as_deref() == Some(fields[0]);
+            let assistant = assistant_enabled
+                && (fields[12] == "1" || saved_assistant.as_deref() == Some(fields[0]));
             if (fields[4] == "1" || assistant)
                 && fields[11] != "sidebar"
                 && safe_target(fields[0], '@')
@@ -672,7 +737,7 @@ pub(crate) fn shared_sidebar_data(
     cache: &mut Option<CachedSidebarInventory>,
     surface: &crate::tmux::SurfaceInventory,
 ) -> Option<SharedSidebarData> {
-    let (teams, focused, sessions, live_panes) =
+    let (mut teams, focused, sessions, live_panes) =
         read_inventory(paths, server, snapshot, cache, Some(surface))?;
     let session_paths: HashSet<_> = snapshot
         .sessions
@@ -702,6 +767,7 @@ pub(crate) fn shared_sidebar_data(
             Some((pane.to_owned(), surface.last_panes.get(window)?.clone()))
         })
         .collect();
+    group_directions(snapshot, &surface.directions, &mut teams);
     Some(SharedSidebarData {
         teams,
         focused,
@@ -1984,10 +2050,11 @@ pub fn add_web_view(
             Row::Agent(agent) => Some(json!({ "id": agent.instance_id })),
             Row::Team(agent, team) => Some(json!({
                 "id": agent.instance_id,
-                "team": { "workers": team.workers, "blocked": team.blocked, "done": team.done },
+                "team": { "workers": team.workers, "blocked": team.blocked, "done": team.done, "direction": team.direction() },
+                "expert": team.direction(),
             })),
             Row::TeamWorker(agent, worker) => Some(json!({
-                "id": agent.instance_id, "worker": { "name": worker.name, "title": worker.title },
+                "id": agent.instance_id, "worker": { "name": worker.name, "title": worker.title, "direction": worker.direction },
             })),
             _ => None,
         })
@@ -2069,6 +2136,7 @@ pub fn add_web_view(
         "pinnedSessions": pinned_sessions,
         "branches": data.branches,
         "launchTool": crate::status_menu::web_launch_tool(paths),
+        "directionLaunch": crate::direction::available().is_ok(),
     });
     Ok(())
 }
@@ -2205,7 +2273,12 @@ fn build_team_rows_filtered(
     state_filter: AgentStateFilter,
 ) -> Vec<Row> {
     let mut agents = snapshot.agents.clone();
-    agents.retain(|agent| state_filter.is_visible(agent.display_state));
+    agents.retain(|agent| {
+        state_filter.is_visible(agent.display_state)
+            || teams
+                .get(&agent.target.pane_id)
+                .is_some_and(|member| member.name == "lead" && member.key.starts_with("direction:"))
+    });
     agents.sort_by_key(stable_agent_key);
     // Only group live agents when the validated lead is present. Unmatched
     // agents remain visible independently.
@@ -2404,10 +2477,23 @@ fn build_pinned_cards(
                     )
                 })
                 .unwrap_or_default();
-            build_focus_cards(&rows, focused)
-                .into_iter()
-                .map(PinnedCard::Agent)
-                .collect()
+            let mut cards = build_focus_cards(&rows, focused);
+            for card in &mut cards {
+                if card.agent.is_none() {
+                    card.agent = snapshot
+                        .into_iter()
+                        .flat_map(|value| &value.agents)
+                        .find(|agent| {
+                            !agent.exited
+                                && agent.target.window_id == card.window.id
+                                && teams
+                                    .get(&agent.target.pane_id)
+                                    .is_some_and(|member| member.key.starts_with("direction:"))
+                        })
+                        .cloned();
+                }
+            }
+            cards.into_iter().map(PinnedCard::Agent).collect()
         }
         SidebarView::Sessions => {
             let mut sessions: Vec<_> = snapshot
@@ -2777,16 +2863,42 @@ fn render_row_with_branches(
             context_line_with_palette(&session_context(session, branch), width, selected, palette)
         }
         Row::Team(agent, summary) => icon_title_line_with_palette(
-            if summary.expanded { "▾" } else { "▸" },
-            agent_topic(agent),
+            if summary.direction() {
+                if summary.expanded {
+                    "▾ ◆"
+                } else {
+                    "▸ ◆"
+                }
+            } else if summary.expanded {
+                "▾"
+            } else {
+                "▸"
+            },
+            if summary.direction() {
+                &agent.target.session_name
+            } else {
+                agent_topic(agent)
+            },
             width,
             Style::default().fg(state_color_with_palette(agent.display_state, palette)),
-            Style::default().fg(palette.foreground),
+            if summary.direction() {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.foreground)
+            },
             selected,
             palette,
         ),
         Row::TeamSub(agent, sort, summary) => {
-            let mut text = if crate::ui_language::name() == "zh" {
+            let mut text = if summary.direction() {
+                format!(
+                    "   {} · {}",
+                    crate::ui_language::text("Expert", "方向专家"),
+                    summary.workers
+                )
+            } else if crate::ui_language::name() == "zh" {
                 format!("   {} 个工作代理", summary.workers)
             } else {
                 format!(

@@ -73,6 +73,8 @@ pub(crate) struct PaneProbe {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SurfaceInventory {
     pub rows: String,
+    #[serde(default)]
+    pub directions: Vec<crate::direction::PaneRole>,
     pub titles: String,
     pub visibility: HashMap<String, bool>,
     pub palette: String,
@@ -396,6 +398,9 @@ impl Tmux {
                 "#{@workbench_task_title}",
                 "#{session_attached}",
                 "#{window_zoomed_flag}",
+                "#{@workbench_direction}",
+                "#{@workbench_direction_expert}",
+                "#{@workbench_direction_thread}",
             ]
             .join(&separator);
             format!("P{separator}{pane_format}{surface_marker}{extra}")
@@ -468,6 +473,7 @@ impl Tmux {
         let mut surface_valid = true;
         let mut surface = with_surface.then(|| SurfaceInventory {
             rows: String::new(),
+            directions: Vec::new(),
             titles: String::new(),
             visibility: HashMap::new(),
             palette: String::new(),
@@ -519,7 +525,7 @@ impl Tmux {
                     let pane: Vec<_> = pane_row.split(&separator).collect();
                     let extra: Vec<_> = extra_row.split(&separator).collect();
                     pane_rows.push(pane.join(&FIELD_SEPARATOR.to_string()));
-                    if pane.len() != 18 || extra.len() != 9 {
+                    if pane.len() != 18 || extra.len() != 12 {
                         // Preserve detection when a sidebar-only option
                         // cannot be represented by the inventory format.
                         surface_valid = false;
@@ -533,6 +539,20 @@ impl Tmux {
                         .join("\t"),
                     );
                     surface.rows.push('\n');
+                    if !extra[9].is_empty()
+                        && let Ok(index) = pane[3].parse()
+                    {
+                        surface.directions.push(crate::direction::PaneRole {
+                            session: pane[0].into(),
+                            window: pane[2].into(),
+                            pane: pane[5].into(),
+                            index,
+                            direction: extra[9].into(),
+                            expert: extra[10].into(),
+                            thread: extra[11].into(),
+                            dead: extra[1] == "1",
+                        });
+                    }
                     surface.titles.push_str(&format!(
                         "{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}\n",
                         pane[2], extra[6], pane[5], pane[8]

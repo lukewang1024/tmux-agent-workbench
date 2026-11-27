@@ -81,6 +81,8 @@ struct Window {
     encoded_title_state: String,
     agent_team: String,
     pane_title: String,
+    direction: bool,
+    direction_expert: bool,
 }
 
 impl Window {
@@ -147,6 +149,8 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             "#{@workbench_task_name}",
             "#{@agent_team_role}",
             "#{@agent_team}",
+            "#{@workbench_direction}",
+            "#{@workbench_direction_expert}",
             "#{pane_title}",
         ]
         .join(&separator)
@@ -172,8 +176,8 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
         .ok_or("missing task title inventory marker")?;
     // Pane titles can contain the separator. It is deliberately the last
     // field, so the remaining title is retained without corrupting metadata.
-    let fields: Vec<_> = pane_fields.splitn(13, separator.as_str()).collect();
-    if fields.len() != 13 || !fields[1].starts_with('@') {
+    let fields: Vec<_> = pane_fields.splitn(15, separator.as_str()).collect();
+    if fields.len() != 15 || !fields[1].starts_with('@') {
         return Err("agent pane moved or expired; retry with its current identity".into());
     }
     Ok((
@@ -184,13 +188,16 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             protected: (!fields[3].is_empty() && fields[3] != "0" && fields[8].is_empty())
                 || !fields[4].is_empty()
                 || (target.starts_with('%') && matches!(fields[5], "sidebar" | "task"))
-                || fields[6] == "on",
+                || fields[6] == "on"
+                || (!fields[12].is_empty() && fields[12] == fields[13]),
             automatic_rename: fields[7] == "1",
             task_name: (!fields[8].is_empty()).then(|| fields[9].to_owned()),
             team_role: fields[10].into(),
             encoded_title_state: encoded_title_state.trim_end_matches('\n').into(),
             agent_team: fields[11].into(),
-            pane_title: fields[12].into(),
+            direction: !fields[12].is_empty(),
+            direction_expert: !fields[12].is_empty() && fields[12] == fields[13],
+            pane_title: fields[14].into(),
         },
     ))
 }
@@ -831,7 +838,7 @@ pub fn hook_output(
                     return Ok(json!({}));
                 }
                 let needs_name = !preserved && state.title.is_none();
-                if current.team_role == "worker" {
+                if current.team_role == "worker" || current.direction_expert {
                     return Ok(json!({}));
                 }
                 let team = current.team_role == "lead";
@@ -843,7 +850,7 @@ pub fn hook_output(
                 if team && !needs_name {
                     return Ok(json!({}));
                 }
-                let naming_instruction = if team {
+                let naming_instruction = if team || current.direction {
                     team_instruction(&agent)
                 } else {
                     instruction(&snapshot, &agent, needs_name, &config.auto_split)
@@ -1139,6 +1146,12 @@ fn validate_grouping(
     }
     let server = ServerIdentity::from_socket(snapshot.server.clone().into())
         .map_err(|error| error.to_string())?;
+    if window_at(&server, &agent.target.pane_id)?
+        .1
+        .direction_expert
+    {
+        return Err("the direction expert stays in its own session".into());
+    }
     if snapshot.agents.iter().any(|other| {
         !other.exited
             && other.relay_focus.is_none()

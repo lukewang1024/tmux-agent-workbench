@@ -11,6 +11,7 @@ pub mod compat;
 pub mod config;
 pub mod daemon;
 pub mod detection;
+pub mod direction;
 pub mod doctor;
 pub mod hooks;
 pub mod host_metrics;
@@ -49,7 +50,7 @@ pub mod workspace;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Changes when a same-version daemon requires a runtime handoff.
-pub const DAEMON_RUNTIME_REVISION: u32 = 9;
+pub const DAEMON_RUNTIME_REVISION: u32 = 10;
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub const CLIENT_PROTOCOL_VERSION: u32 = 2;

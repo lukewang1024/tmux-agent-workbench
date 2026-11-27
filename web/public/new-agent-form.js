@@ -1,11 +1,11 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-const createSession = 'new-session';
-const canCreateSession = (node) => node?.agentSessionCreation && (node.sidebar?.launchTool || !node.snapshotAvailable);
+const canCreateSession = (node) => node?.agentSessionCreation
+  && (node.sidebar?.directionLaunch || node.sidebar?.launchTool || !node.snapshotAvailable);
 
 export function canLaunchAgent(node) {
   return node.state === 'online' && Boolean(canCreateSession(node)
-    || (node.sidebar?.launchTool && node.sessions?.some(({ pane }) => pane)));
+    || ((node.sidebar?.directionLaunch || node.sidebar?.launchTool) && node.sessions?.some(({ pane }) => pane)));
 }
 
 export function newAgentForm({ t, machines, preferred, active, setPicker, toolName, launch }) {
@@ -14,6 +14,7 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
   const initialMachine = online.some(({ id }) => id === preferred) ? preferred : eligible?.id;
   const form = make('form', 'workspace-form');
   const machine = make('button', 'picker-button');
+  const mode = make('button', 'picker-button');
   const session = make('button', 'picker-button');
   const name = make('input');
   name.autocomplete = 'off';
@@ -25,7 +26,8 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
   submit.type = 'submit';
 
   const nameLabel = label('sessionName', name);
-  form.append(label('machine', machine), label('tmuxSession', session), nameLabel, summary, submit);
+  const sessionLabel = label('tmuxSession', session);
+  form.append(label('machine', machine), label('createType', mode), sessionLabel, nameLabel, summary, submit);
 
   function label(key, field) {
     const element = make('label', '', t(key));
@@ -34,30 +36,39 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
   }
 
   function selectedNode() { return online.find(({ id }) => id === machine.value); }
+  const createsSession = () => mode.value === 'direction' || mode.value === 'session';
 
   function update() {
     const node = selectedNode();
     const tool = node?.sidebar?.launchTool;
-    const creating = session.value === createSession;
+    const creating = createsSession();
+    sessionLabel.hidden = creating;
     nameLabel.hidden = !creating;
     name.required = creating;
     summary.textContent = !node ? t('noOnlineMachines')
+      : mode.value === 'direction' ? t('directionLaunchHint')
+      : mode.value === 'subagent' ? t('subagentLaunchHint')
       : tool ? t('launchUsing', { tool: toolName(tool) })
       : canCreateSession(node) ? '' : t('noAgentLauncher');
-    if (tool && !session.value) summary.textContent = t('noSessions');
-    submit.disabled = creating ? !name.value.trim() : !tool || !session.value;
+    if (!creating && !session.value && (tool || node?.sidebar?.directionLaunch)) summary.textContent = t('noSessions');
+    submit.disabled = creating ? !name.value.trim() : !mode.value || !session.value;
   }
 
   function locations() {
     const node = selectedNode();
     const locations = (node?.sessions || []).filter(({ pane }) => pane)
       .map(({ id, title }) => ({ value: id, label: title }));
-    if (canCreateSession(node)) locations.push({ value: createSession, label: t('newTmuxSession') });
-    const initialSession = machine.value === active?.node ? active.pane?.session : undefined;
-    setPicker(session, t('tmuxSession'), locations, initialSession, () => {
+    const roles = node?.sidebar?.directionLaunch ? [['subagent', 'newSubagent'], ['direction', 'newDirection']]
+      : [['agent', 'newAgent'], ['session', 'newTmuxSession']];
+    const options = roles.filter(([role]) => role === 'agent' || role === 'subagent'
+      ? locations.length && (node?.sidebar?.directionLaunch || node?.sidebar?.launchTool)
+      : canCreateSession(node)).map(([value, key]) => ({ value, label: t(key) }));
+    setPicker(mode, t('createType'), options, mode.value, () => {
       update();
-      if (!nameLabel.hidden) name.focus();
+      if (createsSession()) name.focus();
     });
+    const initialSession = machine.value === active?.node ? active.pane?.session : undefined;
+    setPicker(session, t('tmuxSession'), locations, initialSession, update);
     update();
   }
 
@@ -68,17 +79,18 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
     event.preventDefault();
     const node = selectedNode();
     const target = node?.sessions?.find(({ id }) => id === session.value);
-    if (submit.disabled || !node || (session.value !== createSession && !target?.pane)) return;
-    const destination = session.value === createSession ? { newSession: name.value.trim() }
+    if (submit.disabled || !node || (!createsSession() && !target?.pane)) return;
+    const destination = createsSession() ? { newSession: name.value.trim() }
       : { session: target.id, pane: target.pane.key };
-    machine.disabled = session.disabled = name.disabled = submit.disabled = true;
+    if (mode.value === 'direction' || mode.value === 'subagent') destination.role = mode.value;
+    machine.disabled = mode.disabled = session.disabled = name.disabled = submit.disabled = true;
     try {
       await launch(node, destination);
     } catch (error) {
       update();
       summary.textContent = error.message;
     } finally {
-      machine.disabled = session.disabled = name.disabled = false;
+      machine.disabled = mode.disabled = session.disabled = name.disabled = false;
     }
   });
   return form;

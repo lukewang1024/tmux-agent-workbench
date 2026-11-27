@@ -121,6 +121,7 @@ pub struct SidebarConfig {
     pub position: SidebarPosition,
     pub auto_create: bool,
     pub agent_sort: AgentSort,
+    pub personal_assistant: bool,
 }
 
 impl Default for SidebarConfig {
@@ -133,6 +134,7 @@ impl Default for SidebarConfig {
             position: SidebarPosition::Left,
             auto_create: true,
             agent_sort: AgentSort::Grouped,
+            personal_assistant: false,
         }
     }
 }

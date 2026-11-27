@@ -176,6 +176,7 @@ export class LocalNode {
       windows.get(pane.window).panes.push(pane);
     }
     const agents = [];
+    const experts = new Set((sidebar?.agentRows || []).filter((item) => item.expert).map((item) => item.id));
     const threadCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
@@ -188,7 +189,8 @@ export class LocalNode {
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
       if (runningCodex && observedProcess) threadCandidates.push(agent);
       const record = {
-        id: agent.instance_id, title: agent.label || agent.target.window_name || agent.kind,
+        id: agent.instance_id, title: experts.has(agent.instance_id) ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind,
+        ...(experts.has(agent.instance_id) && { expert: true }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
@@ -232,6 +234,7 @@ export class LocalNode {
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
+        expert: agent?.expert,
       };
     });
     const terminals = agents.filter(({ pane }) => !pane.owned)
@@ -243,8 +246,8 @@ export class LocalNode {
       imagePrompts: true, agentSessionCreation: true,
     };
     if (sidebar) {
-      const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool } = sidebar;
-      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool };
+      const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
+      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch };
     }
     if (palette.status === 'fulfilled' && palette.value) catalog.palette = palette.value;
     return catalog;
@@ -335,18 +338,40 @@ export class LocalNode {
     return {};
   }
 
-  async launch({ session, pane, newSession }) {
+  async launch({ session, pane, newSession, role }) {
+    if (role === 'direction') {
+      if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
+      return this.launchDirection(['create', '--name', newSessionName(newSession)]);
+    }
+    if (role !== undefined && (role !== 'subagent' || newSession !== undefined)) throw new Failure(400, 'Invalid Agent role.');
     if (newSession !== undefined) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchInNewSession(newSessionName(newSession));
     }
     const catalog = await this.catalog(true);
-    if (!catalog.sidebar?.launchTool) throw new Failure(503, 'No Agent launcher is available on this machine.');
+    if (!(role === 'subagent' ? catalog.sidebar?.directionLaunch : catalog.sidebar?.launchTool)) {
+      throw new Failure(503, 'No Agent launcher is available on this machine.');
+    }
     const target = catalog.sessions.find((item) => item.id === session && item.pane?.key === pane);
     if (!target) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
+    if (role === 'subagent') return this.launchDirection(['spawn', '--session', session], session);
     return this.launchFrom(live);
+  }
+
+  async launchDirection(args, session) {
+    let result;
+    try {
+      result = JSON.parse(await this.coreCommand(['direction', ...args]));
+    } catch (error) {
+      if (/duplicate session:/m.test(error.stderr || '')) throw new Failure(409, 'A tmux Session with that name already exists.');
+      throw new Failure(502, 'Could not start the Agent. Check the machine before trying again.');
+    } finally {
+      this.recentSnapshot = null;
+    }
+    const pane = (await this.panes()).find((item) => item.pane === result.pane && (!session || item.session === session));
+    return { pane: pane || null };
   }
 
   async launchInNewSession(name) {

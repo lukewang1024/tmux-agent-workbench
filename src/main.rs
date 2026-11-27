@@ -27,7 +27,42 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum DirectionCommand {
+    Create {
+        #[arg(long)]
+        name: String,
+    },
+    Ensure {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Status {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Spawn {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    Assign {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        message: String,
+    },
+    Report {
+        #[arg(long)]
+        message: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage one direction expert and its subagents in a tmux session.
+    Direction {
+        #[command(subcommand)]
+        command: DirectionCommand,
+    },
     Status {
         #[arg(long, default_value = "text")]
         format: String,
@@ -1912,6 +1947,36 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::SidebarSort { sort } => {
             tmux_agent_workbench::sidebar::persist_agent_sort(&paths, sort)?;
+        }
+        Command::Direction { command } => {
+            use tmux_agent_workbench::direction;
+            let server = ServerIdentity::discover()?;
+            let resolve = |session: Option<String>| {
+                session.map_or_else(|| direction::calling_session(&server), Ok)
+            };
+            let result = match command {
+                DirectionCommand::Create { name } => {
+                    serde_json::json!({ "pane": direction::create(&paths, &server, &name)? })
+                }
+                DirectionCommand::Ensure { session } => {
+                    serde_json::json!({ "pane": direction::ensure(&paths, &server, &resolve(session)?)? })
+                }
+                DirectionCommand::Status { session } => {
+                    direction::catalog(&paths, &server, &resolve(session)?)?
+                }
+                DirectionCommand::Spawn { session } => {
+                    serde_json::json!({ "pane": direction::spawn(&paths, &server, &resolve(session)?)? })
+                }
+                DirectionCommand::Assign { pane, message } => {
+                    direction::send(&paths, &server, Some(&pane), &message)?;
+                    serde_json::json!({ "queued": true })
+                }
+                DirectionCommand::Report { message } => {
+                    direction::send(&paths, &server, None, &message)?;
+                    serde_json::json!({ "queued": true })
+                }
+            };
+            println!("{}", result);
         }
         Command::WebLaunchAgent { pane, session } => {
             let pane =
