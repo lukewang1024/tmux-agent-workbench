@@ -59,12 +59,12 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, be
 
   function render(reset = false) {
     const query = normalize(input.value.trim());
-    const words = query.split(/\s+/);
+    const words = query ? query.split(/\s+/) : [];
     const previous = reset ? undefined : results[selected]?.key;
     const score = (name) => name === query ? 0 : name.startsWith(query) ? 1 : 2;
-    results = query ? entries.filter(({ searchable }) => words.every((word) => searchable.includes(word)))
+    results = entries.filter(({ searchable }) => words.every((word) => searchable.includes(word)))
       .sort((one, two) => score(one.searchable) - score(two.searchable)
-        || collator.compare(one.name, two.name) || collator.compare(one.machine, two.machine)) : [];
+        || collator.compare(one.name, two.name) || collator.compare(one.machine, two.machine));
     list.replaceChildren(...results.map((entry, index) => {
       const row = button('', 'search-result', () => activate(entry));
       row.id = 'workspace-search-result-' + index;
