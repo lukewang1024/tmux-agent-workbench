@@ -739,6 +739,15 @@ function paintCollection() {
       setPicker(sort, label, options, machine.sidebar.sort, updateSort);
       heading.append(sort);
     }
+    if (route === 'agents') {
+      const create = button('', 'row-action group-new-agent', () => newAgentSheet(machine.id));
+      create.disabled = !canLaunchAgent(machine);
+      create.title = t('newAgentOnMachine', { machine: machine.name });
+      create.setAttribute('aria-label', create.title);
+      create.setAttribute('aria-haspopup', 'dialog');
+      create.append(glyph('plus'));
+      heading.append(create);
+    }
     group.append(heading);
     const pinnedIds = new Set(pinned.map((item) => route === 'sessions' ? item.id : item.pane?.window));
     if (pinned.length) {
@@ -1792,8 +1801,7 @@ function switchMachine() {
   overlay.dataset.position = 'end';
 }
 
-function newAgentSheet() {
-  const preferred = scope === 'all' ? active?.node : scope;
+function newAgentSheet(preferred = scope === 'all' ? active?.node : scope) {
   const form = newAgentForm({ t, machines, preferred, active, setPicker, toolName: (tool) => kindNames[tool] || tool,
     async launch(node, target) {
       const result = await api('/api/agents', 'POST', { node: node.id, ...target });
@@ -2144,7 +2152,7 @@ async function reauthenticate() {
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
-byId('new-agent').addEventListener('click', newAgentSheet);
+byId('new-agent').addEventListener('click', () => newAgentSheet());
 byId('new-shell').addEventListener('click', shellSheet);
 byId('chat-menu').addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);

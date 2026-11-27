@@ -108,6 +108,7 @@ button:disabled { opacity: .51; cursor: default; }
 .record-state { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 12px; }
 .row-action { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-width: 32px; min-height: 34px; padding: 0 4px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 11px; }
 .row-action .glyph { width: 16px; height: 16px; }
+.group-new-agent { flex: none; min-block-size: 29px; color: var(--accent); }
 .record-state .pin-marker { width: 13px; height: 13px; fill: var(--pin); color: var(--accent); }
 .has-item-menu { touch-action: pan-y; }
 .has-item-menu, .has-item-menu *, .sheet-head h2, .sheet-row {

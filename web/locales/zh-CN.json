@@ -245,6 +245,7 @@
     "splitPane": "拆分 Pane",
     "sessions": "会话",
     "newAgent": "新建智能体",
+    "newAgentOnMachine": "在 {machine} 上新建智能体",
     "newTerminal": "新建终端",
     "backToSessions": "返回会话列表",
     "agentStates": "智能体状态",

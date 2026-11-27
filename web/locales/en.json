@@ -254,6 +254,7 @@
     "splitPane": "Split Pane",
     "sessions": "Sessions",
     "newAgent": "New Agent",
+    "newAgentOnMachine": "New Agent on {machine}",
     "newTerminal": "New Terminal",
     "backToSessions": "Back to sessions",
     "agentStates": "Agent states",
