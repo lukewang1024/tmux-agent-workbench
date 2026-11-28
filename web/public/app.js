@@ -1076,7 +1076,8 @@ function paintComposer() {
 }
 
 function modelStatusLabel({ model, label, effort, speed }) {
-  return [label || model, effort && t('effort_' + effort), speed && t('speed_' + speed)].filter(Boolean).join(' · ');
+  const speedLabel = speed === 'fast' || speed === 'ultrafast' ? t('speed_' + speed) : '';
+  return [label || model, effort && t('effort_' + effort), speedLabel].filter(Boolean).join(' · ');
 }
 
 function refreshChatStatus(force = false) {
