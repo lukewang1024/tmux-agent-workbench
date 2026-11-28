@@ -578,6 +578,45 @@ test('tmux control mode streams a background Pane and sends input to that exact 
   }
 });
 
+test('direction membership and expert identity use the live tmux session even when sidebar rows are filtered', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const otherDirection = 'c5a27de3-936f-446e-9de1-797eaa1cfc01';
+  const expert = tmux('-f', '/dev/null', 'new-session', '-ds', 'renamed-direction', '-n', 'expert', '-PF', '#{pane_id}', 'sleep 60');
+  const [first, second] = ['renamed-direction', 'different-direction'].map((name, index) => {
+    if (index) tmux('new-session', '-ds', name, '-n', 'other', 'sleep 60');
+    return tmux('display-message', '-p', '-t', name + ':', '#{session_id}');
+  });
+  const worker = tmux('new-window', '-dPF', '#{pane_id}', '-t', first + ':', '-n', 'same|label', 'sleep 60');
+  const outsider = tmux('display-message', '-p', '-t', second + ':', '#{pane_id}');
+  tmux('set-option', '-t', first, '@workbench_direction', direction);
+  tmux('set-option', '-p', '-t', expert, '@workbench_direction_expert', direction);
+  tmux('set-option', '-t', second, '@workbench_direction', otherDirection);
+  const node = new LocalNode({ socket });
+  const entry = (id, pane, session) => ({
+    instance_id: id, label: 'same title', kind: 'codex', display_state: 'idle',
+    hook_session_id: 'c5a27de3-936f-446e-9de1-797eaa1cfc09',
+    target: { pane_id: pane, session_id: session, session_name: 'same snapshot name' },
+  });
+  node.snapshot = async () => ({
+    sessions: [], sidebar: { agentRows: [{ id: 'outside' }] },
+    agents: [entry('expert', expert, first), entry('worker', worker, first), entry('outside', outsider, second),
+      entry('moved', worker, '$999')],
+  });
+  try {
+    const { agents, sidebar } = await node.catalog(false, ['idle']);
+    assert.deepEqual(sidebar.agentRows, [{ id: 'outside' }]);
+    assert.deepEqual(agents.map(({ id, direction, expert, pane }) => [id, direction, expert, pane.windowName]), [
+      ['expert', direction, true, 'expert'], ['worker', direction, undefined, 'same|label'],
+      ['outside', otherDirection, undefined, 'other'], ['moved', undefined, undefined, 'same|label'],
+    ]);
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
 test('a working Codex thread accepts a follow-up in the same Pane', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
