@@ -18,7 +18,8 @@ const webSession = '__workbench_web';
 const paneFormat = [
   'pane_id', 'session_id', 'window_id', 'pane_pid', 'pid', 'start_time',
   'pane_width', 'pane_height', 'cursor_x', 'cursor_y', 'pane_dead',
-  '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index', 'window_name',
+  '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
+  '@workbench_direction', '@workbench_direction_expert', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -51,7 +52,7 @@ function matchesThread(agent, thread) {
 
 function paneFrom(line) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
-    windowIndex, paneIndex, ...windowName] = line.split('|');
+    windowIndex, paneIndex, direction, expert, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || dead === '1') return null;
   return {
@@ -59,6 +60,7 @@ function paneFrom(line) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...(hasThread(direction) && { direction, directionExpert: expert === direction }),
     windowIndex: Number(windowIndex), index: Number(paneIndex), windowName: windowName.join('|'),
   };
 }
@@ -180,17 +182,20 @@ export class LocalNode {
     const threadCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
-      const target = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id)
-        || byPane.get(agent.target.pane_id);
+      const location = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id);
+      const target = location || byPane.get(agent.target.pane_id);
       if (!target) continue;
       const runningCodex = !agent.exited && !agent.stale && agent.kind === 'codex';
       const thread = runningCodex && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
       if (runningCodex && observedProcess) threadCandidates.push(agent);
+      const direction = location?.direction;
+      const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const record = {
-        id: agent.instance_id, title: experts.has(agent.instance_id) ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind,
-        ...(experts.has(agent.instance_id) && { expert: true }),
+        id: agent.instance_id, title: expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind,
+        ...(direction && { direction }),
+        ...(expert && { expert: true }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
@@ -236,6 +241,7 @@ export class LocalNode {
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert,
+        direction: agent?.direction,
       };
     });
     const terminals = agents.filter(({ pane }) => !pane.owned)

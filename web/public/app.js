@@ -897,6 +897,59 @@ async function acknowledgeOpened(item, pane) {
   } catch (error) { if (signedIn && !reauthRequired && !disconnected) toast(error.message); }
 }
 
+function directionChats(item = active) {
+  if (route !== 'agents' || !item?.pane || !item.direction || !supportsChat(item)) return null;
+  const machine = machines.find(({ id }) => id === item.node);
+  const members = (machine?.agents || [])
+    .filter((agent) => agent.direction === item.direction && agent.pane?.session === item.pane.session
+      && !agent.stale && !agent.exited && supportsChat(agent))
+    .map((agent) => withMachine(agent, machine));
+  if (!members.some((agent) => recordKey(agent) === recordKey(item))) return null;
+  members.sort((a, b) => Number(Boolean(b.expert)) - Number(Boolean(a.expert)));
+  const name = machine.sessions?.find(({ id }) => id === item.pane.session)?.title || item.session;
+  return { members, name };
+}
+
+function paintDirectionContext() {
+  const chats = directionChats();
+  const trigger = byId('detail-direction');
+  const show = (chats?.members.length || 0) > 1;
+  trigger.hidden = !show;
+  trigger.disabled = disconnected || reauthRequired;
+  byId('detail-context').textContent = [active.host, show ? '/' : active.session || active.branch]
+    .filter(Boolean).join(show ? ' ' : ' / ');
+  if (show) {
+    trigger.querySelector('span').textContent = chats.name;
+    trigger.setAttribute('aria-label', t('switchDirectionChat', { direction: chats.name }));
+  }
+}
+
+function showDirectionChats() {
+  const trigger = byId('detail-direction');
+  const chats = directionChats();
+  if (trigger.disabled || (chats?.members.length || 0) < 2) return;
+  const from = activeKey;
+  const rows = chats.members.map((item) => {
+    const key = recordKey(item);
+    const current = key === from;
+    const repeatedTitle = chats.members.some((other) => other !== item && other.title === item.title);
+    const detail = [t(item.expert ? 'directionExpert' : 'subagent'),
+      repeatedTitle && item.pane.pane, current && t('currentConversation')].filter(Boolean).join(' · ');
+    const row = choice(item.title, detail, () => {
+      closeSheet();
+      if (current || activeKey !== from) return;
+      const target = directionChats()?.members.find((agent) => recordKey(agent) === key);
+      if (!target) { toast(t('directionChatUnavailable')); return; }
+      openRecord(target);
+      if (!mobile.matches) focus('detail-name');
+    });
+    row.setAttribute('aria-current', String(current));
+    if (current) row.append(glyph('check'));
+    return row;
+  });
+  actionSheet(t('switchDirectionChat', { direction: chats.name }), rows, mobile.matches ? null : trigger, trigger);
+}
+
 function paintDetail() {
   byId('detail').hidden = false;
   byId('detail').querySelector('.detail-bar').hidden = !active;
@@ -908,6 +961,7 @@ function paintDetail() {
   paintMessageSelection();
   if (route !== 'sessions' || !active) byId('term').hidden = true;
   if (!active) {
+    byId('detail-direction').hidden = true;
     empty.hidden = false;
     empty.textContent = t(route === 'sessions' ? 'selectSession' : 'chooseMachine');
     return;
@@ -922,7 +976,7 @@ function paintDetail() {
     provider.setAttribute('aria-label', provider.dataset.tooltip);
     provider.replaceChildren(agentTag(kind));
   }
-  byId('detail-context').textContent = [active.host, active.session || active.branch].filter(Boolean).join(' / ');
+  paintDirectionContext();
   if (route === 'sessions') { paintSessionPanes(empty); return; }
   terminalView.close();
   empty.hidden = supportsChat();
@@ -2328,6 +2382,7 @@ document.addEventListener('keydown', (event) => {
   }
 });
 chatForm.addEventListener('submit', (event) => { event.preventDefault(); send(); });
+byId('detail-direction').addEventListener('click', showDirectionChats);
 byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
