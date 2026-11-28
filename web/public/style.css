@@ -314,7 +314,7 @@ button:disabled { opacity: .51; cursor: default; }
 .composer-controls .composer-speed {
   flex: none; justify-content: center; width: 30px; touch-action: manipulation; user-select: none; -webkit-touch-callout: none;
 }
-.composer-speed[data-accelerated] { color: var(--accent); }
+.composer-speed[data-accelerated] .glyph { color: var(--accent); }
 .composer-speed[data-speed="ultrafast"] .glyph { fill: currentColor; }
 .suggestions, .command-result { margin-bottom: 5px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
 .suggestions { max-height: min(215px, calc(var(--ime-height, 100dvh) * .27)); overscroll-behavior: contain; }
