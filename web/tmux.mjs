@@ -230,7 +230,8 @@ export class LocalNode {
       const pane = agent?.pane || byLocation.get(card.session + '/' + card.pane)
         || raw.find((target) => target.session === card.session && target.window === card.window);
       return {
-        id: agent?.id || card.window, title: agent?.title || card.title, pane, state: card.state,
+        id: agent?.id || card.window, title: agent?.title || card.title, pane,
+        state: agent?.expert ? agent.state : card.state,
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
@@ -659,6 +660,11 @@ export class LocalNode {
 
   async changePermission({ agent, thread, pane, permission }) {
     const entry = await this.chatAgent(agent, thread, pane);
+    if (permission === 'mode:yolo' && entry.thread) {
+      // A queued selection can outlive a change made in the terminal or at launch.
+      const current = await this.history.latestSettings(entry.thread).catch(() => null);
+      if (current?.permission?.mode === 'yolo') return { permission };
+    }
     const cwd = await this.codexDirectory(entry);
     const option = typeof permission === 'string' && permission.startsWith('mode:')
       ? (await readPermissionChoices(this.env, cwd)).find(({ id }) => id === permission)?.arguments

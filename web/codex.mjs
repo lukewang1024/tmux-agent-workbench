@@ -87,9 +87,9 @@ export async function readPermissions(env, cwd) {
 }
 
 const permissionPresets = [
+  { id: 'mode:yolo', mode: 'yolo', profile: ':danger-full-access', sandbox: 'danger-full-access', policy: 'never', reviewer: 'user' },
   { id: 'mode:ask', mode: 'askForApproval', profile: ':workspace', sandbox: 'workspace-write', policy: 'on-request', reviewer: 'user' },
   { id: 'mode:approve', mode: 'approveForMe', profile: ':workspace', sandbox: 'workspace-write', policy: 'on-request', reviewer: 'auto_review' },
-  { id: 'mode:yolo', mode: 'yolo', profile: ':danger-full-access', sandbox: 'danger-full-access', policy: 'never', reviewer: 'user' },
 ];
 
 export function permissionChoices(profiles, requirements) {

@@ -29,9 +29,9 @@ async function scratch(t) {
 test('Codex permission choices use distinct reviewers and respect host constraints', () => {
   const profiles = [':read-only', ':workspace', ':danger-full-access'].map((id) => ({ id }));
   assert.deepEqual(permissionChoices(profiles, null).map(({ mode, arguments: args }) => [mode, args]), [
+    ['yolo', ':danger-full-access --approval-policy=never --reviewer=user'],
     ['askForApproval', ':workspace --approval-policy=on-request --reviewer=user'],
     ['approveForMe', ':workspace --approval-policy=on-request --reviewer=auto_review'],
-    ['yolo', ':danger-full-access --approval-policy=never --reviewer=user'],
   ]);
   assert.deepEqual(permissionChoices(profiles, { allowedApprovalsReviewers: ['user'], allowedApprovalPolicies: ['on-request'] })
     .map(({ mode }) => mode), ['askForApproval']);

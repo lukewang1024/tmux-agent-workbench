@@ -100,7 +100,7 @@ let composingPrompt = false;
 let transcript = null;
 let submitting = false;
 let stopping = null;
-let modelEditor = null;
+let settingsEditor = null;
 const terminalView = new TerminalView(byId('term'), {
   translate: t, mobile, available: () => !disconnected && !reauthRequired, requirePasskey, reportError: toast,
 });
@@ -534,13 +534,6 @@ function paintWorkspace() {
   paintDetail();
 }
 
-function stateDot(state, machine) {
-  const dot = make('span', 'state-dot');
-  dot.style.setProperty('--state-color', stateToken(state, machine));
-  dot.setAttribute('aria-hidden', 'true');
-  return dot;
-}
-
 function paintStateFilters() {
   if (route !== 'agents') return;
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
@@ -702,6 +695,7 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   const session = item.sessionRecord;
   const container = make('div', 'record-row' + (item.worker ? ' worker-row' : ''));
   container.classList.toggle('expert-row', Boolean(item.expert));
+  container.style.setProperty('--state-color', stateToken(item.state, machine));
   const row = button('', 'agent-row', () => openRecord(item));
   row.dataset.record = recordKey(item);
   if (row.dataset.record === activeKey && (opened || !mobile.matches)) row.setAttribute('aria-current', 'true');
@@ -713,8 +707,11 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   copy.append(make('b', '', title), make('span', 'agent-meta', subtype));
   if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
   const badge = make('span', 'record-state');
-  badge.dataset.tooltip = stateNames[item.state] || '';
-  badge.append(stateDot(item.state, machine), make('span', 'sr-only', badge.dataset.tooltip));
+  const state = stateNames[item.state] || stateNames.unknown;
+  badge.dataset.tooltip = state;
+  const dot = make('span', 'state-dot');
+  dot.setAttribute('aria-hidden', 'true');
+  badge.append(dot, make('span', item.expert ? 'expert-state' : 'sr-only', state));
   row.append(agentTag(item.kind, session ? 'sessions' : 'terminal'), copy, badge);
   container.append(row);
   if (row.dataset.record === focusKey) restoreFocusOnFrame(row);
@@ -1034,7 +1031,10 @@ function paintComposer() {
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
   paintRunningTools();
-  display.dataset.tooltip = active.state === 'blocked' ? t('agentBlocked') : ready ? '' : t('agentInputUnavailable');
+  const blocked = active.state === 'blocked';
+  byId('chat-blocked').hidden = !blocked;
+  byId('chat-open-terminal').disabled = reauthRequired || disconnected;
+  display.dataset.tooltip = ready || blocked ? '' : t('agentInputUnavailable');
   const stop = byId('stop-agent');
   const pendingStop = stopping?.key === activeKey;
   if (pendingStop && !working) stopping = null;
@@ -1071,7 +1071,7 @@ function paintComposer() {
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(active.state, { id: active.node }));
   composerLabel.toggleAttribute('data-working', working);
-  if (mainSheet.isOpen && modelEditor?.form.isConnected) modelEditor.update();
+  if (mainSheet.isOpen && settingsEditor?.form.isConnected) settingsEditor.update();
   resizeComposer();
 }
 
@@ -1207,7 +1207,7 @@ async function showChatSettings() {
       }
     });
     byId('sheet-body').replaceChildren(form);
-    modelEditor = { form, update };
+    settingsEditor = { form, update };
     update();
     modelPicker.focus();
   } catch (error) {
@@ -1386,24 +1386,31 @@ async function showPermissionSettings() {
     const picker = make('button', 'picker-button');
     const description = make('p', 'sheet-note');
     const submit = make('button', 'primary', t('applyChatSettings'));
+    const terminal = button(t('respondInTerminal'), 'secondary', openActiveTerminal);
     const error = make('p', 'message-error');
+    error.setAttribute('role', 'alert');
     error.hidden = true;
     submit.type = 'submit';
+    let applying = false;
     const update = () => {
       const yolo = picker.value === 'mode:yolo';
+      const blocked = active?.state === 'blocked';
+      const queued = !settingsReady();
       description.textContent = [
         yolo ? t('yoloScope') : profiles.find(({ id }) => id === picker.value)?.description,
-        !settingsReady() && t('settingsNextTurn'),
+        queued && t(blocked ? 'permissionAfterBlock' : 'settingsNextTurn'),
       ].filter(Boolean).join(' ');
       description.hidden = !description.textContent;
-      submit.textContent = t(yolo ? 'applyYolo' : 'applyChatSettings');
-      submit.disabled = !picker.value || reauthRequired || conversationKey() !== key;
+      terminal.hidden = !blocked;
+      terminal.disabled = reauthRequired || disconnected;
+      submit.textContent = t(queued ? 'queuePermissionChange' : yolo ? 'applyYolo' : 'applyChatSettings');
+      submit.disabled = applying || !picker.value || reauthRequired || disconnected || conversationKey() !== key;
     };
     const knownSettings = chatState.settings(key);
     const currentChoice = profiles.find(({ mode }) => mode && mode === knownSettings.permission?.mode)?.id;
     setPicker(picker, t('permission'), options,
       knownSettings.pending?.permission || currentChoice || knownSettings.permission?.id, update, { selectFirst: false });
-    form.append(picker, description, error, submit);
+    form.append(picker, description, terminal, error, submit);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -1414,6 +1421,7 @@ async function showPermissionSettings() {
         paintComposer();
         return;
       }
+      applying = true;
       picker.disabled = submit.disabled = true;
       error.hidden = true;
       try {
@@ -1428,11 +1436,13 @@ async function showPermissionSettings() {
         error.textContent = failure.message;
         error.hidden = false;
       } finally {
+        applying = false;
         picker.disabled = false;
         update();
       }
     });
     byId('sheet-body').replaceChildren(form);
+    settingsEditor = { form, update };
     update();
     picker.focus();
   } catch (error) { if (loading.isConnected) loading.textContent = error.message; }
@@ -2321,16 +2331,22 @@ byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
-byId('command-open-pane').addEventListener('click', () => {
-  const item = active;
-  const machine = machines.find(({ id }) => id === item?.node);
-  const session = machine?.sessions?.find(({ id }) => id === item.pane.session);
-  if (!session) return;
+function openActiveTerminal() {
+  const pane = active?.pane;
+  if (!pane || reauthRequired || disconnected) return;
+  const machine = machines.find(({ id }) => id === active.node);
+  const session = machine?.sessions?.find(({ id }) => id === pane.session);
+  if (!session?.windows?.some((window) => window.panes.some(({ key }) => key === pane.key))) {
+    toast(t('noSessionPane'));
+    return;
+  }
   const record = withMachine({ ...session, sessionRecord: true }, machine);
   navigate('sessions', machine.id);
-  selectedPane.set(recordKey(record), item.pane.key);
+  selectedPane.set(recordKey(record), pane.key);
   openRecord(record);
-});
+}
+byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
+byId('command-open-pane').addEventListener('click', openActiveTerminal);
 chatInput.addEventListener('input', () => {
   suggestionPreview = undefined;
   chatState.saveDraft(conversationKey(), chatInput.value);
