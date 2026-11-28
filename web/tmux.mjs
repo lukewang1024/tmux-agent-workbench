@@ -250,7 +250,7 @@ export class LocalNode {
     const catalog = {
       agents, sessions, terminals, pinnedAgents,
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
-      imagePrompts: true, agentSessionCreation: true,
+      imagePrompts: true, agentSessionCreation: true, chatSpeed: true,
     };
     if (sidebar) {
       const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
@@ -575,7 +575,35 @@ export class LocalNode {
     return wanted;
   }
 
-  async submitCodexCommand(entry, command, { allowWorking = false } = {}) {
+  async changeSpeed({ agent, thread, pane, action }) {
+    if (!['toggle', 'ultrafast'].includes(action)) throw new Failure(400, 'Invalid Codex speed action.');
+    const entry = await this.chatAgent(agent, thread, pane);
+    const [models, before] = await Promise.all([this.models(), this.codexScreen(entry.pane)]);
+    const current = codexSettings(before.text, before.cursor, models);
+    if (!current.model || !current.speed) throw new Failure(409, 'Could not read the current Codex speed.');
+    const wanted = action === 'ultrafast' ? 'ultrafast' : current.speed === 'fast' ? 'standard' : 'fast';
+    if (current.speed === wanted) return { model: current.model, speed: current.speed };
+
+    // These native commands toggle only their own tier. A switch from
+    // Ultrafast to Fast uses /fast, and returning from Fast uses it again.
+    const command = wanted === 'ultrafast' ? '/ultrafast' : '/fast';
+    await this.submitCodexCommand(entry, command, { allowWorking: true, speed: current });
+    const confirmed = await this.waitCodexScreen(entry.pane, ({ text, cursor }) => {
+      const next = codexSettings(text, cursor, models);
+      return next.model === current.model && next.speed === wanted;
+    }, 3200);
+    this.recentSnapshot = null;
+    return confirmed ? { model: current.model, speed: wanted } : { unconfirmed: true };
+  }
+
+  async clearCodexCommand(pane, command) {
+    const screen = await this.codexScreen(pane);
+    if (codexComposer(screen.text, screen.cursor) === command) {
+      await this.tmux(['send-keys', '-t', pane.pane, ...Array(command.length).fill('BSpace')]);
+    }
+  }
+
+  async submitCodexCommand(entry, command, { allowWorking = false, speed } = {}) {
     await this.paste(entry.pane, Buffer.from(command), {
       bracketed: true,
       check: async () => {
@@ -587,12 +615,29 @@ export class LocalNode {
         if (codexComposer(screen.text, screen.cursor) !== '') {
           throw new Failure(409, 'Finish the draft in the Codex terminal before running this command.');
         }
+        if (speed) {
+          const current = codexSettings(screen.text, screen.cursor, await this.models());
+          if (current.model !== speed.model || current.speed !== speed.speed) {
+            throw new Failure(409, 'The active Codex speed changed. Try again.');
+          }
+        }
       },
     });
-    const entered = await this.waitCodexScreen(entry.pane, (screen) =>
-      codexComposer(screen.text, screen.cursor)?.replaceAll(/\s+/g, '') === command.replaceAll(/\s+/g, ''), 1400);
-    if (!entered) throw new Failure(409, 'Codex did not accept the command.');
-    await this.tmux(['send-keys', '-t', entry.pane.pane, 'Enter']);
+    const selected = ({ text, cursor }) => codexCommands(text, cursor).some(({ name, selected }) => '/' + name === command && selected);
+    const entered = ({ text, cursor }) =>
+      codexComposer(text, cursor)?.replaceAll(/\s+/g, '') === command.replaceAll(/\s+/g, '');
+    const ready = (screen) => entered(screen) && (!speed || selected(screen));
+    if (await this.waitCodexScreen(entry.pane, ready, 1400)) {
+      if (!speed || ready(await this.codexScreen(entry.pane))) {
+        await this.tmux(['send-keys', '-t', entry.pane.pane, 'Enter']);
+        return;
+      }
+    }
+    if (speed) {
+      await this.clearCodexCommand(entry.pane, command);
+      throw new Failure(409, 'This speed is unavailable in the active Codex model or conversation.');
+    }
+    throw new Failure(409, 'Codex did not accept the command.');
   }
 
   async codexDirectory(entry) {
@@ -933,6 +978,7 @@ export class LocalNode {
       case 'interrupt': return this.interrupt(args);
       case 'chat-settings': return this.settings(args);
       case 'change-chat-settings': return this.changeSettings(args);
+      case 'change-chat-speed': return this.changeSpeed(args);
       case 'chat-capabilities': return this.capabilities(args);
       case 'change-chat-permission': return this.changePermission(args);
       case 'slash-command': return this.slashCommand(args);

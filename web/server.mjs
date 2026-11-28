@@ -19,7 +19,7 @@ import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['action-menu.js', 'appearance.js', 'browser-sign-in.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['action-menu.js', 'appearance.js', 'browser-sign-in.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'connection.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'profile-dialog.js', 'reader-preview.js', 'scrollable.js', 'shortcuts.js',
@@ -355,7 +355,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const chatOperation = {
       '/api/prompt': 'prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
-      '/api/chat-permission': 'change-chat-permission', '/api/chat-command': 'slash-command',
+      '/api/chat-permission': 'change-chat-permission', '/api/chat-command': 'slash-command', '/api/chat-speed': 'change-chat-speed',
       '/api/chat-commands': 'chat-capabilities',
     }[path];
     if (typeof chatOperation === 'string' && method === 'POST') {

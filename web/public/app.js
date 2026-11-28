@@ -1,4 +1,5 @@
 import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
+import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, normalizeHistoryMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
@@ -91,6 +92,9 @@ const hiddenStates = new Set();
 const expandedTeams = new Set();
 const expandedSessions = new Set();
 const chatState = new ChatState(() => localStorage);
+const speedRequests = new Set();
+const chatSpeed = byId('chat-speed');
+const syncSpeedControl = bindChatSpeed(chatSpeed, changeChatSpeed);
 let chatStatusRead = null;
 const suggestionCache = new Map();
 let suggestionIndex = 0;
@@ -1078,7 +1082,8 @@ function paintComposer() {
   const ready = (active.thread ? ['idle', 'done', 'working'].includes(active.state) : active.state === 'idle') && !active.pane.inMode;
   const working = active.state === 'working';
   const sendButton = byId('send');
-  sendButton.disabled = !ready || submitting || reauthRequired || disconnected || composerImages.pending(key);
+  const changingSpeed = speedRequests.has(key);
+  sendButton.disabled = !ready || submitting || changingSpeed || reauthRequired || disconnected || composerImages.pending(key);
   composerImages.paint(imageContext());
   for (const retry of byId('outgoing-messages').querySelectorAll('.delivery-failed')) retry.disabled = sendButton.disabled;
   const label = stateNames[active.state] || stateNames.unknown;
@@ -1103,6 +1108,14 @@ function paintComposer() {
   settings.hidden = !active.chat;
   settings.disabled = reauthRequired || disconnected;
   const { pending: queued, model, permission } = chatState.settings(key);
+  chatSpeed.hidden = !active.chat || !machines.find(({ id }) => id === active.node)?.chatSpeed;
+  chatSpeed.disabled = !ready || submitting || changingSpeed || reauthRequired || disconnected;
+  chatSpeed.dataset.speed = model?.speed || '';
+  chatSpeed.toggleAttribute('data-accelerated', ['fast', 'ultrafast'].includes(model?.speed));
+  const speedLabel = [t('chatSpeed'), model?.speed && t('speed_' + model.speed)].filter(Boolean).join(' · ');
+  chatSpeed.setAttribute('aria-label', speedLabel);
+  chatSpeed.dataset.tooltip = speedLabel + '\n' + t('chatSpeedHint');
+  syncSpeedControl(key);
   const reading = chatStatusRead?.key !== key || chatStatusRead.loading;
   const modelText = model ? modelStatusLabel(model) : t(reading ? 'loadingModelStatus' : 'modelStatusUnavailable');
   byId('chat-settings-label').textContent = modelText;
@@ -1132,6 +1145,30 @@ function paintComposer() {
 function modelStatusLabel({ model, label, effort, speed }) {
   const speedLabel = speed === 'fast' || speed === 'ultrafast' ? t('speed_' + speed) : '';
   return [label || model, effort && t('effort_' + effort), speedLabel].filter(Boolean).join(' · ');
+}
+
+async function changeChatSpeed(action) {
+  if (chatSpeed.disabled || chatSpeed.hidden || !active?.chat) return;
+  const key = conversationKey();
+  if (speedRequests.has(key)) return;
+  const target = chatTarget();
+  const current = () => route === 'agents' && conversationKey() === key && active?.chat;
+  speedRequests.add(key);
+  paintComposer();
+  try {
+    const result = await api('/api/chat-speed', 'POST', { ...target, action });
+    const model = chatState.settings(key).model;
+    if (result.speed && model?.model === result.model) chatState.observeModel(key, { ...model, speed: result.speed });
+    if (current() && result.unconfirmed) toast(t('speedUnconfirmed'));
+  } catch (error) {
+    if (current()) toast(error.message);
+  } finally {
+    speedRequests.delete(key);
+    if (current()) {
+      paintComposer();
+      refreshChatStatus(true);
+    }
+  }
 }
 
 function refreshChatStatus(force = false) {
@@ -1397,7 +1434,7 @@ async function runSlash(text) {
     byId('command-result-text').textContent = output || t(queued ? 'commandQueued' : 'commandSent');
     byId('command-result').hidden = false;
     refresh(true);
-    if (/^\/(?:model|reasoning|permissions|fast)\b/i.test(command)) refreshChatStatus(true);
+    if (/^\/(?:model|reasoning|permissions|fast|ultrafast)\b/i.test(command)) refreshChatStatus(true);
   } catch (error) { if (signedIn && conversationKey() === key) toast(error.message); }
   finally {
     submitting = false;

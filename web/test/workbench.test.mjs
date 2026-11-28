@@ -645,6 +645,53 @@ test('working Codex exposes its slash menu without Escape and accepts commands o
   assert.ok(keys.includes('Tab'));
 });
 
+test('speed gestures submit only supported native commands and await the observed tier', async () => {
+  const node = new LocalNode({});
+  const entry = { id: 'fixture', state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  const model = { id: 'fixture-model', label: 'Fixture Model' };
+  const commands = [];
+  let draft = '';
+  let speed = 'normal';
+  let available = ['/fast', '/ultrafast'];
+  let queue = false;
+  node.chatAgent = async () => entry;
+  node.models = async () => [model];
+  node.codexScreen = async () => {
+    const lines = [...(available.includes(draft) ? [' › ' + draft + '  Select speed'] : []), ' › ' + draft];
+    return { text: [...lines, 'Fixture Model xhigh ' + speed].join('\n'), cursor: lines.length - 1 };
+  };
+  node.waitCodexScreen = async (_pane, check) => Boolean(check(await node.codexScreen()));
+  node.paste = async (_pane, bytes, { check }) => { await check(); draft = bytes.toString(); };
+  node.tmux = async (args) => {
+    if (args.includes('Enter')) {
+      commands.push(draft);
+      if (!queue) speed = draft === '/' + speed ? 'standard' : draft.slice(1);
+      draft = '';
+    } else if (args.includes('BSpace')) draft = '';
+  };
+  const change = (action) => node.changeSpeed({ agent: entry.id, pane: entry.pane.key, action });
+  const assertSpeed = async (action, speed) => assert.deepEqual(await change(action), { model: model.id, speed });
+  await assertSpeed('toggle', 'fast');
+  await assertSpeed('toggle', 'standard');
+  await assertSpeed('ultrafast', 'ultrafast');
+  await assertSpeed('ultrafast', 'ultrafast');
+  await assertSpeed('toggle', 'fast');
+  await assertSpeed('toggle', 'standard');
+  assert.deepEqual(commands, ['/fast', '/fast', '/ultrafast', '/fast', '/fast']);
+  available = ['/fast'];
+  await assert.rejects(change('ultrafast'), { status: 409 });
+  assert.equal(draft, '');
+  assert.equal(commands.length, 5);
+  draft = 'Personal terminal draft';
+  await assert.rejects(change('toggle'), { status: 409 });
+  assert.equal(draft, 'Personal terminal draft');
+  draft = '';
+  queue = true;
+  assert.deepEqual(await change('toggle'), { unconfirmed: true });
+  assert.equal(speed, 'standard');
+  assert.equal(draft, '');
+});
+
 test('an empty live Codex Pane accepts the first prompt and enforces the thread once it binds', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();

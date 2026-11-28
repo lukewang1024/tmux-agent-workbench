@@ -155,11 +155,12 @@ export function codexSettings(screen, cursorY, models) {
   // The status line below the composer reflects the current session setting.
   for (const line of lines.slice(cursorY + 1).reverse()) {
     const segments = line.split(/\s+[·•]\s+/).map((segment) => segment.trim());
-    const separateSpeed = segments.find((segment) => /^(?:Standard|Fast|Ultrafast|Flex)$/.test(segment))?.toLowerCase();
+    const separateSpeed = segments.find((segment) => /^(?:Standard|Normal|Fast|Ultrafast|Flex)$/i.test(segment))?.toLowerCase();
     for (const segment of segments) {
-      const suffix = /\s+(?:(?:⚡\uFE0F?\s*)?(standard|ultrafast|fast|flex)|⚡\uFE0F?)$/iu.exec(segment);
+      const suffix = /\s+(?:(?:⚡\uFE0F?\s*)?(standard|normal|ultrafast|fast|flex)|⚡\uFE0F?)$/iu.exec(segment);
       const label = normalized(suffix ? segment.slice(0, suffix.index) : segment);
-      const speed = suffix ? suffix[1]?.toLowerCase() || 'fast' : separateSpeed;
+      const tier = suffix ? suffix[1]?.toLowerCase() || 'fast' : separateSpeed;
+      const speed = tier === 'normal' ? 'standard' : tier;
       for (const model of models) {
         for (const name of [model.id, model.label]) {
           const prefix = normalized(name);
@@ -180,7 +181,7 @@ export function codexRuntimeSettings(settings) {
   const effort = settings.reasoning_effort ?? settings.effort;
   const tier = settings.service_tier;
   const speed = tier === 'priority' ? 'fast'
-    : tier === null || tier === 'default' ? 'standard'
+    : tier === null || tier === 'default' || tier === 'normal' ? 'standard'
       : ['standard', 'fast', 'ultrafast', 'flex'].includes(tier) ? tier : undefined;
   const policy = settings.approval_policy;
   const profile = settings.active_permission_profile?.id;

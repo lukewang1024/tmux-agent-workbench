@@ -311,6 +311,11 @@ button:disabled { opacity: .51; cursor: default; }
 .stop-agent.secondary-stop { background: var(--quiet); color: var(--ink); }
 .composer-controls .picker-button { min-width: 0; min-height: 25px; padding: 0 5px; border-color: var(--line); font-size: 11px; }
 .composer-controls .next-setting { background: var(--active); }
+.composer-controls .composer-speed {
+  flex: none; justify-content: center; width: 30px; touch-action: manipulation; user-select: none; -webkit-touch-callout: none;
+}
+.composer-speed[data-accelerated] { color: var(--accent); }
+.composer-speed[data-speed="ultrafast"] .glyph { fill: currentColor; }
 .suggestions, .command-result { margin-bottom: 5px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
 .suggestions { max-height: min(215px, calc(var(--ime-height, 100dvh) * .27)); overscroll-behavior: contain; }
 .suggestions .sheet-row { min-height: 34px; padding: 4px 8px; }
