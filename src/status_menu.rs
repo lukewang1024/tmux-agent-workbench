@@ -3957,14 +3957,7 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "Direction",
-                "Ask owner to add a subdirection",
-                "Agent",
-                "Pane",
-                "Window",
-                "Session"
-            ]
+            ["Direction", "Agent", "Pane", "Window", "Session"]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,
