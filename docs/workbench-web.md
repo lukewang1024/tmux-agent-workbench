@@ -40,6 +40,12 @@ available in its workspace. Selecting a suggestion fills in the draft. Send a
 slash command to run it, and open the session Pane for commands that require
 further terminal interaction. Drafts and failed sends stay in the browser.
 
+In a managed direction, open the direction picker and choose **Add
+subdirection**. Enter a name and an optional initial goal. Workbench starts the
+new owner in its own tmux window and adds it to the direction picker. The tmux
+Create menu offers the same action. The direction owner receives the new
+member through the usual direction updates.
+
 Choose a web link preference in **Profile → Settings**. **Smart preview** is
 the default. Workbench renders public GitHub Markdown files and READMEs,
 pull request file diffs, GitHub Docs, MDN and Android Developers in the
