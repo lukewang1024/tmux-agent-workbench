@@ -21,8 +21,9 @@ const { spawnSync } = require('node:child_process');
 const root = __dirname;
 const argv = process.argv.slice(2);
 if (argv[0] === 'queue') {
-  appendFileSync(join(root, 'queue.jsonl'), JSON.stringify(argv) + '\n');
-  process.exit(0);
+  const reject = process.env.WB_FIXTURE_REJECT_QUEUE === '1';
+  appendFileSync(join(root, reject ? 'rejected-queue.jsonl' : 'queue.jsonl'), JSON.stringify(argv) + '\n');
+  process.exit(reject ? 1 : 0);
 }
 if (argv[0] === 'app-server') {
   const input = JSON.parse(argv[1]);
@@ -251,18 +252,30 @@ def main():
                 failure(actor(owner, 'assign', '--pane', sibling, '--message', 'forbidden'), 'only the direction owner')
                 failure(actor(expert, 'complete', '--pane', worker), 'choose a live subdirection')
                 failure(actor(owner, 'complete', '--pane', sibling), 'only the direction owner')
+                completion_option = '@workbench_direction_complete'
+                owner_pid = tmux('display-message', '-p', '-t', owner, '#{pane_pid}')
                 assert success(actor(owner, 'complete')) == {'pane': owner, 'completed': True}
                 assert tmux('display-message', '-p', '-t', owner, '#{pane_dead}') == '0'
                 assert success(actor(expert, 'complete', '--pane', owner))['completed']
+                reopen_message = 'fixture reopens owner'
+                reopen = ['assign', '--pane', owner, '--message', reopen_message]
+                failure(actor(expert, *reopen, env={'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
+                assert tmux('show-option', '-pqv', '-t', owner, completion_option) == primary['direction']
                 assert any(member['pane'] == owner and member.get('completed')
                            for member in success(actor(expert, 'status'))['members'])
-                success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture reopens owner'))
+                success(actor(expert, *reopen))
+                assert tmux('show-option', '-pqv', '-t', owner, completion_option) == ''
+                assert tmux('display-message', '-p', '-t', owner, '#{pane_pid}') == owner_pid
                 assert not any(member['pane'] == owner and member.get('completed')
                                for member in success(actor(expert, 'status'))['members'])
                 success(actor(owner, 'report', '--message', 'fixture owner to parent'))
                 success(actor(sibling, 'report', '--message', 'fixture member to parent'))
                 failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
                 records = [json.loads(line) for line in (root / 'queue.jsonl').read_text().splitlines()]
+                rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
+                retry = ['queue', '--thread', child_thread, '--message',
+                         f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']
+                assert rejected == [retry] and records.count(retry) == 1, (rejected, records)
                 for thread, message in [(child_thread, 'fixture parent to owner'),
                                         (sibling_thread, 'fixture parent to member'),
                                         (root_thread, 'fixture owner to parent'),
