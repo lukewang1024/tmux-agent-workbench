@@ -246,13 +246,17 @@ function connectionChanged(session) {
   const restored = disconnected;
   setDisconnected(!session);
   if (!session) return;
+  const direct = session.loopback === true;
+  byId('profile-passkeys').hidden = direct;
+  byId('signout').hidden = direct;
+  if (direct && profile.isOpen && profile.page === 'keys') profile.close();
   if (!checkedSession) {
     checkedSession = true;
     if (session.authenticated) signedOn();
     if (enrollment) registerSheet();
-  } else if (macChromiumApp && session.authenticated && !signedIn) {
+  } else if ((macChromiumApp || direct) && session.authenticated && !signedIn) {
     signedOn();
-  } else if (macChromiumApp && session.authenticated && reauthRequired) {
+  } else if ((macChromiumApp || direct) && session.authenticated && reauthRequired) {
     resumeAfterSignIn();
   } else if (restored && signedIn && !reauthRequired) {
     invalidateComposerFocus();

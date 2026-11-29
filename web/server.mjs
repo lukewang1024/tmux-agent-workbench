@@ -28,6 +28,8 @@ const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
+const loopbackHosts = ['localhost', '127.0.0.1'];
+const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
 const assets = new Map([
   ['/', ['public/index.html', 'text/html; charset=utf-8']],
   [browserSignIn, ['public/browser-sign-in.html', 'text/html; charset=utf-8']],
@@ -150,9 +152,24 @@ async function cachedAssets(locale, palettes) {
   return loaded;
 }
 
+function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
+  if (!hosts.size || req.socket.localAddress !== '127.0.0.1' || !req.socket.remoteAddress?.startsWith('127.')
+      || (req.socket.encrypted ? 'https:' : 'http:') !== origin.protocol || !/^\/(?![/\\])/.test(req.url)
+      || Object.keys(req.headers).some((name) => proxyHeader.test(name))) return false;
+  const { host, origin: requestOrigin, 'sec-fetch-site': site } = req.headersDistinct;
+  const authority = host?.[0].toLowerCase();
+  if (host?.length !== 1 || !hosts.has(authority)
+      || (site && (site.length !== 1 || !['same-origin', 'none'].includes(site[0])))) return false;
+  if (!requestOrigin) return !requireOrigin && req.method === 'GET';
+  return requestOrigin.length === 1 && requestOrigin[0] === origin.protocol + '//' + authority;
+}
+
 export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme }) {
   const url = parseOrigin(origin);
-  if (isIP(url.hostname) || !/^[A-Za-z0-9][A-Za-z0-9.-]+$/.test(url.hostname)) throw new Failure(400, 'Use a DNS name for WebAuthn.');
+  const directHosts = new Set(loopbackHosts.includes(url.hostname)
+    ? loopbackHosts.map((name) => name + (url.port ? ':' + url.port : '')) : []);
+  const passkeyHost = !isIP(url.hostname) && /^[A-Za-z0-9][A-Za-z0-9.-]+$/.test(url.hostname);
+  if (!passkeyHost && !directHosts.size) throw new Failure(400, 'Use a DNS name for WebAuthn.');
   const binding = /^(?:127\.0\.0\.1|localhost):(\d+)$/.exec(listen);
   const port = Number(binding?.[1]);
   if (!binding || port > 65535) {
@@ -165,6 +182,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const locale = await loadLocale();
   const staticFiles = await cachedAssets(locale, await terminalPalettes(terminalTheme));
   const auth = new Auth(store, url);
+  const localSession = Symbol('loopback session');
   const remote = new Map();
   const leases = new Map();
   const browserSockets = new Set();
@@ -219,8 +237,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return { nodes: result };
   }
 
-  function authorized(req) {
-    const session = auth.session(req, req.method !== 'GET');
+  function authorized(req, loopback, touch = req.method !== 'GET') {
+    const session = auth.session(req, touch) || (loopback ? localSession : null);
     if (!session) throw new Failure(401, 'Sign in to Workbench.');
     return session;
   }
@@ -250,9 +268,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
       auth.throttle(req);
       return json(res, store.enroll((await body(req)).invite), 201);
     }
-    if (method === 'POST' || method === 'DELETE') auth.writeOrigin(req);
-    if (path === '/api/session' && method === 'GET') return json(res, { authenticated: Boolean(auth.session(req, false)) });
+    const passkeyOnly = path === '/api/logout' || path === '/api/passkeys'
+      || path.startsWith('/api/passkeys/') || path.startsWith('/api/auth/');
+    const loopback = !passkeyOnly && acceptsLoopback(req, url, directHosts);
+    if ((method === 'POST' || method === 'DELETE') && !loopback) auth.writeOrigin(req);
+    if (path === '/api/session' && method === 'GET') {
+      const signedIn = Boolean(auth.session(req, false));
+      return json(res, { authenticated: signedIn || loopback, ...(!signedIn && loopback && { loopback: true }) });
+    }
     if (path.startsWith('/api/auth/') && method === 'POST') {
+      if (!passkeyHost) throw new Failure(400, 'Use a DNS name for WebAuthn.');
       auth.throttle(req);
       if (path === '/api/auth/register/options') return json(res, await auth.registrationOptions(req, await body(req)));
       if (path === '/api/auth/register/finish') {
@@ -272,7 +297,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
 
     if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
-    const session = authorized(req);
+    const session = authorized(req, loopback);
     if (path === '/api/android-doc' && method === 'GET') {
       const article = await readAndroidDoc(request.searchParams.get('path'));
       res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
@@ -305,7 +330,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/passkeys' && method === 'GET') return json(res, auth.passkeys());
     if (path === '/api/passkeys' && method === 'DELETE') {
       auth.revoke((await body(req)).id);
-      for (const client of browserSockets) if (!auth.valid(client.session)) client.socket.close(4001, 'Passkey revoked');
+      for (const client of browserSockets) {
+        if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey revoked');
+      }
       return json(res, {});
     }
     if (path === '/api/passkeys/invitations' && method === 'POST') {
@@ -414,6 +441,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     let reading = false;
     let queued = 0;
     let writes = Promise.resolve();
+    const valid = () => session === localSession || auth.valid(session);
 
     const send = (packet) => {
       if (socket.readyState === WebSocket.OPEN) {
@@ -425,7 +453,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const release = () => { if (leases.get(lease) === client) leases.delete(lease); };
 
     const loop = setInterval(async () => {
-      if (!auth.valid(session)) { socket.close(4001, 'Session expired'); return; }
+      if (!valid()) { socket.close(4001, 'Session expired'); return; }
       if (!watch || reading || socket.readyState !== WebSocket.OPEN) return;
       reading = true;
       try {
@@ -446,7 +474,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       closeWatch?.();
     });
     socket.on('message', (data) => {
-      if (!auth.session(req)) { socket.close(4001, 'Session expired'); return; }
+      if (session !== localSession && !auth.session(req)) { socket.close(4001, 'Session expired'); return; }
       let packet;
       try { packet = JSON.parse(data); } catch { socket.close(1002, 'Invalid terminal message'); return; }
       if (!watch || !packet || typeof packet !== 'object') return;
@@ -455,7 +483,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return;
       }
       writes = writes.then(async () => {
-        if (socket.readyState !== WebSocket.OPEN || !auth.valid(session)) return;
+        if (socket.readyState !== WebSocket.OPEN || !valid()) return;
         if (packet.type === 'take') {
           if (leases.has(lease) && leases.get(lease) !== client) throw new Failure(409, 'Another web client has terminal input.');
           leases.set(lease, client);
@@ -514,9 +542,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return;
       }
       if (request.pathname === '/api/terminal') {
-        auth.writeOrigin(req);
-        const session = auth.session(req);
-        if (!session || browserSockets.size >= 20) throw new Failure(401, 'Terminal unavailable.');
+        const loopback = acceptsLoopback(req, url, directHosts, true);
+        if (!loopback) auth.writeOrigin(req);
+        const session = authorized(req, loopback, true);
+        if (browserSockets.size >= 20) throw new Failure(401, 'Terminal unavailable.');
         browser.handleUpgrade(req, socket, head, (ws) => terminal(ws, req, request, session));
         return;
       }

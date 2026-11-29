@@ -99,8 +99,14 @@ path with tmux display-message -p '#{socket_path}'.
 
 The gateway listens on IPv4 loopback. The default listener is
 127.0.0.1:7080 and the default browser origin is http://localhost:7080.
-In a separate terminal under the same account, issue an invitation for
-the first device.
+With a loopback browser origin, open Workbench directly on localhost or
+127.0.0.1 at the configured scheme and port. Direct loopback requests open
+without a Passkey. Writes and terminal input require the same browser origin.
+Forwarded HTTP requests and gateways configured with a non-loopback browser
+origin require Passkey sign-in.
+
+For a Passkey-enabled origin, issue an invitation in a terminal under the
+same account.
 
     tmux-agent-workbench web invite
 
@@ -112,6 +118,8 @@ Invitations expire after ten minutes and are consumed by successful enrollment.
 Treat an unused invitation like a credential. For another device, open
 Profile → Passkeys on a signed-in device and choose **Set up another device**.
 Copy the link to the device you want to set up and open it in Chrome.
+Passkey management requires a Passkey session. On a localhost configuration,
+open /browser-sign-in at the configured origin to sign in for key management.
 
 ## Language
 
@@ -153,10 +161,10 @@ Replace gateway-host with the SSH host or alias used on the phone.
       -L 127.0.0.1:7080:127.0.0.1:7080 gateway-host
 
 With the tunnel running, open http://localhost:7080 in Chrome on the phone.
-Use that exact origin for the invitation and subsequent visits. Chrome treats
-localhost as a secure context for Service Workers and WebAuthn.
+The SSH forward carries the direct connection and Workbench opens without a
+Passkey. Chrome treats localhost as a secure context for Service Workers.
 
-Complete Passkey enrollment and choose Add to home screen, then Install in
+Choose Add to home screen, then Install in
 Chrome. You can also use the installation control in Profile → Settings. Keep the
 tunnel running whenever you open or use the installed app. The service worker
 caches the app shell and provider icons. The top banner shows one notification
@@ -167,7 +175,7 @@ terminal data are fetched on demand.
 
 If an older installed app still shows its previous interface, open
 http://localhost:7080/?refresh=1 with the tunnel running. This uses the
-current app shell at the same Passkey origin.
+current app shell at the same origin.
 
 ## Use a browser HTTPS origin
 
@@ -242,6 +250,10 @@ The gateway runs with the authority of the tmux user on paired machines. A
 signed-in operator can open terminals and send their input. Protect the gateway
 account and the Web state directory. By default the state is stored under
 $XDG_STATE_HOME/tmux-agent-workbench/web and the CLI accepts a --state override.
+Direct loopback access trusts processes and SSH users that can reach or forward
+the listener. Use an HTTPS browser origin for a reverse proxy and preserve its
+browser origin. A local proxy that rewrites the host and origin and drops all
+forwarding headers is indistinguishable from a direct connection.
 Passkey sessions survive gateway restarts and expire according to their
 original age and idle limits. A new sign-in prompt leaves the current chat and
 draft in place. Sessions can be revoked, and pairing and login attempts are
