@@ -1144,7 +1144,8 @@ function paintComposer() {
 
 function modelStatusLabel({ model, label, effort, speed }) {
   const speedLabel = speed === 'fast' || speed === 'ultrafast' ? t('speed_' + speed) : '';
-  return [label || model, effort && t('effort_' + effort), speedLabel].filter(Boolean).join(' · ');
+  const modelName = (label || model || '').toLowerCase();
+  return [modelName, effort && t('effort_' + effort), speedLabel].filter(Boolean).join(' · ');
 }
 
 async function changeChatSpeed(action) {
@@ -1262,7 +1263,8 @@ async function showChatSettings() {
       setPicker(effortPicker, t('thinkingLevel'), options, effortValue);
       effortLabel.hidden = !options.length;
     };
-    setPicker(modelPicker, t('model'), models.map(({ id, label }) => ({ value: id, label })), queued?.model || model, updateEfforts);
+    const modelOptions = models.map(({ id, label }) => ({ value: id, label: (label || id).toLowerCase() }));
+    setPicker(modelPicker, t('model'), modelOptions, queued?.model || model, updateEfforts);
     updateEfforts(modelPicker.value, queued?.effort ?? effort);
     form.append(modelLabel, effortLabel, availability, error, submit);
     form.addEventListener('submit', async (event) => {
