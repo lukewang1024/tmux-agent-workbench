@@ -168,14 +168,9 @@ def main():
                 other_session = tmux('display-message', '-p', '-t', 'unmanaged:', '#{session_id}')
                 failure(actor(expert, 'spawn', '--owner', '--name', 'Outside', '--session', other_session),
                         'only the direction owner')
-                failure(human('spawn', '--owner', '--name', 'No target'), 'specify a managed direction')
-                failure(human('spawn', '--owner', '--name', 'No direction', '--session', other_session),
-                        'existing managed direction')
-                manual = success(human('spawn', '--owner', '--name', 'User added', '--session',
-                                       primary['session']))['pane']
-                ready(manual)
-                assert register(manual)
-                assert success(actor(manual, 'identity'))['role'] == 'subdirection-owner'
+                failure(human('spawn', '--owner', '--name', 'No actor', '--session', primary['session']),
+                        'run from a Workbench agent pane')
+                failure(human('spawn', '--session', primary['session']), 'run from a Workbench agent pane')
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)
@@ -189,7 +184,7 @@ def main():
                 failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
                 failure(actor(owner, 'spawn', '--session', primary['session']), 'only the direction owner')
 
-                sibling = success(human('spawn', '--session', primary['session']))['pane']
+                sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']
                 sibling_thread = register(sibling)
                 assert success(actor(sibling, 'identity')) == {**primary, 'pane': sibling, 'role': 'subagent'}
                 assert ready(sibling)['argv'][0] == '--yolo'

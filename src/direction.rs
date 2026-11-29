@@ -211,6 +211,27 @@ pub fn managed(server: &ServerIdentity, session: &str) -> bool {
         .is_ok_and(|(_, token)| Uuid::parse_str(&token).is_ok())
 }
 
+pub(crate) fn owner_target(
+    server: &ServerIdentity,
+    session: &str,
+) -> Result<crate::model::TmuxTarget, String> {
+    let direction = panes(&Tmux::new(server.clone()), session)?;
+    let mut owners = direction
+        .iter()
+        .filter(|pane| pane.is_expert() && !pane.dead);
+    let owner = owners
+        .next()
+        .ok_or("this session has no live direction owner")?;
+    if owners.next().is_some() {
+        return Err("this direction has multiple live owners".into());
+    }
+    let target = crate::task_placement::target(server, &owner.pane)?;
+    if target.session_id != session || target.window_id != owner.window {
+        return Err("the direction owner moved".into());
+    }
+    Ok(target)
+}
+
 pub(crate) fn keeps_direction(server: &ServerIdentity, pane: &str) -> Result<bool, String> {
     let format = format!(
         "#{{pane_id}}\t#{{{SESSION_OPTION}}}\t#{{{EXPERT_OPTION}}}\t#{{{SUBDIRECTION_OPTION}}}\t#{{{PARENT_OPTION}}}\t#{{@agent_team_role}}"
@@ -523,44 +544,22 @@ pub fn spawn(
     if let Some(message) = message {
         validate_message(message)?;
     }
-    let caller = match process::direction_caller()? {
-        Some(source) => Some(verified_caller(paths, server, source)?.identity),
-        None if owner_name.is_some() && session.is_none() => {
-            return Err(
-                "specify a managed direction when creating a subdirection from a user shell".into(),
-            );
-        }
-        None => None,
-    };
-    if let Some(caller) = &caller
-        && (caller.role != Role::DirectionOwner
-            || session.is_some_and(|session| session != caller.session))
+    let caller = require_caller(paths, server)?.identity;
+    if caller.role != Role::DirectionOwner
+        || session.is_some_and(|session| session != caller.session)
     {
         return Err("only the direction owner can create a window in this direction".into());
     }
-    let session = match (caller.as_ref(), session) {
-        (Some(caller), _) => caller.session.clone(),
-        (None, Some(session)) => session.to_owned(),
-        (None, None) => calling_session(server)?,
-    };
+    let session = &caller.session;
     let title = match owner_name {
         Some(name) => owner_title(name)?,
         None => "Subagent",
     };
     available()?;
     let tmux_command = Tmux::new(server.clone());
-    if caller.is_none()
-        && owner_name.is_some()
-        && Uuid::parse_str(&session_info(&tmux_command, &session)?.1).is_err()
-    {
-        return Err("choose an existing managed direction".into());
-    }
-    let expert = ensure(paths, server, &session)?;
-    let (_, token) = session_info(&tmux_command, &session)?;
-    if caller
-        .as_ref()
-        .is_some_and(|caller| caller.pane != expert || caller.direction != token)
-    {
+    let expert = owner_target(server, session)?;
+    let (_, token) = session_info(&tmux_command, session)?;
+    if caller.pane != expert.pane_id || caller.direction != token {
         return Err("the direction owner changed before launch".into());
     }
     let directory = paths
@@ -580,19 +579,13 @@ pub fn spawn(
     let launch = match (owner_name, message) {
         (None, None) => codex_command("", SUBAGENT_PROMPT),
         (Some(_), None) => codex_command("", SUBDIRECTION_PROMPT),
-        (Some(_), Some(message)) => {
-            let pane = &caller
-                .as_ref()
-                .ok_or("the direction owner is unavailable")?
-                .pane;
-            codex_command(
-                "",
-                &format!(
-                    "{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{}",
-                    assignment(pane, message)
-                ),
-            )
-        }
+        (Some(_), Some(message)) => codex_command(
+            "",
+            &format!(
+                "{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{}",
+                assignment(&caller.pane, message)
+            ),
+        ),
         (None, Some(_)) => {
             return Err("initial assignments require a named subdirection owner".into());
         }
@@ -602,8 +595,8 @@ pub fn spawn(
     } else {
         &launch
     };
-    let pane = start_window(&tmux_command, &session, title, directory, command)?;
-    if pane == expert || !id(&pane, '%') {
+    let pane = start_window(&tmux_command, session, title, directory, command)?;
+    if pane == expert.pane_id || !id(&pane, '%') {
         return Err("tmux did not return the subagent pane".into());
     }
     if owner_name.is_some() {

@@ -457,7 +457,6 @@ enum ActionCommand {
     Tmux(Vec<String>),
     NewSession,
     NewDirection,
-    NewSubagent,
     NewSubdirection,
     Switch(crate::switcher::Kind),
     Kill(KillTarget),
@@ -1288,15 +1287,9 @@ fn actions(
                         ActionCommand::NewDirection,
                     ),
                     Action::new(
-                        "new-subagent",
-                        tr("Subagent in this direction", "当前方向的子智能体"),
-                        'u',
-                        ActionCommand::NewSubagent,
-                    ),
-                    Action::new(
                         "new-subdirection",
-                        tr("Subdirection in this direction", "当前方向的子方向"),
-                        'b',
+                        tr("Ask owner to add a subdirection", "请负责人添加子方向"),
+                        'u',
                         ActionCommand::NewSubdirection,
                     ),
                 ]);
@@ -3211,33 +3204,21 @@ fn execute_action(
                 &command,
             ])?;
         }
-        ActionCommand::NewSubagent => {
-            crate::direction::spawn(
-                &Paths::discover()?,
-                &crate::server::ServerIdentity::discover()?,
-                Some(&context.session),
-                None,
-                None,
-            )?;
-        }
         ActionCommand::NewSubdirection => {
-            let executable = std::env::current_exe()?;
-            let command = format!(
-                "sh -c 'printf \"Subdirection name: \"; IFS= read -r name && exec \"$1\" direction spawn --owner --name \"$name\" --session \"$2\"' _ {} {}",
-                shell_quote(&executable.to_string_lossy()),
-                shell_quote(&context.session)
-            );
-            tmux(&[
-                "display-popup",
-                "-EE",
-                "-c",
+            let target = crate::direction::owner_target(
+                &crate::server::ServerIdentity::discover()?,
+                &context.session,
+            )?;
+            tmux(&["switch-client", "-c", client, "-t", &target.session_id])?;
+            tmux(&["select-window", "-t", &target.window_id])?;
+            tmux(&["select-pane", "-t", &target.pane_id])?;
+            message(
                 client,
-                "-w",
-                "65%",
-                "-h",
-                "30%",
-                &command,
-            ])?;
+                tr(
+                    "Tell the direction owner which subdirection to add",
+                    "请告诉方向负责人要新增的子方向",
+                ),
+            )?;
         }
         ActionCommand::Launch(settings) => {
             let options = settings.options(options);
@@ -3940,8 +3921,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "Direction",
-                "Subagent in this direction",
-                "Subdirection in this direction",
+                "Ask owner to add a subdirection",
                 "Agent",
                 "Pane",
                 "Window",
