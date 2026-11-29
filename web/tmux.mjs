@@ -98,7 +98,6 @@ export class LocalNode {
   agentProcesses = new WeakMap();
   promptReceipts = new Map();
   commandLists = new Map();
-  subdirectionCreations = new Set();
   subdirectionSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
@@ -416,9 +415,6 @@ export class LocalNode {
     if (!await this.supportsSubdirectionCreation()) {
       throw new Failure(503, 'This machine does not support adding subdirections yet.');
     }
-    const key = session + '/' + direction;
-    if (this.subdirectionCreations.has(key)) throw new Failure(409, 'A subdirection is already being added.');
-    this.subdirectionCreations.add(key);
     try {
       const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
         .then((value) => value.trim(), () => '');
@@ -443,7 +439,6 @@ export class LocalNode {
       return { pane: pane || null };
     } finally {
       this.recentSnapshot = null;
-      this.subdirectionCreations.delete(key);
     }
   }
 

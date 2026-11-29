@@ -935,7 +935,7 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
-test('direct subdirection creation checks the live direction and excludes concurrent requests', async (t) => {
+test('direct subdirection creation checks the live direction and allows independent requests', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
   const session = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{session_id}', 'exec sleep 30');
@@ -950,9 +950,9 @@ test('direct subdirection creation checks the live direction and excludes concur
   node.coreCommand = async (args) => {
     if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
     commands.push(args);
-    ready.resolve();
+    if (commands.length === 2) ready.resolve();
     await launch.promise;
-    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', 'Review', 'exec sleep 30');
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', args[7], 'exec sleep 30');
     tmux('set-option', '-p', '-t', pane, '@workbench_direction_subdirection_owner', direction);
     return JSON.stringify({ pane });
   };
@@ -966,17 +966,20 @@ test('direct subdirection creation checks the live direction and excludes concur
     await assert.rejects(create({ session: 'fixture' }), { status: 400 });
     await assert.rejects(create({ name: '#{session_name}' }), { status: 400 });
     await assert.rejects(create({ direction: 'c5a27de3-936f-446e-9de1-797eaa1cfc21' }), { status: 409 });
-    const pending = create({});
-    await ready.promise;
-    await assert.rejects(create({}), { status: 409 });
-    assert.deepEqual(commands, [['direction', 'add-subdirection', '--session', session,
-      '--direction', direction, '--name', 'Review', '--message=- Verify the result']]);
+    const pending = Promise.all([create({}), create({ name: 'Design' })]);
+    await Promise.race([ready.promise, pending]);
+    assert.deepEqual(commands.map((args) => args[7]).sort(), ['Design', 'Review']);
+    assert.deepEqual(commands.find((args) => args[7] === 'Review'), ['direction', 'add-subdirection',
+      '--session', session, '--direction', direction, '--name', 'Review', '--message=- Verify the result']);
     launch.resolve();
-    const { pane } = await pending;
-    assert.equal(pane.session, session);
-    assert.equal(pane.direction, direction);
-    assert.equal(pane.directionSubowner, true);
-    assert.equal(tmux('list-windows', '-t', session).split('\n').length, 2);
+    const creations = await pending;
+    assert.notEqual(creations[0].pane.pane, creations[1].pane.pane);
+    for (const { pane } of creations) {
+      assert.equal(pane.session, session);
+      assert.equal(pane.direction, direction);
+      assert.equal(pane.directionSubowner, true);
+    }
+    assert.equal(tmux('list-windows', '-t', session).split('\n').length, 3);
   } finally {
     launch.resolve();
     node.close();
