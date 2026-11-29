@@ -458,6 +458,7 @@ enum ActionCommand {
     NewSession,
     NewDirection,
     NewSubagent,
+    NewSubdirection,
     Switch(crate::switcher::Kind),
     Kill(KillTarget),
     SidebarToggle,
@@ -1291,6 +1292,12 @@ fn actions(
                         tr("Subagent in this direction", "当前方向的子智能体"),
                         'u',
                         ActionCommand::NewSubagent,
+                    ),
+                    Action::new(
+                        "new-subdirection",
+                        tr("Subdirection in this direction", "当前方向的子方向"),
+                        'b',
+                        ActionCommand::NewSubdirection,
                     ),
                 ]);
             }
@@ -3213,6 +3220,25 @@ fn execute_action(
                 None,
             )?;
         }
+        ActionCommand::NewSubdirection => {
+            let executable = std::env::current_exe()?;
+            let command = format!(
+                "sh -c 'printf \"Subdirection name: \"; IFS= read -r name && exec \"$1\" direction spawn --owner --name \"$name\" --session \"$2\"' _ {} {}",
+                shell_quote(&executable.to_string_lossy()),
+                shell_quote(&context.session)
+            );
+            tmux(&[
+                "display-popup",
+                "-EE",
+                "-c",
+                client,
+                "-w",
+                "65%",
+                "-h",
+                "30%",
+                &command,
+            ])?;
+        }
         ActionCommand::Launch(settings) => {
             let options = settings.options(options);
             start_agent(&context, &options, &launch_argv(&options)?, false)?;
@@ -3915,6 +3941,7 @@ mod tests {
             [
                 "Direction",
                 "Subagent in this direction",
+                "Subdirection in this direction",
                 "Agent",
                 "Pane",
                 "Window",

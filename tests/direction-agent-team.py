@@ -168,8 +168,14 @@ def main():
                 other_session = tmux('display-message', '-p', '-t', 'unmanaged:', '#{session_id}')
                 failure(actor(expert, 'spawn', '--owner', '--name', 'Outside', '--session', other_session),
                         'only the direction owner')
-                failure(human('spawn', '--owner', '--name', 'No identity', '--session', primary['session']),
-                        'only the direction owner')
+                failure(human('spawn', '--owner', '--name', 'No target'), 'specify a managed direction')
+                failure(human('spawn', '--owner', '--name', 'No direction', '--session', other_session),
+                        'existing managed direction')
+                manual = success(human('spawn', '--owner', '--name', 'User added', '--session',
+                                       primary['session']))['pane']
+                ready(manual)
+                assert register(manual)
+                assert success(actor(manual, 'identity'))['role'] == 'subdirection-owner'
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)

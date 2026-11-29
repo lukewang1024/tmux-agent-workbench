@@ -494,8 +494,10 @@ pub fn spawn(
     }
     let caller = match process::direction_caller()? {
         Some(source) => Some(verified_caller(paths, server, source)?.identity),
-        None if owner_name.is_some() => {
-            return Err("only the direction owner can create a subdirection owner".into());
+        None if owner_name.is_some() && session.is_none() => {
+            return Err(
+                "specify a managed direction when creating a subdirection from a user shell".into(),
+            );
         }
         None => None,
     };
@@ -515,8 +517,14 @@ pub fn spawn(
         None => "Subagent",
     };
     available()?;
-    let expert = ensure(paths, server, &session)?;
     let tmux_command = Tmux::new(server.clone());
+    if caller.is_none()
+        && owner_name.is_some()
+        && Uuid::parse_str(&session_info(&tmux_command, &session)?.1).is_err()
+    {
+        return Err("choose an existing managed direction".into());
+    }
+    let expert = ensure(paths, server, &session)?;
     let (_, token) = session_info(&tmux_command, &session)?;
     if caller
         .as_ref()
