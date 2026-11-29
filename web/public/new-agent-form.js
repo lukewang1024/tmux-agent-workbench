@@ -1,10 +1,13 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const canCreateSession = (node) => node?.agentSessionCreation
-  && (node.directionSubdirectionCreation || node.sidebar?.directionLaunch || node.sidebar?.launchTool || !node.snapshotAvailable);
+  && (node.sidebar?.directionLaunch || node.sidebar?.launchTool || !node.snapshotAvailable);
+
+const canCreateDirection = (node) => node?.agentSessionCreation
+  && (node.directionSubdirectionCreation || node.sidebar?.directionLaunch);
 
 export function canLaunchAgent(node) {
-  return node.state === 'online' && Boolean(canCreateSession(node)
+  return node.state === 'online' && Boolean(canCreateSession(node) || canCreateDirection(node)
     || (node.directionSubdirectionCreation && node.sessions?.some(({ pane }) => pane?.direction))
     || ((node.sidebar?.directionLaunch || node.sidebar?.launchTool) && node.sessions?.some(({ pane }) => pane)));
 }
@@ -66,18 +69,20 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
     const options = (node?.sessions || []).filter(({ pane }) => pane && (!adding || pane.direction))
       .map(({ id, title }) => ({ value: id, label: title }));
     const initial = machine.value === active?.node ? active.pane?.session : undefined;
-    setPicker(session, t('tmuxSession'), options, preferredSession || initial, update,
-      { selectFirst: !node?.directionSubdirectionCreation });
+    setPicker(session, t('tmuxSession'), options, preferredSession || initial, update, { selectFirst: !adding });
     update();
   }
 
   function modes() {
     const node = selectedNode();
-    const roles = node?.directionSubdirectionCreation ? [['direction', 'newDirection'], ['add-subdirection', 'addSubdirection']]
-      : node?.sidebar?.directionLaunch ? [['subagent', 'newSubagent'], ['direction', 'newDirection']]
-      : [['agent', 'newAgent'], ['session', 'newTmuxSession']];
+    const roles = node?.sidebar?.directionLaunch
+      ? [['direction', 'newDirection']]
+      : [['agent', 'newAgent'], ['session', 'newTmuxSession'], ['direction', 'newDirection']];
+    if (node?.directionSubdirectionCreation) roles.push(['add-subdirection', 'addSubdirection']);
+    else if (node?.sidebar?.directionLaunch) roles.unshift(['subagent', 'newSubagent']);
     const options = roles.filter(([role]) => {
       if (role === 'add-subdirection') return node?.directionSubdirectionCreation;
+      if (role === 'direction') return canCreateDirection(node);
       if (role === 'agent' || role === 'subagent') {
         return node?.sessions?.some(({ pane }) => pane) && (node.sidebar?.directionLaunch || node.sidebar?.launchTool);
       }
