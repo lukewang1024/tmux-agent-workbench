@@ -1,13 +1,18 @@
 """Exercise direction permissions against real tmux panes and a mock Codex."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import uuid
 
@@ -166,6 +171,56 @@ def main():
                              for a in observed()), f'{pane} missing its thread')
             return thread
 
+        def add_from_menu(pane, session, name, task):
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 96, 0, 0))
+            try:
+                client = subprocess.Popen(['tmux', '-u', '-S', socket, 'attach-session', '-t', session],
+                                          stdin=slave, stdout=slave, stderr=slave,
+                                          env=dict(environment, TERM='xterm-256color'))
+                screen = bytearray()
+
+                def prompt(text):
+                    expected = text.encode()
+                    deadline = time.monotonic() + 10
+                    while expected not in screen and time.monotonic() < deadline:
+                        if select.select([master], [], [], .1)[0]:
+                            screen.extend(os.read(master, 65536))
+                    assert expected in screen, screen[-3000:].decode(errors='replace')
+
+                try:
+                    target_client = wait(lambda: tmux('list-clients', '-F', '#{client_name}'),
+                                         'tmux menu client did not attach')
+                    model = success(result(run([core, 'status-menu', 'menu', '--pane', pane, '--client',
+                                                target_client, '--view', 'create', '--language', 'zh', '--json'])))
+                    item = next(item for item in model['items'] if item['id'] == 'new-subdirection')
+                    assert item['label'] == '添加子方向' and item['enabled'], item
+                    callback = run(['tmux', '-S', socket, 'source-file', '-t', pane, '-'],
+                                   input=item['command'] + '\n')
+                    assert callback.returncode == 0, callback.stderr
+                    prompt('子方向名称')
+                    os.write(master, (name + '\r').encode())
+                    prompt('初始目标')
+                    os.write(master, (task + '\r').encode())
+
+                    def new_pane():
+                        rows = tmux('list-panes', '-s', '-t', session, '-F', '#{pane_id}\t#{window_name}')
+                        return next((row.split('\t', 1)[0] for row in rows.splitlines()
+                                     if row.split('\t', 1)[1] == name), None)
+
+                    return wait(new_pane, 'menu did not create the named window')
+                finally:
+                    if client.poll() is None:
+                        client.terminate()
+                    try:
+                        client.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        client.kill()
+                        client.wait(timeout=5)
+            finally:
+                os.close(slave)
+                os.close(master)
+
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
             with running_daemon(core, environment):
@@ -182,6 +237,54 @@ def main():
                 failure(human('spawn', '--owner', '--name', 'No actor', '--session', primary['session']),
                         'run from a Workbench agent pane')
                 failure(human('spawn', '--session', primary['session']), 'run from a Workbench agent pane')
+                before_product = tmux('list-windows', '-a', '-F', '#{session_id}:#{window_id}')
+                failure(human('add-subdirection', '--session', primary['session'], '--direction', str(uuid.uuid4()),
+                              '--name', 'Stale direction'), 'direction changed')
+                failure(human('add-subdirection', '--session', other_session, '--direction', primary['direction'],
+                              '--name', 'Unmanaged direction'), 'direction changed')
+                failure(human('add-subdirection', '--session', 'integ', '--direction', primary['direction'],
+                              '--name', 'Unknown target'), 'existing managed Workbench direction')
+                failure(human('add-subdirection', '--session', '$9999', '--direction', primary['direction'],
+                              '--name', 'Removed session'), '')
+                assert tmux('list-windows', '-a', '-F', '#{session_id}:#{window_id}') == before_product
+
+                product_name = '产品添加'
+                product_task = "核对用户的 '目标'\n保留第二行"
+                product = success(human('add-subdirection', '--session', primary['session'],
+                                        '--direction', primary['direction'], '--name', product_name,
+                                        '--message', product_task))['pane']
+                register(product)
+                launched = ready(product)
+                assert launched['argv'][0] == '--yolo' and '--no-alt-screen' not in launched['argv']
+                assert f'[Workbench direction · User assignment]\n{product_task}' in launched['argv'][1]
+                assert (Path(launched['cwd']) / 'AGENTS.md').is_file()
+                assert tmux('display-message', '-p', '-t', product, '#{window_name}') == product_name
+                assert success(actor(product, 'identity')) == {
+                    **primary, 'pane': product, 'role': 'subdirection-owner', 'owner': product,
+                }
+
+                def roster_includes_product():
+                    log = root / 'queue.jsonl'
+                    if not log.exists():
+                        return False
+                    for line in log.read_text().splitlines():
+                        call = json.loads(line)
+                        body = call[4].splitlines()
+                        if call[2] == root_thread and body[0] == '[Workbench direction · subagent updates]':
+                            if any(member['pane'] == product for member in json.loads(body[1])):
+                                return True
+                    return False
+
+                wait(roster_includes_product, 'direction owner did not receive the existing roster update')
+                menu_name = '菜单 O\'Reilly "目标"'
+                menu_task = '检查 \'$HOME\'、"中文" 和 \\路径'
+                menu_pane = add_from_menu(expert, primary['session'], menu_name, menu_task)
+                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
+                assert tmux('show-option', '-pqv', '-t', menu_pane,
+                            '@workbench_direction_subdirection_owner') == primary['direction']
+                no_task = success(human('add-subdirection', '--session', 'integration',
+                                        '--direction', primary['direction'], '--name', 'No initial task'))['pane']
+                assert 'Wait for user guidance' in ready(no_task)['argv'][1]
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)
@@ -193,6 +296,8 @@ def main():
                 assert ready(owner)['argv'][0] == '--yolo'
                 assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][1]
                 failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
+                failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden', '--session', primary['session']),
+                        'only the direction owner')
                 failure(actor(owner, 'spawn', '--session', primary['session']), 'only the direction owner')
 
                 sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']

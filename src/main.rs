@@ -55,6 +55,19 @@ enum DirectionCommand {
         #[arg(long, requires = "owner")]
         message: Option<String>,
     },
+    /// Add a named subdirection from a Workbench product surface.
+    AddSubdirection {
+        /// Exact tmux session name or ID.
+        #[arg(long)]
+        session: String,
+        /// Expected Workbench direction UUID for the session.
+        #[arg(long)]
+        direction: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        message: Option<String>,
+    },
     Assign {
         #[arg(long)]
         pane: String,
@@ -1991,6 +2004,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     message,
                 } => {
                     serde_json::json!({ "pane": direction::spawn(&paths, &server, session.as_deref(), name.as_deref(), message.as_deref())? })
+                }
+                DirectionCommand::AddSubdirection {
+                    session,
+                    direction: expected,
+                    name,
+                    message,
+                } => {
+                    serde_json::json!({ "pane": direction::add_subdirection(&paths, &server, &session, &expected, &name, message.as_deref())? })
                 }
                 DirectionCommand::Assign { pane, message } => {
                     direction::send(&paths, &server, Some(&pane), &message)?;

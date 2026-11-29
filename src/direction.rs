@@ -28,7 +28,8 @@ const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdi
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
 const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. After each assignment, report outcomes, verification, and blockers with tmux-agent-workbench direction report --message '...'. Stay idle for an assignment.";
 const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
-const ASSIGNED_SUBDIRECTION_PROMPT: &str = "Read AGENTS.md, adopt the subdirection owner role, and carry out the direction owner's assignment below.";
+const ASSIGNED_SUBDIRECTION_PROMPT: &str =
+    "Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.";
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TeamRoleOptions {
@@ -209,6 +210,29 @@ fn session_info(tmux_command: &Tmux, session: &str) -> Result<(String, String), 
 pub fn managed(server: &ServerIdentity, session: &str) -> bool {
     session_info(&Tmux::new(server.clone()), session)
         .is_ok_and(|(_, token)| Uuid::parse_str(&token).is_ok())
+}
+
+fn exact_session(tmux_command: &Tmux, reference: &str) -> Result<String, String> {
+    if id(reference, '$') {
+        return Ok(reference.into());
+    }
+    tmux(
+        tmux_command,
+        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
+    )?
+    .lines()
+    .filter_map(|row| row.split_once('\t'))
+    .find(|(session, name)| *name == reference && id(session, '$'))
+    .map(|(session, _)| session.to_owned())
+    .ok_or_else(|| "choose an existing managed Workbench direction".into())
+}
+
+fn verify_direction(tmux_command: &Tmux, session: &str, expected: &str) -> Result<(), String> {
+    let (_, current) = session_info(tmux_command, session)?;
+    if current != expected || Uuid::parse_str(&current).is_err() {
+        return Err("the selected Workbench direction changed or is no longer managed".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn owner_target(
@@ -551,10 +575,6 @@ pub fn spawn(
         return Err("only the direction owner can create a window in this direction".into());
     }
     let session = &caller.session;
-    let title = match owner_name {
-        Some(name) => owner_title(name)?,
-        None => "Subagent",
-    };
     available()?;
     let tmux_command = Tmux::new(server.clone());
     let expert = owner_target(server, session)?;
@@ -562,51 +582,107 @@ pub fn spawn(
     if caller.pane != expert.pane_id || caller.direction != token {
         return Err("the direction owner changed before launch".into());
     }
+    let brief = message.map(|message| assignment(&caller.pane, message));
+    start_member(
+        paths,
+        &tmux_command,
+        session,
+        &token,
+        owner_name,
+        brief.as_deref(),
+    )
+}
+
+/// Product action for a caller that can already operate Workbench.
+pub fn add_subdirection(
+    paths: &Paths,
+    server: &ServerIdentity,
+    session: &str,
+    direction: &str,
+    name: &str,
+    message: Option<&str>,
+) -> Result<String, String> {
+    if let Some(message) = message {
+        validate_message(message)?;
+    }
+    let _lock = lock(paths, server)?;
+    let tmux_command = Tmux::new(server.clone());
+    let session = exact_session(&tmux_command, session)?;
+    verify_direction(&tmux_command, &session, direction)?;
+    available()?;
+    let brief =
+        message.map(|message| format!("[Workbench direction · User assignment]\n{message}"));
+    start_member(
+        paths,
+        &tmux_command,
+        &session,
+        direction,
+        Some(name),
+        brief.as_deref(),
+    )
+}
+
+fn start_member(
+    paths: &Paths,
+    tmux_command: &Tmux,
+    session: &str,
+    direction: &str,
+    owner_name: Option<&str>,
+    brief: Option<&str>,
+) -> Result<String, String> {
+    let (title, instructions, prompt) = match (owner_name, brief) {
+        (None, None) => ("Subagent", None, SUBAGENT_PROMPT.into()),
+        (Some(name), brief) => {
+            let prompt = brief.map_or_else(
+                || SUBDIRECTION_PROMPT.into(),
+                |brief| format!("{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{brief}"),
+            );
+            (owner_title(name)?, Some(SUBDIRECTION_INSTRUCTIONS), prompt)
+        }
+        (None, Some(_)) => {
+            return Err("initial assignments require a named subdirection owner".into());
+        }
+    };
     let directory = paths
         .state_dir
         .join("directions")
-        .join(&token)
+        .join(direction)
         .join("members")
         .join(Uuid::new_v4().to_string());
-    if owner_name.is_some() {
-        write_instructions(&directory, SUBDIRECTION_INSTRUCTIONS)?;
+    if let Some(instructions) = instructions {
+        write_instructions(&directory, instructions)?;
     } else {
         private_dir(&directory)?;
     }
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let launch = match (owner_name, message) {
-        (None, None) => codex_command("", SUBAGENT_PROMPT),
-        (Some(_), None) => codex_command("", SUBDIRECTION_PROMPT),
-        (Some(_), Some(message)) => codex_command(
-            "",
-            &format!(
-                "{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{}",
-                assignment(&caller.pane, message)
-            ),
-        ),
-        (None, Some(_)) => {
-            return Err("initial assignments require a named subdirection owner".into());
-        }
-    };
+    let launch = codex_command("", &prompt);
     let command = if owner_name.is_some() {
         "exec sleep 45"
     } else {
         &launch
     };
-    let pane = start_window(&tmux_command, session, title, directory, command)?;
-    if pane == expert.pane_id || !id(&pane, '%') {
-        return Err("tmux did not return the subagent pane".into());
-    }
+    let pane = start_window(tmux_command, session, title, directory, command)?;
     if owner_name.is_some() {
-        let result = tmux(
-            &tmux_command,
-            &["set-option", "-p", "-t", &pane, SUBDIRECTION_OPTION, &token],
-        )
-        .and_then(|_| respawn(&tmux_command, &pane, directory, &launch));
+        let result = (|| {
+            // Recheck before starting Codex in the newly reserved window.
+            verify_direction(tmux_command, session, direction)?;
+            tmux(
+                tmux_command,
+                &[
+                    "set-option",
+                    "-p",
+                    "-t",
+                    &pane,
+                    SUBDIRECTION_OPTION,
+                    direction,
+                ],
+            )?;
+            respawn(tmux_command, &pane, directory, &launch)
+        })();
         if let Err(error) = result {
-            let _ = tmux(&tmux_command, &["kill-pane", "-t", &pane]);
+            let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
             return Err(error);
         }
     }
@@ -642,7 +718,7 @@ fn start_window(
         "-d",
         "-P",
         "-F",
-        "#{pane_id}",
+        "#{session_id}\t#{pane_id}",
         "-t",
         session,
         "-n",
@@ -655,7 +731,14 @@ fn start_window(
         args.extend(["-e", assignment]);
     }
     args.push(command);
-    tmux(tmux_command, &args)
+    let created = tmux(tmux_command, &args)?;
+    let (actual_session, pane) = created
+        .split_once('\t')
+        .ok_or("tmux did not return the new direction window")?;
+    if actual_session != session || !id(pane, '%') {
+        return Err("tmux did not return a pane in the requested direction".into());
+    }
+    Ok(pane.into())
 }
 
 fn launch_environment() -> Vec<String> {

@@ -18,6 +18,7 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) struct Context {
     pub pane: String,
     pub session: String,
+    pub direction: Option<String>,
     pub window: String,
     pub cwd: String,
     pub guard: String,
@@ -60,20 +61,23 @@ impl Context {
             "-p",
             "-t",
             pane,
-            "#{pane_id}|#{pane_pid}|#{session_id}|#{window_id}|#{pane_dead}|#{pane_current_path}",
+            "#{pane_id}|#{pane_pid}|#{session_id}|#{window_id}|#{pane_dead}|#{@workbench_direction}|#{pane_current_path}",
         ])?;
         // tmux 3.8 replaces control characters in format arguments. Keep
         // the path last so a delimiter in a directory name remains intact.
-        let fields: Vec<_> = info.splitn(6, '|').collect();
-        if fields.len() != 6 || fields[0] != pane || fields[4] != "0" {
+        let fields: Vec<_> = info.splitn(7, '|').collect();
+        if fields.len() != 7 || fields[0] != pane || fields[4] != "0" {
             return Err("pane disappeared".into());
         }
         let _: u32 = fields[1].parse()?;
         Ok(Self {
             pane: pane.into(),
             session: fields[2].into(),
+            direction: uuid::Uuid::parse_str(fields[5])
+                .ok()
+                .map(|_| fields[5].into()),
             window: fields[3].into(),
-            cwd: fields[5].into(),
+            cwd: fields[6].into(),
             guard: format!("{:x}", Sha256::digest(format!("launch:{info}"))),
             agent: None,
             state: BaseState::Unknown,
@@ -147,6 +151,7 @@ impl Context {
         Ok(Self {
             pane: pane.into(),
             session: lines[2].into(),
+            direction: None,
             window: lines[3].into(),
             cwd: lines[4].into(),
             guard,

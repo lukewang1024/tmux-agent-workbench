@@ -1279,20 +1279,20 @@ fn actions(
         View::Create => {
             title = tr("Create", "创建").into();
             if kind == StatusMenuKind::Menu {
-                actions.extend([
-                    Action::new(
-                        "new-direction",
-                        tr("Direction", "方向"),
-                        'd',
-                        ActionCommand::NewDirection,
-                    ),
-                    Action::new(
+                actions.push(Action::new(
+                    "new-direction",
+                    tr("Direction", "方向"),
+                    'd',
+                    ActionCommand::NewDirection,
+                ));
+                if context.direction.is_some() {
+                    actions.push(Action::new(
                         "new-subdirection",
-                        tr("Ask owner to add a subdirection", "请负责人添加子方向"),
+                        tr("Add subdirection", "添加子方向"),
                         'u',
                         ActionCommand::NewSubdirection,
-                    ),
-                ]);
+                    ));
+                }
             }
             if kind == StatusMenuKind::Menu {
                 actions.extend([
@@ -3205,20 +3205,46 @@ fn execute_action(
             ])?;
         }
         ActionCommand::NewSubdirection => {
-            let target = crate::direction::owner_target(
-                &crate::server::ServerIdentity::discover()?,
-                &context.session,
-            )?;
-            tmux(&["switch-client", "-c", client, "-t", &target.session_id])?;
-            tmux(&["select-window", "-t", &target.window_id])?;
-            tmux(&["select-pane", "-t", &target.pane_id])?;
-            message(
+            let direction = context
+                .direction
+                .as_deref()
+                .ok_or("choose a managed direction")?;
+            let executable = std::env::current_exe()?;
+            let executable = executable
+                .to_str()
+                .ok_or("invalid Workbench executable path")?;
+            let server = crate::server::ServerIdentity::discover()?;
+            let socket = server
+                .socket_path
+                .to_str()
+                .ok_or("invalid tmux socket path")?;
+            let environment = format!("TMUX_AGENT_WORKBENCH_TMUX_SOCKET={socket}");
+            tmux(&[
+                "display-popup",
+                "-EE",
+                "-c",
                 client,
+                "-e",
+                &environment,
+                "-T",
+                tr("Add subdirection", "添加子方向"),
+                "-w",
+                "65%",
+                "-h",
+                "30%",
+                "/bin/sh",
+                "-c",
+                ADD_SUBDIRECTION_PROMPT,
+                "workbench-add-subdirection",
+                executable,
+                &context.session,
+                direction,
+                tr("Subdirection name ", "子方向名称 "),
                 tr(
-                    "Tell the direction owner which subdirection to add",
-                    "请告诉方向负责人要新增的子方向",
+                    "Initial task (optional, Enter to skip) ",
+                    "初始目标（可选，回车跳过） ",
                 ),
-            )?;
+            ])?;
         }
         ActionCommand::Launch(settings) => {
             let options = settings.options(options);
@@ -3256,6 +3282,17 @@ fn message(client: &str, text: &str) -> Result<()> {
     ])?;
     Ok(())
 }
+
+const ADD_SUBDIRECTION_PROMPT: &str = r#"printf '%s' "$4"
+IFS= read -r name || exit 0
+printf '%s' "$5"
+IFS= read -r task || exit 0
+set -- "$1" direction add-subdirection "--session=$2" "--direction=$3" "--name=$name"
+if [ -n "$task" ]; then
+    set -- "$@" "--message=$task"
+fi
+exec "$@"
+"#;
 fn validate_pane(pane: &str) -> Result<()> {
     if pane
         .strip_prefix('%')
@@ -3278,6 +3315,7 @@ mod tests {
         Context {
             pane: "%1".into(),
             session: "$1".into(),
+            direction: None,
             window: "@1".into(),
             cwd: "/tmp".into(),
             guard: "test".into(),
