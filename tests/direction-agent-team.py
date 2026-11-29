@@ -213,6 +213,16 @@ def main():
                 success(actor(expert, 'assign', '--pane', sibling, '--message', 'fixture parent to member'))
                 failure(actor(expert, 'assign', '--pane', worker, '--message', 'forbidden'), 'Agent Team pane')
                 failure(actor(owner, 'assign', '--pane', sibling, '--message', 'forbidden'), 'only the direction owner')
+                failure(actor(expert, 'complete', '--pane', worker), 'choose a live subdirection')
+                failure(actor(owner, 'complete', '--pane', sibling), 'only the direction owner')
+                assert success(actor(owner, 'complete')) == {'pane': owner, 'completed': True}
+                assert tmux('display-message', '-p', '-t', owner, '#{pane_dead}') == '0'
+                assert success(actor(expert, 'complete', '--pane', owner))['completed']
+                assert any(member['pane'] == owner and member.get('completed')
+                           for member in success(actor(expert, 'status'))['members'])
+                success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture reopens owner'))
+                assert not any(member['pane'] == owner and member.get('completed')
+                               for member in success(actor(expert, 'status'))['members'])
                 success(actor(owner, 'report', '--message', 'fixture owner to parent'))
                 success(actor(sibling, 'report', '--message', 'fixture member to parent'))
                 failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')

@@ -192,6 +192,9 @@ pub(crate) fn route(server: &ServerIdentity, pane: &str, name: &str) -> Result<T
     if source.session_name == name {
         return Ok(source);
     }
+    if crate::direction::keeps_direction(server, pane)? {
+        return Err("registered Workbench direction members keep their direction".into());
+    }
     let sessions = tmux(
         server,
         &["list-sessions", "-F", "#{session_id}\u{1f}#{session_name}"],

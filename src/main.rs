@@ -41,6 +41,10 @@ enum DirectionCommand {
         session: Option<String>,
     },
     Identity,
+    Complete {
+        #[arg(long)]
+        pane: Option<String>,
+    },
     Spawn {
         #[arg(long)]
         session: Option<String>,
@@ -1975,6 +1979,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 DirectionCommand::Identity => {
                     serde_json::to_value(direction::identity(&paths, &server)?)?
+                }
+                DirectionCommand::Complete { pane } => {
+                    let pane = direction::complete(&paths, &server, pane.as_deref())?;
+                    serde_json::json!({ "pane": pane, "completed": true })
                 }
                 DirectionCommand::Spawn {
                     session,

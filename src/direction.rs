@@ -19,6 +19,7 @@ use crate::tmux::Tmux;
 pub const SESSION_OPTION: &str = "@workbench_direction";
 pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
 const SUBDIRECTION_OPTION: &str = "@workbench_direction_subdirection_owner";
+const COMPLETE_OPTION: &str = "@workbench_direction_complete";
 const PARENT_OPTION: &str = "@workbench_direction_parent";
 const THREAD_OPTION: &str = "@workbench_direction_thread";
 const WINDOW_TITLE: &str = "Direction Expert";
@@ -35,6 +36,7 @@ pub(crate) struct TeamRoleOptions {
     pub id: String,
     pub agent_role: String,
     pub parent: String,
+    pub complete: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -71,6 +73,10 @@ impl PaneRole {
         } else {
             Role::Subagent
         }
+    }
+
+    fn completed(&self) -> bool {
+        self.role() == Role::SubdirectionOwner && self.team.complete == self.direction
     }
 
     fn owner<'a>(&'a self, panes: &'a [Self]) -> Option<&'a str> {
@@ -205,9 +211,30 @@ pub fn managed(server: &ServerIdentity, session: &str) -> bool {
         .is_ok_and(|(_, token)| Uuid::parse_str(&token).is_ok())
 }
 
+pub(crate) fn keeps_direction(server: &ServerIdentity, pane: &str) -> Result<bool, String> {
+    let format = format!(
+        "#{{pane_id}}\t#{{{SESSION_OPTION}}}\t#{{{EXPERT_OPTION}}}\t#{{{SUBDIRECTION_OPTION}}}\t#{{{PARENT_OPTION}}}\t#{{@agent_team_role}}"
+    );
+    let row = tmux(
+        &Tmux::new(server.clone()),
+        &["display-message", "-p", "-t", pane, "-F", &format],
+    )?;
+    let fields: Vec<_> = row.split('\t').collect();
+    let [found, direction, expert, subdirection, parent, team_role] = fields.as_slice() else {
+        return Err("could not verify the Workbench direction member".into());
+    };
+    if *found != pane {
+        return Err("the Workbench direction member changed".into());
+    }
+    Ok(Uuid::parse_str(direction).is_ok()
+        && (direction == expert
+            || direction == subdirection
+            || (*team_role == "worker" && id(parent, '%'))))
+}
+
 fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     let format = format!(
-        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{window_index}}\t#{{{SESSION_OPTION}}}\t#{{{EXPERT_OPTION}}}\t#{{{THREAD_OPTION}}}\t#{{pane_dead}}\t#{{{SUBDIRECTION_OPTION}}}\t#{{@agent_team}}\t#{{@agent_team_role}}\t#{{{PARENT_OPTION}}}"
+        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{window_index}}\t#{{{SESSION_OPTION}}}\t#{{{EXPERT_OPTION}}}\t#{{{THREAD_OPTION}}}\t#{{pane_dead}}\t#{{{SUBDIRECTION_OPTION}}}\t#{{@agent_team}}\t#{{@agent_team_role}}\t#{{{PARENT_OPTION}}}\t#{{{COMPLETE_OPTION}}}"
     );
     Ok(tmux(
         tmux_command,
@@ -216,7 +243,7 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     .lines()
     .filter_map(|line| {
         let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 12 || fields[0] != session || !id(fields[1], '@') || !id(fields[2], '%')
+        if fields.len() != 13 || fields[0] != session || !id(fields[1], '@') || !id(fields[2], '%')
         {
             return None;
         }
@@ -234,6 +261,7 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
                 id: fields[9].into(),
                 agent_role: fields[10].into(),
                 parent: fields[11].into(),
+                complete: fields[12].into(),
             },
         })
     })
@@ -472,6 +500,9 @@ pub fn catalog(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<
                 if !team_pane.team.agent_role.is_empty() {
                     member["agentTeamRole"] = json!(team_pane.team.agent_role);
                 }
+            }
+            if pane.is_some_and(PaneRole::completed) {
+                member["completed"] = json!(true);
             }
             member
         })
@@ -788,6 +819,43 @@ pub fn identity(paths: &Paths, server: &ServerIdentity) -> Result<Identity, Stri
     Ok(require_caller(paths, server)?.identity)
 }
 
+pub fn complete(
+    paths: &Paths,
+    server: &ServerIdentity,
+    target: Option<&str>,
+) -> Result<String, String> {
+    let _lock = lock(paths, server)?;
+    let caller = require_caller(paths, server)?;
+    let identity = &caller.identity;
+    let target = match (identity.role, target) {
+        (Role::DirectionOwner, Some(pane)) => pane,
+        (Role::SubdirectionOwner, None) => &identity.pane,
+        _ => return Err("only the direction owner can mark another subdirection complete; subdirection owners can mark their own window".into()),
+    };
+    let pane = caller
+        .panes
+        .iter()
+        .find(|pane| {
+            !pane.dead
+                && pane.direction == identity.direction
+                && pane.pane == target
+                && pane.role() == Role::SubdirectionOwner
+        })
+        .ok_or("choose a live subdirection owner in this direction")?;
+    tmux(
+        &Tmux::new(server.clone()),
+        &[
+            "set-option",
+            "-p",
+            "-t",
+            &pane.pane,
+            COMPLETE_OPTION,
+            &identity.direction,
+        ],
+    )?;
+    Ok(pane.pane.clone())
+}
+
 pub fn send(
     paths: &Paths,
     server: &ServerIdentity,
@@ -795,6 +863,7 @@ pub fn send(
     message: &str,
 ) -> Result<(), String> {
     validate_message(message)?;
+    let _lock = target.is_some().then(|| lock(paths, server)).transpose()?;
     let caller = require_caller(paths, server)?;
     let identity = &caller.identity;
     let members = || {
@@ -848,7 +917,25 @@ pub fn send(
             identity.pane
         )
     };
-    queue(thread, &body)
+    queue(thread, &body)?;
+    if target.is_some()
+        && destination.completed()
+        && let Err(error) = tmux(
+            &Tmux::new(server.clone()),
+            &[
+                "set-option",
+                "-pu",
+                "-t",
+                &destination.pane,
+                COMPLETE_OPTION,
+            ],
+        )
+    {
+        eprintln!(
+            "Workbench queued the assignment but could not clear the completion marker: {error}"
+        );
+    }
+    Ok(())
 }
 
 fn validate_message(message: &str) -> Result<(), String> {
