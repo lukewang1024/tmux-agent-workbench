@@ -636,6 +636,8 @@ test('direction roles keep team panes individually reachable with or without a c
     tmux('set-option', '-t', session, '@workbench_direction', direction);
     mark(main, '@workbench_direction_expert', direction);
     mark(sub, '@workbench_direction_subdirection_owner', direction);
+    mark(sub, '@workbench_direction_complete', direction);
+    mark(worker, '@workbench_direction_complete', thread);
     for (const [pane, owner] of [[worker, sub], [terminal, main]]) {
       mark(pane, '@workbench_direction_parent', owner);
       mark(pane, '@agent_team_role', 'worker');
@@ -658,6 +660,9 @@ test('direction roles keep team panes individually reachable with or without a c
       [terminal, 'worker', 'Fixture direction', false, false],
     ]);
     assert.equal(members[2].pane.window, members[1].pane.window);
+    assert.equal(members[1].pane.directionComplete, true);
+    assert.equal(members[2].pane.directionComplete, undefined);
+    assert.equal((await node.chatAgent('sub', thread, members[1].pane.key)).state, 'idle');
     assert.notEqual(members[2].pane.key, members[1].pane.key);
     assert.equal(members[2].pane.windowName, 'team|room');
     assert.ok(catalog.sessions[0].windows.some(({ panes }) => panes.some(({ pane }) => pane === shell)));

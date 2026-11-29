@@ -20,7 +20,7 @@ const paneFormat = [
   'pane_width', 'pane_height', 'cursor_x', 'cursor_y', 'pane_dead',
   '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
-  '@workbench_direction_subowner',
+  '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
@@ -54,7 +54,7 @@ function matchesThread(agent, thread) {
 
 function paneFrom(line) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
-    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, parent, teamRole, ...windowName] = line.split('|');
+    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || dead === '1') return null;
   return {
@@ -66,6 +66,7 @@ function paneFrom(line) {
       direction,
       directionExpert: expert === direction,
       ...((subdirectionOwner === direction || subowner === direction) && { directionSubowner: true }),
+      ...(complete === direction && { directionComplete: true }),
       ...(parent !== pane && /^%\d+$/.test(parent) && { directionParent: parent }),
       ...(teamRole === 'worker' && { directionTeamWorker: true }),
     }),

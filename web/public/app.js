@@ -944,6 +944,7 @@ function showDirectionChats() {
     const current = key === chats.pane && (item.chat || route === 'sessions');
     const detail = [
       t(roles[item.role]), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
+      item.role === 'subowner' && item.pane.directionComplete && t('done'),
       !item.chat && t('openTerminal'), current && t('currentConversation'),
     ].filter(Boolean).join(' · ');
     const row = choice(item.title, detail, () => {
