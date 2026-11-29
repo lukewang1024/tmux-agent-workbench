@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::checkpoint::{RuntimeCheckpoint, SaveResult, ServerCheckpoint, ServerWriter};
 use crate::client::{ClientRegistry, FocusState};
 use crate::config::{Config, ConfigError};
 use crate::detection::{Detector, MetadataReport};
@@ -75,7 +76,8 @@ struct State {
     client_actions: crate::client_actions::Actions,
     server_incarnation: String,
     recovered_pending: Vec<crate::semantic::SemanticEvent>,
-    recovered_runtimes: Vec<crate::checkpoint::RuntimeCheckpoint>,
+    recovered_runtimes: Vec<RuntimeCheckpoint>,
+    checkpoint_writer: Arc<ServerWriter>,
     attached_focus: AttachedFocus,
     status_projection: Option<Vec<(String, crate::model::DisplayState, bool)>>,
     sidebar_sender: mpsc::SyncSender<SidebarRequest>,
@@ -324,17 +326,21 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
     let mut recovered_pending = Vec::new();
     let mut recovered_runtimes = Vec::new();
     if let Some(checkpoint) = recovered_checkpoint {
-        let mut seen = std::collections::HashSet::new();
-        let mut delivered = Vec::new();
-        for runtime in checkpoint.runtimes {
-            recovered_runtimes.push(runtime.clone());
-            delivered.extend(runtime.delivered_event_ids);
-            recovered_pending.extend(runtime.pending.into_iter().filter(|event| {
-                now_unix_ms() <= event.deadline_unix_ms && seen.insert(event.id.clone())
-            }));
+        let mut seen = HashSet::new();
+        let now = now_unix_ms();
+        for mut runtime in checkpoint.runtimes {
+            semantic_router.restore_accepted(std::mem::take(&mut runtime.delivered_event_ids));
+            recovered_pending.extend(
+                runtime
+                    .pending
+                    .iter()
+                    .filter(|event| now <= event.deadline_unix_ms && seen.insert(event.id.clone()))
+                    .cloned(),
+            );
+            recovered_runtimes.push(runtime);
         }
-        semantic_router.restore_accepted(delivered);
     }
+    let (checkpoint_writer, checkpoint_worker) = ServerWriter::start(checkpoint_path);
     let (sidebar_sender, shared_surface) = start_sidebar_worker(paths, server);
     let interactive_waiters = Arc::new(AtomicUsize::new(0));
     let mut detector = Detector::new(server.clone());
@@ -352,6 +358,7 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
         server_incarnation,
         recovered_pending,
         recovered_runtimes,
+        checkpoint_writer: Arc::clone(&checkpoint_writer),
         attached_focus: AttachedFocus::default(),
         status_projection: None,
         sidebar_sender,
@@ -402,6 +409,8 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
         paths,
         server,
     );
+    checkpoint_writer.close();
+    let _ = checkpoint_worker.join();
     let _ = fs::remove_file(&socket_path);
     drop(lock);
     outcome
@@ -426,7 +435,7 @@ fn serve_loop(
     let scan_server = server.clone();
     let scan_paths = paths.clone();
     let status_sender = crate::status_metrics::start(paths, server);
-    let _scanner = thread::spawn(move || {
+    let scanner = thread::spawn(move || {
         let tmux = Tmux::new(scan_server.clone());
         let mut title_reaper = crate::task_title::TitleReaper::default();
         let mut last_status_settings = None;
@@ -489,7 +498,10 @@ fn serve_loop(
         }
     });
 
-    while !shutdown.load(Ordering::Relaxed) && server.socket_path.exists() {
+    let outcome = 'serve: loop {
+        if shutdown.load(Ordering::Relaxed) || !server.socket_path.exists() {
+            break Ok(());
+        }
         // A server can have one sidebar per window. Drain the ready queue in a
         // batch so several UIs refreshing together cannot saturate a loop that
         // used to accept only one client every 50 ms.
@@ -550,14 +562,15 @@ fn serve_loop(
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
+                Err(error) => break 'serve Err(error.into()),
             }
         }
         crate::compat::sleep(Duration::from_millis(50));
-    }
+    };
     shutdown.store(true, Ordering::Relaxed);
+    let _ = scanner.join();
     configure_focus_wake_hooks(server, false);
-    Ok(())
+    outcome
 }
 
 // Install only into unused array slots. The marker lets reload and shutdown
@@ -734,11 +747,13 @@ fn update_snapshot(
         // Hooks may have published the new snapshot before the detector tick.
         sync_status_fragments(&mut state, server);
         state.snapshot.observed_at_unix_ms = now;
-        let accepted_before = state.notifications.router.accepted_event_ids().len();
+        let accepted_before = state.notifications.router.accepted_event_count();
         restore_notifications(&mut state, now);
         dispatch_notifications(&mut state, now);
-        if changed || state.notifications.router.accepted_event_ids().len() != accepted_before {
-            persist_checkpoint(paths, server_key, &state);
+        if changed || state.notifications.router.accepted_event_count() != accepted_before {
+            state
+                .checkpoint_writer
+                .queue(build_checkpoint(&state), None);
         }
         *published.write().expect("snapshot poisoned") = state.snapshot.clone();
         if Instant::now() >= state.next_sidebar_surface {
@@ -928,42 +943,23 @@ fn server_incarnation(server: &ServerIdentity) -> String {
     format!("{}:{pid}", server.key)
 }
 
-fn persist_checkpoint(paths: &Paths, server_key: &str, state: &State) {
-    static LAST_CHECKPOINT_FAILURE_LOG: std::sync::Mutex<Option<Instant>> =
-        std::sync::Mutex::new(None);
-    match save_checkpoint(paths, server_key, state) {
-        Ok(()) => {
-            *LAST_CHECKPOINT_FAILURE_LOG
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        }
-        Err(error) => {
-            let mut last = LAST_CHECKPOINT_FAILURE_LOG
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last
-                .as_ref()
-                .is_none_or(|reported| reported.elapsed() >= Duration::from_secs(60))
-            {
-                *last = Some(Instant::now());
-                eprintln!(
-                    "tmux-agent-workbench: checkpoint write failed (repeated failures are logged once per minute): {error}"
-                );
-            }
-        }
-    }
+fn queue_confirmed_checkpoint(state: &State) -> mpsc::Receiver<SaveResult> {
+    let (confirmation, saved) = mpsc::channel();
+    state
+        .checkpoint_writer
+        .queue(build_checkpoint(state), Some(confirmation));
+    saved
 }
 
-fn save_checkpoint(paths: &Paths, server_key: &str, state: &State) -> io::Result<()> {
+fn build_checkpoint(state: &State) -> ServerCheckpoint {
     let mut pending = state.notifications.scheduler.pending_events();
     pending.extend(state.recovered_pending.clone());
-    let delivered_event_ids = state.notifications.router.accepted_event_ids();
     let recent_endpoint = state
         .clients
         .ranked("notification", now_unix_ms())
         .first()
         .map(|endpoint| endpoint.id.clone());
-    let runtimes = state
+    let mut runtimes: Vec<_> = state
         .snapshot
         .agents
         .iter()
@@ -976,7 +972,7 @@ fn save_checkpoint(paths: &Paths, server_key: &str, state: &State) -> io::Result
                     runtime_id: agent.instance_id.clone(),
                     ..Default::default()
                 });
-            Some(crate::checkpoint::RuntimeCheckpoint {
+            Some(RuntimeCheckpoint {
                 version: 1,
                 server_incarnation: state.server_incarnation.clone(),
                 runtime_id: runtime.runtime_id,
@@ -996,19 +992,23 @@ fn save_checkpoint(paths: &Paths, server_key: &str, state: &State) -> io::Result
                 previous_session_id: runtime.previous_session_id,
                 thread_name: agent.thread_name.clone(),
                 name_from_command: runtime.name_from_command,
-                delivered_event_ids: delivered_event_ids.clone(),
+                delivered_event_ids: Vec::new(),
                 pending: pending.clone(),
                 recent_endpoint: recent_endpoint.clone(),
             })
         })
         .collect();
-    let checkpoint = crate::checkpoint::ServerCheckpoint {
+    // Readers union these IDs across runtimes. Store them once in the
+    // existing format so older binaries can still recover this file.
+    if let Some(first) = runtimes.first_mut() {
+        first.delivered_event_ids = state.notifications.router.accepted_event_ids();
+    }
+    ServerCheckpoint {
         version: 1,
         server_incarnation: state.server_incarnation.clone(),
         updated_unix_ms: now_unix_ms(),
         runtimes,
-    };
-    crate::checkpoint::store_server(&paths.checkpoint_for_server(server_key), &checkpoint)
+    }
 }
 
 fn status_projection(snapshot: &Snapshot) -> Vec<(String, crate::model::DisplayState, bool)> {
@@ -1303,10 +1303,12 @@ fn handle(
                 state.snapshot.sessions = sessions;
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
                 state.snapshot.observed_at_unix_ms = now_unix_ms();
-                let saved = save_checkpoint(paths, &server.key, &state);
+                let saved = queue_confirmed_checkpoint(&state);
                 sync_status_fragments(&mut state, server);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
-                saved.map_err(|error| format!("task name updated but could not save recovery state: {error}"))?;
+                drop(state);
+                saved.recv().unwrap_or_else(|_| Err("checkpoint writer stopped".into()))
+                    .map_err(|error| format!("task name updated but could not save recovery state: {error}"))?;
             }
             refreshed?;
             result
@@ -1420,7 +1422,9 @@ fn handle(
         "client.accepted" => parse_params::<ClientAcceptedParams>(request.params).map(|params| {
             let mut state = state.write().expect("state poisoned");
             state.notifications.router.accepted(&params.event_id, &params.endpoint_id);
-            persist_checkpoint(paths, &server.key, &state);
+            let saved = queue_confirmed_checkpoint(&state);
+            drop(state);
+            let _ = saved.recv();
             json!({"accepted": true})
         }),
         "client.detach" => parse_params::<ClientDetachParams>(request.params).and_then(|params| {
@@ -1527,8 +1531,10 @@ fn handle(
                 }
                 state.snapshot.agents = state.detector.machine_snapshots();
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-                persist_checkpoint(paths, &server.key, &state);
+                let saved = queue_confirmed_checkpoint(&state);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
+                drop(state);
+                let _ = saved.recv();
                 Ok(json!({"accepted": true}))
             })
         }
@@ -1590,8 +1596,10 @@ fn handle(
                 }
                 state.snapshot.agents = state.detector.machine_snapshots();
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-                persist_checkpoint(paths, &server.key, &state);
+                let saved = queue_confirmed_checkpoint(&state);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
+                drop(state);
+                let _ = saved.recv();
                 Ok(json!({"accepted": true, "pane_id": report.pane_id}))
             })
         }
