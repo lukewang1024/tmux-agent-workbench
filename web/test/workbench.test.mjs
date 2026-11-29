@@ -865,6 +865,34 @@ test('terminal composer delivers the pasted text followed by one Enter', async (
   }
 });
 
+test('terminal arrow buttons and keyboard input follow the pane cursor mode', async (t) => {
+  const directory = await scratch(t);
+  const socket = join(directory, 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
+    "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=13 of=input 2>/dev/null; exec sleep 20");
+  const node = new LocalNode({ socket });
+  try {
+    for (let tries = 0; tries < 30 && !tmux('capture-pane', '-pt', pane).includes('ready'); tries++) await delay(25);
+    assert.ok(tmux('capture-pane', '-pt', pane).includes('ready'));
+    const [target] = await node.panes();
+    const { watch } = await node.watchOpen(target.key);
+    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\r']) {
+      await node.request('input', { watch, data });
+    }
+    let delivered;
+    for (let tries = 0; tries < 30; tries++) {
+      delivered = await readFile(join(directory, 'input')).catch(() => null);
+      if (delivered?.length === 13) break;
+      await delay(25);
+    }
+    assert.deepEqual(delivered, Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\r'));
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
 test('gateway requires a loopback listener even with TLS configured', async () => {
   const refused = { status: 400, message: 'Use --listen 127.0.0.1:PORT or localhost:PORT.' };
   await assert.rejects(startServer({ origin: 'http://localhost:7080', listen: '0.0.0.0:7080' }), refused);

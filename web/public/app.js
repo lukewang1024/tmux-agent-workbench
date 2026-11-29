@@ -860,14 +860,22 @@ function paintCollection() {
   if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
 }
 
-function openRecord(item) {
+function openRecord(item, { target = route, node = scope } = {}) {
   toolDetails.close();
-  const fromList = !opened;
+  const changesWorkspace = route !== target || scope !== node;
+  const goesBack = !opened || changesWorkspace;
+  if (changesWorkspace) {
+    closeSheet();
+    history.replaceState({ ...history.state, ...historyView(Boolean(history.state?.up)) }, '');
+    route = target;
+    scope = node;
+  }
   launching = null;
   opened = true;
   selection.set(route, recordKey(item));
-  paintWorkspace();
-  save('pushState', fromList);
+  if (changesWorkspace) paint();
+  else paintWorkspace();
+  save('pushState', goesBack);
   if (mobile.matches) focus('detail-name');
   acknowledgeOpened(item, selectedPane.get(recordKey(item)) || item.pane?.key);
 }
@@ -2478,7 +2486,7 @@ byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
-function openPaneTerminal(node, pane) {
+function openPaneTerminal(node, pane, { takeInput = false } = {}) {
   if (!pane || reauthRequired || disconnected) return;
   const machine = machines.find(({ id }) => id === node);
   const session = machine?.sessions?.find(({ id }) => id === pane.session);
@@ -2487,11 +2495,13 @@ function openPaneTerminal(node, pane) {
     return;
   }
   const record = withMachine({ ...session, sessionRecord: true }, machine);
-  if (route !== 'sessions' || (scope !== 'all' && scope !== machine.id)) navigate('sessions', machine.id);
   selectedPane.set(recordKey(record), pane.key);
-  openRecord(record);
+  openRecord(record, { target: 'sessions', node: route === 'sessions' && scope === 'all' ? scope : node });
+  if (takeInput) terminalView.takeInput();
 }
-function openActiveTerminal() { openPaneTerminal(active?.node, active?.pane); }
+function openActiveTerminal() {
+  openPaneTerminal(active?.node, active?.pane, { takeInput: active?.state === 'blocked' });
+}
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 chatInput.addEventListener('input', () => {

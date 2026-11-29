@@ -329,7 +329,7 @@
     "sessionPane": "Pane {index} · {pane}",
     "expandSession": "Expand {session}",
     "collapseSession": "Collapse {session}",
-    "agentBlocked": "Open the terminal and enable input to answer the prompt.",
+    "agentBlocked": "The Agent needs your input in its terminal.",
     "respondInTerminal": "Respond in terminal",
     "tmuxSession": "tmux Session",
     "newTmuxSession": "New tmux Session",

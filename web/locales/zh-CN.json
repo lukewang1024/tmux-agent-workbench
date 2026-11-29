@@ -317,7 +317,7 @@
     "sessionPane": "Pane {index} · {pane}",
     "expandSession": "展开 {session}",
     "collapseSession": "折叠 {session}",
-    "agentBlocked": "打开终端并启用输入，处理当前提示。",
+    "agentBlocked": "Agent 正在等待你在终端里处理提示。",
     "respondInTerminal": "去终端处理",
     "tmuxSession": "tmux 会话",
     "newTmuxSession": "新建 tmux 会话",

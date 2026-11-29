@@ -37,7 +37,10 @@ export class TerminalView {
     const keyBar = root.querySelector('.keys');
     this.#keys = Array.from(keyBar.querySelectorAll('[data-key]'));
 
-    this.#control.addEventListener('click', () => this.#send({ type: this.#current?.writable ? 'release' : 'take' }));
+    this.#control.addEventListener('click', () => {
+      if (this.#current?.writable) this.#send({ type: 'release' });
+      else this.takeInput();
+    });
     this.#form.addEventListener('submit', (event) => {
       event.preventDefault();
       if (this.#sendKeys(this.#input.value, true)) this.#input.value = '';
@@ -52,6 +55,12 @@ export class TerminalView {
 
   updateTheme() {
     if (this.#current) this.#current.xterm.options.theme = terminalTheme();
+  }
+
+  takeInput() {
+    const current = this.#current;
+    if (!current || current.writable) return;
+    current.takeOnReady = !current.ready || !this.#send({ type: 'take' });
   }
 
   open(node, pane) {
@@ -102,13 +111,14 @@ export class TerminalView {
       if (this.#current !== current || current.socket !== socket) return;
       const packet = JSON.parse(event.data);
       if (packet.error) { this.#options.reportError(packet.error); return; }
-      if (packet.initial) {
+      if (typeof packet.initial === 'string') {
         current.ready = true;
         current.resizable = packet.resizable;
         current.xterm.resize(Math.max(1, packet.cols), Math.max(1, packet.rows));
         current.xterm.reset();
         current.xterm.write(decode(packet.initial));
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
+        if (current.takeOnReady) this.takeInput();
       }
       if (packet.data) current.xterm.write(decode(packet.data));
       if (typeof packet.writable === 'boolean') {

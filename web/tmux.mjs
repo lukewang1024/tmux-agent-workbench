@@ -33,6 +33,11 @@ const sidebarStates = ['blocked', 'done', 'working', 'idle'];
 const promptStates = ['idle', 'done', 'working'];
 const closeStates = ['idle', 'done'];
 const webCommands = ['model', 'permissions', 'skills'].map((name) => ({ name, label: '/' + name, description: '' }));
+const terminalNavigationKeys = new Map([
+  ['\x1b[A', 'Up'], ['\x1bOA', 'Up'], ['\x1b[B', 'Down'], ['\x1bOB', 'Down'],
+  ['\x1b[C', 'Right'], ['\x1bOC', 'Right'], ['\x1b[D', 'Left'], ['\x1bOD', 'Left'],
+  ['\r', 'Enter'],
+]);
 
 function newSessionName(value) {
   const name = typeof value === 'string' ? value.trim() : '';
@@ -973,7 +978,13 @@ export class LocalNode {
     if (typeof data !== 'string' || (!data.length && !submit) || Buffer.byteLength(data) > 12_288) {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
-    await this.paste(this.watchFor(id).pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
+    const { pane } = this.watchFor(id);
+    const key = !bracketed && !submit && terminalNavigationKeys.get(data);
+    if (key) {
+      // tmux encodes the key for the pane's current cursor mode.
+      const target = await this.verify(pane);
+      await this.tmux(['send-keys', '-t', target.pane, key]);
+    } else await this.paste(pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
     return {};
   }
 
