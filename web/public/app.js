@@ -964,7 +964,8 @@ function showDirectionChats() {
     return row;
   });
   if (canAdd) {
-    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(chats, trigger));
+    const target = { node: chats.machine.id, session: chats.session, direction: chats.direction };
+    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(target, trigger));
     add.prepend(glyph('plus'));
     rows.push(add);
   }
@@ -979,18 +980,19 @@ function openDirectionMember(machine, member) {
   if (!mobile.matches) focus('detail-name');
 }
 
-function showSubdirectionForm(chats, trigger) {
-  const target = { node: chats.machine.id, session: chats.session, direction: chats.direction };
-  const matches = () => {
-    const current = directionChats();
-    return canAddSubdirection(current) && current.machine.id === target.node
-      && current.session === target.session && current.direction === target.direction;
+function showSubdirectionForm(target, trigger) {
+  const location = () => {
+    const machine = machines.find(({ id }) => id === target.node);
+    const session = machine?.sessions?.find(({ id }) => id === target.session);
+    if (machine?.state === 'online' && machine.directionSubdirectionCreation
+        && target.direction && session?.pane?.direction === target.direction) return { machine, session };
   };
-  if (!matches()) { closeSheet(); toast(t('directionChatUnavailable')); return; }
+  const initial = location();
+  if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
   const form = subdirectionForm({
-    t, target: { direction: chats.name, machine: chats.machine.name },
+    t, target: { direction: initial.session.title, machine: initial.machine.name },
     async create(fields) {
-      if (!matches()) throw new Error(t('directionChatUnavailable'));
+      if (!location()) throw new Error(t('directionChatUnavailable'));
       const created = await api('/api/subdirections', 'POST', { ...target, ...fields });
       await refresh(true);
       return created;
@@ -2092,6 +2094,9 @@ function switchMachine() {
 
 function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope) {
   const form = newAgentForm({ t, machines, preferred, active, setPicker, toolName: (tool) => kindNames[tool] || tool,
+    addSubdirection(node, session) {
+      showSubdirectionForm({ node: node.id, session: session.id, direction: session.pane.direction }, trigger);
+    },
     async launch(node, target) {
       if (mainSheet.isOpen && form.isConnected) closeSheet();
       const revision = viewRevision;

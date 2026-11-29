@@ -283,6 +283,7 @@
     "subdirectionName": "Name",
     "subdirectionGoal": "Goal (optional)",
     "subdirectionCreated": "Added {name}.",
+    "chooseManagedDirection": "Choose a Workbench direction.",
     "subagent": "Subagent",
     "directionWorkers": "{count} subagents, {blocked} blocked, {done} done",
     "directionLaunchHint": "Creates a tmux Session and starts its direction expert.",

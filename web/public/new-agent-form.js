@@ -1,14 +1,15 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const canCreateSession = (node) => node?.agentSessionCreation
-  && (node.sidebar?.directionLaunch || node.sidebar?.launchTool || !node.snapshotAvailable);
+  && (node.directionSubdirectionCreation || node.sidebar?.directionLaunch || node.sidebar?.launchTool || !node.snapshotAvailable);
 
 export function canLaunchAgent(node) {
   return node.state === 'online' && Boolean(canCreateSession(node)
+    || (node.directionSubdirectionCreation && node.sessions?.some(({ pane }) => pane?.direction))
     || ((node.sidebar?.directionLaunch || node.sidebar?.launchTool) && node.sessions?.some(({ pane }) => pane)));
 }
 
-export function newAgentForm({ t, machines, preferred, active, setPicker, toolName, launch }) {
+export function newAgentForm({ t, machines, preferred, active, setPicker, toolName, launch, addSubdirection }) {
   const online = machines.filter(({ state }) => state === 'online');
   const eligible = online.find(canLaunchAgent);
   const initialMachine = online.some(({ id }) => id === preferred) ? preferred : eligible?.id;
@@ -37,49 +38,70 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
 
   function selectedNode() { return online.find(({ id }) => id === machine.value); }
   const createsSession = () => mode.value === 'direction' || mode.value === 'session';
+  const addsSubdirection = () => mode.value === 'add-subdirection';
 
   function update() {
     const node = selectedNode();
     const tool = node?.sidebar?.launchTool;
     const creating = createsSession();
+    const adding = addsSubdirection();
     sessionLabel.hidden = creating;
     nameLabel.hidden = !creating;
     name.required = creating;
+    submit.textContent = t(adding ? 'addSubdirection'
+      : node?.directionSubdirectionCreation && mode.value === 'direction' ? 'newDirection' : 'newAgent');
     summary.textContent = !node ? t('noOnlineMachines')
       : mode.value === 'direction' ? t('directionLaunchHint')
       : mode.value === 'subagent' ? t('subagentLaunchHint')
+      : adding ? (session.value ? '' : t('chooseManagedDirection'))
       : tool ? t('launchUsing', { tool: toolName(tool) })
       : canCreateSession(node) ? '' : t('noAgentLauncher');
-    if (!creating && !session.value && (tool || node?.sidebar?.directionLaunch)) summary.textContent = t('noSessions');
+    if (!creating && !adding && !session.value && (tool || node?.sidebar?.directionLaunch)) summary.textContent = t('noSessions');
     submit.disabled = creating ? !name.value.trim() : !mode.value || !session.value;
   }
 
-  function locations() {
+  function locations(preferredSession) {
     const node = selectedNode();
-    const locations = (node?.sessions || []).filter(({ pane }) => pane)
+    const adding = addsSubdirection();
+    const options = (node?.sessions || []).filter(({ pane }) => pane && (!adding || pane.direction))
       .map(({ id, title }) => ({ value: id, label: title }));
-    const roles = node?.sidebar?.directionLaunch ? [['subagent', 'newSubagent'], ['direction', 'newDirection']]
-      : [['agent', 'newAgent'], ['session', 'newTmuxSession']];
-    const options = roles.filter(([role]) => role === 'agent' || role === 'subagent'
-      ? locations.length && (node?.sidebar?.directionLaunch || node?.sidebar?.launchTool)
-      : canCreateSession(node)).map(([value, key]) => ({ value, label: t(key) }));
-    setPicker(mode, t('createType'), options, mode.value, () => {
-      update();
-      if (createsSession()) name.focus();
-    });
-    const initialSession = machine.value === active?.node ? active.pane?.session : undefined;
-    setPicker(session, t('tmuxSession'), locations, initialSession, update);
+    const initial = machine.value === active?.node ? active.pane?.session : undefined;
+    setPicker(session, t('tmuxSession'), options, preferredSession || initial, update,
+      { selectFirst: !node?.directionSubdirectionCreation });
     update();
   }
 
-  setPicker(machine, t('machine'), online.map(({ id, name }) => ({ value: id, label: name })), initialMachine, locations);
-  locations();
+  function modes() {
+    const node = selectedNode();
+    const roles = node?.directionSubdirectionCreation ? [['direction', 'newDirection'], ['add-subdirection', 'addSubdirection']]
+      : node?.sidebar?.directionLaunch ? [['subagent', 'newSubagent'], ['direction', 'newDirection']]
+      : [['agent', 'newAgent'], ['session', 'newTmuxSession']];
+    const options = roles.filter(([role]) => {
+      if (role === 'add-subdirection') return node?.directionSubdirectionCreation;
+      if (role === 'agent' || role === 'subagent') {
+        return node?.sessions?.some(({ pane }) => pane) && (node.sidebar?.directionLaunch || node.sidebar?.launchTool);
+      }
+      return canCreateSession(node);
+    }).map(([value, key]) => ({ value, label: t(key) }));
+    setPicker(mode, t('createType'), options, mode.value, () => {
+      locations(session.value);
+      if (createsSession()) name.focus();
+    });
+    locations();
+  }
+
+  setPicker(machine, t('machine'), online.map(({ id, name }) => ({ value: id, label: name })), initialMachine, modes);
+  modes();
   name.addEventListener('input', update);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const node = selectedNode();
     const target = node?.sessions?.find(({ id }) => id === session.value);
     if (submit.disabled || !node || (!createsSession() && !target?.pane)) return;
+    if (addsSubdirection()) {
+      addSubdirection(node, target);
+      return;
+    }
     const destination = createsSession() ? { newSession: name.value.trim() }
       : { session: target.id, pane: target.pane.key };
     if (mode.value === 'direction' || mode.value === 'subagent') destination.role = mode.value;

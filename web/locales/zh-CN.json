@@ -274,6 +274,7 @@
     "subdirectionName": "名称",
     "subdirectionGoal": "目标（可选）",
     "subdirectionCreated": "已添加 {name}。",
+    "chooseManagedDirection": "请选择一个 Workbench 方向。",
     "subagent": "子智能体",
     "directionWorkers": "{count} 个子智能体，{blocked} 个受阻，{done} 个完成",
     "directionLaunchHint": "创建 tmux 会话并启动方向专家。",
