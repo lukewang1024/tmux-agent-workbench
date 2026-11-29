@@ -248,10 +248,13 @@ has previously connected shows as offline when its connection is lost.
 
 Expand a Session to browse its windows and open a specific Pane. Sidebar
 panes are filtered from the list. Choose **New Terminal** to start a fresh
-Shell in a new window or split Pane. The terminal starts in watch mode. Enable input to become
-the single browser writer for that Pane. Independent Web windows can resize to
-the terminal viewport. Splits follow their tmux geometry. Reconnecting attaches
-to the original Shell while it still exists.
+Shell in a new window or split Pane. Terminals opened from Sessions start in
+watch mode. Enable input to become the single browser writer for that Pane.
+From a blocked Agent, **Respond in terminal** requests input for its Pane as
+soon as the terminal connects. Back returns to the Agent's conversation.
+Independent Web windows can resize to the terminal viewport. Splits follow
+their tmux geometry. Reconnecting attaches to the original Shell while it still
+exists.
 
 The gateway runs with the authority of the tmux user on paired machines. A
 signed-in operator can open terminals and send their input. Protect the gateway
