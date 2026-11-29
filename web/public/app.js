@@ -4,6 +4,7 @@ import { ChatState, normalizeHistoryMessage } from './chat-state.js?v=WORKBENCH_
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
+import { directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
 import { bindBackButton, button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
@@ -905,17 +906,15 @@ async function acknowledgeOpened(item, pane) {
   } catch (error) { if (signedIn && !reauthRequired && !disconnected) toast(error.message); }
 }
 
-function directionChats(item = active) {
-  if (route !== 'agents' || !item?.pane || !item.direction || !supportsChat(item)) return null;
-  const machine = machines.find(({ id }) => id === item.node);
-  const members = (machine?.agents || [])
-    .filter((agent) => agent.direction === item.direction && agent.pane?.session === item.pane.session
-      && !agent.stale && !agent.exited && supportsChat(agent))
-    .map((agent) => withMachine(agent, machine));
-  if (!members.some((agent) => recordKey(agent) === recordKey(item))) return null;
-  members.sort((a, b) => Number(Boolean(b.expert)) - Number(Boolean(a.expert)));
-  const name = machine.sessions?.find(({ id }) => id === item.pane.session)?.title || item.session;
-  return { members, name };
+function directionChats() {
+  if (!active || (route === 'sessions' && !opened)) return null;
+  const machine = machines.find(({ id }) => id === active.node);
+  const pane = route === 'sessions' ? sessionPane(active, selectedPane.get(activeKey)) : active.pane;
+  if (!pane) return null;
+  const direction = route === 'agents' ? active.direction : pane.direction;
+  const chats = directionConversations(machine, pane.session, direction);
+  if (!chats?.members.some((item) => item.pane.key === pane.key)) return null;
+  return { ...chats, name: chats.name || active.session, pane: pane.key, machine };
 }
 
 function paintDirectionContext() {
@@ -937,20 +936,28 @@ function showDirectionChats() {
   const chats = directionChats();
   if (trigger.disabled || (chats?.members.length || 0) < 2) return;
   const from = activeKey;
+  const originRoute = route;
+  const roles = { owner: chats.team ? 'directionOwner' : 'directionExpert',
+    subowner: 'directionSubowner', worker: 'directionTeamWorker', subagent: 'subagent' };
   const rows = chats.members.map((item) => {
-    const key = recordKey(item);
-    const current = key === from;
-    const repeatedTitle = chats.members.some((other) => other !== item && other.title === item.title);
-    const detail = [t(item.expert ? 'directionExpert' : 'subagent'),
-      repeatedTitle && item.pane.pane, current && t('currentConversation')].filter(Boolean).join(' · ');
+    const key = item.pane.key;
+    const current = key === chats.pane && (item.chat || route === 'sessions');
+    const detail = [
+      t(roles[item.role]), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
+      !item.chat && t('openTerminal'), current && t('currentConversation'),
+    ].filter(Boolean).join(' · ');
     const row = choice(item.title, detail, () => {
       closeSheet();
-      if (current || activeKey !== from) return;
-      const target = directionChats()?.members.find((agent) => recordKey(agent) === key);
+      const latest = directionChats();
+      if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
+      const target = latest.members.find((entry) => entry.pane.key === key);
       if (!target) { toast(t('directionChatUnavailable')); return; }
-      openRecord(target);
+      if (!target.chat) { openPaneTerminal(latest.machine.id, target.pane); return; }
+      if (route !== 'agents') navigate('agents');
+      openRecord(withMachine(target.agent, latest.machine));
       if (!mobile.matches) focus('detail-name');
     });
+    row.classList.add('direction-chat-row');
     row.setAttribute('aria-current', String(current));
     if (current) row.append(glyph('check'));
     return row;
@@ -1037,10 +1044,14 @@ function renderSessionTree(session) {
   return tree;
 }
 
+function sessionPane(session, key) {
+  return (session.windows || []).flatMap(({ panes }) => panes).find((pane) => pane.key === key);
+}
+
 function paintSessionPanes(empty) {
   const windows = opened ? active.windows || [] : [];
   const selected = selectedPane.get(activeKey);
-  const pane = windows.flatMap((window) => window.panes).find((item) => item.key === selected);
+  const pane = opened ? sessionPane(active, selected) : null;
   const tree = byId('session-tree');
   tree.hidden = Boolean(pane) || (!windows.length && !(opened && active.pendingPanes));
   if (!tree.hidden) tree.replaceChildren(renderSessionTree(active));
@@ -2430,20 +2441,20 @@ byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
-function openActiveTerminal() {
-  const pane = active?.pane;
+function openPaneTerminal(node, pane) {
   if (!pane || reauthRequired || disconnected) return;
-  const machine = machines.find(({ id }) => id === active.node);
+  const machine = machines.find(({ id }) => id === node);
   const session = machine?.sessions?.find(({ id }) => id === pane.session);
-  if (!session?.windows?.some((window) => window.panes.some(({ key }) => key === pane.key))) {
+  if (!session || !sessionPane(session, pane.key)) {
     toast(t('noSessionPane'));
     return;
   }
   const record = withMachine({ ...session, sessionRecord: true }, machine);
-  navigate('sessions', machine.id);
+  if (route !== 'sessions' || (scope !== 'all' && scope !== machine.id)) navigate('sessions', machine.id);
   selectedPane.set(recordKey(record), pane.key);
   openRecord(record);
 }
+function openActiveTerminal() { openPaneTerminal(active?.node, active?.pane); }
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 chatInput.addEventListener('input', () => {

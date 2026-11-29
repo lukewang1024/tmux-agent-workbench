@@ -14,6 +14,7 @@ import { enrollNode, runConnector } from '../connector.mjs';
 import { History } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { ChatState, normalizeHistoryMessage } from '../public/chat-state.js';
+import { directionConversations } from '../public/direction-chats.js';
 import { CompletionTracker } from '../public/notifications.js';
 import { startServer } from '../server.mjs';
 import { hash, readJson, Store } from '../state.mjs';
@@ -611,6 +612,57 @@ test('direction membership and expert identity use the live tmux session even wh
       ['expert', direction, true, 'expert'], ['worker', direction, undefined, 'same|label'],
       ['outside', otherDirection, undefined, 'other'], ['moved', undefined, undefined, 'same|label'],
     ]);
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('direction roles keep team panes individually reachable with or without a chat record', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc10';
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc11';
+  const main = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-n', 'lead', '-PF', '#{pane_id}', 'sleep 60');
+  const node = new LocalNode({ socket });
+  try {
+    const session = tmux('display-message', '-p', '-t', main, '#{session_id}');
+    const sub = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', 'team|room', 'sleep 60');
+    const split = (pane) => tmux('split-window', '-dPF', '#{pane_id}', '-t', pane, 'sleep 60');
+    const worker = split(sub);
+    const terminal = split(main);
+    const shell = split(main);
+    const mark = (pane, name, value) => tmux('set-option', '-p', '-t', pane, name, value);
+    tmux('set-option', '-t', session, '@workbench_direction', direction);
+    mark(main, '@workbench_direction_expert', direction);
+    mark(sub, '@workbench_direction_subdirection_owner', direction);
+    for (const [pane, owner] of [[worker, sub], [terminal, main]]) {
+      mark(pane, '@workbench_direction_parent', owner);
+      mark(pane, '@agent_team_role', 'worker');
+    }
+    const agent = (id, pane, label) => ({
+      instance_id: id, label, kind: 'codex', display_state: 'idle', hook_session_id: thread,
+      target: { pane_id: pane, session_id: session, session_name: 'Fixture direction' },
+    });
+    // Older cores can omit both the sidebar and a worker's agent record.
+    node.snapshot = async () => ({
+      sessions: [{ session_id: session, session_name: 'Fixture direction', last_active_pane_id: main }],
+      agents: [agent('main', main, 'Owner'), agent('sub', sub, 'Same name'), agent('worker', worker, 'Same name')],
+    });
+    const catalog = await node.catalog();
+    const { members } = directionConversations(catalog, session, direction);
+    assert.deepEqual(members.map((entry) => [entry.pane.pane, entry.role, entry.owner, entry.chat, entry.repeatedTitle]), [
+      [main, 'owner', undefined, true, false],
+      [sub, 'subowner', 'Fixture direction', true, true],
+      [worker, 'worker', 'Same name · ' + sub, true, true],
+      [terminal, 'worker', 'Fixture direction', false, false],
+    ]);
+    assert.equal(members[2].pane.window, members[1].pane.window);
+    assert.notEqual(members[2].pane.key, members[1].pane.key);
+    assert.equal(members[2].pane.windowName, 'team|room');
+    assert.ok(catalog.sessions[0].windows.some(({ panes }) => panes.some(({ pane }) => pane === shell)));
+    assert.equal((await node.chatAgent('worker', thread, members[2].pane.key)).pane.pane, worker);
+    await assert.rejects(node.chatAgent('worker', thread, members[1].pane.key), { status: 409 });
   } finally {
     node.close();
     tmux('kill-server');
