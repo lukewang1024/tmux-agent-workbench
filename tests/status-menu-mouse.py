@@ -1263,7 +1263,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         assert tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}') == '0'
         print('PASS stale/missing targets rejected without an output pager')
 
-        # Create first groups the four object types; Agent opens its own picker.
+        # Create includes directions and tmux objects. Agent opens its own picker.
         drain(0.3)
         last_launch = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/last-agent-launch.json'
         last_launch.unlink(missing_ok=True)
@@ -1272,13 +1272,13 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         wait_for_text(menu, b'Create', b'Switch', b'Close', b'Layout', b'Extract')
         os.write(master, b'c')
-        rendered = wait_for_text(client_process, b'Agent', b'Pane', b'Window', b'Session')
+        rendered = wait_for_text(client_process, b'New direction', b'Agent', b'Pane', b'Window', b'Session')
         assert b'Quick create' not in screen_text(rendered)
         create_model = json.loads(subprocess.check_output(
             [core, 'status-menu', 'menu', '--pane', pane, '--client', client,
              '--view', 'create', '--json'], env=env))
         assert [item['id'] for item in create_model['items'] if item['id'] != 'back'] == [
-            'create-agent', 'create-pane', 'create-window', 'new-session']
+            'new-direction', 'create-agent', 'create-pane', 'create-window', 'new-session']
         os.write(master, b'\x1b')
         drain(0.7)
         # With no editor alternative, selecting Window creates it immediately.
