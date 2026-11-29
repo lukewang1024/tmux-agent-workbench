@@ -9,19 +9,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::model::{AgentKind, DisplayState, Snapshot};
+use crate::model::{AgentKind, AgentSnapshot, DisplayState, Snapshot};
 use crate::paths::Paths;
+use crate::process::{self, AgentProcess, DirectionCaller};
 use crate::server::ServerIdentity;
 use crate::status_menu::shell_quote;
 use crate::tmux::Tmux;
 
 pub const SESSION_OPTION: &str = "@workbench_direction";
 pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
+const SUBDIRECTION_OPTION: &str = "@workbench_direction_subdirection_owner";
+const PARENT_OPTION: &str = "@workbench_direction_parent";
 const THREAD_OPTION: &str = "@workbench_direction_thread";
 const WINDOW_TITLE: &str = "Direction Expert";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
+const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
 const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. After each assignment, report outcomes, verification, and blockers with tmux-agent-workbench direction report --message '...'. Stay idle for an assignment.";
+const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
+const ASSIGNED_SUBDIRECTION_PROMPT: &str = "Read AGENTS.md, adopt the subdirection owner role, and carry out the direction owner's assignment below.";
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TeamRoleOptions {
+    pub subdirection: String,
+    pub id: String,
+    pub agent_role: String,
+    pub parent: String,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct PaneRole {
@@ -33,12 +47,78 @@ pub(crate) struct PaneRole {
     pub expert: String,
     pub thread: String,
     pub dead: bool,
+    #[serde(skip)]
+    pub team: TeamRoleOptions,
 }
 
 impl PaneRole {
     pub fn is_expert(&self) -> bool {
         Uuid::parse_str(&self.direction).is_ok() && self.direction == self.expert
     }
+
+    fn is_team_pane(&self) -> bool {
+        !self.team.id.is_empty() || !self.team.agent_role.is_empty() || !self.team.parent.is_empty()
+    }
+
+    fn role(&self) -> Role {
+        if self.is_expert() {
+            Role::DirectionOwner
+        } else if !self.is_team_pane()
+            && self.team.subdirection == self.direction
+            && Uuid::parse_str(&self.direction).is_ok()
+        {
+            Role::SubdirectionOwner
+        } else {
+            Role::Subagent
+        }
+    }
+
+    fn owner<'a>(&'a self, panes: &'a [Self]) -> Option<&'a str> {
+        if self.role() != Role::Subagent {
+            return Some(&self.pane);
+        }
+        let owns = |pane: &&Self| !pane.dead && pane.direction == self.direction;
+        if self.is_team_pane() {
+            panes
+                .iter()
+                .filter(owns)
+                .find(|pane| pane.pane == self.team.parent && pane.role() != Role::Subagent)
+                .map(|pane| pane.pane.as_str())
+        } else {
+            panes
+                .iter()
+                .filter(owns)
+                .find(|pane| pane.is_expert())
+                .map(|pane| pane.pane.as_str())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Role {
+    DirectionOwner,
+    SubdirectionOwner,
+    Subagent,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Identity {
+    direction: String,
+    session: String,
+    pane: String,
+    role: Role,
+    // Owners scope their own team. A pane worker names its verified team owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket: Option<String>,
+}
+
+struct VerifiedCaller {
+    identity: Identity,
+    panes: Vec<PaneRole>,
+    snapshot: Snapshot,
 }
 
 fn tmux(tmux: &Tmux, args: &[&str]) -> Result<String, String> {
@@ -78,7 +158,12 @@ fn lock(paths: &Paths, server: &ServerIdentity) -> Result<File, String> {
 
 fn instruction_directory(paths: &Paths, direction: &str) -> Result<std::path::PathBuf, String> {
     let directory = paths.state_dir.join("directions").join(direction);
-    private_dir(&directory)?;
+    write_instructions(&directory, INSTRUCTIONS)?;
+    Ok(directory)
+}
+
+fn write_instructions(directory: &std::path::Path, instructions: &str) -> Result<(), String> {
+    private_dir(directory)?;
     let file = directory.join("AGENTS.md");
     let mut output = OpenOptions::new()
         .create(true)
@@ -88,9 +173,8 @@ fn instruction_directory(paths: &Paths, direction: &str) -> Result<std::path::Pa
         .open(file)
         .map_err(|error| error.to_string())?;
     output
-        .write_all(INSTRUCTIONS.as_bytes())
-        .map_err(|error| error.to_string())?;
-    Ok(directory)
+        .write_all(instructions.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 fn session_info(tmux_command: &Tmux, session: &str) -> Result<(String, String), String> {
@@ -123,7 +207,7 @@ pub fn managed(server: &ServerIdentity, session: &str) -> bool {
 
 fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     let format = format!(
-        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{window_index}}\t#{{{SESSION_OPTION}}}\t#{{{EXPERT_OPTION}}}\t#{{{THREAD_OPTION}}}\t#{{pane_dead}}"
+        "#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{window_index}}\t#{{{SESSION_OPTION}}}\t#{{{EXPERT_OPTION}}}\t#{{{THREAD_OPTION}}}\t#{{pane_dead}}\t#{{{SUBDIRECTION_OPTION}}}\t#{{@agent_team}}\t#{{@agent_team_role}}\t#{{{PARENT_OPTION}}}"
     );
     Ok(tmux(
         tmux_command,
@@ -132,7 +216,8 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     .lines()
     .filter_map(|line| {
         let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 8 || fields[0] != session || !id(fields[1], '@') || !id(fields[2], '%') {
+        if fields.len() != 12 || fields[0] != session || !id(fields[1], '@') || !id(fields[2], '%')
+        {
             return None;
         }
         Some(PaneRole {
@@ -144,6 +229,12 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
             expert: fields[5].into(),
             thread: fields[6].into(),
             dead: fields[7] == "1",
+            team: TeamRoleOptions {
+                subdirection: fields[8].into(),
+                id: fields[9].into(),
+                agent_role: fields[10].into(),
+                parent: fields[11].into(),
+            },
         })
     })
     .collect())
@@ -172,12 +263,16 @@ fn launch(
         .to_str()
         .ok_or("invalid direction state directory")?;
     let command = codex_command(thread, EXPERT_PROMPT);
+    respawn(tmux_command, pane, directory, &command)
+}
+
+fn respawn(tmux_command: &Tmux, pane: &str, directory: &str, command: &str) -> Result<(), String> {
     let mut args = vec!["respawn-pane", "-k", "-t", pane, "-c", directory];
     let environment = launch_environment();
     for assignment in &environment {
         args.extend(["-e", assignment]);
     }
-    args.push(&command);
+    args.push(command);
     tmux(tmux_command, &args)?;
     Ok(())
 }
@@ -357,44 +452,156 @@ pub fn catalog(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<
     let panes = panes(&tmux_command, session)?;
     let expert = panes.iter().find(|pane| pane.is_expert());
     let snapshot = snapshot(paths, server)?;
-    let members: Vec<_> = snapshot.agents.iter()
+    let members: Vec<_> = snapshot
+        .agents
+        .iter()
         .filter(|agent| agent.target.session_id == session && !agent.exited && !agent.stale)
-        .map(|agent| json!({ "pane": agent.target.pane_id, "window": agent.target.window_id,
-            "title": agent.label, "state": agent.display_state,
-            "role": if expert.is_some_and(|pane| pane.pane == agent.target.pane_id) { "expert" } else { "subagent" },
-        })).collect();
+        .map(|agent| {
+            let pane = panes
+                .iter()
+                .find(|pane| pane.pane == agent.target.pane_id && !pane.dead);
+            let role = pane.map_or(Role::Subagent, PaneRole::role);
+            let mut member = json!({ "pane": agent.target.pane_id, "window": agent.target.window_id,
+                "title": agent.label, "state": agent.display_state,
+                "role": if role == Role::DirectionOwner { "expert" } else { "subagent" },
+                "teamRole": role,
+                "owner": pane.and_then(|pane| pane.owner(&panes)),
+            });
+            if let Some(team_pane) = pane.filter(|pane| pane.is_team_pane()) {
+                member["teamPane"] = json!(true);
+                if !team_pane.team.agent_role.is_empty() {
+                    member["agentTeamRole"] = json!(team_pane.team.agent_role);
+                }
+            }
+            member
+        })
+        .collect();
     Ok(
-        json!({ "session": session, "name": name, "managed": !direction.is_empty(),
+        json!({ "direction": direction, "session": session, "name": name, "managed": !direction.is_empty(),
         "expert": expert.map(|pane| &pane.pane), "members": members }),
     )
 }
 
-pub fn spawn(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<String, String> {
+pub fn spawn(
+    paths: &Paths,
+    server: &ServerIdentity,
+    session: Option<&str>,
+    owner_name: Option<&str>,
+    message: Option<&str>,
+) -> Result<String, String> {
+    if let Some(message) = message {
+        validate_message(message)?;
+    }
+    let caller = match process::direction_caller()? {
+        Some(source) => Some(verified_caller(paths, server, source)?.identity),
+        None if owner_name.is_some() => {
+            return Err("only the direction owner can create a subdirection owner".into());
+        }
+        None => None,
+    };
+    if let Some(caller) = &caller
+        && (caller.role != Role::DirectionOwner
+            || session.is_some_and(|session| session != caller.session))
+    {
+        return Err("only the direction owner can create a window in this direction".into());
+    }
+    let session = match (caller.as_ref(), session) {
+        (Some(caller), _) => caller.session.clone(),
+        (None, Some(session)) => session.to_owned(),
+        (None, None) => calling_session(server)?,
+    };
+    let title = match owner_name {
+        Some(name) => owner_title(name)?,
+        None => "Subagent",
+    };
     available()?;
-    let expert = ensure(paths, server, session)?;
+    let expert = ensure(paths, server, &session)?;
     let tmux_command = Tmux::new(server.clone());
-    let (_, token) = session_info(&tmux_command, session)?;
+    let (_, token) = session_info(&tmux_command, &session)?;
+    if caller
+        .as_ref()
+        .is_some_and(|caller| caller.pane != expert || caller.direction != token)
+    {
+        return Err("the direction owner changed before launch".into());
+    }
     let directory = paths
         .state_dir
         .join("directions")
-        .join(token)
+        .join(&token)
         .join("members")
         .join(Uuid::new_v4().to_string());
-    private_dir(&directory)?;
+    if owner_name.is_some() {
+        write_instructions(&directory, SUBDIRECTION_INSTRUCTIONS)?;
+    } else {
+        private_dir(&directory)?;
+    }
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let command = codex_command("", SUBAGENT_PROMPT);
-    let pane = start_window(&tmux_command, session, directory, &command)?;
+    let launch = match (owner_name, message) {
+        (None, None) => codex_command("", SUBAGENT_PROMPT),
+        (Some(_), None) => codex_command("", SUBDIRECTION_PROMPT),
+        (Some(_), Some(message)) => {
+            let pane = &caller
+                .as_ref()
+                .ok_or("the direction owner is unavailable")?
+                .pane;
+            codex_command(
+                "",
+                &format!(
+                    "{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{}",
+                    assignment(pane, message)
+                ),
+            )
+        }
+        (None, Some(_)) => {
+            return Err("initial assignments require a named subdirection owner".into());
+        }
+    };
+    let command = if owner_name.is_some() {
+        "exec sleep 45"
+    } else {
+        &launch
+    };
+    let pane = start_window(&tmux_command, &session, title, directory, command)?;
     if pane == expert || !id(&pane, '%') {
         return Err("tmux did not return the subagent pane".into());
     }
+    if owner_name.is_some() {
+        let result = tmux(
+            &tmux_command,
+            &["set-option", "-p", "-t", &pane, SUBDIRECTION_OPTION, &token],
+        )
+        .and_then(|_| respawn(&tmux_command, &pane, directory, &launch));
+        if let Err(error) = result {
+            let _ = tmux(&tmux_command, &["kill-pane", "-t", &pane]);
+            return Err(error);
+        }
+    }
     Ok(pane)
+}
+
+fn owner_title(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 64
+        || name.starts_with('-')
+        || name.chars().any(|ch| ch.is_control() || ch == ';')
+        || name.contains("#{")
+        || name.contains("#[")
+    {
+        return Err(
+            "enter a subdirection name of up to 64 characters without controls or tmux formats"
+                .into(),
+        );
+    }
+    Ok(name)
 }
 
 fn start_window(
     tmux_command: &Tmux,
     session: &str,
+    title: &str,
     directory: &str,
     command: &str,
 ) -> Result<String, String> {
@@ -407,7 +614,7 @@ fn start_window(
         "-t",
         session,
         "-n",
-        "Subagent",
+        title,
         "-c",
         directory,
     ];
@@ -465,58 +672,186 @@ pub fn calling_session(server: &ServerIdentity) -> Result<String, String> {
     Ok(crate::task_placement::target(server, &pane)?.session_id)
 }
 
+pub fn status_session(paths: &Paths, server: &ServerIdentity) -> Result<String, String> {
+    if let Some(source) = process::direction_caller()? {
+        let snapshot = snapshot(paths, server)?;
+        return Ok(resolve_agent(&snapshot, &source)?.target.session_id.clone());
+    }
+    calling_session(server)
+}
+
+fn live(agent: &AgentSnapshot) -> bool {
+    !agent.exited && !agent.stale
+}
+
+fn interactive(agent: &AgentSnapshot) -> bool {
+    agent.process.as_ref().is_some_and(|fingerprint| {
+        process::accepts_terminal_input(&AgentProcess {
+            kind: agent.kind,
+            fingerprint: fingerprint.clone(),
+            resume_session_id: None,
+        })
+    })
+}
+
+fn resolve_agent<'a>(
+    snapshot: &'a Snapshot,
+    source: &DirectionCaller,
+) -> Result<&'a AgentSnapshot, String> {
+    let mut matches =
+        snapshot
+            .agents
+            .iter()
+            .filter(|agent| live(agent))
+            .filter(|agent| match source {
+                DirectionCaller::Agent { kind, pid } => {
+                    agent.kind == *kind
+                        && agent
+                            .process
+                            .as_ref()
+                            .is_some_and(|process| process.pid == *pid)
+                }
+                DirectionCaller::CodexTool(thread) => {
+                    agent.kind == AgentKind::Codex
+                        && agent.hook_session_id.as_deref() == Some(thread)
+                }
+            });
+    let caller = matches
+        .next()
+        .ok_or("the calling agent has no verified live pane")?;
+    if matches.next().is_some() || !interactive(caller) {
+        return Err("could not verify the calling agent".into());
+    }
+    Ok(caller)
+}
+
+fn verified_caller(
+    paths: &Paths,
+    server: &ServerIdentity,
+    source: DirectionCaller,
+) -> Result<VerifiedCaller, String> {
+    let snapshot = snapshot(paths, server)?;
+    let caller = resolve_agent(&snapshot, &source)?;
+    let session = &caller.target.session_id;
+    let tmux_command = Tmux::new(server.clone());
+    let (_, direction) = session_info(&tmux_command, session)?;
+    if Uuid::parse_str(&direction).is_err() {
+        return Err("the calling agent is not in a managed direction".into());
+    }
+    let panes = panes(&tmux_command, session)?;
+    if panes
+        .iter()
+        .filter(|pane| !pane.dead && pane.is_expert())
+        .nth(1)
+        .is_some()
+    {
+        return Err("the direction has multiple live owners".into());
+    }
+    let pane = panes
+        .iter()
+        .find(|pane| {
+            !pane.dead
+                && pane.direction == direction
+                && pane.pane == caller.target.pane_id
+                && pane.window == caller.target.window_id
+        })
+        .ok_or("the calling agent no longer owns its pane")?;
+    let identity = Identity {
+        direction,
+        session: session.clone(),
+        pane: pane.pane.clone(),
+        role: pane.role(),
+        owner: pane.owner(&panes).map(str::to_owned),
+        socket: server.socket_path.to_str().map(str::to_owned),
+    };
+    Ok(VerifiedCaller {
+        identity,
+        panes,
+        snapshot,
+    })
+}
+
+fn require_caller(paths: &Paths, server: &ServerIdentity) -> Result<VerifiedCaller, String> {
+    let source = process::direction_caller()?.ok_or("run from a Workbench agent pane")?;
+    verified_caller(paths, server, source)
+}
+
+pub fn identity(paths: &Paths, server: &ServerIdentity) -> Result<Identity, String> {
+    Ok(require_caller(paths, server)?.identity)
+}
+
 pub fn send(
     paths: &Paths,
     server: &ServerIdentity,
     target: Option<&str>,
     message: &str,
 ) -> Result<(), String> {
-    if message.trim().is_empty() || message.len() > 16_384 {
-        return Err("enter a message of up to 16 KB".into());
-    }
-    let source = std::env::var("TMUX_PANE").map_err(|_| "run from a Workbench agent pane")?;
-    let session = calling_session(server)?;
-    let panes = panes(&Tmux::new(server.clone()), &session)?;
-    let expert = panes
+    validate_message(message)?;
+    let caller = require_caller(paths, server)?;
+    let identity = &caller.identity;
+    let members = || {
+        caller
+            .panes
+            .iter()
+            .filter(|pane| !pane.dead && pane.direction == identity.direction)
+    };
+    let destination = match (target, identity.role) {
+        (Some(target), Role::DirectionOwner) => {
+            let pane = members()
+                .find(|pane| pane.pane == target && pane.pane != identity.pane)
+                .ok_or("choose a different member of this direction")?;
+            if pane.is_team_pane() {
+                return Err("assign to an Agent Team pane through agent-team".into());
+            }
+            pane
+        }
+        (None, Role::Subagent | Role::SubdirectionOwner) => members()
+            .find(|pane| pane.is_expert())
+            .ok_or("the direction owner is unavailable")?,
+        _ => {
+            return Err(
+                "only the direction owner can assign, and members report to the owner".into(),
+            );
+        }
+    };
+    let recipient = caller
+        .snapshot
+        .agents
         .iter()
-        .find(|pane| pane.is_expert() && !pane.dead)
-        .ok_or("the direction expert is unavailable")?;
-    let destination = match target {
-        Some(pane) if source == expert.pane && pane != source && panes.iter().any(|item| item.pane == pane && !item.dead) => pane,
-        None if source != expert.pane => &expert.pane,
-        _ => return Err("direction messages must go between the direction expert and a subagent in the same session".into()),
-    };
-    let snapshot = snapshot(paths, server)?;
-    let live = |pane: &str| {
-        snapshot.agents.iter().find(|agent| {
-            agent.target.session_id == session
-                && agent.target.pane_id == pane
-                && !agent.stale
-                && !agent.exited
+        .find(|agent| {
+            live(agent)
+                && agent.kind == AgentKind::Codex
+                && agent.target.session_id == identity.session
+                && agent.target.pane_id == destination.pane
+                && agent.target.window_id == destination.window
         })
-    };
-    let caller = live(&source).ok_or("the calling agent has not been identified yet")?;
-    if crate::process::current_agent_ancestor(caller.kind)
-        != caller.process.as_ref().map(|process| process.pid)
-        || caller.process.is_none()
-    {
-        return Err("could not verify the calling agent".into());
-    }
-    let recipient = live(destination)
-        .filter(|agent| agent.kind == AgentKind::Codex)
+        .filter(|agent| interactive(agent))
         .ok_or("the recipient needs a live Codex session")?;
     let thread = recipient
         .hook_session_id
         .as_deref()
         .filter(|thread| Uuid::parse_str(thread).is_ok())
         .ok_or("the recipient has no verified Codex thread yet")?;
-    let role = if target.is_some() {
-        "Expert assignment"
+    let body = if target.is_some() {
+        assignment(&identity.pane, message)
     } else {
-        "Subagent report"
+        format!(
+            "[Workbench direction · Subagent report · {}]\n{message}",
+            identity.pane
+        )
     };
-    let body = format!("[Workbench direction · {role} · {source}]\n{message}");
     queue(thread, &body)
+}
+
+fn validate_message(message: &str) -> Result<(), String> {
+    if message.trim().is_empty() || message.len() > 16_384 || message.contains('\0') {
+        return Err("enter a message of up to 16 KB without null bytes".into());
+    }
+    Ok(())
+}
+
+fn assignment(pane: &str, message: &str) -> String {
+    format!("[Workbench direction · Expert assignment · {pane}]\n{message}")
 }
 
 fn queue(thread: &str, body: &str) -> Result<(), String> {

@@ -40,9 +40,16 @@ enum DirectionCommand {
         #[arg(long)]
         session: Option<String>,
     },
+    Identity,
     Spawn {
         #[arg(long)]
         session: Option<String>,
+        #[arg(long, requires = "name")]
+        owner: bool,
+        #[arg(long, requires = "owner")]
+        name: Option<String>,
+        #[arg(long, requires = "owner")]
+        message: Option<String>,
     },
     Assign {
         #[arg(long)]
@@ -1962,10 +1969,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     serde_json::json!({ "pane": direction::ensure(&paths, &server, &resolve(session)?)? })
                 }
                 DirectionCommand::Status { session } => {
-                    direction::catalog(&paths, &server, &resolve(session)?)?
+                    let session =
+                        session.map_or_else(|| direction::status_session(&paths, &server), Ok)?;
+                    direction::catalog(&paths, &server, &session)?
                 }
-                DirectionCommand::Spawn { session } => {
-                    serde_json::json!({ "pane": direction::spawn(&paths, &server, &resolve(session)?)? })
+                DirectionCommand::Identity => {
+                    serde_json::to_value(direction::identity(&paths, &server)?)?
+                }
+                DirectionCommand::Spawn {
+                    session,
+                    owner: _,
+                    name,
+                    message,
+                } => {
+                    serde_json::json!({ "pane": direction::spawn(&paths, &server, session.as_deref(), name.as_deref(), message.as_deref())? })
                 }
                 DirectionCommand::Assign { pane, message } => {
                     direction::send(&paths, &server, Some(&pane), &message)?;

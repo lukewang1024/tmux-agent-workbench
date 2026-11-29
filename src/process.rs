@@ -292,16 +292,20 @@ impl ProcessSource for ProcessTree {
     }
 }
 
-/// Recover a hook's owning CLI without relying on sandbox-filtered tmux env.
-pub fn current_agent_ancestor(kind: AgentKind) -> Option<u32> {
-    let aliases = HashMap::from([
+fn agent_aliases() -> HashMap<String, AgentKind> {
+    HashMap::from([
         ("codex".into(), AgentKind::Codex),
         ("codex-cli".into(), AgentKind::Codex),
         ("claude".into(), AgentKind::Claude),
         ("trae".into(), AgentKind::Trae),
         ("traex".into(), AgentKind::Trae),
         ("opencode".into(), AgentKind::Opencode),
-    ]);
+    ])
+}
+
+/// Recover a hook's owning CLI without relying on sandbox-filtered tmux env.
+pub fn current_agent_ancestor(kind: AgentKind) -> Option<u32> {
+    let aliases = agent_aliases();
     let mut system = System::new();
     let mut pid = Pid::from_u32(std::process::id());
     for _ in 0..64 {
@@ -329,6 +333,79 @@ pub fn current_agent_ancestor(kind: AgentKind) -> Option<u32> {
         pid = parent;
     }
     None
+}
+
+pub(crate) enum DirectionCaller {
+    Agent { kind: AgentKind, pid: u32 },
+    CodexTool(String),
+}
+
+pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str> {
+    let aliases = agent_aliases();
+    let mut system = System::new();
+    let mut pid = Pid::from_u32(std::process::id());
+    let mut child = None;
+    for _ in 0..64 {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet),
+        );
+        let Some(process) = system.process(pid) else {
+            break;
+        };
+        if let Some(kind) = identify(process, &aliases) {
+            if kind == AgentKind::Codex && is_shared_backend(kind, process.cmd()) {
+                // Shared servers own many threads. Read the environment of
+                // their immediate tool process, not a later shell's overrides.
+                let thread = child.and_then(|tool| {
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&[tool]),
+                        true,
+                        ProcessRefreshKind::nothing()
+                            .without_tasks()
+                            .with_environ(UpdateKind::Always),
+                    );
+                    let process = system.process(tool)?;
+                    (process.parent() == Some(pid)).then(|| codex_tool_thread(process.environ()))?
+                });
+                return thread
+                    .map(|id| Some(DirectionCaller::CodexTool(id)))
+                    .ok_or("could not verify the Codex tool thread");
+            }
+            if !interactive_command(kind, process.cmd()) {
+                return Err("could not verify the calling agent");
+            }
+            return Ok(Some(DirectionCaller::Agent {
+                kind,
+                pid: pid.as_u32(),
+            }));
+        }
+        let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
+            break;
+        };
+        child = Some(pid);
+        pid = parent;
+    }
+    Ok(None)
+}
+
+fn codex_tool_thread(env: &[std::ffi::OsString]) -> Option<String> {
+    let value = |key: &str| {
+        env.iter()
+            .filter_map(|entry| entry.to_str())
+            .find_map(|entry| entry.strip_prefix(key))
+    };
+    let id = value("CODEX_THREAD_ID=")?;
+    let session = value("CODEX_SESSION_ID=")?;
+    let call = value("CODEX_TOOL_CALL_ID=")?;
+    // A nested native agent shares the outer session but cannot act as its
+    // direction owner. The thread still has to resolve to one live CLI.
+    (id == session && !call.is_empty() && call.len() <= 128)
+        .then(|| uuid::Uuid::parse_str(id).ok().map(|uuid| uuid.to_string()))?
 }
 
 fn is_shared_backend(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {

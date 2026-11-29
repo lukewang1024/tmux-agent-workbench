@@ -551,6 +551,7 @@ impl Tmux {
                             expert: extra[10].into(),
                             thread: extra[11].into(),
                             dead: extra[1] == "1",
+                            team: Default::default(),
                         });
                     }
                     surface.titles.push_str(&format!(

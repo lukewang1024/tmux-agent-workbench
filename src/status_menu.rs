@@ -3208,7 +3208,9 @@ fn execute_action(
             crate::direction::spawn(
                 &Paths::discover()?,
                 &crate::server::ServerIdentity::discover()?,
-                &context.session,
+                Some(&context.session),
+                None,
+                None,
             )?;
         }
         ActionCommand::Launch(settings) => {
