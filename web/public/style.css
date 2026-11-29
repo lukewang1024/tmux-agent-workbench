@@ -304,9 +304,6 @@ button:disabled { opacity: .51; cursor: default; }
 .working-dots { display: none; flex: none; align-items: center; gap: 3px; }
 .composer-label[data-working] .working-dots { display: inline-flex; }
 .working-dots i { width: 3px; height: 3px; border-radius: 50%; background: currentColor; }
-.running-tools-trigger { display: inline-flex; align-items: center; gap: 3px; min-height: 24px; padding: 0 4px; border: 1px solid var(--line); border-radius: 6px; background: transparent; white-space: nowrap; }
-.running-tools-trigger .glyph { width: 12px; height: 12px; }
-.running-tool-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
 .stop-agent .glyph { width: 18px; height: 18px; fill: currentColor; }
 .stop-agent.secondary-stop { background: var(--quiet); color: var(--ink); }
 .composer-controls .picker-button { min-width: 0; min-height: 25px; padding: 0 5px; border-color: var(--line); font-size: 11px; }

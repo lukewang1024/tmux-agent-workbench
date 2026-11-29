@@ -10,7 +10,7 @@ import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
-import { mountRunningTools, mountToolDetails, paintMessageTools, runningToolActivity } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
+import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
@@ -127,9 +127,6 @@ const stateFilters = mountStateFilters(byId('state-filter-slot'), {
     paintStateFilters();
     refresh(true);
   },
-});
-const updateRunningTools = mountRunningTools(byId('running-tools'), {
-  t, show: (trigger, title, ...contents) => anchoredSheet(trigger, title, ...contents),
 });
 const toolDetails = mountToolDetails(byId('tool-detail'), {
   t, readResult: (context, tool) => api(pathWith('/api/history-tool-result', {
@@ -1078,12 +1075,6 @@ function paintSessionPanes(empty) {
   terminalView.open(active.node, pane);
 }
 
-function paintRunningTools() {
-  const toolActivity = active?.state === 'working' && transcript?.key === conversationKey()
-    ? transcript.toolActivity : undefined;
-  updateRunningTools(toolActivity);
-}
-
 function imageContext() {
   return route === 'agents' && active?.chat && machines.some((node) => node.id === active.node && node.imagePrompts)
     ? conversationKey() : '';
@@ -1105,7 +1096,6 @@ function paintComposer() {
   const label = stateNames[active.state] || stateNames.unknown;
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
-  paintRunningTools();
   const blocked = active.state === 'blocked';
   byId('chat-blocked').hidden = !blocked;
   byId('chat-open-terminal').disabled = reauthRequired || disconnected;
@@ -1576,10 +1566,6 @@ async function readHistory(target, query, older) {
     if (target !== transcript) return;
     const { before } = page;
     const messages = page.messages.map(normalizeHistoryMessage);
-    if (!older) {
-      target.toolActivity = runningToolActivity(page);
-      if (route === 'agents' && supportsChat()) paintRunningTools();
-    }
     const previous = target.loaded;
     if (!previous) target.before = before;
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
