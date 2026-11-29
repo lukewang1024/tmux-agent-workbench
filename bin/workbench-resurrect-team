@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 
 ID = re.compile(r'^[A-Za-z0-9_-]+$')
 SHELLS = {'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'nu'}
@@ -351,6 +352,37 @@ def block_saved_teams(saved, targets, existing_panes):
         block_unconfirmed(resolved, ident, existing_panes)
 
 
+def verify_direction_owner(state, workers):
+    owner = state['direction_owner']
+    keys = ('direction', 'session', 'pane', 'role')
+    if not isinstance(owner, dict) or any(not isinstance(owner.get(key), str) for key in keys):
+        raise ValueError('invalid direction team owner')
+    direction, session, pane, role = (owner[key] for key in keys)
+    owner_options = {'direction-owner': '@workbench_direction_expert',
+                     'subdirection-owner': '@workbench_direction_subdirection_owner'}
+    if (role not in owner_options or str(uuid.UUID(direction)) != direction
+            or not re.fullmatch(r'\$[0-9]+', session) or not re.fullmatch(r'%[0-9]+', pane)
+            or state['members']['lead']['pane'] != pane):
+        raise ValueError('invalid virtual direction team lead')
+
+    fields = ('window_id', '@workbench_direction', owner_options[role], '@agent_team',
+              '@agent_team_role', '@agent_team_member', '@workbench_direction_parent', 'pane_id')
+    fmt = '\t'.join('#{' + field + '}' for field in fields)
+    rows = (line.split('\t') for line in tmux('list-panes', '-s', '-t', session, '-F', fmt).splitlines())
+    live = {row[-1]: row[:-1] for row in rows if len(row) == len(fields)}
+    owner_row = live.get(pane)
+    if (not owner_row or owner_row[0] == state['window'] or owner_row[1:3] != [direction, direction]
+            or owner_row[3] == state['id']):
+        raise ValueError('direction owner does not match a separate tmux pane')
+    for worker, name in workers.items():
+        row = live.get(worker)
+        if (name == 'lead' or not ID.fullmatch(name) or not row
+                or row[0:2] != [state['window'], direction]
+                or row[3:] != [state['id'], 'worker', name, pane]):
+            raise ValueError('direction team worker does not match the verified owner')
+    return {key: owner[key] for key in keys}
+
+
 def save():
     pending = tmux('show-option', '-gqv', '@workbench_resurrect_pending_snapshot')
     tmux('set-option', '-gu', '@workbench_resurrect_pending_snapshot')
@@ -395,10 +427,14 @@ def save():
                 mapped = [{'session': s, 'window': w, 'pane': indexes.get((s, w, p), p),
                            'member': members[pid], 'status': state['members'][members[pid]].get('status')}
                           for s, w, p, pid in panes]
-                if sum(m['member'] == 'lead' for m in mapped) != 1:
+                team = {'id': ident, 'members': mapped}
+                if 'direction_owner' in state:
+                    workers = {pid: members[pid] for _, _, _, pid in panes}
+                    team['direction_owner'] = verify_direction_owner(state, workers)
+                elif sum(m['member'] == 'lead' for m in mapped) != 1:
                     raise ValueError('team lead is missing or ambiguous')
-                result.append({'id': ident, 'members': mapped})
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                result.append(team)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as exc:
             raise ValueError('cannot save incomplete team metadata for ' + ident) from exc
     stat = os.stat(socket)
     directory = sidecar().parent
@@ -494,7 +530,7 @@ def restore():
                     resolved.append((record['member'], targets[(record['session'], record['window'], record['pane'])], record))
                 except (KeyError, TypeError):
                     missing = True
-            if missing:
+            if missing or 'direction_owner' in team:
                 block_unconfirmed(resolved, ident, before['panes'])
                 continue
             if not resolved or sum(name == 'lead' for name, _, _ in resolved) != 1 or len({name for name, _, _ in resolved}) != len(resolved):
