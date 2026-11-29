@@ -6,7 +6,7 @@ client=${2:-}
 pane=${3:-}
 focus=${4:-}
 case $focus in ''|--focus-agent) ;; *) exit 2 ;; esac
-case $kind in host|tmux|workbench|agent|quick-agent|extract-url) ;; *) exit 2 ;; esac
+case $kind in host|tmux|workbench|agent|create|quick-agent|extract-url) ;; *) exit 2 ;; esac
 case $client in ''|*[!A-Za-z0-9_./-]*) exit 2 ;; esac
 case $pane in '%'|''|%*[!0-9]*) exit 2 ;; %*) ;; *) exit 2 ;; esac
 
@@ -26,6 +26,9 @@ if [ "$kind" = workbench ] || [ "$kind" = tmux ]; then
 fi
 if [ "$kind" = extract-url ]; then
   exec "$core" extract-urls --pane "$pane" --client "$client"
+fi
+if [ "$kind" = create ]; then
+  exec "$core" status-menu menu --pane "$pane" --client "$client" --view create
 fi
 if [ "$focus" = --focus-agent ]; then
   exec "$core" status-menu "$kind" --pane "$pane" --client "$client" --focus-agent

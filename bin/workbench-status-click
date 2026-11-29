@@ -25,7 +25,7 @@ case $range in
     exec "$script_dir/workbench-status-popup" workbench "$client" "$pane"
     ;;
   wb_quick_agent)
-    exec "$script_dir/workbench-status-popup" quick-agent "$client" "$pane"
+    exec "$script_dir/workbench-status-popup" create "$client" "$pane"
     ;;
   wb_extract_url)
     exec "$script_dir/workbench-status-popup" extract-url "$client" "$pane"

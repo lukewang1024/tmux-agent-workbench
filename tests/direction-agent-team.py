@@ -73,6 +73,7 @@ process.exit(result.status === null ? 125 : result.status);
 
 def main():
     core = str(Path(sys.argv[1]).resolve())
+    plugin = Path(__file__).resolve().parents[1] / 'workbench.tmux'
     with tempfile.TemporaryDirectory(prefix='wb-dir-team-', dir='/tmp') as temporary:
         root = Path(temporary)
         socket = str(root / 'tmux.sock')
@@ -90,8 +91,12 @@ def main():
         environment = {
             **os.environ,
             'PATH': str(root) + os.pathsep + os.environ['PATH'],
+            'TMUX_AGENT_WORKBENCH_BIN': core,
+            'TMUX_AGENT_WORKBENCH_LANGUAGE': 'zh',
             'TMUX_AGENT_WORKBENCH_TMUX_SOCKET': socket,
+            'XDG_CACHE_HOME': str(root / 'cache'),
             'XDG_CONFIG_HOME': str(root / 'config'),
+            'XDG_DATA_HOME': str(root / 'data'),
             'XDG_RUNTIME_DIR': str(runtime),
             'XDG_STATE_HOME': str(root / 'state'),
             'WB_FIXTURE_DIRECTION_CORE': core,
@@ -171,7 +176,7 @@ def main():
                              for a in observed()), f'{pane} missing its thread')
             return thread
 
-        def add_from_menu(pane, session, name, task):
+        def create_from_status_plus(session, name, *, managed, task=None):
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 96, 0, 0))
             try:
@@ -189,15 +194,31 @@ def main():
                     assert expected in screen, screen[-3000:].decode(errors='replace')
 
                 try:
-                    target_client = wait(lambda: tmux('list-clients', '-F', '#{client_name}'),
-                                         'tmux menu client did not attach')
-                    model = success(result(run([core, 'status-menu', 'menu', '--pane', pane, '--client',
-                                                target_client, '--view', 'create', '--language', 'zh', '--json'])))
-                    item = next(item for item in model['items'] if item['id'] == 'new-subdirection')
-                    assert item['label'] == '添加子方向' and item['enabled'], item
-                    callback = run(['tmux', '-S', socket, 'source-file', '-t', pane, '-'],
-                                   input=item['command'] + '\n')
-                    assert callback.returncode == 0, callback.stderr
+                    prompt('\x1b[?1006h')
+                    prompt('+')
+                    # The registered action is padded by one column.
+                    os.write(master, b'\x1b[<0;2;30M')
+                    time.sleep(.05)
+                    os.write(master, b'\x1b[<0;2;30m')
+                    prompt('新建方向')
+                    if managed:
+                        prompt('添加子方向')
+                    else:
+                        prompt('会话')
+                        assert '添加子方向'.encode() not in screen
+                    if task is None:
+                        os.write(master, b'd')
+                        prompt('Direction name')
+                        os.write(master, (name + '\r').encode())
+
+                        def new_direction():
+                            rows = tmux('list-sessions', '-F', '#{session_name}\t#{@workbench_direction}')
+                            return next((row.split('\t', 1)[1] for row in rows.splitlines()
+                                         if row.split('\t', 1)[0] == name), None)
+
+                        return wait(new_direction, 'ordinary status + did not create a direction')
+
+                    os.write(master, b'u')
                     prompt('子方向名称')
                     os.write(master, (name + '\r').encode())
                     prompt('初始目标')
@@ -224,6 +245,19 @@ def main():
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
             with running_daemon(core, environment):
+                tmux('set-option', '-g', '@sidebar_auto_create', 'off')
+                tmux('set-option', '-g', '@workbench-disable-git', 'on')
+                tmux('run-shell', shlex.join(['bash', str(plugin)]))
+                icon = tmux('show-option', '-gqv', '@adaptive_action_workbench_quick_agent_icon')
+                status_range = tmux('show-option', '-gqv', '@adaptive_action_workbench_quick_agent_range')
+                assert icon == '+' and status_range == 'wb_quick_agent'
+                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_quick_agent_visible') == '1'
+                tmux('set-option', '-g', 'mouse', 'on')
+                tmux('set-option', '-g', 'status-position', 'bottom')
+                tmux('set-option', '-g', 'status-left', f'#[range=user|{status_range}] {icon} #[range=]')
+                tmux('set-option', '-g', 'status-right', '')
+                new_direction = create_from_status_plus('unmanaged', '快捷新建', managed=False)
+                assert uuid.UUID(new_direction)
                 expert = success(result(run([core, 'direction', 'create', '--name', 'integration'])))['pane']
                 root_thread = register(expert)
                 primary = success(actor(expert, 'identity'))
@@ -278,10 +312,12 @@ def main():
                 wait(roster_includes_product, 'direction owner did not receive the existing roster update')
                 menu_name = '菜单 O\'Reilly "目标"'
                 menu_task = '检查 \'$HOME\'、"中文" 和 \\路径'
-                menu_pane = add_from_menu(expert, primary['session'], menu_name, menu_task)
+                menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
                 assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
                             '@workbench_direction_subdirection_owner') == primary['direction']
+                likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
+                assert uuid.UUID(likewise) and likewise != primary['direction']
                 no_task = success(human('add-subdirection', '--session', 'integration',
                                         '--direction', primary['direction'], '--name', 'No initial task'))['pane']
                 assert 'Wait for user guidance' in ready(no_task)['argv'][1]

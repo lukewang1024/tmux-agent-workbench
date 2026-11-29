@@ -107,7 +107,7 @@ tmux set-option -su command-alias[928] 2>/dev/null || true
 tmux set-option -s command-alias[929] \
   "wb-metrics-status=run-shell \"'$CURRENT_DIR/bin/workbench-host-metrics-menu' '#{client_name}' '#{pane_id}'\""
 tmux set-option -s command-alias[930] \
-  "wb-quick-agent-status=run-shell \"'$CURRENT_DIR/bin/workbench-status-popup' quick-agent '#{client_name}' '#{pane_id}'\""
+  "wb-quick-agent-status=run-shell \"'$CURRENT_DIR/bin/workbench-status-popup' create '#{client_name}' '#{pane_id}'\""
 tmux set-option -s command-alias[926] "wb-static-status=$status_click_action"
 tmux set-option -s command-alias[927] \
   'wb-status-route=if-shell -F "#{==:#{mouse_status_range},wb_cpu}" wb-metrics-status "if-shell -F '\''#{==:#{mouse_status_range},wb_host}'\'' wb-host-status \"if-shell -F '\''#{==:#{mouse_status_range},wb_usage}'\'' wb-usage-status wb-static-status\""'

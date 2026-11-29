@@ -1281,7 +1281,7 @@ fn actions(
             if kind == StatusMenuKind::Menu {
                 actions.push(Action::new(
                     "new-direction",
-                    tr("Direction", "方向"),
+                    tr("New direction", "新建方向"),
                     'd',
                     ActionCommand::NewDirection,
                 ));
@@ -3957,7 +3957,7 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Direction", "Agent", "Pane", "Window", "Session"]
+            ["New direction", "Agent", "Pane", "Window", "Session"]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,
