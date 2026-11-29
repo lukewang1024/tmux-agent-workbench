@@ -935,6 +935,56 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
+test('direct subdirection creation checks the live direction and excludes concurrent requests', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const session = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{session_id}', 'exec sleep 30');
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc20';
+  tmux('set-option', '-t', session, '@workbench_direction', direction);
+  const node = new LocalNode({ socket });
+  const legacy = new LocalNode({ socket });
+  legacy.coreCommand = async () => 'Usage: workbench direction <COMMAND>';
+  const commands = [];
+  const launch = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  node.coreCommand = async (args) => {
+    if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
+    commands.push(args);
+    ready.resolve();
+    await launch.promise;
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', 'Review', 'exec sleep 30');
+    tmux('set-option', '-p', '-t', pane, '@workbench_direction_subdirection_owner', direction);
+    return JSON.stringify({ pane });
+  };
+  node.snapshot = legacy.snapshot = async () => ({ agents: [], sessions: [] });
+  const target = { session, direction, name: 'Review', message: '- Verify the result' };
+  const create = (fields) => node.request('add-subdirection', { ...target, ...fields });
+  try {
+    assert.equal((await node.catalog()).directionSubdirectionCreation, true);
+    assert.equal((await legacy.catalog()).directionSubdirectionCreation, false);
+    await assert.rejects(legacy.request('add-subdirection', target), { status: 503 });
+    await assert.rejects(create({ session: 'fixture' }), { status: 400 });
+    await assert.rejects(create({ name: '#{session_name}' }), { status: 400 });
+    await assert.rejects(create({ direction: 'c5a27de3-936f-446e-9de1-797eaa1cfc21' }), { status: 409 });
+    const pending = create({});
+    await ready.promise;
+    await assert.rejects(create({}), { status: 409 });
+    assert.deepEqual(commands, [['direction', 'add-subdirection', '--session', session,
+      '--direction', direction, '--name', 'Review', '--message=- Verify the result']]);
+    launch.resolve();
+    const { pane } = await pending;
+    assert.equal(pane.session, session);
+    assert.equal(pane.direction, direction);
+    assert.equal(pane.directionSubowner, true);
+    assert.equal(tmux('list-windows', '-t', session).split('\n').length, 2);
+  } finally {
+    launch.resolve();
+    node.close();
+    legacy.close();
+    tmux('kill-server');
+  }
+});
+
 test('Agent launch can create a named tmux session and only removes its temporary pane', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();

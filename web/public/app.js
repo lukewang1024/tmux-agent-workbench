@@ -17,6 +17,7 @@ import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=
 import { mountProfile } from './profile-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
+import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { catalogConfirmationMs, WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
@@ -911,13 +912,17 @@ function directionChats() {
   const direction = route === 'agents' ? active.direction : pane.direction;
   const chats = directionConversations(machine, pane.session, direction);
   if (!chats?.members.some((item) => item.pane.key === pane.key)) return null;
-  return { ...chats, name: chats.name || active.session, pane: pane.key, machine };
+  return { ...chats, name: chats.name || active.session, pane: pane.key, machine, session: pane.session, direction };
+}
+
+function canAddSubdirection(chats) {
+  return chats?.machine.state === 'online' && chats.machine.directionSubdirectionCreation === true;
 }
 
 function paintDirectionContext() {
   const chats = directionChats();
   const trigger = byId('detail-direction');
-  const show = (chats?.members.length || 0) > 1;
+  const show = (chats?.members.length || 0) > 1 || canAddSubdirection(chats);
   trigger.hidden = !show;
   trigger.disabled = disconnected || reauthRequired;
   byId('detail-context').textContent = [active.host, show ? '/' : active.session || active.branch]
@@ -931,7 +936,8 @@ function paintDirectionContext() {
 function showDirectionChats() {
   const trigger = byId('detail-direction');
   const chats = directionChats();
-  if (trigger.disabled || (chats?.members.length || 0) < 2) return;
+  const canAdd = canAddSubdirection(chats);
+  if (trigger.disabled || (!canAdd && (chats?.members.length || 0) < 2)) return;
   const from = activeKey;
   const originRoute = route;
   const roles = { owner: chats.team ? 'directionOwner' : 'directionExpert',
@@ -950,17 +956,56 @@ function showDirectionChats() {
       if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
       const target = latest.members.find((entry) => entry.pane.key === key);
       if (!target) { toast(t('directionChatUnavailable')); return; }
-      if (!target.chat) { openPaneTerminal(latest.machine.id, target.pane); return; }
-      if (route !== 'agents') navigate('agents');
-      openRecord(withMachine(target.agent, latest.machine));
-      if (!mobile.matches) focus('detail-name');
+      openDirectionMember(latest.machine, target);
     });
     row.classList.add('direction-chat-row');
     row.setAttribute('aria-current', String(current));
     if (current) row.append(glyph('check'));
     return row;
   });
+  if (canAdd) {
+    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(chats, trigger));
+    add.prepend(glyph('plus'));
+    rows.push(add);
+  }
   actionSheet(t('switchDirectionChat', { direction: chats.name }), rows, mobile.matches ? null : trigger, trigger);
+}
+
+function openDirectionMember(machine, member) {
+  if (!member.chat) { openPaneTerminal(machine.id, member.pane); return; }
+  const targetScope = scope === 'all' ? scope : machine.id;
+  if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
+  openRecord(withMachine(member.agent, machine));
+  if (!mobile.matches) focus('detail-name');
+}
+
+function showSubdirectionForm(chats, trigger) {
+  const target = { node: chats.machine.id, session: chats.session, direction: chats.direction };
+  const matches = () => {
+    const current = directionChats();
+    return canAddSubdirection(current) && current.machine.id === target.node
+      && current.session === target.session && current.direction === target.direction;
+  };
+  if (!matches()) { closeSheet(); toast(t('directionChatUnavailable')); return; }
+  const form = subdirectionForm({
+    t, target: { direction: chats.name, machine: chats.machine.name },
+    async create(fields) {
+      if (!matches()) throw new Error(t('directionChatUnavailable'));
+      const created = await api('/api/subdirections', 'POST', { ...target, ...fields });
+      await refresh(true);
+      return created;
+    },
+    async open(pane) {
+      await refresh(true);
+      const machine = machines.find(({ id }) => id === target.node);
+      const created = directionConversations(machine, target.session, target.direction)?.members
+        .find((item) => item.role === 'subowner' && item.pane.key === pane.key);
+      if (!created) throw new Error(t('directionChatUnavailable'));
+      closeSheet();
+      openDirectionMember(machine, created);
+    },
+  });
+  anchoredSheet(trigger, t('addSubdirection'), form);
 }
 
 function paintDetail() {

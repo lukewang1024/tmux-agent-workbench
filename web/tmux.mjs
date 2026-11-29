@@ -98,6 +98,8 @@ export class LocalNode {
   agentProcesses = new WeakMap();
   promptReceipts = new Map();
   commandLists = new Map();
+  subdirectionCreations = new Set();
+  subdirectionSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -166,10 +168,19 @@ export class LocalNode {
     return rows.split('\n').map(paneFrom).filter((pane) => pane && !pane.sidebar);
   }
 
+  supportsSubdirectionCreation() {
+    if (this.subdirectionSupport?.until > Date.now()) return this.subdirectionSupport.task;
+    const task = this.coreCommand(['direction', 'add-subdirection', '--help'])
+      .then((help) => /^[ \t]*Usage: .* direction add-subdirection(?:\s|$)/m.test(help)).catch(() => false);
+    this.subdirectionSupport = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
+      this.supportsSubdirectionCreation(),
     ]);
     const raw = panes.status === 'fulfilled' ? panes.value : [];
     const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
@@ -260,6 +271,7 @@ export class LocalNode {
       agents, sessions, terminals, pinnedAgents,
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, chatSpeed: true,
+      directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
     };
     if (sidebar) {
       const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
@@ -388,6 +400,51 @@ export class LocalNode {
     }
     const pane = (await this.panes()).find((item) => item.pane === result.pane && (!session || item.session === session));
     return { pane: pane || null };
+  }
+
+  async addSubdirection({ session, direction, name, message }) {
+    if (typeof session !== 'string' || !/^\$\d+$/.test(session) || !hasThread(direction)) {
+      throw new Failure(400, 'Choose a Workbench direction.');
+    }
+    name = typeof name === 'string' ? name.trim() : '';
+    if (!name || [...name].length > 64 || /^-|[;\p{Cc}]|#[{\[]/u.test(name)) {
+      throw new Failure(400, 'Enter a subdirection name of up to 64 characters without controls or tmux formats.');
+    }
+    if (message !== undefined && (typeof message !== 'string' || Buffer.byteLength(message) > 16_384 || message.includes('\0'))) {
+      throw new Failure(400, 'Enter a goal of up to 16 KB without null bytes.');
+    }
+    if (!await this.supportsSubdirectionCreation()) {
+      throw new Failure(503, 'This machine does not support adding subdirections yet.');
+    }
+    const key = session + '/' + direction;
+    if (this.subdirectionCreations.has(key)) throw new Failure(409, 'A subdirection is already being added.');
+    this.subdirectionCreations.add(key);
+    try {
+      const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
+        .then((value) => value.trim(), () => '');
+      if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name];
+      if (message?.trim()) args.push('--message=' + message.trim());
+      let result;
+      try {
+        result = JSON.parse(await this.coreCommand(args));
+      } catch (error) {
+        if (/the selected Workbench direction changed|the direction no longer exists/.test(error.stderr || '')) {
+          throw new Failure(409, 'The direction changed. Reopen it and try again.');
+        }
+        throw new Failure(502, 'Could not add the subdirection. Check the machine before trying again.');
+      }
+      if (typeof result?.pane !== 'string' || !/^%\d+$/.test(result.pane)) {
+        throw new Failure(502, 'Workbench did not return a subdirection pane.');
+      }
+      const panes = await this.panes().catch(() => []);
+      const pane = panes.find((item) => item.pane === result.pane && item.session === session
+        && item.direction === direction && item.directionSubowner);
+      return { pane: pane || null };
+    } finally {
+      this.recentSnapshot = null;
+      this.subdirectionCreations.delete(key);
+    }
   }
 
   async launchInNewSession(name) {
@@ -978,6 +1035,7 @@ export class LocalNode {
       case 'close-target': return this.closeTarget(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch': return this.launch(args);
+      case 'add-subdirection': return this.addSubdirection(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);

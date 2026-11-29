@@ -23,7 +23,7 @@ const browserModules = ['action-menu.js', 'appearance.js', 'browser-sign-in.js',
   'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'profile-dialog.js', 'reader-preview.js', 'scrollable.js', 'shortcuts.js',
-  'state-filters.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
+  'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -409,12 +409,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
+      '/api/subdirections': 'add-subdirection',
       '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
-      return json(res, await node(input.node).request(operation, input), operation === 'launch' ? 201 : 200);
+      return json(res, await node(input.node).request(operation, input),
+        operation === 'launch' || operation === 'add-subdirection' ? 201 : 200);
     }
     throw new Failure(404, 'Page not found.');
   }

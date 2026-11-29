@@ -162,6 +162,20 @@ test('untrusted host, origin, fetch metadata and forwarding signals never grant 
   }
 });
 
+test('adding a subdirection uses the existing same-origin Workbench access', async (t) => {
+  const origin = 'http://localhost:17080';
+  const { port, requests, cookie } = await fixture(t, origin);
+  const input = { node: 'local', session: '$1', direction: 'c5a27de3-936f-446e-9de1-797eaa1cfc00',
+    name: 'Review', message: 'Check the result' };
+  const post = (headers) => http(port, '/api/subdirections', { method: 'POST', headers: { ...json,
+    Host: 'localhost:17080', ...headers }, input });
+  assert.equal((await post({ Origin: 'https://unrelated.example' })).status, 403);
+  assert.equal((await post({ Origin: 'https://unrelated.example', Cookie: cookie })).status, 403);
+  assert.deepEqual(requests, []);
+  assert.equal((await post({ Origin: origin })).status, 201);
+  assert.deepEqual(requests, [{ method: 'add-subdirection', args: input }]);
+});
+
 test('an HTTP upstream cannot get direct loopback access for a configured HTTPS origin', async (t) => {
   const origin = 'https://localhost:17080';
   const { port } = await fixture(t, origin);
