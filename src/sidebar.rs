@@ -2862,35 +2862,30 @@ fn render_row_with_branches(
                 .map(String::as_str);
             context_line_with_palette(&session_context(session, branch), width, selected, palette)
         }
-        Row::Team(agent, summary) => icon_title_line_with_palette(
-            if summary.direction() {
-                if summary.expanded {
-                    "▾ ◆"
+        Row::Team(agent, summary) => {
+            let chevron = if summary.expanded { "▾" } else { "▸" };
+            let is_direction = summary.direction();
+            let direction_icon =
+                is_direction.then(|| format!("{chevron} {}", glyph(agent.display_state)));
+            let title_style = Style::default().fg(palette.foreground);
+            icon_title_line_with_palette(
+                direction_icon.as_deref().unwrap_or(chevron),
+                if is_direction {
+                    &agent.target.session_name
                 } else {
-                    "▸ ◆"
-                }
-            } else if summary.expanded {
-                "▾"
-            } else {
-                "▸"
-            },
-            if summary.direction() {
-                &agent.target.session_name
-            } else {
-                agent_topic(agent)
-            },
-            width,
-            Style::default().fg(state_color_with_palette(agent.display_state, palette)),
-            if summary.direction() {
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(palette.foreground)
-            },
-            selected,
-            palette,
-        ),
+                    agent_topic(agent)
+                },
+                width,
+                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+                if is_direction {
+                    title_style.add_modifier(Modifier::BOLD)
+                } else {
+                    title_style
+                },
+                selected,
+                palette,
+            )
+        }
         Row::TeamSub(agent, sort, summary) => {
             let mut text = if summary.direction() {
                 format!(
@@ -5150,6 +5145,42 @@ mod tests {
             );
         }
         (snapshot, teams)
+    }
+
+    #[test]
+    fn direction_expert_status_marker_matches_a_regular_agent() {
+        let (snapshot, _) = team_fixture();
+        let mut expert = snapshot.agents[1].clone();
+        let palette = SidebarPalette::default();
+        for state in [
+            DisplayState::Idle,
+            DisplayState::Working,
+            DisplayState::Done,
+            DisplayState::Blocked,
+            DisplayState::Unknown,
+        ] {
+            expert.display_state = state;
+            for (expanded, chevron) in [(false, "▸"), (true, "▾")] {
+                let summary = TeamSummary {
+                    key: "direction:$1".into(),
+                    expanded,
+                    workers: 1,
+                    blocked: 0,
+                    done: 0,
+                };
+                let direction = Row::Team(expert.clone(), summary);
+                let ordinary = Row::Agent(expert.clone());
+                for selected in [false, true] {
+                    let direction = render_row_with_palette(&direction, selected, 16, palette);
+                    let ordinary = render_row_with_palette(&ordinary, selected, 16, palette);
+                    assert_eq!(
+                        direction.spans[0].content,
+                        format!(" {chevron}{}", ordinary.spans[0].content)
+                    );
+                    assert_eq!(direction.spans[0].style.fg, ordinary.spans[0].style.fg);
+                }
+            }
+        }
     }
 
     #[test]

@@ -730,12 +730,9 @@ fn update_snapshot(
         }
         if changed {
             state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-            let projection = status_projection(&state.snapshot);
-            if state.status_projection.as_ref() != Some(&projection) {
-                publish_status_fragments(&state.snapshot);
-                state.status_projection = Some(projection);
-            }
         }
+        // Hooks may have published the new snapshot before the detector tick.
+        sync_status_fragments(&mut state, server);
         state.snapshot.observed_at_unix_ms = now;
         let accepted_before = state.notifications.router.accepted_event_ids().len();
         restore_notifications(&mut state, now);
@@ -1028,7 +1025,16 @@ fn status_projection(snapshot: &Snapshot) -> Vec<(String, crate::model::DisplayS
         .collect()
 }
 
-fn publish_status_fragments(snapshot: &Snapshot) {
+fn sync_status_fragments(state: &mut State, server: &ServerIdentity) {
+    let projection = status_projection(&state.snapshot);
+    if state.status_projection.as_ref() != Some(&projection)
+        && publish_status_fragments(&state.snapshot, server)
+    {
+        state.status_projection = Some(projection);
+    }
+}
+
+fn publish_status_fragments(snapshot: &Snapshot, server: &ServerIdentity) -> bool {
     let blocked = snapshot
         .agents
         .iter()
@@ -1071,10 +1077,6 @@ fn publish_status_fragments(snapshot: &Snapshot) {
             ),
         ),
     ];
-    let server = match ServerIdentity::discover() {
-        Ok(server) => server,
-        Err(_) => return,
-    };
     let mut command = crate::command::new("tmux");
     command.arg("-S").arg(&server.socket_path);
     for (index, (name, value)) in fragments.into_iter().enumerate() {
@@ -1083,11 +1085,12 @@ fn publish_status_fragments(snapshot: &Snapshot) {
         }
         command.args(["set-option", "-gq", name, &value]);
     }
-    let _ = command.status();
-    publish_window_statuses(snapshot, &server);
+    let global_updated = command.status().is_ok_and(|status| status.success());
+    let windows_updated = publish_window_statuses(snapshot, server);
+    global_updated && windows_updated
 }
 
-fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) {
+fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) -> bool {
     use std::collections::HashMap;
 
     let mut by_window: HashMap<&str, Vec<&crate::model::AgentSnapshot>> = HashMap::new();
@@ -1105,50 +1108,63 @@ fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) {
         .output()
     {
         Ok(output) if output.status.success() => output,
-        _ => return,
+        _ => return false,
     };
     let windows = String::from_utf8_lossy(&output.stdout);
-    let mut command = crate::command::new("tmux");
-    command.arg("-S").arg(&server.socket_path);
-    let mut first = true;
-    for window in windows.lines().filter(|window| window.starts_with('@')) {
-        if !first {
-            command.arg(";");
-        }
-        first = false;
-        command.args(["set-option", "-wu", "-t", window, "@workbench_window_state"]);
-        command.arg(";");
-        command.args(["set-option", "-wu", "-t", window, "@workbench_window_label"]);
-        if let Some(agents) = by_window.get(window) {
-            let (state, count) = window_rollup(agents);
-            let label = if count > 1 {
-                format!("{} {count}", state.to_uppercase())
+    let windows: Vec<_> = windows
+        .lines()
+        .filter(|window| window.starts_with('@'))
+        .collect();
+    // Send at most two option writes per window and stay below tmux's
+    // command message limit regardless of how many windows are open.
+    let mut updated = true;
+    for batch in windows.chunks(32) {
+        let mut command = crate::command::new("tmux");
+        command.arg("-S").arg(&server.socket_path);
+        for (index, &window) in batch.iter().enumerate() {
+            if index > 0 {
+                command.arg(";");
+            }
+            if let Some(agents) = by_window.get(window) {
+                let (state, count) = window_rollup(agents);
+                let mut label = state.to_uppercase();
+                if count > 1 {
+                    label.push_str(&format!(" {count}"));
+                }
+                command.args([
+                    "set-option",
+                    "-wq",
+                    "-t",
+                    window,
+                    "@workbench_window_state",
+                    state,
+                    ";",
+                    "set-option",
+                    "-wq",
+                    "-t",
+                    window,
+                    "@workbench_window_label",
+                    &label,
+                ]);
             } else {
-                state.to_uppercase()
-            };
-            command.arg(";");
-            command.args([
-                "set-option",
-                "-wq",
-                "-t",
-                window,
-                "@workbench_window_state",
-                state,
-            ]);
-            command.arg(";");
-            command.args([
-                "set-option",
-                "-wq",
-                "-t",
-                window,
-                "@workbench_window_label",
-                &label,
-            ]);
+                command.args([
+                    "set-option",
+                    "-wqu",
+                    "-t",
+                    window,
+                    "@workbench_window_state",
+                    ";",
+                    "set-option",
+                    "-wqu",
+                    "-t",
+                    window,
+                    "@workbench_window_label",
+                ]);
+            }
         }
+        updated &= command.status().is_ok_and(|status| status.success());
     }
-    if !first {
-        let _ = command.status();
-    }
+    updated
 }
 
 fn window_rollup(agents: &[&crate::model::AgentSnapshot]) -> (&'static str, usize) {
@@ -1288,7 +1304,7 @@ fn handle(
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
                 state.snapshot.observed_at_unix_ms = now_unix_ms();
                 let saved = save_checkpoint(paths, &server.key, &state);
-                publish_status_fragments(&state.snapshot);
+                sync_status_fragments(&mut state, server);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
                 saved.map_err(|error| format!("task name updated but could not save recovery state: {error}"))?;
             }
@@ -1625,6 +1641,76 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod focus_tests {
     use super::*;
+
+    #[test]
+    fn publishes_window_status_when_the_inventory_exceeds_one_tmux_command() {
+        if crate::command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("wb-window-status-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("tmux.sock");
+        struct ServerCleanup(PathBuf);
+        impl Drop for ServerCleanup {
+            fn drop(&mut self) {
+                let _ = crate::command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _cleanup = ServerCleanup(socket.clone());
+        let run = |args: &[&str]| {
+            let output = crate::command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "status",
+            "sleep 30",
+        ]);
+        run(&["set-option", "-gw", "remain-on-exit", "on"]);
+        for _ in 0..95 {
+            run(&["new-window", "-d", "-t", "status:", "true"]);
+        }
+        let windows = run(&["list-windows", "-F", "#{window_id}"]);
+        let first = windows.lines().next().unwrap();
+        let last = windows.lines().last().unwrap();
+        assert_eq!(windows.lines().count(), 96);
+        let option = "@workbench_window_state";
+        run(&["set-option", "-w", "-t", first, option, "working"]);
+
+        let server = ServerIdentity::from_socket(socket.clone()).unwrap();
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
+        snapshot.agents[0].target.window_id = last.into();
+        for (state, name) in [
+            (crate::model::DisplayState::Working, "working"),
+            (crate::model::DisplayState::Idle, "idle"),
+        ] {
+            snapshot.agents[0].display_state = state;
+            assert!(publish_window_statuses(&snapshot, &server));
+            assert_eq!(run(&["show-option", "-wqv", "-t", last, option]), name);
+            assert_eq!(run(&["show-option", "-wqv", "-t", first, option]), "");
+        }
+    }
 
     #[test]
     fn detached_hook_filter_keeps_unexpected_failures_visible() {

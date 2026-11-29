@@ -20,6 +20,8 @@ pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
 const THREAD_OPTION: &str = "@workbench_direction_thread";
 const WINDOW_TITLE: &str = "Direction Expert";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
+const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
+const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. After each assignment, report outcomes, verification, and blockers with tmux-agent-workbench direction report --message '...'. Stay idle for an assignment.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct PaneRole {
@@ -147,6 +149,17 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     .collect())
 }
 
+fn codex_command(thread: &str, prompt: &str) -> String {
+    if Uuid::parse_str(thread).is_ok() {
+        format!(
+            "exec codex --yolo resume --include-non-interactive {}",
+            shell_quote(thread)
+        )
+    } else {
+        format!("exec codex --yolo {}", shell_quote(prompt))
+    }
+}
+
 fn launch(
     tmux_command: &Tmux,
     paths: &Paths,
@@ -158,15 +171,7 @@ fn launch(
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let mut command = "exec codex --no-alt-screen".to_owned();
-    if Uuid::parse_str(thread).is_ok() {
-        command.push_str(&format!(
-            " resume --include-non-interactive {}",
-            shell_quote(thread)
-        ));
-    } else {
-        command.push_str(" 'Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.'");
-    }
+    let command = codex_command(thread, EXPERT_PROMPT);
     let mut args = vec!["respawn-pane", "-k", "-t", pane, "-c", directory];
     let environment = launch_environment();
     for assignment in &environment {
@@ -379,8 +384,7 @@ pub fn spawn(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<St
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let prompt = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. After each assignment, report outcomes, verification, and blockers with tmux-agent-workbench direction report --message '...'. Stay idle for an assignment.";
-    let command = format!("exec codex --no-alt-screen {}", shell_quote(prompt));
+    let command = codex_command("", SUBAGENT_PROMPT);
     let pane = start_window(&tmux_command, session, directory, &command)?;
     if pane == expert || !id(&pane, '%') {
         return Err("tmux did not return the subagent pane".into());
