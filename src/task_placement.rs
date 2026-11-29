@@ -184,16 +184,25 @@ pub(crate) fn isolate(
     changed
 }
 
+pub(crate) fn grouping_source(
+    server: &ServerIdentity,
+    pane: &str,
+    destination: &str,
+) -> Result<TmuxTarget, String> {
+    let source = target(server, pane)?;
+    if source.session_name != destination && crate::direction::keeps_direction(server, pane)? {
+        return Err("registered Workbench direction members keep their direction".into());
+    }
+    Ok(source)
+}
+
 /// Reuse an exact session name. Never rename the launching session or match a
 /// prefix, and remove the temporary shell window after moving the task.
 pub(crate) fn route(server: &ServerIdentity, pane: &str, name: &str) -> Result<TmuxTarget, String> {
     let name = validate_session(name)?;
-    let source = target(server, pane)?;
+    let source = grouping_source(server, pane, name)?;
     if source.session_name == name {
         return Ok(source);
-    }
-    if crate::direction::keeps_direction(server, pane)? {
-        return Err("registered Workbench direction members keep their direction".into());
     }
     let sessions = tmux(
         server,

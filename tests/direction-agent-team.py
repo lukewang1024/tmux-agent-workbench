@@ -78,6 +78,9 @@ def main():
         codex.chmod(0o700)
         (root / 'codex.js').write_text(MOCK)
         (root / 'runtime.js').write_text(RUNTIME)
+        config = root / 'config/tmux-agent-workbench'
+        config.mkdir(parents=True)
+        (config / 'config.toml').write_text('[auto_split]\nenabled = true\nthreshold = 2\nstrategy = "semantic"\n')
         environment = {
             **os.environ,
             'PATH': str(root) + os.pathsep + os.environ['PATH'],
@@ -107,6 +110,13 @@ def main():
 
         def result(process):
             return {'status': process.returncode, 'stdout': process.stdout, 'stderr': process.stderr}
+
+        def title(pane, thread, name, destination):
+            return result(run([core, 'title', 'set', name, '--session', destination,
+                               '--pane', pane, '--session-id', thread]))
+
+        def location(pane):
+            return tmux('display-message', '-p', '-t', pane, '#{session_id}:#{window_id}')
 
         def wait(check, what):
             deadline = time.monotonic() + 12
@@ -203,6 +213,37 @@ def main():
                 assert by_pane[owner]['role'] == 'subagent' and by_pane[owner]['teamRole'] == 'subdirection-owner'
                 assert by_pane[worker]['teamPane'] and by_pane[worker]['agentTeamRole'] == 'worker'
                 assert by_pane[worker]['owner'] == owner
+
+                # Exceed the configured split threshold with registered windows.
+                extra_owners = [
+                    success(actor(expert, 'spawn', '--owner', '--name', f'Extra owner {i}'))['pane']
+                    for i in range(5)
+                ]
+                for pane in extra_owners:
+                    register(pane)
+                owner_windows = {pane: location(pane) for pane in (owner, *extra_owners)}
+                assert len(set(owner_windows.values())) == 6
+                assert all(window.startswith(primary['session'] + ':') for window in owner_windows.values())
+
+                ordinary = [
+                    tmux('new-window', '-dPF', '#{pane_id}', '-t', other_session + ':', 'exec codex')
+                    for _ in range(2)
+                ]
+                for pane in ordinary:
+                    register(pane)
+                same = success(title(owner, child_thread, 'Reviewed subdirection', 'integration'))
+                assert same['status'] in ('renamed', 'preserved'), same
+                for destination in ('unmanaged', 'fresh-session'):
+                    failure(title(owner, child_thread, 'Move subdirection', destination),
+                            'registered Workbench direction members keep their direction')
+                assert success(result(run([core, 'auto-split', 'status'])))['pending'] == []
+                assert {pane: location(pane) for pane in owner_windows} == owner_windows
+
+                # A plain agent in the same managed session is still movable.
+                unregistered = tmux('new-window', '-dPF', '#{pane_id}', '-t', primary['session'] + ':', 'exec codex')
+                moved = success(title(unregistered, register(unregistered), 'Ordinary task', 'fresh-session'))
+                assert moved['status'] == 'renamed', moved
+                assert tmux('display-message', '-p', '-t', unregistered, '#{session_name}') == 'fresh-session'
 
                 success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture parent to owner'))
                 success(actor(expert, 'assign', '--pane', sibling, '--message', 'fixture parent to member'))

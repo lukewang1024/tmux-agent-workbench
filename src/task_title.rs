@@ -1050,11 +1050,13 @@ fn for_caller_action(
     // final slot. A new daemon independently rechecks inside its state lock.
     let mut placement_guard = None;
     if let Some(destination) = tmux_session {
+        let server = ServerIdentity::from_socket(snapshot.server.clone().into())
+            .map_err(|error| error.to_string())?;
+        // An older daemon may lack the direction-member placement guard.
+        crate::task_placement::grouping_source(&server, &agent.target.pane_id, destination.trim())?;
         let config =
             crate::config::Config::load(&paths.config_file()).map_err(|error| error.to_string())?;
         if config.auto_split.enabled {
-            let server = ServerIdentity::from_socket(snapshot.server.clone().into())
-                .map_err(|error| error.to_string())?;
             placement_guard = Some(
                 crate::auto_split::lock_placement(paths, &server)
                     .map_err(|error| error.to_string())?,
