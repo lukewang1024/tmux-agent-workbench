@@ -82,6 +82,13 @@ continued. Run
 `tmux-agent-workbench resurrect status` to inspect saved assistant identities,
 and `tmux-agent-workbench resurrect clean` to remove stale legacy hook state.
 
+Workbench direction pane teams keep their owner in a separate window. A
+complete snapshot records their worker pane positions and leaves the private
+Agent Team state in place. Restore leaves those worker panes at their shells
+and skips standalone assistant replay for them.
+After reopening the direction, its owner can start a fresh pane team with
+`agent-team direction pane spawn NAME --file TASK.md`.
+
 ## Existing options and session-less commands
 
 The options `@assistant-resurrect-capture-env`,

@@ -324,6 +324,17 @@ class TeamResurrection(unittest.TestCase):
                  'messages': [{'id': 1, 'to': 'worker_one', 'text': 'preserve assignment'}]}
         assistant = self.root / 'save/assistant-sessions.json'
         assistant_data = json.loads(assistant.read_text())
+        ordinary_sessions = assistant_data['sessions'].copy()
+        unrelated_relaunch = {'pane': 'team:99.0', 'tool': 'codex', 'cmd': 'codex'}
+        assistant_data['relaunch'] = [unrelated_relaunch, {
+            'pane': 'direction:1.0', 'session_name': 'direction', 'window_index': '1', 'pane_index': '0',
+            'tool': 'codex', 'cmd': 'codex',
+        }]
+        trae = self.root / 'save/workbench-trae-sessions.json'
+        unrelated_trae = {'session_name': 'team', 'window_index': '99', 'pane_index': '1', 'session_id': 'other-trae'}
+        trae.write_text(json.dumps([unrelated_trae, {
+            'session_name': 'direction', 'window_index': '1', 'pane_index': '1', 'session_id': 'worker-trae',
+        }]))
         for index, (pane, name) in enumerate(((worker, 'worker_one'), (second, 'worker_two'))):
             for key, value in (('@agent_team', ident), ('@agent_team_role', 'worker'),
                                ('@agent_team_member', name), ('@workbench_direction_parent', owner)):
@@ -346,7 +357,9 @@ class TeamResurrection(unittest.TestCase):
             {'session': 'direction', 'window': '1', 'pane': str(index), 'member': name, 'status': 'assigned'}
             for index, name in enumerate(('worker_one', 'worker_two'))
         ])
-        self.assertEqual(json.loads(assistant.read_text()), assistant_data)
+        expected_assistant = {'sessions': ordinary_sessions, 'relaunch': [unrelated_relaunch]}
+        self.assertEqual(json.loads(assistant.read_text()), expected_assistant)
+        self.assertEqual(json.loads(trae.read_text()), [unrelated_trae])
         digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
         self.assertTrue((self.root / 'save/workbench-snapshot-sidecars' / (digest + '.json')).is_file())
 
@@ -359,6 +372,8 @@ class TeamResurrection(unittest.TestCase):
         self.assertEqual(sidecar.read_bytes(), saved)
 
         self.restart()
+        self.assertEqual(json.loads(assistant.read_text()), expected_assistant)
+        self.assertEqual(json.loads(trae.read_text()), [unrelated_trae])
         self.tmux('new-session', '-ds', 'direction', '-n', 'Owner')
         self.tmux('new-window', '-d', '-t', 'direction:', '-n', 'Pane Team')
         self.tmux('split-window', '-d', '-t', 'direction:1.0')
