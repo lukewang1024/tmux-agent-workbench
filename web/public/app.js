@@ -703,6 +703,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
   const session = item.sessionRecord;
   const container = make('div', 'record-row' + (item.worker ? ' worker-row' : ''));
   container.classList.toggle('expert-row', Boolean(item.expert));
+  container.classList.toggle('direction-worker-row', Boolean(item.worker?.direction && !pinnedSection));
   container.style.setProperty('--state-color', stateToken(item.state, machine));
   const row = button('', 'agent-row', () => openRecord(item));
   row.dataset.record = recordKey(item);
@@ -712,7 +713,12 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
   const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
   let details;
   if (session) details = [t('agentCount', { count: item.agentCount }), item.branch];
-  else if (item.expert) details = [t('directionExpert')];
+  else if (item.expert) {
+    const team = item.team || (pinnedSection && machine.sidebar?.agentRows?.find((row) =>
+      row.id === item.id && row.team?.direction)?.team);
+    const count = Number.isSafeInteger(team?.workers) ? ' (' + team.workers + ')' : '';
+    details = [t('directionExpert') + count];
+  }
   else if (pinnedSection && directionMember && item.session) details = [item.session];
   else {
     const role = item.pane?.directionSubowner ? t('directionSubowner')
@@ -749,21 +755,28 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
     container.prepend(toggle);
   }
   if (item.team) {
+    const direction = item.team.direction;
     const key = machine.id + '/' + item.id;
     const team = button('', 'row-action team-toggle', () => {
       if (expandedTeams.has(key)) expandedTeams.delete(key);
       else expandedTeams.add(key);
       paintWorkspace();
     });
-    team.append(glyph('down'), make('span', 'team-count', String(item.team.workers)));
+    team.append(glyph('down'));
     team.setAttribute('aria-expanded', String(expandedTeams.has(key)));
-    team.setAttribute('aria-label', t(item.team.direction ? 'directionWorkers' : 'teamWorkers',
+    team.setAttribute('aria-label', t(direction ? 'directionWorkers' : 'teamWorkers',
       { count: item.team.workers, blocked: item.team.blocked, done: item.team.done }));
-    container.append(team);
+    if (direction) {
+      team.classList.add('direction-toggle');
+      container.prepend(team);
+    } else {
+      team.append(make('span', 'team-count', String(item.team.workers)));
+      container.append(team);
+    }
   }
   const canPin = machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
   const hasAgent = !session && item.pane && item.kind !== 'shell';
-  if (pinned) {
+  if (pinned && !pinnedSection) {
     const marker = glyph('pin');
     marker.classList.add('pin-marker');
     badge.prepend(marker, make('span', 'sr-only', t('pinned')));
@@ -805,7 +818,7 @@ function paintCollection() {
     const header = make('div', 'group-header');
     const { rows, pinned } = records(machine);
     for (const { team } of [...rows, ...pinned]) {
-      if (team) teamCountWidth = Math.max(teamCountWidth, String(team.workers).length);
+      if (team && !team.direction) teamCountWidth = Math.max(teamCountWidth, String(team.workers).length);
     }
     const heading = make('h3');
     const count = machine.state === 'online' && machine.snapshotAvailable
