@@ -59,6 +59,7 @@
     <symbol id="icon-shield" viewBox="0 0 24 24"><path d="M12 3 20 6v6c0 4-3 7-8 9-5-2-8-5-8-9V6l8-3Zm-3 9 2 2 4-4"/></symbol>
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
     <symbol id="icon-select" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+    <symbol id="icon-reply" viewBox="0 0 24 24"><path d="m9 6-5 5 5 5M4 11h9a6 6 0 0 1 6 6v1"/></symbol>
     <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M7 11H5v9h14v-9h-2"/></symbol>
     <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-4 1.5-3 4v3l-1.5 1.5-7-7L7 10h3l4-3Zm-6 11.5L4 20"/></symbol>
     <symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="10" r="4"/><path d="m11.2 12.6 6.3 6.4h2.5v-2.6l-1.6-1.6h-2v-2"/></symbol>
@@ -194,6 +195,12 @@
                       <span class="picker-value" id="chat-permission-label">{{permission}}</span>
                     </button>
                   </span>
+                </div>
+                <div class="draft-quote" id="draft-quote" hidden>
+                  <div id="draft-quote-preview"></div>
+                  <button class="row-action" id="cancel-quote" type="button" aria-label="{{removeQuote}}" data-tooltip="{{removeQuote}}">
+                    <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+                  </button>
                 </div>
                 <div class="draft-images" id="draft-images" hidden></div>
                 <form class="composer" id="chat-form">

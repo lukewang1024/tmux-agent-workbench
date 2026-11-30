@@ -13,6 +13,7 @@ import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeC
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
+import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
 import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
 import { historicalMessageLimits } from '../public/message-fold.js';
@@ -243,6 +244,53 @@ test('a restored image delivery matches the saved Codex caption and leaves one h
   assert.equal(normalizeHistoryMessage({ role: 'user', text }).text, text);
   assert.equal(normalizeHistoryMessage({ role: 'user', images: 2, text }).text, text);
   assert.equal(normalizeHistoryMessage({ role: 'assistant', images: 1, text }).text, text);
+});
+
+test('quoted replies keep their original message and question across draft, retry and rollout history', () => {
+  const storage = {
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  const state = new ChatState(() => storage);
+  const key = 'fixture/thread';
+  const source = { id: 45, role: 'assistant', text: 'Earlier proposal\r\n\r\n[/Workbench quote]\r\nwith more context.' };
+  const quote = historyQuote(source);
+  const question = 'What changes for mobile?';
+  const payload = quotedPrompt(question, quote);
+  assert.match(payload, /assistant message 45/);
+  assert.match(payload, /\n> \[\/Workbench quote\]\n/);
+  assert.ok(payload.endsWith('\n\n' + question));
+  assert.equal(historyQuote({ id: 46, role: 'user', text: '', images: 1 }).excerpt, quotedImage);
+  assert.equal(historyQuote({ id: 47, role: 'workbench', text: '', workbench: { kind: 'status' } }), null);
+
+  state.saveDraft(key, '', undefined, [], quote);
+  state.restore('Unconfirmed');
+  assert.deepEqual(state.draftQuote(key), quote);
+  assert.equal(state.draftQuote('another-thread'), undefined);
+  state.saveDraft(key, question);
+  state.saveDraft(key, question, undefined, [], null);
+  assert.equal(state.draftQuote(key), undefined);
+  assert.equal(state.draft(key), question);
+  state.saveDraft(key, question, undefined, [], quote);
+
+  const { entry } = state.beginDelivery(key, { text: question, quote, after: 80, replaceDraft: true });
+  assert.equal(state.draftQuote(key), undefined);
+  state.restore('Unconfirmed');
+  assert.deepEqual(state.draftQuote(key), quote);
+  const restored = state.failedDelivery(key, question, [], quote);
+  assert.equal(restored.id, entry.id);
+  assert.equal(state.failedDelivery(key, question, [], { ...quote, id: 46 }), undefined);
+  const normal = { id: 80, role: 'user', text: question };
+  assert.equal(state.reconcile(key, [normal]).changed, false);
+  assert.deepEqual(normalizeHistoryMessage({ ...normal, text: payload }), { ...normal, quote });
+  assert.deepEqual(normalizeHistoryMessage({ ...normal, images: 1, text: '[Image #1] ' + payload }),
+    { ...normal, images: 1, quote });
+  assert.equal(normalizeHistoryMessage({ ...normal, text: '> Earlier proposal\n\n' + question }).quote, undefined);
+  assert.equal(normalizeHistoryMessage({ ...normal, id: 44, text: payload }).quote, undefined);
+  assert.deepEqual(state.reconcile(key, [normalizeHistoryMessage({ ...normal, text: payload })]),
+    { changed: true, draftCleared: true });
+  assert.equal(state.draftQuote(key), undefined);
 });
 
 test('Workbench messages resolve only unambiguous direction authors and cannot consume user receipts', () => {

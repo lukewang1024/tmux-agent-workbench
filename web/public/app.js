@@ -1,5 +1,6 @@
 import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { historyQuote, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
@@ -100,6 +101,7 @@ const speedRequests = new Set();
 const chatSpeed = byId('chat-speed');
 const syncSpeedControl = bindChatSpeed(chatSpeed, changeChatSpeed);
 let chatStatusRead = null;
+let displayedDraftQuote;
 const suggestionCache = new Map();
 let suggestionIndex = 0;
 let suggestionItems = [];
@@ -604,7 +606,7 @@ function onHold(row, activate, mouseMenu, setPressed) {
     event.preventDefault();
     const show = start;
     stop();
-    if (show) run();
+    if (show) run(show);
   });
 }
 
@@ -1128,6 +1130,7 @@ function paintComposer() {
     chatInput.dataset.thread = key;
     chatInput.value = chatState.draft(key);
   }
+  paintDraftQuote(key);
   const ready = (active.thread ? ['idle', 'done', 'working'].includes(active.state) : active.state === 'idle') && !active.pane.inMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
@@ -1415,6 +1418,7 @@ function chatQuery(target, kind) {
 
 function suggestionToken() {
   if (composingPrompt || reauthRequired || disconnected || route !== 'agents' || !active?.chat
+      || chatState.draftQuote(conversationKey())
       || chatInput.selectionStart !== chatInput.selectionEnd) return null;
   const end = chatInput.selectionStart;
   if (suggestionPreview?.value === chatInput.value && suggestionPreview.end === end) {
@@ -1758,7 +1762,10 @@ function readableMessages(rows) {
       return [t('directionStatus'), ...workbench.members.map(({ author, state }) =>
         author + ' · ' + directionStateName(state))].join('\n');
     }
-    return row.text;
+    return row.quote
+      ? [quoteLabel(row.quote), row.quote.excerpt.split('\n').map((line) => '> ' + line).join('\n'), row.text]
+        .filter(Boolean).join('\n\n')
+      : row.text;
   }).join('\n\n');
 }
 
@@ -1805,28 +1812,42 @@ function exitMessageSelection() {
   return cleared || selectionEntry;
 }
 
-function messageMenu(event, select) {
-  if (transcript?.selected || window.getSelection()?.toString()) return;
+function messageMenu(event, select, reply) {
+  if (transcript?.selected || window.getSelection()?.toString()) return false;
   event.preventDefault();
-  const action = choice(t('selectMessages'), '', () => {
+  const actions = [];
+  if (reply) {
+    const quote = choice(t('replyWithQuote'), '', () => {
+      closeSheet();
+      reply();
+    });
+    quote.prepend(glyph('reply'));
+    actions.push(quote);
+  }
+  const selection = choice(t('selectMessages'), '', () => {
     closeSheet();
     select();
   });
-  action.prepend(glyph('select'));
-  actionSheet(t('messageActions'), [action], actionMenuAnchor(event, event.currentTarget));
+  selection.prepend(glyph('select'));
+  actions.push(selection);
+  // A context menu opens before pointer-up. A light-dismiss popover can be
+  // dismissed by that same gesture, so use the message sheet here.
+  actionSheet(t('messageActions'), actions, null, null, { drawer: mobile.matches });
+  return true;
 }
 
-function bindChatPress(region, selectMessage) {
+function bindChatPress(region, selectMessage, reply) {
   const openLinkMenu = (event) => !transcript?.selected && linkActions.open(event);
   onHold(region, (event) => {
     if (event.target.closest('.message-fold-toggle')) return false;
     if (openLinkMenu(event)) return true;
     if (!selectMessage) return false;
+    if (reply) return messageMenu(event, selectMessage, reply);
     selectMessage();
     return true;
   }, (event) => {
     if (event.target.closest('.message-fold-toggle')) return;
-    if (!openLinkMenu(event) && selectMessage) messageMenu(event, selectMessage);
+    if (!openLinkMenu(event) && selectMessage) messageMenu(event, selectMessage, reply);
   });
 }
 
@@ -1859,7 +1880,35 @@ function paintMessageSelection() {
   paintMessageNavigation();
 }
 
-function messageContent(text, human, images = [], preview) {
+const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment' };
+
+function quoteLabel(quote) { return t(quoteLabels[quote.role]); }
+
+function quoteBlock(quote) {
+  const block = make('blockquote', 'chat-quote');
+  const excerpt = quote.excerpt === quotedImage ? t('quotedImage') : quote.excerpt;
+  block.append(make('span', 'chat-quote-label', quoteLabel(quote)), make('span', 'chat-quote-excerpt', excerpt));
+  return block;
+}
+
+function paintDraftQuote(key) {
+  const quote = chatState.draftQuote(key);
+  if (quote === displayedDraftQuote) return;
+  displayedDraftQuote = quote;
+  const bar = byId('draft-quote');
+  bar.hidden = !quote;
+  byId('draft-quote-preview').replaceChildren(...(quote ? [quoteBlock(quote)] : []));
+}
+
+function setDraftQuote(quote) {
+  if (route !== 'agents' || !active?.thread || !supportsChat()) return;
+  chatState.saveDraft(conversationKey(), chatInput.value, undefined, undefined, quote);
+  hideSuggestions();
+  paintComposer();
+  chatInput.focus({ preventScroll: true });
+}
+
+function messageContent(text, human, images = [], preview, quote) {
   const body = make('div', human ? 'message-content bubble' : 'message-content');
   body.innerHTML = fileMarkdown.render(text);
   for (const block of body.querySelectorAll('pre, table')) block.classList.add('scrollable');
@@ -1869,6 +1918,7 @@ function messageContent(text, human, images = [], preview) {
     gallery.append(...images.map((image) => imagePreview(image, t, () => !transcript?.selected)));
     body.prepend(gallery);
   }
+  if (quote) body.prepend(quoteBlock(quote));
   for (const link of body.querySelectorAll('a')) linkActions.prepare(link);
   addDiagramButtons(body, t, (source, trigger) => {
     if (!transcript?.selected) linkPanel.openDiagram(source, trigger);
@@ -1922,6 +1972,7 @@ function reconcileDeliveries(key, messages) {
   });
   if (draftCleared && chatInput.dataset.thread === key) {
     chatInput.value = '';
+    paintDraftQuote(key);
     resizeComposer();
     composerImages.paint(imageContext());
   }
@@ -1933,7 +1984,7 @@ function outgoingMessage(entry) {
   article.setAttribute('aria-label', t('you'));
   article.dataset.delivery = entry.id;
   const row = make('div', 'outgoing-row');
-  row.append(make('span', 'delivery-slot'), messageContent(entry.text, true, entry.images));
+  row.append(make('span', 'delivery-slot'), messageContent(entry.text, true, entry.images, undefined, entry.quote));
   bindChatPress(row);
   row.addEventListener('click', followChatLink);
   article.append(row);
@@ -2038,7 +2089,12 @@ function renderHistory(target, added, older) {
       }
       select(true);
     };
-    bindChatPress(element, startSelection);
+    const reply = quoteRole(row) && (row.text.trim() || row.images) ? () => {
+      if (target !== transcript) return;
+      const quote = historyQuote(row);
+      if (quote) setDraftQuote(quote);
+    } : null;
+    bindChatPress(element, startSelection, reply);
     element.addEventListener('click', (event) => {
       if (target.selected && !event.target.closest('input')) {
         event.preventDefault();
@@ -2064,7 +2120,7 @@ function renderHistory(target, added, older) {
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
         src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
       }));
-      element.append(pick, messageContent(row.text, human, images, previews.get(row.id)));
+      element.append(pick, messageContent(row.text, human, images, previews.get(row.id), row.quote));
       if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
         node: active.node, agent: active.id, thread: active.thread,
       });
@@ -2110,17 +2166,19 @@ async function send(text = chatInput.value, retry = null) {
   if (byId('send').disabled || !active) return;
   const key = conversationKey();
   const images = retry ? retry.images || [] : chatState.draftImages(key);
+  const quote = retry ? retry.quote : chatState.draftQuote(key);
   if (!text.trim() && !images.length) return;
   if (images.length && !imageContext()) { toast(t('imageAttachmentUnavailable')); return; }
-  if (!retry && !images.length && active.chat && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text);
+  if (!retry && !quote && !images.length && active.chat
+      && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text);
   hideSuggestions();
   const item = active;
   const requestedSettings = chatState.settings(key).pending;
-  const previous = retry || chatState.failedDelivery(key, text, images);
+  const previous = retry || chatState.failedDelivery(key, text, images, quote);
   if (previous && item.thread) await loadHistory();
   if (byId('send').disabled || conversationKey() !== key || route !== 'agents') return;
   const delivery = chatState.beginDelivery(key, {
-    text, images, previous, after: item.thread && transcript?.loaded ? transcript.latest + 1 : null,
+    text, images, quote, previous, after: item.thread && transcript?.loaded ? transcript.latest + 1 : null,
     replaceDraft: !retry,
   });
   if (!delivery) return;
@@ -2134,7 +2192,7 @@ async function send(text = chatInput.value, retry = null) {
   chatScroll.follow();
   try {
     const receipt = await api('/api/prompt', 'POST', {
-      ...chatTarget(item), text, requestId: entry.id, settings: requestedSettings,
+      ...chatTarget(item), text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings,
       ...(images.length && { images: images.map(({ mime, content }) => ({ mime, content })) }),
     });
     chatState.sent(entry, receipt);
@@ -2623,6 +2681,7 @@ document.addEventListener('keydown', (event) => {
   }
 });
 chatForm.addEventListener('submit', (event) => { event.preventDefault(); send(); });
+byId('cancel-quote').addEventListener('click', () => setDraftQuote(null));
 byId('detail-direction').addEventListener('click', showDirectionChats);
 byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);

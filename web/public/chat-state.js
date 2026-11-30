@@ -1,3 +1,5 @@
+import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
+
 const draftPrefix = 'workbench-chat-v1/draft/';
 const deliveryPrefix = 'workbench-chat-v1/delivery/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
@@ -11,7 +13,7 @@ function sameImages(left = [], right = []) {
 }
 
 function matchingDelivery(entries, message) {
-  const text = normalizeText(message.text);
+  const text = normalizeText(quotedPrompt(message.text, message.quote));
   const images = message.images || 0;
   const time = Date.parse(message.time);
   let selected = -1;
@@ -33,16 +35,18 @@ function matchingDelivery(entries, message) {
 
 export function normalizeHistoryMessage(message) {
   const { role, images } = message;
-  if (role !== 'user' || !Number.isSafeInteger(images) || images < 1) return message;
+  if (role !== 'user') return message;
   // Codex prefixes the caption with one numbered placeholder per pasted image.
   let { text } = message;
-  for (let index = 1; index <= images; index++) {
+  for (let index = 1; Number.isSafeInteger(images) && index <= images; index++) {
     const label = '[Image #' + index + ']';
     if (index === images && text === label) return { ...message, text: '' };
     if (!text.startsWith(label + ' ')) return message;
     text = text.slice(label.length + 1);
   }
-  return { ...message, text };
+  const reply = parseQuotedPrompt(text);
+  if (reply && reply.quote.id < message.id && (reply.text.trim() || images)) return { ...message, ...reply };
+  return text === message.text ? message : { ...message, text };
 }
 
 export function workbenchMessage(message, direction, agents, fallback, assignmentFallback = fallback) {
@@ -120,12 +124,13 @@ export class ChatState {
           if (value?.model || value?.permission) this.#pendingSettings.set(key.slice(settingsPrefix.length), value);
           continue;
         }
-        if (typeof value?.text !== 'string' || (!value.text && !value.images?.length)) continue;
+        if (typeof value?.text !== 'string') continue;
+        if (!validQuote(value.quote)) delete value.quote;
         if (key.startsWith(draftPrefix)) {
-          this.#drafts.set(key.slice(draftPrefix.length), value);
+          if (value.text || value.images?.length || value.quote) this.#drafts.set(key.slice(draftPrefix.length), value);
           continue;
         }
-        if (key !== deliveryPrefix + value.id || typeof value.key !== 'string'
+        if ((!value.text && !value.images?.length) || key !== deliveryPrefix + value.id || typeof value.key !== 'string'
             || !['sending', 'sent', 'failed'].includes(value.state)) continue;
         if (value.state === 'sending') {
           value.state = 'failed';
@@ -136,21 +141,24 @@ export class ChatState {
       for (const [key, queue] of this.#deliveries) {
         queue.entries.sort((a, b) => a.startedAt - b.startedAt);
         const failed = queue.entries.findLast((entry) => entry.state === 'failed');
-        if (failed && !this.#drafts.has(key)) this.saveDraft(key, failed.text, failed.id, failed.images);
+        if (failed && !this.#drafts.has(key)) this.saveDraft(key, failed.text, failed.id, failed.images, failed.quote);
       }
     } catch {}
   }
 
   draft(key) { return this.#drafts.get(key)?.text || ''; }
   draftImages(key) { return this.#drafts.get(key)?.images || []; }
+  draftQuote(key) { return this.#drafts.get(key)?.quote; }
 
-  saveDraft(key, text, retry, images = this.draftImages(key)) {
-    if (text || images.length) this.#drafts.set(key, { text, retry, ...(images.length && { images }) });
+  saveDraft(key, text, retry, images = this.draftImages(key), quote = this.draftQuote(key)) {
+    if (text || images.length || quote) {
+      this.#drafts.set(key, { text, retry, ...(images.length && { images }), ...(quote && { quote }) });
+    }
     else this.#drafts.delete(key);
     this.#persist(draftPrefix + key, this.#drafts.get(key));
   }
 
-  clearDraft(key) { this.saveDraft(key, '', undefined, []); }
+  clearDraft(key) { this.saveDraft(key, '', undefined, [], null); }
 
   settings(key) {
     return { pending: this.#pendingSettings.get(key), model: this.#models.get(key), permission: this.#permissions.get(key) };
@@ -201,7 +209,7 @@ export class ChatState {
     }
     const draft = this.#drafts.get(previous);
     if (draft) {
-      if (!this.#drafts.has(key)) this.saveDraft(key, draft.text, draft.retry, draft.images);
+      if (!this.#drafts.has(key)) this.saveDraft(key, draft.text, draft.retry, draft.images, draft.quote);
       this.clearDraft(previous);
     }
     const queue = this.#deliveries.get(previous);
@@ -231,14 +239,17 @@ export class ChatState {
 
   deliveries(key) { return this.#deliveries.get(key)?.entries || []; }
 
-  failedDelivery(key, text, images) {
-    return this.deliveries(key).findLast((entry) => entry.state === 'failed' && entry.text === text && sameImages(entry.images, images));
+  failedDelivery(key, text, images, quote) {
+    const match = normalizeText(quotedPrompt(text, quote));
+    return this.deliveries(key).findLast((entry) =>
+      entry.state === 'failed' && entry.text === text && entry.match === match && sameImages(entry.images, images));
   }
 
-  beginDelivery(key, { text, images = [], previous, after, replaceDraft }) {
+  beginDelivery(key, { text, images = [], quote, previous, after, replaceDraft }) {
     const entries = this.deliveries(key);
     if (previous && (previous.state !== 'failed' || !entries.includes(previous))) return null;
-    const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(text), ...(images.length && { images }) };
+    const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
+      ...(images.length && { images }), ...(quote && { quote }) };
     entry.state = 'sending';
     entry.startedAt = Date.now();
     entry.after = after;
@@ -263,7 +274,7 @@ export class ChatState {
     entry.state = 'failed';
     entry.error = message;
     this.#persist(deliveryPrefix + entry.id, entry);
-    if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? []);
+    if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
     return true;
   }
 

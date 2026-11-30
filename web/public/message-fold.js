@@ -31,8 +31,7 @@ export function* historicalMessageLimits(rows) {
 export function prepareMessageFold(element, id, { threshold, previewLines }, t) {
   const body = element.querySelector(':scope > .message-content');
   if (!body) return null;
-  const gallery = body.querySelector(':scope > .message-images');
-  const nodes = [...body.childNodes].filter((node) => node !== gallery);
+  const nodes = [...body.childNodes].filter((node) => !node.matches?.('.message-images, .chat-quote'));
   if (!nodes.length) return null;
 
   const fold = make('div', 'message-fold');

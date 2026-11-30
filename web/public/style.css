@@ -313,6 +313,24 @@ button:disabled { opacity: .51; cursor: default; }
 .message-content a[data-link-actions] { -webkit-touch-callout: none; }
 .message-content a[data-link-actions][aria-expanded="true"] { border-radius: 3px; background: var(--active); text-decoration-thickness: 2px; }
 .message-content blockquote { padding-inline-start: 10px; border-inline-start: 3px solid var(--outline); color: var(--muted); }
+.chat-quote, .message-content .chat-quote {
+  margin: 0;
+  padding: 4px 7px;
+  border-inline-start: 2px solid var(--outline);
+  background: var(--quiet);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.chat-quote-label { display: block; font-weight: 650; }
+.chat-quote-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .message-content pre { max-width: 100%; overflow-x: auto; padding: 8px 10px; border-radius: 7px; background: var(--quiet); }
 .message-content pre code { padding: 0; background: transparent; }
 .message-content table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
@@ -389,6 +407,10 @@ button.direction-status-member:focus-visible .status-author { text-decoration-co
   outline: none;
 }
 .composer textarea::placeholder { color: var(--muted); }
+.draft-quote { display: flex; align-items: flex-start; gap: 4px; margin-block-end: 5px; }
+#draft-quote-preview { flex: 1; min-inline-size: 0; }
+.draft-quote .chat-quote-excerpt { -webkit-line-clamp: 2; }
+.draft-quote .row-action { flex: none; }
 .composer-attach { flex: none; margin-inline-start: -6px; }
 .draft-images, .message-images { display: flex; flex-wrap: wrap; gap: 6px; }
 .draft-images { margin: 0 0 6px 3px; }
