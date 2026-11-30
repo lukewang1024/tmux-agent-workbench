@@ -1,4 +1,5 @@
 import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
+import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
@@ -590,7 +591,7 @@ function onHold(row, activate, mouseMenu, setPressed) {
   });
 }
 
-function itemMenu(container, open) {
+function itemMenu(container, open, actions = container) {
   const show = (event) => open(actionMenuAnchor(event, trigger), trigger);
   container.classList.add('has-item-menu');
   onHold(container, show, (event) => {
@@ -603,7 +604,7 @@ function itemMenu(container, open) {
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
   trigger.append(glyph('more'));
-  container.append(trigger);
+  actions.append(trigger);
 }
 
 function confirmClose(title, machine, payload) {
@@ -700,90 +701,32 @@ function agentTag(kind, fallback = 'terminal') {
 }
 
 function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = {}) {
-  const session = item.sessionRecord;
-  const container = make('div', 'record-row' + (item.worker ? ' worker-row' : ''));
-  container.classList.toggle('expert-row', Boolean(item.expert));
-  container.style.setProperty('--state-color', stateToken(item.state, machine));
-  const row = button('', 'agent-row', () => openRecord(item));
-  row.dataset.record = recordKey(item);
-  if (row.dataset.record === activeKey && (opened || !mobile.matches)) row.setAttribute('aria-current', 'true');
-  const copy = make('span', 'record-copy');
-  const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
-  const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
-  let details;
-  if (session) details = [t('agentCount', { count: item.agentCount }), item.branch];
-  else if (item.expert) {
-    const team = item.team || (pinnedSection && machine.sidebar?.agentRows?.find((row) =>
-      row.id === item.id && row.team?.direction)?.team);
-    const count = Number.isSafeInteger(team?.workers) ? ' (' + team.workers + ')' : '';
-    details = [t('directionExpert') + count];
-  }
-  else if (pinnedSection && directionMember && item.session) details = [item.session];
-  else {
-    const role = item.pane?.directionSubowner ? t('directionSubowner')
-      : item.worker?.direction ? t('subagent') : item.worker?.title || kindNames[item.kind];
-    details = [role, machine.sidebar?.sort !== 'grouped' ? item.session : ''];
-  }
-  copy.append(make('b', '', title), make('span', 'agent-meta', details.filter(Boolean).join(' · ')));
-  if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
-  const badge = make('span', 'record-state');
-  const state = stateNames[item.state] || stateNames.unknown;
-  badge.dataset.tooltip = state;
-  const dot = make('span', 'state-dot');
-  dot.setAttribute('aria-hidden', 'true');
-  badge.append(dot, make('span', 'sr-only', state));
-  row.append(agentTag(item.kind, session ? 'sessions' : 'terminal'), copy, badge);
-  container.append(row);
-  if (row.dataset.record === focusKey) restoreFocusOnFrame(row);
-  if (session && !pinnedSection && item.windows?.length) {
-    const key = recordKey(item);
-    const expanded = expandedSessions.has(key);
-    const toggle = button('', 'row-action session-toggle', () => {
-      if (expanded) expandedSessions.delete(key);
+  const key = recordKey(item);
+  const teamKey = machine.id + '/' + item.id;
+  return agentListItem(item, {
+    t, key, focusKey, pinned, pinnedSection,
+    current: key === activeKey && (opened || !mobile.matches),
+    sidebar: machine.sidebar,
+    icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
+    kindName: kindNames[item.kind],
+    state: stateNames[item.state] || stateNames.unknown,
+    color: stateToken(item.state, machine),
+    sessionExpanded: expandedSessions.has(key),
+    teamExpanded: expandedTeams.has(teamKey),
+    open: () => openRecord(item),
+    toggleSession() {
+      if (expandedSessions.has(key)) expandedSessions.delete(key);
       else expandedSessions.add(key);
       paintWorkspace();
-      for (const trigger of document.querySelectorAll('.session-toggle')) {
-        if (trigger.dataset.session === key) { trigger.focus({ preventScroll: true }); break; }
-      }
-    });
-    toggle.append(glyph('next'));
-    toggle.dataset.session = key;
-    toggle.dataset.tooltip = t(expanded ? 'collapseSession' : 'expandSession', { session: item.title });
-    toggle.setAttribute('aria-label', toggle.dataset.tooltip);
-    toggle.setAttribute('aria-expanded', String(expanded));
-    container.prepend(toggle);
-  }
-  if (item.team?.workers > 0) {
-    const direction = item.team.direction;
-    const key = machine.id + '/' + item.id;
-    const team = button('', 'row-action team-toggle', () => {
-      if (expandedTeams.has(key)) expandedTeams.delete(key);
-      else expandedTeams.add(key);
+    },
+    toggleTeam() {
+      if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
+      else expandedTeams.add(teamKey);
       paintWorkspace();
-    });
-    team.append(glyph('down'));
-    team.setAttribute('aria-expanded', String(expandedTeams.has(key)));
-    team.setAttribute('aria-label', t(direction ? 'directionWorkers' : 'teamWorkers',
-      { count: item.team.workers, blocked: item.team.blocked, done: item.team.done }));
-    if (direction) {
-      team.classList.add('direction-toggle');
-      container.prepend(team);
-    } else {
-      team.append(make('span', 'team-count', String(item.team.workers)));
-      container.append(team);
-    }
-  }
-  const canPin = machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
-  const hasAgent = !session && item.pane && item.kind !== 'shell';
-  if (pinned && !pinnedSection) {
-    const marker = glyph('pin');
-    marker.classList.add('pin-marker');
-    badge.prepend(marker, make('span', 'sr-only', t('pinned')));
-  }
-  if (canPin || hasAgent) {
-    itemMenu(container, (anchor, trigger) => showRecordMenu(item, machine, pinned, anchor, trigger));
-  }
-  return container;
+    },
+    mountMenu: (container, actions) =>
+      itemMenu(container, (anchor, trigger) => showRecordMenu(item, machine, pinned, anchor, trigger), actions),
+  });
 }
 
 function workspacePending(label, detail = '') {
@@ -803,7 +746,7 @@ function paintCollection() {
   byId('new-agent').disabled = !machines.some(canLaunchAgent);
   paintStateFilters();
   const groups = byId('groups');
-  const focusKey = document.activeElement?.dataset.record;
+  const focusKey = document.activeElement?.dataset.listItemFocus;
   const focusedSort = document.activeElement?.dataset.sortMachine;
   const pinnedScroll = new Map();
   for (const rack of groups.querySelectorAll('.pinned-records')) {

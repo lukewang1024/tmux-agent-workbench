@@ -1,0 +1,91 @@
+import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+
+function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
+  if (item.sessionRecord) {
+    return [t('agentCount', { count: item.agentCount }), item.branch].filter(Boolean).join(' · ');
+  }
+  if (item.expert) {
+    const team = item.team || (pinnedSection && sidebar?.agentRows?.find((row) =>
+      row.id === item.id && row.team?.direction)?.team);
+    const count = Number.isSafeInteger(team?.workers) ? ' (' + team.workers + ')' : '';
+    return t('directionExpert') + count;
+  }
+  const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
+  if (pinnedSection && directionMember && item.session) return item.session;
+  const role = item.pane?.directionSubowner ? t('directionSubowner')
+    : item.worker?.direction ? t('subagent') : item.worker?.title || kindName;
+  return [role, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
+}
+
+function disclosure(item, { t, key, focusKey, pinnedSection, sessionExpanded, teamExpanded, toggleSession, toggleTeam }) {
+  if (pinnedSection) return null;
+  const session = item.sessionRecord;
+  if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
+
+  const direction = item.team?.direction;
+  const kind = session ? 'session-toggle' : direction ? 'team-toggle direction-toggle' : 'team-toggle';
+  const expanded = session ? sessionExpanded : teamExpanded;
+  const control = button('', 'row-action ' + kind, session ? toggleSession : toggleTeam);
+  control.append(glyph(session ? 'next' : 'down'));
+  if (!session && !direction) control.append(make('span', 'team-count', String(item.team.workers)));
+  const label = session ? t(expanded ? 'collapseSession' : 'expandSession', { session: item.title })
+    : t(direction ? 'directionWorkers' : 'teamWorkers',
+      { count: item.team.workers, blocked: item.team.blocked, done: item.team.done });
+  control.setAttribute('aria-label', label);
+  control.setAttribute('aria-expanded', String(expanded));
+  control.dataset.listItemFocus = key;
+  if (focusKey === key) restoreFocusOnFrame(control);
+  return control;
+}
+
+export function agentListItem(item, options) {
+  const { t, key, current, focusKey, sidebar, icon, state, color, pinned, pinnedSection, open, mountMenu } = options;
+  const container = make('div', 'record-row');
+  container.classList.toggle('worker-row', Boolean(item.worker));
+  container.classList.toggle('expert-row', Boolean(item.expert));
+  container.classList.toggle('session-record', Boolean(item.sessionRecord));
+  container.style.setProperty('--state-color', color);
+
+  const row = button('', 'agent-row', open);
+  row.dataset.record = key;
+  row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : '/row');
+  if (current) row.setAttribute('aria-current', 'true');
+  if (focusKey === row.dataset.listItemFocus) restoreFocusOnFrame(row);
+
+  const copy = make('span', 'record-copy');
+  const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
+  copy.append(make('b', '', title), make('span', 'agent-meta', subtitle(item, options)));
+  if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
+  row.append(icon, copy);
+
+  const primary = make('div', 'record-title-group');
+  primary.append(row);
+  const toggle = disclosure(item, options);
+  if (toggle && item.sessionRecord) container.append(toggle);
+  if (toggle && item.team?.direction) primary.append(toggle);
+  container.append(primary);
+  if (toggle && !item.sessionRecord && !item.team?.direction) container.append(toggle);
+
+  const actions = make('div', 'record-actions');
+  if (pinned && !pinnedSection) {
+    const pin = glyph('pin');
+    pin.classList.add('pin-marker');
+    actions.append(pin);
+    row.append(make('span', 'sr-only', t('pinned')));
+  }
+  const badge = make('span', 'record-state');
+  badge.dataset.tooltip = state;
+  badge.setAttribute('aria-hidden', 'true');
+  badge.append(make('span', 'state-dot'));
+  actions.append(badge);
+  row.append(make('span', 'sr-only', state));
+  container.append(actions);
+
+  const canPin = sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
+  const hasAgent = !item.sessionRecord && item.pane && item.kind !== 'shell';
+  if (canPin || hasAgent) mountMenu(container, actions);
+  container.addEventListener('click', (event) => {
+    if (!event.target.closest('button')) open();
+  });
+  return container;
+}
