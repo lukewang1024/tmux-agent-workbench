@@ -4,11 +4,12 @@ import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBEN
 import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, fullScreen, onVisibilityChange, onLayoutChange, onEscape }) {
+export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, fullScreen, onVisibilityChange,
+  onLayoutChange, onEscape, onTabMenu }) {
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
   const openInBrowser = panel.querySelector('#open-link-browser');
-  const tabBar = mountLinkTabs(panel.querySelector('.link-tab-slot'), { t, selectTab, closeTab });
+  const tabBar = mountLinkTabs(panel.querySelector('.link-tab-slot'), { t, selectTab, closeTab, onTabMenu });
   const pages = panel.querySelector('#link-pages');
   const empty = panel.querySelector('#link-preview-empty');
   const tabs = new Map();
@@ -101,10 +102,11 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   }
 
   function openLink(link, target) {
-    const local = target && workspaceLink(link.getAttribute('href'));
+    const href = link.getAttribute('href');
+    const local = target && workspaceLink(href);
     let source, url, key;
     if (local) {
-      source = { kind: 'file', target, ...local };
+      source = { kind: 'file', target, href, ...local };
       key = JSON.stringify([target.node, target.pane, target.thread, local.path, local.line]);
     } else {
       try { url = new URL(link.href); } catch { return false; }

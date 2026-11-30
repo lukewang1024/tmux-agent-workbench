@@ -1,4 +1,4 @@
-import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
+import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
@@ -132,6 +132,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
   t, markdown, fileMarkdown, getMode: () => linkMode, onVisibilityChange: updateLinkHistory,
   fullScreen: mobile, onLayoutChange: workspaceLayout.refresh,
   onEscape: handleChatEscape,
+  onTabMenu: linkActions.openTab,
   readFile: (target, path) => api('/api/file-preview', 'POST', { ...target, path }),
 });
 const setDetailBackLabel = bindBackButton(byId('back'), back);
@@ -228,6 +229,7 @@ async function api(path, method = 'GET', payload = null) {
     if (response.status === 401 && generation === authGeneration) requirePasskey();
     const error = new Error(data.error || t('requestFailed'));
     error.status = response.status;
+    error.code = data.code;
     throw error;
   }
   return data;
@@ -1885,7 +1887,7 @@ function exitMessageSelection() {
   return cleared || selectionEntry;
 }
 
-function messageMenu(event, select, reply) {
+function messageMenu(event, region, select, reply) {
   if (transcript?.selected || window.getSelection()?.toString()) return false;
   event.preventDefault();
   const actions = [];
@@ -1903,9 +1905,9 @@ function messageMenu(event, select, reply) {
   });
   selection.prepend(glyph('select'));
   actions.push(selection);
-  // A context menu opens before pointer-up. A light-dismiss popover can be
-  // dismissed by that same gesture, so use the message sheet here.
-  actionSheet(t('messageActions'), actions, null, null, { drawer: mobile.matches });
+  openContextMenu(event, region, (anchor) => {
+    actionSheet(t('messageActions'), actions, anchor, null, { drawer: !anchor && mobile.matches });
+  });
   return true;
 }
 
@@ -1915,12 +1917,12 @@ function bindChatPress(region, selectMessage, reply) {
     if (event.target.closest('.message-fold-toggle')) return false;
     if (openLinkMenu(event)) return true;
     if (!selectMessage) return false;
-    if (reply) return messageMenu(event, selectMessage, reply);
+    if (reply) return messageMenu(event, region, selectMessage, reply);
     selectMessage();
     return true;
   }, (event) => {
     if (event.target.closest('.message-fold-toggle')) return;
-    if (!openLinkMenu(event) && selectMessage) messageMenu(event, selectMessage, reply);
+    if (!openLinkMenu(event) && selectMessage) messageMenu(event, region, selectMessage, reply);
   });
 }
 

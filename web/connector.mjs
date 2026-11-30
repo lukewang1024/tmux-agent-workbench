@@ -44,9 +44,10 @@ export class RemoteNode {
         this.pending.delete(message.id);
         clearTimeout(record.timer);
         if (message.error) {
-          const { status, message: reason } = message.error;
-          const code = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
-          record.reject(new Failure(code, typeof reason === 'string' ? reason.slice(0, 300) : 'The node operation failed.'));
+          const { status, message: reason, code } = message.error;
+          const errorStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
+          record.reject(new Failure(errorStatus, typeof reason === 'string' ? reason.slice(0, 300) : 'The node operation failed.',
+            typeof code === 'string' && /^[a-z_]{1,48}$/.test(code) ? code : undefined));
         } else record.resolve(message.result);
       } catch {
         socket.close(1002, 'Invalid node reply');
@@ -130,7 +131,7 @@ export async function runConnector(config, local, signal) {
         } catch (error) {
           try {
             send(socket, { id: packet.id, error: error instanceof Failure
-              ? { status: error.status, message: error.message }
+              ? { status: error.status, message: error.message, code: error.code }
               : { status: 502, message: 'Workbench could not complete the node operation.' } });
           } catch {}
         } finally {

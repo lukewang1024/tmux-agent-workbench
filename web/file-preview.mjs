@@ -29,19 +29,21 @@ function fileType(filename, bytes) {
   return /\.(?:md|markdown)$/i.test(filename) ? 'text/markdown' : 'text/plain';
 }
 
-export async function readWorkspaceFile(path, cwd, repository = cwd) {
+export async function readWorkspaceFile(path, cwd, repository = cwd, additionalRoots = []) {
   if (typeof path !== 'string' || !path || path.length > 8192 || /[\x00-\x1f\x7f]/.test(path)) {
     throw new Failure(400, 'Invalid file path.');
   }
-  const outside = () => new Failure(403, 'This file is outside the Agent workspace.');
+  const outside = () => new Failure(403, 'This file is outside the Agent workspace.', 'file_preview_outside');
   const missing = () => new Failure(404, 'The linked file is unavailable on the Agent machine.');
   try {
     const directory = await realpath(cwd);
     const checkout = await realpath(repository).catch(() => directory);
     const root = inside(checkout, directory) ? checkout : directory;
+    const permitted = [root, ...await Promise.all(additionalRoots.map((path) => realpath(path).catch(() => null)))];
+    const allowed = (path) => permitted.some((root) => root && inside(root, path));
     const requested = resolve(cwd, path);
     const canonical = await realpath(requested);
-    if (!inside(root, canonical)) throw outside();
+    if (!allowed(canonical)) throw outside();
     if (!(await stat(canonical)).isFile()) throw new Failure(415, 'Preview requires a regular file.');
     const file = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -49,7 +51,7 @@ export async function readWorkspaceFile(path, cwd, repository = cwd) {
       if (!initial.isFile()) throw new Failure(415, 'Preview requires a regular file.');
       if (initial.size > maxBytes) throw new Failure(413, 'The linked file is too large to preview.');
       const current = await realpath(requested);
-      if (!inside(root, current)) throw outside();
+      if (!allowed(current)) throw outside();
       const target = await stat(current);
       if (target.dev !== initial.dev || target.ino !== initial.ino) throw missing();
       const buffer = Buffer.alloc(initial.size + 1);
@@ -65,7 +67,9 @@ export async function readWorkspaceFile(path, cwd, repository = cwd) {
     } finally { await file.close(); }
   } catch (error) {
     if (error instanceof Failure) throw error;
-    if (['EACCES', 'EPERM'].includes(error.code)) throw new Failure(403, 'The linked file could not be read.');
+    if (['EACCES', 'EPERM'].includes(error.code)) {
+      throw new Failure(403, 'The linked file could not be read.', 'file_preview_access_denied');
+    }
     throw missing();
   }
 }

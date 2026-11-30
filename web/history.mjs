@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { open, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, join, sep } from 'node:path';
+import { basename, isAbsolute, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
@@ -299,18 +299,27 @@ export class History {
   }
 
   async latestSettings(id) {
+    return (await this.#latestContext(id))?.settings ?? null;
+  }
+
+  async previewRoots(id) {
+    return (await this.#latestContext(id))?.roots ?? [];
+  }
+
+  async #latestContext(id) {
     const file = await open(await this.locate(id), 'r');
     try {
       const { size, ino, mtimeMs } = await file.stat();
       const cached = this.#settings.get(id);
       if (cached?.ino === ino && cached.size === size && cached.mtimeMs === mtimeMs) return cached.value;
-      if (await rolloutId(file) !== id) return null;
+      const meta = await rolloutMetadata(file);
+      if (meta?.id !== id) return null;
       const start = Math.max(0, size - maxRead);
       const data = Buffer.alloc(size - start);
       const { bytesRead } = await file.read(data, 0, data.length, start);
       const bytes = data.subarray(0, bytesRead);
       const first = start ? bytes.indexOf(10) + 1 : 0;
-      let value = cached?.ino === ino && cached.size <= size ? cached.value : null;
+      let context;
       for (let end = bytes.lastIndexOf(10); end >= first;) {
         const previous = end > 0 ? bytes.lastIndexOf(10, end - 1) : -1;
         const line = bytes.subarray(previous + 1, end);
@@ -320,13 +329,22 @@ export class History {
         const row = decode(line);
         if (row?.type === 'event_msg' && row.payload?.type === 'thread_settings_applied' && row.payload.thread_id === id
             && row.payload.thread_settings?.model) {
-          value = codexRuntimeSettings(row.payload.thread_settings);
+          context = row.payload.thread_settings;
           break;
         }
         if (row?.type === 'turn_context' && row.payload?.model) {
-          value = codexRuntimeSettings(row.payload);
+          context = row.payload;
           break;
         }
+      }
+      let value = cached?.ino === ino && cached.size <= size ? cached.value : null;
+      if (context || !value) {
+        const runtimeRoots = context?.runtime_workspace_roots ?? meta.runtime_workspace_roots;
+        const writableRoots = context?.sandbox_policy?.writable_roots;
+        const paths = [meta.cwd, context?.cwd, ...(Array.isArray(runtimeRoots) ? runtimeRoots : []),
+          ...(Array.isArray(writableRoots) ? writableRoots : [])];
+        const roots = [...new Set(paths.filter((path) => typeof path === 'string' && isAbsolute(path)))];
+        value = { settings: context ? codexRuntimeSettings(context) : null, roots };
       }
       this.#settings.set(id, { size, ino, mtimeMs, value });
       if (this.#settings.size > 64) this.#settings.delete(this.#settings.keys().next().value);

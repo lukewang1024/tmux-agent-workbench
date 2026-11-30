@@ -11,6 +11,24 @@ export function actionMenuAnchor(event, element) {
   return element;
 }
 
+export function openContextMenu(event, element, show) {
+  const anchor = actionMenuAnchor(event, element);
+  const open = () => { if (element.isConnected) show(anchor); };
+  if (event.type !== 'contextmenu' || !anchor) { open(); return; }
+  // On platforms that dispatch contextmenu on mouse-down, opening now would
+  // let the corresponding mouse-up dismiss the popover.
+  if (!(event.buttons & 2)) { setTimeout(open, 0); return; }
+  const pending = new AbortController();
+  const options = { capture: true, signal: pending.signal };
+  window.addEventListener('mouseup', (release) => {
+    if (release.button !== 2) return;
+    pending.abort();
+    setTimeout(open, 0);
+  }, options);
+  window.addEventListener('blur', () => pending.abort(), options);
+  window.addEventListener('pointercancel', () => pending.abort(), options);
+}
+
 export function mountSheet(dialog) {
   const panel = dialog.querySelector('.sheet');
   const choices = () => [...panel.querySelectorAll('.sheet-row:not(:disabled)')];

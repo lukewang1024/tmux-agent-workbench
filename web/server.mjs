@@ -435,7 +435,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (res.destroyed) return;
     if (res.headersSent) { res.destroy(); return; }
     const status = error instanceof Failure ? error.status : 502;
-    json(res, { error: errorMessage(error, 'Workbench could not complete the operation.') }, status);
+    json(res, { error: errorMessage(error, 'Workbench could not complete the operation.'),
+      code: error instanceof Failure ? error.code : undefined }, status);
   });
   const server = cert ? httpsServer({ cert: await readFile(cert), key: await readFile(key) }, handler) : httpServer(handler);
   server.requestTimeout = 12_000;

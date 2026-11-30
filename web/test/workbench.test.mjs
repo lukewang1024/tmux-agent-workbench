@@ -101,7 +101,8 @@ test('current Codex settings follow authenticated thread events without projecti
   const sessions = join(directory, 'sessions');
   await mkdir(sessions);
   const file = join(sessions, 'rollout-fixture-' + id + '.jsonl');
-  const rows = [{ type: 'session_meta', payload: { id } }, {
+  const rows = [{ type: 'session_meta', payload: { id, cwd: '/workspace/original',
+    runtime_workspace_roots: ['/workspace/root', 'relative', {}] } }, {
     type: 'turn_context', payload: {
       model: 'gpt-6.2-sol', effort: 'medium', sandbox_policy: { type: 'danger-full-access' },
       approval_policy: 'never', approvals_reviewer: 'user',
@@ -112,6 +113,7 @@ test('current Codex settings follow authenticated thread events without projecti
   await write();
   assert.deepEqual(await history.latestSettings(id),
     { model: 'gpt-6.2-sol', effort: 'medium', permission: { mode: 'yolo', id: null } });
+  assert.deepEqual(await history.previewRoots(id), ['/workspace/original', '/workspace/root']);
   rows.push({
     type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: id,
       thread_settings: { model: 'gpt-6.2-astra', reasoning_effort: 'high', approval_policy: 'on-request', service_tier: 'priority',
@@ -123,6 +125,7 @@ test('current Codex settings follow authenticated thread events without projecti
   await write();
   assert.deepEqual(await history.latestSettings(id),
     { model: 'gpt-6.2-astra', effort: 'high', speed: 'fast', permission: { mode: 'approveForMe', id: ':workspace' } });
+  assert.deepEqual(await history.previewRoots(id), ['/workspace/original', '/workspace/example']);
 });
 
 test('node invites are scoped to one identity, single-use, and revocable', async (t) => {

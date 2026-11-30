@@ -1,6 +1,6 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountLinkTabs(slot, { t, selectTab, closeTab }) {
+export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
   const strip = slot.querySelector('#link-tabs');
   const trigger = slot.querySelector('#link-tab-trigger');
   const triggerLabel = trigger.querySelector('.picker-value');
@@ -63,6 +63,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab }) {
       remove.dataset.tooltip = t('closeLinkTab', { page: tab.label });
       remove.setAttribute('aria-label', remove.dataset.tooltip);
       remove.append(glyph('close'));
+      controls.addEventListener('contextmenu', (event) => onTabMenu(event, tab, vertical ? trigger : title));
       controls.append(title, remove);
       return controls;
     });
@@ -93,6 +94,10 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab }) {
     const open = event.newState === 'open';
     trigger.setAttribute('aria-expanded', String(open));
     if (open) focusCurrent();
+  });
+  trigger.addEventListener('contextmenu', (event) => {
+    const tab = tabs.get(selected);
+    if (tab) onTabMenu(event, tab, trigger);
   });
   strip.addEventListener('keydown', (event) => move(event, 'ArrowLeft', 'ArrowRight', true));
   picker.addEventListener('keydown', (event) => move(event, 'ArrowUp', 'ArrowDown', false));

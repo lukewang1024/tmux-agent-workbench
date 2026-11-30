@@ -770,10 +770,13 @@ export class LocalNode {
   async previewFile({ agent, thread, pane, path }) {
     const entry = await this.chatAgent(agent, thread, pane);
     const cwd = await this.codexDirectory(entry);
-    const repository = await run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
-      env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
-    }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd);
-    return readWorkspaceFile(path, cwd, isAbsolute(repository) ? repository : cwd);
+    const [repository, roots] = await Promise.all([
+      run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+        env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
+      }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
+      entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
+    ]);
+    return readWorkspaceFile(path, cwd, isAbsolute(repository) ? repository : cwd, roots);
   }
 
   async capabilities({ agent, thread, pane, kind }) {

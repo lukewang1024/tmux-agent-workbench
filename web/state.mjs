@@ -12,9 +12,10 @@ export const hash = (value) => createHash('sha256').update(value).digest('hex');
 const invitationLifetimeMinutes = 10;
 
 export class Failure extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    if (code) this.code = code;
   }
 }
 

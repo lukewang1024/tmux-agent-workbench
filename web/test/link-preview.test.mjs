@@ -154,11 +154,16 @@ test('file previews read bounded content from the selected workspace and reject 
   const workspace = join(directory, 'workspace');
   const cwd = join(workspace, 'child');
   await mkdir(cwd, { recursive: true });
+  const shared = join(directory, 'shared');
+  await mkdir(shared);
+  const sharedFile = join(shared, 'notes.md');
   const text = join(workspace, 'read me.md');
   const outside = join(directory, 'outside.txt');
   await writeFile(text, '# 预览\n');
+  await writeFile(sharedFile, '# Attached workspace\n');
   await writeFile(outside, 'external contents');
   await symlink(outside, join(cwd, 'escape'));
+  await symlink(outside, join(shared, 'escape'));
   await writeFile(join(cwd, 'large.txt'), Buffer.alloc(768 * 1024 + 1, 32));
   await writeFile(join(cwd, 'binary'), Buffer.from([0, 1]));
   for (const path of [text, '../read me.md']) {
@@ -166,7 +171,10 @@ test('file previews read bounded content from the selected workspace and reject 
     assert.equal(file.mime, 'text/markdown');
     assert.equal(Buffer.from(file.content, 'base64').toString(), '# 预览\n');
   }
-  await assert.rejects(readWorkspaceFile(outside, cwd, workspace), { status: 403 });
+  assert.equal(Buffer.from((await readWorkspaceFile(sharedFile, cwd, workspace, [shared])).content, 'base64').toString(),
+    '# Attached workspace\n');
+  await assert.rejects(readWorkspaceFile(outside, cwd, workspace, [shared]), { status: 403, code: 'file_preview_outside' });
+  await assert.rejects(readWorkspaceFile(join(shared, 'escape'), cwd, workspace, [shared]), { status: 403 });
   await assert.rejects(readWorkspaceFile('escape', cwd, workspace), { status: 403 });
   await assert.rejects(readWorkspaceFile('large.txt', cwd, workspace), { status: 413 });
   await assert.rejects(readWorkspaceFile('binary', cwd, workspace), { status: 415 });

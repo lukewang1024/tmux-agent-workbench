@@ -326,7 +326,9 @@ export function createLinkPage(url, source, options) {
         return [renderWorkspaceFile(file, source, options)];
       } catch (error) {
         const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
-          : { 403: 'filePreviewOutside', 404: 'filePreviewMissing', 413: 'filePreviewTooLarge', 415: 'filePreviewUnsupported' }[error.status];
+          : error.code === 'file_preview_outside' ? 'filePreviewOutside'
+          : error.code === 'file_preview_access_denied' ? 'filePreviewAccessDenied'
+          : { 403: 'filePreviewRestricted', 404: 'filePreviewMissing', 413: 'filePreviewTooLarge', 415: 'filePreviewUnsupported' }[error.status];
         if (key) throw new PreviewError(key);
         throw error;
       }
