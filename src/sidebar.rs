@@ -80,6 +80,7 @@ struct FocusCard {
     window: FocusWindow,
     agent: Option<AgentSnapshot>,
     team: Option<TeamSummary>,
+    workers: Vec<(AgentSnapshot, WorkerDisplay)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -160,6 +161,7 @@ fn agent_state_counts(snapshot: Option<&Snapshot>) -> [usize; 4] {
 enum PinnedCard {
     Agent(FocusCard),
     Session(SessionSnapshot, bool),
+    DirectionMember(AgentSnapshot, WorkerDisplay),
 }
 
 impl PinnedCard {
@@ -167,7 +169,33 @@ impl PinnedCard {
         match self {
             Self::Agent(card) => Action::Focus(card.window.id.clone()),
             Self::Session(session, _) => Action::FocusSession(session.session_id.clone()),
+            Self::DirectionMember(agent, _) => Action::FocusMember(agent.instance_id.clone()),
         }
+    }
+
+    fn agent(&self) -> Option<&AgentSnapshot> {
+        match self {
+            Self::Agent(card) => card.agent.as_ref(),
+            Self::DirectionMember(agent, _) => Some(agent),
+            Self::Session(..) => None,
+        }
+    }
+
+    fn matches(&self, action: &Action) -> bool {
+        match (self, action) {
+            (Self::Agent(card), Action::Focus(window)) => card.window.id == *window,
+            (Self::Session(session, _), Action::FocusSession(id)) => session.session_id == *id,
+            (Self::DirectionMember(agent, _), Action::FocusMember(id)) => agent.instance_id == *id,
+            _ => false,
+        }
+    }
+
+    fn direction(&self) -> Option<(&AgentSnapshot, &TeamSummary)> {
+        let Self::Agent(card) = self else { return None };
+        Some((
+            card.agent.as_ref()?,
+            card.team.as_ref().filter(|team| team.direction())?,
+        ))
     }
 }
 
@@ -850,6 +878,7 @@ enum Action {
     Filter(DisplayState),
     Focus(String),
     FocusSession(String),
+    FocusMember(String),
     ToggleSession(String),
 }
 
@@ -1164,6 +1193,9 @@ fn event_loop(
     let mut pending_view = None;
     let mut pending_sort = None;
     let mut expanded = HashSet::new();
+    let mut expanded_pins = HashSet::new();
+    let mut pinned_scroll = 0;
+    let mut pinned_entries = Vec::new();
     let mut last_worker = None;
     if let Some(snapshot) = &snapshot {
         reveal_foreground_team(
@@ -1189,16 +1221,7 @@ fn event_loop(
             )
         })
         .unwrap_or_default();
-    let mut focus_cards = build_pinned_cards(
-        view,
-        detailed,
-        agent_sort,
-        &teams,
-        &expanded,
-        &focused,
-        &focused_sessions,
-        snapshot.as_ref(),
-    );
+    let mut focus_cards = Vec::new();
     let mut navigation = sidebar_navigation(&rows);
     let mut startup_selection = None;
     if let Some(snapshot) = &snapshot
@@ -1332,14 +1355,25 @@ fn event_loop(
                 detailed,
                 agent_sort,
                 &teams,
-                &expanded,
+                &expanded_pins,
                 &focused,
                 &focused_sessions,
                 snapshot.as_ref(),
             );
         }
         let shown_focus = visible_focus_cards(content_height, notice, focus_cards.len());
-        let viewport = SidebarViewport::new(content_height, notice, shown_focus);
+        if dirty {
+            pinned_entries = pinned_sidebar_entries(&focus_cards[..shown_focus], state_filter);
+            let leading: Vec<_> = pinned_entries
+                .iter()
+                .map(|card| (Rect::new(0, 0, 1, 1), card.action()))
+                .collect();
+            navigation.set_leading_actions(&leading);
+        }
+        let shown_entries = visible_focus_cards(content_height, notice, pinned_entries.len());
+        pinned_scroll = pinned_scroll.min(pinned_entries.len().saturating_sub(shown_entries));
+        let shown_pins = &pinned_entries[pinned_scroll..pinned_scroll + shown_entries];
+        let viewport = SidebarViewport::new(content_height, notice, shown_entries);
         navigation.set_viewport(Rect::new(
             0,
             viewport.first_row as u16,
@@ -1347,19 +1381,6 @@ fn event_loop(
             viewport.row_height as u16,
         ));
         let status_counts = agent_state_counts(snapshot.as_ref());
-        let leading: Vec<_> = action_regions(
-            Rect::new(0, 0, size.width, size.height),
-            view,
-            agent_sort,
-            popup_mode(),
-            status_counts,
-            &focus_cards[..shown_focus],
-            focus_cards.len(),
-        )
-        .into_iter()
-        .filter(|(_, action)| matches!(action, Action::Focus(_) | Action::FocusSession(_)))
-        .collect();
-        navigation.set_leading_actions(&leading);
         if dirty {
             terminal.draw(|frame| {
                 let area = frame.area();
@@ -1378,20 +1399,16 @@ fn event_loop(
                     hovered_action,
                     palette,
                 )];
-                for card in focus_cards.iter().take(shown_focus) {
+                for card in shown_pins {
                     let action = card.action();
                     let selected = navigation.focused_action() == Some(&action);
                     let lines = render_pinned_card_with_palette(
                         card, selected, area.width, palette, &branches,
                     );
-                    let foreground_state = match card {
-                        PinnedCard::Agent(card) => card
-                            .agent
-                            .as_ref()
-                            .filter(|agent| is_foreground_agent(agent, foreground_pane.as_deref()))
-                            .map(|agent| agent.display_state),
-                        PinnedCard::Session(..) => None,
-                    };
+                    let foreground_state = card
+                        .agent()
+                        .filter(|agent| is_foreground_agent(agent, foreground_pane.as_deref()))
+                        .map(|agent| agent.display_state);
                     header.extend(lines.map(|line| {
                         let line = if let Some(state) = foreground_state {
                             mark_foreground(line, state, palette)
@@ -1568,6 +1585,14 @@ fn event_loop(
                             Some(Action::Focus(window)) => {
                                 Some(toggle_focus(server, window, focused.get(window)))
                             }
+                            Some(Action::FocusMember(id)) => pinned_entries
+                                .iter()
+                                .find(|card| matches!(card, PinnedCard::DirectionMember(agent, _) if agent.instance_id == *id))
+                                .and_then(PinnedCard::agent)
+                                .map(|agent| {
+                                    let window = &agent.target.window_id;
+                                    toggle_focus(server, window, focused.get(window))
+                                }),
                             Some(Action::FocusSession(session)) => {
                                 Some(toggle_session_focus(server, session, &focused_sessions))
                             }
@@ -1614,12 +1639,32 @@ fn event_loop(
                         let _ = refresh_tx.try_send(true);
                     }
                     _ if navigation.navigate(key.code) => {
-                        if navigation.focused_action().is_none() {
+                        if let Some(action) = navigation.focused_action() {
+                            if let Some(index) =
+                                pinned_entries.iter().position(|card| card.matches(action))
+                            {
+                                pinned_scroll = pinned_scroll
+                                    .min(index)
+                                    .max((index + 1).saturating_sub(shown_entries));
+                            }
+                        } else {
                             navigation.selection_visible = true;
                         }
                     }
                     KeyCode::Char(' ' | 'h' | 'l') | KeyCode::Left | KeyCode::Right => {
-                        if navigation.selection_visible
+                        let pin_team = navigation
+                            .focused_action()
+                            .and_then(|action| {
+                                pinned_entries.iter().find(|card| card.matches(action))
+                            })
+                            .and_then(PinnedCard::direction)
+                            .map(|(_, team)| team)
+                            .filter(|team| team.workers > 0);
+                        if let Some(team) = pin_team {
+                            if let Some(open) = key_event_direction(key.code, team.expanded) {
+                                set_team_expanded(&mut expanded_pins, &team.key, open);
+                            }
+                        } else if navigation.selection_visible
                             && let Some(Row::Team(_, summary) | Row::TeamSub(_, _, summary)) =
                                 rows.get(navigation.selected)
                         {
@@ -1629,11 +1674,7 @@ fn event_loop(
                                     Some(open) => open,
                                     None => expanded.contains(&team_key),
                                 };
-                            if open {
-                                expanded.insert(team_key);
-                            } else {
-                                expanded.remove(&team_key);
-                            }
+                            set_team_expanded(&mut expanded, &team_key, open);
                             if let Some(snapshot) = &snapshot {
                                 rows = view_rows(
                                     snapshot,
@@ -1650,15 +1691,16 @@ fn event_loop(
                     }
                     KeyCode::Enter => {
                         let navigated = match navigation.focused_action() {
-                            Some(action @ (Action::Focus(_) | Action::FocusSession(_))) => {
-                                focus_cards
-                                    .iter()
-                                    .take(shown_focus)
-                                    .find(|card| card.action() == *action)
-                                    .map(activate_pinned)
-                                    .transpose()?
-                                    .unwrap_or(false)
-                            }
+                            Some(
+                                action @ (Action::Focus(_)
+                                | Action::FocusSession(_)
+                                | Action::FocusMember(_)),
+                            ) => pinned_entries
+                                .iter()
+                                .find(|card| card.matches(action))
+                                .map(activate_pinned)
+                                .transpose()?
+                                .unwrap_or(false),
                             _ if navigation.selection_visible => {
                                 activate(&rows, navigation.selected)?
                             }
@@ -1670,14 +1712,22 @@ fn event_loop(
                     }
                     KeyCode::Char('m') => {
                         let shown = match navigation.focused_action() {
-                            Some(action @ (Action::Focus(_) | Action::FocusSession(_))) => {
-                                if let Some((index, card)) = focus_cards
+                            Some(
+                                action @ (Action::Focus(_)
+                                | Action::FocusSession(_)
+                                | Action::FocusMember(_)),
+                            ) => {
+                                if let Some((index, card)) = shown_pins
                                     .iter()
-                                    .take(shown_focus)
                                     .enumerate()
-                                    .find(|(_, card)| card.action() == *action)
+                                    .find(|(_, card)| card.matches(action))
                                 {
-                                    show_pinned_card_menu(card, Some((0, 1 + 2 * index as u16)))?
+                                    show_pinned_card_menu(
+                                        card,
+                                        Some((0, 1 + 2 * index as u16)),
+                                        &focused,
+                                        &focused_sessions,
+                                    )?
                                 } else {
                                     false
                                 }
@@ -1702,14 +1752,12 @@ fn event_loop(
                     }
                     _ if close_target::is_shortcut(key) => {
                         let selected = match navigation.focused_action() {
-                            Some(action @ Action::Focus(_)) => focus_cards
-                                .iter()
-                                .take(shown_focus)
-                                .find(|card| card.action() == *action)
-                                .and_then(|card| match card {
-                                    PinnedCard::Agent(card) => card.agent.as_ref(),
-                                    PinnedCard::Session(..) => None,
-                                }),
+                            Some(action @ (Action::Focus(_) | Action::FocusMember(_))) => {
+                                pinned_entries
+                                    .iter()
+                                    .find(|card| card.matches(action))
+                                    .and_then(PinnedCard::agent)
+                            }
                             None if navigation.selection_visible => rows
                                 .get(navigation.selected)
                                 .filter(|row| !matches!(row, Row::Conversation(..)))
@@ -1785,14 +1833,30 @@ fn event_loop(
                 }
             }
             Event::Mouse(mouse) => {
+                if mouse.row > 0
+                    && usize::from(mouse.row) <= shown_entries * 2
+                    && pinned_entries.len() > shown_entries
+                {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            pinned_scroll = pinned_scroll.saturating_sub(1);
+                            continue;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            pinned_scroll += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let mut actions = action_regions(
                     Rect::new(0, 0, size.width, size.height),
                     view,
                     agent_sort,
                     popup_mode(),
                     status_counts,
-                    &focus_cards[..shown_focus],
-                    focus_cards.len(),
+                    shown_pins,
+                    (shown_focus, focus_cards.len()),
                 );
                 if view == SidebarView::Sessions && size.width >= 8 {
                     for index in navigation.visible_rows() {
@@ -1814,7 +1878,11 @@ fn event_loop(
                             matches!(
                                 hit,
                                 Hit::Item(_)
-                                    | Hit::Action(Action::Focus(_) | Action::FocusSession(_))
+                                    | Hit::Action(
+                                        Action::Focus(_)
+                                            | Action::FocusSession(_)
+                                            | Action::FocusMember(_)
+                                    )
                             )
                         })
                         .map(|hit| (hit, false))
@@ -1908,14 +1976,31 @@ fn event_loop(
                             navigation = sidebar_navigation(&rows);
                         }
                     }
-                    Hit::Action(action @ (Action::Focus(_) | Action::FocusSession(_))) => {
-                        if let Some(card) = focus_cards
+                    Hit::Action(
+                        action @ (Action::Focus(_)
+                        | Action::FocusSession(_)
+                        | Action::FocusMember(_)),
+                    ) => {
+                        if let Some((index, card)) = shown_pins
                             .iter()
-                            .take(shown_focus)
-                            .find(|card| card.action() == action)
+                            .enumerate()
+                            .find(|(_, card)| card.matches(&action))
                         {
+                            if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                                && usize::from(mouse.row) == 1 + 2 * index
+                                && let Some((agent, team)) = card.direction()
+                                && team_arrow_hit(agent, team, mouse.column, size.width)
+                            {
+                                set_team_expanded(&mut expanded_pins, &team.key, !team.expanded);
+                                continue;
+                            }
                             let navigated = if right_click {
-                                show_pinned_card_menu(card, Some((mouse.column, mouse.row)))?
+                                show_pinned_card_menu(
+                                    card,
+                                    Some((mouse.column, mouse.row)),
+                                    &focused,
+                                    &focused_sessions,
+                                )?
                             } else {
                                 was_selected && activate_pinned(card)?
                             };
@@ -1927,28 +2012,24 @@ fn event_loop(
                     Hit::Item(_) => {
                         let clicked_row = navigation.scroll
                             + usize::from(mouse.row.saturating_sub(viewport.first_row as u16));
-                        if mouse.kind == MouseEventKind::Up(MouseButton::Left) && mouse.column <= 2
+                        if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                            && let Some(Row::Team(agent, summary)) = rows.get(clicked_row)
+                            && team_arrow_hit(agent, summary, mouse.column, size.width)
                         {
-                            if let Some(Row::Team(_, summary)) = rows.get(clicked_row) {
-                                let key = summary.key.clone();
-                                if !expanded.remove(&key) {
-                                    expanded.insert(key);
-                                }
-                                if let Some(snapshot) = &snapshot {
-                                    rows = view_rows(
-                                        snapshot,
-                                        detailed,
-                                        agent_sort,
-                                        &teams,
-                                        &expanded,
-                                        view,
-                                        state_filter,
-                                    );
-                                    navigation
-                                        .replace_rows(rows.iter().map(selection_key).collect());
-                                }
-                                continue;
+                            set_team_expanded(&mut expanded, &summary.key, !summary.expanded);
+                            if let Some(snapshot) = &snapshot {
+                                rows = view_rows(
+                                    snapshot,
+                                    detailed,
+                                    agent_sort,
+                                    &teams,
+                                    &expanded,
+                                    view,
+                                    state_filter,
+                                );
+                                navigation.replace_rows(rows.iter().map(selection_key).collect());
                             }
+                            continue;
                         }
                         let navigated = if right_click {
                             show_row_menu(
@@ -2659,6 +2740,7 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
             window,
             agent: None,
             team: None,
+            workers: Vec::new(),
         })
         .collect();
     cards.sort_by(|a, b| {
@@ -2677,25 +2759,56 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
                 &b.window.id,
             ))
     });
+    let mut direction = None;
     for row in rows {
+        if let Row::TeamWorker(agent, worker) = row {
+            if worker.direction
+                && let Some(index) = direction
+            {
+                let card: &mut FocusCard = &mut cards[index];
+                card.workers.push((agent.clone(), worker.clone()));
+            }
+            continue;
+        }
         let (agent, team) = match row {
             Row::Team(agent, summary) => (agent, Some(summary)),
             Row::Agent(agent) => (agent, None),
             _ => continue,
         };
+        direction = None;
         if agent.exited {
             continue;
         }
-        if let Some(card) = cards
-            .iter_mut()
-            .find(|card| card.window.id == agent.target.window_id)
-            && (card.agent.is_none() || (team.is_some() && card.team.is_none()))
+        if let Some(index) = cards
+            .iter()
+            .position(|card| card.window.id == agent.target.window_id)
         {
-            card.agent = Some(agent.clone());
-            card.team = team.cloned();
+            let card = &mut cards[index];
+            if card.agent.is_none() || (team.is_some() && card.team.is_none()) {
+                card.agent = Some(agent.clone());
+                card.team = team.cloned();
+            }
+            if team.is_some_and(TeamSummary::direction) {
+                direction = Some(index);
+            }
         }
     }
     cards
+}
+
+fn pinned_sidebar_entries(cards: &[PinnedCard], filter: AgentStateFilter) -> Vec<PinnedCard> {
+    let mut entries = Vec::new();
+    for card in cards {
+        entries.push(card.clone());
+        if let PinnedCard::Agent(card) = card {
+            entries.extend(card.workers.iter().filter_map(|(agent, worker)| {
+                filter
+                    .is_visible(agent.display_state)
+                    .then(|| PinnedCard::DirectionMember(agent.clone(), worker.clone()))
+            }));
+        }
+    }
+    entries
 }
 
 fn visible_focus_cards(content_height: usize, notice: Option<&str>, count: usize) -> usize {
@@ -2717,7 +2830,11 @@ fn render_focus_card_with_palette(
     width: u16,
     palette: SidebarPalette,
 ) -> [Line<'static>; 2] {
-    let title = if let Some(agent) = &card.agent {
+    let title = if let (Some(agent), Some(team)) = (&card.agent, &card.team)
+        && team.direction()
+    {
+        direction_title_line(agent, team, selected, width, palette).0
+    } else if let Some(agent) = &card.agent {
         let mut agent = agent.clone();
         if card.window.fixed_rank.is_some() {
             agent.thread_name = Some(card.window.session_name.clone());
@@ -2785,6 +2902,20 @@ fn render_pinned_card_with_palette(
 ) -> [Line<'static>; 2] {
     match card {
         PinnedCard::Agent(card) => render_focus_card_with_palette(card, selected, width, palette),
+        PinnedCard::DirectionMember(agent, worker) => [
+            render_row_with_palette(
+                &Row::TeamWorker(agent.clone(), worker.clone()),
+                selected,
+                width,
+                palette,
+            ),
+            render_row_with_palette(
+                &Row::TeamWorkerSub(agent.clone(), worker.clone()),
+                selected,
+                width,
+                palette,
+            ),
+        ],
         PinnedCard::Session(session, _) => {
             let title =
                 render_row_with_palette(&Row::Session(session.clone()), selected, width, palette);
@@ -3009,30 +3140,18 @@ fn render_row_with_branches(
                 .map(String::as_str);
             context_line_with_palette(&session_context(session, branch), width, selected, palette)
         }
-        Row::Team(agent, summary) => {
-            let chevron = if summary.expanded { "▾" } else { "▸" };
-            let is_direction = summary.direction();
-            let direction_icon =
-                is_direction.then(|| format!("{chevron} {}", glyph(agent.display_state)));
-            let title_style = Style::default().fg(palette.foreground);
-            icon_title_line_with_palette(
-                direction_icon.as_deref().unwrap_or(chevron),
-                if is_direction {
-                    &agent.target.session_name
-                } else {
-                    agent_topic(agent)
-                },
-                width,
-                Style::default().fg(state_color_with_palette(agent.display_state, palette)),
-                if is_direction {
-                    title_style.add_modifier(Modifier::BOLD)
-                } else {
-                    title_style
-                },
-                selected,
-                palette,
-            )
+        Row::Team(agent, summary) if summary.direction() => {
+            direction_title_line(agent, summary, selected, width, palette).0
         }
+        Row::Team(agent, summary) => icon_title_line_with_palette(
+            if summary.expanded { "▾" } else { "▸" },
+            agent_topic(agent),
+            width,
+            Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+            Style::default().fg(palette.foreground),
+            selected,
+            palette,
+        ),
         Row::TeamSub(agent, sort, summary) => {
             let mut text = if summary.direction() {
                 format!(
@@ -3771,6 +3890,55 @@ fn render_close_with_palette(
     ])
 }
 
+fn direction_title_line(
+    agent: &AgentSnapshot,
+    team: &TeamSummary,
+    selected: bool,
+    width: u16,
+    palette: SidebarPalette,
+) -> (Line<'static>, Option<u16>) {
+    let disclosure = team.workers > 0 && width >= 5;
+    let mut line = icon_title_line_with_palette(
+        glyph(agent.display_state),
+        &agent.target.session_name,
+        width - 2 * u16::from(disclosure),
+        Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+        Style::default()
+            .fg(palette.foreground)
+            .add_modifier(Modifier::BOLD),
+        selected,
+        palette,
+    );
+    let column = disclosure.then(|| {
+        let padding = line.spans.pop().expect("title line includes padding");
+        let column = (line.width() + 1) as u16;
+        let arrow = if team.expanded { " ▾" } else { " ▸" };
+        line.spans
+            .push(Span::styled(arrow, padding.style.fg(palette.muted)));
+        line.spans.push(padding);
+        column
+    });
+    (line, column)
+}
+
+fn team_arrow_hit(agent: &AgentSnapshot, team: &TeamSummary, column: u16, width: u16) -> bool {
+    if team.direction() {
+        direction_title_line(agent, team, false, width, SidebarPalette::default())
+            .1
+            .is_some_and(|arrow| column == arrow || column + 1 == arrow)
+    } else {
+        column <= 2
+    }
+}
+
+fn set_team_expanded(expanded: &mut HashSet<String>, key: &str, open: bool) {
+    if open {
+        expanded.insert(key.to_owned());
+    } else {
+        expanded.remove(key);
+    }
+}
+
 fn action_regions(
     area: Rect,
     view: SidebarView,
@@ -3778,7 +3946,7 @@ fn action_regions(
     is_popup: bool,
     counts: [usize; 4],
     focus_cards: &[PinnedCard],
-    total_focus: usize,
+    (shown_focus, total_focus): (usize, usize),
 ) -> Vec<(Rect, Action)> {
     let mut actions = vec![];
     if area.height > 0 {
@@ -3804,7 +3972,7 @@ fn action_regions(
             view,
             agent_sort,
             total_focus,
-            focus_cards.len(),
+            shown_focus,
             counts,
             AgentStateFilter::default(),
             None,
@@ -3812,16 +3980,24 @@ fn action_regions(
         )
         .regions(area),
     );
-    for (index, card) in focus_cards.iter().enumerate() {
-        let y = 1 + 2 * index as u16;
-        if y < area.height {
-            actions.push((
-                Rect::new(0, y, area.width, 2.min(area.height - y)),
-                card.action(),
-            ));
-        }
-    }
+    actions.extend(pinned_action_regions(area, focus_cards));
     actions
+}
+
+fn pinned_action_regions(area: Rect, cards: &[PinnedCard]) -> Vec<(Rect, Action)> {
+    cards
+        .iter()
+        .enumerate()
+        .filter_map(|(index, card)| {
+            let y = 1 + 2 * index as u16;
+            (y < area.height).then(|| {
+                (
+                    Rect::new(0, y, area.width, 2.min(area.height - y)),
+                    card.action(),
+                )
+            })
+        })
+        .collect()
 }
 
 fn show_help() -> Result<bool, Box<dyn std::error::Error>> {
@@ -4411,6 +4587,9 @@ fn activate_pinned(card: &PinnedCard) -> Result<bool, Box<dyn std::error::Error>
     match card {
         PinnedCard::Agent(card) => activate_focus(card),
         PinnedCard::Session(session, _) => activate(&[Row::Session(session.clone())], 0),
+        PinnedCard::DirectionMember(agent, worker) => {
+            activate(&[Row::TeamWorker(agent.clone(), worker.clone())], 0)
+        }
     }
 }
 
@@ -4462,7 +4641,7 @@ fn show_pinned_menu(
             continue;
         }
         let PinnedCard::Agent(card) = pinned else {
-            unreachable!()
+            continue;
         };
         let pane = card
             .agent
@@ -4550,9 +4729,18 @@ fn show_pinned_menu(
 fn show_pinned_card_menu(
     card: &PinnedCard,
     anchor: Option<(u16, u16)>,
+    focused: &FocusWindows,
+    focused_sessions: &FocusSessions,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match card {
         PinnedCard::Agent(card) => show_focus_menu(card, anchor),
+        PinnedCard::DirectionMember(agent, worker) => show_row_menu(
+            &[Row::TeamWorker(agent.clone(), worker.clone())],
+            0,
+            anchor,
+            focused,
+            focused_sessions,
+        ),
         PinnedCard::Session(session, fixed) if safe_target(&session.session_id, '$') => show_menu(
             crate::ui_language::text("Pinned session", "置顶会话"),
             anchor,
@@ -5362,19 +5550,35 @@ mod tests {
                     blocked: 0,
                     done: 0,
                 };
-                let direction = Row::Team(expert.clone(), summary);
+                expert.target.session_name = "资源机与远端 Agent".into();
+                let direction = Row::Team(expert.clone(), summary.clone());
                 let ordinary = Row::Agent(expert.clone());
                 for selected in [false, true] {
-                    let direction = render_row_with_palette(&direction, selected, 16, palette);
-                    let ordinary = render_row_with_palette(&ordinary, selected, 16, palette);
-                    assert_eq!(
-                        direction.spans[0].content,
-                        format!(" {chevron}{}", ordinary.spans[0].content)
-                    );
-                    assert_eq!(direction.spans[0].style.fg, ordinary.spans[0].style.fg);
+                    for width in [16, 40] {
+                        let direction =
+                            render_row_with_palette(&direction, selected, width, palette);
+                        let ordinary = render_row_with_palette(&ordinary, selected, width, palette);
+                        assert_eq!(direction.spans[0], ordinary.spans[0]);
+                        assert_eq!(direction.width(), usize::from(width));
+                        assert_eq!(direction.spans[2].content, format!(" {chevron}"));
+                        let column =
+                            (direction.spans[0].width() + direction.spans[1].width() + 1) as u16;
+                        assert!(team_arrow_hit(&expert, &summary, column, width));
+                        assert!(!team_arrow_hit(&expert, &summary, 1, width));
+                    }
                 }
             }
         }
+        let empty = TeamSummary {
+            key: "direction:$1".into(),
+            expanded: false,
+            workers: 0,
+            blocked: 0,
+            done: 0,
+        };
+        let (title, arrow) = direction_title_line(&expert, &empty, false, 40, palette);
+        assert!(arrow.is_none());
+        assert!(!title.to_string().contains(['▸', '▾']));
     }
 
     #[test]
@@ -5579,7 +5783,7 @@ mod tests {
             false,
             [0; 4],
             &cards,
-            cards.len(),
+            (cards.len(), cards.len()),
         );
         let viewport = SidebarViewport::new(16, None, cards.len());
         let mut list = NavigationList::<Action>::default();
@@ -5645,7 +5849,7 @@ mod tests {
                     false,
                     [1, 2, 3, 4],
                     &[],
-                    2,
+                    (0, 2),
                 );
                 let mut list = NavigationList::<Action>::default();
                 list.replace_rows(vec![]);
@@ -5888,7 +6092,7 @@ mod tests {
                 false,
                 [1, 2, 3, 4],
                 &[],
-                0,
+                (0, 0),
             );
             assert!(
                 actions
@@ -6288,7 +6492,7 @@ mod tests {
             true,
             [0; 4],
             &[],
-            0,
+            (0, 0),
         );
         assert_eq!(list.hit(0, 0, &actions), Some(Hit::Action(Action::View)));
         assert_eq!(list.hit(20, 1, &actions), None);

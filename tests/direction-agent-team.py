@@ -15,6 +15,7 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 import uuid
 
 from daemon_fixture import running_daemon
@@ -525,13 +526,23 @@ def main():
                             os.read(master, 65536)
                         return tmux('capture-pane', '-p', *flags, '-t', sidebar).splitlines()
 
-                    def disclosure_row():
-                        return next((i + 1 for i, line in enumerate(screen())
-                                     if '▸' in line and 'report-notices' in line), None)
+                    def click_direction_arrow(arrow, title='report-notices', copy=0):
+                        def matches():
+                            return [(i + 1, line) for i, line in enumerate(screen())
+                                    if title in line and arrow in line]
+                        found = wait(lambda: matches() if len(matches()) > copy else None,
+                                     'direction disclosure did not render', diagnostic=screen)
+                        row, line = found[copy]
+                        assert line.index(title) < line.index(arrow), line
+                        assert line.startswith((' ● ', ' ○ ', '▏● ', '▏○ ', ' · ')), line
+                        offset = sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+                                     for ch in line[:line.index(arrow)])
+                        column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + offset + 1
+                        os.write(master, f'\x1b[<0;{column};{row}M'.encode())
+                        time.sleep(.05)
+                        os.write(master, f'\x1b[<0;{column};{row}m'.encode())
 
-                    row = wait(disclosure_row, 'direction disclosure row did not render', diagnostic=screen)
-                    column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + 2
-                    os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
+                    click_direction_arrow('▸')
                     wait(lambda: any('└' in line and 'Report status' in line for line in screen()),
                          'expanded direction worker did not render', diagnostic=screen)
 
@@ -574,11 +585,7 @@ def main():
                         return next((line for line in screen() if '└' in line and 'Report status' in line), '')
 
                     def collapse_direction():
-                        row = wait(lambda: next((i + 1 for i, line in enumerate(screen())
-                                                 if '▾' in line and 'report-notices' in line), None),
-                                   'active direction did not open', diagnostic=screen)
-                        column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + 2
-                        os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
+                        click_direction_arrow('▾')
                         wait(lambda: not worker_line(), 'direction did not collapse', diagnostic=screen)
 
                     wait(lambda: worker_line().startswith('▏'), 'startup did not reveal foreground worker',
@@ -601,6 +608,44 @@ def main():
                     wait(lambda: worker_line().startswith('▏'), 'returning to the window did not reopen the group',
                          diagnostic=screen)
                 print('PASS native Sidebar reveals the foreground subagent on open, pane focus, and window return')
+
+                # Open a fresh Sidebar with a pinned direction and its
+                # independently collapsed copy in the main list.
+                tmux('set-option', '-w', '-t', lead_window, '@agent_focus', '1')
+                window = tmux('new-window', '-dPF', '#{window_id}', '-t', 'unmanaged:', '-n',
+                               'pinned-check', 'exec sleep 120')
+                tmux('select-window', '-t', window)
+                with attached_client('unmanaged', 50, 160) as master:
+                    wait(lambda: tmux('display-message', '-pt', window, '#{window_width}') == '160',
+                         'pinned Sidebar window did not resize')
+                    opened = run([core, 'sidebar-control', 'toggle', window])
+                    assert opened.returncode == 0, opened.stderr
+                    sidebar = wait(lambda: tmux('list-panes', '-t', window, '-f',
+                                                '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
+                                   'pinned test Sidebar missing')
+                    wait(lambda: sum('report-notices' in line and '▸' in line for line in screen()) == 2,
+                         'pinned and ordinary groups did not start collapsed', diagnostic=screen)
+                    click_direction_arrow('▸')
+                    def pinned_worker():
+                        lines = screen()
+                        if not (len(lines) > 3 and 'report-notices' in lines[1] and '▾' in lines[1]):
+                            return None
+                        assert sum('Report status' in line and '└' in line for line in lines) <= 1, lines
+                        return lines[3] if 'Report status' in lines[3] and '└' in lines[3] else None
+
+                    wait(pinned_worker, 'expanded pinned direction did not show its child', diagnostic=screen)
+                    click_direction_arrow('▾')
+                    wait(lambda: not any('Report status' in line and '└' in line for line in screen()),
+                         'pinned child did not collapse', diagnostic=screen)
+                    tmux('select-pane', '-t', sidebar)
+                    os.write(master, b'\x1b[H\x1b[C')
+                    wait(pinned_worker, 'Home and Right did not expand the pinned direction', diagnostic=screen)
+                    os.write(master, b'\x1b[B\r')
+                    wait(lambda: tmux('display-message', '-pt', 'report-notices:', '#{pane_id}') == notice_pane
+                         and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
+                         'pinned child did not open the target pane')
+                print('PASS native Sidebar pinned directions expand independently and open the correct subagent')
+
         finally:
             run(['tmux', '-S', socket, 'kill-server'])
 
