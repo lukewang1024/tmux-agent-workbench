@@ -204,6 +204,8 @@ button:disabled { opacity: .51; cursor: default; }
 .direction-switch > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .direction-switch .glyph { flex: none; width: 13px; height: 13px; }
 .message-navigation { display: flex; flex: none; }
+.chat-queue-trigger { flex: none; gap: 3px; font-variant-numeric: tabular-nums; }
+.chat-queue-trigger[data-queued] { color: var(--accent); }
 .preview-toggle { flex: none; }
 .preview-toggle[aria-expanded="true"] { color: var(--accent); }
 #previous-message .glyph { transform: rotate(180deg); }
@@ -504,6 +506,12 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .workspace-form label, .pane-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 650; }
 .workspace-form :is(.picker-button, input, textarea), .pane-form input { width: 100%; min-width: 0; min-height: 37px; padding: 5px 7px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
 .sheet-note { color: var(--muted); font-size: 12px; }
+.chat-queue-items { margin: 6px 0 0; padding-inline-start: 23px; }
+.chat-queue-items > li { padding: 7px 3px; }
+.chat-queue-items > li + li { border-block-start: 1px solid var(--line); }
+.chat-queue-items > li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+.chat-queue-item > * + * { margin-block-start: 4px; }
+.chat-queue-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .glyph {
   display: block;
   width: 22px;

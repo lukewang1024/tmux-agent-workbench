@@ -39,6 +39,7 @@
     <symbol id="icon-down" viewBox="0 0 24 24"><path d="m5.5 9.5 6.5 6.5 6.5-6.5"/></symbol>
     <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="icon-more" viewBox="0 0 24 24"><path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="2.6"/></symbol>
+    <symbol id="icon-queue" viewBox="0 0 24 24"><path d="M4 6h16M4 12h12M4 18h8"/></symbol>
     <symbol id="icon-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 6-3 7-3 9h18c0-2-3-3-3-9m-8 12a2 2 0 0 0 4 0"/></symbol>
     <symbol id="icon-megaphone" viewBox="0 0 24 24"><path d="M3 10v4a2 2 0 0 0 2 2h2l2 4h3l-2-4 9 3V5l-9 3H5a2 2 0 0 0-2 2Zm7-2v8m12-6v4"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
@@ -133,6 +134,10 @@
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
             </div>
+            <button class="row-action chat-queue-trigger" id="chat-queue" type="button" aria-label="{{chatQueue}}" data-tooltip="{{chatQueue}}"
+                    aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
+            </button>
             <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" data-tooltip="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-more"></use></svg>
             </button>

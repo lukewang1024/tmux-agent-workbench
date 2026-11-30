@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { History, hasThread, sameProcess } from './history.mjs';
+import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, secret, workbenchState } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
@@ -108,6 +109,7 @@ export class LocalNode {
   recentModels = null;
   agentProcesses = new WeakMap();
   promptReceipts = new Map();
+  queueReads = new Map();
   commandLists = new Map();
   subdirectionSupport = null;
   refreshingUsage = null;
@@ -302,7 +304,7 @@ export class LocalNode {
       agents, sessions, terminals,
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
-      imagePrompts: true, agentSessionCreation: true, chatSpeed: true,
+      imagePrompts: true, agentSessionCreation: true, chatSpeed: true, chatQueue: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
     };
     if (sidebar) {
@@ -539,14 +541,27 @@ export class LocalNode {
     }
   }
 
-  async chatAgent(agentId, thread, paneKey) {
-    const entry = (await this.catalog(true)).agents.find((item) => item.id === agentId && item.chat);
+  async chatAgent(agentId, thread, paneKey, fresh = true) {
+    const entry = (await this.catalog(fresh)).agents.find((item) => item.id === agentId && item.chat);
     if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     const process = this.agentProcesses.get(entry);
     if (process && !await sameProcess(process)) throw new Failure(409, 'The Agent is no longer running.');
     return entry;
+  }
+
+  async chatQueue({ agent, thread, pane }) {
+    const entry = await this.chatAgent(agent, thread, pane, false);
+    if (!hasThread(thread) || entry.thread !== thread) {
+      throw new Failure(409, 'The active thread changed. Reopen the agent.');
+    }
+    let task = this.queueReads.get(thread);
+    if (!task) {
+      task = readCodexQueue(codexQueueSocket(this.env), thread).finally(() => this.queueReads.delete(thread));
+      this.queueReads.set(thread, task);
+    }
+    return { thread, items: await task };
   }
 
   async sendPrompt(agentId, thread, text, paneKey, requestId, settings, encodedImages) {
@@ -1079,6 +1094,7 @@ export class LocalNode {
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
+      case 'chat-queue': return this.chatQueue(args);
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);
       case 'file-preview': return this.previewFile(args);

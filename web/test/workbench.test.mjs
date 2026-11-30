@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
 import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
@@ -600,6 +601,57 @@ test('interrupt sends Escape only for the expected live turn when the rollout ca
   turn = undefined;
   assert.deepEqual(await node.interrupt(request), {});
   assert.deepEqual(sent, Array(2).fill(['send-keys', '-t', '%7', 'Escape']));
+});
+
+test('chat queue reads the exact live thread in order and drops consumed entries', async (t) => {
+  const path = join(await scratch(t), 'queue.sock');
+  const server = createServer();
+  const sockets = new WebSocketServer({ server });
+  const node = new LocalNode({});
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc08';
+  const pane = '1.2.7.4';
+  node.env.WORKBENCH_WEB_CODEX_SOCKET = path;
+  node.catalog = async () => ({ agents: [{ id: 'owner', thread, pane: { key: pane }, chat: true }] });
+  const methods = [];
+  let data = [
+    { id: 'one', input: [{ type: 'text', text: 'First question' }] },
+    { id: 'two', input: [{ type: 'text', text: 'Second question' }, { type: 'localImage', path: '/private/image' }] },
+  ];
+  sockets.on('connection', (socket) => socket.on('message', (frame) => {
+    const request = JSON.parse(frame);
+    methods.push(request.method);
+    if (request.method === 'initialize') {
+      assert.equal(request.params.capabilities.experimentalApi, true);
+      socket.send(JSON.stringify({ id: request.id, result: {} }));
+    }
+    if (request.method === 'thread/queue/list') {
+      assert.equal(request.params.threadId, thread);
+      const start = request.params.cursor ? 1 : 0;
+      socket.send(JSON.stringify({ id: request.id,
+        result: { data: data.slice(start, start + 1), nextCursor: data.length > start + 1 ? 'more' : null } }));
+    }
+  }));
+  await new Promise((resolve) => server.listen(path, resolve));
+  try {
+    const request = { agent: 'owner', pane, thread };
+    await assert.rejects(node.chatQueue({ ...request, pane: '1.2.7.5' }), { status: 409 });
+    await assert.rejects(node.chatQueue({ ...request, thread: 'another-thread' }), { status: 409 });
+    assert.deepEqual(methods, []);
+    assert.deepEqual(await node.chatQueue(request), { thread, items: [
+      { id: 'one', text: 'First question', attachments: 0 },
+      { id: 'two', text: 'Second question', attachments: 1 },
+    ] });
+    assert.deepEqual(methods, ['initialize', 'initialized', 'thread/queue/list', 'thread/queue/list']);
+    data = [];
+    assert.deepEqual(await node.chatQueue(request), { thread, items: [] });
+    node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
+    await assert.rejects(node.chatQueue(request), { status: 503 });
+  } finally {
+    node.close();
+    for (const client of sockets.clients) client.terminate();
+    await new Promise((resolve) => sockets.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('Codex history keeps tool output on demand and resolves only matching exec records', async (t) => {

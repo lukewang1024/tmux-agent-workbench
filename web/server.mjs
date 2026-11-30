@@ -9,7 +9,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol } from './connector.mjs';
-import { stripGoalContext, workbenchHistoryMessages } from './history.mjs';
+import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
@@ -19,7 +19,7 @@ import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['action-menu.js', 'agent-list-item.js', 'appearance.js', 'browser-sign-in.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['action-menu.js', 'agent-list-item.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
@@ -357,6 +357,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
       return json(res, { ...page, messages: workbenchHistoryMessages(messages) });
+    }
+    if (path === '/api/chat-queue' && method === 'GET') {
+      const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
+      if (!agent || !hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid queue target.');
+      const queue = await node(request.searchParams.get('node') || 'local').request('chat-queue', { agent, thread, pane });
+      if (queue.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
+      const items = workbenchHistoryMessages(queue.items.map((item) => ({
+        ...item, role: 'user', text: stripGoalContext(item.text),
+      })));
+      return json(res, { thread, items });
     }
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));

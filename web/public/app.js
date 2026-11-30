@@ -1,6 +1,7 @@
 import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
-import { historyQuote, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
+import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
+import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
@@ -97,6 +98,16 @@ const hiddenStates = new Set();
 const expandedTeams = new Set();
 const expandedSessions = new Set();
 const chatState = new ChatState(() => localStorage);
+const queueTrigger = byId('chat-queue');
+const chatQueue = mountChatQueue(queueTrigger, {
+  t,
+  read: (target) => api(pathWith('/api/chat-queue', target)),
+  show: (panel) => showSheet(t('chatQueue'), [panel], {
+    anchor: mobile.matches ? null : queueTrigger, trigger: queueTrigger, drawer: mobile.matches,
+  }),
+  close: () => { if (mainSheet.isOpen) closeSheet(); },
+  renderItem: renderQueuedMessage,
+});
 const speedRequests = new Set();
 const chatSpeed = byId('chat-speed');
 const syncSpeedControl = bindChatSpeed(chatSpeed, changeChatSpeed);
@@ -1863,6 +1874,9 @@ function updateLinkHistory(visible) {
 function paintMessageSelection() {
   const count = transcript?.selected?.size || 0;
   const selecting = Boolean(transcript?.selected);
+  const canReadQueue = route === 'agents' && supportsChat() && active?.thread && active.pane?.key
+    && (opened || !mobile.matches) && !selecting && machines.find(({ id }) => id === active.node)?.chatQueue;
+  chatQueue.setTarget(canReadQueue ? chatTarget() : null);
   byId('chat-menu').hidden = selecting || route !== 'agents' || !supportsChat() || !active.pane;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || transcript?.key !== conversationKey() || !transcript.rows.size;
@@ -1889,6 +1903,28 @@ function quoteBlock(quote) {
   const excerpt = quote.excerpt === quotedImage ? t('quotedImage') : quote.excerpt;
   block.append(make('span', 'chat-quote-label', quoteLabel(quote)), make('span', 'chat-quote-excerpt', excerpt));
   return block;
+}
+
+function renderQueuedMessage(row) {
+  const item = make('div', 'chat-queue-item');
+  const machine = machines.find(({ id }) => id === active?.node);
+  const metadata = workbenchMessage(row, active?.direction, machine?.agents || [],
+    t('directionReportAuthor'), t('directionExpert'));
+  let text = row.text;
+  const reply = metadata ? null : parseQuotedPrompt(text);
+  if (metadata?.kind === 'status') {
+    item.append(make('b', 'sheet-note', t('directionStatus')));
+    text = metadata.members.map(({ author, state }) => author + ' · ' + directionStateName(state)).join('\n');
+  } else if (metadata) {
+    const label = t(metadata.kind === 'assignment' ? 'directionAssignmentFrom' : 'directionReportFrom');
+    item.append(make('b', 'sheet-note', label + ' ' + metadata.author));
+  } else if (reply) {
+    item.append(quoteBlock(reply.quote));
+    text = reply.text;
+  }
+  if (text) item.append(make('p', 'chat-queue-text', text));
+  if (row.attachments > 0) item.append(make('p', 'sheet-note', t('chatQueueAttachments', { count: row.attachments })));
+  return item;
 }
 
 function paintDraftQuote(key) {
@@ -2204,6 +2240,7 @@ async function send(text = chatInput.value, retry = null) {
       if (transcript?.key === entry.key) reconcileDeliveries(entry.key, transcript.rows.values());
       paintOutgoing();
       loadHistory();
+      chatQueue.refresh(true);
     }
   } catch (error) {
     if (!chatState.failed(entry, error.message)) return;
@@ -2571,6 +2608,7 @@ function signedOut() {
   expandedSessions.clear();
   launching = null;
   chatState.clear();
+  chatQueue.setTarget(null);
   chatStatusRead = null;
   suggestionCache.clear();
   stopRequests.clear();
@@ -2928,5 +2966,6 @@ setInterval(() => {
   if (signedIn && route === 'agents' && supportsChat() && (opened || !mobile.matches)) {
     loadHistory();
     refreshChatStatus();
+    if (!disconnected && !reauthRequired) chatQueue.refresh();
   }
 }, 3000);
