@@ -16,7 +16,7 @@ import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBE
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
-import { mountProfile } from './profile-dialog.js?v=WORKBENCH_CACHE_VERSION';
+import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
@@ -36,7 +36,7 @@ const app = byId('app');
 const hideTooltip = mountTooltips();
 const overlay = byId('overlay');
 const pickerDialog = byId('picker-dialog');
-const profileDialog = byId('profile-dialog');
+const settingsDialog = byId('settings-dialog');
 const searchDialog = byId('workspace-search');
 const mainSheet = mountSheet(overlay);
 const pickerSheet = mountSheet(pickerDialog);
@@ -141,18 +141,22 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   canOpen: () => signedIn && !disconnected && !reauthRequired,
   beforeOpen() {
     closeTransientPanels();
-    profile.close();
+    appSettings.close();
   },
   openRecord: openSearchResult,
   mark: ({ kind, route }) => agentTag(kind, route === 'sessions' ? 'sessions' : 'agents'),
 });
-const profile = mountProfile(profileDialog, byId('profile-trigger'), {
-  t, canOpen: () => signedIn && !disconnected && !reauthRequired,
+const appSettings = mountSettings(settingsDialog, byId('settings-trigger'), {
+  canOpen: () => signedIn && !disconnected && !reauthRequired,
   beforeOpen() {
     closeTransientPanels();
     workspaceSearch.close();
   },
-  loadUsage, loadKeys, configureSettings,
+  onOpen() {
+    configureSettings();
+    loadUsage();
+    if (!byId('settings-account').hidden) loadKeys();
+  },
 });
 const composerImages = mountComposerImages(byId('attach-image'), byId('image-picker'), chatInput, byId('draft-images'), {
   t, context: imageContext, getImages: (key) => chatState.draftImages(key),
@@ -167,9 +171,9 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
   canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen
-    && !workspaceSearch.isOpen && !profile.isOpen,
+    && !workspaceSearch.isOpen && !appSettings.isOpen,
   isComposing: () => composingPrompt,
-  dialogs: [overlay, pickerDialog, profileDialog, searchDialog],
+  dialogs: [overlay, pickerDialog, settingsDialog, searchDialog],
 });
 
 function t(key, values = {}) {
@@ -221,7 +225,7 @@ function connectionFailed() {
 }
 
 function placeConnectionOverlay() {
-  const layer = pickerDialog.open ? pickerDialog : overlay.open ? overlay : profileDialog.open ? profileDialog : document.body;
+  const layer = pickerDialog.open ? pickerDialog : overlay.open ? overlay : settingsDialog.open ? settingsDialog : document.body;
   if (connectionOverlay.parentElement !== layer) layer.append(connectionOverlay);
 }
 
@@ -248,9 +252,7 @@ function connectionChanged(session) {
   setDisconnected(!session);
   if (!session) return;
   const direct = session.loopback === true;
-  byId('profile-passkeys').hidden = direct;
-  byId('signout').hidden = direct;
-  if (direct && profile.isOpen && profile.page === 'keys') profile.close();
+  byId('settings-account').hidden = direct;
   if (!checkedSession) {
     checkedSession = true;
     if (session.authenticated) signedOn();
@@ -1688,6 +1690,7 @@ function readableMessages(rows) {
   return rows.map((row) => {
     const workbench = transcript?.workbench.get(row.id);
     if (workbench?.kind === 'report') return [workbench.author, row.text].filter(Boolean).join('\n');
+    if (workbench?.kind === 'assignment') return [t('directionAssignmentFrom') + ' ' + workbench.author, row.text].join('\n');
     if (workbench?.kind === 'status') {
       return [t('directionStatus'), ...workbench.members.map(({ author, state }) =>
         author + ' · ' + directionStateName(state))].join('\n');
@@ -1812,14 +1815,26 @@ function messageContent(text, human, images = [], preview) {
 
 function directionStatusList(members, machine) {
   const list = make('ul', 'direction-status-list');
-  for (const { author, state } of members) {
+  const chats = directionChats();
+  for (const { author, state, pane } of members) {
     const item = make('li');
+    const match = chats?.members.find((entry) =>
+      entry.chat && entry.pane.key !== chats.pane && entry.pane.pane === pane && entry.title === author);
+    const content = match ? button('', 'direction-status-member', (event) => {
+      if (transcript?.selected) return;
+      event.stopPropagation();
+      const latest = directionChats();
+      const target = latest?.members.find((entry) => entry.chat && entry.pane.key === match.pane.key);
+      if (!target) { toast(t('directionChatUnavailable')); return; }
+      openDirectionMember(latest.machine, target);
+    }) : make('span', 'direction-status-member');
     const label = directionStateName(state);
-    item.dataset.tooltip = label;
+    content.dataset.tooltip = label;
     const dot = make('span', 'state-dot');
     dot.setAttribute('aria-hidden', 'true');
     dot.style.setProperty('--state-color', stateToken(state, machine));
-    item.append(dot, make('span', 'status-author', author), make('span', 'sr-only', label));
+    content.append(dot, make('span', 'status-author', author), make('span', 'sr-only', label));
+    item.append(content);
     list.append(item);
   }
   return list;
@@ -1925,9 +1940,10 @@ function renderHistory(target, added, older) {
   const machine = machines.find(({ id }) => id === active.node);
   const roster = machine?.agents || [];
   const reportAuthor = t('directionReportAuthor');
+  const assignmentAuthor = t('directionExpert');
   const rows = added.map((row) => {
     const human = row.role === 'user';
-    const workbench = workbenchMessage(row, active.direction, roster, reportAuthor);
+    const workbench = workbenchMessage(row, active.direction, roster, reportAuthor, assignmentAuthor);
     const element = make('article', human ? 'message human' : 'message');
     if (workbench) {
       element.classList.add('workbench-' + workbench.kind);
@@ -1963,12 +1979,14 @@ function renderHistory(target, added, older) {
       }
       followChatLink(event);
     });
-    if (workbench?.kind === 'report') {
-      element.setAttribute('aria-label', t('directionReport'));
+    if (workbench?.kind === 'report' || workbench?.kind === 'assignment') {
+      const assignment = workbench.kind === 'assignment';
+      element.setAttribute('aria-label', t(assignment ? 'directionAssignment' : 'directionReport'));
       const meta = make('div', 'message-meta');
       const source = make('span', 'report-source');
-      source.append(t('directionReportFrom') + ' ', make('strong', 'report-author', workbench.author));
-      meta.append(pick, glyph('megaphone'), source);
+      source.append(t(assignment ? 'directionAssignmentFrom' : 'directionReportFrom') + ' ',
+        make('strong', 'report-author', workbench.author));
+      meta.append(pick, glyph(assignment ? 'select' : 'megaphone'), source);
       element.append(meta, messageContent(row.text || '', false));
     } else if (workbench?.kind === 'status') {
       element.setAttribute('aria-label', t('directionStatus'));
@@ -2316,7 +2334,7 @@ async function loadKeys() {
   try {
     const keys = await api('/api/passkeys');
     byId('key-list').replaceChildren(...keys.map((key) => {
-      const row = make('div', 'profile-row');
+      const row = make('div', 'settings-row');
       const icon = make('span', 'row-glyph');
       icon.append(glyph('key'));
       const copy = make('span', 'row-copy');
@@ -2338,7 +2356,7 @@ async function inviteDevice(event) {
   trigger.disabled = true;
   try {
     const { url, expiresInMinutes } = await api('/api/passkeys/invitations', 'POST');
-    if (!signedIn || !profile.isOpen || profile.page !== 'keys') return;
+    if (!signedIn || !appSettings.isOpen || byId('settings-account').hidden) return;
     const panel = make('div', 'pane-form');
     const label = make('label', '', t('enrollmentLink'));
     const input = make('input');
@@ -2442,7 +2460,7 @@ function signedOut() {
   delete chatInput.dataset.thread;
   chatInput.value = '';
   closeSheet();
-  profile.close();
+  appSettings.close();
   paint();
   save('replaceState');
 }
@@ -2517,7 +2535,7 @@ byId('exit-selection').addEventListener('click', () => {
 byId('copy-selection').addEventListener('click', () => copyMessages(selectedMessages()));
 byId('share-selection').addEventListener('click', shareMessages);
 function handleChatEscape(event) {
-  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || profile.isOpen
+  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen
       || (!transcript?.selected && !linkPanel.isOpen)) return false;
   event.preventDefault();
   if (linkPanel.closeTabPicker()) return true;
@@ -2526,7 +2544,7 @@ function handleChatEscape(event) {
 }
 
 document.addEventListener('keydown', (event) => {
-  if (route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || profile.isOpen) return;
+  if (route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
   if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
   if (handleChatEscape(event)) return;
   if (transcript?.selected && !event.repeat && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c'
@@ -2679,7 +2697,7 @@ window.addEventListener('popstate', (event) => {
   launching = null;
   workspaceSearch.close();
   closeSheet();
-  profile.close();
+  appSettings.close();
   const saved = event.state;
   const sameChat = route === 'agents' && saved.route === route && saved.scope === scope
     && saved.opened === opened && saved.selected === activeKey;
@@ -2712,7 +2730,7 @@ workbenchAppearance.subscribe(({ themeChanged }) => {
   linkPanel.updateAppearance(themeChanged);
 });
 syncInstallTheme();
-for (const dialog of [overlay, pickerDialog, profileDialog]) {
+for (const dialog of [overlay, pickerDialog, settingsDialog]) {
   dialog.addEventListener('close', () => { if (disconnected) placeConnectionOverlay(); });
   dialog.addEventListener('cancel', (event) => { if (disconnected) event.preventDefault(); });
 }

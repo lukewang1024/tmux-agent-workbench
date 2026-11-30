@@ -264,7 +264,8 @@ test('Workbench messages resolve only unambiguous direction authors and cannot c
   assert.deepEqual(present(message('status', { members: [
     { pane: '%3', state: 'done' }, { pane: '%4', state: 'working' }, { title: 'Named author', state: 'idle' }, null,
   ] })), { kind: 'status', members: [
-    { author: 'Live author', state: 'done' }, { author: 'Subagent', state: 'working' }, { author: 'Named author', state: 'idle' },
+    { author: 'Live author', state: 'done', pane: '%3' }, { author: 'Subagent', state: 'working', pane: '%4' },
+    { author: 'Named author', state: 'idle' },
   ] });
   for (const text of ['', 'สวัสดี']) {
     const row = { role: 'user', text, workbench: { kind: 'report', pane: '%3' } };
@@ -296,6 +297,19 @@ test('direction status history suppresses repeated rosters across pages and keep
   assert.deepEqual(notices(), [[10, false], [20, false], [30, true], [50, true], [60, false], [70, false]]);
   add(status(80, [{ ...idle, title: 'Updated review' }, done]));
   assert.deepEqual(notices().at(-1), [80, false]);
+});
+
+test('expert assignments show the sender and Markdown body as Workbench records', () => {
+  const direction = 'fixture-direction';
+  const text = 'Review **the changes**.\n\n- Verify the UI';
+  const row = { id: 10, role: 'user', text: '[Workbench direction · Expert assignment · %3]\n' + text };
+  const [assignment, ordinary] = workbenchHistoryMessages([row, { ...row, text: 'Example:\n' + row.text }]);
+  assert.deepEqual(assignment, { id: 10, role: 'workbench', text, workbench: { kind: 'assignment', pane: '%3' } });
+  assert.equal(ordinary.role, 'user');
+  assert.deepEqual(workbenchMessage(assignment, direction, [{ direction, pane: { pane: '%3' }, title: 'Design' }],
+    'Subagent', 'Direction expert'), { kind: 'assignment', author: 'Design' });
+  assert.deepEqual(workbenchMessage(assignment, direction, [], 'Subagent', 'Direction expert'),
+    { kind: 'assignment', author: 'Direction expert' });
 });
 
 test('history folding tracks the last user request and last report per sender across pages', () => {

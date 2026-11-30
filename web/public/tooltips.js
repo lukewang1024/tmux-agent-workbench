@@ -12,6 +12,7 @@ function tooltipLabel(owner) {
 }
 
 export function mountTooltips() {
+  const hover = matchMedia('(hover: hover) and (pointer: fine)');
   const tooltip = document.createElement('div');
   tooltip.id = 'workbench-tooltip';
   tooltip.className = 'tooltip';
@@ -72,12 +73,12 @@ export function mountTooltips() {
   }
 
   document.addEventListener('pointerover', (event) => {
-    if (event.pointerType === 'touch') return;
+    if (!hover.matches || event.pointerType === 'touch') return;
     const target = find(event.target);
     if (target !== find(event.relatedTarget)) request(target, hoverDelay);
   });
   document.addEventListener('pointerout', (event) => {
-    if (!owner || event.pointerType === 'touch' || find(event.relatedTarget) === owner) return;
+    if (!hover.matches || !owner || event.pointerType === 'touch' || find(event.relatedTarget) === owner) return;
     clearTimeout(timer);
     timer = setTimeout(hide, 90);
   });
@@ -89,5 +90,6 @@ export function mountTooltips() {
   document.addEventListener('scroll', hide, true);
   document.addEventListener('keydown', (event) => { if (event.key === 'Escape') hide(); }, true);
   window.addEventListener('resize', hide);
+  hover.addEventListener('change', hide);
   return hide;
 }

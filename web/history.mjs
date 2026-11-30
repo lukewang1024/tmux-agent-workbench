@@ -114,6 +114,7 @@ export function stripGoalContext(text) {
 }
 
 const directionReportHeader = /^\[Workbench direction · Subagent report · (%\d+)\]\r?\n/;
+const directionAssignmentHeader = /^\[Workbench direction · Expert assignment · (%\d+)\]\r?\n/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
@@ -131,6 +132,12 @@ export function workbenchHistoryMessages(messages) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
+    const assignment = message.text.match(directionAssignmentHeader);
+    if (assignment) {
+      const text = message.text.slice(assignment[0].length);
+      if (!text.trim()) return message;
+      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', pane: assignment[1] } };
+    }
     const report = message.text.match(directionReportHeader);
     if (report) {
       const pane = report[1];

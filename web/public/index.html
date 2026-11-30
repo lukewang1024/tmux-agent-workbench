@@ -34,7 +34,6 @@
     <symbol id="icon-machines" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/></symbol>
     <symbol id="icon-sessions" viewBox="0 0 24 24"><path d="M3 8V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8Z"/><path d="M7 11h10m-10 4h6"/></symbol>
     <symbol id="icon-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="m7.5 9 3 3-3 3m6 0h3"/></symbol>
-    <symbol id="icon-mine" viewBox="0 0 24 24"><circle cx="12" cy="7.5" r="3.25"/><path d="M5 20v-1.5A4.5 4.5 0 0 1 9.5 14h5a4.5 4.5 0 0 1 4.5 4.5V20"/></symbol>
     <symbol id="icon-back" viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
     <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
     <symbol id="icon-down" viewBox="0 0 24 24"><path d="m5.5 9.5 6.5 6.5 6.5-6.5"/></symbol>
@@ -63,7 +62,7 @@
     <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M7 11H5v9h14v-9h-2"/></symbol>
     <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-4 1.5-3 4v3l-1.5 1.5-7-7L7 10h3l4-3Zm-6 11.5L4 20"/></symbol>
     <symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="10" r="4"/><path d="m11.2 12.6 6.3 6.4h2.5v-2.6l-1.6-1.6h-2v-2"/></symbol>
-    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--wash)"/><circle cx="15" cy="17" r="2.5" fill="var(--wash)"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="m10 3-.6 2.5-1.7 1-2.5-.7-2 3.4 1.8 1.8v2l-1.8 1.8 2 3.4 2.5-.7 1.7 1L10 21h4l.6-2.5 1.7-1 2.5.7 2-3.4L19 13v-2l1.8-1.8-2-3.4-2.5.7-1.7-1L14 3z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
     <symbol id="icon-logout" viewBox="0 0 24 24"><path d="M11 4H5v16h6m2-8h8m-4-4 4 4-4 4"/></symbol>
   </svg>
@@ -96,9 +95,9 @@
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>
         </button>
-        <button class="row-action profile-trigger" id="profile-trigger" type="button" aria-controls="profile-dialog"
-          aria-haspopup="dialog" aria-expanded="false" aria-label="{{profile}}" data-tooltip="{{profile}}">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-mine"></use></svg>
+        <button class="row-action settings-trigger" id="settings-trigger" type="button" aria-controls="settings-dialog"
+          aria-haspopup="dialog" aria-expanded="false" aria-label="{{settings}}" data-tooltip="{{settings}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg>
         </button>
       </div>
     </header>
@@ -279,42 +278,17 @@
         </div>
       </section>
     </div>
-    <dialog class="overlay" id="profile-dialog" aria-labelledby="profile-heading">
-      <section class="sheet profile-sheet" tabindex="-1">
-        <header class="sheet-head profile-header">
-          <button id="profile-back" type="button" aria-label="{{backToProfile}}" hidden></button>
-          <h2 id="profile-heading" tabindex="-1">{{profile}}</h2>
-          <button class="plain icon" id="profile-close" type="button" aria-label="{{close}}" autofocus>
+    <dialog class="overlay" id="settings-dialog" aria-labelledby="settings-heading">
+      <section class="sheet settings-sheet" tabindex="-1">
+        <header class="sheet-head settings-header">
+          <h2 id="settings-heading">{{settings}}</h2>
+          <button class="plain icon" id="settings-close" type="button" aria-label="{{close}}" autofocus>
             <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
           </button>
         </header>
-        <div class="profile-content scrollable">
-          <div class="profile-grid" data-profile-page="home">
-            <section class="usage" aria-labelledby="usage-heading">
-              <div class="usage-head"><h2 id="usage-heading">{{usage}}</h2><span class="usage-provider">Codex</span></div>
-              <div id="usage-windows"></div>
-              <div class="quota-toolbar">
-                <p class="quota-note" id="usage-note"></p>
-                <button class="plain" type="button" id="usage-refresh">{{refresh}}</button>
-              </div>
-            </section>
-            <div class="personal-links">
-              <button class="profile-row" type="button" id="profile-passkeys"><span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-key"></use></svg></span><span class="row-copy"><b>{{passkeys}}</b><small>{{manageDevices}}</small></span><span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span></button>
-              <button class="profile-row" type="button" id="profile-preferences"><span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg></span><span class="row-copy"><b>{{settings}}</b><small>{{installAndSignIn}}</small></span><span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span></button>
-            </div>
-          </div>
-          <div data-profile-page="keys" hidden>
-            <div id="key-list"></div>
-            <div class="passkey-actions">
-              <button class="primary" type="button" id="invite-device">{{setupAnotherDevice}}</button>
-              <button class="secondary" type="button" id="add-key">{{addPasskey}}</button>
-            </div>
-          </div>
-          <div data-profile-page="settings" hidden>
-            <div class="preference-row">
-              <span>{{openLinks}}</span>
-              <button class="picker-button" type="button" id="link-preference"></button>
-            </div>
+        <div class="settings-content scrollable">
+          <section class="settings-section" aria-labelledby="preferences-heading">
+            <h3 id="preferences-heading">{{preferences}}</h3>
             <div class="preference-row">
               <span>{{darkMode}}</span>
               <button class="picker-button" type="button" id="theme-preference"></button>
@@ -323,9 +297,40 @@
               <span>{{reduceMotion}}</span>
               <button class="picker-button" type="button" id="motion-preference"></button>
             </div>
-            <button class="profile-row" type="button" id="install"><span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg></span><span class="row-copy"><b>{{install}}</b><small>{{openFromHomeScreen}}</small></span><span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span></button>
-            <button class="profile-row" type="button" id="signout"><span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-logout"></use></svg></span><span class="row-copy"><b>{{signOut}}</b><small>{{endBrowserSession}}</small></span><span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span></button>
-          </div>
+            <div class="preference-row">
+              <span>{{openLinks}}</span>
+              <button class="picker-button" type="button" id="link-preference"></button>
+            </div>
+          </section>
+          <section class="settings-section" aria-labelledby="installation-heading">
+            <h3 id="installation-heading">{{installAndSignIn}}</h3>
+            <button class="settings-row" type="button" id="install">
+              <span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg></span>
+              <span class="row-copy"><b>{{install}}</b><small>{{openFromHomeScreen}}</small></span>
+              <span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span>
+            </button>
+            <div id="settings-account" hidden>
+              <h4>{{passkeys}}</h4>
+              <div id="key-list"></div>
+              <div class="passkey-actions">
+                <button class="secondary" type="button" id="invite-device">{{setupAnotherDevice}}</button>
+                <button class="secondary" type="button" id="add-key">{{addPasskey}}</button>
+              </div>
+              <button class="settings-row" type="button" id="signout">
+                <span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-logout"></use></svg></span>
+                <span class="row-copy"><b>{{signOut}}</b><small>{{endBrowserSession}}</small></span>
+                <span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span>
+              </button>
+            </div>
+          </section>
+          <section class="settings-section usage" aria-labelledby="usage-heading">
+            <div class="usage-head">
+              <h3 id="usage-heading">{{usage}} <span class="usage-provider">Codex</span></h3>
+              <button class="plain" type="button" id="usage-refresh">{{refresh}}</button>
+            </div>
+            <div id="usage-windows"></div>
+            <p class="quota-note" id="usage-note"></p>
+          </section>
         </div>
       </section>
     </dialog>

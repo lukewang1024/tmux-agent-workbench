@@ -45,24 +45,28 @@ export function normalizeHistoryMessage(message) {
   return { ...message, text };
 }
 
-export function workbenchMessage(message, direction, agents, fallback) {
+export function workbenchMessage(message, direction, agents, fallback, assignmentFallback = fallback) {
   const metadata = message.workbench;
-  if (message.role !== 'workbench' || !['report', 'status'].includes(metadata?.kind)) return null;
+  if (message.role !== 'workbench' || !['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
-  function author(member) {
+  function author(member, defaultTitle = fallback) {
     const label = title(member.title);
     if (label) return label;
-    if (!direction || typeof member.pane !== 'string' || !/^%\d+$/.test(member.pane)) return fallback;
+    if (!direction || typeof member.pane !== 'string' || !/^%\d+$/.test(member.pane)) return defaultTitle;
     const matches = agents.filter((agent) => agent.direction === direction && agent.pane?.pane === member.pane
       && !agent.stale && !agent.exited);
-    return matches.length === 1 ? title(matches[0].title) || fallback : fallback;
+    return matches.length === 1 ? title(matches[0].title) || defaultTitle : defaultTitle;
   }
 
   if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
+  if (metadata.kind === 'assignment') return { kind: 'assignment', author: author(metadata, assignmentFallback) };
   const members = Array.isArray(metadata.members) ? metadata.members : [];
   return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
-    .map((member) => ({ author: author(member), state: member.state })) };
+    .map((member) => ({
+      author: author(member), state: member.state,
+      ...(typeof member.pane === 'string' && { pane: member.pane }),
+    })) };
 }
 
 export function* directionStatusDuplicates(rows) {
