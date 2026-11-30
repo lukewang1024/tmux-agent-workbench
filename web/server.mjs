@@ -420,6 +420,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
       '/api/subdirections': 'add-subdirection',
+      '/api/move-agent': 'move-agent',
       '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
     }[path];

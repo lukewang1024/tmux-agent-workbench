@@ -124,6 +124,21 @@ enum Command {
         session: String,
     },
     #[command(hide = true)]
+    WebMoveAgent {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        destination: String,
+        #[arg(long)]
+        direction: String,
+    },
+    #[command(hide = true)]
     CloseTarget {
         #[arg(long)]
         pane: String,
@@ -2028,6 +2043,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let pane =
                 tmux_agent_workbench::status_menu::launch_web_agent(&paths, &pane, &session)?;
             println!("{}", serde_json::json!({ "pane": pane }));
+        }
+        Command::WebMoveAgent {
+            pane,
+            key,
+            agent,
+            source,
+            destination,
+            direction,
+        } => {
+            let server = ServerIdentity::discover()?;
+            let at = tmux_agent_workbench::task_placement::move_agent(
+                &paths,
+                &server,
+                tmux_agent_workbench::task_placement::AgentMove {
+                    pane: &pane,
+                    key: &key,
+                    agent: &agent,
+                    source: &source,
+                    destination: &destination,
+                    direction: &direction,
+                },
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({ "pane": at.pane_id, "session": at.session_id })
+            );
         }
         Command::CloseTarget {
             pane,

@@ -212,6 +212,37 @@ with tempfile.TemporaryDirectory(prefix='wb-task-placement-', dir='/tmp') as roo
             assert context.stdout.splitlines() == [str(workspace), str(task_root), at(second)[2]], context.stdout
             print('PASS managed task tools retain original workspace ownership after grouping')
 
+            # User-initiated direction moves retain the window, process, Workspace and pin.
+            owner = tmux('new-session', '-d', '-s', 'workbench-direction', '-P', '-F', '#{pane_id}',
+                         'env WORKBENCH_FIXTURE_SECONDS=300 ' + shlex.quote(fixture))
+            direction = str(uuid.uuid4())
+            destination = at(owner)[0]
+            tmux('set-option', '-t', destination, '@workbench_direction', direction)
+            tmux('set-option', '-p', '-t', owner, '@workbench_direction_expert', direction)
+            tmux('set-option', '-w', '-t', second, '@agent_focus', '1')
+            before = at(second)
+            process = live(second)['process']
+            key = tmux('display-message', '-p', '-t', second,
+                       '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}')
+            move = ['web-move-agent', '--pane', second, '--key', key, '--agent', live(second)['instance_id'],
+                    '--source', before[0], '--destination', destination, '--direction', direction]
+            for option, stale in [('--agent', 'agent-stale'), ('--key', key + '.1'),
+                                  ('--source', '$999'), ('--direction', str(uuid.uuid4()))]:
+                args = move.copy()
+                args[args.index(option) + 1] = stale
+                assert core(*args, check=False).returncode and at(second) == before
+            tmux('set-option', '-p', '-t', second, '@agent_team_role', 'worker')
+            assert core(*move, check=False).returncode and at(second) == before
+            tmux('set-option', '-pu', '-t', second, '@agent_team_role')
+            assert json.loads(core(*move).stdout) == {'pane': second, 'session': destination}
+            wait(lambda: live(second)['target']['session_id'] == destination, 'published manual move')
+            assert at(second)[2:] == before[2:] and live(second)['process'] == process
+            assert live(second)['hook_session_id'] == sessions[second]
+            assert tmux('show-option', '-wv', '-t', second, '@agent_focus') == '1'
+            assert tmux('show-option', '-wv', '-t', second, '@workbench_workspace_root') == str(workspace)
+            assert core(*move, check=False).returncode and at(second)[0] == destination
+            print('PASS exact direction move retains task identity, pin and workspace, and rejects stale and team targets')
+
             fresh = str(uuid.uuid4())
             core('hook', 'ingest', 'codex', 'SessionStart', data={
                 'session_id': fresh, 'agent_pid': live(third)['process']['pid'], 'source': 'clear'})

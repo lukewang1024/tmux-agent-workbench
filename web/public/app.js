@@ -48,6 +48,11 @@ const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
 const chatScroll = mountScrollableContainer(byId('history'), { fadeBelow: true, followBottom: true });
 const workspace = byId('workspace');
+const agentGroups = byId('groups');
+const moveSources = new WeakMap();
+const pendingAgentMoves = new Set();
+let agentDrag;
+let highlightedDirection;
 mountScrollableContainer(workspace.querySelector('.list-content'), { balanceInline: true });
 const workspaceLayout = mountWorkspaceLayout(workspace);
 const markdownOptions = { html: false, breaks: true, linkify: true };
@@ -737,6 +742,40 @@ function closeChoice(title, machine, payload, allowed, exited = false) {
   return row;
 }
 
+function moveDestinations(item, machine) {
+  if (item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
+  return (machine.sessions || []).filter((session) => session.moveDirection && session.id !== item.pane.session);
+}
+
+async function moveAgent(item, machine, destination) {
+  const key = recordKey(item);
+  if (pendingAgentMoves.has(key)) return;
+  pendingAgentMoves.add(key);
+  try {
+    await api('/api/move-agent', 'POST', {
+      node: machine.id, agent: item.id, pane: item.pane.key, source: item.pane.session,
+      destination: destination.id, direction: destination.moveDirection,
+    });
+    const owner = machine.agents?.find((agent) => agent.expert && agent.pane.session === destination.id);
+    if (owner) expandedTeams.add(machine.id + '/' + owner.id);
+    toast(t('agentMoved', { direction: destination.title }));
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    pendingAgentMoves.delete(key);
+    await refresh(true);
+  }
+}
+
+function showMoveDestinations(item, machine, title, anchor, trigger) {
+  const actions = moveDestinations(item, machine).map((destination) =>
+    choice(destination.title, '', () => {
+      closeSheet();
+      return moveAgent(item, machine, destination);
+    }));
+  if (actions.length) actionSheet(t('moveAgentTo', { agent: title }), actions, anchor, trigger);
+}
+
 function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
@@ -755,6 +794,12 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     actions.push(pin);
   }
   if (!session && item.pane && item.kind !== 'shell') {
+    if (moveDestinations(item, machine).length) {
+      const move = choice(t('moveAgent'), '', () => showMoveDestinations(item, machine, title, anchor, trigger));
+      move.prepend(glyph('sessions'));
+      move.disabled = pendingAgentMoves.has(recordKey(item));
+      actions.push(move);
+    }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key };
     actions.push(closeChoice(title, machine.name, payload, item.canClose, item.exited));
   }
@@ -776,11 +821,73 @@ function agentTag(kind, fallback = 'terminal') {
   return icon;
 }
 
+function markMoveDestination(element, machine, session) {
+  if (!session?.moveDirection) return;
+  element.dataset.moveNode = machine.id;
+  element.dataset.moveSession = session.id;
+}
+
+function highlightMoveDestination(element) {
+  if (element === highlightedDirection) return;
+  highlightedDirection?.classList.remove('agent-drop-active');
+  highlightedDirection = element;
+  highlightedDirection?.classList.add('agent-drop-active');
+}
+
+function dragDestination(event) {
+  const element = event.target.closest('[data-move-session]');
+  if (!element || element.dataset.moveNode !== agentDrag.machine.id) return null;
+  const destination = moveDestinations(agentDrag.item, agentDrag.machine)
+    .find((session) => session.id === element.dataset.moveSession);
+  return destination && { element, destination };
+}
+
+function finishAgentDrag() {
+  if (!agentDrag) return;
+  agentDrag = null;
+  agentGroups.classList.remove('moving-agent');
+  highlightMoveDestination(null);
+  paintCollection();
+}
+
+agentGroups.addEventListener('dragstart', (event) => {
+  const source = moveSources.get(event.target);
+  if (!source || pendingAgentMoves.has(recordKey(source.item))) return event.preventDefault();
+  hideTooltip();
+  agentDrag = source;
+  event.dataTransfer.effectAllowed = 'move';
+  event.dataTransfer.setData('application/x-workbench-agent', source.item.id);
+  agentGroups.classList.add('moving-agent');
+});
+
+agentGroups.addEventListener('dragover', (event) => {
+  if (!agentDrag) return;
+  const target = dragDestination(event);
+  highlightMoveDestination(target?.element || null);
+  if (!target) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'move';
+});
+
+agentGroups.addEventListener('dragleave', (event) => {
+  if (!highlightedDirection?.contains(event.relatedTarget)) highlightMoveDestination(null);
+});
+agentGroups.addEventListener('dragend', finishAgentDrag);
+agentGroups.addEventListener('drop', (event) => {
+  if (!agentDrag) return;
+  const target = dragDestination(event);
+  if (!target) return;
+  event.preventDefault();
+  const { item, machine } = agentDrag;
+  finishAgentDrag();
+  moveAgent(item, machine, target.destination);
+});
+
 function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pinnedMember = false } = {}) {
   const key = recordKey(item);
   const teamKey = machine.id + '/' + item.id;
   const expanded = pinnedSection ? expandedPinnedDirections : expandedTeams;
-  return agentListItem(item, {
+  const row = agentListItem(item, {
     t, key, focusKey, pinned, pinnedSection, pinnedMember,
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
@@ -804,6 +911,15 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pin
     mountMenu: (container, actions) =>
       itemMenu(container, (anchor, trigger) => showRecordMenu(item, machine, pinned, anchor, trigger), actions),
   });
+  if (!item.sessionRecord) {
+    markMoveDestination(row, machine, machine.sessions?.find((session) => session.id === item.pane?.session));
+    if (moveDestinations(item, machine).length) {
+      const source = row.querySelector('.agent-row');
+      source.draggable = true;
+      moveSources.set(source, { item, machine });
+    }
+  }
+  return row;
 }
 
 function workspacePending(label, detail = '') {
@@ -822,7 +938,9 @@ function paintCollection() {
   byId('list-heading').textContent = labels[route];
   byId('new-agent').disabled = !machines.some(canLaunchAgent);
   paintStateFilters();
-  const groups = byId('groups');
+  // The browser cancels an HTML drag if a catalog refresh removes its source element.
+  if (agentDrag && route === 'agents') return;
+  const groups = agentGroups;
   const focusKey = document.activeElement?.dataset.listItemFocus;
   const focusedSort = document.activeElement?.dataset.sortMachine;
   const pinnedScroll = new Map();
@@ -900,7 +1018,12 @@ function paintCollection() {
       group.append(make('div', 'empty', t(message)));
     }
     for (const item of rows) {
-      if (item.group !== undefined) { group.append(make('h4', 'subheading', item.group)); continue; }
+      if (item.group !== undefined) {
+        const heading = make('h4', 'subheading', item.group);
+        markMoveDestination(heading, machine, machine.sessions?.find((session) => session.title === item.group));
+        group.append(heading);
+        continue;
+      }
       group.append(recordRow(item, machine, pinnedIds.has(route === 'sessions' ? item.id : item.pane?.window), focusKey));
       if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }

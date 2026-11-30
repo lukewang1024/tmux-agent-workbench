@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{ProcessFingerprint, TmuxTarget};
-use crate::process::AgentProcess;
+use crate::process::{AgentProcess, ProcessSource, ProcessTree};
 use crate::server::ServerIdentity;
 use crate::task_title::tmux;
 use crate::tmux::Pane;
@@ -196,6 +196,173 @@ pub(crate) fn grouping_source(
     Ok(source)
 }
 
+pub struct AgentMove<'a> {
+    pub pane: &'a str,
+    pub key: &'a str,
+    pub agent: &'a str,
+    pub source: &'a str,
+    pub destination: &'a str,
+    pub direction: &'a str,
+}
+
+pub fn move_agent(
+    paths: &crate::paths::Paths,
+    server: &ServerIdentity,
+    request: AgentMove<'_>,
+) -> Result<TmuxTarget, String> {
+    let AgentMove {
+        pane,
+        key,
+        agent,
+        source,
+        destination,
+        direction,
+    } = request;
+    const CHANGED: &str = "the Agent or direction changed; refresh and try again";
+    let session_id = |id: &str| {
+        id.strip_prefix('$')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !crate::tmux::valid_pane_id(pane)
+        || !session_id(source)
+        || !session_id(destination)
+        || source == destination
+        || uuid::Uuid::parse_str(direction).is_err()
+    {
+        return Err(CHANGED.into());
+    }
+    let at = target(server, pane)?;
+    if at.session_id != source || crate::direction::keeps_direction(server, pane)? {
+        return Err(CHANGED.into());
+    }
+    let destination_format = "#{session_id}|#{@workbench_direction}";
+    if tmux(
+        server,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            destination,
+            destination_format,
+        ],
+    )? != format!("{destination}|{direction}")
+    {
+        return Err(CHANGED.into());
+    }
+    crate::direction::owner_target(server, destination)?;
+    let identity = "#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}";
+    let member_format = format!(
+        "#{{pane_id}}|#{{pane_pid}}|#{{pane_dead}}|#{{@pane_role}}|#{{@agent_team}}|#{{@agent_team_role}}|#{{@workbench_direction_subowner}}|{identity}"
+    );
+    let layout = tmux(
+        server,
+        &["list-panes", "-t", &at.window_id, "-F", &member_format],
+    )?;
+    let mut roots = Vec::new();
+    let mut pane_ids = HashSet::new();
+    let mut root = None;
+    for row in layout.lines() {
+        let fields: Vec<_> = row.split('|').collect();
+        let [id, pid, dead, role, team, team_role, legacy_owner, live_key] = fields.as_slice()
+        else {
+            return Err(CHANGED.into());
+        };
+        pane_ids.insert((*id).to_owned());
+        if !team.is_empty()
+            || !team_role.is_empty()
+            || !legacy_owner.is_empty()
+            || crate::direction::keeps_direction(server, id)?
+        {
+            return Err("this Agent belongs to a direction or team that cannot be moved".into());
+        }
+        if *dead == "0" && *role != "sidebar" {
+            let pid = pid.parse::<u32>().map_err(|_| CHANGED)?;
+            roots.push(pid);
+            if *id == pane && *live_key == key {
+                root = Some(pid);
+            }
+        }
+    }
+    let root = root.ok_or(CHANGED)?;
+    let manifests = crate::manifest::ManifestSet::load(&paths.manifests_dir())
+        .map_err(|error| error.to_string())?;
+    let processes = ProcessTree::default().agents_for_roots(&roots, &manifests.aliases());
+    if processes.len() != 1
+        || !processes.get(&root).is_some_and(|process| {
+            crate::state_machine::instance_id(pane, &process.fingerprint) == agent
+        })
+    {
+        return Err("the Agent changed or shares its window with another Agent".into());
+    }
+    let viewers = clients(server, &pane_ids)?;
+    preserve_workspace(server, pane, &at.window_id)?;
+    // Use IDs and a pane identity check in the tmux command queue. A stale
+    // catalog must not relocate a different pane or one moved by another user.
+    let condition = format!(
+        "#{{==:#{{session_id}}/#{{window_id}}/#{{pane_dead}}/#{{window_linked}}/#{{window_panes}}/{identity},{source}/{}/0/0/{}/{key}}}",
+        at.window_id,
+        pane_ids.len()
+    );
+    // Keep attached viewers on their pane even when it is their session's last window.
+    let last_window = tmux(
+        server,
+        &["display-message", "-p", "-t", pane, "#{session_windows}"],
+    )? == "1";
+    let result = (|| {
+        if last_window {
+            for (client, _) in &viewers {
+                tmux(server, &["switch-client", "-c", client, "-t", destination])?;
+            }
+        }
+        tmux(
+            server,
+            &[
+                "if-shell",
+                "-F",
+                "-t",
+                pane,
+                &condition,
+                &format!("move-window -d -s {} -t {destination}:", at.window_id),
+                "display-message -p changed",
+            ],
+        )?;
+        let actual = target(server, pane)?;
+        if actual.session_id != destination {
+            return Err(CHANGED.into());
+        }
+        Ok(actual)
+    })();
+    follow(server, &viewers);
+    result
+}
+
+fn preserve_workspace(server: &ServerIdentity, pane: &str, window: &str) -> Result<(), String> {
+    let workspace = tmux(
+        server,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{@workbench_workspace_root}",
+        ],
+    )?;
+    if !workspace.is_empty() {
+        tmux(
+            server,
+            &[
+                "set-option",
+                "-w",
+                "-t",
+                window,
+                "@workbench_workspace_root",
+                &workspace,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Reuse an exact session name. Never rename the launching session or match a
 /// prefix, and remove the temporary shell window after moving the task.
 pub(crate) fn route(server: &ServerIdentity, pane: &str, name: &str) -> Result<TmuxTarget, String> {
@@ -253,29 +420,7 @@ pub(crate) fn route(server: &ServerIdentity, pane: &str, name: &str) -> Result<T
     let result = (|| {
         // Window metadata retains the original workspace even when its display
         // group changes. Supporting panes travel with their task window.
-        let workspace = tmux(
-            server,
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                pane,
-                "#{@workbench_workspace_root}",
-            ],
-        )?;
-        if !workspace.is_empty() {
-            tmux(
-                server,
-                &[
-                    "set-option",
-                    "-w",
-                    "-t",
-                    &source.window_id,
-                    "@workbench_workspace_root",
-                    &workspace,
-                ],
-            )?;
-        }
+        preserve_workspace(server, pane, &source.window_id)?;
         // Moving a session's last window destroys that session. Attach its
         // viewers to the destination first so tmux cannot detach them.
         for (client, _) in &viewers {

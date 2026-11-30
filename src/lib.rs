@@ -41,7 +41,7 @@ pub mod state_machine;
 pub mod status_menu;
 mod status_metrics;
 pub mod switcher;
-mod task_placement;
+pub mod task_placement;
 pub mod task_title;
 pub mod terminal;
 pub mod tmux;

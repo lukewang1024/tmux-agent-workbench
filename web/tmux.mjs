@@ -22,7 +22,7 @@ const paneFormat = [
   '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
-  '@workbench_direction_parent', '@agent_team_role', 'window_name',
+  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -61,7 +61,7 @@ function matchesThread(agent, thread) {
 
 function paneFrom(line) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
-    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, ...windowName] = line.split('|');
+    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || dead === '1') return null;
   return {
@@ -69,6 +69,8 @@ function paneFrom(line) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...((team || teamRole) && { teamPane: true }),
+    ...(linked === '1' && { linked: true }),
     ...(hasThread(direction) && {
       direction,
       directionExpert: expert === direction,
@@ -112,6 +114,7 @@ export class LocalNode {
   queueReads = new Map();
   commandLists = new Map();
   subdirectionSupport = null;
+  agentMoveSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -188,11 +191,20 @@ export class LocalNode {
     return task;
   }
 
+  supportsAgentMove() {
+    if (this.agentMoveSupport?.until > Date.now()) return this.agentMoveSupport.task;
+    const task = this.coreCommand(['web-move-agent', '--help'])
+      .then((help) => /^[ \t]*Usage: .* web-move-agent(?:\s|$)/m.test(help)).catch(() => false);
+    this.agentMoveSupport = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
+      this.supportsAgentMove(),
     ]);
     const raw = panes.status === 'fulfilled' ? panes.value : [];
     const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
@@ -213,7 +225,16 @@ export class LocalNode {
     const sidebarRows = sidebar?.agentRows || [];
     const experts = new Set(sidebarRows.filter((item) => item.expert).map((item) => item.id));
     const workers = new Map(sidebarRows.filter((item) => item.worker?.direction).map(({ id, worker }) => [id, worker]));
-    const directionSessions = new Set(raw.filter((pane) => pane.directionExpert).map((pane) => pane.session));
+    const directionSessions = new Map(raw.filter((pane) => pane.directionExpert).map((pane) => [pane.session, pane.direction]));
+    const movable = agentMove.status === 'fulfilled' && agentMove.value;
+    const windowAgents = new Map();
+    if (movable) {
+      for (const agent of data?.agents || []) {
+        if (agent.exited || agent.stale || !agent.process || agent.relay_focus) continue;
+        const id = agent.target.window_id;
+        windowAgents.set(id, (windowAgents.get(id) || 0) + 1);
+      }
+    }
     const threadCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
@@ -242,6 +263,12 @@ export class LocalNode {
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
       };
+      if (movable && location && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus
+          && windowAgents.get(location.window) === 1
+          && sessionWindows.get(location.session)?.get(location.window)?.panes.every((pane) =>
+            !(pane.directionExpert || pane.directionSubowner || pane.teamPane || pane.linked))) {
+        record.canMove = true;
+      }
       if (agent.display_state === 'done' && agent.attention?.kind === 'done' && !agent.attention.seen) {
         record.completion = agent.attention.id;
       }
@@ -268,6 +295,7 @@ export class LocalNode {
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
       return {
         id, title: session.session_name, state: session.rollup_state, agentCount: session.agent_count,
+        ...(movable && directionSessions.has(id) && { moveDirection: directionSessions.get(id) }),
         ...(pane?.direction && fixedDirectionRanks.has(session.session_name) && { fixedPin: true }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
         windows: [...(sessionWindows.get(id)?.values() || [])],
@@ -295,7 +323,7 @@ export class LocalNode {
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
-        expert: agent?.expert,
+        expert: agent?.expert, canMove: agent?.canMove,
         direction: agent?.direction,
       };
     });
@@ -477,6 +505,30 @@ export class LocalNode {
       const pane = panes.find((item) => item.pane === result.pane && item.session === session
         && item.direction === direction && item.directionSubowner);
       return { pane: pane || null };
+    } finally {
+      this.recentSnapshot = null;
+    }
+  }
+
+  async moveAgent({ agent, pane, source, destination, direction }) {
+    const sessionId = (value) => typeof value === 'string' && /^\$\d+$/.test(value);
+    if (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)
+        || typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)
+        || !sessionId(source) || !sessionId(destination) || source === destination || !hasThread(direction)) {
+      throw new Failure(400, 'Choose an Agent and a different Workbench direction.');
+    }
+    const target = await this.pane(pane);
+    if (target.session !== source) throw new Failure(409, 'The Agent moved. Refresh the list and try again.');
+    try {
+      const result = JSON.parse(await this.coreCommand(['web-move-agent', '--pane', target.pane,
+        '--key', pane, '--agent', agent, '--source', source, '--destination', destination, '--direction', direction]));
+      if (result?.pane !== target.pane || result.session !== destination) throw new Error('Unexpected move receipt.');
+      return result;
+    } catch (error) {
+      if (/the Agent (?:or direction )?changed|cannot be moved|direction owner|can.t find (?:pane|session)/i.test(error.stderr || '')) {
+        throw new Failure(409, 'The Agent or direction changed. Refresh the list and try again.');
+      }
+      throw new Failure(502, 'Could not move the Agent. Refresh the list before trying again.');
     } finally {
       this.recentSnapshot = null;
     }
@@ -1099,6 +1151,7 @@ export class LocalNode {
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
+      case 'move-agent': return this.moveAgent(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
       case 'history-image': return this.transcriptImage(args);

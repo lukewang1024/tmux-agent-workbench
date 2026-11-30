@@ -108,6 +108,12 @@ button:disabled { opacity: .51; cursor: default; }
 .workspace-pending { display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 4px 7px; color: var(--muted); font-size: 13px; }
 .operation-pending { display: grid; flex: none; place-items: center; width: 27px; }
 .record-row.expert-row { border-inline-start: 0; background: var(--quiet); }
+.moving-agent .agent-drop-active {
+  background: color-mix(in srgb, var(--accent) 16%, var(--paper));
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+  border-radius: 6px;
+}
 .expert-row .agent-meta { font-weight: 650; }
 .record-title-group { display: flex; align-items: center; flex: 1; min-inline-size: 0; }
 .record-title-group:has(> .direction-toggle) { flex: 0 1 auto; }
