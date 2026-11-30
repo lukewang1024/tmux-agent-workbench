@@ -112,7 +112,7 @@ impl Detector {
             ..Self::new(server)
         };
         let panes = observer.tmux.panes()?;
-        observer.scan_processes(manifests, now_ms, config.detection.low_process_churn, panes)?;
+        observer.scan_processes(manifests, now_ms, panes)?;
         let now = Instant::now();
         let panes: Vec<_> = observer.panes.values().cloned().collect();
         for pane in panes {
@@ -289,9 +289,7 @@ impl Detector {
                     }
                 }
             }
-            let scan = scanned_panes.map(|panes| {
-                self.scan_processes(manifests, now_ms, config.detection.low_process_churn, panes)
-            });
+            let scan = scanned_panes.map(|panes| self.scan_processes(manifests, now_ms, panes));
             if scan.as_ref().is_some_and(Result::is_err) {
                 let instances: Vec<_> = self.pane_instances.values().cloned().collect();
                 for instance in instances {
@@ -819,7 +817,6 @@ impl Detector {
         &mut self,
         manifests: &ManifestSet,
         now_ms: u64,
-        low_process_churn: bool,
         inventory: Vec<Pane>,
     ) -> Result<(), TmuxError> {
         let mut panes = inventory;
@@ -848,10 +845,9 @@ impl Detector {
                 .collect();
             actions.sort();
             let repair_after = if self.is_idle() { 60 } else { 5 };
-            let unchanged = low_process_churn
-                && self.last_actions.as_ref().is_some_and(|(previous, at)| {
-                    previous == &actions && at.elapsed() < Duration::from_secs(repair_after)
-                });
+            let unchanged = self.last_actions.as_ref().is_some_and(|(previous, at)| {
+                previous == &actions && at.elapsed() < Duration::from_secs(repair_after)
+            });
             if !unchanged
                 && self
                     .tmux

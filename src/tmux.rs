@@ -153,55 +153,78 @@ impl Tmux {
         if panes.is_empty() {
             return Ok(());
         }
-        let mut args = Vec::<String>::new();
-        for pane in panes {
-            if !args.is_empty() {
-                args.push(";".into());
+        let current = self.output(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{window_id}\t#{@workbench_agent_actions}\t#{@workbench_window_has_agent}\t#{@workbench_last_agent_pane}",
+        ])?;
+        let mut current_panes = HashMap::new();
+        let mut current_windows = HashMap::new();
+        for row in current.lines() {
+            let parts = row.splitn(5, '\t').collect::<Vec<_>>();
+            if let [pane, window, actions, has_agent, last_agent] = parts.as_slice() {
+                current_panes.insert(*pane, *actions);
+                current_windows.insert(*window, (*has_agent, *last_agent));
             }
-            args.extend([
-                "set-option".into(),
-                "-pq".into(),
-                "-t".into(),
-                pane.target.pane_id.clone(),
-                "@workbench_agent_actions".into(),
-                if roots.contains(&pane.root_pid) {
-                    "1"
-                } else {
-                    "0"
-                }
-                .into(),
-            ]);
         }
-        let mut windows = std::collections::BTreeMap::<&str, bool>::new();
+
+        let mut writes = Vec::new();
+        let mut windows = std::collections::BTreeMap::<&str, (bool, Option<&str>)>::new();
         for pane in panes {
-            *windows.entry(&pane.target.window_id).or_default() |= roots.contains(&pane.root_pid);
+            let target = pane.target.pane_id.as_str();
+            let is_agent = roots.contains(&pane.root_pid);
+            let actions = if is_agent { "1" } else { "0" };
+            if current_panes.get(target).copied() != Some(actions) {
+                writes.push([
+                    "set-option",
+                    "-pq",
+                    "-t",
+                    target,
+                    "@workbench_agent_actions",
+                    actions,
+                ]);
+            }
+            let window = windows.entry(&pane.target.window_id).or_default();
+            window.0 |= is_agent;
+            if is_agent && pane.pane_active {
+                window.1 = Some(target);
+            }
         }
-        for (window, has_agent) in windows {
-            args.extend([
-                ";".into(),
-                "set-option".into(),
-                "-wq".into(),
-                "-t".into(),
-                window.into(),
-                "@workbench_window_has_agent".into(),
-                if has_agent { "1" } else { "0" }.into(),
-            ]);
+        for (window, (has_agent, last_agent)) in windows {
+            let current = current_windows.get(window).copied().unwrap_or_default();
+            let has_agent = if has_agent { "1" } else { "0" };
+            if current.0 != has_agent {
+                writes.push([
+                    "set-option",
+                    "-wq",
+                    "-t",
+                    window,
+                    "@workbench_window_has_agent",
+                    has_agent,
+                ]);
+            }
+            if let Some(last_agent) = last_agent.filter(|pane| *pane != current.1) {
+                writes.push([
+                    "set-option",
+                    "-wq",
+                    "-t",
+                    window,
+                    "@workbench_last_agent_pane",
+                    last_agent,
+                ]);
+            }
         }
-        for pane in panes
-            .iter()
-            .filter(|pane| pane.pane_active && roots.contains(&pane.root_pid))
-        {
-            args.extend([
-                ";".into(),
-                "set-option".into(),
-                "-wq".into(),
-                "-t".into(),
-                pane.target.window_id.clone(),
-                "@workbench_last_agent_pane".into(),
-                pane.target.pane_id.clone(),
-            ]);
+        for batch in writes.chunks(32) {
+            let mut args = Vec::new();
+            for write in batch {
+                if !args.is_empty() {
+                    args.push(";");
+                }
+                args.extend(write);
+            }
+            self.output(&args)?;
         }
-        self.output(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         Ok(())
     }
 
