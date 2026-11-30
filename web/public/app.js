@@ -3,7 +3,7 @@ import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
@@ -1029,8 +1029,8 @@ function paintDetail() {
   if (route !== 'sessions' || !active) byId('term').hidden = true;
   if (!active) {
     byId('detail-direction').hidden = true;
-    empty.hidden = false;
-    empty.textContent = t(route === 'sessions' ? 'selectSession' : 'chooseMachine');
+    empty.hidden = route === 'agents';
+    empty.textContent = empty.hidden ? '' : t('selectSession');
     return;
   }
   byId('detail-name').textContent = active.title;
@@ -1905,12 +1905,31 @@ function quoteBlock(quote) {
   return block;
 }
 
-function workbenchMessageHeading({ kind, author }, pick) {
+function workbenchMessageHeading({ kind, author }, row, pick) {
   const assignment = kind === 'assignment';
   const meta = make('div', 'message-meta');
   const source = make('span', 'report-source');
-  source.append(t(assignment ? 'directionAssignmentFrom' : 'directionReportFrom') + ' ',
-    make('strong', 'report-author', author));
+  const from = activeKey;
+  const sender = () => {
+    if (activeKey !== from) return null;
+    const machine = machines.find(({ id }) => id === active?.node);
+    const agent = machine && workbenchMessageSender(row, active, machine.agents || []);
+    return agent ? { machine, agent } : null;
+  };
+  let name = make('strong', 'report-author', author);
+  if (sender()) {
+    name = button(author, 'report-author report-author-link', (event) => {
+      if (transcript?.selected) return;
+      event.stopPropagation();
+      const latest = sender();
+      if (!latest) { toast(t('directionChatUnavailable')); return; }
+      const { machine, agent } = latest;
+      closeSheet();
+      openDirectionMember(machine, { agent, pane: agent.pane, chat: supportsChat(agent) });
+    });
+    name.dataset.tooltip = t('openMessageSender', { name: author });
+  }
+  source.append(t(assignment ? 'directionAssignmentFrom' : 'directionReportFrom') + ' ', name);
   if (pick) meta.append(pick);
   meta.append(glyph(assignment ? 'select' : 'megaphone'), source);
   return meta;
@@ -1927,7 +1946,7 @@ function renderQueuedMessage(row) {
     item.append(make('b', 'sheet-note', t('directionStatus')));
     text = metadata.members.map(({ author, state }) => author + ' · ' + directionStateName(state)).join('\n');
   } else if (metadata) {
-    item.append(workbenchMessageHeading(metadata));
+    item.append(workbenchMessageHeading(metadata, row));
   } else if (reply) {
     item.append(quoteBlock(reply.quote));
     text = reply.text;
@@ -2152,7 +2171,7 @@ function renderHistory(target, added, older) {
     if (workbench?.kind === 'report' || workbench?.kind === 'assignment') {
       const assignment = workbench.kind === 'assignment';
       element.setAttribute('aria-label', t(assignment ? 'directionAssignment' : 'directionReport'));
-      element.append(workbenchMessageHeading(workbench, pick), messageContent(row.text || '', false));
+      element.append(workbenchMessageHeading(workbench, row, pick), messageContent(row.text || '', false));
     } else if (workbench?.kind === 'status') {
       element.setAttribute('aria-label', t('directionStatus'));
       element.append(pick, directionStatusList(workbench.members, machine));
@@ -2588,6 +2607,7 @@ function signedOn() {
   overview = '';
   scope = 'all';
   opened = false;
+  selection.set('agents', null);
   paint();
   save('replaceState');
   refresh(true);

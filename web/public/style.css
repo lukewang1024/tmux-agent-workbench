@@ -347,6 +347,17 @@ button:disabled { opacity: .51; cursor: default; }
 .message-meta .glyph { flex: none; inline-size: 14px; block-size: 14px; margin-block-start: 2px; }
 .report-source { overflow-wrap: anywhere; }
 .report-author { color: var(--ink); font-size: 12px; font-weight: 680; }
+.report-author-link {
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: start;
+  text-decoration: underline var(--outline);
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+.report-author-link:focus-visible { text-decoration-color: currentColor; }
 .message.workbench-status { color: var(--muted); font-size: 12px; }
 .direction-status-list { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 4px 14px; padding: 0; margin: 0; list-style: none; }
 .direction-status-list li { max-inline-size: 100%; }
@@ -871,6 +882,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .panel-separator:hover { background: var(--focus); box-shadow: 0 0 0 1px var(--focus); outline: none; }
   .filter-option:hover { background: var(--hover); }
   button.direction-status-member:hover .status-author { text-decoration-color: currentColor; }
+  .report-author-link:hover { text-decoration-color: currentColor; }
   .module-trigger:hover, .machine-trigger:hover, .new-agent:not(:disabled):hover, .filter-chip:hover, .plain:hover, .back-button:hover, .row-action:not(.item-menu):hover { background: var(--control-hover); }
   .record-row:hover, .pane-actions:hover { background: var(--hover); }
   .record-row:has(.agent-row[aria-current="true"]):hover { background: var(--active); }

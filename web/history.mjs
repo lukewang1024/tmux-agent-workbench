@@ -138,7 +138,7 @@ export function workbenchHistoryMessages(messages) {
       const body = message.text.slice(inbox[0].length);
       const text = [inbox[1]?.trim(), body].filter((part) => part?.trim()).join('\n\n');
       if (!text) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', title: 'Inbox' } };
+      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', title: 'Inbox', source: 'inbox' } };
     }
     const assignment = message.text.match(directionAssignmentHeader);
     if (assignment) {

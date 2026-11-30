@@ -15,7 +15,7 @@ import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
-import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from '../public/chat-state.js';
+import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
 import { historicalMessageLimits } from '../public/message-fold.js';
 import { CompletionTracker } from '../public/notifications.js';
@@ -375,7 +375,7 @@ test('Inbox delegations share the assignment format and reports keep their sende
     ...ordinary,
   ]);
   assert.deepEqual(inbox, { role: 'workbench', text: subject + '\n\n' + body,
-    workbench: { kind: 'assignment', title: 'Inbox' } });
+    workbench: { kind: 'assignment', title: 'Inbox', source: 'inbox' } });
   assert.deepEqual(withoutSubject, { ...inbox, text: body });
   assert.deepEqual(unclassified, ordinary);
   const author = (row, direction, agents = []) => workbenchMessage(row, direction, agents, 'Subagent', 'Direction expert');
@@ -383,6 +383,29 @@ test('Inbox delegations share the assignment format and reports keep their sende
   assert.deepEqual(author(direction, 'workbench', [{ direction: 'workbench', pane: { pane: '%3' }, title: 'Workbench owner' }]),
     { kind: 'assignment', author: 'Workbench owner' });
   assert.deepEqual(author(report, 'inbox'), { kind: 'report', author: 'Workbench owner' });
+});
+
+test('assignment and report links resolve only the live sender with the right ownership', () => {
+  const agent = (id, pane, direction, fields = {}) => ({
+    id, title: id, direction, pane: { pane, key: '1.2.3.' + pane.slice(1) }, ...fields,
+  });
+  const inbox = agent('Inbox', '%1', 'inbox', { expert: true });
+  const expert = agent('Expert', '%2', 'workbench', { expert: true });
+  const member = agent('Member', '%3', 'workbench');
+  const other = agent('Other', '%2', 'another');
+  const agents = [inbox, expert, member, other];
+  const sender = (kind, recipient, fields, roster = agents) => workbenchMessageSender(
+    { role: 'workbench', workbench: { kind, ...fields } }, recipient, roster);
+  assert.equal(sender('assignment', expert, { source: 'inbox' }), inbox);
+  assert.equal(sender('assignment', member, { pane: '%2' }), expert);
+  assert.equal(sender('report', expert, { pane: '%3', title: 'Member' }), member);
+  assert.equal(sender('report', inbox, { pane: '%2', title: 'Expert' }), expert);
+  assert.equal(sender('report', inbox, { pane: '%2' }), null);
+  assert.equal(sender('report', expert, { pane: '%3', title: 'Former member' }), member);
+  assert.equal(sender('report', inbox, { pane: '%2', title: 'Former expert' }), null);
+  assert.equal(sender('report', expert, { pane: '%3' }, [{ ...member, exited: true }]), null);
+  assert.equal(sender('assignment', member, { pane: '%2' }, [expert, { ...expert, id: 'Duplicate' }]), null);
+  assert.equal(sender('assignment', member, { pane: '%2' }, [other]), null);
 });
 
 test('history folding tracks the last user request and last report per sender across pages', () => {
