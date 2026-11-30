@@ -13,7 +13,7 @@ import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeC
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
-import { ChatState, normalizeHistoryMessage, workbenchMessage } from '../public/chat-state.js';
+import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
 import { historicalMessageLimits } from '../public/message-fold.js';
 import { CompletionTracker } from '../public/notifications.js';
@@ -278,6 +278,24 @@ test('Workbench messages resolve only unambiguous direction authors and cannot c
   assert.equal(chat.reconcile('thread', [{ ...message('report', { pane: '%3' }), id: 1, text: 'Same text' }]).changed, false);
   assert.equal(chat.deliveries('thread').length, 1);
   assert.equal(chat.reconcile('thread', [{ role: 'user', id: 2, text: 'Same text' }]).changed, true);
+});
+
+test('direction status history suppresses repeated rosters across pages and keeps real changes', () => {
+  const status = (id, members) => ({ id, role: 'workbench', workbench: { kind: 'status', members } });
+  const idle = { pane: '%3', title: 'Review', state: 'idle' };
+  const done = { pane: '%6', title: 'Build', state: 'done' };
+  const blocked = { ...idle, state: 'blocked' };
+  const rows = new Map();
+  const add = (...messages) => messages.forEach((message) => rows.set(message.id, message));
+  const notices = () => [...directionStatusDuplicates(rows)];
+  add(status(30, [idle, done]), { id: 40, role: 'user' },
+    { id: 45, role: 'workbench', workbench: { kind: 'report' } },
+    status(50, [done, idle]), status(60, [blocked, done]), status(70, [idle, done]));
+  assert.deepEqual(notices(), [[30, false], [50, true], [60, false], [70, false]]);
+  add(status(10, [done]), status(20, [done, idle]));
+  assert.deepEqual(notices(), [[10, false], [20, false], [30, true], [50, true], [60, false], [70, false]]);
+  add(status(80, [{ ...idle, title: 'Updated review' }, done]));
+  assert.deepEqual(notices().at(-1), [80, false]);
 });
 
 test('history folding tracks the last user request and last report per sender across pages', () => {

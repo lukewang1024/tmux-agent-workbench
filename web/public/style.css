@@ -108,7 +108,6 @@ button:disabled { opacity: .51; cursor: default; }
 .record-row.worker-row { padding-inline-start: 14px; }
 .record-row.expert-row { padding-inline-start: 2px; border-inline-start: 0; background: var(--quiet); }
 .expert-row .agent-meta { font-weight: 650; }
-.expert-state { color: color-mix(in srgb, var(--state-color, var(--muted)), var(--ink) 45%); font-size: 11px; white-space: nowrap; }
 .agent-row { display: grid; grid-template-columns: 27px minmax(0, 1fr) auto; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 45px; border: 0; background: transparent; text-align: left; padding: 4px 7px; }
 .agent-tag { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--wash); color: var(--accent); font: 700 12px/1 var(--mono); }
 .agent-tag.brand { background: var(--brand-tile); border: 1px solid var(--brand-line); }
@@ -118,7 +117,7 @@ button:disabled { opacity: .51; cursor: default; }
 .agent-row b { font-size: 13px; font-weight: 680; }
 .agent-meta { color: var(--muted); font-size: 11px; }
 .state-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--state-color, var(--muted)); }
-.record-state { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 12px; }
+.record-state { display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px; min-width: 12px; }
 .row-action { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-width: 32px; min-height: 34px; padding: 0 4px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 11px; }
 .row-action .glyph { width: 16px; height: 16px; }
 :is(.group-sort, .group-new-agent) { flex: none; min-block-size: 29px; }
@@ -301,7 +300,6 @@ button:disabled { opacity: .51; cursor: default; }
 .direction-status-list { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 8px; padding: 0; margin: 0; list-style: none; }
 .direction-status-list li { display: flex; align-items: center; gap: 6px; max-inline-size: 100%; padding: 2px 8px; border-radius: 8px; background: var(--quiet); }
 .direction-status-list .status-author { min-inline-size: 0; overflow-wrap: anywhere; }
-.direction-status-list .status-state { white-space: nowrap; }
 .direction-status-list .state-dot { inline-size: 6px; block-size: 6px; }
 .message.human { margin-left: 26px; }
 .outgoing-row { position: relative; inline-size: fit-content; max-inline-size: 100%; margin-inline-start: auto; }

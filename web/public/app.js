@@ -1,6 +1,6 @@
 import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
@@ -726,7 +726,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
   badge.dataset.tooltip = state;
   const dot = make('span', 'state-dot');
   dot.setAttribute('aria-hidden', 'true');
-  badge.append(dot, make('span', item.expert ? 'expert-state' : 'sr-only', state));
+  badge.append(dot, make('span', 'sr-only', state));
   row.append(agentTag(item.kind, session ? 'sessions' : 'terminal'), copy, badge);
   container.append(row);
   if (row.dataset.record === focusKey) restoreFocusOnFrame(row);
@@ -1859,10 +1859,12 @@ function directionStatusList(members, machine) {
   const list = make('ul', 'direction-status-list');
   for (const { author, state } of members) {
     const item = make('li');
+    const label = directionStateName(state);
+    item.dataset.tooltip = label;
     const dot = make('span', 'state-dot');
     dot.setAttribute('aria-hidden', 'true');
     dot.style.setProperty('--state-color', stateToken(state, machine));
-    item.append(dot, make('span', 'status-author', author), make('span', 'status-state', directionStateName(state)));
+    item.append(dot, make('span', 'status-author', author), make('span', 'sr-only', label));
     list.append(item);
   }
   return list;
@@ -1953,6 +1955,11 @@ function renderHistory(target, added, older) {
   const scroller = byId('history');
   const height = scroller.scrollHeight;
   const top = scroller.scrollTop;
+  const hasStatus = added.some((row) => row.workbench?.kind === 'status');
+  const anchor = older && hasStatus ? [...messages.children].find((row) =>
+    row.classList.contains('message') && !row.classList.contains('workbench-status')
+    && row.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top) : null;
+  const anchorTop = anchor?.getBoundingClientRect().top;
   const { changed: deliveriesChanged, previews } = reconcileDeliveries(target.key, added);
   paintMessageSelection();
   if (!target.rows.size) {
@@ -2023,6 +2030,19 @@ function renderHistory(target, added, older) {
     }
     return element;
   });
+  if (hasStatus) {
+    let selectionChanged = false;
+    for (const [id, duplicate] of directionStatusDuplicates(target.rows)) {
+      const element = target.elements.get(id);
+      element.hidden = duplicate;
+      if (duplicate && target.selected?.delete(id)) {
+        element.querySelector('.message-pick').checked = false;
+        element.classList.remove('picked');
+        selectionChanged = true;
+      }
+    }
+    if (selectionChanged) paintMessageSelection();
+  }
   if (older) messages.prepend(...rows);
   else messages.append(...rows);
 
@@ -2036,7 +2056,8 @@ function renderHistory(target, added, older) {
   refreshMessageFolds(newFolds);
 
   if (older) {
-    scroller.scrollTop = top + scroller.scrollHeight - height;
+    if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    else scroller.scrollTop = top + scroller.scrollHeight - height;
     if (target.messageAnchor && Math.abs(top - target.messageAnchor.scrollTop) < 1) {
       target.messageAnchor.scrollTop = scroller.scrollTop;
     }
