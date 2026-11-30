@@ -3,27 +3,27 @@ import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 const userLimits = { threshold: 3, previewLines: 3 };
 const reportLimits = { threshold: 1, previewLines: 1 };
 const assistantLimits = { threshold: 12, previewLines: 6 };
-
-function reportSender(row) {
-  return row.role === 'workbench' && row.workbench?.kind === 'report'
-    && /^%\d+$/.test(row.workbench.pane || '') ? row.workbench.pane : null;
-}
+const unfoldedTurns = 3;
 
 export function* historicalMessageLimits(rows) {
-  let latestUser = -1;
-  const latestReport = new Map();
-  for (const row of rows.values()) {
-    if (row.role === 'user') latestUser = Math.max(latestUser, row.id);
-    const sender = reportSender(row);
-    if (sender) latestReport.set(sender, Math.max(latestReport.get(sender) ?? -1, row.id));
+  // Older pages can arrive after the newest page, so use message order.
+  const recentUsers = [];
+  for (const { id, role } of rows.values()) {
+    if (role !== 'user' || (recentUsers.length === unfoldedTurns && id < recentUsers[0])) continue;
+    recentUsers.push(id);
+    recentUsers.sort((left, right) => left - right);
+    if (recentUsers.length > unfoldedTurns) recentUsers.shift();
   }
+  if (recentUsers.length < unfoldedTurns) return;
+
   for (const row of rows.values()) {
+    if (row.id >= recentUsers[0]) continue;
     if (row.role === 'workbench' && row.workbench?.kind === 'report') {
-      const newestFromSender = latestReport.get(reportSender(row)) ?? row.id;
-      if (row.id < latestUser || row.id < newestFromSender) yield [row.id, reportLimits];
-    } else if (row.id < latestUser) {
-      if (row.role === 'user') yield [row.id, userLimits];
-      if (row.role === 'assistant') yield [row.id, assistantLimits];
+      yield [row.id, reportLimits];
+    } else if (row.role === 'user') {
+      yield [row.id, userLimits];
+    } else if (row.role === 'assistant') {
+      yield [row.id, assistantLimits];
     }
   }
 }
