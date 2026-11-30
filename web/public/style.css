@@ -327,7 +327,7 @@ button:disabled { opacity: .51; cursor: default; }
 .report-source { overflow-wrap: anywhere; }
 .report-author { color: var(--ink); font-size: 12px; font-weight: 680; }
 .message.workbench-status { color: var(--muted); font-size: 12px; }
-.direction-status-list { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 0; margin: 0; list-style: none; }
+.direction-status-list { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 4px 14px; padding: 0; margin: 0; list-style: none; }
 .direction-status-list li { max-inline-size: 100%; }
 .direction-status-member {
   display: flex; align-items: center; gap: 5px; max-inline-size: 100%;
