@@ -115,6 +115,7 @@ export function stripGoalContext(text) {
 
 const directionReportHeader = /^\[Workbench direction · Subagent report · (%\d+)\]\r?\n/;
 const directionAssignmentHeader = /^\[Workbench direction · Expert assignment · (%\d+)\]\r?\n/;
+const inboxAssignmentHeader = /^\[Workbench Inbox · 用户委派\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
@@ -132,6 +133,13 @@ export function workbenchHistoryMessages(messages) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
+    const inbox = message.text.match(inboxAssignmentHeader);
+    if (inbox) {
+      const body = message.text.slice(inbox[0].length);
+      const text = [inbox[1]?.trim(), body].filter((part) => part?.trim()).join('\n\n');
+      if (!text) return message;
+      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', title: 'Inbox' } };
+    }
     const assignment = message.text.match(directionAssignmentHeader);
     if (assignment) {
       const text = message.text.slice(assignment[0].length);

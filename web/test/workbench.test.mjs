@@ -361,6 +361,30 @@ test('expert assignments show the sender and Markdown body as Workbench records'
     { kind: 'assignment', author: 'Direction expert' });
 });
 
+test('Inbox delegations share the assignment format and reports keep their sender', () => {
+  const header = '[Workbench Inbox · 用户委派]';
+  const subject = 'Workbench Web 消息队列可见性';
+  const body = 'Check **two** queued messages.\n\n- Verify delivery.';
+  const user = (text, fields) => ({ role: 'user', text, ...fields });
+  const ordinary = [user('Example:\n' + header + '\n' + body), user(header), user(header + 'Unexpected\n' + body),
+    user(header + '\n' + body, { role: 'assistant' }), user(header + '\n' + body, { images: 1 })];
+  const [inbox, withoutSubject, direction, report, ...unclassified] = workbenchHistoryMessages([
+    user(header + ' ' + subject + '\r\n' + body), user(header + '\n' + body),
+    user('[Workbench direction · Expert assignment · %3]\n' + body),
+    user('[Workbench direction · Subagent report · %3]\n[Workbench report metadata] {"title":"Workbench owner"}\n' + body),
+    ...ordinary,
+  ]);
+  assert.deepEqual(inbox, { role: 'workbench', text: subject + '\n\n' + body,
+    workbench: { kind: 'assignment', title: 'Inbox' } });
+  assert.deepEqual(withoutSubject, { ...inbox, text: body });
+  assert.deepEqual(unclassified, ordinary);
+  const author = (row, direction, agents = []) => workbenchMessage(row, direction, agents, 'Subagent', 'Direction expert');
+  assert.deepEqual(author(inbox, 'workbench'), { kind: 'assignment', author: 'Inbox' });
+  assert.deepEqual(author(direction, 'workbench', [{ direction: 'workbench', pane: { pane: '%3' }, title: 'Workbench owner' }]),
+    { kind: 'assignment', author: 'Workbench owner' });
+  assert.deepEqual(author(report, 'inbox'), { kind: 'report', author: 'Workbench owner' });
+});
+
 test('history folding tracks the last user request and last report per sender across pages', () => {
   const message = (id, role, workbench) => ({ id, role, workbench });
   const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });

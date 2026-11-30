@@ -1905,6 +1905,17 @@ function quoteBlock(quote) {
   return block;
 }
 
+function workbenchMessageHeading({ kind, author }, pick) {
+  const assignment = kind === 'assignment';
+  const meta = make('div', 'message-meta');
+  const source = make('span', 'report-source');
+  source.append(t(assignment ? 'directionAssignmentFrom' : 'directionReportFrom') + ' ',
+    make('strong', 'report-author', author));
+  if (pick) meta.append(pick);
+  meta.append(glyph(assignment ? 'select' : 'megaphone'), source);
+  return meta;
+}
+
 function renderQueuedMessage(row) {
   const item = make('div', 'chat-queue-item');
   const machine = machines.find(({ id }) => id === active?.node);
@@ -1916,8 +1927,7 @@ function renderQueuedMessage(row) {
     item.append(make('b', 'sheet-note', t('directionStatus')));
     text = metadata.members.map(({ author, state }) => author + ' · ' + directionStateName(state)).join('\n');
   } else if (metadata) {
-    const label = t(metadata.kind === 'assignment' ? 'directionAssignmentFrom' : 'directionReportFrom');
-    item.append(make('b', 'sheet-note', label + ' ' + metadata.author));
+    item.append(workbenchMessageHeading(metadata));
   } else if (reply) {
     item.append(quoteBlock(reply.quote));
     text = reply.text;
@@ -2142,12 +2152,7 @@ function renderHistory(target, added, older) {
     if (workbench?.kind === 'report' || workbench?.kind === 'assignment') {
       const assignment = workbench.kind === 'assignment';
       element.setAttribute('aria-label', t(assignment ? 'directionAssignment' : 'directionReport'));
-      const meta = make('div', 'message-meta');
-      const source = make('span', 'report-source');
-      source.append(t(assignment ? 'directionAssignmentFrom' : 'directionReportFrom') + ' ',
-        make('strong', 'report-author', workbench.author));
-      meta.append(pick, glyph(assignment ? 'select' : 'megaphone'), source);
-      element.append(meta, messageContent(row.text || '', false));
+      element.append(workbenchMessageHeading(workbench, pick), messageContent(row.text || '', false));
     } else if (workbench?.kind === 'status') {
       element.setAttribute('aria-label', t('directionStatus'));
       element.append(pick, directionStatusList(workbench.members, machine));
