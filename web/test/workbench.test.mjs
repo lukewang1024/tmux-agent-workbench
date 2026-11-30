@@ -514,6 +514,8 @@ test('Workbench direction messages project readable reports and preserve ordinar
     message(7, '[Workbench direction · Subagent report · %934]\n未找到旧名称'),
     message(8, header + '\n[Workbench report metadata] {"title":"只有名字"}\n'),
     { ...message(9, header + '\n图片'), images: 1 },
+    message(10, status + '\n[{"pane":"%1526","state":"blocked","blockedReason":"hook_review"}]'),
+    message(11, status + '\n[{"pane":"%1526","state":"blocked","blockedReason":"unknown"}]'),
   ];
   const projected = workbenchHistoryMessages(rows);
   assert.deepEqual(projected[0], { ...rows[0], role: 'workbench', text: '', workbench: {
@@ -527,6 +529,8 @@ test('Workbench direction messages project readable reports and preserve ordinar
   } });
   assert.deepEqual(projected[6].workbench, { kind: 'report', pane: '%934', title: undefined });
   for (const index of [3, 4, 5, 7, 8]) assert.strictEqual(projected[index], rows[index]);
+  assert.equal(projected[9].workbench.members[0].blockedReason, 'hook_review');
+  assert.equal(projected[10].workbench.members[0].blockedReason, undefined);
 });
 
 test('Codex history groups tool metadata by message and counts unfinished calls in the current turn', async (t) => {
@@ -1200,23 +1204,23 @@ test('terminal arrow buttons and keyboard input follow the pane cursor mode', as
   const socket = join(directory, 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
   const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
-    "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=13 of=input 2>/dev/null; exec sleep 20");
+    "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=14 of=input 2>/dev/null; exec sleep 20");
   const node = new LocalNode({ socket });
   try {
     for (let tries = 0; tries < 30 && !tmux('capture-pane', '-pt', pane).includes('ready'); tries++) await delay(25);
     assert.ok(tmux('capture-pane', '-pt', pane).includes('ready'));
     const [target] = await node.panes();
     const { watch } = await node.watchOpen(target.key);
-    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\r']) {
+    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r']) {
       await node.request('input', { watch, data });
     }
     let delivered;
     for (let tries = 0; tries < 30; tries++) {
       delivered = await readFile(join(directory, 'input')).catch(() => null);
-      if (delivered?.length === 13) break;
+      if (delivered?.length === 14) break;
       await delay(25);
     }
-    assert.deepEqual(delivered, Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\r'));
+    assert.deepEqual(delivered, Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r'));
   } finally {
     node.close();
     tmux('kill-server');
@@ -1318,8 +1322,10 @@ test('Inbox and Retrospective stay first without losing ordinary pins or subagen
     const retro = sessions[1].session_id;
     const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', retro + ':', '-n', 'Worker window', 'sleep 45');
     const window = tmux('display-message', '-p', '-t', pane, '#{window_id}');
-    agents.push({ instance_id: 'worker', kind: 'codex', label: 'Worker window', display_state: 'idle',
+    agents.push({ instance_id: 'worker', kind: 'codex', label: 'Worker window', display_state: 'blocked',
+      rule_id: 'codex-hook-review', process: { pid: 123, started_at_ticks: 456 },
       target: { pane_id: pane, session_id: retro, session_name: 'Retrospective' } });
+    node.history.activeThreads = async () => new Map();
     pinnedAgents.unshift({ agent: 'worker', pane, window, session: retro, title: 'Worker window', state: 'idle' });
     sessions[1].last_active_pane_id = pane;
     node.snapshot = async (_fresh, hidden) => ({ sessions, agents, sidebar: {
@@ -1330,7 +1336,13 @@ test('Inbox and Retrospective stay first without losing ordinary pins or subagen
     assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[2].session_id, sessions[1].session_id, sessions[0].session_id]);
     assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'Retrospective', 'worker', 'Other']);
     assert.deepEqual(catalog.pinnedAgents[2].worker, worker);
-    assert.deepEqual(catalog.agents.find(({ id }) => id === 'worker').worker, worker);
+    const blocked = catalog.agents.find(({ id }) => id === 'worker');
+    assert.deepEqual(blocked.worker, worker);
+    assert.equal(blocked.thread, null);
+    assert.equal(blocked.chat, true);
+    assert.equal(blocked.blockedReason, 'hook_review');
+    assert.equal(catalog.pinnedAgents[2].state, 'blocked');
+    assert.equal(catalog.pinnedAgents[2].blockedReason, 'hook_review');
     assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[2].worker,
       { direction: true, title: 'Worker window' });
     const [inbox] = catalog.pinnedAgents;

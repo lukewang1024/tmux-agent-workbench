@@ -38,7 +38,7 @@ const webCommands = ['model', 'permissions', 'skills'].map((name) => ({ name, la
 const terminalNavigationKeys = new Map([
   ['\x1b[A', 'Up'], ['\x1bOA', 'Up'], ['\x1b[B', 'Down'], ['\x1bOB', 'Down'],
   ['\x1b[C', 'Right'], ['\x1bOC', 'Right'], ['\x1b[D', 'Left'], ['\x1bOD', 'Left'],
-  ['\r', 'Enter'],
+  ['\x1b', 'Escape'], ['\r', 'Enter'],
 ]);
 
 function newSessionName(value) {
@@ -237,6 +237,8 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
+        ...(runningCodex && agent.display_state === 'blocked' && agent.rule_id === 'codex-hook-review'
+          && { blockedReason: 'hook_review' }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
       };
@@ -288,7 +290,8 @@ export class LocalNode {
         id: agent?.id || card.window, title: agent?.title || card.title, pane,
         ...(agent?.worker && { worker: agent.worker }),
         ...(agent?.fixedPin && { fixedPin: true }),
-        state: agent?.expert ? agent.state : card.state,
+        state: agent?.expert || agent?.blockedReason ? agent.state : card.state,
+        ...(agent?.blockedReason && { blockedReason: agent.blockedReason }),
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,

@@ -45,11 +45,12 @@ export function subdirectionForm({ t, target, create, open }) {
       submit.textContent = t('addSubdirection');
       return;
     }
-    const notice = make('p', 'sheet-note', t('subdirectionCreated', { name: name.value.trim() }));
+    const notice = make('p', 'sheet-note', result.hookReview
+      ? t('agentHookReview') : t('subdirectionCreated', { name: name.value.trim() }));
     notice.setAttribute('role', 'status');
     form.replaceChildren(notice, error);
     if (!result.pane) return;
-    const action = make('button', 'primary', t('openAgentNotice'));
+    const action = make('button', 'primary', t(result.hookReview ? 'respondInTerminal' : 'openAgentNotice'));
     action.type = 'button';
     action.addEventListener('click', async () => {
       if (action.disabled) return;

@@ -162,10 +162,10 @@ export function workbenchHistoryMessages(messages) {
     const rows = parseMetadata(status[1]);
     if (!Array.isArray(rows) || !rows.length || rows.some((row) => typeof row?.pane !== 'string'
       || !/^%\d+$/.test(row.pane) || !directionStates.has(row.state))) return message;
-    const members = rows.map(({ pane, state, title }) => {
+    const members = rows.map(({ pane, state, title, blockedReason }) => {
       title = reportTitle(title);
       if (title) titles.set(pane, title);
-      return { pane, state, title };
+      return { pane, state, title, ...(state === 'blocked' && blockedReason === 'hook_review' && { blockedReason }) };
     });
     return { ...message, role: 'workbench', text: '', workbench: { kind: 'status', members } };
   });

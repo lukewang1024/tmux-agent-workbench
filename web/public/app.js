@@ -782,7 +782,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pin
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
     kindName: kindNames[item.kind],
-    state: stateNames[item.state] || stateNames.unknown,
+    state: directionStateName(item.state, item.blockedReason),
     color: stateToken(item.state, machine),
     sessionExpanded: expandedSessions.has(key),
     teamExpanded: expanded.has(teamKey),
@@ -1003,6 +1003,7 @@ function showDirectionChats() {
     const detail = [
       t(roles[item.role]), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
       item.role === 'subowner' && item.pane.directionComplete && t('done'),
+      item.agent?.blockedReason === 'hook_review' && t('blockedHookReview'),
       !item.chat && t('openTerminal'), current && t('currentConversation'),
     ].filter(Boolean).join(' · ');
     const row = choice(item.title, detail, () => {
@@ -1028,7 +1029,10 @@ function showDirectionChats() {
 }
 
 function openDirectionMember(machine, member) {
-  if (!member.chat) { openPaneTerminal(machine.id, member.pane); return; }
+  if (!member.chat || member.agent?.blockedReason === 'hook_review') {
+    openPaneTerminal(machine.id, member.pane, { takeInput: member.agent?.state === 'blocked' });
+    return;
+  }
   const targetScope = scope === 'all' ? scope : machine.id;
   if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
   openRecord(withMachine(member.agent, machine));
@@ -1044,19 +1048,21 @@ function showSubdirectionForm(target, trigger) {
   };
   const initial = location();
   if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
+  const memberFor = (machine, pane) => pane && directionConversations(machine, target.session, target.direction)
+    ?.members.find((item) => item.role === 'subowner' && item.pane.key === pane.key);
   const form = subdirectionForm({
     t, target: { direction: initial.session.title, machine: initial.machine.name },
     async create(fields) {
       if (!location()) throw new Error(t('directionChatUnavailable'));
       const created = await api('/api/subdirections', 'POST', { ...target, ...fields });
       await refresh(true);
-      return created;
+      const member = memberFor(location()?.machine, created.pane);
+      return { ...created, hookReview: member?.agent?.blockedReason === 'hook_review' };
     },
     async open(pane) {
       await refresh(true);
       const machine = machines.find(({ id }) => id === target.node);
-      const created = directionConversations(machine, target.session, target.direction)?.members
-        .find((item) => item.role === 'subowner' && item.pane.key === pane.key);
+      const created = memberFor(machine, pane);
       if (!created) throw new Error(t('directionChatUnavailable'));
       closeSheet();
       openDirectionMember(machine, created);
@@ -1207,6 +1213,11 @@ function paintComposer() {
   if (display.textContent !== label) display.textContent = label;
   const blocked = active.state === 'blocked';
   byId('chat-blocked').hidden = !blocked;
+  if (blocked) {
+    const message = byId('chat-blocked-message');
+    const text = t(active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
+    if (message.textContent !== text) message.textContent = text;
+  }
   byId('chat-open-terminal').disabled = reauthRequired || disconnected;
   display.dataset.tooltip = ready || blocked ? '' : t('agentInputUnavailable');
   const stop = byId('stop-agent');
@@ -1808,7 +1819,8 @@ async function jumpToUserMessage(direction) {
   }
 }
 
-function directionStateName(state) {
+function directionStateName(state, blockedReason) {
+  if (state === 'blocked' && blockedReason === 'hook_review') return t('blockedHookReview');
   return Object.hasOwn(stateNames, state) ? stateNames[state] : stateNames.unknown;
 }
 
@@ -1818,8 +1830,8 @@ function readableMessages(rows) {
     if (workbench?.kind === 'report') return [workbench.author, row.text].filter(Boolean).join('\n');
     if (workbench?.kind === 'assignment') return [t('directionAssignmentFrom') + ' ' + workbench.author, row.text].join('\n');
     if (workbench?.kind === 'status') {
-      return [t('directionStatus'), ...workbench.members.map(({ author, state }) =>
-        author + ' · ' + directionStateName(state))].join('\n');
+      return [t('directionStatus'), ...workbench.members.map(({ author, state, blockedReason }) =>
+        author + ' · ' + directionStateName(state, blockedReason))].join('\n');
     }
     return row.quote
       ? [quoteLabel(row.quote), row.quote.excerpt.split('\n').map((line) => '> ' + line).join('\n'), row.text]
@@ -2042,7 +2054,7 @@ function messageContent(text, human, images = [], preview, quote) {
 function directionStatusList(members, machine) {
   const list = make('ul', 'direction-status-list');
   const chats = directionChats();
-  for (const { author, state, pane } of members) {
+  for (const { author, state, pane, blockedReason } of members) {
     const item = make('li');
     const match = chats?.members.find((entry) =>
       entry.chat && entry.pane.key !== chats.pane && entry.pane.pane === pane && entry.title === author);
@@ -2054,7 +2066,7 @@ function directionStatusList(members, machine) {
       if (!target) { toast(t('directionChatUnavailable')); return; }
       openDirectionMember(latest.machine, target);
     }) : make('span', 'direction-status-member');
-    const label = directionStateName(state);
+    const label = directionStateName(state, blockedReason);
     content.dataset.tooltip = label;
     const dot = make('span', 'state-dot');
     dot.setAttribute('aria-hidden', 'true');

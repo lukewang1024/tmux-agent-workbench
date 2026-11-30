@@ -541,6 +541,9 @@ pub fn catalog(paths: &Paths, server: &ServerIdentity, session: &str) -> Result<
                 "teamRole": role,
                 "owner": pane.and_then(|pane| pane.owner(&panes)),
             });
+            if agent.needs_hook_review() {
+                member["blockedReason"] = json!("hook_review");
+            }
             if let Some(team_pane) = pane.filter(|pane| pane.is_team_pane()) {
                 member["teamPane"] = json!(true);
                 if !team_pane.team.agent_role.is_empty() {
@@ -987,6 +990,12 @@ pub fn send(
         })
         .filter(|agent| interactive(agent))
         .ok_or("the recipient needs a live Codex session")?;
+    if recipient.needs_hook_review() {
+        return Err(format!(
+            "the recipient is waiting for Codex hook review in terminal {}",
+            destination.pane
+        ));
+    }
     let thread = recipient
         .hook_session_id
         .as_deref()
@@ -1050,7 +1059,7 @@ fn queue(thread: &str, body: &str) -> Result<(), String> {
 #[derive(Default)]
 pub(crate) struct Maintenance {
     attempts: HashMap<String, Instant>,
-    states: HashMap<String, HashMap<String, DisplayState>>,
+    states: HashMap<String, HashMap<String, (DisplayState, bool)>>,
     notice_attempts: HashMap<String, Instant>,
 }
 
@@ -1158,14 +1167,24 @@ impl Maintenance {
                     && !agent.stale
             })
             .collect();
-        let changed: Vec<_> = agents.iter().filter(|agent| match previous.get(&agent.instance_id) {
-            None => true,
-            Some(state) => *state != agent.display_state && agent.display_state == DisplayState::Blocked,
-        }).map(|agent| json!({ "pane": agent.target.pane_id, "title": agent.label, "state": agent.display_state })).collect();
-        let current = agents
-            .into_iter()
-            .map(|agent| (agent.instance_id.clone(), agent.display_state))
-            .collect();
+        let mut changed = Vec::new();
+        let mut current = HashMap::new();
+        for agent in agents {
+            let hook_review = agent.needs_hook_review();
+            let state = (agent.display_state, hook_review);
+            if previous
+                .get(&agent.instance_id)
+                .is_none_or(|old| *old != state && agent.display_state == DisplayState::Blocked)
+            {
+                let mut member = json!({ "pane": agent.target.pane_id,
+                    "title": agent.label, "state": agent.display_state });
+                if hook_review {
+                    member["blockedReason"] = json!("hook_review");
+                }
+                changed.push(member);
+            }
+            current.insert(agent.instance_id.clone(), state);
+        }
         if changed.is_empty() {
             *previous = current;
             return;

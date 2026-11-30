@@ -69,6 +69,7 @@ export function workbenchMessage(message, direction, agents, fallback, assignmen
   return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
     .map((member) => ({
       author: author(member), state: member.state,
+      ...(member.state === 'blocked' && member.blockedReason === 'hook_review' && { blockedReason: member.blockedReason }),
       ...(typeof member.pane === 'string' && { pane: member.pane }),
     })) };
 }
@@ -100,7 +101,7 @@ export function* directionStatusDuplicates(rows) {
   let previous;
   for (const { id, workbench } of statuses) {
     const roster = workbench.members.filter((member) => typeof member?.state === 'string')
-      .map(({ pane, state, title }) => JSON.stringify([pane, state, title || ''])).sort();
+      .map(({ pane, state, title, blockedReason }) => JSON.stringify([pane, state, title || '', blockedReason || ''])).sort();
     const signature = JSON.stringify(roster);
     yield [id, signature === previous];
     previous = signature;

@@ -2003,7 +2003,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     name,
                     message,
                 } => {
-                    serde_json::json!({ "pane": direction::spawn(&paths, &server, session.as_deref(), name.as_deref(), message.as_deref())? })
+                    serde_json::json!({ "pane": direction::spawn(&paths, &server, session.as_deref(), name.as_deref(), message.as_deref())?, "launchState": "starting" })
                 }
                 DirectionCommand::AddSubdirection {
                     session,
@@ -2011,7 +2011,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     name,
                     message,
                 } => {
-                    serde_json::json!({ "pane": direction::add_subdirection(&paths, &server, &session, &expected, &name, message.as_deref())? })
+                    serde_json::json!({ "pane": direction::add_subdirection(&paths, &server, &session, &expected, &name, message.as_deref())?, "launchState": "starting" })
                 }
                 DirectionCommand::Assign { pane, message } => {
                     direction::send(&paths, &server, Some(&pane), &message)?;

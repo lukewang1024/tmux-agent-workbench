@@ -194,6 +194,14 @@ pub struct AgentSnapshot {
     pub conversations: Vec<ConversationSnapshot>,
 }
 
+impl AgentSnapshot {
+    pub(crate) fn needs_hook_review(&self) -> bool {
+        self.kind == AgentKind::Codex
+            && self.display_state == DisplayState::Blocked
+            && self.rule_id.as_deref() == Some("codex-hook-review")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProgress {
     pub completed: u32,

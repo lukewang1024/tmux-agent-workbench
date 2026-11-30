@@ -4112,6 +4112,9 @@ fn meaningful_topic(topic: &str) -> bool {
 }
 
 pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
+    if agent.needs_hook_review() {
+        return crate::ui_language::text("Hook review", "Hook 待确认").to_owned();
+    }
     if agent.display_state == DisplayState::Blocked
         && agent.base_state != crate::model::BaseState::Blocked
         && agent.hook_health == crate::model::HookHealth::Conflict

@@ -564,6 +564,36 @@ matcher = { contains = { value = "approval ready" } }"#;
     }
 
     #[test]
+    fn codex_startup_hook_review_is_a_visible_blocker() {
+        let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let codex = set.get(AgentKind::Codex);
+        let picker = "  Hooks need review\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n  1. Review hooks\n  2. Trust all and continue\n› 3. Continue without trusting (hooks won't run)\n  enter confirm · esc skip\n";
+        let blocked = codex.classify(picker, "codex");
+        assert_eq!(blocked.state, BaseState::Blocked);
+        assert_eq!(blocked.reason_category.as_deref(), Some("hook_review"));
+        assert_eq!(blocked.rule_id.as_deref(), Some("codex-hook-review"));
+        assert!(blocked.strong_visible_signal);
+        assert_eq!(
+            codex
+                .classify(
+                    "warning: Hooks need review\n› Ask Codex to do anything\n gpt-5.5",
+                    "codex"
+                )
+                .state,
+            BaseState::Idle
+        );
+        assert_eq!(
+            codex
+                .classify(
+                    &format!("{picker}\n› Ask Codex to do anything\n gpt-5.5"),
+                    "codex"
+                )
+                .state,
+            BaseState::Idle
+        );
+    }
+
+    #[test]
     fn traex_prompt_with_placeholder_is_idle() {
         let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
         let content =
