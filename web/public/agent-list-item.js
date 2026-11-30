@@ -42,6 +42,7 @@ export function agentListItem(item, options) {
   const { t, key, current, focusKey, sidebar, icon, state, color, pinned, pinnedSection, open, mountMenu } = options;
   const container = make('div', 'record-row');
   container.classList.toggle('worker-row', Boolean(item.worker));
+  container.classList.toggle('direction-member-row', Boolean(item.worker?.direction && !pinnedSection));
   container.classList.toggle('expert-row', Boolean(item.expert));
   container.classList.toggle('session-record', Boolean(item.sessionRecord));
   container.style.setProperty('--state-color', color);

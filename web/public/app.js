@@ -383,11 +383,11 @@ function back() {
   focus('list-heading');
 }
 
-function paint() {
+function paint(workspaceOptions) {
   app.dataset.route = route;
   workspace.hidden = !isWorkspace();
   byId('login').hidden = route !== 'login';
-  if (isWorkspace()) paintWorkspace();
+  if (isWorkspace()) paintWorkspace(workspaceOptions);
   else {
     paintPalette();
     terminalView.close();
@@ -512,15 +512,30 @@ function records(machine) {
   return { rows, pinned: (machine.pinnedAgents || []).map((item) => withMachine(item, machine)) };
 }
 
-function paintWorkspace() {
+function revealSelectedDirection(machine, selected) {
+  if (!selected.startsWith(machine.id + '/')) return;
+  const member = machine.agents?.find((item) => recordKey(withMachine(item, machine)) === selected);
+  if (!member) return;
+  let owner;
+  for (const { id, team, worker } of machine.sidebar?.agentRows || []) {
+    if (!worker) owner = team?.direction ? id : undefined;
+    else if (worker.direction && id === member.id && owner) {
+      expandedTeams.add(machine.id + '/' + owner);
+      return;
+    }
+  }
+}
+
+function paintWorkspace({ revealDirection = false } = {}) {
   paintPalette();
   const visibleMachines = scopedMachines();
+  const selected = selection.get(route);
   const rows = visibleMachines.flatMap((machine) => {
+    if (revealDirection && route === 'agents' && selected) revealSelectedDirection(machine, selected);
     const { rows, pinned } = records(machine);
     return [...rows.filter((item) => item.id), ...pinned];
   });
   const previous = conversationKey();
-  const selected = selection.get(route);
   let current = rows.find((item) => recordKey(item) === selected);
   if (!current && opened) {
     // Search can open records outside the sidebar filters or inside a collapsed team.
@@ -844,8 +859,8 @@ function openRecord(item, { target = route, node = scope } = {}) {
   launching = null;
   opened = true;
   selection.set(route, recordKey(item));
-  if (changesWorkspace) paint();
-  else paintWorkspace();
+  if (changesWorkspace) paint({ revealDirection: true });
+  else paintWorkspace({ revealDirection: true });
   save('pushState', goesBack);
   if (mobile.matches) focus('detail-name');
   acknowledgeOpened(item, selectedPane.get(recordKey(item)) || item.pane?.key);
@@ -1173,7 +1188,7 @@ function paintComposer() {
   byId('chat-next-turn').hidden = !queued?.model && !queued?.permission;
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(pendingStop ? 'working' : state, { id: active.node }));
-  composerLabel.toggleAttribute('data-working', working || pendingStop);
+  composerLabel.toggleAttribute('data-working', working && !pendingStop);
   if (mainSheet.isOpen && settingsEditor?.form.isConnected) settingsEditor.update();
   resizeComposer();
 }
@@ -2765,7 +2780,7 @@ window.addEventListener('popstate', (event) => {
     scope = saved.scope;
     opened = saved.opened;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
-    paint();
+    paint({ revealDirection: opened });
   }
   if (route === 'agents' && transcript && saved.messageSelection === transcript.key) {
     transcript.selected ??= new Set();

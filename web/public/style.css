@@ -112,6 +112,7 @@ button:disabled { opacity: .51; cursor: default; }
 .record-title-group { display: flex; align-items: center; flex: 1; min-inline-size: 0; }
 .record-title-group:has(> .direction-toggle) { flex: 0 1 auto; }
 .agent-row { display: flex; align-items: center; gap: 8px; flex: 1; min-inline-size: 0; min-height: 45px; border: 0; background: transparent; text-align: left; padding: 4px 7px; }
+.direction-member-row .agent-row { padding-inline-start: 15px; }
 .agent-row > .agent-tag { flex: none; }
 .record-title-group:has(> .direction-toggle) .agent-row { padding-inline-end: 3px; }
 .record-copy { min-inline-size: 0; }
