@@ -45,6 +45,26 @@ export function normalizeHistoryMessage(message) {
   return { ...message, text };
 }
 
+export function workbenchMessage(message, direction, agents, fallback) {
+  const metadata = message.workbench;
+  if (message.role !== 'workbench' || !['report', 'status'].includes(metadata?.kind)) return null;
+
+  const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
+  function author(member) {
+    const label = title(member.title);
+    if (label) return label;
+    if (!direction || typeof member.pane !== 'string' || !/^%\d+$/.test(member.pane)) return fallback;
+    const matches = agents.filter((agent) => agent.direction === direction && agent.pane?.pane === member.pane
+      && !agent.stale && !agent.exited);
+    return matches.length === 1 ? title(matches[0].title) || fallback : fallback;
+  }
+
+  if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
+  const members = Array.isArray(metadata.members) ? metadata.members : [];
+  return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
+    .map((member) => ({ author: author(member), state: member.state })) };
+}
+
 export class ChatState {
   #storage;
   #drafts = new Map();

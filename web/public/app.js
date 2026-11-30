@@ -1,6 +1,6 @@
 import { actionMenuAnchor, mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, normalizeHistoryMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, normalizeHistoryMessage, workbenchMessage } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
@@ -1054,7 +1054,8 @@ function paintDetail() {
   refreshChatStatus();
   const key = conversationKey();
   if (transcript?.key !== key) {
-    transcript = { key, rows: new Map(), elements: new Map(), before: null, latest: -1, loaded: !active.thread, selected: null };
+    transcript = { key, rows: new Map(), elements: new Map(), workbench: new Map(),
+      before: null, latest: -1, loaded: !active.thread, selected: null };
     byId('messages').replaceChildren(make('p', active.thread ? 'day' : 'empty', t(active.thread ? 'readingHistory' : 'noMessages')));
     byId('history-progress').hidden = true;
     paintMessageNavigation();
@@ -1626,9 +1627,9 @@ async function readHistory(target, query, older) {
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
     target.loaded = true;
     const added = messages.filter(({ id }) => !target.rows.has(id));
-    for (const { id, tools } of messages) {
+    for (const { id, role, tools } of messages) {
       const element = target.elements.get(id);
-      if (element) paintMessageTools(element, tools, t, language, toolDetails, query);
+      if (element && role !== 'workbench') paintMessageTools(element, tools, t, language, toolDetails, query);
     }
     for (const message of added) {
       target.rows.set(message.id, message);
@@ -1710,10 +1711,26 @@ async function jumpToUserMessage(direction) {
   }
 }
 
+function directionStateName(state) {
+  return Object.hasOwn(stateNames, state) ? stateNames[state] : stateNames.unknown;
+}
+
+function readableMessages(rows) {
+  return rows.map((row) => {
+    const workbench = transcript?.workbench.get(row.id);
+    if (workbench?.kind === 'report') return [workbench.author, row.text].filter(Boolean).join('\n');
+    if (workbench?.kind === 'status') {
+      return [t('directionStatus'), ...workbench.members.map(({ author, state }) =>
+        author + ' · ' + directionStateName(state))].join('\n');
+    }
+    return row.text;
+  }).join('\n\n');
+}
+
 async function copyMessages(rows) {
   if (!rows.length) return;
   try {
-    await navigator.clipboard.writeText(rows.map(({ text }) => text).join('\n\n'));
+    await navigator.clipboard.writeText(readableMessages(rows));
     toast(t('messagesCopied', { count: rows.length }));
   } catch { toast(t('copyFailed')); }
 }
@@ -1727,7 +1744,7 @@ async function shareMessages() {
   const rows = selectedMessages();
   if (!rows.length || typeof navigator.share !== 'function') return;
   try {
-    await navigator.share({ text: rows.map(({ text }) => text).join('\n\n') });
+    await navigator.share({ text: readableMessages(rows) });
   } catch (error) {
     if (error.name !== 'AbortError') toast(t('shareFailed'));
   }
@@ -1822,6 +1839,16 @@ function messageContent(text, human, images = [], preview) {
   return body;
 }
 
+function directionStatusList(members) {
+  const list = make('ul', 'direction-status-list');
+  for (const { author, state } of members) {
+    const item = make('li');
+    item.append(make('span', 'status-author', author), make('span', '', directionStateName(state)));
+    list.append(item);
+  }
+  return list;
+}
+
 function followChatLink(event) {
   if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const link = event.target.closest('a[href]');
@@ -1913,9 +1940,16 @@ function renderHistory(target, added, older) {
     return;
   }
   if (target.rows.size === added.length) messages.replaceChildren();
+  const roster = machines.find(({ id }) => id === active.node)?.agents || [];
+  const reportAuthor = t('directionReportAuthor');
   const rows = added.map((row) => {
     const human = row.role === 'user';
+    const workbench = workbenchMessage(row, active.direction, roster, reportAuthor);
     const element = make('article', human ? 'message human' : 'message');
+    if (workbench) {
+      element.classList.add('workbench-' + workbench.kind);
+      target.workbench.set(row.id, workbench);
+    }
     target.elements.set(row.id, element);
     const meta = make('div', 'message-meta');
     const pick = make('input', 'message-pick');
@@ -1947,15 +1981,23 @@ function renderHistory(target, added, older) {
       }
       followChatLink(event);
     });
-    const sender = make('span', '', human ? t('you') : 'Codex');
+    const sender = workbench?.kind === 'report' ? make('strong', 'report-author', workbench.author)
+      : make('span', '', workbench ? t('directionStatus') : human ? t('you') : 'Codex');
     meta.append(...(human ? [sender, pick] : [pick, sender]));
-    const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
-      src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
-    }));
-    element.append(meta, messageContent(row.text, human, images, previews.get(row.id)));
-    if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
-      node: active.node, agent: active.id, thread: active.thread,
-    });
+    if (workbench?.kind === 'report') {
+      meta.append(make('span', '', t('directionReport')));
+      element.append(meta, messageContent(row.text || '', false));
+    } else if (workbench?.kind === 'status') {
+      element.append(meta, directionStatusList(workbench.members));
+    } else {
+      const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
+        src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
+      }));
+      element.append(meta, messageContent(row.text, human, images, previews.get(row.id)));
+      if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
+        node: active.node, agent: active.id, thread: active.thread,
+      });
+    }
     return element;
   });
   if (older) {

@@ -13,7 +13,7 @@ import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeC
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
-import { ChatState, normalizeHistoryMessage } from '../public/chat-state.js';
+import { ChatState, normalizeHistoryMessage, workbenchMessage } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
 import { CompletionTracker } from '../public/notifications.js';
 import { startServer } from '../server.mjs';
@@ -242,6 +242,41 @@ test('a restored image delivery matches the saved Codex caption and leaves one h
   assert.equal(normalizeHistoryMessage({ role: 'user', text }).text, text);
   assert.equal(normalizeHistoryMessage({ role: 'user', images: 2, text }).text, text);
   assert.equal(normalizeHistoryMessage({ role: 'assistant', images: 1, text }).text, text);
+});
+
+test('Workbench messages resolve only unambiguous direction authors and cannot consume user receipts', () => {
+  const direction = 'fixture-direction';
+  const agents = [
+    { title: 'Live author', direction, pane: { pane: '%3' } },
+    { title: 'Wrong direction', direction: 'other', pane: { pane: '%3' } },
+    { title: 'Stale author', direction, pane: { pane: '%3' }, stale: true },
+    { title: 'Exited author', direction, pane: { pane: '%4' }, exited: true },
+  ];
+  const message = (kind, fields) => ({ role: 'workbench', workbench: { kind, ...fields } });
+  const present = (row) => workbenchMessage(row, direction, agents, 'Subagent');
+  assert.deepEqual(present(message('report', { pane: '%3' })), { kind: 'report', author: 'Live author' });
+  assert.deepEqual(present(message('report', { title: 'Original author', pane: '%3' })),
+    { kind: 'report', author: 'Original author' });
+  assert.deepEqual(present(message('report', { title: '%4', pane: '%4' })), { kind: 'report', author: 'Subagent' });
+  assert.deepEqual(workbenchMessage(message('report', { pane: '%3' }), direction, [...agents, agents[0]], 'Subagent'),
+    { kind: 'report', author: 'Subagent' });
+  assert.deepEqual(present(message('status', { members: [
+    { pane: '%3', state: 'done' }, { pane: '%4', state: 'working' }, { title: 'Named author', state: 'idle' }, null,
+  ] })), { kind: 'status', members: [
+    { author: 'Live author', state: 'done' }, { author: 'Subagent', state: 'working' }, { author: 'Named author', state: 'idle' },
+  ] });
+  for (const text of ['', 'สวัสดี']) {
+    const row = { role: 'user', text, workbench: { kind: 'report', pane: '%3' } };
+    assert.equal(normalizeHistoryMessage(row), row);
+    assert.equal(present(row), null);
+  }
+
+  const chat = new ChatState(() => ({ setItem() {}, removeItem() {} }));
+  const { entry } = chat.beginDelivery('thread', { text: 'Same text', after: 1 });
+  chat.sent(entry, { after: 1 });
+  assert.equal(chat.reconcile('thread', [{ ...message('report', { pane: '%3' }), id: 1, text: 'Same text' }]).changed, false);
+  assert.equal(chat.deliveries('thread').length, 1);
+  assert.equal(chat.reconcile('thread', [{ role: 'user', id: 2, text: 'Same text' }]).changed, true);
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {

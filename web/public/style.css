@@ -231,6 +231,13 @@ button:disabled { opacity: .51; cursor: default; }
 .message-content img { max-width: 100%; height: auto; }
 .message-content hr { border: 0; border-top: 1px solid var(--line); }
 .message-meta { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+.message.workbench-report { border-inline-start: 1px solid var(--state-done); padding-inline-start: 9px; }
+.workbench-report .report-author { color: var(--ink); font-size: 12px; font-weight: 680; overflow-wrap: anywhere; }
+.workbench-report .message-meta { gap: 7px; }
+.message.workbench-status { color: var(--muted); font-size: 12px; }
+.workbench-status .direction-status-list { display: grid; gap: 2px; padding: 0; margin: 0; list-style: none; overflow-wrap: anywhere; }
+.direction-status-list li { display: flex; flex-wrap: wrap; gap: 2px 7px; }
+.direction-status-list .status-author { color: var(--ink); }
 .message.human { margin-left: 26px; }
 .message.human .message-meta { justify-content: flex-end; }
 .outgoing-row { position: relative; inline-size: fit-content; max-inline-size: 100%; margin-inline-start: auto; }
