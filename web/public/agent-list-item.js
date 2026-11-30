@@ -18,7 +18,7 @@ function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
 }
 
 function disclosure(item, { t, focusKey, pinnedSection, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
-  if (pinnedSection && !item.team?.direction) return null;
+  if (pinnedSection && !item.sessionRecord && !item.team?.direction) return null;
   const session = item.sessionRecord;
   if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
 
@@ -62,6 +62,7 @@ export function agentListItem(item, options) {
   const primary = make('div', 'record-title-group');
   primary.append(row);
   const toggle = disclosure(item, options, row.dataset.listItemFocus + '/toggle');
+  if (toggle && item.sessionRecord) row.setAttribute('aria-expanded', String(options.sessionExpanded));
   if (toggle && item.sessionRecord) container.append(toggle);
   if (toggle && item.team?.direction) primary.append(toggle);
   container.append(primary);

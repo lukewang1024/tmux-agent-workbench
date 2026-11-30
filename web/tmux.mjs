@@ -296,16 +296,14 @@ export class LocalNode {
       return {
         id, title: session.session_name, state: session.rollup_state, agentCount: session.agent_count,
         ...(movable && directionSessions.has(id) && { moveDirection: directionSessions.get(id) }),
-        ...(pane?.direction && fixedDirectionRanks.has(session.session_name) && { fixedPin: true }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
         windows: [...(sessionWindows.get(id)?.values() || [])],
         pane,
       };
     });
-    const fixedSessions = sessions.filter((session) => session.fixedPin)
-      .sort((a, b) => fixedDirectionRanks.get(a.title) - fixedDirectionRanks.get(b.title));
-    const fixedExperts = fixedSessions.map(({ id }) => agents.find((agent) =>
-      agent.pane.session === id && agent.direction && agent.expert && !agent.exited && !agent.stale)).filter(Boolean);
+    const fixedExperts = agents.filter((agent) => agent.direction && agent.expert && !agent.exited && !agent.stale
+      && fixedDirectionRanks.has(agent.session))
+      .sort((a, b) => fixedDirectionRanks.get(a.session) - fixedDirectionRanks.get(b.session));
     const fixedWindows = new Set(fixedExperts.map((agent) => agent.pane.window));
     for (const agent of agents) {
       if (fixedWindows.has(agent.pane.window)) agent.fixedPin = true;
@@ -341,7 +339,7 @@ export class LocalNode {
     if (sidebar) {
       const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
       catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, launchTool, directionLaunch,
-        pinnedSessions: prependFixedPins(fixedSessions.map(({ id }) => id), pinnedSessions || [], (id) => id) };
+        pinnedSessions: pinnedSessions || [] };
     }
     if (palette.status === 'fulfilled' && palette.value) catalog.palette = palette.value;
     return catalog;

@@ -1306,7 +1306,7 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
-test('Inbox and Retrospective stay first without losing ordinary pins or subagent metadata', async (t) => {
+test('Inbox and Retrospective stay first in Agents while Sessions honors manual pins', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
   const node = new LocalNode({ socket });
@@ -1342,7 +1342,7 @@ test('Inbox and Retrospective stay first without losing ordinary pins or subagen
       pinnedAgents, pinnedSessions: sessions.slice(0, 2).map((s) => s.session_id),
     } });
     const catalog = await node.catalog();
-    assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[2].session_id, sessions[1].session_id, sessions[0].session_id]);
+    assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[0].session_id, sessions[1].session_id]);
     assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'Retrospective', 'worker', 'Other']);
     assert.deepEqual(catalog.pinnedAgents[2].worker, worker);
     const blocked = catalog.agents.find(({ id }) => id === 'worker');
@@ -1357,7 +1357,10 @@ test('Inbox and Retrospective stay first without losing ordinary pins or subagen
     const [inbox] = catalog.pinnedAgents;
     assert.equal(inbox.fixedPin, true);
     await assert.rejects(node.pin({ scope: 'agent', target: inbox.pane.window, pane: inbox.pane.key, pinned: false }), { status: 409 });
-    await assert.rejects(node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned: false }), { status: 409 });
+    for (const pinned of [true, false]) {
+      await node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned });
+      assert.equal(tmux('show-option', '-qv', '-t', inbox.pane.session, '@workbench_session_focus'), pinned ? '1' : '');
+    }
   } finally {
     node.close();
     tmux('kill-server');

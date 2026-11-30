@@ -251,8 +251,12 @@
               <button class="secondary" type="submit">{{enter}}</button>
             </form>
           </div>
-          <div class="session-tree scrollable" id="session-tree" hidden></div>
           <div class="detail-empty" id="detail-empty" hidden></div>
+          <div class="detail-empty workspace-welcome" id="workspace-welcome" hidden>
+            <img src="/icon-192.png?v=WORKBENCH_CACHE_VERSION" width="80" height="80" alt="">
+            <h2>Workbench Web</h2>
+            <p>{{workbenchBuild}} <code>WORKBENCH_CACHE_VERSION</code></p>
+          </div>
         </section>
         <div class="panel-separator" data-resize-panel="preview" role="separator" aria-orientation="vertical"
              aria-controls="link-panel" aria-label="{{resizePreview}}" tabindex="0"></div>
@@ -290,6 +294,18 @@
         </div>
       </section>
     </div>
+    <dialog id="agent-terminal" class="agent-terminal" aria-labelledby="agent-terminal-heading">
+      <header class="agent-terminal-header">
+        <div>
+          <h2 id="agent-terminal-heading">{{terminal}}</h2>
+          <p id="agent-terminal-target"></p>
+        </div>
+        <button class="secondary" id="agent-terminal-back" type="button" autofocus>
+          <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>{{backToConversation}}
+        </button>
+      </header>
+      <p class="message-error agent-terminal-error" id="agent-terminal-error" role="status" hidden></p>
+    </dialog>
     <dialog class="overlay" id="settings-dialog" aria-labelledby="settings-heading">
       <section class="sheet settings-sheet" tabindex="-1">
         <header class="sheet-head settings-header">

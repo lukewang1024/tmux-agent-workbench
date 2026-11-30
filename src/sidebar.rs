@@ -160,7 +160,7 @@ fn agent_state_counts(snapshot: Option<&Snapshot>) -> [usize; 4] {
 #[derive(Debug, Clone)]
 enum PinnedCard {
     Agent(FocusCard),
-    Session(SessionSnapshot, bool),
+    Session(SessionSnapshot),
     DirectionMember(AgentSnapshot, WorkerDisplay),
 }
 
@@ -168,7 +168,7 @@ impl PinnedCard {
     fn action(&self) -> Action {
         match self {
             Self::Agent(card) => Action::Focus(card.window.id.clone()),
-            Self::Session(session, _) => Action::FocusSession(session.session_id.clone()),
+            Self::Session(session) => Action::FocusSession(session.session_id.clone()),
             Self::DirectionMember(agent, _) => Action::FocusMember(agent.instance_id.clone()),
         }
     }
@@ -184,7 +184,7 @@ impl PinnedCard {
     fn matches(&self, action: &Action) -> bool {
         match (self, action) {
             (Self::Agent(card), Action::Focus(window)) => card.window.id == *window,
-            (Self::Session(session, _), Action::FocusSession(id)) => session.session_id == *id,
+            (Self::Session(session), Action::FocusSession(id)) => session.session_id == *id,
             (Self::DirectionMember(agent, _), Action::FocusMember(id)) => agent.instance_id == *id,
             _ => false,
         }
@@ -215,19 +215,7 @@ struct FocusWindow {
 
 type FocusWindows = HashMap<String, FocusWindow>;
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-struct FocusSessions {
-    pinned: HashSet<String>,
-    #[serde(skip)]
-    fixed: HashSet<String>,
-}
-
-impl FocusSessions {
-    fn contains(&self, session: &str) -> bool {
-        self.pinned.contains(session) || self.fixed.contains(session)
-    }
-}
+type FocusSessions = HashSet<String>;
 
 /// One daemon-computed view shared by every sidebar on the same server.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -612,7 +600,7 @@ fn read_inventory(
         if fields.len() == 14 {
             all_panes.insert(fields[1].to_owned());
             if fields[13] == "1" && safe_target(fields[5], '$') {
-                focused_sessions.pinned.insert(fields[5].to_owned());
+                focused_sessions.insert(fields[5].to_owned());
             }
             let assistant = assistant_enabled
                 && (fields[12] == "1" || saved_assistant.as_deref() == Some(fields[0]));
@@ -1594,16 +1582,12 @@ fn event_loop(
                                     toggle_focus(server, window, focused.get(window))
                                 }),
                             Some(Action::FocusSession(session)) => {
-                                Some(toggle_session_focus(server, session, &focused_sessions))
+                                Some(toggle_session_focus(server, session))
                             }
                             _ if navigation.selection_visible => {
                                 match rows.get(navigation.selected) {
                                     Some(Row::Session(session) | Row::SessionSub(session)) => {
-                                        Some(toggle_session_focus(
-                                            server,
-                                            &session.session_id,
-                                            &focused_sessions,
-                                        ))
+                                        Some(toggle_session_focus(server, &session.session_id))
                                     }
                                     _ => {
                                         selected_window(&rows, navigation.selected).map(|window| {
@@ -1916,9 +1900,7 @@ fn event_loop(
                         }
                     }
                     Hit::Action(Action::ToggleSession(session)) => {
-                        if let Err(error) =
-                            toggle_session_focus(server, &session, &focused_sessions)
-                        {
+                        if let Err(error) = toggle_session_focus(server, &session) {
                             append_sidebar_log(paths, &format!("focus-toggle error={error}"));
                         }
                         let _ = refresh_tx.try_send(true);
@@ -2156,16 +2138,9 @@ fn add_fixed_direction_pins(
         let Some(rank) = fixed_direction_pin_rank(&session.session_name) else {
             continue;
         };
-        let mut roles = roles
-            .iter()
-            .filter(|role| {
-                role.session == session.session_id && uuid::Uuid::parse_str(&role.direction).is_ok()
-            })
-            .peekable();
-        if roles.peek().is_none() {
-            continue;
-        }
-        data.sessions.fixed.insert(session.session_id.clone());
+        let roles = roles.iter().filter(|role| {
+            role.session == session.session_id && uuid::Uuid::parse_str(&role.direction).is_ok()
+        });
         let mut experts = roles.filter(|role| role.is_expert() && !role.dead);
         let Some(expert) = experts.next() else {
             continue;
@@ -2313,7 +2288,7 @@ pub fn add_web_view(
     )
     .into_iter()
     .filter_map(|card| match card {
-        PinnedCard::Session(session, _) => Some(session.session_id),
+        PinnedCard::Session(session) => Some(session.session_id),
         _ => None,
     })
     .collect();
@@ -2713,21 +2688,8 @@ fn build_pinned_cards(
                 .filter(|session| focused_sessions.contains(&session.session_id))
                 .cloned()
                 .collect();
-            let rank = |session: &SessionSnapshot| {
-                if focused_sessions.fixed.contains(&session.session_id) {
-                    fixed_direction_pin_rank(&session.session_name).unwrap_or(u8::MAX)
-                } else {
-                    u8::MAX
-                }
-            };
-            sessions.sort_by_key(|session| (rank(session), stable_session_key(session)));
-            sessions
-                .into_iter()
-                .map(|session| {
-                    let fixed = focused_sessions.fixed.contains(&session.session_id);
-                    PinnedCard::Session(session, fixed)
-                })
-                .collect()
+            sessions.sort_by_key(stable_session_key);
+            sessions.into_iter().map(PinnedCard::Session).collect()
         }
     }
 }
@@ -2916,7 +2878,7 @@ fn render_pinned_card_with_palette(
                 palette,
             ),
         ],
-        PinnedCard::Session(session, _) => {
+        PinnedCard::Session(session) => {
             let title =
                 render_row_with_palette(&Row::Session(session.clone()), selected, width, palette);
             let subtitle = render_row_with_branches(
@@ -4519,9 +4481,8 @@ fn toggle_focus(
 fn toggle_session_focus(
     server: &ServerIdentity,
     session: &str,
-    pins: &FocusSessions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !safe_target(session, '$') || pins.fixed.contains(session) {
+    if !safe_target(session, '$') {
         return Ok(());
     }
     let target = shell_quote(session);
@@ -4589,7 +4550,7 @@ fn activate_focus(card: &FocusCard) -> Result<bool, Box<dyn std::error::Error>> 
 fn activate_pinned(card: &PinnedCard) -> Result<bool, Box<dyn std::error::Error>> {
     match card {
         PinnedCard::Agent(card) => activate_focus(card),
-        PinnedCard::Session(session, _) => activate(&[Row::Session(session.clone())], 0),
+        PinnedCard::Session(session) => activate(&[Row::Session(session.clone())], 0),
         PinnedCard::DirectionMember(agent, worker) => {
             activate(&[Row::TeamWorker(agent.clone(), worker.clone())], 0)
         }
@@ -4605,7 +4566,7 @@ fn show_pinned_menu(
     let source = source_pane().ok_or("sidebar source pane unavailable")?;
     let mut owned = Vec::new();
     for pinned in cards {
-        if let PinnedCard::Session(session, _) = pinned {
+        if let PinnedCard::Session(session) = pinned {
             if !safe_target(&session.session_id, '$') {
                 continue;
             }
@@ -4744,22 +4705,18 @@ fn show_pinned_card_menu(
             focused,
             focused_sessions,
         ),
-        PinnedCard::Session(session, fixed) if safe_target(&session.session_id, '$') => show_menu(
+        PinnedCard::Session(session) if safe_target(&session.session_id, '$') => show_menu(
             crate::ui_language::text("Pinned session", "置顶会话"),
             anchor,
             false,
-            &[if *fixed {
-                fixed_pin_menu_item()
-            } else {
-                (
-                    crate::ui_language::text("Unpin session", "取消置顶会话"),
-                    "p",
-                    format!(
-                        "set-option -u -t {} @workbench_session_focus",
-                        shell_quote(&session.session_id)
-                    ),
-                )
-            }],
+            &[(
+                crate::ui_language::text("Unpin session", "取消置顶会话"),
+                "p",
+                format!(
+                    "set-option -u -t {} @workbench_session_focus",
+                    shell_quote(&session.session_id)
+                ),
+            )],
         ),
         _ => Ok(false),
     }
@@ -4972,29 +4929,25 @@ fn show_row_menu(
                             session.session_id
                         ),
                     ),
-                    if focused_sessions.fixed.contains(&session.session_id) {
-                        fixed_pin_menu_item()
-                    } else {
-                        (
-                            if pinned {
-                                crate::ui_language::text("Unpin session", "取消置顶会话")
-                            } else {
-                                crate::ui_language::text("Pin session", "置顶会话")
-                            },
-                            "p",
-                            if pinned {
-                                format!(
-                                    "set-option -u -t {} @workbench_session_focus",
-                                    shell_quote(&session.session_id)
-                                )
-                            } else {
-                                format!(
-                                    "set-option -t {} @workbench_session_focus 1",
-                                    shell_quote(&session.session_id)
-                                )
-                            },
-                        )
-                    },
+                    (
+                        if pinned {
+                            crate::ui_language::text("Unpin session", "取消置顶会话")
+                        } else {
+                            crate::ui_language::text("Pin session", "置顶会话")
+                        },
+                        "p",
+                        if pinned {
+                            format!(
+                                "set-option -u -t {} @workbench_session_focus",
+                                shell_quote(&session.session_id)
+                            )
+                        } else {
+                            format!(
+                                "set-option -t {} @workbench_session_focus 1",
+                                shell_quote(&session.session_id)
+                            )
+                        },
+                    ),
                     (
                         crate::ui_language::text("New task", "新建任务"),
                         "n",
@@ -5629,7 +5582,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_inbox_and_retrospective_precede_manual_pins() {
+    fn managed_inbox_and_retrospective_only_force_agent_pins() {
         let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         let session = snapshot.sessions[0].clone();
@@ -5695,9 +5648,9 @@ mod tests {
         );
         assert_eq!(
             cards(SidebarView::Sessions),
-            ["$2", "$1", "$0"].map(|id| Action::FocusSession(id.into()))
+            ["$0", "$1"].map(|id| Action::FocusSession(id.into()))
         );
-        assert_eq!(data.sessions.pinned.len(), 2);
+        assert_eq!(data.sessions.len(), 2);
         assert!(data.focused["@2"].fixed_rank.is_some());
         assert!(data.focused["@0"].fixed_rank.is_none());
     }
