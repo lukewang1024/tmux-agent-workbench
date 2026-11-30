@@ -1,3 +1,5 @@
+import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+
 const userLimits = { threshold: 3, previewLines: 3 };
 const reportLimits = { threshold: 1, previewLines: 1 };
 const assistantLimits = { threshold: 12, previewLines: 6 };
@@ -36,25 +38,20 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
     .join('\n').replace(/\n(?:[ \t]*\n)+/g, '\n').trim();
   if (!excerpt) return null;
 
-  const fold = document.createElement('div');
-  fold.className = 'message-fold';
+  const fold = make('div', 'message-fold');
   fold.style.setProperty('--preview-lines', previewLines);
-  const full = document.createElement('div');
-  full.className = 'message-fold-full';
+  const full = make('div', 'message-fold-full');
   full.id = 'history-message-body-' + id;
   full.append(...nodes);
-  const preview = document.createElement('div');
-  preview.className = 'message-fold-preview';
-  preview.textContent = excerpt;
-  fold.append(full, preview);
+  const preview = make('div', 'message-fold-preview', excerpt);
+  const toggle = make('button', 'message-fold-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-controls', full.id);
+  const label = make('span');
+  toggle.append(label, glyph('down'));
+  fold.append(full, preview, toggle);
   body.append(fold);
 
-  const toggle = document.createElement('button');
-  toggle.type = 'button';
-  toggle.className = 'message-fold-toggle';
-  toggle.setAttribute('aria-controls', full.id);
-  toggle.hidden = true;
-  element.querySelector(':scope > .message-meta').append(toggle);
   let canFold = false;
   let manualOpen;
 
@@ -65,13 +62,14 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
     preview.setAttribute('aria-hidden', String(!collapsed));
     toggle.hidden = !canFold;
     toggle.setAttribute('aria-expanded', String(!collapsed));
-    toggle.textContent = t(collapsed ? 'expandMessage' : 'collapseMessage');
+    label.textContent = t(collapsed ? 'expandMessage' : 'collapseMessage');
   }
 
   toggle.addEventListener('click', (event) => {
     event.stopPropagation();
     manualOpen = fold.hasAttribute('data-collapsed');
     paint();
+    if (!manualOpen) toggle.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
   paint();
 
