@@ -73,16 +73,19 @@ export function workbenchMessage(message, direction, agents, fallback, assignmen
     })) };
 }
 
+export function isWorkbenchInbox(agent) {
+  return agent.expert && (agent.session === 'Inbox' || agent.title === 'Inbox');
+}
+
 export function workbenchMessageSender(row, recipient, agents) {
   const message = row.workbench;
   if (row.role !== 'workbench' || !recipient || !['assignment', 'report'].includes(message?.kind)) return null;
-  const isInbox = (agent) => agent.expert && (agent.session === 'Inbox' || agent.title === 'Inbox');
   const fromInbox = message.kind === 'assignment' && message.source === 'inbox';
-  const toInbox = message.kind === 'report' && isInbox(recipient);
+  const toInbox = message.kind === 'report' && isWorkbenchInbox(recipient);
   const title = typeof message.title === 'string' ? message.title.trim() : '';
   const matches = agents.filter((agent) => {
     if (agent.id === recipient.id || !agent.pane?.key || agent.stale || agent.exited) return false;
-    if (fromInbox) return isInbox(agent);
+    if (fromInbox) return isWorkbenchInbox(agent);
     if (!/^%\d+$/.test(message.pane || '') || agent.pane.pane !== message.pane) return false;
     return Boolean(recipient.direction && agent.direction === recipient.direction)
       || Boolean(toInbox && title && agent.expert && agent.title === title);

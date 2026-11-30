@@ -3,7 +3,7 @@ import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, directionStatusDuplicates, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
@@ -348,7 +348,7 @@ function promoteChats(nodes) {
 function focus(id) { byId(id).focus({ preventScroll: true }); }
 
 function historyView(up) {
-  const selected = selection.get(route) === null ? null : activeKey;
+  const selected = selection.get(route) === null || (route === 'agents' && !activeKey) ? null : activeKey;
   return { workbench: true, route, scope, opened, selected, up };
 }
 
@@ -539,6 +539,15 @@ function revealSelectedDirection(machine, selected) {
   }
 }
 
+function defaultInbox(visibleMachines) {
+  const candidates = visibleMachines.flatMap((machine) => (machine.pinnedAgents || [])
+    .filter((agent) => isWorkbenchInbox(agent) && supportsChat(agent) && agent.pane?.key && !agent.exited && !agent.stale)
+    .map((agent) => withMachine(agent, machine)));
+  const local = candidates.filter((agent) => agent.node === 'local');
+  const available = local.length ? local : candidates;
+  return available.length === 1 ? available[0] : null;
+}
+
 function paintWorkspace({ revealDirection = false } = {}) {
   paintPalette();
   const visibleMachines = scopedMachines();
@@ -555,9 +564,10 @@ function paintWorkspace({ revealDirection = false } = {}) {
     current = visibleMachines.flatMap((machine) => workspaceRecords(machine, route).map((item) => withMachine(item, machine)))
       .find((item) => recordKey(item) === selected);
   }
-  // An explicit empty selection keeps the detail closed across catalog refreshes.
-  active = selected === null ? null : current || rows[0] || null;
+  const inbox = route === 'agents' && selected === undefined ? defaultInbox(visibleMachines) : null;
+  active = selected === null ? null : current || (route === 'agents' ? inbox : rows[0]) || null;
   activeKey = recordKey(active);
+  if (inbox) selection.set('agents', activeKey);
   if (previous !== conversationKey()) {
     transcript = null;
     status('chat-error');
@@ -571,6 +581,7 @@ function paintWorkspace({ revealDirection = false } = {}) {
   workspaceLayout.refresh();
   paintCollection();
   paintDetail();
+  if (inbox) history.replaceState({ ...history.state, ...historyView(Boolean(history.state?.up)) }, '');
 }
 
 function paintStateFilters() {
@@ -735,7 +746,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
   const teamKey = machine.id + '/' + item.id;
   return agentListItem(item, {
     t, key, focusKey, pinned, pinnedSection,
-    current: key === activeKey && (opened || !mobile.matches),
+    current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
     kindName: kindNames[item.kind],
@@ -2607,7 +2618,6 @@ function signedOn() {
   overview = '';
   scope = 'all';
   opened = false;
-  selection.set('agents', null);
   paint();
   save('replaceState');
   refresh(true);
