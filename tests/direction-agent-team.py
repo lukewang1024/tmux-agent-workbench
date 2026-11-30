@@ -1,5 +1,6 @@
-"""Exercise direction permissions against real tmux panes and a mock Codex."""
+"""Exercise direction permissions and Sidebar status against real tmux panes and a mock Codex."""
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -104,7 +105,7 @@ def main():
             'XDG_STATE_HOME': str(root / 'state'),
             'WB_FIXTURE_DIRECTION_CORE': core,
         }
-        for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID'):
+        for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
             environment.pop(key, None)
 
         def run(argv, *, input=None):
@@ -132,13 +133,13 @@ def main():
         def location(pane):
             return tmux('display-message', '-p', '-t', pane, '#{session_id}:#{window_id}')
 
-        def wait(check, what):
+        def wait(check, what, *, diagnostic=None):
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 if value := check():
                     return value
                 time.sleep(.04)
-            raise AssertionError(what)
+            raise AssertionError(what if diagnostic is None else (what, diagnostic()))
 
         def ready(pane):
             path = root / f'ready-{pane}.json'
@@ -192,60 +193,16 @@ def main():
                     for _, _, recipient, _, body in queue_records()
                     if recipient == thread and body.startswith(prefix)]
 
-        def create_from_status_plus(session, name, *, managed, task=None):
+        @contextmanager
+        def attached_client(session, rows, columns=96):
             master, slave = pty.openpty()
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 96, 0, 0))
             try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
                 client = subprocess.Popen(['tmux', '-u', '-S', socket, 'attach-session', '-t', session],
                                           stdin=slave, stdout=slave, stderr=slave,
                                           env=dict(environment, TERM='xterm-256color'))
-                screen = bytearray()
-
-                def prompt(text):
-                    expected = text.encode()
-                    deadline = time.monotonic() + 10
-                    while expected not in screen and time.monotonic() < deadline:
-                        if select.select([master], [], [], .1)[0]:
-                            screen.extend(os.read(master, 65536))
-                    assert expected in screen, screen[-3000:].decode(errors='replace')
-
                 try:
-                    prompt('\x1b[?1006h')
-                    prompt('+')
-                    # The registered action is padded by one column.
-                    os.write(master, b'\x1b[<0;2;30M')
-                    time.sleep(.05)
-                    os.write(master, b'\x1b[<0;2;30m')
-                    prompt('新建方向')
-                    if managed:
-                        prompt('添加子方向')
-                    else:
-                        prompt('会话')
-                        assert '添加子方向'.encode() not in screen
-                    if task is None:
-                        os.write(master, b'd')
-                        prompt('Direction name')
-                        os.write(master, (name + '\r').encode())
-
-                        def new_direction():
-                            rows = tmux('list-sessions', '-F', '#{session_name}\t#{@workbench_direction}')
-                            return next((row.split('\t', 1)[1] for row in rows.splitlines()
-                                         if row.split('\t', 1)[0] == name), None)
-
-                        return wait(new_direction, 'ordinary status + did not create a direction')
-
-                    os.write(master, b'u')
-                    prompt('子方向名称')
-                    os.write(master, (name + '\r').encode())
-                    prompt('初始目标')
-                    os.write(master, (task + '\r').encode())
-
-                    def new_pane():
-                        rows = tmux('list-panes', '-s', '-t', session, '-F', '#{pane_id}\t#{window_name}')
-                        return next((row.split('\t', 1)[0] for row in rows.splitlines()
-                                     if row.split('\t', 1)[1] == name), None)
-
-                    return wait(new_pane, 'menu did not create the named window')
+                    yield master
                 finally:
                     if client.poll() is None:
                         client.terminate()
@@ -257,6 +214,55 @@ def main():
             finally:
                 os.close(slave)
                 os.close(master)
+
+        def create_from_status_plus(session, name, *, managed, task=None):
+            with attached_client(session, 30) as master:
+                screen = bytearray()
+
+                def prompt(text):
+                    expected = text.encode()
+                    deadline = time.monotonic() + 10
+                    while expected not in screen and time.monotonic() < deadline:
+                        if select.select([master], [], [], .1)[0]:
+                            screen.extend(os.read(master, 65536))
+                    assert expected in screen, screen[-3000:].decode(errors='replace')
+
+                prompt('\x1b[?1006h')
+                prompt('+')
+                # The registered action is padded by one column.
+                os.write(master, b'\x1b[<0;2;30M')
+                time.sleep(.05)
+                os.write(master, b'\x1b[<0;2;30m')
+                prompt('新建方向')
+                if managed:
+                    prompt('添加子方向')
+                else:
+                    prompt('会话')
+                    assert '添加子方向'.encode() not in screen
+                if task is None:
+                    os.write(master, b'd')
+                    prompt('Direction name')
+                    os.write(master, (name + '\r').encode())
+
+                    def new_direction():
+                        rows = tmux('list-sessions', '-F', '#{session_name}\t#{@workbench_direction}')
+                        return next((row.split('\t', 1)[1] for row in rows.splitlines()
+                                     if row.split('\t', 1)[0] == name), None)
+
+                    return wait(new_direction, 'ordinary status + did not create a direction')
+
+                os.write(master, b'u')
+                prompt('子方向名称')
+                os.write(master, (name + '\r').encode())
+                prompt('初始目标')
+                os.write(master, (task + '\r').encode())
+
+                def new_pane():
+                    rows = tmux('list-panes', '-s', '-t', session, '-F', '#{pane_id}\t#{window_name}')
+                    return next((row.split('\t', 1)[0] for row in rows.splitlines()
+                                 if row.split('\t', 1)[1] == name), None)
+
+                return wait(new_pane, 'menu did not create the named window')
 
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
@@ -492,6 +498,62 @@ def main():
                 blocked = wait(lambda: roster_updates(notice_thread)[1:], 'Blocked did not queue a direction update')
                 assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
                 print('PASS report metadata, unchanged report CLI and assignment wire format, new/Blocked notices and quiet Done')
+
+                # Check the rendered worker row, not the state label on the
+                # next line. Give each state a distinct custom theme color.
+                tmux('set-option', '-g', '@adaptive_palette', json.dumps({
+                    'version': 1, 'accent': 'colour70', 'warning': 'colour178',
+                    'info': 'colour75', 'alert': 'colour167',
+                }))
+                tmux('set-option', '-g', '@sidebar_width', '40')
+                with attached_client('unmanaged', 50, 160) as master:
+                    wait(lambda: tmux('list-clients', '-t', 'unmanaged', '-F', '#{client_width}') == '160',
+                         'wide Sidebar client did not attach')
+                    window = tmux('display-message', '-pt', 'unmanaged:', '#{window_id}')
+                    wait(lambda: tmux('display-message', '-pt', window, '#{window_width}') == '160',
+                         'test window did not resize to the client')
+                    opened = run([core, 'sidebar-control', 'toggle', window])
+                    assert opened.returncode == 0, opened.stderr
+                    sidebar = wait(lambda: tmux('list-panes', '-t', window,
+                                                '-f', '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
+                                   'Sidebar pane was not created',
+                                   diagnostic=lambda: tmux('list-panes', '-t', window,
+                                                           '-F', '#{pane_id} #{@pane_role} #{pane_width}'))
+
+                    def screen(*flags):
+                        while select.select([master], [], [], 0)[0]:
+                            os.read(master, 65536)
+                        return tmux('capture-pane', '-p', *flags, '-t', sidebar).splitlines()
+
+                    def disclosure_row():
+                        return next((i + 1 for i, line in enumerate(screen())
+                                     if '▸' in line and 'report-notices' in line), None)
+
+                    row = wait(disclosure_row, 'direction disclosure row did not render', diagnostic=screen)
+                    column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + 2
+                    os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
+                    wait(lambda: any('└' in line and 'Report status' in line for line in screen()),
+                         'expanded direction worker did not render', diagnostic=screen)
+
+                    def colored_worker(state, glyph, color):
+                        expected = f'\x1b[38;5;{color}m{glyph}'
+                        wait(lambda: any(expected in line and '└' in line and 'Report status' in line
+                                         for line in screen('-e')),
+                             f'wrong Sidebar dot color for the {state} direction worker',
+                             diagnostic=lambda: screen('-e'))
+
+                    colored_worker('blocked', '●', 167)
+                    hook(notice_pane, notice_member_thread, 'UserPromptSubmit')
+                    colored_worker('working', '●', 178)
+                    hook(notice_pane, notice_member_thread, 'Stop')
+                    colored_worker('done', '●', 75)
+                    snapshot = json.loads(run([core, 'snapshot', '--json']).stdout)
+                    event = next(a['attention']['id'] for a in snapshot['agents']
+                                 if a['target']['pane_id'] == notice_pane and a['attention'])
+                    result_ack = run([core, 'attention', 'ack', event])
+                    assert result_ack.returncode == 0, result_ack.stderr
+                    colored_worker('idle', '○', 70)
+                print('PASS direction worker dots use the tmux palette for Blocked, Working, Done, and Idle')
         finally:
             run(['tmux', '-S', socket, 'kill-server'])
 

@@ -2924,8 +2924,9 @@ fn render_row_with_branches(
             )
         }
         Row::TeamWorker(agent, display) => {
-            let title = format!("   └ {} {}", glyph(agent.display_state), display.title);
-            aligned_line_with_palette(
+            let dot = glyph(agent.display_state);
+            let title = format!("   └ {dot} {}", display.title);
+            let mut line = aligned_line_with_palette(
                 title,
                 String::new(),
                 width,
@@ -2933,7 +2934,21 @@ fn render_row_with_branches(
                 muted_style_with_palette(palette),
                 selected,
                 palette,
-            )
+            );
+            let title_span = &line.spans[0];
+            if display.direction
+                && let Some((prefix, suffix)) = title_span.content.split_once(dot)
+            {
+                let style = title_span.style;
+                let dot_style = style.fg(state_color_with_palette(agent.display_state, palette));
+                let title_spans = [
+                    Span::styled(prefix.to_owned(), style),
+                    Span::styled(dot, dot_style),
+                    Span::styled(suffix.to_owned(), style),
+                ];
+                line.spans.splice(..1, title_spans);
+            }
+            line
         }
         Row::TeamWorkerSub(agent, display) => aligned_line_with_palette(
             format!("       {}", display.name),
@@ -5178,6 +5193,50 @@ mod tests {
                         format!(" {chevron}{}", ordinary.spans[0].content)
                     );
                     assert_eq!(direction.spans[0].style.fg, ordinary.spans[0].style.fg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direction_worker_colors_only_the_status_dot() {
+        let (snapshot, _) = team_fixture();
+        let mut worker = snapshot.agents[0].clone();
+        let team_display = WorkerDisplay {
+            title: "Worker task".into(),
+            name: "worker".into(),
+            direction: false,
+        };
+        let direction_display = WorkerDisplay {
+            direction: true,
+            ..team_display.clone()
+        };
+        for palette in [SidebarPalette::light(), SidebarPalette::dark()] {
+            for state in [
+                DisplayState::Working,
+                DisplayState::Done,
+                DisplayState::Idle,
+                DisplayState::Blocked,
+                DisplayState::Unknown,
+            ] {
+                worker.display_state = state;
+                let team = Row::TeamWorker(worker.clone(), team_display.clone());
+                let direction = Row::TeamWorker(worker.clone(), direction_display.clone());
+                for selected in [false, true] {
+                    let normal = render_row_with_palette(&team, selected, 16, palette);
+                    let colored = render_row_with_palette(&direction, selected, 16, palette);
+                    let narrow = render_row_with_palette(&direction, selected, 5, palette);
+                    assert_eq!(narrow.to_string(), "   └ ");
+                    assert_eq!(colored.to_string(), normal.to_string());
+                    assert_eq!(colored.spans[1].content, glyph(state));
+                    assert_eq!(
+                        colored.spans[1].style,
+                        normal.spans[0]
+                            .style
+                            .fg(state_color_with_palette(state, palette))
+                    );
+                    assert_eq!(colored.spans[0].style, normal.spans[0].style);
+                    assert_eq!(colored.spans[2].style, normal.spans[0].style);
                 }
             }
         }
