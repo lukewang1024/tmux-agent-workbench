@@ -5,9 +5,7 @@ function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
     return [t('agentCount', { count: item.agentCount }), item.branch].filter(Boolean).join(' · ');
   }
   if (item.expert) {
-    const team = item.team || (pinnedSection && sidebar?.agentRows?.find((row) =>
-      row.id === item.id && row.team?.direction)?.team);
-    const count = team?.workers;
+    const count = item.team?.workers;
     return Number.isSafeInteger(count) && count > 0
       ? t('directionExpertSubtitleWithCount', { count })
       : t('directionExpertSubtitle');
@@ -19,8 +17,8 @@ function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
   return [role, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
 }
 
-function disclosure(item, { t, key, focusKey, pinnedSection, sessionExpanded, teamExpanded, toggleSession, toggleTeam }) {
-  if (pinnedSection) return null;
+function disclosure(item, { t, focusKey, pinnedSection, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
+  if (pinnedSection && !item.team?.direction) return null;
   const session = item.sessionRecord;
   if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
 
@@ -35,13 +33,13 @@ function disclosure(item, { t, key, focusKey, pinnedSection, sessionExpanded, te
       { count: item.team.workers, blocked: item.team.blocked, done: item.team.done });
   control.setAttribute('aria-label', label);
   control.setAttribute('aria-expanded', String(expanded));
-  control.dataset.listItemFocus = key;
-  if (focusKey === key) restoreFocusOnFrame(control);
+  control.dataset.listItemFocus = focusId;
+  if (focusKey === focusId) restoreFocusOnFrame(control);
   return control;
 }
 
 export function agentListItem(item, options) {
-  const { t, key, current, focusKey, sidebar, icon, state, color, pinned, pinnedSection, open, mountMenu } = options;
+  const { t, key, current, focusKey, sidebar, icon, state, color, pinned, pinnedSection, pinnedMember, open, mountMenu } = options;
   const container = make('div', 'record-row');
   container.classList.toggle('worker-row', Boolean(item.worker));
   container.classList.toggle('direction-member-row', Boolean(item.worker?.direction && !pinnedSection));
@@ -51,7 +49,7 @@ export function agentListItem(item, options) {
 
   const row = button('', 'agent-row', open);
   row.dataset.record = key;
-  row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : '/row');
+  row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
   if (current) row.setAttribute('aria-current', 'true');
   if (focusKey === row.dataset.listItemFocus) restoreFocusOnFrame(row);
 
@@ -63,14 +61,14 @@ export function agentListItem(item, options) {
 
   const primary = make('div', 'record-title-group');
   primary.append(row);
-  const toggle = disclosure(item, options);
+  const toggle = disclosure(item, options, row.dataset.listItemFocus + '/toggle');
   if (toggle && item.sessionRecord) container.append(toggle);
   if (toggle && item.team?.direction) primary.append(toggle);
   container.append(primary);
   if (toggle && !item.sessionRecord && !item.team?.direction) container.append(toggle);
 
   const actions = make('div', 'record-actions');
-  if (pinned && !pinnedSection) {
+  if (pinned && !pinnedSection && !pinnedMember) {
     const pin = glyph('pin');
     pin.classList.add('pin-marker');
     actions.append(pin);

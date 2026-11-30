@@ -96,6 +96,7 @@ const selectedPane = new Map();
 const workspaceChanges = new WorkspaceChanges();
 const hiddenStates = new Set();
 const expandedTeams = new Set();
+const expandedPinnedDirections = new Set();
 const expandedSessions = new Set();
 const chatState = new ChatState(() => localStorage);
 const queueTrigger = byId('chat-queue');
@@ -511,18 +512,44 @@ function records(machine) {
     };
   }
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
+  const pinned = (machine.pinnedAgents || []).map((item) => withMachine(item, machine));
+  const pinsById = new Map(pinned.map((item) => [item.id, item]));
+  const membersByDirection = new Map();
   const rows = [];
   let teamOpen = false;
+  let pinnedMembers;
   let heading;
   for (const item of machine.sidebar?.agentRows || [...agents.values()].filter(({ state }) => !hiddenStates.has(state))) {
-    if (item.group !== undefined) { heading = item; continue; }
+    if (item.group !== undefined) {
+      heading = item;
+      pinnedMembers = undefined;
+      continue;
+    }
     if (item.team) teamOpen = expandedTeams.has(machine.id + '/' + item.id);
-    if (agents.has(item.id) && (!item.worker || teamOpen)) {
+    if (!item.worker) {
+      pinnedMembers = undefined;
+      const pin = item.team?.direction && pinsById.get(item.id);
+      if (pin) {
+        pin.team = item.team;
+        if (expandedPinnedDirections.has(machine.id + '/' + item.id)) {
+          pinnedMembers = [];
+          membersByDirection.set(item.id, pinnedMembers);
+        }
+      }
+    }
+    const agent = agents.get(item.id);
+    if (!agent) continue;
+    const inList = !item.worker || teamOpen;
+    const inPinnedDirection = item.worker?.direction && pinnedMembers;
+    if (!inList && !inPinnedDirection) continue;
+    const row = { ...agent, ...item };
+    if (inPinnedDirection) pinnedMembers.push(row);
+    if (inList) {
       if (heading) { rows.push(heading); heading = undefined; }
-      rows.push({ ...agents.get(item.id), ...item });
+      rows.push(row);
     }
   }
-  return { rows, pinned: (machine.pinnedAgents || []).map((item) => withMachine(item, machine)) };
+  return { rows, pinned, membersByDirection };
 }
 
 function revealSelectedDirection(machine, selected) {
@@ -533,7 +560,10 @@ function revealSelectedDirection(machine, selected) {
   for (const { id, team, worker } of machine.sidebar?.agentRows || []) {
     if (!worker) owner = team?.direction ? id : undefined;
     else if (worker.direction && id === member.id && owner) {
-      expandedTeams.add(machine.id + '/' + owner);
+      const key = machine.id + '/' + owner;
+      if (!expandedPinnedDirections.has(key) || !machine.pinnedAgents?.some((pin) => pin.id === owner)) {
+        expandedTeams.add(key);
+      }
       return;
     }
   }
@@ -554,8 +584,9 @@ function paintWorkspace({ revealDirection = false } = {}) {
   const selected = selection.get(route);
   const rows = visibleMachines.flatMap((machine) => {
     if (revealDirection && route === 'agents' && selected) revealSelectedDirection(machine, selected);
-    const { rows, pinned } = records(machine);
-    return [...rows.filter((item) => item.id), ...pinned];
+    const { rows, pinned, membersByDirection } = records(machine);
+    const pinnedMembers = membersByDirection ? [...membersByDirection.values()].flat() : [];
+    return [...rows.filter((item) => item.id), ...pinned, ...pinnedMembers];
   });
   const previous = conversationKey();
   let current = rows.find((item) => recordKey(item) === selected);
@@ -741,11 +772,12 @@ function agentTag(kind, fallback = 'terminal') {
   return icon;
 }
 
-function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = {}) {
+function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pinnedMember = false } = {}) {
   const key = recordKey(item);
   const teamKey = machine.id + '/' + item.id;
+  const expanded = pinnedSection ? expandedPinnedDirections : expandedTeams;
   return agentListItem(item, {
-    t, key, focusKey, pinned, pinnedSection,
+    t, key, focusKey, pinned, pinnedSection, pinnedMember,
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
@@ -753,7 +785,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
     state: stateNames[item.state] || stateNames.unknown,
     color: stateToken(item.state, machine),
     sessionExpanded: expandedSessions.has(key),
-    teamExpanded: expandedTeams.has(teamKey),
+    teamExpanded: expanded.has(teamKey),
     open: () => openRecord(item),
     toggleSession() {
       if (expandedSessions.has(key)) expandedSessions.delete(key);
@@ -761,8 +793,8 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
       paintWorkspace();
     },
     toggleTeam() {
-      if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
-      else expandedTeams.add(teamKey);
+      if (expanded.has(teamKey)) expanded.delete(teamKey);
+      else expanded.add(teamKey);
       paintWorkspace();
     },
     mountMenu: (container, actions) =>
@@ -799,7 +831,7 @@ function paintCollection() {
   for (const machine of scopedMachines()) {
     const group = make('section', 'group');
     const header = make('div', 'group-header');
-    const { rows, pinned } = records(machine);
+    const { rows, pinned, membersByDirection } = records(machine);
     for (const { team } of [...rows, ...pinned]) {
       if (team && !team.direction) teamCountWidth = Math.max(teamCountWidth, String(team.workers).length);
     }
@@ -845,8 +877,13 @@ function paintCollection() {
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
     if (rack) {
       rack.dataset.pinnedFor = route + '/' + machine.id;
-      rack.append(make('h4', 'subheading', t('pinned')), ...pinned.map((item) =>
-        recordRow(item, machine, true, focusKey, { pinnedSection: true })));
+      rack.append(make('h4', 'subheading', t('pinned')));
+      for (const item of pinned) {
+        rack.append(recordRow(item, machine, true, focusKey, { pinnedSection: true }));
+        for (const member of membersByDirection?.get(item.id) || []) {
+          rack.append(recordRow(member, machine, pinnedIds.has(member.pane?.window), focusKey, { pinnedMember: true }));
+        }
+      }
       header.append(rack);
     }
     group.append(header);
@@ -2640,6 +2677,7 @@ function signedOut() {
   selectedPane.clear();
   hiddenStates.clear();
   expandedTeams.clear();
+  expandedPinnedDirections.clear();
   expandedSessions.clear();
   launching = null;
   chatState.clear();
