@@ -7,8 +7,10 @@ function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
   if (item.expert) {
     const team = item.team || (pinnedSection && sidebar?.agentRows?.find((row) =>
       row.id === item.id && row.team?.direction)?.team);
-    const count = Number.isSafeInteger(team?.workers) ? ' (' + team.workers + ')' : '';
-    return t('directionExpert') + count;
+    const count = team?.workers;
+    return Number.isSafeInteger(count) && count > 0
+      ? t('directionExpertSubtitleWithCount', { count })
+      : t('directionExpertSubtitle');
   }
   const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
   if (pinnedSection && directionMember && item.session) return item.session;

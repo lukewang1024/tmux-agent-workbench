@@ -269,6 +269,8 @@
     "newDirection": "新建方向",
     "newSubagent": "新建子智能体",
     "directionExpert": "方向专家",
+    "directionExpertSubtitle": "方向专家",
+    "directionExpertSubtitleWithCount": "方向专家（{count} 个子智能体）",
     "directionOwner": "方向负责人",
     "directionSubowner": "子方向负责人",
     "directionTeamWorker": "团队子智能体",

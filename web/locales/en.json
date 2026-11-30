@@ -278,6 +278,11 @@
     "newDirection": "New Direction",
     "newSubagent": "New Subagent",
     "directionExpert": "Direction expert",
+    "directionExpertSubtitle": "Direction Expert",
+    "directionExpertSubtitleWithCount": {
+      "one": "Direction Expert ({count} subagent)",
+      "other": "Direction Expert ({count} subagents)"
+    },
     "directionOwner": "Direction owner",
     "directionSubowner": "Subdirection owner",
     "directionTeamWorker": "Team worker",
