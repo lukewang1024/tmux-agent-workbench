@@ -703,7 +703,6 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
   const session = item.sessionRecord;
   const container = make('div', 'record-row' + (item.worker ? ' worker-row' : ''));
   container.classList.toggle('expert-row', Boolean(item.expert));
-  container.classList.toggle('direction-worker-row', Boolean(item.worker?.direction && !pinnedSection));
   container.style.setProperty('--state-color', stateToken(item.state, machine));
   const row = button('', 'agent-row', () => openRecord(item));
   row.dataset.record = recordKey(item);
@@ -754,7 +753,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = 
     toggle.setAttribute('aria-expanded', String(expanded));
     container.prepend(toggle);
   }
-  if (item.team) {
+  if (item.team?.workers > 0) {
     const direction = item.team.direction;
     const key = machine.id + '/' + item.id;
     const team = button('', 'row-action team-toggle', () => {

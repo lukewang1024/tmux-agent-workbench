@@ -95,7 +95,7 @@ button:disabled { opacity: .51; cursor: default; }
   padding-inline-start: calc(max(var(--scroll-inline-inset), var(--scroll-safe-start, 0px)) - var(--scroll-gutter-start));
   padding-inline-end: calc(max(var(--scroll-inline-inset), var(--scroll-safe-end, 0px)) - var(--scroll-gutter-end));
 }
-.group { --direction-toggle-width: 28px; }
+.group { --record-leading-width: 26px; }
 .group + .group { margin-top: 10px; }
 .group-header { position: sticky; inset-block-start: 0; z-index: 1; display: flow-root; background: var(--list-background); }
 .group-header > h3 { display: flex; align-items: center; gap: 6px; min-height: 35px; padding: 0 3px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 700; }
@@ -103,12 +103,10 @@ button:disabled { opacity: .51; cursor: default; }
 .group-count { flex: none; white-space: nowrap; color: var(--muted); font-weight: 500; font-size: 12px; -webkit-user-select: none; user-select: none; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--state-idle); flex: none; }
 .dot.off { background: var(--muted); }
-.record-row { position: relative; display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); border-radius: 6px; }
+.record-row { position: relative; display: flex; align-items: center; gap: 2px; padding-inline-start: var(--record-leading-width); border-bottom: 1px solid var(--line); border-radius: 6px; }
 .workspace-pending { display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 4px 7px; color: var(--muted); font-size: 13px; }
 .operation-pending { display: grid; flex: none; place-items: center; width: 27px; }
-.record-row.worker-row { padding-inline-start: 14px; }
-.record-row.direction-worker-row { padding-inline-start: calc(16px + var(--direction-toggle-width)); }
-.record-row.expert-row { padding-inline-start: 2px; border-inline-start: 0; background: var(--quiet); }
+.record-row.expert-row { border-inline-start: 0; background: var(--quiet); }
 .expert-row .agent-meta { font-weight: 650; }
 .agent-row { display: grid; grid-template-columns: 27px minmax(0, 1fr) auto; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 45px; border: 0; background: transparent; text-align: left; padding: 4px 7px; }
 .agent-tag { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--wash); color: var(--accent); font: 700 12px/1 var(--mono); }
@@ -141,10 +139,17 @@ button:disabled { opacity: .51; cursor: default; }
   grid-template-columns: 16px var(--team-count-width, 2ch);
   font-variant-numeric: tabular-nums;
 }
-.direction-toggle { flex: none; min-inline-size: var(--direction-toggle-width); padding-inline: 0; }
+.record-row > :is(.direction-toggle, .session-toggle) {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 2px;
+  inline-size: calc(var(--record-leading-width) - 2px);
+  min-inline-size: 0;
+  padding: 0;
+}
+.record-row > :is(.direction-toggle, .session-toggle) .glyph { inline-size: 14px; block-size: 14px; }
 .team-count { text-align: end; }
 .team-toggle[aria-expanded="true"] .glyph { transform: rotate(180deg); }
-.session-toggle { min-width: 28px; }
 .session-toggle[aria-expanded="true"] .glyph { transform: rotate(90deg); }
 :root[data-motion="full"] :is(.session-toggle, .team-toggle, .message-tools summary) .glyph { transition: transform 150ms ease; }
 .pane-tree { padding: 0 2px 5px 17px; }
@@ -159,7 +164,6 @@ button:disabled { opacity: .51; cursor: default; }
 .picker-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subheading { margin: 5px 0 1px; padding: 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 700; }
 .pinned-records { max-block-size: 40dvh; overflow-y: auto; margin-block: 4px; padding-top: 1px; border-radius: 7px; background: var(--quiet); }
-.pinned-records .record-row.worker-row { padding-inline-start: 0; }
 .pinned-records .record-row:last-child { border-bottom: 0; }
 .empty { padding: 15px 6px; text-align: center; color: var(--muted); font-size: 13px; }
 .empty b { display: block; margin-bottom: 6px; color: var(--ink); }
