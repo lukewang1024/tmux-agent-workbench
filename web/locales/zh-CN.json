@@ -221,6 +221,7 @@
     "noMessages": "暂无消息。",
     "you": "你",
     "directionReport": "汇报",
+    "directionReportFrom": "来自",
     "directionStatus": "方向状态",
     "directionReportAuthor": "子 Agent",
     "watching": "观看中",

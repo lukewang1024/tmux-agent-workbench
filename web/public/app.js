@@ -1842,11 +1842,14 @@ function messageContent(text, human, images = [], preview) {
   return body;
 }
 
-function directionStatusList(members) {
+function directionStatusList(members, machine) {
   const list = make('ul', 'direction-status-list');
   for (const { author, state } of members) {
     const item = make('li');
-    item.append(make('span', 'status-author', author), make('span', '', directionStateName(state)));
+    const dot = make('span', 'state-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    dot.style.setProperty('--state-color', stateToken(state, machine));
+    item.append(dot, make('span', 'status-author', author), make('span', 'status-state', directionStateName(state)));
     list.append(item);
   }
   return list;
@@ -1879,12 +1882,13 @@ function reconcileDeliveries(key, messages) {
 
 function outgoingMessage(entry) {
   const article = make('article', 'message human');
+  article.setAttribute('aria-label', t('you'));
   article.dataset.delivery = entry.id;
   const row = make('div', 'outgoing-row');
   row.append(make('span', 'delivery-slot'), messageContent(entry.text, true, entry.images));
   bindChatPress(row);
   row.addEventListener('click', followChatLink);
-  article.append(make('div', 'message-meta', t('you')), row);
+  article.append(row);
   return article;
 }
 
@@ -1943,7 +1947,8 @@ function renderHistory(target, added, older) {
     return;
   }
   if (target.rows.size === added.length) messages.replaceChildren();
-  const roster = machines.find(({ id }) => id === active.node)?.agents || [];
+  const machine = machines.find(({ id }) => id === active.node);
+  const roster = machine?.agents || [];
   const reportAuthor = t('directionReportAuthor');
   const rows = added.map((row) => {
     const human = row.role === 'user';
@@ -1954,7 +1959,6 @@ function renderHistory(target, added, older) {
       target.workbench.set(row.id, workbench);
     }
     target.elements.set(row.id, element);
-    const meta = make('div', 'message-meta');
     const pick = make('input', 'message-pick');
     pick.type = 'checkbox';
     pick.setAttribute('aria-label', t('selectMessage'));
@@ -1984,19 +1988,22 @@ function renderHistory(target, added, older) {
       }
       followChatLink(event);
     });
-    const sender = workbench?.kind === 'report' ? make('strong', 'report-author', workbench.author)
-      : make('span', '', workbench ? t('directionStatus') : human ? t('you') : 'Codex');
-    meta.append(...(human ? [sender, pick] : [pick, sender]));
     if (workbench?.kind === 'report') {
-      meta.append(make('span', '', t('directionReport')));
+      element.setAttribute('aria-label', t('directionReport'));
+      const meta = make('div', 'message-meta');
+      const source = make('span', 'report-source');
+      source.append(t('directionReportFrom') + ' ', make('strong', 'report-author', workbench.author));
+      meta.append(pick, glyph('megaphone'), source);
       element.append(meta, messageContent(row.text || '', false));
     } else if (workbench?.kind === 'status') {
-      element.append(meta, directionStatusList(workbench.members));
+      element.setAttribute('aria-label', t('directionStatus'));
+      element.append(pick, directionStatusList(workbench.members, machine));
     } else {
+      element.setAttribute('aria-label', t(human ? 'you' : 'agent'));
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
         src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
       }));
-      element.append(meta, messageContent(row.text, human, images, previews.get(row.id)));
+      element.append(pick, messageContent(row.text, human, images, previews.get(row.id)));
       if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
         node: active.node, agent: active.id, thread: active.thread,
       });
