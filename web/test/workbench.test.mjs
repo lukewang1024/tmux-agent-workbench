@@ -15,6 +15,7 @@ import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { ChatState, normalizeHistoryMessage, workbenchMessage } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
+import { historicalMessageLimits } from '../public/message-fold.js';
 import { CompletionTracker } from '../public/notifications.js';
 import { startServer } from '../server.mjs';
 import { hash, readJson, Store } from '../state.mjs';
@@ -277,6 +278,24 @@ test('Workbench messages resolve only unambiguous direction authors and cannot c
   assert.equal(chat.reconcile('thread', [{ ...message('report', { pane: '%3' }), id: 1, text: 'Same text' }]).changed, false);
   assert.equal(chat.deliveries('thread').length, 1);
   assert.equal(chat.reconcile('thread', [{ role: 'user', id: 2, text: 'Same text' }]).changed, true);
+});
+
+test('history folding tracks the last user request and last report per sender across pages', () => {
+  const message = (id, role, workbench) => ({ id, role, workbench });
+  const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });
+  const rows = new Map();
+  const append = (...page) => page.forEach((row) => rows.set(row.id, row));
+  const limits = () => [...historicalMessageLimits(rows)]
+    .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
+    .sort(([left], [right]) => left - right);
+  append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
+    report(80, '%1', 'Renamed'), message(90, 'workbench', { kind: 'status' }));
+  assert.deepEqual(limits(), [[60, 1, 1]]);
+  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'), message(30, 'user'));
+  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1], [60, 1, 1]]);
+  append(message(100, 'user'), message(110, 'assistant'), report(120, '%1'), report(130, null));
+  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1], [30, 3, 3], [50, 12, 6],
+    [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {

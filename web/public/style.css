@@ -212,8 +212,36 @@ button:disabled { opacity: .51; cursor: default; }
 .tool-detail p { margin-block-start: 5px; color: var(--muted); font-size: 12px; }
 #tool-result-exit { margin-block: 0 4px; }
 .message-content { min-width: 0; overflow-wrap: anywhere; }
-.message-content > * { margin: 0; }
-.message-content > * + * { margin-block-start: .55em; }
+:is(.message-content, .message-fold-full) > * { margin: 0; }
+:is(.message-content, .message-fold-full) > * + * { margin-block-start: .55em; }
+.message-fold { position: relative; }
+.message-fold-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--preview-lines);
+  overflow: hidden;
+  white-space: pre-line;
+}
+.message-fold:not([data-collapsed]) > .message-fold-preview {
+  position: absolute;
+  inset: 0 0 auto;
+  max-block-size: 100%;
+  visibility: hidden;
+  pointer-events: none;
+}
+.message-fold-toggle {
+  margin-inline-start: auto;
+  min-height: 26px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.message-fold-toggle:is(:hover, :focus-visible) { color: var(--accent); background: var(--quiet); }
 .message-content :is(h1, h2, h3, h4, h5, h6) { line-height: 1.35; font-size: 1em; }
 .message-content h1 { font-size: 1.3em; }
 .message-content h2 { font-size: 1.15em; }
@@ -240,6 +268,7 @@ button:disabled { opacity: .51; cursor: default; }
 .direction-status-list .status-author { color: var(--ink); }
 .message.human { margin-left: 26px; }
 .message.human .message-meta { justify-content: flex-end; }
+.message.human .message-fold-toggle { order: -1; margin-inline-start: 0; }
 .outgoing-row { position: relative; inline-size: fit-content; max-inline-size: 100%; margin-inline-start: auto; }
 .delivery-slot { position: absolute; inset-inline-end: 100%; inset-block-end: 0; display: grid; justify-items: center; inline-size: 24px; }
 .delivery-pending, .delivery-failed { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-block-end: 5px; border-radius: 50%; }

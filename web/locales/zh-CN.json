@@ -58,6 +58,8 @@
     "githubPatchUnavailable": "请打开原页查看此文件的变更。",
     "githubNoChanges": "没有变更的文件。",
     "selectMessage": "选择这条消息",
+    "expandMessage": "展开",
+    "collapseMessage": "收起",
     "jumpBetweenMessages": "定位你发送的消息",
     "previousUserMessage": "上一条用户消息",
     "nextUserMessage": "下一条用户消息",

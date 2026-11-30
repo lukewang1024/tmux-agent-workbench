@@ -10,6 +10,7 @@ import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
+import { historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
@@ -1054,7 +1055,7 @@ function paintDetail() {
   refreshChatStatus();
   const key = conversationKey();
   if (transcript?.key !== key) {
-    transcript = { key, rows: new Map(), elements: new Map(), workbench: new Map(),
+    transcript = { key, rows: new Map(), elements: new Map(), workbench: new Map(), folds: new Map(),
       before: null, latest: -1, loaded: !active.thread, selected: null };
     byId('messages').replaceChildren(make('p', active.thread ? 'day' : 'empty', t(active.thread ? 'readingHistory' : 'noMessages')));
     byId('history-progress').hidden = true;
@@ -1784,11 +1785,13 @@ function messageMenu(event, select) {
 function bindChatPress(region, selectMessage) {
   const openLinkMenu = (event) => !transcript?.selected && linkActions.open(event);
   onHold(region, (event) => {
+    if (event.target.closest('.message-fold-toggle')) return false;
     if (openLinkMenu(event)) return true;
     if (!selectMessage) return false;
     selectMessage();
     return true;
   }, (event) => {
+    if (event.target.closest('.message-fold-toggle')) return;
     if (!openLinkMenu(event) && selectMessage) messageMenu(event, selectMessage);
   });
 }
@@ -2000,14 +2003,23 @@ function renderHistory(target, added, older) {
     }
     return element;
   });
+  if (older) messages.prepend(...rows);
+  else messages.append(...rows);
+
+  const newFolds = [];
+  for (const [id, limits] of historicalMessageLimits(target.rows)) {
+    if (target.folds.has(id)) continue;
+    const fold = prepareMessageFold(target.elements.get(id), id, limits, t);
+    target.folds.set(id, fold);
+    newFolds.push(fold);
+  }
+  refreshMessageFolds(newFolds);
+
   if (older) {
-    messages.prepend(...rows);
     scroller.scrollTop = top + scroller.scrollHeight - height;
     if (target.messageAnchor && Math.abs(top - target.messageAnchor.scrollTop) < 1) {
       target.messageAnchor.scrollTop = scroller.scrollTop;
     }
-  } else {
-    messages.append(...rows);
   }
   if (deliveriesChanged) paintOutgoing();
 }
@@ -2496,7 +2508,13 @@ byId('history').addEventListener('scroll', () => {
   loadEarlierAtTop();
   paintMessageNavigation();
 }, { passive: true });
-new ResizeObserver(paintMessageNavigation).observe(byId('history'));
+let historyWidth;
+new ResizeObserver(([entry]) => {
+  const width = entry.contentRect.width;
+  if (width && width !== historyWidth && transcript) refreshMessageFolds(transcript.folds.values());
+  historyWidth = width;
+  paintMessageNavigation();
+}).observe(byId('history'));
 byId('exit-selection').addEventListener('click', () => {
   if (transcript?.selected) exitMessageSelection();
 });

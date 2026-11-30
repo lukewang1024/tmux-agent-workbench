@@ -21,7 +21,7 @@ import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 const run = promisify(execFile);
 const browserModules = ['action-menu.js', 'appearance.js', 'browser-sign-in.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
-  'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-tools.js',
+  'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'profile-dialog.js', 'reader-preview.js', 'scrollable.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
