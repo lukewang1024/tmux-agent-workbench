@@ -9,7 +9,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol } from './connector.mjs';
-import { stripGoalContext } from './history.mjs';
+import { stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
@@ -356,7 +356,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         const text = stripGoalContext(message.text);
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
-      return json(res, { ...page, messages });
+      return json(res, { ...page, messages: workbenchHistoryMessages(messages) });
     }
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));

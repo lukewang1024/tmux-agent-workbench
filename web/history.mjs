@@ -113,6 +113,49 @@ export function stripGoalContext(text) {
   return visible === text ? text : visible.replace(/^(?:[ \t]*\r?\n)+/, '');
 }
 
+const directionReportHeader = /^\[Workbench direction · Subagent report · (%\d+)\]\r?\n/;
+const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
+const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
+const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
+
+function parseMetadata(text) {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
+function reportTitle(title) {
+  if (typeof title !== 'string') return undefined;
+  return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
+}
+
+export function workbenchHistoryMessages(messages) {
+  const titles = new Map();
+  return messages.map((message) => {
+    if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
+    const report = message.text.match(directionReportHeader);
+    if (report) {
+      const pane = report[1];
+      const body = message.text.slice(report[0].length);
+      const metadata = body.match(directionReportMetadata);
+      const recordedTitle = metadata && reportTitle(parseMetadata(metadata[1])?.title);
+      const text = recordedTitle ? body.slice(metadata[0].length) : body;
+      if (!text.trim()) return message;
+      if (recordedTitle) titles.set(pane, recordedTitle);
+      return { ...message, role: 'workbench', text, workbench: { kind: 'report', pane, title: titles.get(pane) } };
+    }
+    const status = message.text.match(directionStatusHeader);
+    if (!status) return message;
+    const rows = parseMetadata(status[1]);
+    if (!Array.isArray(rows) || !rows.length || rows.some((row) => typeof row?.pane !== 'string'
+      || !/^%\d+$/.test(row.pane) || !directionStates.has(row.state))) return message;
+    const members = rows.map(({ pane, state, title }) => {
+      title = reportTitle(title);
+      if (title) titles.set(pane, title);
+      return { pane, state, title };
+    });
+    return { ...message, role: 'workbench', text: '', workbench: { kind: 'status', members } };
+  });
+}
+
 function imageItems(content) {
   if (content?.role !== 'user' || !Array.isArray(content.content)) return [];
   return content.content.filter((part) => part?.type === 'input_image' && typeof part.image_url === 'string'
