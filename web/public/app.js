@@ -743,12 +743,12 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   }
   if (item.team) {
     const key = machine.id + '/' + item.id;
-    const team = button(String(item.team.workers), 'row-action team-toggle', () => {
+    const team = button('', 'row-action team-toggle', () => {
       if (expandedTeams.has(key)) expandedTeams.delete(key);
       else expandedTeams.add(key);
       paintWorkspace();
     });
-    team.prepend(glyph('down'));
+    team.append(glyph('down'), make('span', 'team-count', String(item.team.workers)));
     team.setAttribute('aria-expanded', String(expandedTeams.has(key)));
     team.setAttribute('aria-label', t(item.team.direction ? 'directionWorkers' : 'teamWorkers',
       { count: item.team.workers, blocked: item.team.blocked, done: item.team.done }));
@@ -792,10 +792,14 @@ function paintCollection() {
   }
   groups.replaceChildren();
 
+  let teamCountWidth = 2;
   for (const machine of scopedMachines()) {
     const group = make('section', 'group');
     const header = make('div', 'group-header');
     const { rows, pinned } = records(machine);
+    for (const { team } of [...rows, ...pinned]) {
+      if (team) teamCountWidth = Math.max(teamCountWidth, String(team.workers).length);
+    }
     const heading = make('h3');
     const count = machine.state === 'online' && machine.snapshotAvailable
       ? t(route === 'agents' ? 'agentCount' : 'sessionCount', {
@@ -858,6 +862,7 @@ function paintCollection() {
     groups.append(group);
     if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
+  groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
   if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
 }
 
