@@ -33,23 +33,20 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
   if (!body) return null;
   const gallery = body.querySelector(':scope > .message-images');
   const nodes = [...body.childNodes].filter((node) => node !== gallery);
-  const excerpt = nodes.filter((node) => !node.matches?.('.diagram-trigger'))
-    .map((node) => node.innerText ?? node.textContent)
-    .join('\n').replace(/\n(?:[ \t]*\n)+/g, '\n').trim();
-  if (!excerpt) return null;
+  if (!nodes.length) return null;
 
   const fold = make('div', 'message-fold');
   fold.style.setProperty('--preview-lines', previewLines);
   const full = make('div', 'message-fold-full');
   full.id = 'history-message-body-' + id;
+  full.tabIndex = -1;
   full.append(...nodes);
-  const preview = make('div', 'message-fold-preview', excerpt);
   const toggle = make('button', 'message-fold-toggle');
   toggle.type = 'button';
   toggle.setAttribute('aria-controls', full.id);
   const label = make('span');
   toggle.append(label, glyph('down'));
-  fold.append(full, preview, toggle);
+  fold.append(full, toggle);
   body.append(fold);
 
   let canFold = false;
@@ -57,9 +54,9 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
 
   function paint() {
     const collapsed = canFold && !manualOpen;
-    full.hidden = collapsed;
     fold.toggleAttribute('data-collapsed', collapsed);
-    preview.setAttribute('aria-hidden', String(!collapsed));
+    // Keep clipped links and controls out of keyboard navigation.
+    full.inert = collapsed;
     toggle.hidden = !canFold;
     toggle.setAttribute('aria-expanded', String(!collapsed));
     label.textContent = t(collapsed ? 'expandMessage' : 'collapseMessage');
@@ -70,20 +67,23 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
     manualOpen = fold.hasAttribute('data-collapsed');
     paint();
     if (!manualOpen) toggle.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    else if (!event.detail) full.focus({ preventScroll: true });
   });
   paint();
 
-  return {
-    measure() {
-      const lineHeight = parseFloat(getComputedStyle(preview).lineHeight);
-      return preview.scrollHeight > Math.round(threshold * lineHeight);
-    },
-    update(value) {
-      if (canFold === value) return;
-      canFold = value;
-      paint();
-    },
-  };
+  function measure() {
+    const lineHeight = parseFloat(getComputedStyle(full).lineHeight);
+    return full.scrollHeight > Math.round(threshold * lineHeight);
+  }
+
+  function update(value) {
+    if (canFold === value) return;
+    canFold = value;
+    paint();
+  }
+
+  full.addEventListener('load', () => update(measure()), true);
+  return { measure, update };
 }
 
 export function refreshMessageFolds(folds) {

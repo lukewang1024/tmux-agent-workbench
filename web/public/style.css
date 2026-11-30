@@ -216,19 +216,19 @@ button:disabled { opacity: .51; cursor: default; }
 :is(.message-content, .message-fold-full) > * + * { margin-block-start: .55em; }
 .message-fold { position: relative; }
 .bubble .message-fold { --fold-surface: var(--wash); }
-.message-fold-preview {
-  overflow: hidden;
-  white-space: pre-line;
-}
-.message-fold[data-collapsed] > .message-fold-preview {
+.message-fold-full { display: flow-root; }
+.message-fold[data-collapsed] > .message-fold-full {
   block-size: calc(var(--preview-lines) * 1lh);
+  overflow: hidden;
 }
-.message-fold:not([data-collapsed]) > .message-fold-preview {
+.message-fold[data-collapsed]::after {
   position: absolute;
-  inset: 0 0 auto;
-  max-block-size: 100%;
-  visibility: hidden;
+  inset-inline: 0;
+  inset-block-end: 0;
+  block-size: .7lh;
+  background: linear-gradient(transparent, var(--fold-surface, var(--paper)));
   pointer-events: none;
+  content: "";
 }
 .message-fold-toggle:not([hidden]) {
   display: flex;
@@ -240,10 +240,9 @@ button:disabled { opacity: .51; cursor: default; }
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: color-mix(in srgb, var(--accent), var(--ink) 20%);
+  color: var(--muted);
   font: inherit;
   font-size: 12px;
-  font-weight: 650;
   white-space: nowrap;
 }
 .message-fold-toggle:is(:hover, :focus-visible) > span { text-decoration: underline; }
@@ -251,6 +250,7 @@ button:disabled { opacity: .51; cursor: default; }
 .message-fold-toggle[aria-expanded="true"] .glyph { transform: rotate(180deg); }
 .message-fold[data-collapsed] > .message-fold-toggle {
   position: absolute;
+  z-index: 1;
   inset-inline-end: 0;
   inset-block-end: 0;
   block-size: calc(100% / var(--preview-lines));
