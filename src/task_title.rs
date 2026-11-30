@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::ipc::{Request, call};
-use crate::model::{AgentKind, AgentSnapshot, ProcessFingerprint, Snapshot};
+use crate::model::{AgentKind, AgentSnapshot, ProcessFingerprint, Snapshot, TmuxTarget};
 use crate::paths::Paths;
 use crate::server::ServerIdentity;
 
@@ -83,6 +83,7 @@ struct Window {
     pane_title: String,
     direction: bool,
     direction_expert: bool,
+    direction_title: bool,
 }
 
 impl Window {
@@ -151,6 +152,7 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             "#{@agent_team}",
             "#{@workbench_direction}",
             "#{@workbench_direction_expert}",
+            crate::direction::TITLE_FORMAT,
             "#{pane_title}",
         ]
         .join(&separator)
@@ -176,8 +178,8 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
         .ok_or("missing task title inventory marker")?;
     // Pane titles can contain the separator. It is deliberately the last
     // field, so the remaining title is retained without corrupting metadata.
-    let fields: Vec<_> = pane_fields.splitn(15, separator.as_str()).collect();
-    if fields.len() != 15 || !fields[1].starts_with('@') {
+    let fields: Vec<_> = pane_fields.splitn(16, separator.as_str()).collect();
+    if fields.len() != 16 || !fields[1].starts_with('@') {
         return Err("agent pane moved or expired; retry with its current identity".into());
     }
     Ok((
@@ -195,9 +197,10 @@ fn window_at(server: &ServerIdentity, target: &str) -> Result<(String, Window), 
             team_role: fields[10].into(),
             encoded_title_state: encoded_title_state.trim_end_matches('\n').into(),
             agent_team: fields[11].into(),
-            direction: !fields[12].is_empty(),
+            direction: uuid::Uuid::parse_str(fields[12]).is_ok(),
             direction_expert: !fields[12].is_empty() && fields[12] == fields[13],
-            pane_title: fields[14].into(),
+            direction_title: fields[14] == "1",
+            pane_title: fields[15].into(),
         },
     ))
 }
@@ -461,6 +464,7 @@ fn with_window<T>(
     let current = window(&server, agent)?;
     let previous = decode_state(&current.encoded_title_state)?;
     let preserved = current.protected
+        || current.direction_title
         || !current.generic_name()
         || previous.as_ref().is_some_and(|state| {
             current.name != state.title.as_deref().unwrap_or(&state.initial_name)
@@ -498,7 +502,11 @@ fn sync_thread_name(
     let initial = window(&server, agent)?;
     let _lock = window_lock(paths, &server, &initial.id)?;
     let current = window(&server, agent)?;
-    if current.protected || current.name == title || current.team_role == "worker" {
+    if current.protected
+        || current.direction_title
+        || current.name == title
+        || current.team_role == "worker"
+    {
         return Ok(());
     }
     let mut previous = state(&server, &current)?;
@@ -838,7 +846,7 @@ pub fn hook_output(
                     return Ok(json!({}));
                 }
                 let needs_name = !preserved && state.title.is_none();
-                if current.team_role == "worker" || current.direction_expert {
+                if current.direction || current.team_role == "worker" {
                     return Ok(json!({}));
                 }
                 let team = current.team_role == "lead";
@@ -850,7 +858,7 @@ pub fn hook_output(
                 if team && !needs_name {
                     return Ok(json!({}));
                 }
-                let naming_instruction = if team || current.direction {
+                let naming_instruction = if team {
                     team_instruction(&agent)
                 } else {
                     instruction(&snapshot, &agent, needs_name, &config.auto_split)
@@ -931,6 +939,47 @@ pub(crate) struct TitleRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub tmux_session: Option<String>,
+}
+
+/// A verified direction owner sets the member's window title after assigning
+/// work. Retire any title previously owned by the member's Codex thread.
+pub(crate) fn set_direction_title(
+    paths: &Paths,
+    server: &ServerIdentity,
+    target: &TmuxTarget,
+    direction: &str,
+    title: &str,
+) -> Result<(), String> {
+    let _lock = window_lock_wait(paths, server, &target.window_id, Duration::from_millis(500))?;
+    let (pane, current) = window_at(server, &target.pane_id)?;
+    if pane != target.pane_id
+        || current.id != target.window_id
+        || !current.direction
+        || current.protected
+        || !current.agent_team.is_empty()
+    {
+        return Err("the direction member changed or its window has a protected title".into());
+    }
+    let id = &current.id;
+    let condition = format!(
+        "#{{&&:#{{==:#{{session_id}}:#{{window_id}}:#{{@workbench_direction}},{}:{id}:{direction}}},#{{==:#{{window_name}},{}}}}}",
+        target.session_id,
+        format_literal(&current.name)
+    );
+    let commands = format!(
+        "rename-window -t {id} -- {} ; set-option -w -t {id} {} {direction} ; set-option -wqu -t {id} {STATE_OPTION}",
+        quote(title),
+        crate::direction::TITLE_OPTION
+    );
+    tmux(
+        server,
+        &["if-shell", "-F", "-t", &pane, &condition, &commands],
+    )?;
+    let (actual_pane, actual) = window_at(server, &pane)?;
+    if actual_pane != pane || actual.id != *id || !actual.direction_title || actual.name != title {
+        return Err("the direction member or its window title changed concurrently".into());
+    }
+    Ok(())
 }
 
 fn for_caller_action(
@@ -1224,6 +1273,7 @@ pub(crate) fn apply(
         |server, current, mut state, preserved| {
             let owner = state.owner.same_task(&Owner::of(&agent)?);
             let owned_title = !current.protected
+                && !current.direction_title
                 && owner
                 && state.title.as_deref() == Some(current.name.as_str());
             let preserved = preserved && !owned_title;

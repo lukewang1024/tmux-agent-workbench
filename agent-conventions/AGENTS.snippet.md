@@ -25,6 +25,10 @@ preserved by every layout plan.
 
 ## Stable task names for ordinary tmux agent windows
 
+In a managed direction, the direction expert names its subagent windows when
+creating or assigning work. Workbench skips agent naming reminders and Stop
+repairs for members of that direction.
+
 The agent thread-name is the shared topic for the sidebar and tmux window.
 When available, Workbench synchronizes it automatically; do not invent a second
 name. Task IDs, directories, and repository ownership remain fixed when a thread

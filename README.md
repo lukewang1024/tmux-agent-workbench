@@ -385,10 +385,12 @@ under it, including agents started manually. Expand the expert to see its
 subagents. Their windows can still be opened and pinned individually.
 
 Experts and subagents can see the current roster with
-`tmux-agent-workbench direction status`. An expert can queue an assignment to a
-subagent with `direction assign --pane %123 --message '…'`. A subagent can send
-a progress report with `direction report --message '…'`. Message delivery uses
-the live recipient's Codex thread.
+`tmux-agent-workbench direction status`. An expert can create a titled subagent
+with `direction spawn --title '<task title>' --message '…'` or give an existing
+subagent a new title and assignment with
+`direction assign --pane %123 --title '<task title>' --message '…'`.
+A subagent can send a progress report with `direction report --message '…'`.
+Message delivery uses the live recipient's Codex thread.
 Mouse hover previews an item and keeps the current selection. Press Enter or
 click the selected item to focus its pane. This also applies to pinned cards.
 The bar on the left spans both lines of the foreground Agent's card and uses

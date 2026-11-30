@@ -18,6 +18,9 @@ use crate::tmux::Tmux;
 
 pub const SESSION_OPTION: &str = "@workbench_direction";
 pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
+pub(crate) const TITLE_OPTION: &str = "@workbench_direction_title";
+pub(crate) const TITLE_FORMAT: &str =
+    "#{&&:#{@workbench_direction},#{==:#{@workbench_direction_title},#{@workbench_direction}}}";
 const SUBDIRECTION_OPTION: &str = "@workbench_direction_subdirection_owner";
 const COMPLETE_OPTION: &str = "@workbench_direction_complete";
 const PARENT_OPTION: &str = "@workbench_direction_parent";
@@ -26,7 +29,7 @@ const WINDOW_TITLE: &str = "Direction Expert";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
-const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Send one closing report per assignment with outcomes, verification, and any blockers using tmux-agent-workbench direction report --message '...'. Send an interim report if you need a decision, work is blocked, or the user asks for an update. Stay idle for an assignment.";
+const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Send one closing report per assignment with outcomes, verification, and any blockers using tmux-agent-workbench direction report --message '...'. Send an interim report if you need a decision, work is blocked, or the user asks for an update.";
 const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
 const ASSIGNED_SUBDIRECTION_PROMPT: &str =
     "Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.";
@@ -566,7 +569,8 @@ pub fn spawn(
     paths: &Paths,
     server: &ServerIdentity,
     session: Option<&str>,
-    owner_name: Option<&str>,
+    owner: bool,
+    name: Option<&str>,
     message: Option<&str>,
 ) -> Result<String, String> {
     if let Some(message) = message {
@@ -592,7 +596,8 @@ pub fn spawn(
         &tmux_command,
         session,
         &token,
-        owner_name,
+        owner,
+        name,
         brief.as_deref(),
     )
 }
@@ -621,6 +626,7 @@ pub fn add_subdirection(
         &tmux_command,
         &session,
         direction,
+        true,
         Some(name),
         brief.as_deref(),
     )
@@ -631,21 +637,21 @@ fn start_member(
     tmux_command: &Tmux,
     session: &str,
     direction: &str,
-    owner_name: Option<&str>,
+    owner: bool,
+    name: Option<&str>,
     brief: Option<&str>,
 ) -> Result<String, String> {
-    let (title, instructions, prompt) = match (owner_name, brief) {
-        (None, None) => ("Subagent", None, SUBAGENT_PROMPT.into()),
-        (Some(name), brief) => {
-            let prompt = brief.map_or_else(
-                || SUBDIRECTION_PROMPT.into(),
-                |brief| format!("{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{brief}"),
-            );
-            (owner_title(name)?, Some(SUBDIRECTION_INSTRUCTIONS), prompt)
-        }
-        (None, Some(_)) => {
-            return Err("initial assignments require a named subdirection owner".into());
-        }
+    let title = name.map(member_title).transpose()?;
+    let prompt = if owner {
+        brief.map_or_else(
+            || SUBDIRECTION_PROMPT.into(),
+            |brief| format!("{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{brief}"),
+        )
+    } else {
+        brief.map_or_else(
+            || format!("{SUBAGENT_PROMPT} Stay idle for an assignment."),
+            |brief| format!("{SUBAGENT_PROMPT} Carry out the assignment below.\n\n{brief}"),
+        )
     };
     let directory = paths
         .state_dir
@@ -653,8 +659,8 @@ fn start_member(
         .join(direction)
         .join("members")
         .join(Uuid::new_v4().to_string());
-    if let Some(instructions) = instructions {
-        write_instructions(&directory, instructions)?;
+    if owner {
+        write_instructions(&directory, SUBDIRECTION_INSTRUCTIONS)?;
     } else {
         private_dir(&directory)?;
     }
@@ -662,27 +668,39 @@ fn start_member(
         .to_str()
         .ok_or("invalid direction state directory")?;
     let launch = codex_command("", &prompt);
-    let command = if owner_name.is_some() {
+    let command = if title.is_some() {
         "exec sleep 45"
     } else {
         &launch
     };
-    let pane = start_window(tmux_command, session, title, directory, command)?;
-    if owner_name.is_some() {
+    let pane = start_window(
+        tmux_command,
+        session,
+        title.unwrap_or("Subagent"),
+        directory,
+        command,
+    )?;
+    if title.is_some() {
         let result = (|| {
-            // Recheck before starting Codex in the newly reserved window.
+            // Mark the window before Codex can publish a competing thread title.
             verify_direction(tmux_command, session, direction)?;
             tmux(
                 tmux_command,
-                &[
-                    "set-option",
-                    "-p",
-                    "-t",
-                    &pane,
-                    SUBDIRECTION_OPTION,
-                    direction,
-                ],
+                &["set-option", "-w", "-t", &pane, TITLE_OPTION, direction],
             )?;
+            if owner {
+                tmux(
+                    tmux_command,
+                    &[
+                        "set-option",
+                        "-p",
+                        "-t",
+                        &pane,
+                        SUBDIRECTION_OPTION,
+                        direction,
+                    ],
+                )?;
+            }
             respawn(tmux_command, &pane, directory, &launch)
         })();
         if let Err(error) = result {
@@ -693,7 +711,7 @@ fn start_member(
     Ok(pane)
 }
 
-fn owner_title(name: &str) -> Result<&str, String> {
+fn member_title(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty()
         || name.chars().count() > 64
@@ -703,8 +721,7 @@ fn owner_title(name: &str) -> Result<&str, String> {
         || name.contains("#[")
     {
         return Err(
-            "enter a subdirection name of up to 64 characters without controls or tmux formats"
-                .into(),
+            "enter a window title of up to 64 characters without controls or tmux formats".into(),
         );
     }
     Ok(name)
@@ -947,8 +964,10 @@ pub fn send(
     server: &ServerIdentity,
     target: Option<&str>,
     message: &str,
-) -> Result<(), String> {
+    title: Option<&str>,
+) -> Result<bool, String> {
     validate_message(message)?;
+    let title = title.map(member_title).transpose()?;
     let _lock = target.is_some().then(|| lock(paths, server)).transpose()?;
     let caller = require_caller(paths, server)?;
     let identity = &caller.identity;
@@ -1007,6 +1026,25 @@ pub fn send(
         report(&identity.pane, &caller.title, message)
     };
     queue(thread, &body)?;
+    let title_applied = if let Some(title) = title {
+        match crate::task_title::set_direction_title(
+            paths,
+            server,
+            &recipient.target,
+            &identity.direction,
+            title,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "Workbench queued the assignment but could not set the window title: {error}"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
     if target.is_some()
         && destination.completed()
         && let Err(error) = tmux(
@@ -1024,7 +1062,7 @@ pub fn send(
             "Workbench queued the assignment but could not clear the completion marker: {error}"
         );
     }
-    Ok(())
+    Ok(title_applied)
 }
 
 fn validate_message(message: &str) -> Result<(), String> {

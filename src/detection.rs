@@ -810,7 +810,19 @@ impl Detector {
         // views of one Agent, not independently rendered child runs. Keep the
         // schema field for snapshot-v1 compatibility, but expose only the state
         // inferred from the currently visible pane content/title.
-        self.machine.snapshots()
+        let mut agents = self.machine.snapshots();
+        for agent in &mut agents {
+            if !agent.exited
+                && let Some(pane) = self.panes.get(&agent.target.pane_id)
+                && pane.direction_title
+                && pane.target.session_id == agent.target.session_id
+                && pane.target.window_id == agent.target.window_id
+            {
+                agent.label.clone_from(&pane.target.window_name);
+                agent.thread_name = Some(agent.label.clone());
+            }
+        }
+        agents
     }
 
     fn scan_processes(
@@ -1577,6 +1589,7 @@ mod tests {
                     current_command: "codex".into(),
                     current_path: "/tmp".into(),
                     role: None,
+                    direction_title: false,
                     visible: false,
                     window_active: false,
                     pane_active: false,

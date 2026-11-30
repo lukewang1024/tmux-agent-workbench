@@ -50,9 +50,10 @@ enum DirectionCommand {
         session: Option<String>,
         #[arg(long, requires = "name")]
         owner: bool,
-        #[arg(long, requires = "owner")]
+        /// Window title chosen by the direction owner.
+        #[arg(long, visible_alias = "title")]
         name: Option<String>,
-        #[arg(long, requires = "owner")]
+        #[arg(long, requires = "name")]
         message: Option<String>,
     },
     /// Add a named subdirection from a Workbench product surface.
@@ -71,6 +72,9 @@ enum DirectionCommand {
     Assign {
         #[arg(long)]
         pane: String,
+        /// Set the member's window title for this assignment.
+        #[arg(long)]
+        title: Option<String>,
         #[arg(long)]
         message: String,
     },
@@ -2014,11 +2018,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 DirectionCommand::Spawn {
                     session,
-                    owner: _,
+                    owner,
                     name,
                     message,
                 } => {
-                    serde_json::json!({ "pane": direction::spawn(&paths, &server, session.as_deref(), name.as_deref(), message.as_deref())?, "launchState": "starting" })
+                    let pane = direction::spawn(
+                        &paths,
+                        &server,
+                        session.as_deref(),
+                        owner,
+                        name.as_deref(),
+                        message.as_deref(),
+                    )?;
+                    serde_json::json!({ "pane": pane, "launchState": "starting" })
                 }
                 DirectionCommand::AddSubdirection {
                     session,
@@ -2028,12 +2040,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     serde_json::json!({ "pane": direction::add_subdirection(&paths, &server, &session, &expected, &name, message.as_deref())?, "launchState": "starting" })
                 }
-                DirectionCommand::Assign { pane, message } => {
-                    direction::send(&paths, &server, Some(&pane), &message)?;
-                    serde_json::json!({ "queued": true })
+                DirectionCommand::Assign {
+                    pane,
+                    title,
+                    message,
+                } => {
+                    let title_applied =
+                        direction::send(&paths, &server, Some(&pane), &message, title.as_deref())?;
+                    let mut result = serde_json::json!({ "queued": true });
+                    if title.is_some() {
+                        result["titleApplied"] = serde_json::json!(title_applied);
+                    }
+                    result
                 }
                 DirectionCommand::Report { message } => {
-                    direction::send(&paths, &server, None, &message)?;
+                    direction::send(&paths, &server, None, &message, None)?;
                     serde_json::json!({ "queued": true })
                 }
             };

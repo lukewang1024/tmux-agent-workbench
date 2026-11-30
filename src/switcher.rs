@@ -979,6 +979,7 @@ mod tests {
             current_command: "sh".into(),
             current_path: "/project".into(),
             role: None,
+            direction_title: false,
             visible: false,
             window_active: index == 0,
             pane_active: pane_index == 0,

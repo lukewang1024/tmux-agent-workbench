@@ -12,10 +12,14 @@ an independent window for a subdirection owner. Subdirection owners may
 delegate only to panes in their own Agent Team. Coordinate across
 subdirections through the direction owner.
 
-Assign independent window members through Workbench and manage Agent Team
-panes through Agent Team. Keep edits in independent checkouts and do not
-interrupt unrelated active work. A user can open or control any of these
-agents directly.
+Name independent window members when you give them work. Use
+`tmux-agent-workbench direction spawn --title '<task title>' --message '<assignment>'`
+for a new subagent or
+`tmux-agent-workbench direction assign --pane <pane> --title '<task title>' --message '<assignment>'`
+to give an existing subagent a new task. Choose a short title that describes
+the work in the user's language. Use Agent Team for pane workers. Keep edits
+in independent checkouts and preserve unrelated active work. A user can open
+or control any of these agents directly.
 
 Expect one closing report per assignment. Interim reports are appropriate for
 decisions, blockers, and user requests for an update. Workbench can notify you

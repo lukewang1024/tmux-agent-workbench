@@ -168,6 +168,7 @@ def main():
             response = run([core, 'hook', 'ingest', 'codex', event],
                            input=json.dumps({'session_id': thread, 'agent_pid': ready(pane)['pid'], **fields}))
             assert response.returncode == 0, response.stderr
+            return json.loads(response.stdout)
 
         def register(pane, **fields):
             pid = ready(pane)['pid']
@@ -352,6 +353,8 @@ def main():
                 sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']
                 sibling_title = '中文 "标题" \\路径 [Workbench report metadata] {"title":"测试"}'
                 sibling_thread = register(sibling, thread_name=sibling_title)
+                assert hook(sibling, sibling_thread, 'UserPromptSubmit') == {}
+                assert hook(sibling, sibling_thread, 'Stop') == {}
                 assert success(actor(sibling, 'identity')) == {**primary, 'pane': sibling, 'role': 'subagent'}
                 assert ready(sibling)['argv'][0] == '--yolo'
                 tmux('set-option', '-p', '-t', sibling, '@workbench_direction_expert', primary['direction'])
@@ -369,6 +372,29 @@ def main():
                 assert by_pane[owner]['role'] == 'subagent' and by_pane[owner]['teamRole'] == 'subdirection-owner'
                 assert by_pane[worker]['teamPane'] and by_pane[worker]['agentTeamRole'] == 'worker'
                 assert by_pane[worker]['owner'] == owner
+
+                first_title = '核验评审记录'
+                titled = success(actor(expert, 'spawn', '--title', first_title, '--message', assignment))['pane']
+                titled_thread = register(titled, thread_name='Provider title')
+                assert success(actor(titled, 'identity')) == {**primary, 'pane': titled, 'role': 'subagent'}
+                assert assignment in ready(titled)['argv'][1]
+
+                def member_title():
+                    members = success(actor(expert, 'status'))['members']
+                    return next(member['title'] for member in members if member['pane'] == titled)
+
+                wait(lambda: member_title() == first_title, 'director title missing from roster')
+                assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == first_title
+                second_title = '复核「评论」, #记录'
+                reassign = ['assign', '--pane', titled, '--title', second_title, '--message', 'fixture reassignment']
+                failure(actor(sibling, *reassign), 'only the direction owner')
+                failure(actor(expert, *reassign, env={'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
+                assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == first_title
+                assert success(actor(expert, *reassign)) == {'queued': True, 'titleApplied': True}
+                assert hook(titled, titled_thread, 'UserPromptSubmit', thread_name='Another provider title') == {}
+                assert hook(titled, titled_thread, 'Stop') == {}
+                wait(lambda: member_title() == second_title, 'reassigned title missing from roster')
+                assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == second_title
 
                 # Exceed the configured split threshold with registered windows.
                 extra_owners = [
@@ -437,7 +463,10 @@ def main():
                 rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
                 retry = ['queue', '--thread', child_thread, '--message',
                          f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']
-                assert rejected == [retry] and records.count(retry) == 1, (rejected, records)
+                rejected_reassignment = ['queue', '--thread', titled_thread, '--message',
+                                         f'[Workbench direction · Expert assignment · {expert}]\nfixture reassignment']
+                assert rejected == [rejected_reassignment, retry], rejected
+                assert records.count(retry) == records.count(rejected_reassignment) == 1, records
                 for thread, message in [(child_thread, 'fixture parent to owner'),
                                         (sibling_thread, 'fixture parent to member')]:
                     assert ['queue', '--thread', thread, '--message',
