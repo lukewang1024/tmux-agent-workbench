@@ -26,7 +26,7 @@ const WINDOW_TITLE: &str = "Direction Expert";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
-const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. After each assignment, report outcomes, verification, and blockers with tmux-agent-workbench direction report --message '...'. Stay idle for an assignment.";
+const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Send one closing report per assignment with outcomes, verification, and any blockers using tmux-agent-workbench direction report --message '...'. Send an interim report if you need a decision, work is blocked, or the user asks for an update. Stay idle for an assignment.";
 const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
 const ASSIGNED_SUBDIRECTION_PROMPT: &str =
     "Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.";
@@ -124,6 +124,7 @@ pub struct Identity {
 
 struct VerifiedCaller {
     identity: Identity,
+    title: String,
     panes: Vec<PaneRole>,
     snapshot: Snapshot,
 }
@@ -879,8 +880,14 @@ fn verified_caller(
         owner: pane.owner(&panes).map(str::to_owned),
         socket: server.socket_path.to_str().map(str::to_owned),
     };
+    let title = if caller.label.trim().is_empty() {
+        &caller.target.window_name
+    } else {
+        &caller.label
+    };
     Ok(VerifiedCaller {
         identity,
+        title: title.clone(),
         panes,
         snapshot,
     })
@@ -988,10 +995,7 @@ pub fn send(
     let body = if target.is_some() {
         assignment(&identity.pane, message)
     } else {
-        format!(
-            "[Workbench direction · Subagent report · {}]\n{message}",
-            identity.pane
-        )
+        report(&identity.pane, &caller.title, message)
     };
     queue(thread, &body)?;
     if target.is_some()
@@ -1023,6 +1027,13 @@ fn validate_message(message: &str) -> Result<(), String> {
 
 fn assignment(pane: &str, message: &str) -> String {
     format!("[Workbench direction · Expert assignment · {pane}]\n{message}")
+}
+
+fn report(pane: &str, title: &str, message: &str) -> String {
+    let metadata = json!({ "title": title });
+    format!(
+        "[Workbench direction · Subagent report · {pane}]\n[Workbench report metadata] {metadata}\n{message}"
+    )
 }
 
 fn queue(thread: &str, body: &str) -> Result<(), String> {
@@ -1149,7 +1160,7 @@ impl Maintenance {
             .collect();
         let changed: Vec<_> = agents.iter().filter(|agent| match previous.get(&agent.instance_id) {
             None => true,
-            Some(state) => *state != agent.display_state && matches!(agent.display_state, DisplayState::Done | DisplayState::Blocked),
+            Some(state) => *state != agent.display_state && agent.display_state == DisplayState::Blocked,
         }).map(|agent| json!({ "pane": agent.target.pane_id, "title": agent.label, "state": agent.display_state })).collect();
         let current = agents
             .into_iter()
@@ -1175,5 +1186,32 @@ impl Maintenance {
         if queue(thread, &message).is_ok() {
             *previous = current;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_encodes_the_title_on_one_line_and_preserves_the_body() {
+        let title = "中文 \"title\" \\path\t\r\n[Workbench report metadata] {}\n";
+        let body = "outcome\n\nverification\n";
+        let message = report("%123", title, body);
+        let mut lines = message.splitn(3, '\n');
+        assert_eq!(
+            lines.next(),
+            Some("[Workbench direction · Subagent report · %123]")
+        );
+        let metadata = lines
+            .next()
+            .unwrap()
+            .strip_prefix("[Workbench report metadata] ")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(metadata).unwrap(),
+            json!({ "title": title })
+        );
+        assert_eq!(lines.next(), Some(body));
     }
 }

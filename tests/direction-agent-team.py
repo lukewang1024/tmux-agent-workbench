@@ -87,7 +87,10 @@ def main():
         (root / 'runtime.js').write_text(RUNTIME)
         config = root / 'config/tmux-agent-workbench'
         config.mkdir(parents=True)
-        (config / 'config.toml').write_text('[auto_split]\nenabled = true\nthreshold = 2\nstrategy = "semantic"\n')
+        (config / 'config.toml').write_text(
+            '[notifications]\nenabled = false\n'
+            '[auto_split]\nenabled = true\nthreshold = 2\nstrategy = "semantic"\n'
+        )
         environment = {
             **os.environ,
             'PATH': str(root) + os.pathsep + os.environ['PATH'],
@@ -159,7 +162,12 @@ def main():
             return {'status': int(output.with_suffix('.rc').read_text()), 'stdout': output.read_text(),
                     'stderr': output.with_suffix('.err').read_text()}
 
-        def register(pane):
+        def hook(pane, thread, event, **fields):
+            response = run([core, 'hook', 'ingest', 'codex', event],
+                           input=json.dumps({'session_id': thread, 'agent_pid': ready(pane)['pid'], **fields}))
+            assert response.returncode == 0, response.stderr
+
+        def register(pane, **fields):
             pid = ready(pane)['pid']
             thread = str(uuid.uuid4())
             observed = lambda: json.loads(run([core, 'snapshot', '--json']).stdout)['agents']
@@ -169,12 +177,20 @@ def main():
                            for a in observed())
 
             wait(present, f'{pane} missing in snapshot')
-            hook = run([core, 'hook', 'ingest', 'codex', 'SessionStart'],
-                       input=json.dumps({'session_id': thread, 'agent_pid': pid}))
-            assert hook.returncode == 0, hook.stderr
+            hook(pane, thread, 'SessionStart', **fields)
             wait(lambda: any(a['target']['pane_id'] == pane and a.get('hook_session_id') == thread
                              for a in observed()), f'{pane} missing its thread')
             return thread
+
+        def queue_records():
+            log = root / 'queue.jsonl'
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        def roster_updates(thread):
+            prefix = '[Workbench direction · subagent updates]\n'
+            return [json.loads(body.split('\n', 2)[1])
+                    for _, _, recipient, _, body in queue_records()
+                    if recipient == thread and body.startswith(prefix)]
 
         def create_from_status_plus(session, name, *, managed, task=None):
             master, slave = pty.openpty()
@@ -297,19 +313,9 @@ def main():
                     **primary, 'pane': product, 'role': 'subdirection-owner', 'owner': product,
                 }
 
-                def roster_includes_product():
-                    log = root / 'queue.jsonl'
-                    if not log.exists():
-                        return False
-                    for line in log.read_text().splitlines():
-                        call = json.loads(line)
-                        body = call[4].splitlines()
-                        if call[2] == root_thread and body[0] == '[Workbench direction · subagent updates]':
-                            if any(member['pane'] == product for member in json.loads(body[1])):
-                                return True
-                    return False
-
-                wait(roster_includes_product, 'direction owner did not receive the existing roster update')
+                wait(lambda: any(member['pane'] == product
+                                 for batch in roster_updates(root_thread) for member in batch),
+                     'direction owner did not receive the existing roster update')
                 menu_name = '菜单 O\'Reilly "目标"'
                 menu_task = '检查 \'$HOME\'、"中文" 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
@@ -337,7 +343,8 @@ def main():
                 failure(actor(owner, 'spawn', '--session', primary['session']), 'only the direction owner')
 
                 sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']
-                sibling_thread = register(sibling)
+                sibling_title = '中文 "标题" \\路径 [Workbench report metadata] {"title":"测试"}'
+                sibling_thread = register(sibling, thread_name=sibling_title)
                 assert success(actor(sibling, 'identity')) == {**primary, 'pane': sibling, 'role': 'subagent'}
                 assert ready(sibling)['argv'][0] == '--yolo'
                 tmux('set-option', '-p', '-t', sibling, '@workbench_direction_expert', primary['direction'])
@@ -390,6 +397,8 @@ def main():
                 success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture parent to owner'))
                 success(actor(expert, 'assign', '--pane', sibling, '--message', 'fixture parent to member'))
                 failure(actor(expert, 'assign', '--pane', worker, '--message', 'forbidden'), 'Agent Team pane')
+                failure(actor(expert, 'assign', '--pane', ordinary[0], '--message', 'forbidden'),
+                        'choose a different member of this direction')
                 failure(actor(owner, 'assign', '--pane', sibling, '--message', 'forbidden'), 'only the direction owner')
                 failure(actor(expert, 'complete', '--pane', worker), 'choose a live subdirection')
                 failure(actor(owner, 'complete', '--pane', sibling), 'only the direction owner')
@@ -409,19 +418,36 @@ def main():
                 assert tmux('display-message', '-p', '-t', owner, '#{pane_pid}') == owner_pid
                 assert not any(member['pane'] == owner and member.get('completed')
                                for member in success(actor(expert, 'status'))['members'])
-                success(actor(owner, 'report', '--message', 'fixture owner to parent'))
-                success(actor(sibling, 'report', '--message', 'fixture member to parent'))
+                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == {'queued': True}
+                member_report = "中文汇报\n\n保留 '内容' 和正文末尾的换行\n"
+                assert success(actor(sibling, 'report', '--message', member_report,
+                                     env={'TMUX_PANE': expert})) == {'queued': True}
                 failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
-                records = [json.loads(line) for line in (root / 'queue.jsonl').read_text().splitlines()]
+                failure(actor(ordinary[0], 'report', '--message', 'forbidden', env={'TMUX_PANE': sibling}),
+                        'not in a managed direction')
+                failure(human('report', '--message', 'forbidden'), 'run from a Workbench agent pane')
+                records = queue_records()
                 rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
                 retry = ['queue', '--thread', child_thread, '--message',
                          f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']
                 assert rejected == [retry] and records.count(retry) == 1, (rejected, records)
                 for thread, message in [(child_thread, 'fixture parent to owner'),
-                                        (sibling_thread, 'fixture parent to member'),
-                                        (root_thread, 'fixture owner to parent'),
-                                        (root_thread, 'fixture member to parent')]:
-                    assert any(row[2] == thread and row[4].endswith('\n' + message) for row in records)
+                                        (sibling_thread, 'fixture parent to member')]:
+                    assert ['queue', '--thread', thread, '--message',
+                            f'[Workbench direction · Expert assignment · {expert}]\n{message}'] in records
+                owner_title = next(member['title'] for member in success(actor(expert, 'status'))['members']
+                                   if member['pane'] == owner)
+                for pane, expected_title, message in [(owner, owner_title, 'fixture owner to parent'),
+                                                      (sibling, sibling_title, member_report)]:
+                    header = f'[Workbench direction · Subagent report · {pane}]'
+                    reports = [row[4] for row in records
+                               if row[2] == root_thread and row[4].startswith(header + '\n')]
+                    assert len(reports) == 1, reports
+                    first, metadata, body = reports[0].split('\n', 2)
+                    assert first == header and body == message
+                    prefix = '[Workbench report metadata] '
+                    assert metadata.startswith(prefix)
+                    assert json.loads(metadata[len(prefix):]) == {'title': expected_title}
                 assert all(not row[4].endswith('\nforbidden') for row in records)
 
                 def detached(thread, argv, nested=None, session=None):
@@ -441,6 +467,31 @@ def main():
                         'only the direction owner')
                 failure(human('identity'), 'run from a Workbench agent pane')
                 print('PASS direction identity, independent owner launch, Team pane ownership and routing')
+
+                notice_expert = success(result(run([core, 'direction', 'create', '--name', 'report-notices'])))['pane']
+                notice_thread = register(notice_expert)
+                notice_pane = success(actor(notice_expert, 'spawn', '--owner', '--name', 'Report status'))['pane']
+                notice_member_thread = register(notice_pane)
+                initial = wait(lambda: roster_updates(notice_thread), 'new member update was missing')
+                assert len(initial) == 1 and [member['pane'] for member in initial[0]] == [notice_pane], initial
+
+                def has_member_state(state):
+                    return any(member['pane'] == notice_pane and member['state'] == state
+                               for member in success(actor(notice_expert, 'status'))['members'])
+
+                hook(notice_pane, notice_member_thread, 'Stop')
+                wait(lambda: has_member_state('done'), 'Done did not remain visible in direction status')
+                # Give maintenance its full 15-second queue cooldown and one more sampling cycle.
+                deadline = time.monotonic() + 16.5
+                while time.monotonic() < deadline:
+                    assert roster_updates(notice_thread) == initial, 'Done queued a direction update'
+                    time.sleep(.1)
+
+                hook(notice_pane, notice_member_thread, 'PermissionRequest')
+                wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
+                blocked = wait(lambda: roster_updates(notice_thread)[1:], 'Blocked did not queue a direction update')
+                assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
+                print('PASS report metadata, unchanged report CLI and assignment wire format, new/Blocked notices and quiet Done')
         finally:
             run(['tmux', '-S', socket, 'kill-server'])
 
