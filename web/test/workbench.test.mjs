@@ -1047,6 +1047,56 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
+test('Inbox and Retrospective stay first without losing ordinary pins or subagent metadata', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const node = new LocalNode({ socket });
+  const sessions = [];
+  const agents = [];
+  const pinnedAgents = [];
+  const worker = { direction: true, title: 'Review a patch' };
+  try {
+    for (const [index, title] of ['Other', 'Retrospective', 'Inbox'].entries()) {
+      const pane = tmux('-f', '/dev/null', 'new-session', '-ds', title, '-PF', '#{pane_id}', 'sleep 45');
+      const [session, window] = tmux('display-message', '-p', '-t', pane, '#{session_id} #{window_id}').split(' ');
+      const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + index;
+      if (index) {
+        tmux('set-option', '-t', session, '@workbench_direction', direction);
+        tmux('set-option', '-p', '-t', pane, '@workbench_direction_expert', direction);
+      }
+      sessions.push({ session_id: session, session_name: title, last_active_pane_id: pane });
+      agents.push({ instance_id: title, label: title, kind: 'codex', display_state: 'idle',
+        target: { pane_id: pane, session_id: session, session_name: title } });
+      if (index < 2) pinnedAgents.push({ agent: title, pane, window, session, title, state: 'idle' });
+    }
+    const retro = sessions[1].session_id;
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', retro + ':', '-n', 'Worker window', 'sleep 45');
+    const window = tmux('display-message', '-p', '-t', pane, '#{window_id}');
+    agents.push({ instance_id: 'worker', kind: 'codex', label: 'Worker window', display_state: 'idle',
+      target: { pane_id: pane, session_id: retro, session_name: 'Retrospective' } });
+    pinnedAgents.unshift({ agent: 'worker', pane, window, session: retro, title: 'Worker window', state: 'idle' });
+    sessions[1].last_active_pane_id = pane;
+    node.snapshot = async (_fresh, hidden) => ({ sessions, agents, sidebar: {
+      agentRows: hidden.length ? [] : [{ id: 'worker', worker }],
+      pinnedAgents, pinnedSessions: sessions.slice(0, 2).map((s) => s.session_id),
+    } });
+    const catalog = await node.catalog();
+    assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[2].session_id, sessions[1].session_id, sessions[0].session_id]);
+    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'Retrospective', 'worker', 'Other']);
+    assert.deepEqual(catalog.pinnedAgents[2].worker, worker);
+    assert.deepEqual(catalog.agents.find(({ id }) => id === 'worker').worker, worker);
+    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[2].worker,
+      { direction: true, title: 'Worker window' });
+    const [inbox] = catalog.pinnedAgents;
+    assert.equal(inbox.fixedPin, true);
+    await assert.rejects(node.pin({ scope: 'agent', target: inbox.pane.window, pane: inbox.pane.key, pinned: false }), { status: 409 });
+    await assert.rejects(node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned: false }), { status: 409 });
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
 test('direct subdirection creation checks the live direction and allows independent requests', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();

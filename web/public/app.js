@@ -664,7 +664,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
-  if (machine.sidebar && item.pane && (!item.worker || item.worker.direction)) {
+  if (machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
     const assistant = !session && machine.pinnedAgents?.some((card) => card.pane?.window === target && card.assistant);
     const payload = { node: machine.id, scope: session ? 'session' : 'agent', target, pane: item.pane.key, pinned: !pinned };
@@ -754,7 +754,7 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
       { count: item.team.workers, blocked: item.team.blocked, done: item.team.done }));
     container.append(team);
   }
-  const canPin = machine.sidebar && item.pane && (!item.worker || item.worker.direction);
+  const canPin = machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
   const hasAgent = !session && item.pane && item.kind !== 'shell';
   if (pinned) {
     const marker = glyph('pin');

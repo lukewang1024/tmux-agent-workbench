@@ -32,6 +32,7 @@ const ttl = 20_000;
 const sidebarStates = ['blocked', 'done', 'working', 'idle'];
 const promptStates = ['idle', 'done', 'working'];
 const closeStates = ['idle', 'done'];
+const fixedDirectionRanks = new Map([['Inbox', 1], ['Retrospective', 2]]);
 const webCommands = ['model', 'permissions', 'skills'].map((name) => ({ name, label: '/' + name, description: '' }));
 const terminalNavigationKeys = new Map([
   ['\x1b[A', 'Up'], ['\x1bOA', 'Up'], ['\x1b[B', 'Down'], ['\x1bOB', 'Down'],
@@ -77,6 +78,11 @@ function paneFrom(line) {
     }),
     windowIndex: Number(windowIndex), index: Number(paneIndex), windowName: windowName.join('|'),
   };
+}
+
+function prependFixedPins(fixed, pins, key) {
+  const fixedKeys = new Set(fixed.map(key));
+  return [...fixed, ...pins.filter((item) => !fixedKeys.has(key(item)))];
 }
 
 // tmux escapes control bytes and backslashes as octal inside %output notifications.
@@ -202,7 +208,10 @@ export class LocalNode {
       windows.get(pane.window).panes.push(pane);
     }
     const agents = [];
-    const experts = new Set((sidebar?.agentRows || []).filter((item) => item.expert).map((item) => item.id));
+    const sidebarRows = sidebar?.agentRows || [];
+    const experts = new Set(sidebarRows.filter((item) => item.expert).map((item) => item.id));
+    const workers = new Map(sidebarRows.filter((item) => item.worker?.direction).map(({ id, worker }) => [id, worker]));
+    const directionSessions = new Set(raw.filter((pane) => pane.directionExpert).map((pane) => pane.session));
     const threadCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
@@ -216,10 +225,15 @@ export class LocalNode {
       if (runningCodex && observedProcess) threadCandidates.push(agent);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
+      const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
+      const worker = direction && !expert && !agent.exited && !agent.stale
+        && (workers.get(agent.instance_id) || (directionSessions.has(location.session)
+          && { direction: true, title: agent.thread_name?.trim() || title }));
       const record = {
-        id: agent.instance_id, title: expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind,
+        id: agent.instance_id, title,
         ...(direction && { direction }),
         ...(expert && { expert: true }),
+        ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
@@ -247,19 +261,31 @@ export class LocalNode {
     }
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
+      const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
       return {
         id, title: session.session_name, state: session.rollup_state, agentCount: session.agent_count,
+        ...(pane?.direction && fixedDirectionRanks.has(session.session_name) && { fixedPin: true }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
         windows: [...(sessionWindows.get(id)?.values() || [])],
-        pane: byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id),
+        pane,
       };
     });
+    const fixedSessions = sessions.filter((session) => session.fixedPin)
+      .sort((a, b) => fixedDirectionRanks.get(a.title) - fixedDirectionRanks.get(b.title));
+    const fixedExperts = fixedSessions.map(({ id }) => agents.find((agent) =>
+      agent.pane.session === id && agent.direction && agent.expert && !agent.exited && !agent.stale)).filter(Boolean);
+    const fixedWindows = new Set(fixedExperts.map((agent) => agent.pane.window));
+    for (const agent of agents) {
+      if (fixedWindows.has(agent.pane.window)) agent.fixedPin = true;
+    }
     const pinnedAgents = (sidebar?.pinnedAgents || []).map((card) => {
       const agent = agents.find((entry) => entry.id === card.agent);
       const pane = agent?.pane || byLocation.get(card.session + '/' + card.pane)
         || raw.find((target) => target.session === card.session && target.window === card.window);
       return {
         id: agent?.id || card.window, title: agent?.title || card.title, pane,
+        ...(agent?.worker && { worker: agent.worker }),
+        ...(agent?.fixedPin && { fixedPin: true }),
         state: agent?.expert ? agent.state : card.state,
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
@@ -268,18 +294,21 @@ export class LocalNode {
         direction: agent?.direction,
       };
     });
+    const fixedPins = fixedExperts.map((agent) => pinnedAgents.find((item) => item.id === agent.id) || agent);
     const terminals = agents.filter(({ pane }) => !pane.owned)
       .map((agent) => ({ pane: agent.pane, title: agent.title, session: agent.session, kind: agent.kind }));
     terminals.push(...raw.filter(({ owned }) => owned).map((pane) => ({ pane, title: 'Shell ' + pane.pane, kind: 'shell' })));
     const catalog = {
-      agents, sessions, terminals, pinnedAgents,
+      agents, sessions, terminals,
+      pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, chatSpeed: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
     };
     if (sidebar) {
       const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
-      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch };
+      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, launchTool, directionLaunch,
+        pinnedSessions: prependFixedPins(fixedSessions.map(({ id }) => id), pinnedSessions || [], (id) => id) };
     }
     if (palette.status === 'fulfilled' && palette.value) catalog.palette = palette.value;
     return catalog;
@@ -351,6 +380,7 @@ export class LocalNode {
     const entry = (session ? catalog.sessions : [...catalog.agents, ...catalog.pinnedAgents])
       .find((item) => item.pane?.key === pane && (session ? item.id : item.pane.window) === target);
     if (!entry) throw new Failure(409, 'The target changed. Refresh the list and try again.');
+    if (!pinned && entry.fixedPin) throw new Failure(409, 'This Workbench direction stays pinned.');
     if (!session && !pinned && catalog.pinnedAgents.some((item) => item.pane?.window === target && item.assistant)) {
       throw new Failure(409, 'The personal assistant stays pinned.');
     }

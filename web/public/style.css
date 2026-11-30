@@ -106,7 +106,7 @@ button:disabled { opacity: .51; cursor: default; }
 .workspace-pending { display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 4px 7px; color: var(--muted); font-size: 13px; }
 .operation-pending { display: grid; flex: none; place-items: center; width: 27px; }
 .record-row.worker-row { padding-inline-start: 14px; }
-.record-row.expert-row { border-inline-start: 2px solid var(--state-color, var(--muted)); background: var(--quiet); }
+.record-row.expert-row { padding-inline-start: 2px; background: var(--quiet); }
 .expert-row .agent-meta { font-weight: 650; }
 .expert-state { color: color-mix(in srgb, var(--state-color, var(--muted)), var(--ink) 45%); font-size: 11px; white-space: nowrap; }
 .agent-row { display: grid; grid-template-columns: 27px minmax(0, 1fr) auto; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 45px; border: 0; background: transparent; text-align: left; padding: 4px 7px; }
