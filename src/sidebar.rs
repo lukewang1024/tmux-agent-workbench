@@ -992,6 +992,33 @@ fn is_foreground_agent(agent: &AgentSnapshot, pane: Option<&str>) -> bool {
     !agent.exited && pane == Some(agent.target.pane_id.as_str())
 }
 
+fn reveal_foreground_team(
+    snapshot: &Snapshot,
+    teams: &TeamIndex,
+    pane: Option<&str>,
+    last_worker: &mut Option<(String, String)>,
+    expanded: &mut HashSet<String>,
+) {
+    let worker = pane.and_then(|pane| {
+        let member = teams.get(pane)?;
+        if member.name == "lead" || member.pane_missing || member.team_closed {
+            return None;
+        }
+        let agent = snapshot.agents.iter().find(|agent| {
+            is_foreground_agent(agent, Some(pane))
+                && !agent.stale
+                && agent.target.window_id == member.window
+        })?;
+        Some((&agent.instance_id, &member.key))
+    });
+    if worker != last_worker.as_ref().map(|(agent, team)| (agent, team)) {
+        *last_worker = worker.map(|(agent, team)| {
+            expanded.insert(team.clone());
+            (agent.clone(), team.clone())
+        });
+    }
+}
+
 fn switch_sidebar_view(
     paths: &Paths,
     view: &mut SidebarView,
@@ -1121,6 +1148,16 @@ fn event_loop(
     let mut pending_view = None;
     let mut pending_sort = None;
     let mut expanded = HashSet::new();
+    let mut last_worker = None;
+    if let Some(snapshot) = &snapshot {
+        reveal_foreground_team(
+            snapshot,
+            &teams,
+            foreground_pane.as_deref(),
+            &mut last_worker,
+            &mut expanded,
+        );
+    }
     let mut state_filter = AgentStateFilter::default();
     let mut rows = snapshot
         .as_ref()
@@ -1174,6 +1211,9 @@ fn event_loop(
                     palette = updated;
                 }
             }
+            if now_visible && !visible {
+                last_worker = None;
+            }
             visible = now_visible;
             // Low-churn mode avoids subprocesses using a cached inventory;
             // keep IPC fresh even if a window becomes visible without a
@@ -1194,6 +1234,13 @@ fn event_loop(
                     focused_sessions = data.sessions;
                     branches = data.branches;
                     selection_targets = data.selection_targets;
+                    reveal_foreground_team(
+                        &fetched,
+                        &teams,
+                        foreground_pane.as_deref(),
+                        &mut last_worker,
+                        &mut expanded,
+                    );
                     rows = view_rows(
                         &fetched,
                         detailed,

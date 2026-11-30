@@ -554,6 +554,53 @@ def main():
                     assert result_ack.returncode == 0, result_ack.stderr
                     colored_worker('idle', '○', 70)
                 print('PASS direction worker dots use the tmux palette for Blocked, Working, Done, and Idle')
+
+                # Start on a child window, then exercise focus changes with
+                # the same real docked Sidebar process still running.
+                child_window = tmux('display-message', '-pt', notice_pane, '#{window_id}')
+                lead_window = tmux('display-message', '-pt', notice_expert, '#{window_id}')
+                shell = tmux('split-window', '-dP', '-F', '#{pane_id}', '-t', notice_pane, 'exec sleep 120')
+                tmux('select-window', '-t', child_window)
+                with attached_client('report-notices', 50, 160) as master:
+                    wait(lambda: tmux('display-message', '-pt', child_window, '#{window_width}') == '160',
+                         'child window did not resize to the client')
+                    opened = run([core, 'sidebar-control', 'toggle', child_window])
+                    assert opened.returncode == 0, opened.stderr
+                    sidebar = wait(lambda: tmux('list-panes', '-t', child_window, '-f',
+                                                '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
+                                   'child Sidebar was not created')
+
+                    def worker_line():
+                        return next((line for line in screen() if '└' in line and 'Report status' in line), '')
+
+                    def collapse_direction():
+                        row = wait(lambda: next((i + 1 for i, line in enumerate(screen())
+                                                 if '▾' in line and 'report-notices' in line), None),
+                                   'active direction did not open', diagnostic=screen)
+                        column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + 2
+                        os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
+                        wait(lambda: not worker_line(), 'direction did not collapse', diagnostic=screen)
+
+                    wait(lambda: worker_line().startswith('▏'), 'startup did not reveal foreground worker',
+                         diagnostic=screen)
+                    assert any('▸' in line and 'integration' in line for line in screen()), screen()
+                    tmux('select-pane', '-t', shell)
+                    wait(lambda: (line := worker_line()) and not line.startswith('▏'),
+                         'Sidebar did not observe focus leaving the worker', diagnostic=screen)
+                    collapse_direction()
+                    tmux('select-pane', '-t', notice_pane)
+                    wait(lambda: worker_line().startswith('▏'), 'pane focus did not reopen the group',
+                         diagnostic=screen)
+                    collapse_direction()
+                    time.sleep(1.4)
+                    assert not worker_line(), screen()
+                    tmux('select-pane', '-t', notice_pane)
+                    tmux('select-window', '-t', lead_window)
+                    time.sleep(1.4)
+                    tmux('select-window', '-t', child_window)
+                    wait(lambda: worker_line().startswith('▏'), 'returning to the window did not reopen the group',
+                         diagnostic=screen)
+                print('PASS native Sidebar reveals the foreground subagent on open, pane focus, and window return')
         finally:
             run(['tmux', '-S', socket, 'kill-server'])
 
