@@ -184,6 +184,18 @@ function visibleMessage(row) {
     phase: content.phase, ...(images && { images }) } : null;
 }
 
+function turnEvent(row, offset) {
+  if (row?.type !== 'event_msg') return null;
+  const { type, turn_id: id, root_turn_id: root, reason } = row.payload || {};
+  if (root && id && root !== id) return null;
+  let state;
+  if (type === 'task_started' || type === 'turn_started') state = 'running';
+  else if (type === 'turn_aborted' && (reason == null || reason === 'interrupted')) state = 'stopped';
+  else if (type === 'task_complete' || type === 'turn_completed' || type === 'turn_aborted') state = 'finished';
+  else return null;
+  return { offset, state, ...(hasThread(id) && { id }) };
+}
+
 export class History {
   filenames = new Map();
   #missingHints = new Map();
@@ -341,6 +353,8 @@ export class History {
       let last = bytes.lastIndexOf(10);
       const first = start ? bytes.indexOf(10) + 1 : 0;
       const records = [];
+      const stopped = [];
+      let turn;
       const tools = new HistoryTools(end === size && !before);
       while (last >= first) {
         const previous = last > 0 ? bytes.lastIndexOf(10, last - 1) : -1;
@@ -348,11 +362,17 @@ export class History {
         if (lineStart < first) break;
         const row = decode(bytes.subarray(lineStart, last));
         const message = visibleMessage(row);
+        const offset = start + lineStart;
         const pastPage = records.length === 35;
         if (pastPage && message?.role === 'assistant') break;
-        tools.observe(row, message, start + lineStart);
+        tools.observe(row, message, offset);
         if (pastPage && message) break;
-        if (message) records.push(Object.assign(message, { id: start + lineStart }));
+        const event = turnEvent(row, offset);
+        if (event && !pastPage) {
+          turn ??= event;
+          if (event.state === 'stopped') stopped.push(offset);
+        }
+        if (message) records.push(Object.assign(message, { id: offset }));
         last = previous;
       }
       if (records.length < 35) tools.finish();
@@ -361,6 +381,7 @@ export class History {
       const next = records.length === 35 ? records.at(-1).id : blockBoundary;
       const runningToolNames = tools.runningNames.reverse();
       return { messages: records.reverse(), before: next || null,
+        ...(!before && turn && { turn }), ...(stopped.length && { stopped: stopped.reverse() }),
         ...(runningToolNames.length && { runningTools: runningToolNames.length, runningToolNames }) };
     } finally {
       await file.close();

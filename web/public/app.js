@@ -107,7 +107,7 @@ let suggestionPreview;
 let composingPrompt = false;
 let transcript = null;
 let submitting = false;
-let stopping = null;
+const stopRequests = new Map();
 let settingsEditor = null;
 const terminalView = new TerminalView(byId('term'), {
   translate: t, mobile, available: () => !disconnected && !reauthRequired, requirePasskey, reportError: toast,
@@ -1114,13 +1114,18 @@ function paintComposer() {
     chatInput.value = chatState.draft(key);
   }
   const ready = (active.thread ? ['idle', 'done', 'working'].includes(active.state) : active.state === 'idle') && !active.pane.inMode;
-  const working = active.state === 'working';
+  if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
+  const request = stopRequests.get(key);
+  const pendingStop = request && !request.finished;
+  const state = request?.finished && active.state === 'working' ? 'idle' : active.state;
+  const working = state === 'working';
   const sendButton = byId('send');
   const changingSpeed = speedRequests.has(key);
-  sendButton.disabled = !ready || submitting || changingSpeed || reauthRequired || disconnected || composerImages.pending(key);
+  sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
+    || submitting || changingSpeed || reauthRequired || disconnected || composerImages.pending(key);
   composerImages.paint(imageContext());
   for (const retry of byId('outgoing-messages').querySelectorAll('.delivery-failed')) retry.disabled = sendButton.disabled;
-  const label = stateNames[active.state] || stateNames.unknown;
+  const label = pendingStop ? t('stoppingTurn') : stateNames[state] || stateNames.unknown;
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
   const blocked = active.state === 'blocked';
@@ -1128,9 +1133,7 @@ function paintComposer() {
   byId('chat-open-terminal').disabled = reauthRequired || disconnected;
   display.dataset.tooltip = ready || blocked ? '' : t('agentInputUnavailable');
   const stop = byId('stop-agent');
-  const pendingStop = stopping?.key === activeKey;
-  if (pendingStop && !working) stopping = null;
-  stop.hidden = !working || !active.chat || active.pane.inMode;
+  stop.hidden = (!working && !pendingStop) || !active.chat || active.pane.inMode;
   stop.disabled = pendingStop || submitting || reauthRequired || disconnected;
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
@@ -1169,8 +1172,8 @@ function paintComposer() {
   permissions.setAttribute('aria-label', t('permission') + ' · ' + permissions.dataset.tooltip.replace('\n', ' · '));
   byId('chat-next-turn').hidden = !queued?.model && !queued?.permission;
   const composerLabel = byId('composer-label');
-  composerLabel.style.setProperty('--state-color', stateToken(active.state, { id: active.node }));
-  composerLabel.toggleAttribute('data-working', working);
+  composerLabel.style.setProperty('--state-color', stateToken(pendingStop ? 'working' : state, { id: active.node }));
+  composerLabel.toggleAttribute('data-working', working || pendingStop);
   if (mainSheet.isOpen && settingsEditor?.form.isConnected) settingsEditor.update();
   resizeComposer();
 }
@@ -1234,25 +1237,65 @@ function resizeComposer() {
 async function stopAgent() {
   const stop = byId('stop-agent');
   if (stop.hidden || stop.disabled || !active) return;
-  const item = active;
-  const request = { key: activeKey };
-  const repaint = () => { if (route === 'agents' && supportsChat()) paintComposer(); };
-  stopping = request;
-  repaint();
+  const key = conversationKey();
+  if (stopRequests.has(key)) return;
+  const turn = transcript?.key === key ? transcript.turn : null;
+  const request = { turn, delivered: false, finished: false };
+  const current = () => signedIn && route === 'agents' && supportsChat() && conversationKey() === key;
+  stopRequests.set(key, request);
+  paintComposer();
+  let receipt;
   try {
-    await api('/api/interrupt', 'POST', { node: item.node, pane: item.pane.key, agent: item.id, thread: item.thread });
-    await refresh(true);
-    if (activeKey === request.key) loadHistory();
+    receipt = await api('/api/interrupt', 'POST', { ...chatTarget(), turnId: turn?.state === 'running' ? turn.id : undefined });
   } catch (error) {
-    if (stopping === request) stopping = null;
-    if (signedIn) toast(error.message);
-    repaint();
+    if (stopRequests.get(key) !== request) return;
+    stopRequests.delete(key);
+    if (current()) {
+      paintComposer();
+      toast(error.message);
+      loadHistory();
+    }
+    return;
+  }
+  if (stopRequests.get(key) !== request) return;
+  request.delivered = true;
+  if (receipt.turn) request.turn = receipt.turn;
+  if (current()) {
+    if (transcript?.key === key) observeChatTurn(transcript, transcript.turn);
+    paintComposer();
+    refresh();
+    loadHistory();
   }
   setTimeout(() => {
-    if (stopping !== request) return;
-    stopping = null;
-    repaint();
-  }, 3500);
+    if (stopRequests.get(key) !== request) return;
+    stopRequests.delete(key);
+    if (current()) {
+      paintComposer();
+      if (!request.finished) toast(t('stopUnconfirmed'));
+    }
+  }, 12_000);
+}
+
+function observeChatTurn(target, turn) {
+  if (!turn || (target.turn && turn.offset < target.turn.offset)) return false;
+  target.turn = turn;
+  const request = stopRequests.get(target.key);
+  if (!request) return false;
+  const start = request.turn;
+  if (!start) {
+    request.turn = turn;
+    return false;
+  }
+  if (turn.offset <= start.offset) return false;
+  if (turn.state === 'running') {
+    if (!request.finished && (start.state !== 'running' || (turn.id && turn.id === start.id))) {
+      request.turn = turn;
+      return false;
+    }
+    stopRequests.delete(target.key);
+  } else if (request.finished) return false;
+  else request.finished = true;
+  return true;
 }
 
 async function showChatSettings() {
@@ -1593,6 +1636,11 @@ async function readHistory(target, query, older) {
     if (target !== transcript) return;
     const { before } = page;
     const messages = page.messages.map(normalizeHistoryMessage);
+    if (page.stopped?.length) {
+      messages.push(...page.stopped.map((id) => ({ id, role: 'stopped' })));
+      messages.sort((left, right) => left.id - right.id);
+    }
+    if (!older && observeChatTurn(target, page.turn)) paintComposer();
     const previous = target.loaded;
     if (!previous) target.before = before;
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
@@ -1600,7 +1648,7 @@ async function readHistory(target, query, older) {
     const added = messages.filter(({ id }) => !target.rows.has(id));
     for (const { id, role, tools } of messages) {
       const element = target.elements.get(id);
-      if (element && role !== 'workbench') paintMessageTools(element, tools, t, language, toolDetails, query);
+      if (element && (role === 'assistant' || role === 'user')) paintMessageTools(element, tools, t, language, toolDetails, query);
     }
     for (const message of added) {
       target.rows.set(message.id, message);
@@ -1942,6 +1990,11 @@ function renderHistory(target, added, older) {
   const reportAuthor = t('directionReportAuthor');
   const assignmentAuthor = t('directionExpert');
   const rows = added.map((row) => {
+    if (row.role === 'stopped') {
+      const notice = make('p', 'turn-stopped', t('turnStopped'));
+      target.elements.set(row.id, notice);
+      return notice;
+    }
     const human = row.role === 'user';
     const workbench = workbenchMessage(row, active.direction, roster, reportAuthor, assignmentAuthor);
     const element = make('article', human ? 'message human' : 'message');
@@ -2447,7 +2500,7 @@ function signedOut() {
   chatState.clear();
   chatStatusRead = null;
   suggestionCache.clear();
-  stopping = null;
+  stopRequests.clear();
   byId('outgoing-messages').replaceChildren();
   linkPanel.reset();
   notifications.resetAccount();

@@ -595,14 +595,20 @@ export class LocalNode {
     return response;
   }
 
-  async interrupt({ agent, thread, pane }) {
+  async interrupt({ agent, thread, pane, turnId }) {
     const entry = await this.chatAgent(agent, thread, pane);
     if (entry.state !== 'working' || entry.pane.inMode) throw new Failure(409, 'The Agent is not running a turn.');
+    // The last recorded turn guards a delayed request and identifies the input it targeted.
+    // The rollout's actual end event arrives separately.
+    const turn = entry.thread && (await this.history.page(entry.thread).catch(() => null))?.turn;
+    if (hasThread(turnId) && turn?.id && (turn.id !== turnId || turn.state !== 'running')) {
+      throw new Failure(409, 'The active turn changed. Try again if it is still running.');
+    }
     const target = await this.verify(entry.pane);
     if (target.inMode) throw new Failure(409, 'The Agent is not running a turn.');
     await this.tmux(['send-keys', '-t', target.pane, 'Escape']);
     this.recentSnapshot = null;
-    return {};
+    return turn?.state === 'running' ? { turn } : {};
   }
 
   models() {

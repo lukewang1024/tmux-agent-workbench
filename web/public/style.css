@@ -320,6 +320,7 @@ button:disabled { opacity: .51; cursor: default; }
 .message-content img { max-width: 100%; height: auto; }
 .message-content hr { border: 0; border-top: 1px solid var(--line); }
 .message-meta { display: flex; align-items: flex-start; gap: 5px; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+.turn-stopped { margin: 0; color: var(--muted); font-size: 12px; }
 .message.workbench-report { border-inline-start: 1px solid var(--state-done); padding-inline-start: 9px; }
 .message.workbench-assignment { border-inline-start: 1px solid var(--outline); padding-inline-start: 9px; }
 .message-meta .glyph { flex: none; inline-size: 14px; block-size: 14px; margin-block-start: 2px; }

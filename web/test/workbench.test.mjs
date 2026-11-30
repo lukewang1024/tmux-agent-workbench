@@ -487,6 +487,73 @@ test('Codex history groups tool metadata by message and counts unfinished calls 
   assert.equal(page.messages.flatMap(({ tools = [] }) => tools).some(({ state }) => state === 'running'), false);
 });
 
+test('Codex history returns durable root interruptions at their rollout positions', async (t) => {
+  const directory = await scratch(t);
+  const [id, oldTurn, currentTurn, childTurn] = [5, 6, 7, 8].map((n) =>
+    'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const filename = join(sessions, 'rollout-fixture-' + id + '.jsonl');
+  const event = (type, turn_id, root_turn_id, reason) => ({ type: 'event_msg',
+    payload: { type, turn_id, root_turn_id, reason } });
+  const user = (text) => ({ type: 'response_item',
+    payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+  const encode = (...rows) => rows.map((row) => JSON.stringify(row) + '\n').join('');
+
+  await writeFile(filename, encode({ type: 'session_meta', payload: { id } },
+    user('Legacy history'), event('turn_aborted'),
+    event('task_started', oldTurn, oldTurn), user('Interrupted turn'),
+    event('turn_aborted', oldTurn, oldTurn, 'interrupted'),
+    event('task_started', currentTurn, currentTurn), user('Current turn'),
+    event('task_started', childTurn, currentTurn), event('turn_aborted', childTurn, currentTurn, 'interrupted')));
+  const history = new History(directory);
+  let page = await history.page(id);
+  assert.equal(page.turn.id, currentTurn);
+  assert.equal(page.turn.state, 'running');
+  assert.equal(page.stopped.length, 2);
+  for (const [index, offset] of page.stopped.entries()) {
+    assert.ok(offset > page.messages[index].id && offset < page.messages[index + 1].id);
+  }
+  const earlier = page.stopped;
+
+  await appendFile(filename, encode(event('turn_aborted', currentTurn, currentTurn, 'replaced')).trimEnd());
+  assert.equal((await history.page(id)).turn.state, 'running', 'partially appended event is ignored');
+  await appendFile(filename, '\n');
+  page = await history.page(id);
+  assert.equal(page.turn.state, 'finished');
+  assert.deepEqual(page.stopped, earlier, 'replacement is not a user interruption');
+
+  await appendFile(filename, encode(...Array.from({ length: 35 }, (_, n) => user('Later message ' + n))));
+  page = await history.page(id);
+  assert.equal(page.stopped, undefined);
+  const older = await history.page(id, page.before);
+  assert.deepEqual(older.stopped, earlier);
+  assert.equal(older.turn, undefined);
+});
+
+test('interrupt sends Escape only for the expected live turn when the rollout can verify it', async () => {
+  const node = new LocalNode({ socket: 'unused' });
+  const [thread, turnId, newerId] = [5, 6, 7].map((n) => 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);
+  const target = { pane: '%7' };
+  let turn = { id: newerId, state: 'running' };
+  const sent = [];
+  node.chatAgent = async () => ({ pane: target, thread, state: 'working' });
+  node.history = { page: async () => ({ turn }) };
+  node.verify = async () => target;
+  node.tmux = async (args) => sent.push(args);
+  const request = { agent: 'fixture', thread, pane: '1.2.7.4' };
+  await assert.rejects(node.interrupt({ ...request, turnId }), { status: 409 });
+  turn = { id: turnId, state: 'stopped' };
+  await assert.rejects(node.interrupt({ ...request, turnId }), { status: 409 });
+  assert.deepEqual(sent, []);
+
+  turn.state = 'running';
+  assert.deepEqual(await node.interrupt({ ...request, turnId }), { turn });
+  turn = undefined;
+  assert.deepEqual(await node.interrupt(request), {});
+  assert.deepEqual(sent, Array(2).fill(['send-keys', '-t', '%7', 'Escape']));
+});
+
 test('Codex history keeps tool output on demand and resolves only matching exec records', async (t) => {
   const directory = await scratch(t);
   const id = '6091f405-efc0-47e2-8511-f26b0c5a436c';
