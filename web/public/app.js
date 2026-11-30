@@ -472,6 +472,8 @@ function paintPalette() {
     raised: themeColor(roles.raised),
   };
   for (const state of states) colors['state-' + state] = stateColor(state, palette ? machine : null);
+  colors['assignment-line'] = colors['state-idle'];
+  colors['report-line'] = colors['state-done'];
   machinePaletteIndexes = new Map(machines.map(({ id }, index) => [id, index]));
   for (const node of machines) {
     const prefix = 'machine-' + machinePaletteIndexes.get(node.id) + '-';
