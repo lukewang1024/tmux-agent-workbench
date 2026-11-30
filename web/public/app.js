@@ -699,7 +699,7 @@ function agentTag(kind, fallback = 'terminal') {
   return icon;
 }
 
-function recordRow(item, machine, pinned, focusKey, canExpand = true) {
+function recordRow(item, machine, pinned, focusKey, { pinnedSection = false } = {}) {
   const session = item.sessionRecord;
   const container = make('div', 'record-row' + (item.worker ? ' worker-row' : ''));
   container.classList.toggle('expert-row', Boolean(item.expert));
@@ -709,10 +709,17 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   if (row.dataset.record === activeKey && (opened || !mobile.matches)) row.setAttribute('aria-current', 'true');
   const copy = make('span', 'record-copy');
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
-  const subtype = session ? [t('agentCount', { count: item.agentCount }), item.branch].filter(Boolean).join(' · ')
-    : [item.expert ? t('directionExpert') : item.worker?.direction ? t('subagent') : item.worker?.title || kindNames[item.kind],
-      !item.expert && machine.sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
-  copy.append(make('b', '', title), make('span', 'agent-meta', subtype));
+  const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
+  let details;
+  if (session) details = [t('agentCount', { count: item.agentCount }), item.branch];
+  else if (item.expert) details = [t('directionExpert')];
+  else if (pinnedSection && directionMember && item.session) details = [item.session];
+  else {
+    const role = item.pane?.directionSubowner ? t('directionSubowner')
+      : item.worker?.direction ? t('subagent') : item.worker?.title || kindNames[item.kind];
+    details = [role, machine.sidebar?.sort !== 'grouped' ? item.session : ''];
+  }
+  copy.append(make('b', '', title), make('span', 'agent-meta', details.filter(Boolean).join(' · ')));
   if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
   const badge = make('span', 'record-state');
   const state = stateNames[item.state] || stateNames.unknown;
@@ -723,7 +730,7 @@ function recordRow(item, machine, pinned, focusKey, canExpand = true) {
   row.append(agentTag(item.kind, session ? 'sessions' : 'terminal'), copy, badge);
   container.append(row);
   if (row.dataset.record === focusKey) restoreFocusOnFrame(row);
-  if (session && canExpand && item.windows?.length) {
+  if (session && !pinnedSection && item.windows?.length) {
     const key = recordKey(item);
     const expanded = expandedSessions.has(key);
     const toggle = button('', 'row-action session-toggle', () => {
@@ -842,7 +849,8 @@ function paintCollection() {
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
     if (rack) {
       rack.dataset.pinnedFor = route + '/' + machine.id;
-      rack.append(make('h4', 'subheading', t('pinned')), ...pinned.map((item) => recordRow(item, machine, true, focusKey, false)));
+      rack.append(make('h4', 'subheading', t('pinned')), ...pinned.map((item) =>
+        recordRow(item, machine, true, focusKey, { pinnedSection: true })));
       header.append(rack);
     }
     group.append(header);
