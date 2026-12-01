@@ -201,7 +201,8 @@ button:disabled { opacity: .51; cursor: default; }
 .picker-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subheading { margin: 5px 0 1px; padding: 0 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; font-weight: 700; }
 .pinned-records { max-block-size: 40dvh; overflow-y: auto; margin-block: 4px; padding-top: 1px; border-radius: 7px; background: var(--quiet); }
-.pinned-records .record-row:last-child { border-bottom: 0; }
+.pinned-records > .record-row:last-child,
+.pinned-records > .direction-rows:last-child > .record-row:last-child { border-bottom: 0; }
 .empty { padding: 15px 6px; text-align: center; color: var(--muted); font-size: 13px; }
 .empty b { display: block; margin-bottom: 6px; color: var(--ink); }
 
@@ -1009,6 +1010,7 @@ button { touch-action: manipulation; }
 .metric .reset { color: var(--muted); font-size: 11px; }
 .preference-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-block-size: 42px; font-size: 13px; }
 .preference-row .picker-button { max-inline-size: 62%; }
+.preference-row > input[type="checkbox"] { flex: none; margin: 0; }
 .passkey-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 5px; }
 .passkey-actions .secondary { min-block-size: 32px; font-size: 12px; }
 
@@ -1042,7 +1044,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (hover: hover) and (pointer: fine) {
-  .record-title-group:not(:hover, :has(:focus-visible)) > .direction-toggle { opacity: 0; pointer-events: none; }
+  .direction-rows:not(:hover, :has(:focus-visible)) > .record-row > .record-title-group > .direction-toggle { opacity: 0; pointer-events: none; }
   .direction-switch:hover { background: var(--wash); }
   .tool-detail-trigger:hover { background: var(--quiet); }
   .message-fold-toggle:hover > span { text-decoration: underline; }
@@ -1166,7 +1168,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .terminal-screen { white-space: normal; padding: 5px; min-height: 0; }
 .terminal-screen .xterm { min-height: 100%; }
 .terminal-screen .xterm-screen { max-width: none; }
-.sheet label > input { width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 8px; }
+.sheet label > input:not([type="checkbox"]) { width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 8px; }
 .quota-note { font-size: 12px; color: var(--muted); }
 .quota-note:not(:empty) { margin-block-start: 5px; }
 .message-error { color: var(--danger); font-size: 13px; margin-bottom: 8px; }

@@ -1093,6 +1093,12 @@ function workspacePending(label, detail = '') {
   return row;
 }
 
+function appendDirectionRows(container) {
+  const rows = make('div', 'direction-rows');
+  container.append(rows);
+  return rows;
+}
+
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
   byId('new-agent').disabled = !machines.some(canLaunchAgent);
@@ -1163,12 +1169,13 @@ function paintCollection() {
       rack.append(make('h4', 'subheading', t('pinned')));
       for (const item of pinned) {
         const reorderable = canReorder && Boolean(item.pinOrderKey);
-        rack.append(recordRow(item, machine, true, focusKey, { pinnedSection: true, reorderable }));
+        const entries = item.team?.direction ? appendDirectionRows(rack) : rack;
+        entries.append(recordRow(item, machine, true, focusKey, { pinnedSection: true, reorderable }));
         if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) rack.append(renderSessionTree(item));
         for (const member of pinnedMembers?.get(item.id) || []) {
           const memberRow = recordRow(member, machine, false, focusKey, { pinnedMember: true });
           if (reorderable) memberRow.dataset.pinMember = item.pinOrderKey;
-          rack.append(memberRow);
+          entries.append(memberRow);
         }
       }
       header.append(rack);
@@ -1182,14 +1189,17 @@ function paintCollection() {
           : machine.agents?.length ? 'noMatchingAgents' : 'noAgents';
       group.append(make('div', 'empty', t(message)));
     }
+    let directionRows;
     for (const item of rows) {
       if (item.group !== undefined) {
+        directionRows = undefined;
         const heading = make('h4', 'subheading', item.group);
         markMoveDestination(heading, machine, machine.sessions?.find((session) => session.title === item.group));
         group.append(heading);
         continue;
       }
-      group.append(recordRow(item, machine, pinnedSessions.has(item.id), focusKey));
+      if (!item.worker) directionRows = item.team?.direction ? appendDirectionRows(group) : undefined;
+      (directionRows || group).append(recordRow(item, machine, pinnedSessions.has(item.id), focusKey));
       if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }
     groups.append(group);

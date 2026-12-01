@@ -14,7 +14,7 @@ export function mountPinOrder(root, { onMove, onCancel }) {
 
   function pointAt(x, y) {
     const hit = document.elementFromPoint(x, y)?.closest('[data-pin-key], [data-pin-member]');
-    if (hit?.parentElement !== drag.rack) return null;
+    if (hit?.closest('.pinned-records') !== drag.rack) return null;
     const row = hit.dataset.pinMember
       ? drag.items.find((item) => item.dataset.pinKey === hit.dataset.pinMember) : hit;
     const index = drag.items.indexOf(row);
@@ -54,7 +54,7 @@ export function mountPinOrder(root, { onMove, onCancel }) {
     const rack = row?.closest('.pinned-records');
     if (!rack) return;
     grip.setPointerCapture(event.pointerId);
-    const items = [...rack.querySelectorAll(':scope > [data-pin-key]')];
+    const items = [...rack.querySelectorAll('[data-pin-key]')];
     drag = { pointer: event.pointerId, row, rack, items, x: event.clientX, y: event.clientY };
   });
   root.addEventListener('pointermove', (event) => {
