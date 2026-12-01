@@ -832,7 +832,11 @@ impl Detector {
         inventory: Vec<Pane>,
     ) -> Result<(), TmuxError> {
         let mut panes = inventory;
-        let roots: Vec<_> = panes.iter().map(|pane| pane.root_pid).collect();
+        let roots: Vec<_> = panes
+            .iter()
+            .map(|pane| pane.root_pid)
+            .filter(|pid| *pid != 0)
+            .collect();
         let agents = self
             .processes
             .agents_for_roots(&roots, &manifests.aliases());

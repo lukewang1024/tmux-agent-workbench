@@ -333,6 +333,11 @@ enum Command {
         label: String,
     },
     #[command(hide = true)]
+    DirectionPrompt {
+        buffer: String,
+        request: String,
+    },
+    #[command(hide = true)]
     StatusMenu {
         kind: tmux_agent_workbench::status_menu::StatusMenuKind,
         #[arg(long)]
@@ -2382,6 +2387,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(value) = tmux_agent_workbench::picker::prompt(&title, &label)? {
                 println!("{value}");
             }
+        }
+        Command::DirectionPrompt { buffer, request } => {
+            tmux_agent_workbench::status_menu::submit_direction_prompt(&paths, &buffer, &request)?;
         }
         Command::StatusMenu {
             kind,

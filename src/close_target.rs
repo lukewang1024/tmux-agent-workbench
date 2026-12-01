@@ -127,12 +127,16 @@ impl Target<'_> {
     fn execute(&self, paths: &Paths, server: &ServerIdentity, observe: bool) -> Result<()> {
         let tmux = Tmux::new(server.clone());
         let agent = self.validate(paths, &tmux, observe)?;
+        crate::direction::with_user_close(paths, server, self.pane, || self.close(&tmux, agent))
+    }
+
+    fn close(&self, tmux: &Tmux, agent: Option<AgentProcess>) -> Result<()> {
         if self.agent.is_some() {
             let agent = agent.ok_or(CHANGED)?;
             let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
             if pid <= 0
                 || !accepts_terminal_input(&agent)
-                || read_pane(&tmux, self.pane)?.key != self.key
+                || read_pane(tmux, self.pane)?.key != self.key
             {
                 return Err(CHANGED.into());
             }

@@ -9,6 +9,7 @@ import pty
 import select
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -226,6 +227,50 @@ def main():
                 os.close(slave)
                 os.close(master)
 
+        def make_owner(name):
+            owner = success(result(run([core, 'direction', 'create', '--name', name])))['pane']
+            thread = register(owner)
+            session, window = location(owner).split(':')
+            wait(lambda: tmux('show-options', '-pqv', '-t', owner,
+                              '@workbench_direction_thread') == thread, 'direction thread was not retained')
+            return owner, session, window, thread
+
+        def pane_dead(pane):
+            return tmux('display-message', '-pt', pane, '#{pane_dead}') == '1'
+
+        def close_from_menu(pane, session, scope):
+            with attached_client(session, 28):
+                client = wait(lambda: tmux('list-clients', '-t', session, '-F', '#{client_name}'),
+                              'native close fixture did not attach')
+                args = [core, 'status-menu', 'menu', '--pane', pane, '--client', client,
+                        '--view', 'kill-' + scope, '--json']
+                menu = success(result(run(args)))
+                button = next(item for item in menu['items'] if item['id'] == 'confirm-kill')
+                command = shlex.split(button['command'])
+                assert command[:2] == ['run-shell', '-b'], command
+                call = run(shlex.split(command[2]))
+                assert call.returncode == 0, call.stderr
+
+        def close_from_core(pane):
+            tty = tmux('display-message', '-pt', pane, '#{pane_tty}')
+            with open(tty, 'wb') as stream:
+                stream.write('\x1b]2;codex | Ready | Direction Expert\x07\n› Ask Codex to do anything\n'.encode())
+            key = tmux('display-message', '-pt', pane, '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}')
+            snapshot = success(result(run([core, 'snapshot', '--observe', '--json'])))
+            agent = next(row for row in snapshot['agents'] if row['target']['pane_id'] == pane)
+            call = run([core, 'close-target', '--observe', '--pane', pane, '--key',
+                        key.replace('%', ''), '--agent', agent['instance_id']])
+            assert call.returncode == 0, call.stderr
+
+        def also_remain_closed(pane, initial_pid):
+            wait(lambda: pane_dead(pane) or ready(pane)['pid'] != initial_pid,
+                 'explicit close did not terminate the owner')
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                assert ready(pane)['pid'] == initial_pid and pane_dead(pane), (
+                    'explicitly closed owner resumed', ready(pane))
+                time.sleep(.08)
+
         def create_from_status_plus(session, name, *, managed, task=None):
             with attached_client(session, 30) as master:
                 screen = bytearray()
@@ -246,13 +291,13 @@ def main():
                 os.write(master, b'\x1b[<0;2;30m')
                 prompt('新建方向')
                 if managed:
-                    prompt('添加子方向')
+                    prompt('添加执行者')
                 else:
                     prompt('会话')
-                    assert '添加子方向'.encode() not in screen
+                    assert '添加执行者'.encode() not in screen
                 if task is None:
                     os.write(master, b'd')
-                    prompt('Direction name')
+                    prompt('方向名称')
                     os.write(master, (name + '\r').encode())
 
                     def new_direction():
@@ -263,7 +308,7 @@ def main():
                     return wait(new_direction, 'ordinary status + did not create a direction')
 
                 os.write(master, b'u')
-                prompt('子方向名称')
+                prompt('执行者名称')
                 os.write(master, (name + '\r').encode())
                 prompt('初始目标')
                 os.write(master, (task + '\r').encode())
@@ -307,6 +352,58 @@ def main():
                 argv = ready(legacy)['argv']
                 assert 'resume' in argv and legacy_thread in argv, argv
                 tmux('kill-session', '-t', 'legacy-exit')
+
+                with attached_client('unmanaged', 28):
+                    crashed, crashed_session, _, crashed_thread = make_owner('unexpected-exit')
+                    old_pid = ready(crashed)['pid']
+                    os.kill(old_pid, signal.SIGKILL)
+                    new = wait(lambda: (entry := ready(crashed))['pid'] != old_pid and entry,
+                               'unexpected exit did not resume the retained owner',
+                               diagnostic=lambda: (
+                                   ready(crashed), tmux('display-message', '-pt', crashed,
+                                        '#{pane_dead}|#{pane_dead_signal}|#{pane_pid}|#{remain-on-exit}'),
+                                   sum('respawn-pane' in row and crashed in row
+                                       for row in tmux('show-messages').splitlines())))
+                    assert 'resume' in new['argv'] and crashed_thread in new['argv'], new
+                    assert location(crashed).split(':')[0] == crashed_session
+                    tmux('kill-session', '-t', crashed_session)
+
+                    browser, browser_session, _, browser_thread = make_owner('explicit-core-close')
+                    old_pid = ready(browser)['pid']
+                    close_from_core(browser)
+                    also_remain_closed(browser, old_pid)
+                    explicit = success(result(run([core, 'direction', 'ensure', '--session', browser_session])))
+                    assert explicit['pane'] == browser, explicit
+                    new = wait(lambda: (entry := ready(browser))['pid'] != old_pid and entry,
+                               'explicit ensure did not resume the closed owner')
+                    assert 'resume' in new['argv'] and browser_thread in new['argv'], new
+                    resumed_pid = new['pid']
+                    os.kill(resumed_pid, signal.SIGKILL)
+                    new = wait(lambda: (entry := ready(browser))['pid'] != resumed_pid and entry,
+                               'unexpected exit after manual resume did not recover')
+                    assert 'resume' in new['argv'] and browser_thread in new['argv'], new
+                    tmux('kill-session', '-t', browser_session)
+
+                    native, native_session, _, _ = make_owner('explicit-menu-close')
+                    old_pid = ready(native)['pid']
+                    close_from_menu(native, native_session, 'agent')
+                    also_remain_closed(native, old_pid)
+                    tmux('kill-session', '-t', native_session)
+
+                    owner, session, owner_window, _ = make_owner('explicit-window-close')
+                    other = tmux('new-window', '-dt', session, '-PF', '#{window_id}', 'sleep 90')
+                    close_from_menu(owner, session, 'window')
+                    assert owner_window != other
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        assert tmux('list-windows', '-t', session, '-F', '#{window_id}') == other
+                        time.sleep(.08)
+                    tmux('kill-session', '-t', session)
+                    print('PASS explicit direction Agent and window closes stay closed; crashes and manual resume still work')
+
+                if '--recovery-only' in sys.argv[2:]:
+                    return
+
                 tmux('set-option', '-g', '@sidebar_auto_create', 'off')
                 tmux('set-option', '-g', '@workbench-disable-git', 'on')
                 tmux('run-shell', shlex.join(['bash', str(plugin)]))
@@ -363,19 +460,16 @@ def main():
                     **primary, 'pane': product, 'role': 'subdirection-owner', 'owner': product,
                 }
 
-                wait(lambda: any(member['pane'] == product
-                                 for batch in roster_updates(root_thread) for member in batch),
-                     'direction owner did not receive the existing roster update')
-                menu_name = '菜单 O\'Reilly "目标"'
-                menu_task = '检查 \'$HOME\'、"中文" 和 \\路径'
+                assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
+                menu_name = '菜单 O\'Reilly "目标" %2'
+                menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
                 assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
                             '@workbench_direction_subdirection_owner') == primary['direction']
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
-                no_task = success(human('add-subdirection', '--session', 'integration',
-                                        '--direction', primary['direction'], '--name', 'No initial task'))['pane']
+                no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
                 assert 'Wait for user guidance' in ready(no_task)['argv'][1]
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
@@ -708,9 +802,6 @@ def main():
                 notice_thread = register(notice_expert)
                 notice_pane = success(actor(notice_expert, 'spawn', '--owner', '--name', 'Report status'))['pane']
                 notice_member_thread = register(notice_pane)
-                initial = wait(lambda: roster_updates(notice_thread), 'new member update was missing')
-                assert len(initial) == 1 and [member['pane'] for member in initial[0]] == [notice_pane], initial
-
                 def has_member_state(state):
                     return any(member['pane'] == notice_pane and member['state'] == state
                                for member in success(actor(notice_expert, 'status'))['members'])
@@ -720,14 +811,16 @@ def main():
                 # Give maintenance its full 15-second queue cooldown and one more sampling cycle.
                 deadline = time.monotonic() + 16.5
                 while time.monotonic() < deadline:
-                    assert roster_updates(notice_thread) == initial, 'Done queued a direction update'
+                    assert not roster_updates(notice_thread), 'New or Done roster queued a direction update'
                     time.sleep(.1)
 
                 hook(notice_pane, notice_member_thread, 'PermissionRequest')
                 wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
-                blocked = wait(lambda: roster_updates(notice_thread)[1:], 'Blocked did not queue a direction update')
+                blocked = wait(lambda: roster_updates(notice_thread), 'Blocked did not queue a direction update')
                 assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
-                print('PASS report metadata, unchanged report CLI and assignment wire format, new/Blocked notices and quiet Done')
+                assert any(recipient == notice_thread and 'These members just became blocked' in body
+                           and 'inspect the member' in body for _, _, recipient, _, body in queue_records())
+                print('PASS report metadata and routing, quiet new/Done rosters, and contextual Blocked notice')
 
                 # Check the rendered worker row, not the state label on the
                 # next line. Give each state a distinct custom theme color.

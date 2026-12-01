@@ -114,14 +114,20 @@ fn start_sidebar_worker(
     let paths = paths.clone();
     let server = server.clone();
     let (direction_sender, direction_receiver) =
-        mpsc::sync_channel::<(Snapshot, Vec<crate::direction::PaneRole>)>(1);
+        mpsc::sync_channel::<(Snapshot, Vec<crate::direction::PaneRole>, HashSet<String>)>(1);
     let direction_paths = paths.clone();
     let direction_server = server.clone();
     thread::spawn(move || {
         let mut maintenance = crate::direction::Maintenance::default();
         let mut kanban = crate::kanban::ExecutionChecks::default();
-        while let Ok((snapshot, roles)) = direction_receiver.recv() {
-            maintenance.update(&direction_paths, &direction_server, &snapshot, &roles);
+        while let Ok((snapshot, roles, closed)) = direction_receiver.recv() {
+            maintenance.update(
+                &direction_paths,
+                &direction_server,
+                &snapshot,
+                &roles,
+                &closed,
+            );
             if let Err(error) = kanban.update(&direction_paths, &snapshot, &roles) {
                 eprintln!("tmux-agent-workbench: Kanban execution status: {error}");
             }
@@ -139,8 +145,11 @@ fn start_sidebar_worker(
                 &surface,
             );
             if !surface.directions.is_empty() {
-                let _ = direction_sender
-                    .try_send((request.snapshot.clone(), surface.directions.clone()));
+                let _ = direction_sender.try_send((
+                    request.snapshot.clone(),
+                    surface.directions.clone(),
+                    surface.closed_directions.clone(),
+                ));
             }
             if surface.sidebar.is_some() && request.sampled_at.elapsed() < Duration::from_secs(3) {
                 *output.value.write().expect("sidebar cache poisoned") =
@@ -1095,8 +1104,6 @@ fn publish_status_fragments(snapshot: &Snapshot, server: &ServerIdentity) -> boo
 }
 
 fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) -> bool {
-    use std::collections::HashMap;
-
     let mut by_window: HashMap<&str, Vec<&crate::model::AgentSnapshot>> = HashMap::new();
     for agent in &snapshot.agents {
         by_window
@@ -1108,62 +1115,65 @@ fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) -> bool
     let output = match crate::command::new("tmux")
         .arg("-S")
         .arg(&server.socket_path)
-        .args(["list-windows", "-a", "-F", "#{window_id}"])
+        .args([
+            "list-windows",
+            "-a",
+            "-F",
+            "#{window_id}\t#{@workbench_window_state}\t#{@workbench_window_label}",
+        ])
         .output()
     {
         Ok(output) if output.status.success() => output,
         _ => return false,
     };
     let windows = String::from_utf8_lossy(&output.stdout);
-    let windows: Vec<_> = windows
-        .lines()
-        .filter(|window| window.starts_with('@'))
-        .collect();
-    // Send at most two option writes per window and stay below tmux's
-    // command message limit regardless of how many windows are open.
-    let mut updated = true;
-    for batch in windows.chunks(32) {
-        let mut command = crate::command::new("tmux");
-        command.arg("-S").arg(&server.socket_path);
-        for (index, &window) in batch.iter().enumerate() {
-            if index > 0 {
-                command.arg(";");
-            }
-            if let Some(agents) = by_window.get(window) {
+    let mut seen = HashSet::new();
+    let mut changes = Vec::new();
+    for row in windows.lines() {
+        let mut fields = row.splitn(3, '\t');
+        let (Some(window), Some(current_state), Some(current_label)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !window.starts_with('@') || !seen.insert(window) {
+            continue;
+        }
+        let (state, label) = by_window
+            .get(window)
+            .map(|agents| {
                 let (state, count) = window_rollup(agents);
                 let mut label = state.to_uppercase();
                 if count > 1 {
                     label.push_str(&format!(" {count}"));
                 }
-                command.args([
-                    "set-option",
-                    "-wq",
-                    "-t",
-                    window,
-                    "@workbench_window_state",
-                    state,
-                    ";",
-                    "set-option",
-                    "-wq",
-                    "-t",
-                    window,
-                    "@workbench_window_label",
-                    &label,
-                ]);
+                (state, label)
+            })
+            .unwrap_or_default();
+        // Even an unchanged set-option forces a repaint on all attached clients.
+        for (name, current, value) in [
+            ("@workbench_window_state", current_state, state),
+            ("@workbench_window_label", current_label, &label),
+        ] {
+            if current != value {
+                changes.push((window, name, value.to_owned()));
+            }
+        }
+    }
+
+    let mut updated = true;
+    // Keep each command below tmux's command message limit.
+    for batch in changes.chunks(64) {
+        let mut command = crate::command::new("tmux");
+        command.arg("-S").arg(&server.socket_path);
+        for (index, (window, name, value)) in batch.iter().enumerate() {
+            if index > 0 {
+                command.arg(";");
+            }
+            if value.is_empty() {
+                command.args(["set-option", "-wqu", "-t", window, name]);
             } else {
-                command.args([
-                    "set-option",
-                    "-wqu",
-                    "-t",
-                    window,
-                    "@workbench_window_state",
-                    ";",
-                    "set-option",
-                    "-wqu",
-                    "-t",
-                    window,
-                    "@workbench_window_label",
-                ]);
+                command.args(["set-option", "-wq", "-t", window, name, value]);
             }
         }
         updated &= command.status().is_ok_and(|status| status.success());
@@ -1707,20 +1717,65 @@ mod focus_tests {
         let last = windows.lines().last().unwrap();
         assert_eq!(windows.lines().count(), 96);
         let option = "@workbench_window_state";
-        run(&["set-option", "-w", "-t", first, option, "working"]);
+        let label = "@workbench_window_label";
+        run(&["set-option", "-g", "message-limit", "1000"]);
+        let stale_windows = 32;
+        for window in windows.lines().take(stale_windows) {
+            run(&[
+                "set-option",
+                "-w",
+                "-t",
+                window,
+                option,
+                "working",
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                window,
+                label,
+                "WORKING",
+            ]);
+        }
+        run(&["new-session", "-d", "-s", "linked", "sleep 30"]);
+        run(&["link-window", "-s", last, "-t", "linked:1"]);
+        let write_count = || {
+            run(&["show-messages"])
+                .lines()
+                .filter(|line| {
+                    line.split_once(" command: ").is_some_and(|(_, command)| {
+                        command.starts_with("set-option ")
+                            && (command.contains(option) || command.contains(label))
+                    })
+                })
+                .count()
+        };
 
         let server = ServerIdentity::from_socket(socket.clone()).unwrap();
         let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         snapshot.agents[0].target.window_id = last.into();
-        for (state, name) in [
-            (crate::model::DisplayState::Working, "working"),
-            (crate::model::DisplayState::Idle, "idle"),
+        for (state, name, expected_writes) in [
+            (
+                crate::model::DisplayState::Working,
+                "working",
+                2 * stale_windows + 2,
+            ),
+            (crate::model::DisplayState::Idle, "idle", 2),
         ] {
             snapshot.agents[0].display_state = state;
+            let before = write_count();
             assert!(publish_window_statuses(&snapshot, &server));
+            assert_eq!(write_count() - before, expected_writes);
             assert_eq!(run(&["show-option", "-wqv", "-t", last, option]), name);
+            assert_eq!(
+                run(&["show-option", "-wqv", "-t", last, label]),
+                name.to_uppercase()
+            );
             assert_eq!(run(&["show-option", "-wqv", "-t", first, option]), "");
+            assert_eq!(run(&["show-option", "-wqv", "-t", first, label]), "");
+            assert!(publish_window_statuses(&snapshot, &server));
+            assert_eq!(write_count(), before + expected_writes);
         }
     }
 

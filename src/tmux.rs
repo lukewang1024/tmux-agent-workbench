@@ -78,6 +78,8 @@ pub(crate) struct SurfaceInventory {
     pub pin_panes: HashMap<String, String>,
     #[serde(default)]
     pub directions: Vec<crate::direction::PaneRole>,
+    #[serde(skip)]
+    pub closed_directions: HashSet<String>,
     pub titles: String,
     pub visibility: HashMap<String, bool>,
     pub palette: String,
@@ -396,7 +398,8 @@ impl Tmux {
             "#{window_name}",
             "#{pane_id}",
             "#{pane_index}",
-            "#{pane_pid}",
+            // A retained pane may have no PID, but still belongs in the inventory.
+            "#{?pane_dead,0,#{pane_pid}}",
             "#{pane_title}",
             "#{pane_current_command}",
             "#{@pane_role}",
@@ -415,6 +418,7 @@ impl Tmux {
         // row without a second list-panes query.
         let surface_marker = format!("__workbench_surface_{}__", uuid::Uuid::new_v4().simple());
         let format = if with_surface {
+            let owner_closed = format!("#{{{}}}", crate::direction::OWNER_CLOSED_OPTION);
             let extra = [
                 "#{@agent_team}",
                 "#{pane_dead}",
@@ -430,6 +434,7 @@ impl Tmux {
                 "#{@workbench_direction_thread}",
                 "#{pid}",
                 "#{start_time}",
+                &owner_closed,
             ]
             .join(&separator);
             format!("P{separator}{pane_format}{surface_marker}{extra}")
@@ -504,6 +509,7 @@ impl Tmux {
             rows: String::new(),
             pin_panes: HashMap::new(),
             directions: Vec::new(),
+            closed_directions: HashSet::new(),
             titles: String::new(),
             visibility: HashMap::new(),
             palette: String::new(),
@@ -555,7 +561,7 @@ impl Tmux {
                     let pane: Vec<_> = pane_row.split(&separator).collect();
                     let extra: Vec<_> = extra_row.split(&separator).collect();
                     pane_rows.push(pane.join(&FIELD_SEPARATOR.to_string()));
-                    if pane.len() != 19 || extra.len() != 14 {
+                    if pane.len() != 19 || extra.len() != 15 {
                         // Preserve detection when a sidebar-only option
                         // cannot be represented by the inventory format.
                         surface_valid = false;
@@ -583,6 +589,9 @@ impl Tmux {
                     if !extra[9].is_empty()
                         && let Ok(index) = pane[3].parse()
                     {
+                        if extra[9] == extra[14] {
+                            surface.closed_directions.insert(pane[0].into());
+                        }
                         surface.directions.push(crate::direction::PaneRole {
                             session: pane[0].into(),
                             window: pane[2].into(),
