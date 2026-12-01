@@ -299,7 +299,11 @@ def main():
                      'legacy window-wide retention was not moved to the owner pane')
                 assert tmux('show-options', '-wqv', '-t', 'unmanaged:', 'remain-on-exit') == 'on'
                 assert_shell_exits(legacy)
+                legacy_session = tmux('display-message', '-pt', legacy, '#{session_id}')
                 tmux('send-keys', '-t', legacy, 'C-d')
+                wait(lambda: tmux('display-message', '-pt', legacy, '#{pane_dead}') == '1'
+                     or (root / f'ready-{legacy}.json').exists(), 'owner pane was not retained')
+                assert success(result(run([core, 'direction', 'ensure', '--session', legacy_session])))['pane'] == legacy
                 argv = ready(legacy)['argv']
                 assert 'resume' in argv and legacy_thread in argv, argv
                 tmux('kill-session', '-t', 'legacy-exit')
