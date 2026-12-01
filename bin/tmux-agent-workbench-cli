@@ -139,7 +139,7 @@ case $command_name in
       project) shift; exec "$plugin_dir/bin/wb-project-pick" "$@" ;;
     esac
     need_core; exec "$core" pick "$@" ;;
-  host-metrics) exec sh "$plugin_dir/bin/workbench-host-metrics" "$@" ;;
+  host-metrics) exec sh "$plugin_dir/bin/workbench-host-metrics" "${1:-full}" live ;;
   resurrect)
     [ $# -gt 0 ] || { usage >&2; exit 2; }
     case $1 in

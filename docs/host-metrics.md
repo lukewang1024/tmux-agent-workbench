@@ -44,14 +44,14 @@ ticks, Compact adds memory, Standard adds disk, and Full adds network.
 Changing modes reuses fresh CPU samples and preserves the network counter
 baseline across other modes.
 
-Samples share a two-second, atomic `snapshot` file in
+Samples share an atomic `snapshot` file in
 `$XDG_CACHE_HOME/tmux-agent-workbench/host-metrics` (default
-`~/.cache/tmux-agent-workbench/host-metrics`). A cache hit reads that snapshot
-without creating a lock or rewriting files. Refreshes replace one snapshot
-instead of separate counter and per-mode output files. The first counter sample and samples more than
-120 seconds apart show `--` until a new baseline is established. The tmux
-status interval controls subsequent refreshes. Cached tmux status jobs also honor
-the widget's off setting, so hiding it via the plugin stops sampling. No traffic payload is collected.
+`~/.cache/tmux-agent-workbench/host-metrics`). The shell status jobs reuse each
+sample for 30 seconds to limit status-bar redraws. The standalone CLI uses a
+two-second cache. A cache hit creates no lock and rewrites no files. The first
+counter sample and samples more than 120 seconds apart show `--` until a new
+baseline is established. Cached tmux status jobs honor the widget's off setting.
+No traffic payload is collected.
 
 With `low_process_churn` enabled, the status bar instead shares one native
 core sample across attached clients. CPU and memory update about every three

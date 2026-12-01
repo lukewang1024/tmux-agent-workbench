@@ -37,8 +37,27 @@ class MetricsTest(unittest.TestCase):
         (self.proc / 'net/route').write_text(f'{iface} 00000000 00000000 0003 0 0 100 00000000\n')
         (self.proc / 'net/dev').write_text(f'  {iface}: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\n')
 
-    def run_metrics(self, mode='full'):
-        return subprocess.check_output(['/bin/sh', str(SCRIPT), mode], env=self.env, text=True)
+    def run_metrics(self, mode='full', sampling='live'):
+        args = ['/bin/sh', str(SCRIPT), mode]
+        if sampling:
+            args.append(sampling)
+        return subprocess.check_output(args, env=self.env, text=True)
+
+    def test_status_metrics_reuse_sample_across_status_ticks(self):
+        self.sample()
+        self.assertEqual(self.run_metrics('cpu', ''), '󰻠 --')
+        self.mock('date', 'echo 1005')
+        self.sample(total=200, idle=75)
+        self.assertEqual(self.run_metrics('cpu', ''), '󰻠 75%')
+        self.assertEqual(self.run_metrics('compact', 'status'), '󰻠 75% 󰍛 40%')
+        self.mock('date', 'echo 1010')
+        self.sample(total=300, idle=125)
+        self.assertEqual(self.run_metrics('cpu', ''), '󰻠 75%')
+        self.assertEqual(self.run_metrics('compact', 'status'), '󰻠 75% 󰍛 40%')
+        self.assertEqual(self.run_metrics('cpu'), '󰻠 50%')
+        self.mock('date', 'echo 1040')
+        self.sample(total=400, idle=150)
+        self.assertEqual(self.run_metrics('cpu', 'status'), '󰻠 75%')
 
     def test_linux_delta_and_cache(self):
         self.sample()

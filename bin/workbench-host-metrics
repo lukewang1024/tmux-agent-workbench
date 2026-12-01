@@ -12,6 +12,12 @@ case "$mode" in
   full) requested_level=3 ;;
   *) exit 2 ;;
 esac
+# Existing compact status formats call this script with only "cpu".
+# Callers that need a live reading use the CLI or pass "live" explicitly.
+case "${2:-}:$mode" in
+  status:*|:cpu) sample_ttl=30 ;;
+  *) sample_ttl=2 ;;
+esac
 now=$(date +%s)
 
 numeric()
@@ -40,8 +46,11 @@ load_snapshot()
 
 fresh()
 {
+  max_age=$sample_ttl
+  # The first CPU read only establishes the counter baseline.
+  if [ "$cpu" = -- ] && numeric "$total" && numeric "$idle"; then max_age=2; fi
   [ "$snapshot_version" = v1 ] &&
-    [ "$((now - sample_time))" -ge 0 ] && [ "$((now - sample_time))" -lt 2 ]
+    [ "$((now - sample_time))" -ge 0 ] && [ "$((now - sample_time))" -lt "$max_age" ]
 }
 
 render()

@@ -473,9 +473,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (path === '/api/push') {
         if (method === 'GET') return json(res, push.status(owner, request.searchParams.get('device')));
         if (method === 'POST') {
-          const { device, subscription } = await body(req, 8192);
+          const { device, subscription, includeSummary } = await body(req, 8192);
           if (session !== localSession && !auth.valid(session)) throw new Failure(401, 'Sign in to Workbench.');
-          return json(res, push.subscribe(owner, device, subscription));
+          return json(res, includeSummary === undefined
+            ? push.subscribe(owner, device, subscription) : push.setSummary(owner, device, includeSummary));
         }
         if (method === 'DELETE') {
           push.remove(owner, (await body(req, 8192)).device);
@@ -857,7 +858,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (grant) recipients.set(pushOwner(credential.id, grant), grant);
     }
     return recipients;
-  }, (title) => locale.messages.agentFinished.replace('{agent}', () => title));
+  }, (title) => locale.messages.agentFinished.replace('{agent}', () => title),
+  (id, agent) => node(id).request('completion-summary', {
+    agent: agent.id, thread: agent.thread, pane: agent.pane.key, event: agent.completion, completedAt: agent.completionAt,
+  }));
   return {
     address: server.address(),
     async close() {

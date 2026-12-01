@@ -14,4 +14,4 @@ case $mode in
   compact|standard|full) ;;
   *) mode=compact ;;
 esac
-exec "$script_dir/workbench-host-metrics" "$mode"
+exec "$script_dir/workbench-host-metrics" "$mode" status

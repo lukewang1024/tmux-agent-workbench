@@ -248,9 +248,13 @@ out with the Workbench button also unregisters it.
 The gateway sends new Agent completions even when no Workbench page is open.
 The browser or operating system must be able to receive background push.
 The notification contains the Agent title and a link for the original machine,
-Agent, pane and thread. The title can appear on the lock screen. Opening the
-conversation may require signing back in. If the target has since changed or
-gone away, Workbench reports that the original conversation is unavailable.
+Agent, pane and thread. Turn on **Show completion summaries** per device to
+include up to 160 characters from the completed Codex turn's final reply.
+The option starts off on each device. Workbench sends the title when a
+matching final reply is unavailable. Notification content can appear on the
+lock screen. Opening the conversation may require signing back in. If the
+target has since changed or gone away, Workbench reports that the original
+conversation is unavailable.
 
 Keep the gateway running and allow outbound HTTPS to your browser’s push
 service. The gateway accepts subscription URLs for Google FCM, Mozilla
