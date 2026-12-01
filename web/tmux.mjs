@@ -7,6 +7,7 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readWorkspaceFile } from './file-preview.mjs';
+import { completionSummary } from './completion-summary.mjs';
 import { History, hasThread, sameProcess } from './history.mjs';
 import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
@@ -642,6 +643,13 @@ export class LocalNode {
     }
   }
 
+  async completionSummary({ agent, thread, pane, event, completedAt }) {
+    if (!hasThread(thread) || !Number.isSafeInteger(completedAt) || typeof event !== 'string') return;
+    const entry = await this.chatAgent(agent, thread, pane);
+    if (entry.thread !== thread || entry.completion !== event || entry.completionAt !== completedAt) return;
+    return completionSummary(await this.history.page(thread, undefined, { withCompletedReply: true }), completedAt);
+  }
+
   async chatAgent(agentId, thread, paneKey, fresh = true) {
     const entry = (await this.catalog(fresh)).agents.find((item) => item.id === agentId && item.chat);
     if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
@@ -1237,6 +1245,7 @@ export class LocalNode {
   request(method, args) {
     switch (method) {
       case 'completion-candidates': return this.completionCandidates(args);
+      case 'completion-summary': return this.completionSummary(args);
       case 'catalog': return this.catalog(args.fresh === true, Array.isArray(args.hidden) ? args.hidden : []);
       case 'seed-pinned-agent-order': return this.seedPinnedAgentOrder(args.order);
       case 'move-pinned-agent': return this.movePinnedAgent(args);

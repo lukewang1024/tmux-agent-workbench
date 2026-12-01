@@ -19,6 +19,9 @@ async function endpointId(subscription) {
 export function mountPushSettings(root, { api, t, worker }) {
   const status = root.querySelector('#push-status');
   const button = root.querySelector('#push-toggle');
+  const summaryRow = root.querySelector('#push-summary-row');
+  const summaryToggle = root.querySelector('#push-summary');
+  let includeSummary;
   let registration;
   let subscription;
   let publicKey;
@@ -28,6 +31,9 @@ export function mountPushSettings(root, { api, t, worker }) {
   function paint() {
     button.textContent = t(enabled ? 'pushDisable' : 'pushEnable');
     button.disabled = busy || !publicKey || (!enabled && Notification.permission === 'denied');
+    summaryRow.hidden = !enabled || !publicKey || typeof includeSummary !== 'boolean';
+    summaryToggle.checked = includeSummary === true;
+    summaryToggle.disabled = busy || summaryRow.hidden;
   }
 
   function describe() {
@@ -61,6 +67,7 @@ export function mountPushSettings(root, { api, t, worker }) {
         && config.endpointId === await endpointId(subscription));
       if (config.enabled && !enabled) await api('/api/push', 'DELETE', { device: id });
       publicKey = config.publicKey;
+      includeSummary = config.includeSummary;
       describe();
     } catch {
       status.textContent = t('pushUnavailable');
@@ -91,7 +98,8 @@ export function mountPushSettings(root, { api, t, worker }) {
         }
         // subscribe() can prompt for permission. Call it from this button's gesture.
         subscription ||= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
-        await api('/api/push', 'POST', { device: id, subscription: subscription.toJSON() });
+        const config = await api('/api/push', 'POST', { device: id, subscription: subscription.toJSON() });
+        includeSummary = config.includeSummary;
         enabled = true;
       }
       describe();
@@ -108,6 +116,25 @@ export function mountPushSettings(root, { api, t, worker }) {
       const label = Notification.permission === 'denied' ? 'pushBlocked'
         : error.code === 'push-endpoint' ? 'pushProviderUnsupported' : 'pushChangeFailed';
       status.textContent = t(label);
+    } finally {
+      busy = false;
+      paint();
+    }
+  });
+
+  summaryToggle.addEventListener('change', async () => {
+    if (busy || summaryToggle.disabled) return;
+    const previous = includeSummary;
+    includeSummary = summaryToggle.checked;
+    busy = true;
+    paint();
+    try {
+      const config = await api('/api/push', 'POST', { device: device(), includeSummary });
+      includeSummary = config.includeSummary;
+      describe();
+    } catch {
+      includeSummary = previous;
+      status.textContent = t('pushChangeFailed');
     } finally {
       busy = false;
       paint();

@@ -346,6 +346,10 @@
               <p id="push-status" class="quota-note" role="status">{{pushChecking}}</p>
               <button class="secondary" id="push-toggle" type="button" aria-describedby="push-status" disabled>{{pushEnable}}</button>
             </div>
+            <label class="preference-row" id="push-summary-row" hidden>
+              <span>{{pushIncludeSummary}}</span>
+              <input id="push-summary" type="checkbox" aria-describedby="push-status" disabled>
+            </label>
           </section>
           <section class="settings-section" aria-labelledby="installation-heading">
             <h3 id="installation-heading">{{installAndSignIn}}</h3>
