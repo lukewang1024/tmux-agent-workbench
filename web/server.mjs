@@ -17,7 +17,7 @@ import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
 import { githubMarkdownURL } from './public/link-policy.js';
 import { placePin } from './public/pin-order.js';
 import { readReaderSource } from './reader-source.mjs';
-import { Failure, nodeName, parseOrigin } from './state.mjs';
+import { Failure, hash, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
@@ -227,9 +227,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   function access(session) {
     if (session === localSession) return localAccess;
-    const grant = auth.grant(session);
+    const grant = auth.authorization(session);
     if (!grant) throw new Failure(401, 'Sign in to Workbench.');
     return grant;
+  }
+
+  function pushOwner(id, grant) {
+    return 'passkey:' + id + (grant.version === 'legacy' ? '' : ':' + hash(grant.version));
   }
 
   function canRead(grant, id) {
@@ -406,7 +410,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if ((method === 'POST' || method === 'DELETE') && !loopback) auth.writeOrigin(req);
     if (path === '/api/session' && method === 'GET') {
       const session = auth.session(req, false);
-      const grant = session && auth.grant(session);
+      const grant = session && auth.authorization(session);
       return json(res, {
         authenticated: Boolean(grant) || loopback,
         ...(!grant && loopback && { loopback: true }),
@@ -438,7 +442,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
     if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
     const session = authorized(req, loopback);
-    if (session !== localSession) limits.consume('http.owner', actor(session), 900);
+    if (session !== localSession) limits.consume('http.credential', actor(session), 900);
     if (path === '/api/android-doc' && method === 'GET') {
       const article = await readAndroidDoc(request.searchParams.get('path'));
       res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
@@ -463,7 +467,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }));
     }
     if (path === '/api/push' || path === '/api/logout') {
-      const owner = session === localSession ? loopbackPushOwner : 'passkey:' + auth.sessions.get(session).credentialId;
+      const grant = access(session);
+      const owner = session === localSession ? loopbackPushOwner : pushOwner(grant.credentialId, grant);
       if (path === '/api/push') {
         if (method === 'GET') return json(res, push.status(owner, request.searchParams.get('device')));
         if (method === 'POST') {
@@ -487,12 +492,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/passkeys' && method === 'GET') {
       requireOwner(session);
-      return json(res, auth.passkeys());
+      return json(res, auth.passkeys(session));
     }
     if (path === '/api/passkeys' && method === 'DELETE') {
       const input = await body(req);
       requireOwner(session);
-      auth.revoke(input.id);
+      auth.revoke(session, input.id);
       for (const client of browserSockets) {
         if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey revoked');
       }
@@ -503,12 +508,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
       limitAuth(client);
       const input = req.headers['content-length'] > 0 || req.headers['transfer-encoding'] ? await body(req) : {};
       requireOwner(session);
-      return json(res, store.issuePasskeyLink(url.origin, input.grant), 201);
+      return json(res, auth.issuePasskeyInvitation(session, input.grant), 201);
     }
     if (path === '/api/passkeys/access' && method === 'POST') {
       const input = await body(req);
       requireOwner(session);
-      auth.setGrant(input.id, input.grant);
+      auth.updateGrant(session, input.id, input.grant);
       for (const client of browserSockets) {
         if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey access changed');
       }
@@ -673,7 +678,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     let lastTouch = Date.now();
     const valid = () => {
       if (session === localSession) return true;
-      const grant = auth.grant(session);
+      const grant = auth.authorization(session);
       return Boolean(grant && canRead(grant, machineId));
     };
 
@@ -846,9 +851,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
   push.start(completionCatalogs, () => {
     const recipients = new Map();
     if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
-    for (const { id } of store.keys()) {
-      const grant = auth.credentialGrant(id);
-      if (grant) recipients.set('passkey:' + id, grant);
+    for (const credential of store.keys()) {
+      const grant = store.credentialAuthorization(credential);
+      if (grant) recipients.set(pushOwner(credential.id, grant), grant);
     }
     return recipients;
   }, (title) => locale.messages.agentFinished.replace('{agent}', () => title));

@@ -16,7 +16,7 @@ export function accessForm({ t, machines, grant = { role: 'owner' }, save, submi
   role.append(select);
   const details = make('p', 'sheet-note');
   const nodes = make('fieldset', 'access-machines');
-  nodes.append(make('legend', '', t('machines')));
+  nodes.append(make('legend', '', t('accessMachines')));
   const selectors = [];
   for (const machine of machines.filter(({ state }) => state !== 'pending')) {
     const item = make('label');

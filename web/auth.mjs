@@ -15,7 +15,6 @@ const SESSION_AGE = 12 * 60 * 60_000;
 export class Auth {
   pending = new Map();
   sessions = new Map();
-  limits = new Map();
 
   constructor(store, origin) {
     this.store = store;
@@ -51,23 +50,12 @@ export class Auth {
     if (request.headers.origin !== this.origin) throw new Failure(403, 'Unexpected request origin.');
   }
 
-  throttle(request) {
-    const ip = request.socket.remoteAddress;
-    for (const [key, maximum] of [[ip, 35], ['all', 180]]) {
-      const now = Date.now();
-      const limit = this.limits.get(key);
-      if (!limit || limit.until <= now) this.limits.set(key, { count: 1, until: now + 60_000 });
-      else if (++limit.count > maximum) throw new Failure(429, 'Too many authentication attempts. Try again in a minute.');
-    }
-  }
-
   cleanup() {
     const now = Date.now();
     for (const [key, record] of this.pending) if (record.until <= now) this.pending.delete(key);
     const before = this.sessions.size;
     for (const [key, session] of this.sessions) if (session.until <= now || session.idle <= now) this.sessions.delete(key);
     if (this.sessions.size !== before) this.persistSessions();
-    for (const [key, limit] of this.limits) if (limit.until <= now) this.limits.delete(key);
   }
 
   session(request, touch = true) {
@@ -277,9 +265,14 @@ export class Auth {
     if (!target) throw new Failure(404, 'Passkey not found.');
     const normalized = this.store.validateGrant(grant);
     if (normalized.role !== 'owner') this.#requireAnotherOwner(keys, target);
+    const previous = this.store.credentialAuthorization(target);
+    if (previous?.role === normalized.role && previous.nodes.length === normalized.nodes.length
+        && previous.nodes.every((node) => normalized.nodes.includes(node))) return this.#passkeyDetails(target);
     target.grant = normalized;
     target.authorizationVersion = secret();
+    target.sessionBinding = secret();
     this.store.writeKeys(keys);
+    this.#revokeSessions(id);
     return this.#passkeyDetails(target);
   }
 
@@ -291,6 +284,10 @@ export class Auth {
     this.#requireAnotherOwner(keys, target);
     const kept = keys.filter((credential) => credential.id !== id);
     this.store.writeKeys(kept);
+    this.#revokeSessions(id);
+  }
+
+  #revokeSessions(id) {
     const before = this.sessions.size;
     for (const [key, session] of this.sessions) if (session.credentialId === id) this.sessions.delete(key);
     if (this.sessions.size !== before) this.persistSessions();

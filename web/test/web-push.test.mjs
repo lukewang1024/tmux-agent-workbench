@@ -48,19 +48,24 @@ test('gateway sends encrypted Done push independently of browser requests and ke
   const directory = await mkdtemp(join(tmpdir(), 'workbench-push-'));
   const store = new Store(directory);
   const origin = 'https://workbench.example';
-  store.writeKeys([{ id: 'first-key' }, { id: 'second-key' }]);
+  store.enroll(store.issue('node', 'other-machine'));
+  store.writeKeys([{ id: 'first-key' }, { id: 'second-key' },
+    { id: 'scoped-key', grant: { role: 'viewer', nodes: ['other-machine'] } }]);
   const auth = new Auth(store, new URL(origin));
   const firstCookie = auth.issueSession('first-key').split(';')[0];
   const secondCookie = auth.issueSession('second-key').split(';')[0];
+  const scopedCookie = auth.issueSession('scoped-key').split(';')[0];
   const anotherFirstCookie = auth.issueSession('first-key').split(';')[0];
   const first = browser('https://fcm.googleapis.com/wp/first');
   const second = browser('https://wns2-test.notify.windows.com/w/?token=test-second');
+  const scoped = browser('https://fcm.googleapis.com/wp/scoped');
   const completion = randomUUID();
   const done = (sequence, completionAt = Date.now()) => ({
     ...finished, completion: completion + '.' + sequence, completionAt, transcript: 'Never include this.',
   });
   let agents = [done(1, Date.now() - 1000)];
   let expectedCompletion = () => {};
+  let scopedNotices = 0;
   const notices = [];
   const requests = [];
   const tmux = new LocalNode({});
@@ -80,6 +85,10 @@ test('gateway sends encrypted Done push independently of browser requests and ke
   } };
   const options = { local, localName: 'Fixture', store, origin, listen: '127.0.0.1:0',
     pushRequest: async (endpoint, request) => {
+      if (endpoint === scoped.subscription.endpoint) {
+        scopedNotices++;
+        return new Response(null, { status: 201 });
+      }
       const receiver = endpoint === first.subscription.endpoint ? first : second;
       notices.push({ endpoint, headers: request.headers, method: request.method, redirect: request.redirect,
         payload: receiver.decode(request.body) });
@@ -122,6 +131,7 @@ test('gateway sends encrypted Done push independently of browser requests and ke
   assert.equal((await subscribe(first)).status, 200);
   assert.equal((await subscribe(first)).status, 200);
   assert.equal((await subscribe(second)).status, 200);
+  assert.equal((await api('POST', scoped, { cookie: scopedCookie })).status, 200);
   assert.equal((await api('POST', first, { cookie: secondCookie })).status, 409);
   assert.equal((await status(first, secondCookie)).enabled, false);
   assert.equal((await api('DELETE', { device: first.device }, { cookie: secondCookie })).status, 200);
@@ -175,4 +185,5 @@ test('gateway sends encrypted Done push independently of browser requests and ke
     body: JSON.stringify({ pushDevice: first.device }),
   })).status, 200);
   assert.equal((await status(first, anotherFirstCookie)).enabled, false);
+  assert.equal(scopedNotices, 0, 'a different machine must not receive the title');
 });

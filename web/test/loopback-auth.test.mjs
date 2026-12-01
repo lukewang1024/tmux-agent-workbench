@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,11 +12,16 @@ import { nodeProtocol } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
 
-async function fixture(t, origin, listen = '127.0.0.1:0') {
+async function fixture(t, origin, listen = '127.0.0.1:0', options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-loopback-'));
   const store = new Store(directory);
-  store.writeKeys([{ id: 'browser-key' }, { id: 'backup-key' }]);
-  const cookie = new Auth(store, new URL(origin)).issueSession('browser-key').split(';')[0];
+  const { keys = [], nodes = [], ...serverOptions } = options;
+  for (const id of nodes) store.enroll(store.issue('node', id));
+  store.writeKeys([{ id: 'browser-key' }, { id: 'backup-key' }, ...keys]);
+  const auth = new Auth(store, new URL(origin));
+  const cookieFor = (id) => auth.issueSession(id).split(';')[0];
+  const cookie = cookieFor('browser-key');
+  const cookies = Object.fromEntries(keys.map(({ id }) => [id, cookieFor(id)]));
   const requests = [];
   const local = {
     cleanup() {}, close() {}, request(method, args) {
@@ -27,9 +32,9 @@ async function fixture(t, origin, listen = '127.0.0.1:0') {
     },
   };
   try {
-    const gateway = await startServer({ store, local, localName: 'fixture', origin, listen });
+    const gateway = await startServer({ store, local, localName: 'fixture', origin, listen, ...serverOptions });
     t.after(async () => { await gateway.close(); await rm(directory, { recursive: true, force: true }); });
-    return { port: gateway.address.port, store, cookie, requests };
+    return { port: gateway.address.port, store, cookie, cookies, requests };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
@@ -259,4 +264,98 @@ test('an external browser origin on a loopback backend keeps Passkey and node au
   const disconnected = once(peer, 'close');
   peer.close();
   await disconnected;
+});
+
+test('the local bypass can be turned off and trusted proxy clients have independent login budgets', async (t) => {
+  const loopbackOrigin = 'http://localhost:17095';
+  const { port: localPort } = await fixture(t, loopbackOrigin, '127.0.0.1:0', { loopbackAuth: false });
+  const response = await http(localPort, '/api/session', { headers: { Host: 'localhost:17095' } });
+  assert.deepEqual(response.data, { authenticated: false });
+  assert.equal(await upgrade(localPort, terminalPath, { origin: loopbackOrigin, headers: { Host: 'localhost:17095' } }), 403);
+
+  const origin = 'https://workbench.example';
+  const { port } = await fixture(t, origin, '127.0.0.1:0', { trustedProxy: true });
+  const headers = { Host: 'workbench.example', 'X-Forwarded-Proto': 'https', 'X-Real-IP': '192.0.2.1', Origin: origin };
+  assert.equal((await http(port, '/api/session')).status, 403);
+  assert.equal((await http(port, '/api/session', { headers: { ...headers, Host: 'other.example' } })).status, 403);
+  assert.equal((await http(port, '/api/session', { headers: { ...headers, 'X-Real-IP': '192.0.2.1, 192.0.2.2' } })).status, 403);
+  const attempt = (values) => http(port, '/api/auth/browser/start', { headers: values, method: 'POST' });
+  for (let count = 0; count < 35; count++) assert.equal((await attempt(headers)).status, 200);
+  assert.equal((await attempt(headers)).status, 429);
+  assert.equal((await attempt({ ...headers, 'X-Real-IP': '192.0.2.2' })).status, 200);
+  assert.equal((await http(port, '/api/workspace', { headers })).status, 401);
+});
+
+test('scoped passkeys limit HTTP and terminal access, and changing a grant ends the session', async (t) => {
+  const origin = 'https://workbench.example';
+  const keys = [
+    { id: 'viewer-key', grant: { role: 'viewer', nodes: ['local'] } },
+    { id: 'operator-key', grant: { role: 'operator', nodes: ['paired-1'] } },
+  ];
+  const { port, store, cookie, cookies, requests } = await fixture(t, origin, '127.0.0.1:0', { keys, nodes: ['paired-1'] });
+  const view = { Cookie: cookies['viewer-key'], Origin: origin };
+  const operate = { Cookie: cookies['operator-key'], Origin: origin };
+  assert.deepEqual((await http(port, '/api/session', { headers: view })).data,
+    { authenticated: true, role: 'viewer', nodes: ['local'] });
+  const catalog = await http(port, '/api/workspace', { headers: view });
+  assert.deepEqual(catalog.data.nodes.map(({ id }) => id), ['local']);
+  assert.deepEqual((await http(port, '/api/workspace', { headers: operate })).data.nodes.map(({ id }) => id), ['paired-1']);
+  assert.equal((await http(port, '/api/history?node=paired-1', { headers: view })).status, 403);
+  assert.equal((await http(port, '/api/kanban', { headers: operate })).status, 403);
+  assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
+  const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
+  const sensitive = 'private test data';
+  assert.equal((await post('/api/file-preview', view, { node: 'local', path: sensitive })).status, 200);
+  assert.equal((await post('/api/panes', view, { node: 'local' })).status, 403);
+  assert.equal((await post('/api/prompt', view, { node: 'local', pane: '1.2.3.4', text: sensitive })).status, 403);
+  assert.equal((await post('/api/passkeys/invitations', view, {})).status, 403);
+  assert.equal((await post('/api/auth/register/options', view, {})).status, 403);
+
+  const denied = await upgrade(port, terminalPath + '&node=paired-1', { origin, headers: view });
+  assert.equal(denied, 403);
+  const terminal = await upgrade(port, terminalPath, { origin, headers: view });
+  t.after(() => terminal.ws.terminate());
+  assert.ok(terminal.ws instanceof WebSocket);
+  await terminal.initial;
+  const receipt = once(terminal.ws, 'message', { signal: AbortSignal.timeout(2000) });
+  terminal.ws.send(JSON.stringify({ type: 'take' }));
+  assert.match(JSON.parse((await receipt)[0]).error, /passkey/);
+
+  const closed = once(terminal.ws, 'close', { signal: AbortSignal.timeout(2000) });
+  const result = await post('/api/passkeys/access', { Cookie: cookie, Origin: origin }, {
+    id: 'viewer-key', grant: { role: 'operator', nodes: ['local'] },
+  });
+  assert.equal(result.status, 200);
+  assert.equal((await closed)[0], 4001);
+  assert.equal((await http(port, '/api/workspace', { headers: view })).status, 401);
+  assert.ok(!requests.some(({ method }) => ['input', 'prompt', 'create'].includes(method)));
+
+  const auditPath = join(store.directory, 'access-audit.jsonl');
+  const raw = await readFile(auditPath, 'utf8');
+  assert.ok(!raw.includes(sensitive));
+  assert.ok(!raw.includes('viewer-key'));
+  assert.ok(!raw.includes(cookies['viewer-key']));
+  assert.equal((await stat(auditPath)).mode & 0o777, 0o600);
+  const events = raw.trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(events.some(({ event, status, actor }) => event === 'http.file-preview' && status === 200 && /^passkey:[a-f0-9]+$/.test(actor)));
+  assert.ok(events.some(({ event, status }) => event === 'terminal.input-denied' && status === 403));
+});
+
+test('connector connection metadata is separate from credential generations', async (t) => {
+  const { store } = await fixture(t, 'https://workbench.example');
+  const id = 'renewal-test';
+  store.enroll(store.issue('node', id));
+  const prior = store.enrolled(id);
+  store.markConnected(prior);
+  assert.ok(store.listNodes().find((node) => node.id === id).connected);
+  assert.ok(store.revokeNode(id));
+  store.markConnected(prior);
+  assert.equal(store.enrolled(id), null);
+  store.enroll(store.issue('node', id));
+  const next = store.enrolled(id);
+  assert.notEqual(next.digest, prior.digest);
+  store.markConnected(prior);
+  assert.equal(store.listNodes().find((node) => node.id === id).connected, undefined);
+  store.markConnected(next);
+  assert.ok(store.listNodes().find((node) => node.id === id).connected);
 });

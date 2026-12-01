@@ -62,8 +62,12 @@ export function parseOrigin(value) {
 }
 
 const nodeIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+function isNodeId(value) {
+  return typeof value === 'string' && nodeIdPattern.test(value) && !['local', 'all'].includes(value);
+}
+
 export function nodeName(value) {
-  if (typeof value !== 'string' || !nodeIdPattern.test(value) || ['local', 'all'].includes(value)) {
+  if (!isNodeId(value)) {
     throw new Failure(400, 'Invalid node name. Use letters, digits, dots, underscores or hyphens.');
   }
   return value;
@@ -74,8 +78,9 @@ export class Store {
     this.directory = directory;
     this.invites = join(directory, 'invites');
     this.nodes = join(directory, 'nodes');
+    this.connections = join(directory, 'node-connections');
     this.credentials = join(directory, 'passkeys.json');
-    for (const path of [directory, this.invites, this.nodes]) {
+    for (const path of [directory, this.invites, this.nodes, this.connections]) {
       mkdirSync(path, { recursive: true, mode: 0o700 });
       const owner = statSync(path);
       if (owner.uid !== process.getuid() || (owner.mode & 0o077)) {
@@ -108,7 +113,7 @@ export class Store {
     if (hasBinding && (!hasVersion || !isSecret(credential.sessionBinding))) return null;
     if (!hasGrant && hasVersion) return null;
     if (hasVersion && !isSecret(credential.authorizationVersion)) return null;
-    const grant = hasGrant ? storedGrant(credential.grant, this.isPaired) : ownerGrant;
+    const grant = hasGrant ? storedGrant(credential.grant, isNodeId) : ownerGrant;
     return grant ? { ...grant, version: hasVersion ? credential.authorizationVersion : 'legacy' } : null;
   }
 
@@ -159,9 +164,19 @@ export class Store {
     return { id: name, credential };
   }
 
+  #connectionPath(record) {
+    if (!/^[0-9a-f]{64}$/.test(record?.digest)) throw new Failure(400, 'Invalid connector credential.');
+    return join(this.connections, nodeName(record.id) + '.' + record.digest + '.json');
+  }
+
   markConnected(record) {
     if (record.connected) return;
-    writeJson(join(this.nodes, record.id + '.json'), { ...record, connected: Date.now() });
+    const path = this.#connectionPath(record);
+    if (!readJson(path) && this.enrolled(record.id)?.digest === record.digest) {
+      // Connection metadata must never rewrite or recreate credential records.
+      writeJson(path, { at: Date.now() });
+      if (this.enrolled(record.id)?.digest !== record.digest) remove(path);
+    }
   }
 
   forgetConnector() {
@@ -179,11 +194,18 @@ export class Store {
     return readdirSync(this.nodes)
       .filter((file) => file.endsWith('.json'))
       .map((file) => readJson(join(this.nodes, file)))
-      .filter((record) => record?.id && record.digest);
+      .filter((record) => record?.id && /^[0-9a-f]{64}$/.test(record.digest))
+      .map((record) => {
+        const connected = record.connected || readJson(this.#connectionPath(record))?.at;
+        return { ...record, ...(connected && { connected }) };
+      });
   }
 
   revokeNode(name) {
-    return remove(join(this.nodes, nodeName(name) + '.json'));
+    const record = this.enrolled(name);
+    if (!remove(join(this.nodes, nodeName(name) + '.json'))) return false;
+    if (record && /^[0-9a-f]{64}$/.test(record.digest)) remove(this.#connectionPath(record));
+    return true;
   }
 
   keys() { return readJson(this.credentials, []); }

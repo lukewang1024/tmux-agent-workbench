@@ -124,10 +124,12 @@ test('management requires an active owner and protects the final owner', async (
   }
 
   const updated = auth.updateGrant(second.session, 'original', viewer);
-  assert.deepEqual(auth.authorization(first.session), { credentialId: 'original', ...viewer, version: updated.version });
+  assert.equal(auth.authorization(first.session), null);
   assert.notEqual(updated.version, 'legacy');
-  assert.equal(reloaded.authorization(first.session).version, updated.version);
-  assert.throws(() => auth.revoke(first.session, 'backup'), { status: 403 });
+  assert.equal(reloaded.authorization(first.session), null);
+  assert.throws(() => auth.revoke(first.session, 'backup'), { status: 401 });
+  const renewed = passkey(auth, 'original');
+  assert.deepEqual(auth.authorization(renewed.session), { credentialId: 'original', ...viewer, version: updated.version });
   assert.throws(() => auth.revoke(second.session, 'backup'), { status: 409 });
   assert.throws(() => auth.updateGrant(second.session, 'backup', viewer), { status: 409 });
   assert.throws(() => auth.revoke(second.session, 'missing'), { status: 404 });
@@ -149,7 +151,7 @@ test('invalid current grant data never inherits legacy owner access', async (t) 
     { grant: null }, { grant: [] }, { grant: { role: 'unknown' } },
     { grant: { role: 'owner', scope: 'all' } }, { grant: { role: 'viewer', nodes: [] } },
     { grant: { role: 'operator', nodes: ['local', 'local'] } },
-    { grant: { role: 'operator', nodes: ['local', 'not-paired'] } },
+    { grant: { role: 'operator', nodes: ['local', 'all'] } },
     { grant: { role: 'owner' }, authorizationVersion: null }, { authorizationVersion: secret() },
     { grant: { role: 'owner' }, sessionBinding: secret() },
   ]) {
@@ -162,9 +164,12 @@ test('invalid current grant data never inherits legacy owner access', async (t) 
 
   store.writeKeys([{ id: 'original' }, { id: 'backup' }]);
   const scoped = auth.updateGrant(backup.session, 'original', { role: 'operator', nodes: ['local', 'paired-1'] });
-  assert.deepEqual(auth.authorization(first.session).nodes, scoped.nodes);
-  store.revokeNode('paired-1');
   assert.equal(auth.authorization(first.session), null);
+  const renewed = passkey(auth, 'original');
+  assert.deepEqual(auth.authorization(renewed.session).nodes, scoped.nodes);
+  store.revokeNode('paired-1');
+  // Removing a connector does not invalidate access to other machines.
+  assert.deepEqual(auth.authorization(renewed.session).nodes, scoped.nodes);
 });
 
 test('signed-out enrollment uses the invitation grant and consumes it once across concurrent requests', async (t) => {
@@ -206,8 +211,11 @@ test('signed-out enrollment uses the invitation grant and consumes it once acros
   const signIn = await auth.authenticationOptions();
   const signed = auth.login({ ticket: signIn.ticket, response: device.assertion(signIn.options.challenge, 1) });
   auth.updateGrant(admin.session, device.id, { role: 'operator', nodes: ['local'] });
-  const newSession = auth.session(request(await signed), false);
-  assert.equal(auth.authorization(newSession).role, 'operator');
+  await assert.rejects(signed, { status: 403 });
+  assert.equal(auth.authorization(session), null);
+  const freshOptions = await auth.authenticationOptions();
+  const freshCookie = await auth.login({ ticket: freshOptions.ticket, response: device.assertion(freshOptions.options.challenge, 1) });
+  assert.equal(auth.authorization(auth.session(request(freshCookie), false)).role, 'operator');
   assert.equal(store.keys().find(({ id }) => id === device.id).counter, 1);
 
   const signInAgain = await auth.authenticationOptions();
@@ -225,7 +233,7 @@ test('an owner registration rechecks privileges after WebAuthn verification', as
   const abandoned = authenticator();
   const pending = auth.register(first.browser, { ticket: direct.ticket, response: abandoned.registration(direct.options.challenge) });
   auth.updateGrant(backup.session, 'first', viewer);
-  await assert.rejects(pending, { status: 403 });
+  await assert.rejects(pending, { status: 401 });
   assert.equal(store.keys().some(({ id }) => id === abandoned.id), false);
 
   const authorized = await auth.registrationOptions(backup.browser, { label: 'Another device', grant: viewer });

@@ -175,7 +175,7 @@ test('browser sessions survive reloads with the same origin and respect expiry a
   assert.ok(!JSON.stringify(store.sessions(origin.origin)).includes(cookie.split('=')[1]));
   assert.equal(new Auth(store, origin).session(request, false), key);
   assert.equal(new Auth(store, new URL('http://localhost:7081')).session(request, false), null);
-  auth.revoke('primary');
+  auth.revoke(key, 'primary');
   assert.equal(new Auth(store, origin).session(request, false), null);
   const other = auth.issueSession('backup').split(';')[0];
   const otherRequest = { headers: { cookie: other } };

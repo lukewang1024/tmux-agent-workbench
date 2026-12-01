@@ -1454,6 +1454,7 @@ function paintComposer() {
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = reauthRequired || disconnected;
+  byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
   display.dataset.tooltip = ready || blocked ? '' : t('agentInputUnavailable');
   const stop = byId('stop-agent');
   stop.hidden = (!working && !pendingStop) || !active.chat || active.pane.inMode;
@@ -2123,7 +2124,7 @@ function messageMenu(event, region, select, reply) {
   if (transcript?.selected || window.getSelection()?.toString()) return false;
   event.preventDefault();
   const actions = [];
-  if (reply) {
+  if (reply && canWrite()) {
     const quote = choice(t('replyWithQuote'), '', () => {
       closeSheet();
       reply();
@@ -2960,9 +2961,10 @@ async function loadKeys() {
       const icon = make('span', 'row-glyph');
       icon.append(glyph('key'));
       const copy = make('span', 'row-copy');
-      const grant = key.grant || { role: 'owner' };
-      const names = (grant.nodes || []).map((id) => machines.find((machine) => machine.id === id)?.name || id);
-      copy.append(make('b', '', key.label), make('small', '', [accessLabel(t, grant.role), ...names].join(' · ')));
+      const grant = { role: key.role || 'viewer', nodes: key.nodes || [] };
+      const names = grant.nodes.map((id) => machines.find((machine) => machine.id === id)?.name || id);
+      const label = key.role ? accessLabel(t, key.role) : t('accessInactive');
+      copy.append(make('b', '', key.label), make('small', '', [label, ...names].join(' · ')));
       row.append(icon, copy);
       row.append(button(t('accessEdit'), 'plain', () => sheet(t('accessRole'), accessForm({
         t, machines, grant, submitLabel: t('accessSave'), async save(next) {
@@ -2985,7 +2987,7 @@ async function loadKeys() {
 function inviteDevice(event) {
   const trigger = event.currentTarget;
   const title = t('setupAnotherDevice');
-  const form = accessForm({ t, machines, submitLabel: t('accessCreateInvite'), async save(grant) {
+  const form = accessForm({ t, machines, grant: { role: 'viewer', nodes: [] }, submitLabel: t('accessCreateInvite'), async save(grant) {
     const { url, expiresInMinutes } = await api('/api/passkeys/invitations', 'POST', { grant });
     if (!signedIn || !appSettings.isOpen || byId('settings-account').hidden) return;
     const panel = make('div', 'pane-form');
