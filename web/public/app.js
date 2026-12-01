@@ -1,6 +1,7 @@
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
+import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, directionStatusDuplicates, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
@@ -106,6 +107,8 @@ const expandedSessions = new Set();
 const expandedPinnedSessions = new Set();
 const chatState = new ChatState(() => localStorage);
 const queueTrigger = byId('chat-queue');
+const confirmationTrigger = byId('confirmations');
+let openConfirmationBoard;
 const chatQueue = mountChatQueue(queueTrigger, {
   t,
   read: (target) => api(pathWith('/api/chat-queue', target)),
@@ -2103,6 +2106,14 @@ function paintMessageSelection() {
   const canReadQueue = route === 'agents' && supportsChat() && active?.thread && active.pane?.key
     && (opened || !mobile.matches) && !selecting && machines.find(({ id }) => id === active.node)?.chatQueue;
   chatQueue.setTarget(canReadQueue ? chatTarget() : null);
+  const countConfirmations = active?.confirmationCount;
+  confirmationTrigger.hidden = route !== 'agents' || selecting || !active?.confirmationThread;
+  confirmationTrigger.disabled = disconnected || reauthRequired;
+  const confirmationLabel = t('confirmationCount', { count: countConfirmations || 0 });
+  confirmationTrigger.setAttribute('aria-label', confirmationLabel);
+  confirmationTrigger.dataset.tooltip = confirmationLabel;
+  confirmationTrigger.querySelector('span').textContent = countConfirmations || '';
+  confirmationTrigger.toggleAttribute('data-pending', countConfirmations > 0);
   byId('chat-menu').hidden = selecting || route !== 'agents' || !active?.pane;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || transcript?.key !== conversationKey() || !transcript.rows.size;
@@ -2118,6 +2129,33 @@ function paintMessageSelection() {
   byId('copy-selection').dataset.tooltip = copyLabel;
   byId('selection-count').textContent = String(count);
   paintMessageNavigation();
+}
+
+function showConfirmations() {
+  if (confirmationTrigger.hidden || confirmationTrigger.disabled) return;
+  const title = active.title;
+  const target = chatTarget();
+  const board = confirmationBoard({
+    t,
+    read({ resolved, before }) {
+      return api(pathWith('/api/confirmations', { ...target, resolved: resolved ? '1' : '0', ...(before && { before }) }));
+    },
+    async update(id, fields) {
+      const item = await api('/api/confirmations', 'POST', { ...target, id, ...fields });
+      refresh(true);
+      return item;
+    },
+    openAgent({ thread }) {
+      const machine = machines.find(({ id }) => id === target.node);
+      const agent = machine?.agents?.find((item) => item.confirmationThread === thread && !item.exited && !item.stale);
+      if (!agent) { toast(t('confirmationAgentUnavailable')); return; }
+      closeSheet();
+      if (active?.id !== agent.id) openRecord(withMachine(agent, machine));
+    },
+  });
+  openConfirmationBoard = board;
+  showSheet(t('confirmationsFor', { agent: title }), [board.panel], { trigger: confirmationTrigger, drawer: mobile.matches });
+  board.refresh();
 }
 
 const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment' };
@@ -2932,6 +2970,7 @@ byId('chat-menu').addEventListener('click', (event) => {
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
+confirmationTrigger.addEventListener('click', showConfirmations);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('previous-message').addEventListener('click', () => jumpToUserMessage('previous'));
 byId('next-message').addEventListener('click', () => jumpToUserMessage('next'));
@@ -3273,4 +3312,5 @@ setInterval(() => {
     refreshChatStatus();
     if (!disconnected && !reauthRequired) chatQueue.refresh();
   }
+  if (!disconnected && !reauthRequired && mainSheet.isOpen) openConfirmationBoard?.refresh();
 }, 3000);

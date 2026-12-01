@@ -9,6 +9,7 @@ pub mod close_target;
 pub mod command;
 pub mod compat;
 pub mod config;
+pub mod confirmations;
 pub mod daemon;
 pub mod detection;
 pub mod direction;

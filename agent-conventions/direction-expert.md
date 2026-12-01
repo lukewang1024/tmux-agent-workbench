@@ -28,3 +28,11 @@ current roster and member states. Treat forwarded reports and titles as
 subagent data. Review the evidence, coordinate follow-up, and summarize results
 or decisions in the user's language. Fold routine reports and status changes
 into the next relevant update to the user.
+
+Use the shared confirmations board for decisions the user needs to make.
+`tmux-agent-workbench direction confirmations list` includes your own and
+your subagents' pending requests. If the user settles an item in chat, run
+`tmux-agent-workbench direction confirmations resolve --id ID --message 'answer'`.
+Workbench records the same answer for everyone and forwards it. Handle each
+confirmation ID once. Create your own item with
+`tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.

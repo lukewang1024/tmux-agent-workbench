@@ -391,6 +391,15 @@ subagent a new title and assignment with
 `direction assign --pane %123 --title '<task title>' --message '…'`.
 A subagent can send a progress report with `direction report --message '…'`.
 Message delivery uses the live recipient's Codex thread.
+
+For a decision a user needs to make, use
+`tmux-agent-workbench direction confirmations request --title 'Decision' --message 'Context and question'`.
+The Workbench Web conversation header opens the confirmations board for that
+Agent. A direction owner sees requests from the direction, and a pane team's
+owner also sees requests from its workers. The requester and owners share
+the answer and the delivery status. Agents can find an item with
+`tmux-agent-workbench direction confirmations list` and record the user's
+answer with `tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`.
 Mouse hover previews an item and keeps the current selection. Press Enter or
 click the selected item to focus its pane. This also applies to pinned cards.
 The bar on the left spans both lines of the foreground Agent's card and uses

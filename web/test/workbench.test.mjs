@@ -1380,6 +1380,7 @@ test('direct subdirection creation checks the live direction and allows independ
   const launch = Promise.withResolvers();
   const ready = Promise.withResolvers();
   node.coreCommand = async (args) => {
+    if (args[0] === 'web-confirmations') return '{}';
     if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
     commands.push(args);
     if (commands.length === 2) ready.resolve();

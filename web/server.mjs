@@ -20,7 +20,7 @@ import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['action-menu.js', 'agent-list-item.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
@@ -368,6 +368,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
       })));
       return json(res, { thread, items });
     }
+    if (path === '/api/confirmations' && method === 'GET') {
+      const [agent, thread, pane, before] = ['agent', 'thread', 'pane', 'before'].map((key) => request.searchParams.get(key));
+      return json(res, await node(request.searchParams.get('node') || 'local').request('confirmations', {
+        agent, thread, pane, before, resolved: request.searchParams.get('resolved') === '1',
+      }));
+    }
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
       const image = await node(request.searchParams.get('node') || 'local').request('history-image', args);
@@ -423,6 +429,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       '/api/move-agent': 'move-agent',
       '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
+      '/api/confirmations': 'resolve-confirmation',
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);

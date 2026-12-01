@@ -29,7 +29,7 @@ const WINDOW_TITLE: &str = "Direction Expert";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
-const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Send one closing report per assignment with outcomes, verification, and any blockers using tmux-agent-workbench direction report --message '...'. Send an interim report if you need a decision, work is blocked, or the user asks for an update.";
+const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Send one closing report per assignment with outcomes, verification, and any blockers using tmux-agent-workbench direction report --message '...'. Send an interim report for other blockers or when the user asks for an update. Request human decisions with tmux-agent-workbench direction confirmations request --title '...' --message '...'. If the user settles a listed item in chat, record it with tmux-agent-workbench direction confirmations resolve --id ID --message '...'.";
 const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
 const ASSIGNED_SUBDIRECTION_PROMPT: &str =
     "Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.";
@@ -922,6 +922,91 @@ pub fn identity(paths: &Paths, server: &ServerIdentity) -> Result<Identity, Stri
     Ok(require_caller(paths, server)?.identity)
 }
 
+pub(crate) fn confirmation_participants(
+    paths: &Paths,
+    server: &ServerIdentity,
+) -> Result<Vec<crate::confirmations::Participant>, String> {
+    use crate::confirmations::Participant;
+    let snapshot = snapshot(paths, server)?;
+    let source = process::direction_caller()?.ok_or("run from a Workbench agent pane")?;
+    let caller = resolve_agent(&snapshot, &source)?;
+    let participant = |agent: &AgentSnapshot| {
+        let thread = agent
+            .hook_session_id
+            .as_deref()
+            .filter(|id| Uuid::parse_str(id).is_ok())?;
+        (agent.kind == AgentKind::Codex).then(|| Participant {
+            thread: thread.to_owned(),
+            title: if agent.label.trim().is_empty() {
+                agent.target.window_name.clone()
+            } else {
+                agent.label.clone()
+            },
+        })
+    };
+    let mut parties =
+        vec![participant(caller).ok_or("the calling agent needs a verified Codex thread")?];
+    let live = crate::task_placement::target(server, &caller.target.pane_id)?;
+    if caller.target.session_id != live.session_id || caller.target.window_id != live.window_id {
+        return Err("the calling agent moved; retry after Workbench refreshes".into());
+    }
+    let tmux_command = Tmux::new(server.clone());
+    let (_, direction) = session_info(&tmux_command, &live.session_id)?;
+    if Uuid::parse_str(&direction).is_err() {
+        return Ok(parties);
+    }
+    let roles = panes(&tmux_command, &live.session_id)?;
+    let Some(member) = roles.iter().find(|pane| {
+        !pane.dead
+            && pane.direction == direction
+            && pane.pane == live.pane_id
+            && pane.window == live.window_id
+    }) else {
+        return Ok(parties);
+    };
+    let mut experts = roles
+        .iter()
+        .filter(|pane| !pane.dead && pane.direction == direction && pane.is_expert());
+    let expert = experts.next().filter(|_| experts.next().is_none());
+    let parent = member
+        .owner(&roles)
+        .filter(|owner| *owner != live.pane_id)
+        .and_then(|owner| roles.iter().find(|pane| pane.pane == owner));
+    for owner in [parent, expert]
+        .into_iter()
+        .flatten()
+        .filter(|owner| owner.pane != live.pane_id)
+    {
+        let party = snapshot
+            .agents
+            .iter()
+            .find(|agent| {
+                !agent.exited
+                    && !agent.stale
+                    && agent.target.session_id == live.session_id
+                    && agent.kind == AgentKind::Codex
+                    && agent.target.pane_id == owner.pane
+                    && agent.target.window_id == owner.window
+            })
+            .and_then(participant)
+            .or_else(|| {
+                Uuid::parse_str(&owner.thread).ok().map(|id| Participant {
+                    thread: id.to_string(),
+                    title: crate::task_placement::target(server, &owner.pane)
+                        .map_or_else(|_| owner.pane.clone(), |target| target.window_name),
+                })
+            });
+        if let Some(party) = party.filter(|party| {
+            !parties
+                .iter()
+                .any(|existing| existing.thread == party.thread)
+        }) {
+            parties.push(party);
+        }
+    }
+    Ok(parties)
+}
+
 pub fn complete(
     paths: &Paths,
     server: &ServerIdentity,
@@ -1083,7 +1168,7 @@ fn report(pane: &str, title: &str, message: &str) -> String {
     )
 }
 
-fn queue(thread: &str, body: &str) -> Result<(), String> {
+pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
     let mut command = crate::command::new("codex");
     command.args(["queue", "--thread", thread, "--message", body]);
     let output = crate::manager_session::command_output(&mut command, Duration::from_secs(6))

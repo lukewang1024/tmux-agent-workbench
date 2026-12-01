@@ -364,7 +364,7 @@ def main():
                 for key, value in {'@agent_team': 'fixture-team', '@agent_team_role': 'worker',
                                    '@workbench_direction_parent': owner}.items():
                     tmux('set-option', '-p', '-t', worker, key, value)
-                register(worker)
+                worker_thread = register(worker)
                 assert success(actor(worker, 'identity')) == {**primary, 'pane': worker, 'role': 'subagent', 'owner': owner}
                 status = success(actor(owner, 'status', env={'TMUX_PANE': '%9999'}))
                 by_pane = {member['pane']: member for member in status['members']}
@@ -485,6 +485,53 @@ def main():
                     assert metadata.startswith(prefix)
                     assert json.loads(metadata[len(prefix):]) == {'title': expected_title}
                 assert all(not row[4].endswith('\nforbidden') for row in records)
+
+                ask = ['confirmations', 'request', '--title', 'Choose a scope', '--message', 'May I include the second host?']
+                pending = success(actor(owner, *ask))
+                uid = pending['id']
+                assert [party['thread'] for party in pending['participants']] == [child_thread, root_thread]
+                assert success(actor(owner, *ask))['id'] == uid
+                assert success(actor(expert, 'confirmations', 'list'))['items'][0]['id'] == uid
+                assert success(actor(sibling, 'confirmations', 'list'))['items'] == []
+                failure(human(*ask), 'run from a Workbench agent pane')
+                failure(actor(sibling, 'confirmations', 'resolve', '--id', uid, '--message', 'Conflicting answer'),
+                        'not found for this agent')
+                assert not any(uid in row[4] for row in queue_records()), 'request should not queue a chat turn'
+                counts = json.loads(run([core, 'web-confirmations', 'counts']).stdout)
+                assert counts[child_thread] == counts[root_thread] == 1
+                reply = ['confirmations', 'resolve', '--id', uid, '--message', 'One host only.']
+                saved = success(actor(owner, *reply, env={'WB_FIXTURE_REJECT_QUEUE': '1'}))['resolution']
+                assert saved['from']['thread'] == child_thread
+                assert [party['thread'] for party in saved['awaitingDelivery']] == [root_thread]
+                assert success(actor(expert, 'confirmations', 'list'))['items'][0]['resolution'] == saved
+                success(actor(expert, 'confirmations', 'retry', '--id', uid))
+                success(actor(owner, *reply))
+                assert success(actor(expert, 'confirmations', 'list'))['items'] == []
+                closed = success(actor(expert, 'confirmations', 'list', '--resolved'))['items'][0]
+                assert closed['id'] == uid and closed['resolution']['awaitingDelivery'] == []
+                deliveries = [row for row in queue_records() if uid in row[4]]
+                assert len(deliveries) == 1 and deliveries[0][2] == root_thread and 'One host only.' in deliveries[0][4]
+                failure(actor(expert, 'confirmations', 'resolve', '--id', uid, '--message', 'Overwrite'),
+                        'already been answered')
+                reverse = success(actor(sibling, 'confirmations', 'request',
+                                        '--title', 'Next host', '--message', 'Use staging?'))['id']
+                receipt = run([core, 'web-confirmations', 'resolve', '--thread', root_thread,
+                               '--id', reverse, '--message', 'Use staging.'])
+                assert receipt.returncode == 0, receipt.stderr
+                assert sorted(row[2] for row in queue_records() if reverse in row[4]) == sorted([root_thread, sibling_thread])
+                nested = success(actor(worker, 'confirmations', 'request',
+                                       '--title', 'Pane Team decision', '--message', 'Which branch?'))
+                assert [party['thread'] for party in nested['participants']] == [worker_thread, child_thread, root_thread]
+                votes = [subprocess.Popen(
+                    [core, 'web-confirmations', 'resolve', '--thread', thread, '--id', nested['id'],
+                     '--message', answer], env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    for thread, answer in [(root_thread, 'Main branch'), (child_thread, 'Feature branch')]]
+                for vote in votes:
+                    vote.communicate(timeout=10)
+                assert sorted(vote.returncode for vote in votes) == [0, 1]
+                assert sorted(row[2] for row in queue_records() if nested['id'] in row[4]) == sorted(
+                    [worker_thread, child_thread, root_thread])
+                print('PASS durable confirmations share one ID, deliver both directions and retry only outstanding recipients')
 
                 def detached(thread, argv, nested=None, session=None):
                     input = {'argv': argv, 'nestedEnvironment': nested or {}, 'toolEnvironment': {

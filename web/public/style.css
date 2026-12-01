@@ -211,6 +211,40 @@ button:disabled { opacity: .51; cursor: default; }
 .message-navigation { display: flex; flex: none; }
 .chat-queue-trigger { flex: none; gap: 3px; font-variant-numeric: tabular-nums; }
 .chat-queue-trigger[data-queued] { color: var(--accent); }
+.confirmation-trigger { flex: none; gap: 3px; font-variant-numeric: tabular-nums; }
+.confirmation-trigger[data-pending], .confirmation-badge, .confirmation-awaiting { color: var(--state-working); }
+.confirmation-badge { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding-inline: 3px; }
+#overlay .sheet:has(.confirmation-board) { width: min(100% - 24px, 580px); }
+.confirmation-board, .confirmation-list, .confirmation-body, .confirmation-form { display: grid; gap: 8px; }
+.confirmation-tabs { display: flex; gap: 6px; }
+.confirmation-tabs .secondary { min-height: 35px; }
+.confirmation-tabs [aria-pressed="true"] { background: var(--active); color: var(--ink); border-color: var(--focus); }
+.confirmation-item { border: 1px solid var(--line); border-radius: 8px; }
+.confirmation-item > summary {
+  display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 6px 9px;
+  cursor: pointer; list-style: none;
+}
+.confirmation-item > summary::-webkit-details-marker { display: none; }
+.confirmation-item > summary::after {
+  content: ""; flex: none; inline-size: 6px; block-size: 6px; margin-inline: 3px;
+  border-block-end: 1px solid var(--muted); border-inline-end: 1px solid var(--muted); transform: rotate(45deg);
+}
+.confirmation-item[open] > summary::after { transform: rotate(225deg); }
+.confirmation-title { flex: 1; min-width: 0; display: grid; }
+.confirmation-title > * { overflow-wrap: anywhere; }
+.confirmation-title small, .confirmation-awaiting { font-size: 11px; }
+.confirmation-title small { color: var(--muted); }
+.confirmation-body { padding: 8px 9px 10px; border-block-start: 1px solid var(--line); }
+.confirmation-body > button, .confirmation-form button { justify-self: start; min-height: 35px; }
+.confirmation-body > .plain { min-height: 28px; display: inline-flex; align-items: center; gap: 3px; padding-inline: 0; }
+.confirmation-body .glyph { width: 12px; height: 12px; }
+.confirmation-message { white-space: pre-wrap; overflow-wrap: anywhere; }
+.confirmation-answer { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }
+.confirmation-form label { display: grid; gap: 4px; font-size: 12px; }
+.confirmation-form textarea {
+  inline-size: 100%; padding: 7px; resize: vertical;
+  border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); font-size: 14px;
+}
 .preview-toggle { flex: none; }
 .preview-toggle[aria-expanded="true"] { color: var(--accent); }
 #previous-message .glyph { transform: rotate(180deg); }

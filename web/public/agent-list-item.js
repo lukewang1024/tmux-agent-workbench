@@ -69,6 +69,13 @@ export function agentListItem(item, options) {
   if (toggle && !item.sessionRecord && !item.team?.direction) container.append(toggle);
 
   const actions = make('div', 'record-actions');
+  if (item.confirmationCount > 0) {
+    const count = make('span', 'confirmation-badge', String(item.confirmationCount));
+    count.dataset.tooltip = t('confirmationCount', { count: item.confirmationCount });
+    count.setAttribute('aria-hidden', 'true');
+    actions.append(count);
+    row.append(make('span', 'sr-only', count.dataset.tooltip));
+  }
   if (pinned && !pinnedSection && !pinnedMember) {
     const pin = glyph('pin');
     pin.classList.add('pin-marker');

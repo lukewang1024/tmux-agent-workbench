@@ -128,6 +128,18 @@ when multiple tasks exist. `WORKBENCH_FEATURE` remains a legacy session selector
 Connection failures do not imply an ordinary session or authorize guessing a
 different task.
 
+## Human decisions in Workbench
+
+Create a durable confirmation when you need the user to decide an option or
+approve the next step. Use `tmux-agent-workbench direction confirmations request
+--title 'Decision' --message 'Context and question'`. The Workbench Web board
+shows the same item to you and your direction supervisors.
+
+Use `tmux-agent-workbench direction confirmations list` to find pending items.
+If the user answers in chat, record the answer with
+`tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`
+so the other participants get it. Handle each delivered confirmation ID once.
+
 ## Tools, commands, and task cleanup
 
 Task windows begin with their agent. There is no inspection layout and no

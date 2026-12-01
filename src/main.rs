@@ -82,6 +82,64 @@ enum DirectionCommand {
         #[arg(long)]
         message: String,
     },
+    /// Request a human decision or record an answer from the user.
+    Confirmations {
+        #[command(subcommand)]
+        command: ConfirmationCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfirmationCommand {
+    Request {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        message: String,
+    },
+    List {
+        #[arg(long)]
+        resolved: bool,
+        #[arg(long)]
+        before: Option<uuid::Uuid>,
+    },
+    Resolve {
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        message: String,
+    },
+    Retry {
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WebConfirmationCommand {
+    Counts,
+    List {
+        #[arg(long)]
+        thread: uuid::Uuid,
+        #[arg(long)]
+        resolved: bool,
+        #[arg(long)]
+        before: Option<uuid::Uuid>,
+    },
+    Resolve {
+        #[arg(long)]
+        thread: uuid::Uuid,
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        message: String,
+    },
+    Retry {
+        #[arg(long)]
+        thread: uuid::Uuid,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -141,6 +199,11 @@ enum Command {
         destination: String,
         #[arg(long)]
         direction: String,
+    },
+    #[command(hide = true)]
+    WebConfirmations {
+        #[command(subcommand)]
+        command: WebConfirmationCommand,
     },
     #[command(hide = true)]
     CloseTarget {
@@ -2057,6 +2120,25 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     direction::send(&paths, &server, None, &message, None)?;
                     serde_json::json!({ "queued": true })
                 }
+                DirectionCommand::Confirmations { command } => {
+                    use tmux_agent_workbench::confirmations::Board;
+                    let board = Board::new(&paths, &server);
+                    let actor = || Board::actor(&paths, &server);
+                    match command {
+                        ConfirmationCommand::Request { title, message } => {
+                            serde_json::to_value(board.request(&paths, &server, &title, &message)?)?
+                        }
+                        ConfirmationCommand::List { resolved, before } => {
+                            serde_json::to_value(board.list(&actor()?, resolved, before)?)?
+                        }
+                        ConfirmationCommand::Resolve { id, message } => {
+                            serde_json::to_value(board.resolve(&actor()?, id, &message, true)?)?
+                        }
+                        ConfirmationCommand::Retry { id } => {
+                            serde_json::to_value(board.retry(&actor()?, id)?)?
+                        }
+                    }
+                }
             };
             println!("{}", result);
         }
@@ -2090,6 +2172,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 serde_json::json!({ "pane": at.pane_id, "session": at.session_id })
             );
+        }
+        Command::WebConfirmations { command } => {
+            let server = ServerIdentity::discover()?;
+            let board = tmux_agent_workbench::confirmations::Board::new(&paths, &server);
+            let value = match command {
+                WebConfirmationCommand::Counts => serde_json::to_value(board.counts()?)?,
+                WebConfirmationCommand::List {
+                    thread,
+                    resolved,
+                    before,
+                } => serde_json::to_value(board.list(&thread.to_string(), resolved, before)?)?,
+                WebConfirmationCommand::Resolve {
+                    thread,
+                    id,
+                    message,
+                } => serde_json::to_value(board.resolve(
+                    &thread.to_string(),
+                    id,
+                    &message,
+                    false,
+                )?)?,
+                WebConfirmationCommand::Retry { thread, id } => {
+                    serde_json::to_value(board.retry(&thread.to_string(), id)?)?
+                }
+            };
+            println!("{value}");
         }
         Command::CloseTarget {
             pane,

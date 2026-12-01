@@ -115,6 +115,7 @@ export class LocalNode {
   commandLists = new Map();
   subdirectionSupport = null;
   agentMoveSupport = null;
+  confirmationRead = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -199,13 +200,26 @@ export class LocalNode {
     return task;
   }
 
+  confirmationCounts() {
+    if (this.confirmationRead?.until > Date.now()) return this.confirmationRead.task;
+    const receipt = { until: Date.now() + 850 };
+    receipt.task = this.coreCommand(['web-confirmations', 'counts']).then(JSON.parse).catch((error) => {
+      if (/unrecognized subcommand|unknown command/.test(error.stderr || '')) receipt.until = Date.now() + 30_000;
+      return null;
+    });
+    this.confirmationRead = receipt;
+    return receipt.task;
+  }
+
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
       this.supportsAgentMove(),
+      this.confirmationCounts(),
     ]);
+    const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const raw = panes.status === 'fulfilled' ? panes.value : [];
     const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
     const sidebar = data?.sidebar;
@@ -262,6 +276,7 @@ export class LocalNode {
           && { blockedReason: 'hook_review' }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
+        ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
       };
       if (movable && location && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus
           && windowAgents.get(location.window) === 1
@@ -322,6 +337,7 @@ export class LocalNode {
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
+        confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
         direction: agent?.direction,
       };
     });
@@ -615,6 +631,35 @@ export class LocalNode {
       this.queueReads.set(thread, task);
     }
     return { thread, items: await task };
+  }
+
+  async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry }, update) {
+    if (!hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
+        || (update && (!hasThread(id) || (retry !== true && (typeof message !== 'string' || !message.trim()
+          || Buffer.byteLength(message.trim()) > 6000 || message.includes('\0')))))) {
+      throw new Failure(400, 'Invalid confirmation request.');
+    }
+    const entry = await this.chatAgent(agent, thread, pane);
+    if (!hasThread(entry.confirmationThread)) throw new Failure(409, 'Confirmations are unavailable for this Agent.');
+    const action = update ? retry === true ? 'retry' : 'resolve' : 'list';
+    const args = ['web-confirmations', action, '--thread', entry.confirmationThread];
+    if (update) {
+      args.push('--id', id);
+      if (action === 'resolve') args.push('--message=' + message.trim());
+    } else {
+      if (resolved) args.push('--resolved');
+      if (before) args.push('--before', before);
+    }
+    try {
+      return JSON.parse(await this.coreCommand(args));
+    } catch (error) {
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (reason === 'this confirmation has already been answered') throw new Failure(409, 'This confirmation has already been answered.');
+      if (reason === 'confirmation was not found for this agent') throw new Failure(404, 'This confirmation is unavailable.');
+      throw new Failure(502, 'Could not read or update confirmations.');
+    } finally {
+      if (update) this.confirmationRead = null;
+    }
   }
 
   async sendPrompt(agentId, thread, text, paneKey, requestId, settings, encodedImages) {
@@ -1152,6 +1197,8 @@ export class LocalNode {
       case 'move-agent': return this.moveAgent(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
+      case 'confirmations': return this.confirmations(args, false);
+      case 'resolve-confirmation': return this.confirmations(args, true);
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);
       case 'file-preview': return this.previewFile(args);
