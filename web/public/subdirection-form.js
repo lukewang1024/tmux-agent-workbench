@@ -1,7 +1,8 @@
 import { executorAction } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { catalogConfirmationMs } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
 
-export function subdirectionForm({ t, target, create, open }) {
+export function subdirectionForm({ t, target, create, isOpen, refresh, resolve, open }) {
   const form = make('form', 'workspace-form');
   const name = make('input');
   name.name = 'subdirection-name';
@@ -46,23 +47,57 @@ export function subdirectionForm({ t, target, create, open }) {
       submit.textContent = executorAction(t);
       return;
     }
-    const notice = make('p', 'sheet-note', result.hookReview
-      ? t('agentHookReview') : t('subdirectionCreated', { name: name.value.trim() }));
+    if (!isOpen()) return;
+    const notice = make('p', 'sheet-note');
     notice.setAttribute('role', 'status');
-    form.replaceChildren(notice, error);
-    if (!result.pane) return;
-    const action = make('button', 'primary', t(result.hookReview ? 'respondInTerminal' : 'openAgentNotice'));
+    form.replaceChildren(notice);
+    if (!result.pane?.key && !result.paneId) {
+      notice.textContent = t('subdirectionReceiptMissing');
+      return;
+    }
+    const action = make('button', 'primary');
     action.type = 'button';
-    action.addEventListener('click', async () => {
-      if (action.disabled) return;
+    let ready = false;
+
+    function offerAction(label) {
+      action.textContent = t(label);
+      action.disabled = false;
+      if (document.activeElement === document.body) action.focus({ preventScroll: true });
+    }
+
+    async function waitForExecutor() {
+      ready = false;
       action.disabled = true;
-      error.hidden = true;
-      try { await open(result.pane); }
-      catch (failure) { error.textContent = failure.message; error.hidden = false; }
-      finally { action.disabled = false; }
+      action.textContent = t('openAgentNotice');
+      notice.textContent = t('subdirectionStarting', { name: name.value.trim() });
+      const deadline = performance.now() + catalogConfirmationMs;
+      refresh();
+      while (isOpen()) {
+        const target = resolve(result);
+        if (target) {
+          const hookReview = target.member.agent.blockedReason === 'hook_review';
+          notice.textContent = hookReview ? t('agentHookReview') : t('subdirectionReady', { name: name.value.trim() });
+          offerAction(hookReview ? 'respondInTerminal' : 'openAgentNotice');
+          ready = true;
+          return;
+        }
+        if (performance.now() >= deadline) {
+          notice.textContent = t('subdirectionStillStarting');
+          offerAction('subdirectionCheckAgain');
+          return;
+        }
+        await new Promise((done) => setTimeout(done, 250));
+      }
+    }
+
+    action.addEventListener('click', () => {
+      if (action.disabled) return;
+      const target = ready && resolve(result);
+      if (target) open(target);
+      else waitForExecutor();
     });
     form.append(action);
-    if (form.getClientRects().length) action.focus({ preventScroll: true });
+    waitForExecutor();
   });
   return form;
 }

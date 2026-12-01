@@ -1457,12 +1457,17 @@ test('direct subdirection creation checks the live direction and allows independ
     launch.resolve();
     const creations = await pending;
     assert.notEqual(creations[0].pane.pane, creations[1].pane.pane);
-    for (const { pane } of creations) {
+    for (const { pane, paneId } of creations) {
+      assert.equal(paneId, pane.pane);
       assert.equal(pane.session, session);
       assert.equal(pane.direction, direction);
       assert.equal(pane.directionSubowner, true);
     }
     assert.equal(tmux('list-windows', '-t', session).split('\n').length, 3);
+    node.panes = async () => [];
+    const pendingPane = await create({ name: 'Still starting' });
+    const paneId = tmux('display-message', '-p', '-t', session + ':Still starting', '#{pane_id}');
+    assert.deepEqual(pendingPane, { pane: null, paneId });
   } finally {
     launch.resolve();
     node.close();

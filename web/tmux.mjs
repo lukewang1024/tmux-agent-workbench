@@ -551,7 +551,7 @@ export class LocalNode {
       const panes = await this.panes().catch(() => []);
       const pane = panes.find((item) => item.pane === result.pane && item.session === session
         && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
-      return { pane: pane || null };
+      return { pane: pane || null, paneId: result.pane };
     } finally {
       this.recentSnapshot = null;
     }

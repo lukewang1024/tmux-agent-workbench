@@ -1367,24 +1367,26 @@ function showSubdirectionForm(target, trigger) {
   };
   const initial = location();
   if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
-  const memberFor = (machine, pane) => pane && directionConversations(machine, target.session, target.direction)
-    ?.members.find((item) => item.role === 'subowner' && item.pane.key === pane.key);
   const form = subdirectionForm({
     t, target: { direction: initial.session.title, machine: initial.machine.name },
-    async create(fields) {
+    create(fields) {
       if (!location()) throw new Error(t('directionChatUnavailable'));
-      const created = await api('/api/subdirections', 'POST', { ...target, ...fields });
-      await refresh(true);
-      const member = memberFor(location()?.machine, created.pane);
-      return { ...created, hookReview: member?.agent?.blockedReason === 'hook_review' };
+      return api('/api/subdirections', 'POST', { ...target, ...fields });
     },
-    async open(pane) {
-      await refresh(true);
-      const machine = machines.find(({ id }) => id === target.node);
-      const created = memberFor(machine, pane);
-      if (!created) throw new Error(t('directionChatUnavailable'));
+    isOpen: () => mainSheet.isOpen && form.isConnected,
+    refresh: () => refresh(),
+    resolve({ pane, paneId }) {
+      const machine = location()?.machine;
+      const member = directionConversations(machine, target.session, target.direction)?.members.find((item) =>
+        item.kind === DirectionMemberKind.SubdirectionOwner
+        && (pane?.key ? item.pane.key === pane.key : item.pane.pane === paneId));
+      if (member?.agent && (member.chat || member.agent.state === 'blocked' || member.agent.kind !== 'codex')) {
+        return { machine, member };
+      }
+    },
+    open({ machine, member }) {
       closeSheet();
-      openDirectionMember(machine, created);
+      openDirectionMember(machine, member);
     },
   });
   anchoredSheet(trigger, executorAction(t), form);
