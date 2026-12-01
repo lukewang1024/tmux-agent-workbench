@@ -5,7 +5,8 @@ import {
   verifyRegistrationResponse,
 } from '@simplewebauthn/server';
 import { timingSafeEqual } from 'node:crypto';
-import { Failure, hash, secret } from './state.mjs';
+import { ownerGrant } from './access-policy.mjs';
+import { Failure, hash, isSecret, secret } from './state.mjs';
 
 const CHALLENGE_AGE = 2 * 60_000;
 const SESSION_IDLE = 30 * 60_000;
@@ -22,15 +23,18 @@ export class Auth {
     this.rpID = origin.hostname.startsWith('[') ? 'localhost' : origin.hostname;
     this.secure = origin.protocol === 'https:';
     this.cookie = this.secure ? '__Host-workbench' : 'workbench-local';
-    const credentials = new Set(store.keys().map(({ id }) => id));
+    const credentials = new Map(store.keys().map((credential) => [credential.id, credential]));
     const records = store.sessions(this.origin);
     const now = Date.now();
     if (Array.isArray(records)) {
       for (const entry of records) {
         if (!Array.isArray(entry)) continue;
         const [key, session] = entry;
-        if (typeof key === 'string' && /^[0-9a-f]{64}$/.test(key) && credentials.has(session?.credentialId)
-            && session.until > now && session.idle > now) this.sessions.set(key, session);
+        const credential = credentials.get(session?.credentialId);
+        if (typeof key === 'string' && /^[0-9a-f]{64}$/.test(key) && credential
+            && this.#activeSession(session, now) && session.binding === credential.sessionBinding) {
+          this.sessions.set(key, session);
+        }
       }
     }
   }
@@ -79,8 +83,31 @@ export class Auth {
   }
 
   valid(key) {
+    return Boolean(this.authorization(key));
+  }
+
+  #activeSession(session, now) {
+    return session && Number.isSafeInteger(session.until) && Number.isSafeInteger(session.idle)
+      && session.until > now && session.idle > now;
+  }
+
+  authorization(key) {
+    return this.#authorization(key);
+  }
+
+  #authorization(key, keys) {
     const session = this.sessions.get(key);
-    return Boolean(session && session.until > Date.now() && session.idle > Date.now());
+    if (!this.#activeSession(session, Date.now())) return null;
+    const credential = (keys ?? this.store.keys()).find(({ id }) => id === session.credentialId);
+    if (!credential || session.binding !== credential.sessionBinding) return null;
+    const authorization = this.store.credentialAuthorization(credential);
+    return authorization ? { credentialId: credential.id, ...authorization } : null;
+  }
+
+  #requireOwner(key, keys) {
+    const authorization = this.#authorization(key, keys);
+    if (!authorization) throw new Failure(401, 'Sign in again.');
+    if (authorization.role !== 'owner') throw new Failure(403, 'A Workbench owner must manage passkeys.');
   }
 
   cookieHeader(value, expires = false) {
@@ -89,9 +116,14 @@ export class Auth {
   }
 
   issueSession(credentialId) {
+    const credential = this.store.keys().find(({ id }) => id === credentialId);
+    if (!this.store.credentialAuthorization(credential)) throw new Failure(403, 'Passkey verification failed.');
     const token = secret();
     const now = Date.now();
-    this.sessions.set(hash(token), { credentialId, idle: now + SESSION_IDLE, until: now + SESSION_AGE });
+    this.sessions.set(hash(token), {
+      credentialId, binding: credential.sessionBinding,
+      idle: now + SESSION_IDLE, until: now + SESSION_AGE,
+    });
     this.persistSessions();
     return this.cookieHeader(token);
   }
@@ -120,19 +152,26 @@ export class Auth {
 
   async registrationOptions(request, { invite, label }) {
     const session = this.session(request);
-    if (!session) this.store.invitation(invite, 'passkey');
-    const excludeCredentials = this.store.keys().map(({ id, transports }) => ({ id, transports }));
+    if (session) this.#requireOwner(session);
+    const invitation = invite ?? null;
+    if (!session || invitation !== null) this.store.invitation(invitation, 'passkey');
+    const excludeCredentials = invitation === null
+      ? this.store.keys().map(({ id, transports }) => ({ id, transports }))
+      : [];
+    // Invited devices receive a separate WebAuthn user handle since they cannot list existing credentials.
+    const account = invitation === null ? 'workbench-owner' : 'invite:' + invitation;
     const options = await generateRegistrationOptions({
       rpName: 'Workbench Web',
       rpID: this.rpID,
-      userName: 'workbench-owner',
-      userID: Buffer.from(hash(this.rpID + ':workbench-owner'), 'hex'),
+      userName: invitation === null ? 'workbench-owner' : 'workbench',
+      userID: Buffer.from(hash(this.rpID + ':' + account), 'hex'),
       attestationType: 'none',
       authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
       excludeCredentials,
     });
+    if (session) this.#requireOwner(session);
     return this.challenge('register', options, {
-      invite: session ? null : invite,
+      invite: invitation,
       session,
       label: typeof label === 'string' && label.trim() ? label.trim().slice(0, 64) : 'Passkey',
     });
@@ -140,7 +179,9 @@ export class Auth {
 
   async register(request, { ticket, response }) {
     const pending = this.take(ticket, 'register');
-    if (pending.session && pending.session !== this.session(request)) throw new Failure(401, 'Sign in again.');
+    const session = this.session(request);
+    if (session) this.#requireOwner(session);
+    if (pending.session !== session) throw new Failure(401, 'Sign in again.');
     let verification;
     try {
       verification = await verifyRegistrationResponse({
@@ -156,12 +197,14 @@ export class Auth {
     if (!verification.verified) throw new Failure(403, 'Passkey registration failed.');
     const { credential } = verification.registrationInfo;
     const keys = this.store.keys();
+    // Verification yields to other requests, so check the current owner before writing.
+    if (pending.session) this.#requireOwner(pending.session, keys);
     if (keys.some(({ id }) => id === credential.id)) throw new Failure(409, 'This passkey is already registered.');
-    if (pending.invite) this.store.invitation(pending.invite, 'passkey', true);
-    else if (!this.valid(pending.session)) throw new Failure(401, 'Sign in again.');
+    const grant = pending.invite === null ? ownerGrant : this.store.invitation(pending.invite, 'passkey', true).grant;
     keys.push({
       id: credential.id, publicKey: Buffer.from(credential.publicKey).toString('base64url'),
       counter: credential.counter, transports: credential.transports,
+      grant, authorizationVersion: secret(), sessionBinding: secret(),
       label: pending.label, created: Date.now(),
     });
     this.store.writeKeys(keys);
@@ -177,7 +220,7 @@ export class Auth {
   async login({ ticket, response }) {
     const pending = this.take(ticket, 'login');
     const stored = this.store.keys().find((key) => key.id === response?.id);
-    if (!stored) throw new Failure(403, 'Passkey verification failed.');
+    if (!this.store.credentialAuthorization(stored)) throw new Failure(403, 'Passkey verification failed.');
     let verification;
     try {
       verification = await verifyAuthenticationResponse({
@@ -193,7 +236,9 @@ export class Auth {
     }
     const keys = this.store.keys();
     const current = keys.find((key) => key.id === stored.id);
-    if (!verification.verified || !current || current.counter !== stored.counter) {
+    if (!verification.verified || !this.store.credentialAuthorization(current)
+        || current.counter !== stored.counter || current.publicKey !== stored.publicKey
+        || current.sessionBinding !== stored.sessionBinding) {
       throw new Failure(403, 'Passkey verification failed.');
     }
     current.counter = verification.authenticationInfo.newCounter;
@@ -201,15 +246,50 @@ export class Auth {
     return this.issueSession(current.id);
   }
 
-  passkeys() {
-    return this.store.keys().map(({ id, label, created }) => ({ id, label, created }));
+  #passkeyDetails(credential) {
+    const { id, label, created } = credential;
+    const authorization = this.store.credentialAuthorization(credential);
+    return { id, label, created, ...(authorization ?? { role: null, nodes: [], version: null }) };
   }
 
-  revoke(id) {
+  passkeys(key) {
     const keys = this.store.keys();
-    const kept = keys.filter((key) => key.id !== id);
-    if (!kept.length) throw new Failure(409, 'Add a backup passkey before removing the last one.');
-    if (kept.length === keys.length) throw new Failure(404, 'Passkey not found.');
+    this.#requireOwner(key, keys);
+    return keys.map((credential) => this.#passkeyDetails(credential));
+  }
+
+  issuePasskeyInvitation(key, grant) {
+    this.#requireOwner(key);
+    return this.store.issuePasskeyLink(this.origin, grant);
+  }
+
+  #requireAnotherOwner(keys, target) {
+    if (this.store.credentialAuthorization(target)?.role === 'owner'
+        && !keys.some((credential) => credential.id !== target.id && this.store.credentialAuthorization(credential)?.role === 'owner')) {
+      throw new Failure(409, 'Keep at least one owner passkey.');
+    }
+  }
+
+  updateGrant(key, id, grant) {
+    const keys = this.store.keys();
+    this.#requireOwner(key, keys);
+    const target = keys.find((credential) => credential.id === id);
+    if (!target) throw new Failure(404, 'Passkey not found.');
+    const normalized = this.store.validateGrant(grant);
+    if (normalized.role !== 'owner') this.#requireAnotherOwner(keys, target);
+    target.grant = normalized;
+    target.authorizationVersion = secret();
+    this.store.writeKeys(keys);
+    return this.#passkeyDetails(target);
+  }
+
+  revoke(key, id) {
+    const keys = this.store.keys();
+    this.#requireOwner(key, keys);
+    const target = keys.find((credential) => credential.id === id);
+    if (!target) throw new Failure(404, 'Passkey not found.');
+    this.#requireAnotherOwner(keys, target);
+    const kept = keys.filter((credential) => credential.id !== id);
     this.store.writeKeys(kept);
     const before = this.sessions.size;
     for (const [key, session] of this.sessions) if (session.credentialId === id) this.sessions.delete(key);
@@ -218,6 +298,6 @@ export class Auth {
 }
 
 export function sameSecret(digest, token) {
-  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return false;
+  if (!isSecret(token)) return false;
   return timingSafeEqual(Buffer.from(digest, 'hex'), Buffer.from(hash(token), 'hex'));
 }

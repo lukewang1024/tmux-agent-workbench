@@ -2,12 +2,14 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { normalizeGrant, ownerGrant, storedGrant } from './access-policy.mjs';
 
 export const stateHome = process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state');
 export const workbenchState = join(stateHome, 'tmux-agent-workbench');
 export const defaultState = join(workbenchState, 'web');
 export const secret = () => randomBytes(32).toString('base64url');
 export const hash = (value) => createHash('sha256').update(value).digest('hex');
+export const isSecret = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 
 const invitationLifetimeMinutes = 10;
 
@@ -82,7 +84,38 @@ export class Store {
     }
   }
 
-  issue(kind, node = null) {
+  isPaired = (name) => {
+    try {
+      const record = this.enrolled(name);
+      return record?.id === name && typeof record.digest === 'string' && /^[0-9a-f]{64}$/.test(record.digest);
+    } catch (error) {
+      if (error instanceof Failure || error instanceof SyntaxError) return false;
+      throw error;
+    }
+  };
+
+  validateGrant(grant) {
+    const normalized = normalizeGrant(grant, this.isPaired);
+    if (!normalized) throw new Failure(400, 'Invalid passkey role or node access.');
+    return normalized;
+  }
+
+  credentialAuthorization(credential) {
+    if (!credential) return null;
+    const hasGrant = Object.hasOwn(credential, 'grant');
+    const hasVersion = Object.hasOwn(credential, 'authorizationVersion');
+    const hasBinding = Object.hasOwn(credential, 'sessionBinding');
+    if (hasBinding && (!hasVersion || !isSecret(credential.sessionBinding))) return null;
+    if (!hasGrant && hasVersion) return null;
+    if (hasVersion && !isSecret(credential.authorizationVersion)) return null;
+    const grant = hasGrant ? storedGrant(credential.grant, this.isPaired) : ownerGrant;
+    return grant ? { ...grant, version: hasVersion ? credential.authorizationVersion : 'legacy' } : null;
+  }
+
+  issue(kind, value) {
+    const details = kind === 'passkey'
+      ? { node: null, grant: this.validateGrant(value === undefined ? ownerGrant : value) }
+      : { node: value ?? null };
     const token = secret();
     // Keep a bounded inventory when an operator repeatedly regenerates invitations.
     for (const file of readdirSync(this.invites)) {
@@ -90,24 +123,26 @@ export class Store {
       const path = join(this.invites, file);
       if ((readJson(path)?.expires ?? 0) < Date.now()) remove(path);
     }
-    writeJson(join(this.invites, hash(token) + '.json'), { kind, node, expires: Date.now() + invitationLifetimeMinutes * 60_000 });
+    writeJson(join(this.invites, hash(token) + '.json'), { kind, ...details, expires: Date.now() + invitationLifetimeMinutes * 60_000 });
     return token;
   }
 
-  issuePasskeyLink(origin) {
-    return { url: origin + '/#invite=' + this.issue('passkey'), expiresInMinutes: invitationLifetimeMinutes };
+  issuePasskeyLink(origin, grant) {
+    return { url: origin + '/#invite=' + this.issue('passkey', grant), expiresInMinutes: invitationLifetimeMinutes };
   }
 
   invitation(token, kind, consume = false) {
-    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    if (!isSecret(token)) {
       throw new Failure(403, 'Invitation is invalid or expired.');
     }
     const path = join(this.invites, hash(token) + '.json');
     const invite = readJson(path);
-    if (invite?.kind !== kind || invite.expires <= Date.now() || (consume && !remove(path))) {
+    const grant = kind === 'passkey' && storedGrant(invite?.grant, this.isPaired);
+    if (invite?.kind !== kind || !Number.isSafeInteger(invite.expires) || invite.expires <= Date.now()
+        || (kind === 'passkey' && !grant) || (consume && !remove(path))) {
       throw new Failure(403, 'Invitation is invalid or expired.');
     }
-    return invite;
+    return kind === 'passkey' ? { ...invite, grant } : invite;
   }
 
   enrolled(name) {
