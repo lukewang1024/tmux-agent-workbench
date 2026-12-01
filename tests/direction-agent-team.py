@@ -9,6 +9,7 @@ import pty
 import select
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -226,6 +227,50 @@ def main():
                 os.close(slave)
                 os.close(master)
 
+        def make_owner(name):
+            owner = success(result(run([core, 'direction', 'create', '--name', name])))['pane']
+            thread = register(owner)
+            session, window = location(owner).split(':')
+            wait(lambda: tmux('show-options', '-pqv', '-t', owner,
+                              '@workbench_direction_thread') == thread, 'direction thread was not retained')
+            return owner, session, window, thread
+
+        def pane_dead(pane):
+            return tmux('display-message', '-pt', pane, '#{pane_dead}') == '1'
+
+        def close_from_menu(pane, session, scope):
+            with attached_client(session, 28):
+                client = wait(lambda: tmux('list-clients', '-t', session, '-F', '#{client_name}'),
+                              'native close fixture did not attach')
+                args = [core, 'status-menu', 'menu', '--pane', pane, '--client', client,
+                        '--view', 'kill-' + scope, '--json']
+                menu = success(result(run(args)))
+                button = next(item for item in menu['items'] if item['id'] == 'confirm-kill')
+                command = shlex.split(button['command'])
+                assert command[:2] == ['run-shell', '-b'], command
+                call = run(shlex.split(command[2]))
+                assert call.returncode == 0, call.stderr
+
+        def close_from_core(pane):
+            tty = tmux('display-message', '-pt', pane, '#{pane_tty}')
+            with open(tty, 'wb') as stream:
+                stream.write('\x1b]2;codex | Ready | Direction Expert\x07\n› Ask Codex to do anything\n'.encode())
+            key = tmux('display-message', '-pt', pane, '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}')
+            snapshot = success(result(run([core, 'snapshot', '--observe', '--json'])))
+            agent = next(row for row in snapshot['agents'] if row['target']['pane_id'] == pane)
+            call = run([core, 'close-target', '--observe', '--pane', pane, '--key',
+                        key.replace('%', ''), '--agent', agent['instance_id']])
+            assert call.returncode == 0, call.stderr
+
+        def also_remain_closed(pane, initial_pid):
+            wait(lambda: pane_dead(pane) or ready(pane)['pid'] != initial_pid,
+                 'explicit close did not terminate the owner')
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                assert ready(pane)['pid'] == initial_pid and pane_dead(pane), (
+                    'explicitly closed owner resumed', ready(pane))
+                time.sleep(.08)
+
         def create_from_status_plus(session, name, *, managed, task=None):
             with attached_client(session, 30) as master:
                 screen = bytearray()
@@ -307,6 +352,58 @@ def main():
                 argv = ready(legacy)['argv']
                 assert 'resume' in argv and legacy_thread in argv, argv
                 tmux('kill-session', '-t', 'legacy-exit')
+
+                with attached_client('unmanaged', 28):
+                    crashed, crashed_session, _, crashed_thread = make_owner('unexpected-exit')
+                    old_pid = ready(crashed)['pid']
+                    os.kill(old_pid, signal.SIGKILL)
+                    new = wait(lambda: (entry := ready(crashed))['pid'] != old_pid and entry,
+                               'unexpected exit did not resume the retained owner',
+                               diagnostic=lambda: (
+                                   ready(crashed), tmux('display-message', '-pt', crashed,
+                                        '#{pane_dead}|#{pane_dead_signal}|#{pane_pid}|#{remain-on-exit}'),
+                                   sum('respawn-pane' in row and crashed in row
+                                       for row in tmux('show-messages').splitlines())))
+                    assert 'resume' in new['argv'] and crashed_thread in new['argv'], new
+                    assert location(crashed).split(':')[0] == crashed_session
+                    tmux('kill-session', '-t', crashed_session)
+
+                    browser, browser_session, _, browser_thread = make_owner('explicit-core-close')
+                    old_pid = ready(browser)['pid']
+                    close_from_core(browser)
+                    also_remain_closed(browser, old_pid)
+                    explicit = success(result(run([core, 'direction', 'ensure', '--session', browser_session])))
+                    assert explicit['pane'] == browser, explicit
+                    new = wait(lambda: (entry := ready(browser))['pid'] != old_pid and entry,
+                               'explicit ensure did not resume the closed owner')
+                    assert 'resume' in new['argv'] and browser_thread in new['argv'], new
+                    resumed_pid = new['pid']
+                    os.kill(resumed_pid, signal.SIGKILL)
+                    new = wait(lambda: (entry := ready(browser))['pid'] != resumed_pid and entry,
+                               'unexpected exit after manual resume did not recover')
+                    assert 'resume' in new['argv'] and browser_thread in new['argv'], new
+                    tmux('kill-session', '-t', browser_session)
+
+                    native, native_session, _, _ = make_owner('explicit-menu-close')
+                    old_pid = ready(native)['pid']
+                    close_from_menu(native, native_session, 'agent')
+                    also_remain_closed(native, old_pid)
+                    tmux('kill-session', '-t', native_session)
+
+                    owner, session, owner_window, _ = make_owner('explicit-window-close')
+                    other = tmux('new-window', '-dt', session, '-PF', '#{window_id}', 'sleep 90')
+                    close_from_menu(owner, session, 'window')
+                    assert owner_window != other
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        assert tmux('list-windows', '-t', session, '-F', '#{window_id}') == other
+                        time.sleep(.08)
+                    tmux('kill-session', '-t', session)
+                    print('PASS explicit direction Agent and window closes stay closed; crashes and manual resume still work')
+
+                if '--recovery-only' in sys.argv[2:]:
+                    return
+
                 tmux('set-option', '-g', '@sidebar_auto_create', 'off')
                 tmux('set-option', '-g', '@workbench-disable-git', 'on')
                 tmux('run-shell', shlex.join(['bash', str(plugin)]))

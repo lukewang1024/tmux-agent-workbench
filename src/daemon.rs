@@ -114,14 +114,20 @@ fn start_sidebar_worker(
     let paths = paths.clone();
     let server = server.clone();
     let (direction_sender, direction_receiver) =
-        mpsc::sync_channel::<(Snapshot, Vec<crate::direction::PaneRole>)>(1);
+        mpsc::sync_channel::<(Snapshot, Vec<crate::direction::PaneRole>, HashSet<String>)>(1);
     let direction_paths = paths.clone();
     let direction_server = server.clone();
     thread::spawn(move || {
         let mut maintenance = crate::direction::Maintenance::default();
         let mut kanban = crate::kanban::ExecutionChecks::default();
-        while let Ok((snapshot, roles)) = direction_receiver.recv() {
-            maintenance.update(&direction_paths, &direction_server, &snapshot, &roles);
+        while let Ok((snapshot, roles, closed)) = direction_receiver.recv() {
+            maintenance.update(
+                &direction_paths,
+                &direction_server,
+                &snapshot,
+                &roles,
+                &closed,
+            );
             if let Err(error) = kanban.update(&direction_paths, &snapshot, &roles) {
                 eprintln!("tmux-agent-workbench: Kanban execution status: {error}");
             }
@@ -139,8 +145,11 @@ fn start_sidebar_worker(
                 &surface,
             );
             if !surface.directions.is_empty() {
-                let _ = direction_sender
-                    .try_send((request.snapshot.clone(), surface.directions.clone()));
+                let _ = direction_sender.try_send((
+                    request.snapshot.clone(),
+                    surface.directions.clone(),
+                    surface.closed_directions.clone(),
+                ));
             }
             if surface.sidebar.is_some() && request.sampled_at.elapsed() < Duration::from_secs(3) {
                 *output.value.write().expect("sidebar cache poisoned") =

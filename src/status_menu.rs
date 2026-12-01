@@ -2884,6 +2884,44 @@ fn start_agent(
     Ok(detached.then_some(pane))
 }
 
+fn close_menu_target(target: &KillTarget, context: &Context) -> Result<()> {
+    if matches!(target, KillTarget::Session) {
+        tmux(&["kill-session", "-t", &context.session])?;
+        return Ok(());
+    }
+    let paths = Paths::discover()?;
+    let server = crate::server::ServerIdentity::discover()?;
+    let pane_or_window = if matches!(target, KillTarget::Window) {
+        &context.window
+    } else {
+        &context.pane
+    };
+    crate::direction::with_user_close(&paths, &server, pane_or_window, || {
+        match target {
+            KillTarget::Agent => {
+                // Recheck the process after recording the intent, which may
+                // have waited for the direction maintenance lock.
+                let agent = context.agent.as_ref().ok_or("Agent is no longer running")?;
+                if !crate::process::accepts_terminal_input(agent) {
+                    return Err("Agent is no longer running".into());
+                }
+                let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
+                if pid <= 0 || unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            KillTarget::Window => {
+                tmux(&["kill-window", "-t", &context.window])?;
+            }
+            KillTarget::Pane => {
+                tmux(&["kill-pane", "-t", &context.pane])?;
+            }
+            KillTarget::Session => unreachable!(),
+        }
+        Ok(())
+    })
+}
+
 fn execute_action(
     action: &Action,
     context: &Context,
@@ -2892,28 +2930,7 @@ fn execute_action(
     kind: StatusMenuKind,
 ) -> Result<()> {
     match &action.command {
-        ActionCommand::Kill(target) => {
-            match target {
-                KillTarget::Agent => {
-                    // Context and its process fingerprint have just been read
-                    // and compared with the confirmation's identity guard.
-                    let agent = context.agent.as_ref().ok_or("Agent is no longer running")?;
-                    let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
-                    if pid <= 0 || unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                }
-                KillTarget::Window => {
-                    tmux(&["kill-window", "-t", &context.window])?;
-                }
-                KillTarget::Pane => {
-                    tmux(&["kill-pane", "-t", &context.pane])?;
-                }
-                KillTarget::Session => {
-                    tmux(&["kill-session", "-t", &context.session])?;
-                }
-            }
-        }
+        ActionCommand::Kill(target) => close_menu_target(target, context)?,
         ActionCommand::Tmux(args) => {
             if args[0] == "select-layout" {
                 // Use the same sidebar-preserving path as prefix Alt+4.
