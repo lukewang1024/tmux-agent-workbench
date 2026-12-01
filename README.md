@@ -51,6 +51,42 @@ The repo has two layers:
 Both layers live in one repo and load from a single `@tpm_plugins` entry —
 see [Install](#install).
 
+## tmux Sidebar and Workbench PWA
+
+The native Sidebar and its status-bar menus control one tmux server on the
+host where that server runs. You can attach to that host over SSH. The PWA
+shows the gateway's local server and any explicitly paired machines in one
+place. It routes Agent, session and terminal actions to the selected machine.
+Remote actions depend on the connector and core versions installed there.
+See [Workbench Web setup](docs/workbench-web.md) for pairing and access.
+
+The table compares the built-in controls. The terminal in either interface
+can also run the [Workbench CLI](#commands) on its host.
+
+| Capability | tmux Sidebar and menus | Workbench PWA | Parity |
+|---|---|---|---|
+| Agent status and attention | State colors, grouping, filters, priority sorting and next-unseen jump | Same live state and colors, grouping, filters, priority sorting and completion links | Shared status. A next-unseen jump would be useful in the PWA. |
+| Directions and Executors | Create a direction or add an Executor. Expand a direction and focus a member, including from Pinned. | Same creation and list navigation. The conversation header also switches between the Owner and Executors. | Shared core actions. An equivalent member switcher could be added to the tmux Agent menu. |
+| Pins and manual order | Pin Agents and sessions. Read the shared manual Agent order. Inbox and Retrospective lead Agents only. | Same pins and fixed positions. Drag or use the keyboard to reorder ordinary pinned Agents. | Shared Agent order per server. Direct reorder controls are missing in tmux; both interfaces use the new order after refresh. |
+| Session and pane navigation | Search and switch to a session, window or pane. | Expand a session to browse windows and open a pane. | Same targets with different navigation. |
+| Find an Agent or session | Searchable Agent and session switchers in the current server. | Workspace search across the selected machines. | Shared lookup within one server. Multi-host search requires a gateway or another aggregator. |
+| Launch and close | Launch Agents with local profile choices, create panes and windows, and close targets through the menus. | Launch using the target machine's saved settings, open a new terminal and close eligible Agents. | Common actions exist. Web launch settings and management of non-Agent panes, windows and sessions have fewer controls. |
+| Move an Agent | Native tmux and Workbench CLI operations are available. The Sidebar item menu has no equivalent direction picker. | Drag or choose **Move Agent** for eligible windows on the same machine. | A Sidebar move action can use the same Workbench rules. Moving a live pane to another machine would require runtime migration. |
+| Terminal and approval prompts | Focus the native pane and interact with its CLI. | Open the Agent's pane in a terminal overlay and enter input; blocked chats link to it. | Both reach the approval prompt. Native attach, key maps, client geometry and pane layouts stay with tmux. Browser terminals have a separate input lease; split panes retain their tmux dimensions. |
+| Conversation and message actions | Use the Agent's native CLI. There is no Sidebar transcript or composer. | Codex history, attachment and quote replies, queued messages, assignment and report links, Stop, and supported model, speed and permission controls. | Both let you continue the live conversation. Queue inspection and message actions are candidates for tmux popups. Structured history and controls require support from the Agent CLI. |
+| Workspace and task setup | Create a repository-backed task with isolated worktrees; open task-scoped Git and editor tools. | Create tmux sessions and launch Agents; open terminals and workspace previews. | A Web task/worktree setup flow could wrap the existing CLI. |
+| Workspace links and previews | Open paths with the editor or Git tools, or extract and open links from the terminal. | Inline file, Markdown, image, diagram and supported web previews. | Both can reach the artifact. Rendered previews depend on the browser; tmux can hand off to a suitable viewer. |
+| Task Kanban | Status-bar popup with lanes and task details. CLI commands handle assignment and updates. | Board with lanes, card details, latest updates and links to cards and assignees. | Same persisted board on the gateway host. Assignee jumps can be added to the tmux popup. Both use the CLI to change cards; the PWA does not aggregate paired machines' boards. |
+| Confirmations | Read requests and record decisions through `direction confirmations` in the terminal. | Browse and answer from the conversation header on supported machines. | Shared persisted requests and answers. A tmux confirmation panel is missing. |
+| Completion notifications | Daemon delivers native desktop, overlay or sound alerts where configured; click-to-focus depends on the client. | Completion banners and a notification center when the PWA is connected. | Both surface Done. System alerts depend on the desktop adapter or browser support and per-device authorization. |
+| Multiple machines and device access | One server per attached client; SSH connects to another host. | Paired machines in one view, with browser access and installation on supported devices. | The Sidebar has no multi-host transport. The PWA needs a reachable gateway and a live connector to act on a paired host. |
+
+Aim for equivalent everyday actions on each surface and shared state where
+both target the same server. The main gaps that can be closed are native pin
+reordering, move and confirmation actions, Kanban assignee jumps, and the
+PWA's next-attention and launch controls. Operating-system notifications and
+terminal or browser presentation will vary by device.
+
 ## Requirements
 
 - **tmux >= 3.6 for interactive status/sidebar menus** (core requires >= 3.2), **git**, and the shipped `tmux-agent-workbench` binary —
@@ -363,8 +399,8 @@ menu segments are also touchable. Pinned cards stay just below the bar. Select
 an Agent or session and press `p`, or use its item menu, to pin or unpin it.
 In Sessions, tap the pin icon at the right of a row to toggle its pin.
 Press a pinned card's `1`–`9` shortcut to visit it directly. Each view has
-its own pinned items, which also remain in its scrolling list. Keyboard, wheel,
-and touch navigation can move between pinned cards and ordinary rows. On short
+its own pinned items. Pinned Agents appear once, in the pinned area.
+Keyboard, wheel, and touch navigation can move between pinned cards and ordinary rows. On short
 screens, the pinned menu still contains every pinned item.
 
 Window-scoped `@agent_focus` markers follow Agent window moves, and session pins
