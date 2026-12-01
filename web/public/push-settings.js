@@ -19,6 +19,9 @@ async function endpointId(subscription) {
 export function mountPushSettings(root, { api, t, worker }) {
   const status = root.querySelector('#push-status');
   const button = root.querySelector('#push-toggle');
+  const summaryRow = root.querySelector('#push-summary-row');
+  const summaryToggle = root.querySelector('#push-summary');
+  let includeSummary;
   let registration;
   let subscription;
   let publicKey;
@@ -29,6 +32,9 @@ export function mountPushSettings(root, { api, t, worker }) {
   function paint() {
     button.textContent = t(enabled ? 'pushDisable' : 'pushEnable');
     button.disabled = busy || !publicKey || (!enabled && Notification.permission === 'denied');
+    summaryRow.hidden = !enabled || !publicKey || typeof includeSummary !== 'boolean';
+    summaryToggle.checked = includeSummary === true;
+    summaryToggle.disabled = busy || summaryRow.hidden;
   }
 
   function describe() {
@@ -68,6 +74,7 @@ export function mountPushSettings(root, { api, t, worker }) {
       subscription = current;
       enabled = matches;
       publicKey = config.publicKey;
+      includeSummary = config.includeSummary;
       describe();
     } catch {
       if (request === revision) status.textContent = t('pushUnavailable');
@@ -108,8 +115,9 @@ export function mountPushSettings(root, { api, t, worker }) {
           return;
         }
         subscription = current;
-        await api('/api/push', 'POST', { device: id, subscription: current.toJSON() });
+        const config = await api('/api/push', 'POST', { device: id, subscription: current.toJSON() });
         if (request !== revision) return;
+        includeSummary = config.includeSummary;
         enabled = true;
       }
       describe();
@@ -136,12 +144,36 @@ export function mountPushSettings(root, { api, t, worker }) {
     }
   });
 
+  summaryToggle.addEventListener('change', async () => {
+    if (busy || summaryToggle.disabled) return;
+    const request = revision;
+    const previous = includeSummary;
+    includeSummary = summaryToggle.checked;
+    busy = true;
+    paint();
+    try {
+      const config = await api('/api/push', 'POST', { device: device(), includeSummary });
+      if (request !== revision) return;
+      includeSummary = config.includeSummary;
+      describe();
+    } catch {
+      if (request !== revision) return;
+      includeSummary = previous;
+      status.textContent = t('pushChangeFailed');
+    } finally {
+      if (request === revision) {
+        busy = false;
+        paint();
+      }
+    }
+  });
+
   return {
     refresh,
     device,
     reset() {
       revision++;
-      subscription = publicKey = undefined;
+      subscription = publicKey = includeSummary = undefined;
       enabled = busy = false;
       status.textContent = '';
       paint();

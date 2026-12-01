@@ -54,8 +54,9 @@ self.addEventListener('push', (event) => {
   try { data = event.data?.json(); } catch { return; }
   const url = completionLink(data?.url);
   if (!url || typeof data.title !== 'string' || !data.title.trim() || data.title.length > 300) return;
+  const body = typeof data.body === 'string' && data.body.length <= 320 ? data.body : undefined;
   event.waitUntil(self.registration.showNotification(data.title, {
-    icon: '/icon-192.png', tag: url.hash, data: { href: url.pathname + url.hash },
+    ...(body && { body }), icon: '/icon-192.png', tag: url.hash, data: { href: url.pathname + url.hash },
   }));
 });
 

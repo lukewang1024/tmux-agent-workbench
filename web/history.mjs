@@ -204,7 +204,7 @@ function visibleMessage(row) {
     phase: content.phase, ...(images && { images }) } : null;
 }
 
-function turnEvent(row, offset) {
+function turnEvent(row, offset, withCompletedReply) {
   if (row?.type !== 'event_msg') return null;
   const { type, turn_id: id, root_turn_id: root, reason } = row.payload || {};
   if (root && id && root !== id) return null;
@@ -213,7 +213,10 @@ function turnEvent(row, offset) {
   else if (type === 'turn_aborted' && (reason == null || reason === 'interrupted')) state = 'stopped';
   else if (type === 'task_complete' || type === 'turn_completed' || type === 'turn_aborted') state = 'finished';
   else return null;
-  return { offset, state, ...(hasThread(id) && { id }) };
+  const reply = row.payload?.last_agent_message;
+  const completedReply = withCompletedReply && ['task_complete', 'turn_completed'].includes(type)
+    && typeof reply === 'string' && { text: reply, time: row.timestamp };
+  return { offset, state, ...(hasThread(id) && { id }), ...(completedReply && { completedReply }) };
 }
 
 export class History {
@@ -366,7 +369,7 @@ export class History {
     }
   }
 
-  async page(id, before) {
+  async page(id, before, { withCompletedReply = false } = {}) {
     const filename = await this.locate(id);
     let file;
     try {
@@ -405,7 +408,7 @@ export class History {
         if (pastPage && message?.role === 'assistant') break;
         tools.observe(row, message, offset);
         if (pastPage && message) break;
-        const event = turnEvent(row, offset);
+        const event = turnEvent(row, offset, withCompletedReply && !turn);
         if (event && !pastPage) {
           turn ??= event;
           if (event.state === 'stopped') stopped.push(offset);

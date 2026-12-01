@@ -1,6 +1,8 @@
 import { ECDH } from 'node:crypto';
 import { join } from 'node:path';
 import webPush from 'web-push';
+import { limitCompletionSummary } from './completion-summary.mjs';
+import { hasThread } from './history.mjs';
 import { completionHref } from './public/push-route.js';
 import { Failure, hash, readJson, writeJson } from './state.mjs';
 
@@ -13,6 +15,17 @@ const completionKey = (node, event) => hash(JSON.stringify([node, event]));
 const completionPattern = /^[0-9a-f-]{36}\.\d{1,20}$/;
 const devicePattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const loopbackPushOwner = 'loopback';
+
+function sharedSummary(read) {
+  let task;
+  return () => task ??= new Promise((resolve) => {
+    const timeout = setTimeout(resolve, 2500);
+    Promise.resolve().then(read).then(limitCompletionSummary).catch(() => undefined).then((summary) => {
+      clearTimeout(timeout);
+      resolve(summary);
+    });
+  });
+}
 
 function validEndpoint(endpoint) {
   if (typeof endpoint !== 'string' || endpoint.length > 4096) return false;
@@ -86,7 +99,7 @@ export class CompletionPush {
     const enabled = record?.owner === owner && (!record.subscription.expirationTime
       || record.subscription.expirationTime > Date.now());
     return { publicKey: this.#read().vapid.publicKey, enabled: Boolean(enabled),
-      ...(enabled && { endpointId: hash(record.subscription.endpoint) }) };
+      ...(enabled && { endpointId: hash(record.subscription.endpoint), includeSummary: record.includeSummary === true }) };
   }
 
   subscribe(owner, device, input) {
@@ -107,9 +120,25 @@ export class CompletionPush {
     if (!devices[device] && Object.keys(devices).length >= registrationLimit) {
       throw new Failure(409, 'Too many devices have push enabled.', 'push-limit');
     }
-    devices[device] = { owner, subscription, enabledAt: existing?.[1].enabledAt ?? now };
+    devices[device] = { owner, subscription, enabledAt: existing?.[1].enabledAt ?? now,
+      ...(existing?.[0] === device && existing[1].includeSummary === true && { includeSummary: true }) };
     this.#save({ ...state, devices, vapid: state.vapid || webPush.generateVAPIDKeys() });
     return this.status(owner, device);
+  }
+
+  setSummary(owner, device, includeSummary) {
+    if (!validDevice(device) || typeof includeSummary !== 'boolean') {
+      throw new Failure(400, 'Invalid push preference.', 'push-subscription');
+    }
+    const state = this.#read();
+    const record = state.devices[device];
+    if (!record || record.owner !== owner || (record.subscription.expirationTime && record.subscription.expirationTime <= Date.now())) {
+      throw new Failure(409, 'Enable background notifications on this device first.', 'push-subscription');
+    }
+    if (includeSummary !== (record.includeSummary === true)) {
+      this.#save({ ...state, devices: { ...state.devices, [device]: { ...record, includeSummary } } });
+    }
+    return { includeSummary };
   }
 
   remove(owner, device) {
@@ -125,7 +154,7 @@ export class CompletionPush {
     this.#save({ ...state, devices });
   }
 
-  start(readCatalogs, readOwners, titleFor) {
+  start(readCatalogs, readOwners, titleFor, readSummary) {
     const check = async () => {
       if (this.#checking) return;
       this.#checking = true;
@@ -143,7 +172,7 @@ export class CompletionPush {
         const pending = (node, events) => events.some((event) => typeof event === 'string' && completionPattern.test(event)
           && !(state.sent[completionKey(node, event)] > now));
         const { nodes } = await readCatalogs(after, pending);
-        if (!this.#stop.signal.aborted) await this.#dispatch(nodes, readOwners, titleFor);
+        if (!this.#stop.signal.aborted) await this.#dispatch(nodes, readOwners, titleFor, readSummary);
       } catch {
         this.#warn('could not check for Agent completions');
       } finally { this.#checking = false; }
@@ -156,7 +185,7 @@ export class CompletionPush {
     this.#stop.abort();
   }
 
-  async #dispatch(nodes, readOwners, titleFor) {
+  async #dispatch(nodes, readOwners, titleFor, readSummary) {
     const state = this.#read();
     const now = Date.now();
     const sent = Object.fromEntries(Object.entries(state.sent).filter(([, until]) => until > now));
@@ -179,8 +208,10 @@ export class CompletionPush {
         if (!devices.length) continue;
         sent[key] = completionAt + maxAge;
         const label = typeof agent.title === 'string' && agent.title.trim() ? agent.title.trim() : agent.id;
-        const payload = JSON.stringify({ title: titleFor([...label].slice(0, 120).join('')), url });
-        for (const [device, record] of devices) jobs.push({ device, record, payload, node: node.id });
+        const message = { title: titleFor([...label].slice(0, 120).join('')), url };
+        const summary = agent.kind === 'codex' && hasThread(agent.thread)
+          ? sharedSummary(() => readSummary(node.id, agent)) : null;
+        for (const [device, record] of devices) jobs.push({ device, record, message, summary, node: node.id });
       }
     }
     // Claim the exact completion before submitting it. A timeout can occur after
@@ -189,14 +220,24 @@ export class CompletionPush {
     for (let index = 0; index < jobs.length && !this.#stop.signal.aborted; index += 8) {
       const owners = readOwners();
       await Promise.all(jobs.slice(index, index + 8).filter(({ record, node }) => allowed(owners.get(record.owner), node))
-        .map(({ device, record, payload }) => this.#send(device, record, payload)));
+        .map((job) => this.#send(job, () => allowed(readOwners().get(job.record.owner), job.node))));
     }
   }
 
-  async #send(device, record, payload) {
-    const { subscription } = record;
-    if (this.#read().devices[device] !== record || (subscription.expirationTime && subscription.expirationTime <= Date.now())) return;
+  async #send({ device, record, message, summary }, authorized) {
+    const { owner, subscription } = record;
+    const current = () => {
+      const active = this.#read().devices[device];
+      if (active?.owner === owner && active.subscription === subscription
+          && (!subscription.expirationTime || subscription.expirationTime > Date.now())) return active;
+    };
+    const deviceAtStart = current();
+    if (!deviceAtStart) return;
     try {
+      const excerpt = summary && deviceAtStart.includeSummary === true ? await summary() : undefined;
+      const active = current();
+      if (!active || !authorized() || this.#stop.signal.aborted) return;
+      const payload = JSON.stringify({ ...message, ...(excerpt && active.includeSummary === true && { body: excerpt }) });
       const { endpoint, method, headers, body } = webPush.generateRequestDetails(subscription, payload, {
         TTL: maxAge / 1000, vapidDetails: { subject: this.subject, ...this.#read().vapid },
       });
@@ -206,7 +247,7 @@ export class CompletionPush {
       }
       const signal = AbortSignal.any([this.#stop.signal, AbortSignal.timeout(5000)]);
       const response = await this.request(endpoint, { method, headers, body, signal, redirect: 'error' });
-      if ([404, 410].includes(response.status) && this.#read().devices[device] === record) this.#remove(device);
+      if ([404, 410].includes(response.status) && current()) this.#remove(device);
       else if (!response.ok) this.#warn('provider returned HTTP ' + response.status);
       await response.body?.cancel();
     } catch {
