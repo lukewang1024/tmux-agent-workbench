@@ -12,7 +12,14 @@ use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::{State, Status, Task, board_path};
-use crate::{navigation_list::Screen, paths::Paths, state_file, ui_language::text as tr};
+use crate::{
+    confirmations::{Board, Confirmation},
+    navigation_list::Screen,
+    paths::Paths,
+    server::ServerIdentity,
+    state_file,
+    ui_language::text as tr,
+};
 
 const STATUSES: [Status; 6] = [
     Status::Backlog,
@@ -34,7 +41,7 @@ fn label(status: Status) -> &'static str {
     }
 }
 
-fn detail(task: &Task) -> Text<'static> {
+fn detail(task: &Task, confirmations: &[Confirmation]) -> Text<'static> {
     let mut lines = vec![
         Line::from(format!("#{}  {}", task.id, task.title)).bold(),
         Line::from(label(task.state)),
@@ -53,6 +60,29 @@ fn detail(task: &Task) -> Text<'static> {
             .lines()
             .map(|line| Line::from(line.to_owned())),
     );
+    if !confirmations.is_empty() {
+        lines.extend([
+            Line::default(),
+            Line::from(tr("Confirmations", "确认事项")).bold(),
+        ]);
+        for item in confirmations {
+            let status = match &item.resolution {
+                None => tr("Pending", "待确认"),
+                Some(result) if result.awaiting_delivery.is_empty() => tr("Answered", "已答复"),
+                Some(_) => tr("Answer awaiting delivery", "答复待送达"),
+            };
+            lines.push(Line::from(format!("{status}  {}", item.title)));
+            lines.extend(item.message.lines().map(|line| Line::from(line.to_owned())));
+            if let Some(result) = &item.resolution {
+                lines.extend(
+                    result
+                        .message
+                        .lines()
+                        .map(|line| Line::from(line.to_owned())),
+                );
+            }
+        }
+    }
     if !task.history.is_empty() {
         lines.extend([
             Line::default(),
@@ -165,14 +195,25 @@ impl Lanes {
 pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let path = board_path(paths);
     let mut board: State = state_file::read(&path)?;
+    let confirmations = ServerIdentity::discover()
+        .ok()
+        .map(|server| Board::new(paths, &server));
     let _screen = Screen::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     terminal.hide_cursor()?;
     let mut lanes = Lanes::new();
     let mut opened = None;
+    let mut opened_confirmations = (None, Vec::new());
     let mut scroll = 0u16;
     let mut body = Rect::default();
     loop {
+        if opened_confirmations.0 != opened {
+            let items = match (opened, &confirmations) {
+                (Some(task), Some(board)) => board.for_task(task, None)?,
+                _ => Vec::new(),
+            };
+            opened_confirmations = (opened, items);
+        }
         let tasks: [Vec<&Task>; STATUSES.len()] = STATUSES.map(|state| {
             board
                 .tasks
@@ -191,7 +232,8 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
             .areas(frame.area());
             body = content;
             let (heading, hint) = if let Some(task) = opened.and_then(|id| board.tasks.get(&id)) {
-                let details = Paragraph::new(detail(task)).wrap(Wrap { trim: false });
+                let details = Paragraph::new(detail(task, &opened_confirmations.1))
+                    .wrap(Wrap { trim: false });
                 max_scroll = details
                     .line_count(content.width)
                     .saturating_sub(usize::from(content.height))
@@ -200,7 +242,10 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                 frame.render_widget(details.scroll((scroll, 0)), content);
                 (
                     tr("Task details", "任务详情").to_owned(),
-                    tr("↑↓ Scroll   Esc Back", "↑↓ 滚动   Esc 返回"),
+                    tr(
+                        "↑↓ Scroll  R Refresh  Esc Back",
+                        "↑↓ 滚动  R 刷新  Esc 返回",
+                    ),
                 )
             } else {
                 let visible = lanes.render(frame, content, &tasks);
@@ -234,6 +279,10 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                     scroll = scroll.saturating_add(body.height).min(max_scroll)
                 }
                 KeyCode::PageUp if opened.is_some() => scroll = scroll.saturating_sub(body.height),
+                KeyCode::Char('r' | 'R') => {
+                    board = state_file::read(&path)?;
+                    opened_confirmations.0 = None;
+                }
                 _ if opened.is_some() => {}
                 KeyCode::Left | KeyCode::BackTab => lanes.move_lane(-1),
                 KeyCode::Right | KeyCode::Tab => lanes.move_lane(1),
@@ -248,7 +297,6 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                         scroll = 0;
                     }
                 }
-                KeyCode::Char('r' | 'R') => board = state_file::read(&path)?,
                 _ => {}
             },
             Event::Mouse(mouse) => {

@@ -22,24 +22,24 @@ pub(crate) struct Participant {
 #[serde(rename_all = "camelCase")]
 pub struct Confirmation {
     id: Uuid,
-    title: String,
-    message: String,
+    pub(crate) title: String,
+    pub(crate) message: String,
     created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<u64>,
     participants: Vec<Participant>,
-    resolution: Option<Resolution>,
+    pub(crate) resolution: Option<Resolution>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Resolution {
-    message: String,
+pub(crate) struct Resolution {
+    pub(crate) message: String,
     from: Participant,
     at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<AnswerSurface>,
-    awaiting_delivery: Vec<Participant>,
+    pub(crate) awaiting_delivery: Vec<Participant>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -246,20 +246,21 @@ impl Board {
         message: Option<&str>,
         actor_has_answer: bool,
     ) -> Result<Confirmation, String> {
-        let board = self.load()?;
-        let item = board.get(&id);
+        let item = self.load()?.remove(&id);
         let (actor, via) = match source {
             AnswerSource::Conversation(thread) => (
-                item.and_then(|item| {
-                    item.participants
-                        .iter()
-                        .find(|agent| agent.thread == thread)
-                })
-                .ok_or("confirmation was not found for this agent")?,
+                item.as_ref()
+                    .and_then(|item| {
+                        item.participants
+                            .iter()
+                            .find(|agent| agent.thread == thread)
+                    })
+                    .ok_or("confirmation was not found for this agent")?,
                 None,
             ),
             AnswerSource::Task(task) => (
-                item.filter(|item| item.task_id == Some(task))
+                item.as_ref()
+                    .filter(|item| item.task_id == Some(task))
                     .and_then(|item| item.participants.first())
                     .ok_or("confirmation was not found for this task")?,
                 Some(AnswerSurface::Kanban),
