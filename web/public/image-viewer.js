@@ -3,11 +3,12 @@ import { bindBackButton, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_
 const inset = 16;
 const maxZoom = 4;
 const zoomStep = 1.4;
+const viewers = new Set();
 
 export function embeddedImageURL(href, base) {
   if (typeof href !== 'string' || !href) return null;
   try {
-    const url = new URL(href, base);
+    const url = new URL(href.startsWith('//') ? 'https:' + href : href, base);
     if (url.protocol === 'https:' && !url.username && !url.password) return url;
     if (url.protocol === 'data:' && href.length <= 1024 * 1024
         && /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z\d+/=]+$/i.test(href)) return url;
@@ -30,6 +31,55 @@ export function imagePreviewButton(image, t, canOpen) {
   image.replaceWith(preview);
   preview.append(image);
   return preview;
+}
+
+export function prepareEmbeddedImage(image, url, t, canLoad = () => true) {
+  image.removeAttribute('src');
+  image.removeAttribute('srcset');
+  if (!url) {
+    image.replaceWith(image.alt);
+    return;
+  }
+  if (url.protocol === 'data:') {
+    bindMarkdownImage(image, t);
+    image.src = url.href;
+    return;
+  }
+
+  const link = image.closest('a[href]');
+  const placeholder = image.ownerDocument.createTextNode(image.alt);
+  const load = button(t('loadExternalImage', { host: url.host }), 'secondary embedded-image-load', (event) => {
+    if (!event.isTrusted || !load.isConnected || !canLoad()) return;
+    event.stopPropagation();
+    const focused = load.ownerDocument.activeElement === load;
+    if (link) {
+      placeholder.replaceWith(image);
+      load.remove();
+    } else load.replaceWith(image);
+    const preview = bindMarkdownImage(image, t);
+    image.src = url.href;
+    if (focused) (link || preview).focus({ preventScroll: true });
+  });
+  if (link) {
+    image.replaceWith(placeholder);
+    link.after(load);
+  } else {
+    if (image.alt) load.prepend(image.alt + ' · ');
+    image.replaceWith(load);
+  }
+}
+
+export function renderMarkdownContent(body, html, t, canLoad) {
+  const template = body.ownerDocument.createElement('template');
+  template.innerHTML = html;
+  for (const image of template.content.querySelectorAll('img[src]')) {
+    prepareEmbeddedImage(image, embeddedImageURL(image.getAttribute('src')), t, canLoad);
+  }
+  body.append(template.content);
+}
+
+export function closeImageViewers() {
+  for (const close of viewers) close(false);
 }
 
 export function bindMarkdownImage(image, t) {
@@ -166,11 +216,15 @@ export function openImageViewer(image, { width = image.naturalWidth, height = im
   observer.observe(viewport);
   resize();
 
-  dialog.addEventListener('close', () => {
+  function close(returnFocus) {
+    if (!viewers.delete(close)) return;
+    if (dialog.open) dialog.close();
     shortcuts.abort();
     observer.disconnect();
     zoomState.destroy();
     dialog.remove();
-    if (opener.isConnected) opener.focus({ preventScroll: true });
-  }, { once: true });
+    if (returnFocus && opener.isConnected) opener.focus({ preventScroll: true });
+  }
+  viewers.add(close);
+  dialog.addEventListener('close', () => close(true), { once: true });
 }

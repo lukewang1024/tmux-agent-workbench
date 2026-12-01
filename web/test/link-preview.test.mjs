@@ -16,6 +16,7 @@ const source = (url) => linkPreviewSource(new URL(url));
 test('Markdown image URLs allow HTTPS and embedded raster images', () => {
   const base = 'https://example.org/docs/charts.md';
   assert.equal(embeddedImageURL('./charts/share%20rate.png', base).href, 'https://example.org/docs/charts/share%20rate.png');
+  assert.equal(embeddedImageURL('//example.org/image.png').href, 'https://example.org/image.png');
   assert.equal(embeddedImageURL('data:image/png;base64,AA==', base).href, 'data:image/png;base64,AA==');
   for (const href of ['', 'file:///tmp/example.png', 'javascript:alert(1)', 'http://example.org/image.png',
     'https://user:secret@example.org/image.png', 'data:image/svg+xml;base64,AA==']) {

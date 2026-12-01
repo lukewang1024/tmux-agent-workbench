@@ -1,5 +1,5 @@
 import { renderWorkspaceFile, revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
-import { bindMarkdownImage, embeddedImageURL } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
+import { embeddedImageURL, prepareEmbeddedImage } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { androidMirrorHost, androidOrigin, githubMarkdownEndpoint } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { readerArticle } from './reader-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -35,19 +35,21 @@ export function previewResponseError(response, mime, endpoint) {
   return 'linkPreviewUnavailable';
 }
 
-async function publicContent(endpoint, accept, mime = accept) {
+async function publicContent(endpoint, accept, mime, { signal, onUnauthorized }) {
   let response;
+  const sameOrigin = typeof endpoint === 'string' && endpoint.startsWith('/api/');
   try {
     response = await fetch(endpoint, {
-      credentials: typeof endpoint === 'string' && endpoint.startsWith('/api/') ? 'same-origin' : 'omit',
+      credentials: sameOrigin ? 'same-origin' : 'omit',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
       headers: { accept },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
   } catch (error) {
     throw new PreviewError(error.name === 'TimeoutError' ? 'linkPreviewTemporary' : 'linkPreviewUnavailable');
   }
+  if (sameOrigin && response.status === 401 && !signal.aborted) onUnauthorized();
   const error = previewResponseError(response, mime, endpoint);
   if (error) throw new PreviewError(error);
   return response;
@@ -107,13 +109,13 @@ function diffFile(file, t) {
   return details;
 }
 
-function renderDiff(page, source, url, t) {
+function renderDiff(page, source, url, t, readPublic) {
   const status = statusBlock();
   page.append(element('h2', 'link-diff-heading', source.label), status);
   async function read(number) {
     const endpoint = new URL(source.endpoint);
     endpoint.search = new URLSearchParams({ per_page: filesPerPage, page: number });
-    const response = await publicContent(endpoint, 'application/vnd.github+json', 'application/json');
+    const response = await readPublic(endpoint, 'application/vnd.github+json', 'application/json');
     const files = await response.json();
     const entries = files.map((file) => diffFile(file, t));
     if (!entries.length && number === 1) entries.push(element('p', 'link-preview-status', t('githubNoChanges')));
@@ -207,9 +209,7 @@ function prepareImages(fragment, source, origin, t) {
       const rawPath = url.pathname.match(/^(\/[^/]+\/[^/]+)\/(?:blob|raw)(\/.+)$/);
       if (rawPath) url = new URL(rawPath[1] + rawPath[2], 'https://raw.githubusercontent.com');
     }
-    if (!url) { image.replaceWith(image.alt); continue; }
-    bindMarkdownImage(image, t);
-    image.src = url.href;
+    prepareEmbeddedImage(image, url, t);
   }
 }
 
@@ -225,12 +225,12 @@ function renderReadme(raw, base) {
   return { html: readmeMarkdown.render(raw), base };
 }
 
-async function readGitHubReadme(source, url) {
+async function readGitHubReadme(source, url, readPublic) {
   const repository = url.pathname.replace(/\/$/, '');
   const path = repository + '/blob/HEAD/README.md';
   const base = new URL(path, url.origin);
   try {
-    const response = await publicContent(source.endpoint, 'application/vnd.github+json', 'application/json');
+    const response = await readPublic(source.endpoint, 'application/vnd.github+json', 'application/json');
     const { content, encoding, size, name, html_url: htmlURL } = await response.json();
     if (encoding !== 'base64' || !content || size > 512 * 1024) throw new PreviewError('linkPreviewUnavailable');
     const raw = new TextDecoder().decode(Uint8Array.from(atob(content), (char) => char.charCodeAt(0)));
@@ -241,15 +241,15 @@ async function readGitHubReadme(source, url) {
   } catch (error) {
     // Public root READMEs can also be fetched without the REST API's anonymous quota.
     try {
-      const response = await publicContent(githubMarkdownEndpoint(path), 'text/plain');
+      const response = await readPublic(githubMarkdownEndpoint(path), 'text/plain');
       return renderReadme(await response.text(), base);
     } catch { throw error; }
   }
 }
 
-async function readArticle(source, url, markdown) {
-  if (source.kind === 'readme') return readGitHubReadme(source, url);
-  const response = await publicContent(source.endpoint, source.mime);
+async function readArticle(source, url, markdown, readPublic) {
+  if (source.kind === 'readme') return readGitHubReadme(source, url, readPublic);
+  const response = await readPublic(source.endpoint, source.mime);
   const raw = await response.text();
   return { html: markdown.render(source.mdn ? mdnMarkdown(raw) : raw), base: url };
 }
@@ -275,18 +275,18 @@ function bindArticleLinks(article, url, base, openLink) {
   requestAnimationFrame(() => jump(url.hash));
 }
 
-function renderArticle(page, source, url, { t, markdown, openLink }) {
+function renderArticle(page, source, url, { t, markdown, openLink }, readPublic) {
   const status = statusBlock();
   page.append(status);
   loadContent(status, async () => {
     if (source.kind === 'reader') {
-      const response = await publicContent(source.endpoint, 'text/plain');
-      const article = readerArticle(await response.text(), url);
+      const response = await readPublic(source.endpoint, 'text/plain');
+      const article = readerArticle(await response.text(), url, t);
       if (!article) throw new PreviewError('linkPreviewUnavailable');
       bindArticleLinks(article, url, url, openLink);
       return [article];
     }
-    const { html, plain, base } = await readArticle(source, url, markdown);
+    const { html, plain, base } = await readArticle(source, url, markdown, readPublic);
     const article = element('article', 'message-content');
     if (plain !== undefined) {
       const pre = element('pre');
@@ -312,9 +312,16 @@ export function createLinkPage(url, source, options) {
     return page;
   }
   if (source.kind === 'iframe') {
-    const frame = linkFrame(options.label, 'allow-scripts allow-forms');
-    frame.src = url.href;
-    page.append(frame);
+    const status = statusBlock();
+    const load = action(options.t('loadExternalPage', { host: url.host }), (event) => {
+      if (!event.isTrusted || !load.isConnected) return;
+      const frame = linkFrame(options.label, 'allow-scripts allow-forms');
+      frame.src = url.href;
+      status.replaceWith(frame);
+      frame.focus({ preventScroll: true });
+    });
+    status.append(load);
+    page.append(status);
     return page;
   }
   if (source.kind === 'file') {
@@ -337,9 +344,10 @@ export function createLinkPage(url, source, options) {
     }, options.t);
     return page;
   }
+  const readPublic = (endpoint, accept, mime = accept) => publicContent(endpoint, accept, mime, options);
   renderContentFrame(page, options, (content) => {
-    if (source.kind === 'diff') renderDiff(content, source, url, options.t);
-    else renderArticle(content, source, url, options);
+    if (source.kind === 'diff') renderDiff(content, source, url, options.t, readPublic);
+    else renderArticle(content, source, url, options, readPublic);
   });
   return page;
 }

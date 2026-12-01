@@ -40,13 +40,17 @@ async function prepareImage(file) {
 
 export function imagePreview(image, t, canOpen) {
   const element = make('img');
-  element.src = image.src || 'data:' + image.mime + ';base64,' + image.content;
   element.alt = image.name || t('attachedImage');
+  element.referrerPolicy = 'no-referrer';
+  if (typeof image.src === 'string' && image.src.startsWith('/api/history-image?')) element.src = image.src;
+  else if (originalTypes.has(image.mime) && typeof image.content === 'string') {
+    element.src = 'data:' + image.mime + ';base64,' + image.content;
+  }
   return imagePreviewButton(element, t, canOpen);
 }
 
 export function mountComposerImages(attach, picker, input, strip, { t, context, getImages, setImages, canAttach, onUpdate, onError }) {
-  const pending = new Set();
+  const pending = new Map();
   let rendered;
   async function add(files) {
     const key = context();
@@ -54,16 +58,20 @@ export function mountComposerImages(attach, picker, input, strip, { t, context, 
     const available = maximum - getImages(key).length;
     if (files.length > available) onError(t('imageAttachmentLimit'));
     if (!available) return;
-    pending.add(key);
+    const request = {};
+    pending.set(key, request);
     onUpdate();
     try {
       const added = await Promise.allSettled(files.slice(0, available).map(prepareImage));
+      if (pending.get(key) !== request) return;
       const images = added.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
       if (images.length) setImages(key, [...getImages(key), ...images].slice(0, maximum));
       if (images.length < added.length) onError(t('imageAttachmentUnreadable'));
     } finally {
-      pending.delete(key);
-      onUpdate();
+      if (pending.get(key) === request) {
+        pending.delete(key);
+        onUpdate();
+      }
     }
   }
 
@@ -100,5 +108,12 @@ export function mountComposerImages(attach, picker, input, strip, { t, context, 
     event.preventDefault();
     add(files);
   });
-  return { paint, pending: (key) => pending.has(key) };
+  return {
+    paint, pending: (key) => pending.has(key),
+    reset() {
+      pending.clear();
+      picker.value = '';
+      paint();
+    },
+  };
 }

@@ -221,6 +221,34 @@ test('chat state restores a pending delivery and reconciles it after the pane ac
   assert.deepEqual(restored.settings(thread).pending, { permission: ':read-only' });
 });
 
+test('forgetting a browser account removes drafts, retries and pending thread settings only', () => {
+  const storage = {
+    'workbench.link-opening': 'balanced',
+    'workbench-chat-v1/settings/malformed': 'stale data',
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  const chat = new ChatState(() => storage);
+  const key = 'local/thread/example';
+  const images = [{ name: 'attachment.png', mime: 'image/png', content: 'AA==' }];
+  const quote = { id: 1, role: 'user', excerpt: 'private quote' };
+  const { entry } = chat.beginDelivery(key, { text: 'private draft', images, quote, after: null });
+  chat.failed(entry, 'failed');
+  chat.queueSettings(key, { model: 'private-model' });
+  assert.equal(chat.draftQuote(key), quote);
+  assert.equal(chat.draftImages(key), images);
+
+  chat.forget();
+  assert.equal(chat.failed(entry, 'late error'), false);
+  const restored = new ChatState(() => storage);
+  restored.restore('Unconfirmed');
+  assert.equal(restored.draft(key), '');
+  assert.deepEqual(restored.deliveries(key), []);
+  assert.equal(restored.settings(key).pending, undefined);
+  assert.deepEqual(Object.keys(storage).filter((key) => !key.endsWith('Item')), ['workbench.link-opening']);
+});
+
 test('a restored image delivery matches the saved Codex caption and leaves one history message', () => {
   const storage = {
     getItem(key) { return this[key]; },

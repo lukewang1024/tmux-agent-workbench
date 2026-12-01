@@ -1,5 +1,5 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { bindMarkdownImage, embeddedImageURL } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
+import { bindMarkdownImage, embeddedImageURL, prepareEmbeddedImage } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -71,8 +71,7 @@ function workspaceImages(article, fragment, base, { source, readFile, t }) {
     const href = image.getAttribute('src');
     const external = embeddedImageURL(href, base);
     if (external) {
-      bindMarkdownImage(image, t);
-      image.src = external.href;
+      prepareEmbeddedImage(image, external, t);
       continue;
     }
     const local = workspaceLink(href);

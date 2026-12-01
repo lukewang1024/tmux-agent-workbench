@@ -115,7 +115,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       trigger.setAttribute('aria-label', t('linkTabs') + ' · ' + label);
       strip.replaceChildren(...rows(false));
       fit();
-      if (pickerOpen()) picker.replaceChildren(...rows(true));
+      picker.replaceChildren(...(pickerOpen() ? rows(true) : []));
     },
   };
 }

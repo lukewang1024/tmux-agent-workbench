@@ -124,19 +124,25 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, be
     event.stopPropagation();
     if (!event.repeat) open();
   }, true);
-  dialog.addEventListener('close', () => {
-    if (sheet.isOpen) return;
+  function clear() {
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
     input.value = '';
     list.replaceChildren();
     results = [];
     selected = -1;
-  });
+    status.textContent = '';
+  }
+  dialog.addEventListener('close', () => { if (!sheet.isOpen) clear(); });
 
   return {
     get isOpen() { return sheet.isOpen; },
     close: sheet.close,
+    reset() {
+      sheet.close();
+      entries = [];
+      clear();
+    },
     update(machines) {
       entries = searchIndex(machines);
       if (sheet.isOpen) render();

@@ -6,7 +6,7 @@ import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, fullScreen, onVisibilityChange,
-  onLayoutChange, onEscape, onTabMenu }) {
+  onLayoutChange, onEscape, onTabMenu, onUnauthorized }) {
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
   const openInBrowser = panel.querySelector('#open-link-browser');
@@ -29,7 +29,10 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     for (const [key, tab] of tabs) {
       const current = key === selected;
       if (current && !tab.page) {
-        const page = createLinkPage(tab.url, tab.source, { t, markdown, fileMarkdown, readFile, openLink, onEscape, label: tab.label });
+        tab.request = new AbortController();
+        const page = createLinkPage(tab.url, tab.source, {
+          t, markdown, fileMarkdown, readFile, openLink, onEscape, onUnauthorized, label: tab.label, signal: tab.request.signal,
+        });
         page.id = tab.id;
         page.setAttribute('role', 'tabpanel');
         page.setAttribute('aria-labelledby', tab.id + '-tab');
@@ -128,10 +131,15 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     tabBar.focusCurrent();
   }
 
+  function removePage(tab) {
+    tab?.request?.abort();
+    tab?.page?.remove();
+  }
+
   function closeTab(url) {
     const keys = [...tabs.keys()];
     const index = keys.indexOf(url);
-    tabs.get(url).page?.remove();
+    removePage(tabs.get(url));
     tabs.delete(url);
     if (selected === url) selected = keys[index + 1] || keys[index - 1] || '';
     if (selected) selectTab(selected);
@@ -171,7 +179,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     },
     reset() {
       restore(false);
-      for (const tab of tabs.values()) tab.page?.remove();
+      for (const tab of tabs.values()) removePage(tab);
       tabs.clear();
       selected = '';
       renderTabs();

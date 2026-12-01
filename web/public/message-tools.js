@@ -72,14 +72,13 @@ export function mountToolDetails(popover, { t, readResult }) {
     note.hidden = resultSection.hidden || !reason;
     note.textContent = note.hidden ? '' : t(reason);
   }
-  popover.addEventListener('toggle', () => {
-    if (isOpen()) return;
+  function clear() {
     source?.setAttribute('aria-expanded', 'false');
     source = undefined;
     read = undefined;
-    invocation.textContent = '';
-    output.textContent = '';
-  });
+    for (const element of [name, state, invocation, output, exit, note]) element.textContent = '';
+  }
+  popover.addEventListener('toggle', () => { if (!isOpen()) clear(); });
   window.addEventListener('resize', () => { if (isOpen()) place(); });
   window.addEventListener('scroll', ({ target }) => {
     if (isOpen() && target.contains?.(source)) place();
@@ -100,6 +99,10 @@ export function mountToolDetails(popover, { t, readResult }) {
       trigger.setAttribute('aria-expanded', 'true');
     },
     close,
+    reset() {
+      close();
+      clear();
+    },
   };
 }
 

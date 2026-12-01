@@ -566,6 +566,7 @@ button.direction-status-member:focus-visible .status-author { text-decoration-co
 .image-preview { display: inline-grid; place-items: center; min-inline-size: 0; max-inline-size: 100%; padding: 0; border: 0; border-radius: 7px; background: transparent; cursor: zoom-in; }
 .image-preview img { display: block; inline-size: auto; block-size: auto; max-inline-size: 100%; border-radius: inherit; }
 .linked-preview-image { cursor: zoom-in; }
+.embedded-image-load { min-height: 28px; max-width: 100%; padding-inline: 8px; font-size: .85em; white-space: normal; overflow-wrap: anywhere; }
 .draft-image .image-preview { min-inline-size: 32px; min-block-size: 28px; max-inline-size: 76px; }
 .draft-image img { max-block-size: 52px; }
 .message-images .image-preview { max-inline-size: min(100%, 360px); }

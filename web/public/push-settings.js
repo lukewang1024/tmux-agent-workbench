@@ -24,6 +24,7 @@ export function mountPushSettings(root, { api, t, worker }) {
   let publicKey;
   let enabled = false;
   let busy = false;
+  let revision = 0;
 
   function paint() {
     button.textContent = t(enabled ? 'pushDisable' : 'pushEnable');
@@ -40,6 +41,7 @@ export function mountPushSettings(root, { api, t, worker }) {
       status.textContent = t('pushUnsupported');
       return;
     }
+    const request = revision;
     publicKey = undefined;
     busy = true;
     paint();
@@ -53,30 +55,39 @@ export function mountPushSettings(root, { api, t, worker }) {
           new Promise((_, reject) => AbortSignal.timeout(8000).addEventListener('abort', reject, { once: true })),
         ]);
       }
+      if (request !== revision) return;
       const id = device();
       const path = '/api/push' + (id ? '?' + new URLSearchParams({ device: id }) : '');
       const config = await api(path);
-      subscription = await registration.pushManager.getSubscription();
-      enabled = Boolean(config.enabled && subscription && Notification.permission === 'granted'
-        && config.endpointId === await endpointId(subscription));
-      if (config.enabled && !enabled) await api('/api/push', 'DELETE', { device: id });
+      const current = await registration.pushManager.getSubscription();
+      const matches = Boolean(config.enabled && current && Notification.permission === 'granted'
+        && config.endpointId === await endpointId(current));
+      if (request !== revision) return;
+      if (config.enabled && !matches) await api('/api/push', 'DELETE', { device: id });
+      if (request !== revision) return;
+      subscription = current;
+      enabled = matches;
       publicKey = config.publicKey;
       describe();
     } catch {
-      status.textContent = t('pushUnavailable');
+      if (request === revision) status.textContent = t('pushUnavailable');
     } finally {
-      busy = false;
-      paint();
+      if (request === revision) {
+        busy = false;
+        paint();
+      }
     }
   }
 
   button.addEventListener('click', async () => {
     if (busy || !publicKey) return;
+    const request = revision;
     busy = true;
     paint();
     try {
       if (enabled) {
         await api('/api/push', 'DELETE', { device: device() });
+        if (request !== revision) return;
         enabled = false;
         if (subscription && await subscription.unsubscribe().catch(() => false)) subscription = null;
       } else {
@@ -87,20 +98,29 @@ export function mountPushSettings(root, { api, t, worker }) {
         if (subscription && (currentKey.length !== applicationServerKey.length
             || currentKey.some((byte, index) => byte !== applicationServerKey[index]))) {
           await subscription.unsubscribe();
+          if (request !== revision) return;
           subscription = null;
         }
         // subscribe() can prompt for permission. Call it from this button's gesture.
-        subscription ||= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
-        await api('/api/push', 'POST', { device: id, subscription: subscription.toJSON() });
+        const current = subscription || await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+        if (request !== revision) {
+          await current.unsubscribe().catch(() => {});
+          return;
+        }
+        subscription = current;
+        await api('/api/push', 'POST', { device: id, subscription: current.toJSON() });
+        if (request !== revision) return;
         enabled = true;
       }
       describe();
     } catch (error) {
+      if (request !== revision) return;
       if (error.code === 'push-owner') {
         // The browser kept a subscription made with another passkey.
         // A new explicit opt-in can use a fresh endpoint and device ID.
         try {
           await subscription?.unsubscribe();
+          if (request !== revision) return;
           subscription = null;
           localStorage.removeItem(keyName);
         } catch {}
@@ -109,19 +129,32 @@ export function mountPushSettings(root, { api, t, worker }) {
         : error.code === 'push-endpoint' ? 'pushProviderUnsupported' : 'pushChangeFailed';
       status.textContent = t(label);
     } finally {
-      busy = false;
-      paint();
+      if (request === revision) {
+        busy = false;
+        paint();
+      }
     }
   });
 
   return {
     refresh,
     device,
+    reset() {
+      revision++;
+      subscription = publicKey = undefined;
+      enabled = busy = false;
+      status.textContent = '';
+      paint();
+    },
     async clearBrowser() {
       if (!device() || !isSupported()) return;
       try {
         const registered = await navigator.serviceWorker.getRegistration();
-        const current = await registered?.pushManager.getSubscription();
+        if (!registered) return;
+        for (const notification of await registered.getNotifications()) {
+          if (notification.tag.startsWith('#completion=')) notification.close();
+        }
+        const current = await registered.pushManager.getSubscription();
         await current?.unsubscribe();
       } catch {}
     },

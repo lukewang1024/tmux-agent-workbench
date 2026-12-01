@@ -34,6 +34,7 @@ export function mountTooltips() {
     clearTimeout(timer);
     observer.disconnect();
     if (tooltip.matches(':popover-open')) tooltip.hidePopover();
+    tooltip.textContent = '';
     if (described) {
       const references = described.getAttribute('aria-describedby')?.split(/\s+/).filter((id) => id !== tooltip.id);
       if (references?.length) described.setAttribute('aria-describedby', references.join(' '));

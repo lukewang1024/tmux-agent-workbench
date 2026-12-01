@@ -4,6 +4,7 @@ import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=W
 const draftPrefix = 'workbench-chat-v1/draft/';
 const deliveryPrefix = 'workbench-chat-v1/delivery/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
+const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix));
 
 function normalizeText(text) {
   return text.replace(/\r\n?/g, '\n').trim();
@@ -139,12 +140,22 @@ export class ChatState {
     this.#permissions.clear();
   }
 
+  forget() {
+    this.clear();
+    try {
+      const storage = this.#storage();
+      for (const key of Object.keys(storage)) {
+        if (privateStorageKey(key)) storage.removeItem(key);
+      }
+    } catch {}
+  }
+
   restore(unconfirmedMessage) {
     this.clear();
     try {
       const storage = this.#storage();
       for (const key of Object.keys(storage)) {
-        if (![draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix))) continue;
+        if (!privateStorageKey(key)) continue;
         let value;
         try { value = JSON.parse(storage.getItem(key)); } catch { continue; }
         if (key.startsWith(settingsPrefix)) {

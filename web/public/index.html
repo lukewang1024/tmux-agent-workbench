@@ -223,7 +223,7 @@
                   <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" data-tooltip="{{attachImages}}" hidden>
                     <svg class="glyph" aria-hidden="true"><use href="#icon-attach"></use></svg>
                   </button>
-                  <textarea class="scrollable" rows="1" id="chat-input" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
+                  <textarea class="scrollable" rows="1" id="chat-input" autocomplete="off" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
                   <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
                     <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
                   </button>
@@ -461,6 +461,7 @@
       <span class="connection-progress" aria-hidden="true"></span>
       <h2>{{connectionLost}}</h2>
       <p>{{reconnectingWorkbench}}</p>
+      <button class="secondary" type="button" id="disconnected-signout" hidden>{{signOut}}</button>
     </div>
   </section>
 

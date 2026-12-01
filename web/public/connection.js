@@ -1,4 +1,4 @@
-export function monitorGateway(report, authGeneration) {
+export function monitorGateway(report, authGeneration, checkWhenHidden) {
   let checking = false;
 
   async function check() {
@@ -8,7 +8,8 @@ export function monitorGateway(report, authGeneration) {
     let session = null;
     try {
       const response = await fetch('/api/session', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
-      if (response.ok) {
+      if (response.status === 401) session = { authenticated: false };
+      else if (response.ok) {
         const data = await response.json();
         if (typeof data?.authenticated === 'boolean') session = data;
       }
@@ -21,9 +22,10 @@ export function monitorGateway(report, authGeneration) {
   function checkVisible() { if (!document.hidden) check(); }
   window.addEventListener('online', check);
   window.addEventListener('focus', checkVisible);
+  window.addEventListener('pageshow', checkVisible);
   window.addEventListener('offline', () => { report(null); check(); });
   document.addEventListener('visibilitychange', checkVisible);
-  setInterval(checkVisible, 3000);
+  setInterval(() => { if (!document.hidden || checkWhenHidden()) check(); }, 3000);
   if (!navigator.onLine) report(null);
   check();
   return check;
