@@ -101,20 +101,6 @@ export function workbenchMessageSender(row, recipient, agents) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-export function* directionStatusDuplicates(rows) {
-  const statuses = [...rows.values()].filter(({ role, workbench }) =>
-    role === 'workbench' && workbench?.kind === 'status' && Array.isArray(workbench.members));
-  statuses.sort((left, right) => left.id - right.id);
-  let previous;
-  for (const { id, workbench } of statuses) {
-    const roster = workbench.members.filter((member) => typeof member?.state === 'string')
-      .map(({ pane, state, title, blockedReason }) => JSON.stringify([pane, state, title || '', blockedReason || ''])).sort();
-    const signature = JSON.stringify(roster);
-    yield [id, signature === previous];
-    previous = signature;
-  }
-}
-
 export class ChatState {
   #storage;
   #drafts = new Map();

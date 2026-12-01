@@ -16,6 +16,7 @@ import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
 import { githubMarkdownURL } from './public/link-policy.js';
 import { placePin } from './public/pin-order.js';
+import { workspacePathPattern } from './public/workspace-route.js';
 import { readReaderSource } from './reader-source.mjs';
 import { Failure, hash, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
@@ -27,7 +28,7 @@ const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
+  'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -158,8 +159,9 @@ async function cachedAssets(locale, palettes) {
   const script = loaded.get('/app.js');
   script.data = Buffer.from(script.data.toString().replace('WORKBENCH_LOCALE', () => JSON.stringify({ language, messages })));
   const worker = loaded.get('/sw.js');
-  worker.data = Buffer.from(worker.data.toString().replace('WORKBENCH_BROWSER_MODULES',
-    () => JSON.stringify(browserModules.map((name) => '/' + name))));
+  worker.data = Buffer.from(worker.data.toString()
+    .replace('WORKBENCH_BROWSER_MODULES', () => JSON.stringify(browserModules.map((name) => '/' + name)))
+    .replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)));
   const manifest = loaded.get('/manifest.webmanifest');
   // Keep the installed shell on the platform theme until the document supplies its palette.
   const manifestData = {
@@ -385,8 +387,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const client = clientAddress(req, url, trustedProxy);
     if (entry) entry.client = client;
     limits.consume('http.client', client, 600);
-    if (method === 'GET' && staticFiles.has(path)) {
-      const file = staticFiles.get(path);
+    const assetPath = workspacePathPattern.test(path) ? '/' : path;
+    if (method === 'GET' && staticFiles.has(assetPath)) {
+      const file = staticFiles.get(assetPath);
       if (path === diagramRenderer) {
         // This frame has an opaque origin even when its URL is opened directly.
         res.removeHeader('X-Frame-Options');
@@ -568,7 +571,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
         const text = stripGoalContext(message.text);
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
-      return json(res, { ...page, messages: workbenchHistoryMessages(messages) });
+      const timeline = workbenchHistoryMessages(messages).filter(({ workbench }) => workbench?.kind !== 'status');
+      return json(res, { ...page, messages: timeline });
     }
     if (path === '/api/chat-queue' && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));

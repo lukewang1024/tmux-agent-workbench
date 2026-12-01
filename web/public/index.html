@@ -76,10 +76,6 @@
         <span class="brand-mark" aria-hidden="true"></span><b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
-        <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
-          <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
-          <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
-        </button>
         <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
           <div class="state-filters" id="state-filters" role="group" aria-label="{{agentStates}}"></div>
           <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
@@ -388,10 +384,16 @@
         <header class="sheet-head">
           <h2 id="sheet-title"></h2>
           <button class="plain icon" type="button" id="close" aria-label="{{close}}" autofocus><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
-          <button class="plain icon" type="button" id="settings-trigger" aria-label="{{settings}}" data-tooltip="{{settings}}"
-                  aria-haspopup="dialog" aria-controls="settings-dialog" hidden>
-            <svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg>
-          </button>
+          <div class="navigation-actions" id="navigation-actions" hidden>
+            <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
+              <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
+              <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
+            </button>
+            <button class="plain icon" type="button" id="settings-trigger" aria-label="{{settings}}" data-tooltip="{{settings}}"
+                    aria-haspopup="dialog" aria-controls="settings-dialog">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg>
+            </button>
+          </div>
         </header>
         <div id="sheet-body"></div>
       </section>

@@ -8,6 +8,8 @@ const files = ['/', '/app.js', ...WORKBENCH_BROWSER_MODULES, '/reset.css', '/sty
   '/vendor/passkeys.js', '/vendor/xterm.js', '/vendor/xterm.css', '/vendor/fit.js', '/vendor/markdown-it.js',
   '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js'];
 const shell = new Set(files);
+const workspacePath = new RegExp('WORKBENCH_WORKSPACE_PATH');
+const appPage = (path) => path === '/' || workspacePath.test(path);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(cacheName).then((cache) => cache.addAll(files)).then(() => self.skipWaiting()));
@@ -26,8 +28,8 @@ self.addEventListener('message', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== location.origin || !shell.has(url.pathname)) return;
-  const navigation = request.mode === 'navigate' && url.pathname === '/';
+  const navigation = request.mode === 'navigate' && appPage(url.pathname);
+  if (request.method !== 'GET' || url.origin !== location.origin || (!navigation && !shell.has(url.pathname))) return;
   if (!navigation && url.search && url.search !== '?v=' + version) return;
   event.respondWith(caches.open(cacheName).then(async (cache) => {
     if (navigation) {
@@ -38,7 +40,7 @@ self.addEventListener('fetch', (event) => {
         // An installed app can still open its shell while the tunnel is down.
       }
     }
-    const cached = await cache.match(url.pathname);
+    const cached = await cache.match(navigation ? '/' : url.pathname);
     return cached || (navigation ? Response.error() : fetch(request));
   }));
 });
@@ -68,7 +70,7 @@ self.addEventListener('notificationclick', (event) => {
     const windows = await self.clients.matchAll({ type: 'window' });
     for (const client of windows) {
       const candidate = new URL(client.url);
-      if (candidate.origin !== url.origin || candidate.pathname !== '/') continue;
+      if (candidate.origin !== url.origin || !appPage(candidate.pathname)) continue;
       try {
         const focused = await client.focus();
         focused.postMessage({ type: 'workbench-completion', href: url.pathname + url.hash });

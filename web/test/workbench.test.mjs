@@ -16,7 +16,7 @@ import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
-import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
+import { ChatState, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
 import { kanbanAssignee } from '../public/kanban-board.js';
 import { historicalMessageLimits } from '../public/message-fold.js';
@@ -378,24 +378,6 @@ test('Workbench messages resolve only unambiguous direction authors and cannot c
   assert.equal(chat.reconcile('thread', [{ ...message('report', { pane: '%3' }), id: 1, text: 'Same text' }]).changed, false);
   assert.equal(chat.deliveries('thread').length, 1);
   assert.equal(chat.reconcile('thread', [{ role: 'user', id: 2, text: 'Same text' }]).changed, true);
-});
-
-test('direction status history suppresses repeated rosters across pages and keeps real changes', () => {
-  const status = (id, members) => ({ id, role: 'workbench', workbench: { kind: 'status', members } });
-  const idle = { pane: '%3', title: 'Review', state: 'idle' };
-  const done = { pane: '%6', title: 'Build', state: 'done' };
-  const blocked = { ...idle, state: 'blocked' };
-  const rows = new Map();
-  const add = (...messages) => messages.forEach((message) => rows.set(message.id, message));
-  const notices = () => [...directionStatusDuplicates(rows)];
-  add(status(30, [idle, done]), { id: 40, role: 'user' },
-    { id: 45, role: 'workbench', workbench: { kind: 'report' } },
-    status(50, [done, idle]), status(60, [blocked, done]), status(70, [idle, done]));
-  assert.deepEqual(notices(), [[30, false], [50, true], [60, false], [70, false]]);
-  add(status(10, [done]), status(20, [done, idle]));
-  assert.deepEqual(notices(), [[10, false], [20, false], [30, true], [50, true], [60, false], [70, false]]);
-  add(status(80, [{ ...idle, title: 'Updated review' }, done]));
-  assert.deepEqual(notices().at(-1), [80, false]);
 });
 
 test('expert assignments show the sender and Markdown body as Workbench records', () => {
@@ -1791,6 +1773,48 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
     }
   }
   assert.notEqual(...workers);
+});
+
+test('chat history leaves roster notices out of the timeline and keeps reports and confirmations available', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const user = (id, text) => ({ id, text, role: 'user' });
+  const roster = '[Workbench direction · subagent updates]\n'
+    + '[{"pane":"%3","title":"Build","state":"blocked","blockedReason":"hook_review"}]';
+  const confirmation = { id: 'answer-request', title: 'Choose a target', state: 'pending' };
+  const local = {
+    request(method, { before }) {
+      if (method === 'confirmations') return { items: [confirmation] };
+      assert.equal(method, 'history');
+      if (before) return { before: null, messages: [user(12, roster)] };
+      return { before: 19, messages: [
+        user(20, roster),
+        user(21, '[Workbench direction · Subagent report · %3]\nChecks complete'),
+        user(22, '[Workbench direction · Expert assignment · %7]\nCheck the build'),
+        user(23, 'Example roster:\n' + roster),
+        user(24, '[Workbench direction · subagent updates]\n[{"pane":"%3","state":"done"}]'),
+      ] };
+    },
+    cleanup() {},
+    close() {},
+  };
+  const gateway = await startServer({ store, local, localName: 'fixture', origin, listen: 'localhost:0' });
+  t.after(() => gateway.close());
+  const get = async (path) => {
+    const response = await fetch('http://127.0.0.1:' + gateway.address.port + path, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const latest = await get('/api/history');
+  assert.equal(latest.before, 19);
+  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23]);
+  assert.deepEqual(latest.messages[0].workbench, { kind: 'report', pane: '%3', title: 'Build' });
+  assert.equal(latest.messages[1].workbench.kind, 'assignment');
+  assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
+  assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
+  assert.deepEqual(await get('/api/confirmations'), { items: [confirmation] });
 });
 
 test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {

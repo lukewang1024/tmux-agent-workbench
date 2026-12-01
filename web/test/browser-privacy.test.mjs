@@ -280,7 +280,10 @@ async function assertCleared(page) {
     keys: Object.keys(localStorage).filter((key) => key.startsWith(prefix)),
     preference: localStorage.getItem('workbench.link-opening'),
     history: history.state,
-  }), chatPrefix), { text: false, hidden: false, input: '', attachments: 0, keys: [], preference: 'balanced', history: null });
+    navigationKeys: Object.keys(sessionStorage).filter((key) => key.startsWith('workbench.navigation-v1/')),
+    path: location.pathname,
+  }), chatPrefix), { text: false, hidden: false, input: '', attachments: 0, keys: [], preference: 'balanced',
+    history: null, navigationKeys: [], path: '/' });
 }
 
 test('browser keeps drafts across refresh and outages, and clears every signed-in tab at revocation', { skip: !playwright, timeout: 35_000 }, async (t) => {

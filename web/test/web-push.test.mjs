@@ -12,6 +12,7 @@ import { completionSummary } from '../completion-summary.mjs';
 import { History } from '../history.mjs';
 import { loadLocale } from '../i18n.mjs';
 import { completionFromHash, completionHref, findCompletionAgent } from '../public/push-route.js';
+import { workspacePathPattern } from '../public/workspace-route.js';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
@@ -105,6 +106,36 @@ test('the service worker displays the optional summary in the native notificatio
   assert.deepEqual(displayed.map(({ title, options }) => [title, options.body, options.data.href]), [
     [title, undefined, url], [title, 'Build completed', url], [title, undefined, url],
   ]);
+});
+
+test('the service worker serves cached navigation paths and routes notifications to an open workspace', async () => {
+  const origin = 'https://workbench.example';
+  const handlers = new Map();
+  const messages = [];
+  const seen = [];
+  const client = { url: origin + '/agents/11111111-2222-3333-4444-555555555555',
+    async focus() { return this; }, postMessage(value) { messages.push(value.href); } };
+  const self = { location: { origin }, clients: { matchAll: async () => [client] },
+    addEventListener(event, handler) { handlers.set(event, handler); } };
+  const script = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
+  runInNewContext(script.replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)), {
+    self, location: self.location, URL, AbortSignal, WORKBENCH_BROWSER_MODULES: [],
+    fetch: async () => { throw new Error('Offline'); },
+    caches: { async open() { return { match: async (path) => { seen.push(path); return 'cached shell'; } }; } },
+  });
+  const navigate = (path, respondWith) => handlers.get('fetch')({
+    request: { method: 'GET', mode: 'navigate', url: origin + path }, respondWith,
+  });
+  for (const path of ['/agents', client.url.slice(origin.length), '/sessions', '/kanban/12']) {
+    assert.equal(await new Promise((resolve) => navigate(path, resolve)), 'cached shell');
+  }
+  navigate('/api/workspace', () => assert.fail('API must remain a network request'));
+  assert.deepEqual(seen, ['/', '/', '/', '/']);
+  const href = completionHref('local', finished);
+  await new Promise((resolve) => handlers.get('notificationclick')({
+    notification: { data: { href }, close() {} }, waitUntil: resolve,
+  }));
+  assert.deepEqual(messages, [href]);
 });
 
 test('gateway sends encrypted Done push independently of browser requests and keeps subscriptions private', async (t) => {

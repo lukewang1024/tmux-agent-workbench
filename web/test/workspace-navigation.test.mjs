@@ -75,6 +75,9 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
         const results = tasks.filter((task) => (!state || task.state === state) && task.id < before);
         return route.fulfill({ json: { tasks: results.slice(0, 3), next: results.length > 3 ? results[2].id : null } });
       }
+      if (url.pathname === '/api/kanban/10') {
+        return route.fulfill({ json: { id: 10, state: 'blocked', title: 'Blocked card', description: 'Blocked example' } });
+      }
       if (url.pathname === '/api/workspace') {
         const working = { id: 'work', title: 'Working agent', kind: 'codex', state: 'working',
           pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
@@ -104,12 +107,15 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
       rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
     const gear = page.locator('#overlay .sheet-head #settings-trigger');
     await gear.waitFor();
+    const machine = page.locator('#overlay .sheet-head #machine');
+    assert.ok((await machine.boundingBox()).x < (await gear.boundingBox()).x);
     assert.equal(await page.locator('#overlay #close').isVisible(), false);
     assert.equal(await menu.locator('button').count(), 3);
     await page.touchscreen.tap(380, 800);
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
     await menu.locator('.sheet-row').nth(1).tap();
+    assert.equal(new URL(page.url()).pathname, '/kanban');
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
     const activeLane = (state) => page.locator('.kanban-lane[data-state="' + state + '"]:not([inert]):not([hidden])');
@@ -159,6 +165,20 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await page.reload();
     await activeLane('blocked').waitFor();
     assert.equal(await laneNames().then((lanes) => lanes.length), 6);
+    await activeLane('blocked').getByText('Blocked card').tap();
+    assert.equal(new URL(page.url()).pathname, '/kanban/10');
+    await page.reload();
+    await page.locator('#kanban-task-dialog').getByText('Blocked example').waitFor();
+    await page.locator('#kanban-task-close').tap();
+    await page.waitForURL('**/kanban');
+    await page.locator('#modules').tap();
+    await machine.tap();
+    await menu.locator('.sheet-row').filter({ hasText: 'Fixture' }).tap();
+    await page.reload();
+    await activeLane('blocked').waitFor();
+    await page.locator('#modules').tap();
+    assert.equal(await machine.locator('#scope').textContent(), 'Fixture');
+    await page.keyboard.press('Escape');
 
     tasks = [{ id: 7, state: 'review', title: 'Review only' }];
     await page.locator('#modules').tap();
@@ -176,6 +196,78 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await menu.getByRole('button', { name: 'Sessions', exact: true }).tap();
     assert.equal(await filterSlot.isVisible(), false);
     assert.deepEqual(errors, []);
+  });
+
+test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',
+  { skip: !playwright, timeout: 30_000 }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const record = (id, title, part, thread) => ({
+      id, title, thread, kind: 'codex', state: 'idle', chat: true,
+      pane: { key: '1.2.' + part + '.4', pane: '%' + part, window: '@' + part, session: '$2', index: 0 },
+    });
+    const first = record('one', 'First conversation', 5, '01944000-1111-7777-aaaa-555555555555');
+    let second = record('two', 'Second conversation', 6, '01944000-1111-7777-aaaa-666666666666');
+    const testPage = async (viewport, mobile = false) => {
+      const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+      page.setDefaultTimeout(6500);
+      await page.route('**/api/**', async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/api/session') return route.continue();
+        if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+          id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+          agents: [first, second], pinnedAgents: [second], sessions: [{
+            id: '$2', title: 'Test session', pane: first.pane,
+            windows: [{ id: first.pane.window, index: 1, title: 'Test window', panes: [first.pane] }],
+          }],
+        }] } });
+        if (url.pathname === '/api/history') return route.fulfill({ json: {
+          before: null, messages: [{ id: 1, role: 'user', text: url.searchParams.get('thread') === first.thread ? 'First history' : 'Second history' }],
+        } });
+        return route.fulfill({ json: {} });
+      });
+      await page.goto(origin);
+      return page;
+    };
+    const desktop = await testPage({ width: 1440, height: 900 });
+    const group = desktop.locator('#groups');
+    const detail = (page, title) => page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
+    await group.getByText(first.title, { exact: true }).click();
+    const firstPath = new URL(desktop.url()).pathname;
+    assert.match(firstPath, /^\/agents\/[a-f0-9-]{36}$/);
+    await group.getByText(second.title, { exact: true }).click();
+    const secondPath = new URL(desktop.url()).pathname;
+    assert.notEqual(secondPath, firstPath);
+    assert.ok(!secondPath.includes(second.thread));
+    second = record('resumed', second.title, 7, second.thread);
+    await desktop.reload();
+    await detail(desktop, second.title);
+    await desktop.locator('#messages').getByText('Second history').waitFor();
+    assert.equal(new URL(desktop.url()).pathname, secondPath);
+    await desktop.goBack();
+    await detail(desktop, first.title);
+    await desktop.goForward();
+    await detail(desktop, second.title);
+
+    await desktop.locator('#modules').click();
+    await desktop.locator('#sheet-body').getByRole('button', { name: 'Sessions', exact: true }).click();
+    assert.equal(new URL(desktop.url()).pathname, '/sessions');
+    await group.getByText('Test session', { exact: true }).click();
+    await group.locator('.pane-row').waitFor();
+    const sessionPath = new URL(desktop.url()).pathname;
+    assert.match(sessionPath, /^\/sessions\/[a-f0-9-]{36}$/);
+    await desktop.reload();
+    await group.locator('.pane-row').waitFor();
+    assert.equal(new URL(desktop.url()).pathname, sessionPath);
+    await desktop.close();
+
+    const mobile = await testPage({ width: 390, height: 844 }, true);
+    await mobile.locator('#groups').getByText(first.title, { exact: true }).tap();
+    await detail(mobile, first.title);
+    await mobile.reload();
+    await detail(mobile, first.title);
+    assert.equal(await mobile.locator('#detail').isVisible(), true);
+    assert.equal(await mobile.locator('#list').isVisible(), false);
+    await mobile.close();
   });
 
 test('chat activity shows both lists and refresh inserts late history in recorded order',

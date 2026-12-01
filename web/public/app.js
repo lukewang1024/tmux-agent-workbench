@@ -6,7 +6,7 @@ import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, directionStatusDuplicates, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
@@ -34,6 +34,8 @@ import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { catalogConfirmationMs, WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
+import { clearWorkspaceViews, parseWorkspacePath, readWorkspaceMachine, readWorkspaceView,
+  writeWorkspaceMachine, writeWorkspaceView } from './workspace-route.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceSearch } from './workspace-search.js?v=WORKBENCH_CACHE_VERSION';
 
 const { language, messages } = WORKBENCH_LOCALE;
@@ -139,8 +141,8 @@ let syncing = false;
 let launching = null;
 let installPrompt;
 let enrollment = readEnrollment();
-// Keep thread and pane references in the live document.
 const historyViews = new Map();
+let pendingWorkspaceView;
 const selection = new Map();
 const selectedPane = new Map();
 const workspaceChanges = new WorkspaceChanges();
@@ -377,8 +379,9 @@ function connectionChanged(session) {
   if (!session.authenticated) {
     if (firstCheck) {
       chatState.forget();
+      clearWorkspaceViews();
       chatInput.value = '';
-      if (history.state?.workbench) {
+      if (history.state?.workbench || parseWorkspacePath(location.pathname)?.reference) {
         stripHistoryReferences();
         void pushSettings.clearBrowser();
       }
@@ -404,7 +407,7 @@ function showSheet(title, contents, { navigation = false, ...options } = {}) {
   pickerSheet.close();
   byId('sheet-title').textContent = title;
   byId('close').hidden = navigation;
-  byId('settings-trigger').hidden = !navigation;
+  byId('navigation-actions').hidden = !navigation;
   byId('sheet-body').replaceChildren(...contents);
   mainSheet.open(options);
 }
@@ -470,24 +473,98 @@ function currentHistoryView() {
 }
 
 function writeHistoryView(method, view) {
-  const current = history.state?.workbench;
-  const reference = method === 'replaceState' && historyViews.has(current) ? current : crypto.randomUUID();
-  historyViews.set(reference, view);
   const url = new URL(location.href);
-  if (view.route === 'kanban') url.searchParams.set('view', 'kanban');
-  else if (url.searchParams.get('view') === 'kanban') url.searchParams.delete('view');
+  const previousPath = parseWorkspacePath(url.pathname);
+  const current = history.state?.workbench;
+  const previous = historyViews.has(current) ? current : previousPath?.reference;
+  const reference = method === 'replaceState' && previous ? previous : crypto.randomUUID();
+  historyViews.set(reference, view);
+  if (view.route === 'kanban') {
+    const task = kanbanTaskId(url);
+    url.pathname = task ? kanbanTaskHref(task) : '/kanban';
+    url.searchParams.delete('task');
+  } else if (view.route === 'agents' || view.route === 'sessions') {
+    const details = view.selected || view.scope !== 'all' || view.agentTerminal || view.sessions?.length || view.pinnedSessions?.length;
+    url.pathname = '/' + view.route + (details ? '/' + reference : '');
+    if (details) writeWorkspaceView(reference, accessView, view);
+  }
+  if (url.searchParams.get('view') === 'kanban') url.searchParams.delete('view');
   history[method]({ workbench: reference }, '', url);
 }
 
 function stripHistoryReferences() {
   const url = new URL(location.href);
+  if (parseWorkspacePath(url.pathname)) url.pathname = '/';
   for (const key of ['task', 'direction', 'executor']) url.searchParams.delete(key);
   if (completionFromHash(url.hash)) url.hash = '';
   history.replaceState(null, '', url);
 }
 
 function historyView(up, backAgent = currentHistoryView()?.backAgent) {
-  return { route, scope, opened, selected: activeKey || null, up, backAgent };
+  return { route, scope, opened, selected: activeKey || null, up, backAgent,
+    conversation: active && { node: active.node, thread: active.thread },
+    ...(route === 'sessions' && {
+      pane: selectedPane.get(activeKey), sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
+    }),
+  };
+}
+
+function rememberWorkspaceView() {
+  pendingWorkspaceView = null;
+  const current = currentHistoryView();
+  writeHistoryView('replaceState', { ...current, ...historyView(Boolean(current?.up)) });
+}
+
+function restoreSessionList(saved, key) {
+  expandedSessions.clear();
+  expandedPinnedSessions.clear();
+  for (const item of saved.sessions || []) expandedSessions.add(item);
+  for (const item of saved.pinnedSessions || []) expandedPinnedSessions.add(item);
+  if (key && saved.pane) selectedPane.set(key, saved.pane);
+}
+
+function restoreWorkspaceView() {
+  const saved = pendingWorkspaceView;
+  if (!saved) return false;
+  const node = saved.conversation?.node || saved.agentTerminal?.node || saved.scope;
+  const machine = machines.find(({ id }) => id === node);
+  if (machine && (machine.state !== 'online' || machine.snapshotAvailable === false)) return false;
+
+  scope = machines.some(({ id }) => id === saved.scope) ? saved.scope : 'all';
+  const records = scopedMachines().flatMap((item) =>
+    workspaceRecords(item, route).map((record) => withMachine(record, item)));
+  const thread = route === 'agents' ? saved.conversation?.thread : null;
+  const sameThread = (item) => !thread || item.thread === thread || item.threadAlias === thread;
+  let record = saved.selected && records.find((item) => recordKey(item) === saved.selected && sameThread(item));
+  if (!record && thread) {
+    const matches = records.filter((item) => item.node === node && !item.stale && !item.exited && sameThread(item));
+    if (matches.length && matches.every((item) => recordKey(item) === recordKey(matches[0]))) record = matches[0];
+  }
+  const key = recordKey(record);
+  selection.set(route, key || null);
+  opened = Boolean(key && saved.opened);
+  if (route === 'sessions') restoreSessionList(saved, key);
+  pendingWorkspaceView = null;
+  paintWorkspace({ revealDirection: Boolean(key) });
+  const terminal = route === 'agents' && restoreAgentTerminal(saved.agentTerminal);
+  writeHistoryView('replaceState', { ...historyView(Boolean(saved.up)), ...(terminal && { agentTerminal: terminal }) });
+  paintDetailBack();
+  return true;
+}
+
+function selectWorkspaceLocation(url) {
+  const parsed = parseWorkspacePath(url.pathname);
+  const requested = parsed?.route || (url.searchParams.get('view') === 'kanban' || kanbanTaskId(url) ? 'kanban' : 'agents');
+  route = requested === 'kanban' && !localAccess ? 'agents' : requested;
+  const cached = readWorkspaceView(parsed?.reference, accessView);
+  pendingWorkspaceView = cached?.route === route ? cached : null;
+  scope = pendingWorkspaceView?.scope || readWorkspaceMachine(accessView);
+  opened = false;
+  if (pendingWorkspaceView || parsed?.reference || completionFromHash(url.hash)) selection.set(route, null);
+  else selection.delete(route);
+  paint();
+  if (!pendingWorkspaceView) save('replaceState');
+  else if (machines.length) restoreWorkspaceView();
 }
 
 function save(method, up = false, backAgent = null) {
@@ -517,6 +594,7 @@ function navigate(target, node = scope) {
   closeSheet();
   hideAgentTerminal();
   toolDetails.close();
+  pendingWorkspaceView = null;
   launching = null;
   route = target;
   scope = node;
@@ -532,6 +610,7 @@ function back() {
   if (route === 'agents' && linkPanel.isOpen) { linkPanel.close(); return; }
   if (currentHistoryView()?.linkPreview) { history.back(); return; }
   if (currentHistoryView()?.up) { history.back(); return; }
+  pendingWorkspaceView = null;
   opened = false;
   paint();
   save('replaceState');
@@ -572,7 +651,6 @@ function paintHeader() {
   if (hidden) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !signedIn;
-  byId('machine').hidden = !isWorkspace();
   byId('search-trigger').hidden = !isWorkspace();
   byId('new-agent').disabled = !machines.some(canLaunchAgent);
   const machine = machines.find(({ id }) => id === scope);
@@ -1068,6 +1146,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pin
     if (sessions.has(key)) sessions.delete(key);
     else sessions.add(key);
     paintCollection();
+    rememberWorkspaceView();
   };
   const row = agentListItem(item, {
     t, key, focusKey, pinned, pinnedSection, pinnedMember, reorderable,
@@ -1231,6 +1310,7 @@ function paintCollection() {
 }
 
 function openRecord(item, { target = route, node = scope } = {}) {
+  pendingWorkspaceView = null;
   hideAgentTerminal();
   toolDetails.close();
   const changesWorkspace = route !== target || scope !== node;
@@ -1288,6 +1368,7 @@ function openSearchResult({ node, id, pane, route: target }) {
     const key = recordKey(item);
     expandedSessions.add(key);
     paintCollection();
+    rememberWorkspaceView();
     agentGroups.querySelector(`.group > .session-record > .record-title-group [data-record="${CSS.escape(key)}"]`)
       ?.focus();
     return;
@@ -1482,6 +1563,7 @@ function renderSessionTree(session) {
         selectedPane.set(recordKey(session), pane.key);
         if (opened && activeKey === recordKey(session)) {
           paintWorkspace();
+          rememberWorkspaceView();
           acknowledgeOpened(session, pane.key);
         } else openRecord(session);
       };
@@ -1530,6 +1612,7 @@ function paintSessionPanes(empty) {
     if (route !== 'sessions' || activeKey !== session) return;
     selectedPane.set(session, key);
     paintWorkspace();
+    rememberWorkspaceView();
     acknowledgeOpened(active, key);
   });
   terminalView.open(active.node, pane);
@@ -2177,10 +2260,6 @@ function readableMessages(rows) {
     if (workbench?.kind === 'report') return [workbench.author, row.text].filter(Boolean).join('\n');
     if (workbench?.kind === 'assignment') return [t('directionAssignmentFrom') + ' ' + workbench.author, row.text].join('\n');
     if (workbench?.kind === 'task') return [t('kanbanNotice', { id: workbench.id }), workbench.title, row.text].join('\n');
-    if (workbench?.kind === 'status') {
-      return [t('directionStatus'), ...workbench.members.map(({ author, state, blockedReason }) =>
-        author + ' · ' + directionStateName(state, blockedReason))].join('\n');
-    }
     return row.quote
       ? [quoteLabel(row.quote), row.quote.excerpt.split('\n').map((line) => '> ' + line).join('\n'), row.text]
         .filter(Boolean).join('\n\n')
@@ -2449,7 +2528,10 @@ function workbenchMessageHeading({ kind, author }, row, pick) {
 
 function setKanbanTaskLocation(id) {
   const url = new URL(location.href);
-  if (id != null) url.searchParams.set('task', id);
+  if (route === 'kanban') {
+    url.pathname = id == null ? '/kanban' : kanbanTaskHref(id);
+    url.searchParams.delete('task');
+  } else if (id != null) url.searchParams.set('task', id);
   else url.searchParams.delete('task');
   if (url.href !== location.href) history.replaceState(history.state, '', url);
 }
@@ -2507,12 +2589,12 @@ async function openKanbanAssignee(owner, executor, trigger) {
 }
 
 function kanbanTaskId(url) {
-  const task = url.searchParams.get('task');
+  const task = parseWorkspacePath(url.pathname)?.task || url.searchParams.get('task');
   return /^[1-9]\d*$/.test(task || '') && Number.isSafeInteger(Number(task)) ? task : null;
 }
 
 function openWorkbenchLink(url, trigger) {
-  if (url.origin !== location.origin || url.pathname !== '/') return false;
+  if (url.origin !== location.origin || (url.pathname !== '/' && !parseWorkspacePath(url.pathname))) return false;
   const task = kanbanTaskId(url);
   if (task) {
     showKanbanTask({ id: task, title: t('kanbanNotice', { id: task }) }, trigger);
@@ -2604,33 +2686,6 @@ function messageContent(text, human, images = [], preview, quote) {
     if (!transcript?.selected) linkPanel.openDiagram(source, trigger);
   });
   return body;
-}
-
-function directionStatusList(members, machine) {
-  const list = make('ul', 'direction-status-list');
-  const chats = directionChats();
-  for (const { author, state, pane, blockedReason } of members) {
-    const item = make('li');
-    const match = chats?.members.find((entry) =>
-      entry.chat && entry.pane.key !== chats.pane && entry.pane.pane === pane && entry.title === author);
-    const content = match ? button('', 'direction-status-member', (event) => {
-      if (transcript?.selected) return;
-      event.stopPropagation();
-      const latest = directionChats();
-      const target = latest?.members.find((entry) => entry.chat && entry.pane.key === match.pane.key);
-      if (!target) { toast(t('directionChatUnavailable')); return; }
-      openDirectionMember(latest.machine, target);
-    }) : make('span', 'direction-status-member');
-    const label = directionStateName(state, blockedReason);
-    content.dataset.tooltip = label;
-    const dot = make('span', 'state-dot');
-    dot.setAttribute('aria-hidden', 'true');
-    dot.style.setProperty('--state-color', stateToken(state, machine));
-    content.append(dot, make('span', 'status-author', author), make('span', 'sr-only', label));
-    item.append(content);
-    list.append(item);
-  }
-  return list;
 }
 
 function followChatLink(event) {
@@ -2737,10 +2792,9 @@ function renderHistory(target, added, older) {
   const scroller = byId('history');
   const height = scroller.scrollHeight;
   const top = scroller.scrollTop;
-  const hasStatus = added.some((row) => row.workbench?.kind === 'status');
   const late = !older && added[0]?.id < Number(messages.lastElementChild?.dataset.historyId);
-  const anchor = (late || older && hasStatus) ? [...messages.children].find((row) =>
-    row.classList.contains('message') && !row.classList.contains('workbench-status')
+  const anchor = late ? [...messages.children].find((row) =>
+    row.classList.contains('message')
     && row.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top) : null;
   const anchorTop = anchor?.getBoundingClientRect().top;
   const { changed: deliveriesChanged, previews } = reconcileDeliveries(target.key, added);
@@ -2809,9 +2863,6 @@ function renderHistory(target, added, older) {
     } else if (workbench?.kind === 'task') {
       element.setAttribute('aria-label', t('kanbanNotice', { id: workbench.id }));
       element.append(kanbanNoticeHeading(workbench, pick), messageContent(row.text, false));
-    } else if (workbench?.kind === 'status') {
-      element.setAttribute('aria-label', t('directionStatus'));
-      element.append(pick, directionStatusList(workbench.members, machine));
     } else {
       element.setAttribute('aria-label', t(human ? 'you' : 'agent'));
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
@@ -2824,19 +2875,6 @@ function renderHistory(target, added, older) {
     }
     return element;
   });
-  if (hasStatus) {
-    let selectionChanged = false;
-    for (const [id, duplicate] of directionStatusDuplicates(target.rows)) {
-      const element = target.elements.get(id);
-      element.hidden = duplicate;
-      if (duplicate && target.selected?.delete(id)) {
-        element.querySelector('.message-pick').checked = false;
-        element.classList.remove('picked');
-        selectionChanged = true;
-      }
-    }
-    if (selectionChanged) paintMessageSelection();
-  }
   insertHistoryRows(messages, rows);
 
   const newFolds = [];
@@ -2981,11 +3019,14 @@ function switchMachine() {
   const all = { id: 'all', name: t('allMachines') };
   const rows = [all, ...machines].map((item) => {
     const row = choice(item.name, nodeStates[item.state] || t('machineCount', { count: machines.length }), () => {
+      closeSheet();
+      if (scope === item.id) return;
+      pendingWorkspaceView = null;
       scope = item.id;
+      writeWorkspaceMachine(accessView, scope);
       opened = false;
       launching = null;
-      closeSheet();
-      paintWorkspace();
+      paint();
       save('replaceState');
     });
     row.setAttribute('aria-current', String(scope === item.id));
@@ -2993,8 +3034,8 @@ function switchMachine() {
     return row;
   });
   overlay.style.setProperty('--menu-end', Math.max(8, innerWidth - byId('home-bar').getBoundingClientRect().right + 8) + 'px');
-  const trigger = byId('machine');
-  actionSheet(t('switchMachine'), rows, mobile.matches ? null : trigger, trigger, { position: 'end' });
+  const trigger = byId('modules');
+  actionSheet(t('switchMachine'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
 
 function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope) {
@@ -3059,7 +3100,9 @@ const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/ap
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
   workspaceSearch.update(machines);
-  if (isWorkspace()) paintWorkspace();
+  if (isWorkspace()) {
+    if (!restoreWorkspaceView()) paintWorkspace();
+  }
   else {
     paintPalette();
     if (route === 'kanban') paintHeader();
@@ -3256,7 +3299,10 @@ function signedOn(direct = false, restoreDrafts = false) {
   if (signedIn || logoutPending) return;
   const previousView = sessionMarker(sessionViewKey);
   if (restoreDrafts && (previousView === accessView || (!previousView && direct))) chatState.restore(t('sendUnconfirmed'));
-  else chatState.forget();
+  else {
+    chatState.forget();
+    clearWorkspaceViews();
+  }
   sessionMarker(sessionViewKey, accessView);
   nextAuthGeneration();
   signedIn = true;
@@ -3265,14 +3311,8 @@ function signedOn(direct = false, restoreDrafts = false) {
   disconnectedSignOut.hidden = direct;
   status('login-error');
   const url = new URL(location.href);
-  route = localAccess && (url.searchParams.get('view') === 'kanban' || kanbanTaskId(url))
-    ? 'kanban' : 'agents';
   overview = '';
-  scope = 'all';
-  opened = false;
-  if (completionFromHash(location.hash)) selection.set('agents', null);
-  paint();
-  save('replaceState');
+  selectWorkspaceLocation(url);
   refresh(true);
   if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
     const destination = new URL(location.href);
@@ -3290,6 +3330,7 @@ function signedOut() {
   browserSignInRequested = false;
   disconnectedSignOut.hidden = true;
   route = 'login';
+  pendingWorkspaceView = null;
   scope = 'all';
   opened = false;
   overview = '';
@@ -3348,6 +3389,7 @@ function signedOut() {
     control.removeAttribute('aria-label');
   }
   historyViews.clear();
+  clearWorkspaceViews();
   stripHistoryReferences();
   viewRevision++;
   paint();
@@ -3528,6 +3570,18 @@ function hideAgentTerminal() {
     terminalInvoker.focus({ preventScroll: true });
   } else if (active) focus('detail-name');
   terminalInvoker = null;
+}
+
+function restoreAgentTerminal(terminal) {
+  if (!terminal || disconnected) return;
+  const { node, pane: key } = terminal;
+  const machine = machines.find(({ id }) => id === node);
+  const pane = machine?.sessions?.map((session) => sessionPane(session, key)).find(Boolean)
+    || machine?.agents?.find((agent) => agent.pane?.key === key)?.pane;
+  if (!pane) return;
+  const title = terminal.title || directionWindowTitle(t, pane.windowName || pane.pane, [pane]);
+  showAgentTerminal(node, pane, title);
+  return { node, pane: key, title };
 }
 
 function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}) {
@@ -3714,17 +3768,24 @@ window.addEventListener('hashchange', () => {
   }
 });
 window.addEventListener('popstate', (event) => {
+  const url = new URL(location.href);
   const saved = historyViews.get(event.state?.workbench);
   if (!saved?.agentTerminal) hideAgentTerminal();
-  if (!signedIn || !saved) {
+  if (!signedIn) {
     if (event.state?.workbench) stripHistoryReferences();
     return;
   }
   viewRevision++;
   launching = null;
+  pendingWorkspaceView = null;
   workspaceSearch.close();
   closeSheet();
   appSettings.close();
+  if (!saved) {
+    selectWorkspaceLocation(url);
+    openWorkbenchLink(url);
+    return;
+  }
   const sameChat = route === 'agents' && saved.route === route && saved.scope === scope
     && saved.opened === opened && saved.selected === activeKey;
   if (!sameChat) hideAgentTerminal();
@@ -3739,6 +3800,7 @@ window.addEventListener('popstate', (event) => {
     scope = saved.scope;
     opened = saved.opened;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
+    if (route === 'sessions') restoreSessionList(saved, saved.selected);
     paint({ revealDirection: opened });
   }
   if (route === 'agents' && transcript && saved.messageSelection === transcript.key) {
@@ -3747,13 +3809,8 @@ window.addEventListener('popstate', (event) => {
   } else clearMessageSelection();
   paintDetailBack();
   linkPanel.restore(route === 'agents' && Boolean(saved.linkPreview), sameChat);
-  if (route === 'agents' && saved.agentTerminal && !disconnected) {
-    const { node, pane: key, title } = saved.agentTerminal;
-    const machine = machines.find(({ id }) => id === node);
-    const pane = machine?.sessions?.map((session) => sessionPane(session, key)).find(Boolean)
-      || machine?.agents?.find((agent) => agent.pane?.key === key)?.pane;
-    if (pane) showAgentTerminal(node, pane, title);
-  }
+  if (route === 'agents') restoreAgentTerminal(saved.agentTerminal);
+  if (kanbanTaskId(url)) openWorkbenchLink(url);
 });
 mobile.addEventListener('change', () => {
   if (isWorkspace()) paintWorkspace();
@@ -3812,7 +3869,9 @@ function watchAppUpdates() {
     const { type, version, href } = event.data || {};
     if (signedIn && type === 'workbench-completion' && typeof href === 'string' && href.startsWith('/#')
         && completionFromHash(href.slice(1))) {
-      history.replaceState(history.state, '', href);
+      const url = new URL(location.href);
+      url.hash = href.slice(1);
+      history.replaceState(history.state, '', url);
       refresh(true);
       return;
     }

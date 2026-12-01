@@ -2,7 +2,7 @@ import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function kanbanTaskHref(id) {
-  return '/?' + new URLSearchParams({ task: String(id) });
+  return '/kanban/' + id;
 }
 
 function assigneeHref(owner, executor) {
