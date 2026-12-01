@@ -13,16 +13,28 @@ export function mountPinOrder(root, { onMove, onCancel }) {
   let drag;
 
   function pointAt(x, y) {
-    const target = document.elementFromPoint(x, y)?.closest('[data-pin-key]');
-    if (!target || target === drag.row || !drag.rack.contains(target)) return null;
-    const { top, height } = target.getBoundingClientRect();
-    return { target, before: y < top + height / 2 };
+    const hit = document.elementFromPoint(x, y)?.closest('[data-pin-key], [data-pin-member]');
+    if (hit?.parentElement !== drag.rack) return null;
+    const row = hit.dataset.pinMember
+      ? drag.items.find((item) => item.dataset.pinKey === hit.dataset.pinMember) : hit;
+    const index = drag.items.indexOf(row);
+    if (index < 0) return null;
+    const { top, height } = row.getBoundingClientRect();
+    // Both sides of a shared gap use the following row's leading edge.
+    const gap = index + Number(hit !== row || y >= top + height / 2);
+    const next = drag.items[gap];
+    if (next === drag.row || drag.items[gap - 1] === drag.row) return null;
+    if (next) return { target: next, line: next, before: true };
+    let line = row;
+    while (line.nextElementSibling?.dataset.pinMember === row.dataset.pinKey) line = line.nextElementSibling;
+    return { target: row, line, before: false };
   }
 
   function mark(point) {
-    if (drag.point) delete drag.point.target.dataset.pinDrop;
+    if (drag.point?.line === point?.line && drag.point?.before === point?.before) return;
+    if (drag.point) delete drag.point.line.dataset.pinDrop;
     drag.point = point;
-    if (point) point.target.dataset.pinDrop = point.before ? 'before' : 'after';
+    if (point) point.line.dataset.pinDrop = point.before ? 'before' : 'after';
   }
 
   function stop(pointer, drop) {
@@ -42,7 +54,8 @@ export function mountPinOrder(root, { onMove, onCancel }) {
     const rack = row?.closest('.pinned-records');
     if (!rack) return;
     grip.setPointerCapture(event.pointerId);
-    drag = { pointer: event.pointerId, row, rack, x: event.clientX, y: event.clientY };
+    const items = [...rack.querySelectorAll(':scope > [data-pin-key]')];
+    drag = { pointer: event.pointerId, row, rack, items, x: event.clientX, y: event.clientY };
   });
   root.addEventListener('pointermove', (event) => {
     if (drag?.pointer !== event.pointerId) return;

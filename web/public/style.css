@@ -118,10 +118,10 @@ button:disabled { opacity: .51; cursor: default; }
 [data-pin-dragging] { opacity: .65; }
 [data-pin-dragging] .pin-grip { cursor: grabbing; }
 .record-row[data-pin-drop]::after {
-  content: ""; position: absolute; inset-inline: 0; block-size: 2px;
+  content: ""; position: absolute; inset-inline: 8px; block-size: 2px;
   background: var(--accent); pointer-events: none; z-index: 1;
 }
-.record-row[data-pin-drop="before"]::after { inset-block-start: 0; }
+.record-row[data-pin-drop="before"]::after { inset-block-start: -1px; }
 .record-row[data-pin-drop="after"]::after { inset-block-end: 0; }
 @media (pointer: coarse) { .record-actions .pin-grip { min-width: 36px; min-height: 44px; } }
 .expert-row .agent-meta { font-weight: 650; }

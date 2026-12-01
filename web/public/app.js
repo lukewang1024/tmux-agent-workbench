@@ -1052,10 +1052,13 @@ function paintCollection() {
       rack.dataset.pinnedFor = route + '/' + machine.id;
       rack.append(make('h4', 'subheading', t('pinned')));
       for (const item of pinned) {
-        rack.append(recordRow(item, machine, true, focusKey, { pinnedSection: true, reorderable: canReorder && !!item.pinOrderKey }));
+        const reorderable = canReorder && Boolean(item.pinOrderKey);
+        rack.append(recordRow(item, machine, true, focusKey, { pinnedSection: true, reorderable }));
         if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) rack.append(renderSessionTree(item));
         for (const member of pinnedMembers?.get(item.id) || []) {
-          rack.append(recordRow(member, machine, false, focusKey, { pinnedMember: true }));
+          const memberRow = recordRow(member, machine, false, focusKey, { pinnedMember: true });
+          if (reorderable) memberRow.dataset.pinMember = item.pinOrderKey;
+          rack.append(memberRow);
         }
       }
       header.append(rack);
