@@ -24,10 +24,19 @@ from daemon_fixture import running_daemon
 MOCK = r"""
 const { readFileSync, writeFileSync, unlinkSync, appendFileSync, renameSync } = require('node:fs');
 const { join } = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const root = __dirname;
 const argv = process.argv.slice(2);
 if (argv[0] === 'queue') {
+  if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench Task · ')) {
+    const parent = process.ppid;
+    const command = execFileSync('ps', ['-ww', '-p', String(parent), '-o', 'command='], { encoding: 'utf8' });
+    if (!command.trimStart().startsWith(process.env.WB_FIXTURE_DIRECTION_CORE + ' kanban assign ')) {
+      throw new Error('Refusing to signal a process other than the fixture Kanban assign');
+    }
+    process.kill(parent, 'SIGKILL');
+    process.exit(0);
+  }
   const reject = process.env.WB_FIXTURE_REJECT_QUEUE === '1';
   appendFileSync(join(root, reject ? 'rejected-queue.jsonl' : 'queue.jsonl'), JSON.stringify(argv) + '\n');
   process.exit(reject ? 1 : 0);
@@ -54,7 +63,7 @@ setInterval(() => {
   const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE, args,
     { env: { ...process.env, ...data.env }, encoding: 'utf8', timeout: 8000 });
   writeFileSync(data.response + '.tmp', JSON.stringify({
-    status: result.status, stdout: result.stdout, stderr: result.stderr,
+    status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr,
   }));
   renameSync(data.response + '.tmp', data.response);
 }, 20);
@@ -553,12 +562,21 @@ def main():
                     return actor(pane, 'kanban', action, str(task['id']), '--revision',
                                  str(task['revision']), *args, env=env)
 
-                task = success(change(inbox, 'assign', task, '--direction', primary['direction'],
-                                      env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                interrupted = change(inbox, 'assign', task, '--direction', primary['direction'],
+                                     env={'WB_FIXTURE_KILL_KANBAN_ASSIGN': '1'})
+                assert interrupted['signal'] == 'SIGKILL' and interrupted['status'] is None, interrupted
+                board_path = Path(environment['XDG_STATE_HOME']) / 'tmux-agent-workbench/kanban/tasks.json'
+                saved = json.loads(board_path.read_text())['tasks'][task_id]
+                previous_revision = task['revision']
+                task = success(actor(inbox, 'kanban', 'show', task_id))
+                assert task == {**saved, 'retrospective': None}
+                assert task['revision'] == previous_revision + 1 and task['history'][-1]['kind'] == 'assigned'
                 assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
                 assert task['delivery']['queuedAt'] is None and task['executor'] is None
+                assert not any(row[4].startswith(f'[Workbench Task · {task_id} ·') for row in queue_records())
                 task = success(actor(inbox, 'kanban', 'dispatch', task_id))
                 assert task['delivery']['queuedAt']
+                print('PASS Kanban survives SIGKILL during assignment and retries the saved notification')
                 assert success(actor(expert, 'kanban', 'show', task_id)) == task
                 failure(actor(sibling, 'kanban', 'show', task_id), 'task not found')
                 failure(change(sibling, 'update', task, '--note', 'unrelated edit'), 'current owners')
@@ -587,7 +605,11 @@ def main():
                 task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
                 assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread], task_notices
                 own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
-                own = success(change(inbox, 'assign', own, '--direction', primary['direction']))
+                own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
+                                     env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert own['delivery']['queuedAt'] is None
+                own = success(actor(inbox, 'kanban', 'dispatch', str(own['id'])))
+                assert own['delivery']['queuedAt']
                 own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
                 assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
