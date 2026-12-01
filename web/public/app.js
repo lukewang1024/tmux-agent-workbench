@@ -3009,7 +3009,7 @@ function inviteDevice(event) {
     panel.append(label, copy);
     sheet(title, make('p', 'sheet-copy', t('deviceInviteHelp', { count: expiresInMinutes })), panel);
   } });
-  anchoredSheet(trigger, title, form);
+  showSheet(title, [form], { trigger });
 }
 
 function authenticate(invite = null, label = null) {
