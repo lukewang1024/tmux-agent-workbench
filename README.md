@@ -400,6 +400,7 @@ owner also sees requests from its workers. The requester and owners share
 the answer and the delivery status. Agents can find an item with
 `tmux-agent-workbench direction confirmations list` and record the user's
 answer with `tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`.
+
 Mouse hover previews an item and keeps the current selection. Press Enter or
 click the selected item to focus its pane. This also applies to pinned cards.
 The bar on the left spans both lines of the foreground Agent's card and uses
@@ -757,6 +758,36 @@ view running Agents, continue Codex sessions, open interactive tmux panes, and
 connect multiple machines. The Web module uses Passkeys and can be installed
 on Android from localhost over an SSH tunnel or from an HTTPS reverse proxy.
 See [Workbench Web setup](docs/workbench-web.md).
+
+### Local task Kanban
+
+`tmux-agent-workbench kanban list` reads the shared board for this machine.
+The Inbox owner sees the whole board, a direction owner sees that direction's
+cards, and a Window Subagent sees its assignments. Use `kanban show ID` to
+read the task, history, and current revision. `kanban list --state review`
+filters a column.
+
+1. Inbox runs `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`
+   followed by `kanban assign ID --revision REV --direction UUID`.
+   Get the UUID from `kanban directions`. Use `direction create --name NAME`
+   if the request needs a new direction. Omit `--source` when the request has
+   no stable source key.
+2. The direction owner can work directly or run
+   `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
+   Use `kanban update ID --revision REV --state in-progress` when execution
+   begins. A blocker or a submission for review also needs a `--note`.
+3. The direction owner reviews the result and closes it with
+   `kanban update ID --revision REV --state done --note 'Verification'`.
+   Use `--state in-progress` from review to request more work. A missing
+   `delivery.queuedAt` on a non-null delivery is a pending notification.
+   Use `kanban dispatch ID` to retry it.
+4. Retrospective reads `kanban list --unreviewed`, opens the completed cards,
+   and records a batch with `kanban retrospective --task ID --task ID --summary 'Lessons'`.
+   `kanban retrospectives` shows the recorded batches.
+
+Commands emit JSON. Only the Inbox owner can create and assign cards. Only
+current task owners can write progress, and only the direction owner can
+close a card. Each state-changing command checks the revision it was given.
 
 ### Client-aware SSH from Termux
 

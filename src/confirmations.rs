@@ -1,17 +1,13 @@
 //! One durable record is shared by a requester and the supervisors that can
 //! act on it. Resolutions are saved before being sent to any Agent.
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{direction, paths::Paths, server::ServerIdentity};
+use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
 
 const PAGE_SIZE: usize = 24;
 const MESSAGE_BYTES: usize = 6000;
@@ -80,19 +76,6 @@ fn clean_message(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
-fn file_lock(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| error.to_string())?;
-    file.lock_exclusive().map_err(|error| error.to_string())?;
-    Ok(file)
-}
-
 impl Board {
     pub fn new(paths: &Paths, server: &ServerIdentity) -> Self {
         Self {
@@ -101,48 +84,14 @@ impl Board {
     }
 
     fn load(&self) -> Result<BTreeMap<Uuid, Confirmation>, String> {
-        match fs::read(self.directory.join("board.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    fn ensure(&self) -> Result<(), String> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.directory)
-            .map_err(|error| error.to_string())
+        state_file::read(&self.directory.join("board.json"))
     }
 
     fn update<T>(
         &self,
         change: impl FnOnce(&mut BTreeMap<Uuid, Confirmation>) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.ensure()?;
-        let _lock = file_lock(&self.directory.join("board.lock"))?;
-        let mut board = self.load()?;
-        let result = change(&mut board)?;
-        let temporary = self.directory.join(format!(".{}.tmp", Uuid::new_v4()));
-        let save = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            serde_json::to_writer(&mut file, &board)?;
-            file.flush()?;
-            file.sync_all()?;
-            fs::rename(&temporary, self.directory.join("board.json"))?;
-            File::open(&self.directory)?.sync_all()?;
-            Ok(())
-        })();
-        if let Err(error) = save {
-            let _ = fs::remove_file(temporary);
-            return Err(error.to_string());
-        }
-        Ok(result)
+        state_file::update(&self.directory.join("board.json"), change)
     }
 
     pub fn request(
@@ -253,7 +202,7 @@ impl Board {
             })
             .cloned()
             .ok_or("confirmation was not found for this agent")?;
-        let _item_lock = file_lock(&self.directory.join(format!("{id}.lock")))?;
+        let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
         let item = self.update(|board| {
             let item = board
                 .get_mut(&id)

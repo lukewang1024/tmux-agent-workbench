@@ -24,6 +24,7 @@ tmux workspace workflow (distinct from the distributed `workbench` CLI)
 workflow: new [--prompt] task new|list|done add done promote inspect run prune projects rebuild
 agents:   agent start|list|goto|next|profiles|handoff
           direction create|ensure|status|spawn|assign|report
+tasks:    kanban list|show|directions|create|assign|delegate|update|dispatch|retrospective
 layout:   reorganise batch-worker|snapshot|apply|restore
           auto-split status|finish
 titles:   title set [task-name] [--session <direction>] | title status

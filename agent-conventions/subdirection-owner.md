@@ -20,3 +20,8 @@ the direction owner.
 When the subdirection is complete, run `agent-team direction complete` and
 leave the window open so the user can review and decide when to close it.
 Review each pane worker's result before stopping its pane.
+
+If you receive a Workbench Task, open it with
+`tmux-agent-workbench kanban show ID`. Use its current revision with
+`kanban update` to record progress, blockers and results. Submit finished
+work as `review` with a note for the direction owner.

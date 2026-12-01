@@ -144,6 +144,11 @@ enum WebConfirmationCommand {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Read and update the single-machine Workbench task board.
+    Kanban {
+        #[command(subcommand)]
+        command: tmux_agent_workbench::kanban::Command,
+    },
     /// Manage one direction expert and its subagents in a tmux session.
     Direction {
         #[command(subcommand)]
@@ -2053,6 +2058,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::SidebarSort { sort } => {
             tmux_agent_workbench::sidebar::persist_agent_sort(&paths, sort)?;
+        }
+        Command::Kanban { command } => {
+            println!("{}", tmux_agent_workbench::kanban::run(&paths, command)?);
         }
         Command::Direction { command } => {
             use tmux_agent_workbench::direction;

@@ -50,9 +50,9 @@ setInterval(() => {
   try { data = JSON.parse(readFileSync(request, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return; throw error; }
   unlinkSync(request);
-  const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE, [
-    'direction', ...data.argv,
-  ], { env: { ...process.env, ...data.env }, encoding: 'utf8', timeout: 8000 });
+  const args = data.argv[0] === 'kanban' ? data.argv : ['direction', ...data.argv];
+  const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE, args,
+    { env: { ...process.env, ...data.env }, encoding: 'utf8', timeout: 8000 });
   writeFileSync(data.response + '.tmp', JSON.stringify({
     status: result.status, stdout: result.stdout, stderr: result.stderr,
   }));
@@ -532,6 +532,69 @@ def main():
                 assert sorted(row[2] for row in queue_records() if nested['id'] in row[4]) == sorted(
                     [worker_thread, child_thread, root_thread])
                 print('PASS durable confirmations share one ID, deliver both directions and retry only outstanding recipients')
+
+                inbox = success(result(run([core, 'direction', 'create', '--name', 'Inbox'])))['pane']
+                retrospective = success(result(run([core, 'direction', 'create', '--name', 'Retrospective'])))['pane']
+                register(inbox)
+                register(retrospective)
+                choices = success(actor(inbox, 'kanban', 'directions'))['directions']
+                assert primary['direction'] in {item['direction'] for item in choices}
+                assert all(item['name'] not in ('Inbox', 'Retrospective') for item in choices)
+                create = ['kanban', 'create', '--title', 'Kanban fixture', '--description', 'Deploy after review',
+                          '--source', 'fixture:request:1']
+                failure(actor(expert, *create), 'only the Inbox')
+                task = success(actor(inbox, *create))
+                assert success(actor(inbox, *create)) == task
+                task_id = str(task['id'])
+                assert task['state'] == 'backlog' and task['revision'] == 1
+                assert success(actor(expert, 'kanban', 'list'))['tasks'] == []
+
+                def change(pane, action, task, *args, env=None):
+                    return actor(pane, 'kanban', action, str(task['id']), '--revision',
+                                 str(task['revision']), *args, env=env)
+
+                task = success(change(inbox, 'assign', task, '--direction', primary['direction'],
+                                      env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
+                assert task['delivery']['queuedAt'] is None and task['executor'] is None
+                task = success(actor(inbox, 'kanban', 'dispatch', task_id))
+                assert task['delivery']['queuedAt']
+                assert success(actor(expert, 'kanban', 'show', task_id)) == task
+                failure(actor(sibling, 'kanban', 'show', task_id), 'task not found')
+                failure(change(sibling, 'update', task, '--note', 'unrelated edit'), 'current owners')
+                failure(change(expert, 'delegate', task, '--pane', worker), 'independent Window Subagent')
+                task = success(change(expert, 'delegate', task, '--pane', owner))
+                assert task['executor']['thread'] == child_thread and task['delivery']['queuedAt']
+                failure(change(expert, 'update', task, '--state', 'in-progress'), 'outside your ownership')
+                stale = task
+                task = success(change(owner, 'update', task, '--state', 'in-progress'))
+                failure(change(owner, 'update', stale, '--note', 'old write'), 'current revision')
+                task = success(change(owner, 'update', task, '--state', 'blocked', '--note', 'waiting on input'))
+                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
+                assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
+                failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
+                assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
+                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified'))
+                assert task['state'] == 'done'
+                assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'][0]['id'] == int(task_id)
+                batch = ['kanban', 'retrospective', '--task', task_id, '--summary', 'Keep revision checks.']
+                failure(actor(expert, *batch), 'only the Retrospective')
+                summary = success(actor(retrospective, *batch))
+                assert summary['tasks'] == [int(task_id)]
+                assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
+                assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
+                failure(actor(retrospective, *batch), 'unreviewed card')
+                task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
+                assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread], task_notices
+                own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
+                own = success(change(inbox, 'assign', own, '--direction', primary['direction']))
+                own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
+                assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
+                finished = success(actor(expert, 'kanban', 'show', task_id))
+                assert finished['revision'] == task['revision'] and finished['history'] == task['history']
+                for temporary_owner in (inbox, retrospective):
+                    tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
+                print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
 
                 def detached(thread, argv, nested=None, session=None):
                     input = {'argv': argv, 'nestedEnvironment': nested or {}, 'toolEnvironment': {

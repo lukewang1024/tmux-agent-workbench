@@ -140,6 +140,14 @@ If the user answers in chat, record the answer with
 `tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`
 so the other participants get it. Handle each delivered confirmation ID once.
 
+## Workbench task Kanban
+
+Read your visible task cards with `tmux-agent-workbench kanban list` and open
+one with `kanban show ID`. For an assigned card, use the current revision
+when updating progress or recording a result. Run `kanban --help` for the
+commands for Inbox intake, direction dispatch, execution, and retrospective.
+Use the task card for progress and delivery evidence.
+
 ## Tools, commands, and task cleanup
 
 Task windows begin with their agent. There is no inspection layout and no

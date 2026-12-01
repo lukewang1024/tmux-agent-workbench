@@ -1,0 +1,593 @@
+//! The local Workbench task board. Task ownership is independent of a tmux
+//! pane's lifetime, and task edits use optimistic revisions under a file lock.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List visible cards. Use --state to select a Kanban column.
+    List {
+        #[arg(long)]
+        state: Option<Status>,
+        #[arg(long)]
+        before: Option<u64>,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
+        limit: u16,
+        #[arg(long)]
+        unreviewed: bool,
+    },
+    /// Read a card, including its history and current revision.
+    Show { id: u64 },
+    /// List living direction owners that Inbox can assign to.
+    Directions,
+    /// Open an Inbox card. Supply a stable source key to deduplicate intake.
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Inbox assigns a backlog card to a direction UUID.
+    Assign {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        direction: Uuid,
+    },
+    /// The direction owner hands execution to one Window Subagent.
+    Delegate {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        pane: String,
+    },
+    /// Update progress, report a blocker, submit work, or close after review.
+    Update {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        state: Option<Status>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Retry the latest outstanding assignment or review notification.
+    Dispatch { id: u64 },
+    /// Record a batch retrospective on completed tasks.
+    Retrospective {
+        #[arg(long = "task", required = true)]
+        tasks: Vec<u64>,
+        #[arg(long)]
+        summary: String,
+    },
+    /// Read recorded batch retrospectives.
+    Retrospectives,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    Backlog,
+    Todo,
+    InProgress,
+    Blocked,
+    Review,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActorRole {
+    Observer,
+    Inbox,
+    Owner,
+    Worker,
+    Retrospective,
+}
+
+pub(crate) struct Actor {
+    pub role: ActorRole,
+    pub direction: Option<Uuid>,
+    pub thread: Option<Uuid>,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Owner {
+    pub direction: Uuid,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Executor {
+    pub thread: Uuid,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Destination {
+    DirectionOwner,
+    WindowSubagent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Delivery {
+    to: Destination,
+    queued_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Event {
+    at: u64,
+    actor: String,
+    kind: String,
+    state: Status,
+    note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Task {
+    id: u64,
+    revision: u64,
+    title: String,
+    description: String,
+    source: Option<String>,
+    state: Status,
+    owner: Option<Owner>,
+    executor: Option<Executor>,
+    delivery: Option<Delivery>,
+    history: Vec<Event>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Retrospective {
+    id: u64,
+    tasks: BTreeSet<u64>,
+    summary: String,
+    at: u64,
+    actor: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    tasks: BTreeMap<u64, Task>,
+    retrospectives: Vec<Retrospective>,
+}
+
+impl State {
+    fn reviews(&self) -> BTreeMap<u64, u64> {
+        self.retrospectives
+            .iter()
+            .flat_map(|entry| entry.tasks.iter().map(|&task| (task, entry.id)))
+            .collect()
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn text(value: &str, max: usize, field: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > max || value.contains('\0') {
+        return Err(format!("enter {field} of up to {max} bytes"));
+    }
+    Ok(value.into())
+}
+
+impl Task {
+    fn primary(&self, actor: &Actor) -> bool {
+        actor.role == ActorRole::Owner
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| Some(owner.direction) == actor.direction)
+    }
+
+    fn secondary(&self, actor: &Actor) -> bool {
+        actor.role == ActorRole::Worker
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| Some(owner.direction) == actor.direction)
+            && self
+                .executor
+                .as_ref()
+                .is_some_and(|executor| Some(executor.thread) == actor.thread)
+    }
+
+    fn visible(&self, actor: &Actor) -> bool {
+        match actor.role {
+            ActorRole::Inbox | ActorRole::Observer => true,
+            ActorRole::Retrospective => self.state == Status::Done,
+            ActorRole::Owner => self.primary(actor),
+            ActorRole::Worker => self.secondary(actor),
+        }
+    }
+
+    fn record(&mut self, actor: &Actor, kind: &str, note: Option<String>) {
+        self.history.push(Event {
+            at: now(),
+            actor: actor.title.clone(),
+            kind: kind.into(),
+            state: self.state,
+            note,
+        });
+    }
+
+    fn notify(&mut self, to: Destination) {
+        self.delivery = Some(Delivery {
+            to,
+            queued_at: None,
+        });
+    }
+
+    fn update(
+        &mut self,
+        actor: &Actor,
+        state: Option<Status>,
+        note: Option<String>,
+    ) -> Result<(), String> {
+        let primary = self.primary(actor);
+        if !primary && !self.secondary(actor) {
+            return Err("only this task's current owners may update it".into());
+        }
+        if self.state == Status::Done || (state.is_none() && note.is_none()) {
+            return Err("choose an update for an open task".into());
+        }
+        if let Some(next) = state.filter(|next| *next != self.state) {
+            let execution = !primary || self.executor.is_none();
+            let allowed = match (self.state, next) {
+                (
+                    Status::Todo | Status::InProgress | Status::Blocked,
+                    Status::InProgress | Status::Blocked | Status::Review,
+                ) => execution,
+                (Status::Review, Status::Done | Status::InProgress) => primary,
+                _ => false,
+            };
+            if !allowed {
+                return Err("this task status change is outside your ownership or workflow".into());
+            }
+            if matches!(next, Status::Blocked | Status::Review | Status::Done) && note.is_none() {
+                return Err("include a note for a blocker, review, or completion".into());
+            }
+            self.state = next;
+            if next == Status::Review && !primary {
+                self.notify(Destination::DirectionOwner);
+            } else if next == Status::InProgress && !execution {
+                self.notify(Destination::WindowSubagent);
+            } else if next == Status::Done {
+                self.delivery = None;
+            }
+        }
+        self.record(actor, "updated", note);
+        Ok(())
+    }
+}
+
+fn edit(
+    path: &Path,
+    id: u64,
+    expected: u64,
+    change: impl FnOnce(&mut Task) -> Result<(), String>,
+) -> Result<Task, String> {
+    state_file::update(path, |board: &mut State| {
+        let task = board.tasks.get_mut(&id).ok_or("task not found")?;
+        if task.revision != expected {
+            return Err("task changed; run kanban show and retry with the current revision".into());
+        }
+        change(task)?;
+        task.revision = task
+            .revision
+            .checked_add(1)
+            .ok_or("task revision exhausted")?;
+        Ok(task.clone())
+    })
+}
+
+fn dispatch(
+    path: &Path,
+    paths: &Paths,
+    server: &ServerIdentity,
+    mut task: Task,
+) -> Result<Task, String> {
+    let Some(notice) = task
+        .delivery
+        .as_ref()
+        .filter(|notice| notice.queued_at.is_none())
+    else {
+        return Ok(task);
+    };
+    let thread = match notice.to {
+        Destination::DirectionOwner => task
+            .owner
+            .as_ref()
+            .and_then(|owner| direction::kanban_owner_thread(paths, server, owner.direction).ok()),
+        Destination::WindowSubagent => task.executor.as_ref().and_then(|executor| {
+            let owner = task.owner.as_ref()?;
+            direction::kanban_executor_available(paths, server, owner.direction, executor.thread)
+                .then_some(executor.thread)
+        }),
+    };
+    let Some(thread) = thread else {
+        return Ok(task);
+    };
+    let context = task
+        .history
+        .last()
+        .and_then(|event| event.note.as_deref())
+        .unwrap_or_default();
+    let message = format!(
+        "[Workbench Task · {} · revision {}]\n{}\n\n{}\n\n{}\n\nRead this card with tmux-agent-workbench kanban show {}. Update it with your current revision. If you already acted on this notification, do not repeat the action.",
+        task.id, task.revision, task.title, task.description, context, task.id,
+    );
+    if direction::queue(&thread.to_string(), &message).is_err() {
+        return Ok(task);
+    }
+    let at = now();
+    state_file::update(path, |board: &mut State| {
+        let current = board.tasks.get_mut(&task.id).ok_or("task not found")?;
+        current
+            .delivery
+            .as_mut()
+            .ok_or("task has no delivery")?
+            .queued_at = Some(at);
+        task = current.clone();
+        Ok(task)
+    })
+}
+
+pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
+    let server = ServerIdentity::discover().ok();
+    let actor = direction::kanban_actor(paths, server.as_ref())?;
+    let tmux = || {
+        server
+            .as_ref()
+            .ok_or_else(|| "select a Workbench tmux server".to_owned())
+    };
+    let directory = paths.state_dir.join("kanban");
+    let path = directory.join("tasks.json");
+    let lock = |id: u64| state_file::lock(&directory.join(format!("task-{id}.lock")));
+    let load = || state_file::read::<State>(&path);
+    let as_json = |value: Task| -> Result<Value, String> {
+        let mut value = serde_json::to_value(value).map_err(|error| error.to_string())?;
+        value["retrospective"] = Value::Null;
+        Ok(value)
+    };
+    match command {
+        Command::List {
+            state,
+            before,
+            limit,
+            unreviewed,
+        } => {
+            let board = load()?;
+            let reviewed = board.reviews();
+            let mut tasks: Vec<_> = board
+                .tasks
+                .into_values()
+                .rev()
+                .filter(|task| {
+                    task.visible(&actor)
+                        && before.is_none_or(|id| task.id < id)
+                        && state.is_none_or(|phase| task.state == phase)
+                        && (!unreviewed
+                            || (task.state == Status::Done && !reviewed.contains_key(&task.id)))
+                })
+                .take(usize::from(limit) + 1)
+                .collect();
+            let more = tasks.len() > usize::from(limit);
+            tasks.truncate(usize::from(limit));
+            let next = more.then(|| tasks.last().expect("page is not empty").id);
+            let tasks: Vec<_> = tasks.into_iter().map(|task| json!({
+                "id": task.id, "revision": task.revision, "title": task.title, "state": task.state, "owner": task.owner,
+                "executor": task.executor, "delivery": task.delivery, "retrospective": reviewed.get(&task.id),
+            })).collect();
+            Ok(json!({ "tasks": tasks, "next": next }))
+        }
+        Command::Show { id } => {
+            let mut board = load()?;
+            let reviewed = board.reviews();
+            let task = board
+                .tasks
+                .remove(&id)
+                .filter(|task| task.visible(&actor))
+                .ok_or("task not found")?;
+            let mut value = as_json(task)?;
+            value["retrospective"] = json!(reviewed.get(&id));
+            Ok(value)
+        }
+        Command::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
+        Command::Create {
+            title,
+            description,
+            source,
+        } => {
+            if actor.role != ActorRole::Inbox {
+                return Err("only the Inbox direction owner can create task cards".into());
+            }
+            let title = text(&title, 240, "a title")?;
+            if title.chars().any(char::is_control) {
+                return Err("use a single-line title".into());
+            }
+            let description = text(&description, 6000, "a description")?;
+            let source = source
+                .map(|source| text(&source, 1024, "a source key"))
+                .transpose()?;
+            let task = state_file::update(&path, |board: &mut State| {
+                if let Some(prior) = source.as_ref().and_then(|key| {
+                    board
+                        .tasks
+                        .values()
+                        .find(|task| task.source.as_ref() == Some(key))
+                }) {
+                    if prior.title == title && prior.description == description {
+                        return Ok(prior.clone());
+                    }
+                    return Err(format!("source key already belongs to task {}", prior.id));
+                }
+                let id = board
+                    .tasks
+                    .last_key_value()
+                    .map_or(0, |(&id, _)| id)
+                    .checked_add(1)
+                    .ok_or("task numbers exhausted")?;
+                let mut task = Task {
+                    id,
+                    revision: 1,
+                    title,
+                    description,
+                    source,
+                    state: Status::Backlog,
+                    owner: None,
+                    executor: None,
+                    delivery: None,
+                    history: Vec::new(),
+                };
+                task.record(&actor, "created", None);
+                board.tasks.insert(id, task.clone());
+                Ok(task)
+            })?;
+            as_json(task)
+        }
+        Command::Assign {
+            id,
+            revision,
+            direction,
+        } => {
+            if actor.role != ActorRole::Inbox {
+                return Err("only the Inbox direction owner can assign new task cards".into());
+            }
+            let _lock = lock(id)?;
+            let mut owners = direction::kanban_directions(tmux()?)?
+                .into_iter()
+                .filter(|owner| owner.direction == direction);
+            let mut owner = owners
+                .next()
+                .filter(|_| owners.next().is_none())
+                .ok_or("choose a live direction UUID")?;
+            owner.session.clear();
+            let task = edit(&path, id, revision, |task| {
+                if task.state != Status::Backlog {
+                    return Err("this task already has a direction owner".into());
+                }
+                task.state = Status::Todo;
+                task.record(&actor, "assigned", Some(owner.name.clone()));
+                task.owner = Some(owner);
+                task.notify(Destination::DirectionOwner);
+                Ok(())
+            })?;
+            as_json(dispatch(&path, paths, tmux()?, task)?)
+        }
+        Command::Delegate { id, revision, pane } => {
+            let _lock = lock(id)?;
+            let task = load()?
+                .tasks
+                .remove(&id)
+                .filter(|task| task.primary(&actor))
+                .ok_or("only this task's direction owner can delegate it")?;
+            let owner = task.owner.as_ref().ok_or("task is unassigned")?;
+            let executor = direction::kanban_executor(paths, tmux()?, owner.direction, &pane)?;
+            let task = edit(&path, id, revision, |task| {
+                if task.state == Status::Done {
+                    return Err("this task is complete".into());
+                }
+                task.state = Status::Todo;
+                task.record(&actor, "delegated", Some(executor.title.clone()));
+                task.executor = Some(executor);
+                task.notify(Destination::WindowSubagent);
+                Ok(())
+            })?;
+            as_json(dispatch(&path, paths, tmux()?, task)?)
+        }
+        Command::Update {
+            id,
+            revision,
+            state,
+            note,
+        } => {
+            let _lock = lock(id)?;
+            let note = note
+                .map(|note| text(&note, 6000, "an update note"))
+                .transpose()?;
+            let task = edit(&path, id, revision, |task| task.update(&actor, state, note))?;
+            as_json(dispatch(&path, paths, tmux()?, task)?)
+        }
+        Command::Dispatch { id } => {
+            let _lock = lock(id)?;
+            let task = load()?
+                .tasks
+                .remove(&id)
+                .filter(|task| {
+                    actor.role == ActorRole::Inbox || task.primary(&actor) || task.secondary(&actor)
+                })
+                .ok_or("task not found")?;
+            as_json(dispatch(&path, paths, tmux()?, task)?)
+        }
+        Command::Retrospective { tasks, summary } => {
+            if actor.role != ActorRole::Retrospective {
+                return Err(
+                    "only the Retrospective direction owner can record a batch retrospective"
+                        .into(),
+                );
+            }
+            let tasks: BTreeSet<_> = tasks.into_iter().collect();
+            let summary = text(&summary, 16_000, "a batch retrospective")?;
+            state_file::update(&path, |board: &mut State| {
+                let reviewed = board.reviews();
+                for id in &tasks {
+                    let task = board.tasks.get(id).ok_or("task not found")?;
+                    if task.state != Status::Done || reviewed.contains_key(id) {
+                        return Err(format!("task {id} is not a completed, unreviewed card"));
+                    }
+                }
+                let id = board
+                    .retrospectives
+                    .last()
+                    .map_or(0, |entry| entry.id)
+                    .checked_add(1)
+                    .ok_or("retrospective numbers exhausted")?;
+                let entry = Retrospective {
+                    id,
+                    tasks,
+                    summary,
+                    at: now(),
+                    actor: actor.title,
+                };
+                let receipt = json!(entry);
+                board.retrospectives.push(entry);
+                Ok(receipt)
+            })
+        }
+        Command::Retrospectives => {
+            let entries = load()?.retrospectives;
+            if matches!(
+                actor.role,
+                ActorRole::Observer | ActorRole::Inbox | ActorRole::Retrospective
+            ) {
+                Ok(json!({ "retrospectives": entries }))
+            } else {
+                Err("batch retrospectives are visible to Inbox, Retrospective, and the local operator".into())
+            }
+        }
+    }
+}

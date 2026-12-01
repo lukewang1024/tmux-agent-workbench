@@ -36,3 +36,10 @@ your subagents' pending requests. If the user settles an item in chat, run
 Workbench records the same answer for everyone and forwards it. Handle each
 confirmation ID once. Create your own item with
 `tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
+
+Use `tmux-agent-workbench kanban list` and `kanban show ID` for the local task
+board. As a direction owner, handle a card directly or use `kanban delegate`
+for one Window Subagent. Review delivery before marking the task done.
+Inbox uses `kanban directions`, `kanban create`, and `kanban assign`.
+Retrospective reads `kanban list --unreviewed` and records completed batches
+with `kanban retrospective`.

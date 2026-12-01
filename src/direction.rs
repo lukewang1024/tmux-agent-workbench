@@ -128,6 +128,7 @@ pub struct Identity {
 struct VerifiedCaller {
     identity: Identity,
     title: String,
+    codex_thread: Option<Uuid>,
     panes: Vec<PaneRole>,
     snapshot: Snapshot,
 }
@@ -908,6 +909,10 @@ fn verified_caller(
     Ok(VerifiedCaller {
         identity,
         title: title.clone(),
+        codex_thread: (caller.kind == AgentKind::Codex)
+            .then_some(caller.hook_session_id.as_deref())
+            .flatten()
+            .and_then(|thread| Uuid::parse_str(thread).ok()),
         panes,
         snapshot,
     })
@@ -920,6 +925,173 @@ fn require_caller(paths: &Paths, server: &ServerIdentity) -> Result<VerifiedCall
 
 pub fn identity(paths: &Paths, server: &ServerIdentity) -> Result<Identity, String> {
     Ok(require_caller(paths, server)?.identity)
+}
+
+pub(crate) fn kanban_actor(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+) -> Result<crate::kanban::Actor, String> {
+    use crate::kanban::{Actor, ActorRole};
+    let Some(source) = process::direction_caller()? else {
+        return Ok(Actor {
+            role: ActorRole::Observer,
+            direction: None,
+            thread: None,
+            title: "Local operator".into(),
+        });
+    };
+    let server = server.ok_or("the calling agent has no Workbench tmux server")?;
+    let caller = verified_caller(paths, server, source)?;
+    let identity = &caller.identity;
+    let (name, _) = session_info(&Tmux::new(server.clone()), &identity.session)?;
+    let role = match (identity.role, name.as_str()) {
+        (Role::DirectionOwner, "Inbox") => ActorRole::Inbox,
+        (Role::DirectionOwner, "Retrospective") => ActorRole::Retrospective,
+        (Role::DirectionOwner, _) => ActorRole::Owner,
+        _ => ActorRole::Worker,
+    };
+    Ok(Actor {
+        role,
+        direction: Uuid::parse_str(&identity.direction).ok(),
+        thread: caller.codex_thread,
+        title: caller.title,
+    })
+}
+
+pub(crate) fn kanban_directions(
+    server: &ServerIdentity,
+) -> Result<Vec<crate::kanban::Owner>, String> {
+    use crate::kanban::Owner;
+    let tmux_command = Tmux::new(server.clone());
+    let rows = tmux(
+        &tmux_command,
+        &[
+            "list-sessions",
+            "-F",
+            "#{session_id}\u{1f}#{@workbench_direction}",
+        ],
+    )?;
+    let mut owners = Vec::new();
+    for (session, raw) in rows.lines().filter_map(|line| line.split_once('\u{1f}')) {
+        let Ok(direction) = Uuid::parse_str(raw) else {
+            continue;
+        };
+        let (name, current) = session_info(&tmux_command, session)?;
+        if current == raw
+            && !matches!(name.as_str(), "Inbox" | "Retrospective")
+            && owner_target(server, session).is_ok()
+        {
+            owners.push(Owner {
+                direction,
+                name,
+                session: session.into(),
+            });
+        }
+    }
+    owners.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(owners)
+}
+
+pub(crate) fn kanban_executor(
+    paths: &Paths,
+    server: &ServerIdentity,
+    direction: Uuid,
+    target: &str,
+) -> Result<crate::kanban::Executor, String> {
+    use crate::kanban::Executor;
+    let at = crate::task_placement::target(server, target)?;
+    let tmux_command = Tmux::new(server.clone());
+    let owner = owner_target(server, &at.session_id)?;
+    let role = panes(&tmux_command, &at.session_id)?
+        .into_iter()
+        .find(|role| {
+            !role.dead
+                && role.pane == at.pane_id
+                && role.window == at.window_id
+                && Uuid::parse_str(&role.direction).ok() == Some(direction)
+                && !role.is_team_pane()
+                && !role.is_expert()
+                && role.window != owner.window_id
+        })
+        .ok_or("choose an independent Window Subagent in this task's direction")?;
+    let snapshot = snapshot(paths, server)?;
+    let agent = snapshot
+        .agents
+        .iter()
+        .find(|agent| {
+            live(agent)
+                && agent.kind == AgentKind::Codex
+                && agent.target.session_id == role.session
+                && agent.target.pane_id == role.pane
+                && agent.target.window_id == role.window
+        })
+        .filter(|agent| interactive(agent))
+        .ok_or("the Window Subagent needs a live Codex session")?;
+    let thread = agent
+        .hook_session_id
+        .as_ref()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or("the Window Subagent has no verified Codex thread yet")?;
+    Ok(Executor {
+        thread,
+        title: agent.label.clone(),
+    })
+}
+
+pub(crate) fn kanban_owner_thread(
+    paths: &Paths,
+    server: &ServerIdentity,
+    direction: Uuid,
+) -> Result<Uuid, String> {
+    let mut matches = kanban_directions(server)?
+        .into_iter()
+        .filter(|owner| owner.direction == direction);
+    let owner = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .ok_or("the direction owner is unavailable")?;
+    let target = owner_target(server, &owner.session)?;
+    let snapshot = snapshot(paths, server)?;
+    let agent = snapshot
+        .agents
+        .iter()
+        .find(|agent| {
+            live(agent)
+                && agent.kind == AgentKind::Codex
+                && agent.target.session_id == target.session_id
+                && agent.target.pane_id == target.pane_id
+                && agent.target.window_id == target.window_id
+        })
+        .filter(|agent| interactive(agent) && !agent.needs_hook_review())
+        .ok_or("the direction owner is unavailable")?;
+    agent
+        .hook_session_id
+        .as_ref()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or("the direction owner has no verified Codex thread yet".into())
+}
+
+pub(crate) fn kanban_executor_available(
+    paths: &Paths,
+    server: &ServerIdentity,
+    direction: Uuid,
+    thread: Uuid,
+) -> bool {
+    let Ok(snapshot) = snapshot(paths, server) else {
+        return false;
+    };
+    let thread_text = thread.to_string();
+    let mut matches = snapshot.agents.iter().filter(|agent| {
+        live(agent)
+            && agent.kind == AgentKind::Codex
+            && agent.hook_session_id.as_deref() == Some(&thread_text)
+            && !agent.needs_hook_review()
+    });
+    let Some(agent) = matches.next().filter(|_| matches.next().is_none()) else {
+        return false;
+    };
+    kanban_executor(paths, server, direction, &agent.target.pane_id)
+        .is_ok_and(|executor| executor.thread == thread)
 }
 
 pub(crate) fn confirmation_participants(
