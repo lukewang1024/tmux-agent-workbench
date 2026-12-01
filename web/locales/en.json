@@ -29,6 +29,8 @@
     "kanbanTaskError": "Could not load this task.",
     "kanbanHistory": "History",
     "kanbanMore": "Load more tasks",
+    "reorderPinnedAgent": "Reorder {agent}",
+    "reorderPinnedAgentKeys": "Use the up and down arrow keys to move this pinned Agent.",
     "confirmationCount": "Confirmations ({count})",
     "confirmationsFor": "Confirmations · {agent}",
     "confirmationPending": "Pending",

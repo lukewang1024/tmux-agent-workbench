@@ -68,6 +68,16 @@ export function agentListItem(item, options) {
   if (toggle && !item.sessionRecord && !item.team?.direction) container.append(toggle);
 
   const actions = make('div', 'record-actions');
+  if (options.reorderable) {
+    const grip = make('button', 'row-action pin-grip');
+    grip.type = 'button';
+    grip.setAttribute('aria-label', t('reorderPinnedAgent', { agent: title }));
+    grip.setAttribute('aria-description', t('reorderPinnedAgentKeys'));
+    grip.dataset.listItemFocus = row.dataset.listItemFocus + '/grip';
+    grip.append(glyph('grip'));
+    actions.append(grip);
+    if (focusKey === grip.dataset.listItemFocus) restoreFocusOnFrame(grip);
+  }
   if (item.confirmationCount > 0) {
     const count = make('span', 'confirmation-badge', String(item.confirmationCount));
     count.dataset.tooltip = t('confirmationCount', { count: item.confirmationCount });

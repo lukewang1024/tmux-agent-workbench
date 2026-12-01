@@ -1466,6 +1466,40 @@ test('locale follows LOCALE, the Workbench override, and system message settings
   ]) assert.equal(resolveLanguage(env), language, JSON.stringify(env));
 });
 
+test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const pins = ['Alpha', 'Retrospective', 'Bravo', 'Inbox'].map((title, index) => ({
+    id: title, title, session: title,
+    expert: ['Inbox', 'Retrospective'].includes(title), pane: { key: '1.2.3.' + index },
+  }));
+  const local = { cleanup() {}, close() {}, request(method) {
+    assert.equal(method, 'catalog');
+    return { pinnedAgents: pins };
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const read = async () => (await fetch(address + '/api/workspace', { headers: { Cookie: cookie } })
+    .then((response) => response.json())).nodes[0].pinnedAgents;
+  const move = (source, target) => fetch(address + '/api/pinned-agent-order', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node: 'local', source, target, before: true }),
+  });
+  const initial = await read();
+  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo']);
+  assert.ok(initial.slice(0, 2).every((pin) => pin.fixedPin && !pin.pinOrderKey));
+  assert.equal((await move('pane/1.2.3.3', initial[2].pinOrderKey)).status, 409);
+  assert.equal((await move(initial[3].pinOrderKey, 'pane/1.2.3.3')).status, 409);
+  assert.equal((await move(initial[3].pinOrderKey, initial[2].pinOrderKey)).status, 200);
+  assert.deepEqual(new Store(directory).pinnedAgentOrders(), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
+  pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
+  assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
+});
+
 test('the authenticated Kanban API reads, filters, and pages the local board', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'http://localhost:7080';

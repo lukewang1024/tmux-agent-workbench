@@ -14,6 +14,7 @@ import { loadLocale, renderDocument } from './i18n.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
 import { githubMarkdownURL } from './public/link-policy.js';
+import { placePin } from './public/pin-order.js';
 import { readReaderSource } from './reader-source.mjs';
 import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
@@ -22,7 +23,7 @@ const run = promisify(execFile);
 const browserModules = ['action-menu.js', 'agent-list-item.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
-  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
+  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
@@ -67,6 +68,28 @@ function withAssistantTitles(catalog, title) {
     agents: catalog.agents?.map((agent) => assistants.has(agent.id) ? { ...agent, title } : agent),
     pinnedAgents: pinned.map((card) => card.assistant ? { ...card, title } : card),
   };
+}
+
+const fixedPinNames = ['Inbox', 'Retrospective'];
+
+function orderedAgentPins(pins, savedOrder) {
+  const fixed = [];
+  const other = [];
+  for (const pin of pins) {
+    const fixedRank = pin.expert || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
+    if (fixedRank >= 0 || pin.fixedPin) {
+      fixed.push({ pin: { ...pin, fixedPin: true, pinOrderKey: undefined },
+        fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });
+      continue;
+    }
+    const key = pin.pane?.key && !pin.exited && !pin.stale
+      ? pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key : undefined;
+    other.push({ ...pin, pinOrderKey: key });
+  }
+  const order = Array.isArray(savedOrder) ? savedOrder : [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  other.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
+  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...other];
 }
 
 function security(res) {
@@ -215,6 +238,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function workspace(hidden) {
+    const pinOrders = store.pinnedAgentOrders();
     const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
     for (const id of store.pendingNodes()) {
       if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending' });
@@ -229,7 +253,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (info.state !== 'online') return info;
       try {
         const catalog = await node(info.id).request('catalog', { hidden });
-        return { ...info, ...withAssistantTitles(catalog, locale.messages.personalAssistant) };
+        const display = withAssistantTitles(catalog, locale.messages.personalAssistant);
+        if (display.pinnedAgents) return { ...info, ...display,
+          pinnedAgents: orderedAgentPins(display.pinnedAgents, pinOrders[info.id]) };
+        return { ...info, ...display };
       } catch {
         return { ...info, snapshotAvailable: false };
       }
@@ -341,6 +368,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/workspace' && method === 'GET') {
       return json(res, await workspace(request.searchParams.getAll('hide').slice(0, 4)));
+    }
+    if (path === '/api/pinned-agent-order' && method === 'POST') {
+      const { node: id, source, target, before } = await body(req);
+      if (typeof id !== 'string' || typeof source !== 'string' || typeof target !== 'string'
+          || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned Agent order.');
+      const catalog = await node(id).request('catalog', { hidden: [] });
+      const current = orderedAgentPins(catalog.pinnedAgents || [], store.pinnedAgentOrders()[id]);
+      const ordered = placePin(current, { source, target, before });
+      if (ordered === current) throw new Failure(409, 'Pinned Agents changed. Refresh and try again.');
+      store.writePinnedAgentOrder(id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+      return json(res, {});
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
       return json(res, await local.request('usage', { refresh: method === 'POST' }));
