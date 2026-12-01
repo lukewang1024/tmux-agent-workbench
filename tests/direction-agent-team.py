@@ -460,9 +460,7 @@ def main():
                     **primary, 'pane': product, 'role': 'subdirection-owner', 'owner': product,
                 }
 
-                wait(lambda: any(member['pane'] == product
-                                 for batch in roster_updates(root_thread) for member in batch),
-                     'direction owner did not receive the existing roster update')
+                assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
                 menu_name = '菜单 O\'Reilly "目标" %2'
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
@@ -804,9 +802,6 @@ def main():
                 notice_thread = register(notice_expert)
                 notice_pane = success(actor(notice_expert, 'spawn', '--owner', '--name', 'Report status'))['pane']
                 notice_member_thread = register(notice_pane)
-                initial = wait(lambda: roster_updates(notice_thread), 'new member update was missing')
-                assert len(initial) == 1 and [member['pane'] for member in initial[0]] == [notice_pane], initial
-
                 def has_member_state(state):
                     return any(member['pane'] == notice_pane and member['state'] == state
                                for member in success(actor(notice_expert, 'status'))['members'])
@@ -816,14 +811,16 @@ def main():
                 # Give maintenance its full 15-second queue cooldown and one more sampling cycle.
                 deadline = time.monotonic() + 16.5
                 while time.monotonic() < deadline:
-                    assert roster_updates(notice_thread) == initial, 'Done queued a direction update'
+                    assert not roster_updates(notice_thread), 'New or Done roster queued a direction update'
                     time.sleep(.1)
 
                 hook(notice_pane, notice_member_thread, 'PermissionRequest')
                 wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
-                blocked = wait(lambda: roster_updates(notice_thread)[1:], 'Blocked did not queue a direction update')
+                blocked = wait(lambda: roster_updates(notice_thread), 'Blocked did not queue a direction update')
                 assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
-                print('PASS report metadata, unchanged report CLI and assignment wire format, new/Blocked notices and quiet Done')
+                assert any(recipient == notice_thread and 'These members just became blocked' in body
+                           and 'inspect the member' in body for _, _, recipient, _, body in queue_records())
+                print('PASS report metadata and routing, quiet new/Done rosters, and contextual Blocked notice')
 
                 # Check the rendered worker row, not the state label on the
                 # next line. Give each state a distinct custom theme color.
