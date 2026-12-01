@@ -92,20 +92,12 @@
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
         </button>
-        <button class="row-action kanban-trigger" id="kanban-trigger" type="button" aria-label="{{kanban}}" data-tooltip="{{kanban}}"
-          aria-controls="overlay" aria-expanded="false" aria-haspopup="dialog">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
-        </button>
-        <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" data-tooltip="{{newAgent}}" aria-haspopup="dialog">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
-        </button>
         <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>
         </button>
-        <button class="row-action settings-trigger" id="settings-trigger" type="button" aria-controls="settings-dialog"
-          aria-haspopup="dialog" aria-expanded="false" aria-label="{{settings}}" data-tooltip="{{settings}}">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg>
+        <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" data-tooltip="{{newAgent}}" aria-haspopup="dialog">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
         </button>
       </div>
     </header>
@@ -140,11 +132,7 @@
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
             </div>
-            <button class="row-action confirmation-trigger" id="confirmations" type="button" aria-label="{{confirmationPending}}"
-                    aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
-              <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 2 2 3-4m-5 8 2 2 3-4m-5 8 2 2 3-4M11 6h9m-9 6h9m-9 6h9"/></svg><span aria-hidden="true"></span>
-            </button>
-            <button class="row-action chat-queue-trigger" id="chat-queue" type="button" aria-label="{{chatQueue}}" data-tooltip="{{chatQueue}}"
+            <button class="row-action chat-activity-trigger" id="chat-activity" type="button" aria-label="{{chatActivity}}" data-tooltip="{{chatActivity}}"
                     aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
             </button>
@@ -292,6 +280,10 @@
           <div class="link-pages" id="link-pages"></div>
         </aside>
       </div>
+      <section class="screen kanban-page" id="kanban-page" aria-labelledby="kanban-heading" hidden>
+        <h1 class="sr-only" id="kanban-heading" tabindex="-1">{{kanban}}</h1>
+        <div id="kanban-content"></div>
+      </section>
       <section class="screen login" id="login">
         <div class="login-inner">
           <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Workbench Web</span>

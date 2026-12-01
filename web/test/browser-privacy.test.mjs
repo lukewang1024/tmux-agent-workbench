@@ -236,7 +236,8 @@ test('browser confirms each external image or iframe and keeps local attachments
   const expected = ['/chat.png', '/file.png', '/article.png', '/reader.png', '/frame', '/iframe-image.png'];
   assert.deepEqual(harness.external.map(({ path }) => path), expected);
 
-  await page.locator('#kanban-trigger').click();
+  await page.locator('#modules').click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'Kanban', exact: true }).click();
   await page.getByText('Private task title', { exact: true }).click();
   const taskImage = page.getByRole('button', { name: 'Task image · Load image from privacy.example' });
   await taskImage.waitFor();
@@ -340,6 +341,7 @@ test('browser clears before logout reaches the server and aborts a pending retry
   try {
     await page.locator('#send').click();
     await bounded(promptStarted.promise);
+    await page.locator('#modules').click();
     await page.locator('#settings-trigger').click();
     await page.locator('#key-list').getByText('Private passkey label').waitFor();
     await page.locator('#signout').click();
@@ -401,6 +403,7 @@ test('browser treats a private API 401 as auth loss and preserves direct localho
     await local.page.reload();
     await openChat(local.page, origin);
     assert.equal(await local.page.locator('#chat-input').inputValue(), 'Private localhost draft');
+    await local.page.locator('#modules').click();
     await local.page.locator('#settings-trigger').click();
     assert.equal(await local.page.locator('#signout').isVisible(), false);
     assert.deepEqual(local.errors, []);

@@ -1,20 +1,13 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountChatQueue(trigger, { t, read, show, close, renderItem }) {
-  const count = trigger.querySelector('span');
+export function mountChatQueue({ t, read, changed, renderItem }) {
+  const panel = make('div', 'chat-queue-panel');
   let key = '';
   let state;
-  let panel;
 
   function paint() {
-    trigger.hidden = !state;
-    const total = state?.items?.length;
-    count.textContent = total || '';
-    trigger.toggleAttribute('data-queued', total > 0);
-    const label = total === undefined ? t('chatQueue') : t('chatQueueCount', { count: total });
-    trigger.setAttribute('aria-label', label);
-    trigger.dataset.tooltip = label;
-    if (!panel?.isConnected) return;
+    if (!panel.isConnected || !state) return;
+    const total = state.items?.length;
     if (total) {
       const list = make('ol', 'chat-queue-items');
       list.append(...state.items.map((item) => {
@@ -46,30 +39,26 @@ export function mountChatQueue(trigger, { t, read, show, close, renderItem }) {
       current.fingerprint = fingerprint;
       current.error = false;
       paint();
+      changed();
     } catch {
       if (state !== current || current.error) return;
       current.items = undefined;
       current.error = true;
       paint();
+      changed();
     } finally {
       current.loading = false;
     }
   }
 
-  trigger.addEventListener('click', () => {
-    if (!state) return;
-    panel = make('div', 'chat-queue-panel');
-    show(panel);
-    paint();
-    refresh(true);
-  });
-
   return {
+    panel,
+    get count() { return state?.items?.length; },
+    paint,
     setTarget(target) {
       const nextKey = target ? JSON.stringify(target) : '';
       if (nextKey === key) return;
-      if (panel?.isConnected) close();
-      panel = undefined;
+      panel.replaceChildren();
       key = nextKey;
       state = target ? { target } : undefined;
       paint();

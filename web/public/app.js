@@ -87,7 +87,7 @@ const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working
 const nodeStates = { pending: t('pending'), offline: t('offline'), online: t('online') };
 const kindNames = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', trae: 'Trae', traex: 'Trae', shell: t('terminal') };
 const providerMarks = { codex: 'chatgpt.svg', claude: 'claude.svg', opencode: 'opencode.svg', trae: 'trae.png' };
-const labels = { agents: t('agents'), sessions: t('sessions') };
+const labels = { agents: t('agents'), kanban: t('kanban'), sessions: t('sessions') };
 const states = ['blocked', 'done', 'working', 'idle'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
@@ -110,7 +110,6 @@ function applyAccess(session) {
   document.documentElement.dataset.workbenchAccess = accessRole;
   byId('settings-account').hidden = session.loopback === true;
   byId('settings-passkey-management').hidden = accessRole !== 'owner';
-  byId('kanban-trigger').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
 }
 
@@ -147,16 +146,13 @@ const expandedSessions = new Set();
 const expandedPinnedSessions = new Set();
 const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage);
-const queueTrigger = byId('chat-queue');
-const confirmationTrigger = byId('confirmations');
-let openConfirmationBoard;
-const chatQueue = mountChatQueue(queueTrigger, {
+const chatActivityTrigger = byId('chat-activity');
+let openChatActivity;
+let openKanbanBoard;
+const chatQueue = mountChatQueue({
   t,
   read: (target) => api(pathWith('/api/chat-queue', target)),
-  show: (panel) => showSheet(t('chatQueue'), [panel], {
-    anchor: mobile.matches ? null : queueTrigger, trigger: queueTrigger, drawer: mobile.matches,
-  }),
-  close: () => { if (mainSheet.isOpen) closeSheet(); },
+  changed: paintChatActivity,
   renderItem: renderQueuedMessage,
 });
 const speedRequests = new Set();
@@ -220,7 +216,7 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   openRecord: openSearchResult,
   mark: ({ kind, route }) => agentTag(kind, route === 'sessions' ? 'sessions' : 'agents'),
 });
-const appSettings = mountSettings(settingsDialog, byId('settings-trigger'), {
+const appSettings = mountSettings(settingsDialog, {
   canOpen: () => signedIn && !disconnected,
   beforeOpen() {
     closeTransientPanels();
@@ -348,6 +344,7 @@ function setDisconnected(value) {
   }
   connectionOverlay.hidden = !value;
   disconnectedSignOut.hidden = !signedIn || directSession;
+  paintChatActivity();
   if (route === 'agents' && supportsChat()) paintComposer();
 }
 
@@ -469,7 +466,10 @@ function writeHistoryView(method, view) {
   const current = history.state?.workbench;
   const reference = method === 'replaceState' && historyViews.has(current) ? current : crypto.randomUUID();
   historyViews.set(reference, view);
-  history[method]({ workbench: reference }, '');
+  const url = new URL(location.href);
+  if (view.route === 'kanban') url.searchParams.set('view', 'kanban');
+  else if (url.searchParams.get('view') === 'kanban') url.searchParams.delete('view');
+  history[method]({ workbench: reference }, '', url);
 }
 
 function stripHistoryReferences() {
@@ -502,6 +502,7 @@ function pushChatLayer(layer) {
 }
 
 function navigate(target, node = scope) {
+  if (target === 'kanban' && !localAccess) return;
   if (target === route && node === scope) {
     if (isWorkspace() && opened) back();
     return;
@@ -515,7 +516,7 @@ function navigate(target, node = scope) {
   opened = false;
   paint();
   save('pushState');
-  focus('list-heading');
+  focus(route === 'kanban' ? 'kanban-heading' : 'list-heading');
 }
 
 function back() {
@@ -534,12 +535,24 @@ function paint(workspaceOptions) {
   app.dataset.route = route;
   workspace.hidden = !isWorkspace();
   byId('login').hidden = route !== 'login';
+  byId('kanban-page').hidden = route !== 'kanban';
+  if (route !== 'kanban' && openKanbanBoard) {
+    byId('kanban-content').replaceChildren();
+    openKanbanBoard = null;
+  }
   if (isWorkspace()) paintWorkspace(workspaceOptions);
   else {
     paintPalette();
     hideAgentTerminal();
     terminalView.close();
     paintHeader();
+    if (route === 'kanban' && !openKanbanBoard) {
+      active = null;
+      activeKey = '';
+      transcript = null;
+      paintMessageSelection();
+      mountKanbanPage();
+    }
   }
 }
 
@@ -549,9 +562,12 @@ function paintHeader() {
   if (toolbar.parentElement !== parent) parent.insertBefore(toolbar, isWorkspace() ? parent.firstChild : byId('app-body'));
   const hidden = !signedIn || (opened && mobile.matches);
   toolbar.hidden = hidden;
-  if (hidden || !isWorkspace()) notifications.hide();
+  if (hidden) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
-  byId('workspace-actions').hidden = !isWorkspace();
+  byId('workspace-actions').hidden = !signedIn;
+  byId('machine').hidden = !isWorkspace();
+  byId('search-trigger').hidden = !isWorkspace();
+  byId('new-agent').disabled = !machines.some(canLaunchAgent);
   const machine = machines.find(({ id }) => id === scope);
   const scopeName = machine?.name || t('allMachines');
   byId('scope').textContent = machine?.name || t('allShort');
@@ -1101,7 +1117,6 @@ function appendDirectionRows(container) {
 
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
-  byId('new-agent').disabled = !machines.some(canLaunchAgent);
   paintStateFilters();
   // The browser cancels an HTML drag if a catalog refresh removes its source element.
   if ((agentDrag || pinOrder.active) && route === 'agents') return;
@@ -2278,17 +2293,9 @@ function paintDetailBack() {
 function paintMessageSelection() {
   const count = transcript?.selected?.size || 0;
   const selecting = Boolean(transcript?.selected);
-  const canReadQueue = route === 'agents' && supportsChat() && active?.thread && active.pane?.key
-    && (opened || !mobile.matches) && !selecting && machines.find(({ id }) => id === active.node)?.chatQueue;
-  chatQueue.setTarget(canReadQueue ? chatTarget() : null);
-  const countConfirmations = active?.confirmationCount;
-  confirmationTrigger.hidden = route !== 'agents' || selecting || !active?.confirmationThread;
-  confirmationTrigger.disabled = disconnected;
-  const confirmationLabel = t('confirmationCount', { count: countConfirmations || 0 });
-  confirmationTrigger.setAttribute('aria-label', confirmationLabel);
-  confirmationTrigger.dataset.tooltip = confirmationLabel;
-  confirmationTrigger.querySelector('span').textContent = countConfirmations || '';
-  confirmationTrigger.toggleAttribute('data-pending', countConfirmations > 0);
+  const activity = chatActivityContext();
+  chatQueue.setTarget(activity.queue ? activity.target : null);
+  paintChatActivity(activity);
   byId('chat-menu').hidden = selecting || route !== 'agents' || !active?.pane;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || transcript?.key !== conversationKey() || !transcript.rows.size;
@@ -2305,11 +2312,45 @@ function paintMessageSelection() {
   paintMessageNavigation();
 }
 
-function showConfirmations() {
-  if (confirmationTrigger.hidden || confirmationTrigger.disabled) return;
-  const title = active.title;
-  const target = chatTarget();
-  const board = confirmationBoard({
+function chatActivityContext() {
+  const available = route === 'agents' && active?.pane?.key && (opened || !mobile.matches) && !transcript?.selected;
+  const confirmations = Boolean(available && active.confirmationThread);
+  const queue = Boolean(available && supportsChat() && active.thread
+    && machines.find(({ id }) => id === active.node)?.chatQueue);
+  const target = confirmations || queue ? chatTarget() : null;
+  return { confirmations, queue, target, key: target && JSON.stringify([target, active.confirmationThread, queue]) };
+}
+
+function paintChatActivity({ confirmations, queue, target, key } = chatActivityContext()) {
+  const pending = confirmations ? active.confirmationCount || 0 : 0;
+  const queued = queue ? chatQueue.count || 0 : 0;
+  const count = pending + queued;
+  const label = count ? t('chatActivityCount', { count }) : t('chatActivity');
+  chatActivityTrigger.hidden = !target;
+  chatActivityTrigger.disabled = disconnected;
+  chatActivityTrigger.setAttribute('aria-label', label);
+  chatActivityTrigger.dataset.tooltip = label;
+  chatActivityTrigger.querySelector('span').textContent = count || '';
+  chatActivityTrigger.toggleAttribute('data-pending', pending > 0);
+  chatActivityTrigger.toggleAttribute('data-queued', queued > 0);
+
+  if (!openChatActivity) return;
+  if (openChatActivity.key !== key || !openChatActivity.panel.isConnected) {
+    if (openChatActivity.panel.isConnected) {
+      if (mainSheet.isOpen) mainSheet.close();
+      openChatActivity.panel.remove();
+    }
+    openChatActivity = null;
+    return;
+  }
+  if (openChatActivity.confirmationsTab) {
+    openChatActivity.confirmationsTab.textContent = pending ? t('confirmationCount', { count: pending }) : t('confirmations');
+    openChatActivity.queueTab.textContent = queued ? t('chatQueueCount', { count: queued }) : t('chatQueue');
+  }
+}
+
+function createConfirmationBoard(target) {
+  return confirmationBoard({
     t,
     read({ resolved, before }) {
       return api(pathWith('/api/confirmations', { ...target, resolved: resolved ? '1' : '0', ...(before && { before }) }));
@@ -2327,9 +2368,45 @@ function showConfirmations() {
       if (active?.id !== agent.id) openRecord(withMachine(agent, machine));
     },
   });
-  openConfirmationBoard = board;
-  showSheet(t('confirmationsFor', { agent: title }), [board.panel], { trigger: confirmationTrigger, drawer: mobile.matches });
-  board.refresh();
+}
+
+function showChatActivity() {
+  const { confirmations, queue, target, key } = chatActivityContext();
+  if (!target || disconnected) return;
+  const board = confirmations ? createConfirmationBoard(target) : null;
+  const panel = make('div', 'chat-activity-panel');
+  const tabs = make('div', 'confirmation-tabs');
+  let mode;
+  const confirmationsTab = confirmations && queue ? button('', 'secondary', () => selectMode('confirmations')) : null;
+  const queueTab = confirmationsTab ? button('', 'secondary', () => selectMode('queue')) : null;
+  if (confirmationsTab) {
+    tabs.append(confirmationsTab, queueTab);
+    panel.append(tabs);
+  }
+  if (board) panel.append(board.panel);
+  if (queue) panel.append(chatQueue.panel);
+
+  function selectMode(next) {
+    if (next === mode) return;
+    mode = next;
+    if (board) board.panel.hidden = mode !== 'confirmations';
+    if (queue) chatQueue.panel.hidden = mode !== 'queue';
+    confirmationsTab?.setAttribute('aria-pressed', String(mode === 'confirmations'));
+    queueTab?.setAttribute('aria-pressed', String(mode === 'queue'));
+    if (mode === 'confirmations') board.refresh();
+    else {
+      chatQueue.paint();
+      chatQueue.refresh(true);
+    }
+  }
+  openChatActivity = { key, panel, confirmationsTab, queueTab,
+    refresh: () => { if (mode === 'confirmations') board.refresh(); } };
+  const title = confirmations && queue ? 'chatActivity' : confirmations ? 'confirmations' : 'chatQueue';
+  showSheet(t(title), [panel], {
+    anchor: mobile.matches ? null : chatActivityTrigger, trigger: chatActivityTrigger, drawer: mobile.matches,
+  });
+  paintChatActivity();
+  selectMode(confirmations && (!queue || active.confirmationCount || !chatQueue.count) ? 'confirmations' : 'queue');
 }
 
 const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment' };
@@ -2381,6 +2458,7 @@ function setKanbanTaskLocation(id) {
 }
 
 function showKanbanTask(task, trigger) {
+  if (!localAccess) { toast(t('kanbanTaskError')); return; }
   const heading = byId('kanban-task-heading');
   heading.textContent = task.title;
   const { panel, open } = kanbanTaskDetails(task.id, {
@@ -2431,10 +2509,15 @@ async function openKanbanAssignee(owner, executor, trigger) {
   return true;
 }
 
+function kanbanTaskId(url) {
+  const task = url.searchParams.get('task');
+  return /^[1-9]\d*$/.test(task || '') && Number.isSafeInteger(Number(task)) ? task : null;
+}
+
 function openWorkbenchLink(url, trigger) {
   if (url.origin !== location.origin || url.pathname !== '/') return false;
-  const task = url.searchParams.get('task');
-  if (/^[1-9]\d*$/.test(task || '') && Number.isSafeInteger(Number(task))) {
+  const task = kanbanTaskId(url);
+  if (task) {
     showKanbanTask({ id: task, title: t('kanbanNotice', { id: task }) }, trigger);
     return true;
   }
@@ -2863,7 +2946,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
 }
 
 function switchModule() {
-  const rows = Object.entries(labels).map(([name, label]) => {
+  const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
     const row = choice(label, '', () => { closeSheet(); navigate(name); });
     row.prepend(glyph(name));
     row.setAttribute('aria-current', String(name === route));
@@ -2871,6 +2954,16 @@ function switchModule() {
     return row;
   });
   const trigger = byId('modules');
+  const footer = make('div', 'navigation-tools');
+  const settings = button('', 'row-action', () => appSettings.open(trigger));
+  settings.id = 'settings-trigger';
+  settings.setAttribute('aria-label', t('settings'));
+  settings.setAttribute('aria-haspopup', 'dialog');
+  settings.setAttribute('aria-controls', 'settings-dialog');
+  settings.dataset.tooltip = t('settings');
+  settings.append(glyph('settings'));
+  footer.append(settings);
+  rows.push(footer);
   actionSheet(t('mainNavigation'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
 
@@ -2957,7 +3050,10 @@ function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
   workspaceSearch.update(machines);
   if (isWorkspace()) paintWorkspace();
-  else paintPalette();
+  else {
+    paintPalette();
+    if (route === 'kanban') paintHeader();
+  }
 }
 
 async function changeWorkspace(kind, payload, { detail, confirmed } = {}) {
@@ -3157,7 +3253,9 @@ function signedOn(direct = false, restoreDrafts = false) {
   browserSignInRequested = false;
   disconnectedSignOut.hidden = direct;
   status('login-error');
-  route = 'agents';
+  const url = new URL(location.href);
+  route = localAccess && (url.searchParams.get('view') === 'kanban' || kanbanTaskId(url))
+    ? 'kanban' : 'agents';
   overview = '';
   scope = 'all';
   opened = false;
@@ -3165,10 +3263,10 @@ function signedOn(direct = false, restoreDrafts = false) {
   paint();
   save('replaceState');
   refresh(true);
-  const url = new URL(location.href);
   if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
-    for (const key of ['direction', 'executor']) url.searchParams.delete(key);
-    history.replaceState(history.state, '', url);
+    const destination = new URL(location.href);
+    for (const key of ['direction', 'executor', 'task']) destination.searchParams.delete(key);
+    history.replaceState(history.state, '', destination);
   }
 }
 
@@ -3192,7 +3290,7 @@ function signedOut() {
   launching = null;
   agentDrag = highlightedDirection = undefined;
   submitting = composingPrompt = nativeComposerLineBreak = false;
-  settingsEditor = openConfirmationBoard = null;
+  settingsEditor = openChatActivity = null;
   workspaceChanges.clear();
   machines = [];
   workspaceSearch.reset();
@@ -3311,9 +3409,10 @@ window.addEventListener('storage', ({ key, newValue }) => {
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
-byId('kanban-trigger').addEventListener('click', ({ currentTarget: trigger }) => {
-  const board = kanbanBoard({
+function mountKanbanPage() {
+  openKanbanBoard = kanbanBoard({
     t,
+    paged: () => mobile.matches,
     readPage: ({ state, before }) => api(pathWith('/api/kanban', {
       ...(state && { state }), ...(before && { before }),
     })),
@@ -3325,9 +3424,9 @@ byId('kanban-trigger').addEventListener('click', ({ currentTarget: trigger }) =>
       return content.content.textContent.replace(/\s+/g, ' ').trim();
     },
   });
-  showSheet(t('kanban'), [board.panel], { trigger, drawer: mobile.matches });
-  board.open();
-});
+  byId('kanban-content').replaceChildren(openKanbanBoard.panel);
+  openKanbanBoard.reset();
+}
 byId('new-agent').addEventListener('click', (event) => newAgentSheet(event.currentTarget));
 byId('new-shell').addEventListener('click', () => shellSheet());
 byId('chat-menu').addEventListener('click', (event) => {
@@ -3336,7 +3435,7 @@ byId('chat-menu').addEventListener('click', (event) => {
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
-confirmationTrigger.addEventListener('click', showConfirmations);
+chatActivityTrigger.addEventListener('click', showChatActivity);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => { if (!kanbanTaskDialog.open) setKanbanTaskLocation(null); });
@@ -3613,7 +3712,7 @@ window.addEventListener('popstate', (event) => {
   }
   if (!sameChat) {
     clearMessageSelection();
-    route = Object.hasOwn(labels, saved.route) ? saved.route : 'agents';
+    route = Object.hasOwn(labels, saved.route) && (saved.route !== 'kanban' || localAccess) ? saved.route : 'agents';
     scope = saved.scope;
     opened = saved.opened;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
@@ -3633,7 +3732,10 @@ window.addEventListener('popstate', (event) => {
     if (pane) showAgentTerminal(node, pane, title);
   }
 });
-mobile.addEventListener('change', () => { if (isWorkspace()) paintWorkspace(); });
+mobile.addEventListener('change', () => {
+  if (isWorkspace()) paintWorkspace();
+  else openKanbanBoard?.reset();
+});
 workbenchAppearance.subscribe(({ themeChanged }) => {
   if (themeChanged) {
     syncInstallTheme();
@@ -3724,5 +3826,5 @@ setInterval(() => {
     refreshChatStatus();
     if (!disconnected) chatQueue.refresh();
   }
-  if (!disconnected && mainSheet.isOpen) openConfirmationBoard?.refresh();
+  if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh();
 }, 3000);

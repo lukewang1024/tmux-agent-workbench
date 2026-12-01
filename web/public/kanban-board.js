@@ -172,7 +172,7 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
   return { panel, open };
 }
 
-export function kanbanBoard({ t, readPage, openTask, openAssignee, previewText }) {
+export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
   const filter = make('select');
@@ -190,15 +190,28 @@ export function kanbanBoard({ t, readPage, openTask, openAssignee, previewText }
   columns.setAttribute('aria-label', t('kanban'));
   const feedback = make('p', 'sheet-note');
   feedback.setAttribute('role', 'status');
-  const more = button(t('kanbanMore'), 'secondary', () => load(next));
+  const more = button(t('kanbanMore'), 'secondary', () => {
+    const state = displayedState();
+    load(state, pages.get(state)?.next);
+  });
   const footer = make('div', 'kanban-footer');
   footer.append(feedback, more);
   toolbar.append(make('span', 'kanban-scope', t('kanbanLocal')), filter, refresh);
-  panel.append(toolbar, columns, footer);
+  const navigation = make('nav', 'kanban-lane-navigation');
+  navigation.setAttribute('aria-label', t('kanbanStatus'));
+  const dots = states.map((state) => {
+    const dot = button('', 'kanban-lane-dot row-action', () => jumpTo(state));
+    dot.setAttribute('aria-label', label(state));
+    navigation.append(dot);
+    return dot;
+  });
+  panel.append(toolbar, columns, footer, navigation);
 
-  const lists = new Map();
+  const lanes = new Map();
+  const pages = new Map();
+  let current = 'done';
   let generation = 0;
-  let next;
+  const displayedState = () => paged() ? current : filter.value;
 
   function card(task) {
     const card = make('article', 'kanban-card');
@@ -248,46 +261,81 @@ export function kanbanBoard({ t, readPage, openTask, openAssignee, previewText }
     return card;
   }
 
-  async function load(before) {
+  function paintFooter() {
+    const page = pages.get(displayedState());
+    feedback.textContent = page?.loading ? t('kanbanLoading') : page?.error ? t('kanbanError') : '';
+    more.textContent = page?.error ? t('refresh') : t('kanbanMore');
+    more.hidden = !page || page.loading || (!page.next && !page.error);
+  }
+
+  async function load(state, before) {
+    if (pages.get(state)?.loading) return;
     const request = generation;
-    more.hidden = true;
-    feedback.textContent = t('kanbanLoading');
+    const page = { loading: true, error: false, next: before };
+    pages.set(state, page);
+    paintFooter();
     try {
-      const { tasks, next: cursor } = await readPage({ state: filter.value, before });
+      const { tasks, next: cursor } = await readPage({ state, before });
       if (generation !== request || !panel.isConnected) return;
-      for (const task of tasks) lists.get(task.state)?.append(card(task));
-      columns.dataset.loaded = 'true';
-      feedback.textContent = '';
-      next = cursor;
-      more.textContent = t('kanbanMore');
-      more.hidden = !next;
+      for (const task of tasks) lanes.get(task.state)?.querySelector('.kanban-cards').append(card(task));
+      for (const [key, lane] of lanes) {
+        if (!state || state === key) lane.dataset.loaded = '';
+      }
+      page.next = cursor;
     } catch {
-      if (generation !== request || !panel.isConnected) return;
-      feedback.textContent = t('kanbanError');
-      next = before;
-      more.textContent = t('refresh');
-      more.hidden = false;
+      page.error = true;
+    } finally {
+      page.loading = false;
+      if (generation === request && panel.isConnected) paintFooter();
     }
+  }
+
+  function activate(state) {
+    current = state;
+    for (const [index, key] of states.entries()) {
+      const lane = lanes.get(key);
+      if (lane) lane.inert = key !== state;
+      if (key === state) dots[index].setAttribute('aria-current', 'true');
+      else dots[index].removeAttribute('aria-current');
+    }
+    if (!pages.has(state)) load(state);
+    else paintFooter();
+  }
+
+  function jumpTo(state) {
+    columns.scrollLeft = states.indexOf(state) * columns.clientWidth;
+    activate(state);
   }
 
   function reset() {
     generation += 1;
-    next = undefined;
-    lists.clear();
-    delete columns.dataset.loaded;
+    pages.clear();
+    lanes.clear();
+    const paging = paged();
+    panel.toggleAttribute('data-paged', paging);
+    filter.hidden = paging;
+    navigation.hidden = !paging;
     columns.replaceChildren();
-    columns.scrollLeft = 0;
-    for (const state of filter.value ? [filter.value] : states) {
+    for (const state of !paging && filter.value ? [filter.value] : states) {
       const lane = make('section', 'kanban-lane');
       lane.dataset.state = state;
       const items = make('div', 'kanban-cards');
       lane.append(make('h3', '', label(state)), items, make('p', 'kanban-empty', t('kanbanEmpty')));
-      lists.set(state, items);
+      lanes.set(state, lane);
       columns.append(lane);
     }
-    load();
+    if (paging) jumpTo(current);
+    else {
+      columns.scrollLeft = 0;
+      load(filter.value);
+    }
   }
 
+  columns.addEventListener('scroll', () => {
+    if (!paged() || !columns.clientWidth) return;
+    const state = states[Math.round(columns.scrollLeft / columns.clientWidth)];
+    if (state && state !== current) activate(state);
+  }, { passive: true });
   filter.addEventListener('change', reset);
-  return { panel, open: reset };
+  return { panel, reset };
 }
