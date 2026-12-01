@@ -119,8 +119,9 @@ def main():
         for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
             environment.pop(key, None)
 
-        def run(argv, *, input=None):
-            return subprocess.run(argv, env=environment, input=input, text=True, capture_output=True, timeout=10)
+        def run(argv, *, input=None, env=None):
+            return subprocess.run(argv, env={**environment, **(env or {})}, input=input, text=True,
+                                  capture_output=True, timeout=10)
 
         def tmux(*argv):
             result = run(['tmux', '-S', socket, *argv])
@@ -710,6 +711,50 @@ def main():
                 failure(change(expert, 'delegate', task, '--pane', worker), 'independent Window Subagent')
                 task = success(change(expert, 'delegate', task, '--pane', owner))
                 assert task['executor']['thread'] == child_thread and task['delivery']['queuedAt']
+
+                def card_confirmations(pane):
+                    return success(actor(pane, 'kanban', 'show', task_id)).get('confirmations', [])
+
+                def web_task(*arguments, env=None):
+                    return result(run([core, 'web-confirmations', *arguments], env=env))
+
+                linked_ask = ['confirmations', 'request', '--title', 'Choose a scope',
+                              '--message', 'May I include the second host?', '--task', task_id]
+                failure(actor(sibling, *linked_ask), 'owner or assigned executor')
+                linked = success(actor(owner, *linked_ask))
+                linked_id = linked['id']
+                assert linked['taskId'] == int(task_id) and linked_id != uid
+                assert success(actor(owner, *linked_ask))['id'] == linked_id
+                assert card_confirmations(expert) == [linked] == card_confirmations(owner)
+                details = success(result(run([core, 'web-kanban', '--id', task_id])))
+                assert details['confirmations'] == [linked]
+                assert not card_confirmations(inbox), 'Inbox is not a participant'
+                assert 'confirmations' not in success(actor(expert, 'kanban', 'list'))['tasks'][0]
+                failure(web_task('task-resolve', '--task', task_id, '--id', uid, '--message=No'),
+                        'not found for this task')
+
+                answer = success(actor(expert, 'confirmations', 'resolve', '--id', linked_id,
+                                       '--message', 'Use the first host.'))
+                assert card_confirmations(expert) == card_confirmations(owner) == [answer]
+                assert answer['resolution']['awaitingDelivery'] == []
+                assert 'via' not in answer['resolution']
+
+                second = success(actor(expert, 'confirmations', 'request', '--task', task_id,
+                                       '--title', 'Approve the test run', '--message', 'May I run tests?'))
+                receipt = success(web_task('task-resolve', '--task', task_id, '--id', second['id'],
+                                           '--message=Yes, run the isolated fixture.',
+                                           env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert receipt['resolution']['via'] == 'kanban'
+                assert receipt['resolution']['awaitingDelivery'][0]['thread'] == root_thread
+                assert success(actor(expert, 'confirmations', 'list'))['items'][0] == receipt
+                assert receipt in card_confirmations(expert)
+                receipt = success(web_task('task-retry', '--task', task_id, '--id', second['id']))
+                assert receipt['resolution']['awaitingDelivery'] == []
+                assert receipt in success(actor(expert, 'confirmations', 'list', '--resolved'))['items']
+                assert receipt in card_confirmations(expert)
+                assert [row[2] for row in queue_records() if second['id'] in row[4]] == [root_thread]
+                print('PASS Kanban and conversation share linked decisions, enforce ownership, and retain answers')
+
                 failure(change(expert, 'update', task, '--state', 'in-progress'), 'outside your ownership')
                 stale = task
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))

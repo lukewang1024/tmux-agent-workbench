@@ -399,6 +399,7 @@ pub fn read_operator(
     state: Option<Status>,
     before: Option<u64>,
 ) -> Result<Value, String> {
+    let server = id.and_then(|_| ServerIdentity::discover().ok());
     let command = match id {
         Some(id) => Command::Show { id },
         None => Command::List {
@@ -408,7 +409,35 @@ pub fn read_operator(
             unreviewed: false,
         },
     };
-    run_as(paths, command, Actor::observer(), None)
+    run_as(paths, command, Actor::observer(), server.as_ref())
+}
+
+pub(crate) fn require_confirmation_task(paths: &Paths, id: u64) -> Result<(), String> {
+    state_file::read::<State>(&board_path(paths))?
+        .tasks
+        .contains_key(&id)
+        .then_some(())
+        .ok_or_else(|| "task not found".into())
+}
+
+pub(crate) fn require_confirmation_requester(
+    paths: &Paths,
+    server: &ServerIdentity,
+    id: u64,
+    thread: &str,
+) -> Result<(), String> {
+    let actor = direction::kanban_actor(paths, Some(server))?;
+    let thread = Uuid::parse_str(thread).ok();
+    let board = state_file::read::<State>(&board_path(paths))?;
+    if board.tasks.get(&id).is_some_and(|task| {
+        task.state != Status::Done
+            && actor.thread.is_some()
+            && actor.thread == thread
+            && (task.primary(&actor) || task.secondary(&actor))
+    }) {
+        return Ok(());
+    }
+    Err("only this active task's owner or assigned executor can link a confirmation".into())
 }
 
 fn card_preview(text: &str) -> String {
@@ -489,6 +518,18 @@ fn run_as(
                 .ok_or("task not found")?;
             let mut value = as_json(task)?;
             value["retrospective"] = json!(reviewed.get(&id));
+            if let Some(server) = server {
+                let confirmations = crate::confirmations::Board::new(paths, server);
+                let items = match (actor.role, actor.thread) {
+                    (ActorRole::Observer, _) => confirmations.for_task(id, None)?,
+                    (_, Some(thread)) => confirmations.for_task(id, Some(&thread.to_string()))?,
+                    _ => Vec::new(),
+                };
+                if !items.is_empty() {
+                    value["confirmations"] =
+                        serde_json::to_value(items).map_err(|error| error.to_string())?;
+                }
+            }
             Ok(value)
         }
         Command::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
+use crate::{direction, kanban, paths::Paths, server::ServerIdentity, state_file};
 
 const PAGE_SIZE: usize = 24;
 const MESSAGE_BYTES: usize = 6000;
@@ -25,6 +25,8 @@ pub struct Confirmation {
     title: String,
     message: String,
     created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<u64>,
     participants: Vec<Participant>,
     resolution: Option<Resolution>,
 }
@@ -35,7 +37,20 @@ struct Resolution {
     message: String,
     from: Participant,
     at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<AnswerSurface>,
     awaiting_delivery: Vec<Participant>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum AnswerSurface {
+    Kanban,
+}
+
+enum AnswerSource<'a> {
+    Conversation(&'a str),
+    Task(u64),
 }
 
 impl Confirmation {
@@ -100,6 +115,7 @@ impl Board {
         server: &ServerIdentity,
         title: &str,
         message: &str,
+        task_id: Option<u64>,
     ) -> Result<Confirmation, String> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
@@ -107,11 +123,15 @@ impl Board {
         }
         let message = clean_message(message)?;
         let participants = direction::confirmation_participants(paths, server)?;
+        if let Some(id) = task_id {
+            kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?;
+        }
         self.update(|board| {
             if let Some(existing) = board.values().find(|item| {
                 item.resolution.is_none()
                     && item.title == title
                     && item.message == message
+                    && item.task_id == task_id
                     && item.participants[0].thread == participants[0].thread
             }) {
                 return Ok(existing.clone());
@@ -121,12 +141,29 @@ impl Board {
                 title: title.into(),
                 message: message.into(),
                 created_at: now_ms(),
+                task_id,
                 participants,
                 resolution: None,
             };
             board.insert(item.id, item.clone());
             Ok(item)
         })
+    }
+
+    pub(crate) fn for_task(
+        &self,
+        task: u64,
+        thread: Option<&str>,
+    ) -> Result<Vec<Confirmation>, String> {
+        let mut items: Vec<_> = self
+            .load()?
+            .into_values()
+            .filter(|item| {
+                item.task_id == Some(task) && thread.is_none_or(|thread| item.visible_to(thread))
+            })
+            .collect();
+        items.sort_unstable_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
+        Ok(items)
     }
 
     pub fn counts(&self) -> Result<HashMap<String, usize>, String> {
@@ -178,30 +215,56 @@ impl Board {
         actor_has_answer: bool,
     ) -> Result<Confirmation, String> {
         let message = clean_message(message)?;
-        self.settle(thread, id, Some(message), actor_has_answer)
+        self.settle(
+            AnswerSource::Conversation(thread),
+            id,
+            Some(message),
+            actor_has_answer,
+        )
     }
 
     pub fn retry(&self, thread: &str, id: Uuid) -> Result<Confirmation, String> {
-        self.settle(thread, id, None, false)
+        self.settle(AnswerSource::Conversation(thread), id, None, false)
+    }
+
+    pub fn answer_from_task(
+        &self,
+        paths: &Paths,
+        task: u64,
+        id: Uuid,
+        message: Option<&str>,
+    ) -> Result<Confirmation, String> {
+        kanban::require_confirmation_task(paths, task)?;
+        let message = message.map(clean_message).transpose()?;
+        self.settle(AnswerSource::Task(task), id, message, false)
     }
 
     fn settle(
         &self,
-        thread: &str,
+        source: AnswerSource<'_>,
         id: Uuid,
         message: Option<&str>,
         actor_has_answer: bool,
     ) -> Result<Confirmation, String> {
-        let actor = self
-            .load()?
-            .get(&id)
-            .and_then(|item| {
-                item.participants
-                    .iter()
-                    .find(|agent| agent.thread == thread)
-            })
-            .cloned()
-            .ok_or("confirmation was not found for this agent")?;
+        let board = self.load()?;
+        let item = board.get(&id);
+        let (actor, via) = match source {
+            AnswerSource::Conversation(thread) => (
+                item.and_then(|item| {
+                    item.participants
+                        .iter()
+                        .find(|agent| agent.thread == thread)
+                })
+                .ok_or("confirmation was not found for this agent")?,
+                None,
+            ),
+            AnswerSource::Task(task) => (
+                item.filter(|item| item.task_id == Some(task))
+                    .and_then(|item| item.participants.first())
+                    .ok_or("confirmation was not found for this task")?,
+                Some(AnswerSurface::Kanban),
+            ),
+        };
         let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
         let item = self.update(|board| {
             let item = board
@@ -213,6 +276,7 @@ impl Board {
                         message: message.into(),
                         from: actor.clone(),
                         at: now_ms(),
+                        via,
                         awaiting_delivery: item
                             .participants
                             .iter()

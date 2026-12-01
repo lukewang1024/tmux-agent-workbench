@@ -96,6 +96,9 @@ enum ConfirmationCommand {
         title: String,
         #[arg(long)]
         message: String,
+        /// Associate this decision with an active task you own or execute.
+        #[arg(long)]
+        task: Option<u64>,
     },
     List {
         #[arg(long)]
@@ -137,6 +140,20 @@ enum WebConfirmationCommand {
     Retry {
         #[arg(long)]
         thread: uuid::Uuid,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    TaskResolve {
+        #[arg(long)]
+        task: u64,
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        message: String,
+    },
+    TaskRetry {
+        #[arg(long)]
+        task: u64,
         #[arg(long)]
         id: uuid::Uuid,
     },
@@ -2202,9 +2219,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     let board = Board::new(&paths, &server);
                     let actor = || Board::actor(&paths, &server);
                     match command {
-                        ConfirmationCommand::Request { title, message } => {
-                            serde_json::to_value(board.request(&paths, &server, &title, &message)?)?
-                        }
+                        ConfirmationCommand::Request {
+                            title,
+                            message,
+                            task,
+                        } => serde_json::to_value(
+                            board.request(&paths, &server, &title, &message, task)?,
+                        )?,
                         ConfirmationCommand::List { resolved, before } => {
                             serde_json::to_value(board.list(&actor()?, resolved, before)?)?
                         }
@@ -2272,6 +2293,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )?)?,
                 WebConfirmationCommand::Retry { thread, id } => {
                     serde_json::to_value(board.retry(&thread.to_string(), id)?)?
+                }
+                WebConfirmationCommand::TaskResolve { task, id, message } => serde_json::to_value(
+                    board.answer_from_task(&paths, task, id, Some(&message))?,
+                )?,
+                WebConfirmationCommand::TaskRetry { task, id } => {
+                    serde_json::to_value(board.answer_from_task(&paths, task, id, None)?)?
                 }
             };
             println!("{value}");
