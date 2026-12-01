@@ -43,7 +43,6 @@ function taskSource(source) {
   if (url && ['https:', 'http:'].includes(url.protocol)) {
     const link = make('a', 'kanban-task-source', url.host);
     link.href = url.href;
-    link.title = source;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     return link;
@@ -62,6 +61,7 @@ function taskTime(timestamp, formatTime) {
 
 export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, formatTime, setTitle }) {
   const panel = make('div', 'kanban-task-details');
+  panel.dataset.noTooltip = '';
 
   function activity(entry, label, showStatus = false, skipNote = false) {
     const item = make('div', 'kanban-event');
@@ -181,6 +181,7 @@ export function kanbanBoard({ t, readPage, openTask, openAssignee }) {
 
   function card(task) {
     const card = make('article', 'kanban-card');
+    card.dataset.noTooltip = '';
     const open = () => openTask(task, trigger);
     const trigger = button('', 'kanban-open-task', open);
     trigger.setAttribute('aria-haspopup', 'dialog');

@@ -24,7 +24,11 @@ export function mountTooltips() {
   const observer = new MutationObserver(() => {
     if (owner && !owner.getClientRects().length) hide();
   });
-  const find = (target) => target instanceof Node && tooltip.contains(target) ? owner : target?.closest?.(selector);
+  const find = (target) => {
+    if (target instanceof Node && tooltip.contains(target)) return owner;
+    if (target?.closest?.('[data-no-tooltip]')) return undefined;
+    return target?.closest?.(selector);
+  };
 
   function hide() {
     clearTimeout(timer);
