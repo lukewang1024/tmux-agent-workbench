@@ -49,7 +49,7 @@ async function fixture(t) {
   return { origin, browser };
 }
 
-test('mobile Kanban prioritizes blocked work, skips empty lanes, and keeps Agent filters in navigation',
+test('mobile Kanban skips empty lanes while state filters stay on the Agents toolbar',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);
     const context = await browser.newContext({
@@ -87,23 +87,30 @@ test('mobile Kanban prioritizes blocked work, skips empty lanes, and keeps Agent
 
     await page.goto(origin);
     await page.locator('#groups').getByText('Working agent', { exact: true }).waitFor();
-    await page.locator('#modules').tap();
-    const menu = page.locator('#sheet-body');
-    assert.deepEqual(await menu.locator('.navigation-option').evaluateAll((rows) =>
-      rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
-    const toolbar = menu.locator('.navigation-tools');
-    const filter = toolbar.getByRole('button', { name: /^Working, / });
-    await filter.waitFor();
+    const filterSlot = page.locator('#workspace-actions #state-filter-slot');
+    const filterTrigger = filterSlot.locator('#state-filter-trigger');
+    if (await filterTrigger.isVisible()) await filterTrigger.tap();
+    const filter = filterSlot.locator('[data-filter="working"]:visible');
     assert.equal(await filter.getAttribute('aria-pressed'), 'true');
     const filtered = page.waitForRequest((request) => new URL(request.url()).searchParams.get('hide') === 'working');
     await filter.tap();
     await filtered;
     assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+    if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
+
+    await page.locator('#modules').tap();
+    const menu = page.locator('#sheet-body');
+    assert.deepEqual(await menu.locator('.navigation-option').evaluateAll((rows) =>
+      rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
+    const toolbar = menu.locator('.navigation-tools');
+    assert.equal(await toolbar.locator('button').count(), 1);
+    assert.equal(await toolbar.evaluate((element) => getComputedStyle(element).flexDirection), 'row-reverse');
     await menu.locator('.sheet-row').nth(1).tap();
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
     const activeLane = (state) => page.locator('.kanban-lane[data-state="' + state + '"]:not([inert]):not([hidden])');
     await activeLane('blocked').getByText('Blocked card').waitFor();
+    assert.equal(await filterSlot.isVisible(), false);
     assert.deepEqual(await laneNames(), ['in-progress', 'blocked', 'review', 'done']);
     assert.deepEqual(reads.filter(({ state }) => state === 'review'), [{ state: 'review', before: 8 }]);
     const columns = page.locator('.kanban-columns');
@@ -137,7 +144,7 @@ test('mobile Kanban prioritizes blocked work, skips empty lanes, and keeps Agent
     await dots.nth(0).and(page.locator('[aria-current="true"]')).waitFor();
 
     await page.locator('#modules').tap();
-    assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+    assert.equal(await menu.locator('[data-filter]').count(), 0);
     await toolbar.locator('#settings-trigger').tap();
     const showEmpty = page.locator('#kanban-empty-lanes');
     assert.equal(await showEmpty.isChecked(), false);
@@ -161,6 +168,9 @@ test('mobile Kanban prioritizes blocked work, skips empty lanes, and keeps Agent
     await page.reload();
     await page.locator('.kanban-board-empty').waitFor();
     assert.deepEqual(await laneNames(), []);
+    await page.locator('#modules').tap();
+    await menu.getByRole('button', { name: 'Sessions', exact: true }).tap();
+    assert.equal(await filterSlot.isVisible(), false);
     assert.deepEqual(errors, []);
   });
 

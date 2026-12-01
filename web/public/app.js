@@ -196,8 +196,8 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
 const setDetailBackLabel = bindBackButton(byId('back'), back);
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
-const stateFilters = mountStateFilters({
-  label: t('agentStates'), states, names: stateNames,
+const stateFilters = mountStateFilters(byId('state-filter-slot'), {
+  states, names: stateNames,
   onToggle(state) {
     if (hiddenStates.has(state)) hiddenStates.delete(state);
     else hiddenStates.add(state);
@@ -339,6 +339,7 @@ function setDisconnected(value) {
     hideTooltip();
     notifications.hide();
     workspaceSearch.close();
+    stateFilters.close();
     linkPanel.closeTabPicker();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
     if (mainSheet.isOpen && !overlay.open) mainSheet.close();
@@ -430,6 +431,7 @@ function closeTransientPanels() {
   hideTooltip();
   closeSheet();
   notifications.hide();
+  stateFilters.close();
   linkPanel.closeTabPicker();
   toolDetails.close();
 }
@@ -575,6 +577,7 @@ function paintHeader() {
   byId('scope').textContent = machine?.name || t('allShort');
   byId('machine').dataset.tooltip = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
+  stateFilters.setVisible(route === 'agents' && !hidden);
   paintStateFilters();
 }
 
@@ -763,6 +766,7 @@ function paintWorkspace({ revealDirection = false } = {}) {
 }
 
 function paintStateFilters() {
+  if (route !== 'agents') return;
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
   stateFilters.render(states.map((state) => {
     const count = nodes.reduce((sum, machine) => sum + (machine.sidebar?.stats?.find((item) => item.state === state)?.count
@@ -2945,6 +2949,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
 }
 
 function switchModule() {
+  stateFilters.close();
   const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
     const row = choice(label, '', () => { closeSheet(); navigate(name); });
     row.classList.add('navigation-option');
@@ -2962,7 +2967,7 @@ function switchModule() {
   settings.setAttribute('aria-controls', 'settings-dialog');
   settings.dataset.tooltip = t('settings');
   settings.append(glyph('settings'));
-  footer.append(settings, stateFilters.element);
+  footer.append(settings);
   rows.push(footer);
   actionSheet(t('mainNavigation'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
