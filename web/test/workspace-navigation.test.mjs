@@ -428,3 +428,80 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     assert.ok(Math.abs(await distanceToTop(60) - 8) < 2);
     assert.deepEqual(errors, []);
   });
+
+test('workspace search groups records and opens Kanban tasks from every page', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', windowIndex: 1, index: 0 };
+  const agent = { id: 'release-agent', title: 'Release agent', kind: 'codex', state: 'working', pane, chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555' };
+  const session = { id: '$2', title: 'Release session', pane, windows: [{ id: '@3', index: 1, title: 'Release window', panes: [pane] }] };
+  const task = { id: 18, title: 'Release checklist', state: 'done' };
+  const remote = { id: 'remote', name: 'Remote machine', state: 'online', snapshotAvailable: true,
+    agents: [{ ...agent, title: 'Release remote agent' }] };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    page.setDefaultTimeout(6500);
+    let indexReads = 0;
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent], sessions: [session],
+      }, remote] } });
+      if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+      if (pathname === '/api/kanban/index') {
+        indexReads++;
+        return route.fulfill({ json: { tasks: [task] } });
+      }
+      if (pathname === '/api/kanban') return route.fulfill({ json: { tasks: [], next: null } });
+      if (pathname === '/api/kanban/18') return route.fulfill({ json: { ...task, description: 'Ship the changes' } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      const resultList = page.locator('#workspace-search-results');
+      const input = page.locator('#workspace-search input');
+      const trigger = page.locator('#search-trigger');
+      const card = page.locator('#kanban-task-dialog');
+      for (const view of ['agents', 'sessions', 'kanban']) {
+        await page.goto(origin + '/' + view);
+        await trigger.click();
+        await input.fill('release');
+        assert.match(await resultList.getByRole('group', { name: 'Agents', exact: true }).innerText(), /Release agent/);
+        assert.match(await resultList.getByRole('group', { name: 'Sessions', exact: true }).innerText(), /Release session/);
+        assert.match(await resultList.getByRole('group', { name: 'Tasks', exact: true }).innerText(), /Release checklist\s+#18 · Done/);
+        if (view === 'agents' && !mobile) {
+          await input.press('ArrowDown');
+          await input.press('ArrowDown');
+          const selected = resultList.locator('[aria-selected="true"]');
+          assert.match(await selected.innerText(), /Release session/);
+        }
+        await input.fill(mobile ? '＃１８' : '18');
+        assert.match(await resultList.locator('[aria-selected="true"]').innerText(), /Release checklist/);
+        if (mobile) await resultList.getByText(task.title, { exact: true }).tap();
+        else await input.press('Enter');
+        await card.getByText(task.title, { exact: true }).waitFor();
+        await card.getByText('Ship the changes').waitFor();
+        assert.equal(new URL(page.url()).pathname, '/kanban/18');
+      }
+      assert.equal(indexReads, 3);
+
+      await page.goto(origin + '/agents');
+      await page.locator('#modules').click();
+      await page.locator('#machine').click();
+      await page.locator('#sheet-body').getByText('Remote machine', { exact: true }).click();
+      await trigger.click();
+      await input.fill('release');
+      await resultList.getByText('Release remote agent', { exact: true }).waitFor();
+      assert.equal(await resultList.getByText('Release agent', { exact: true }).count(), 0);
+      assert.equal(await resultList.getByRole('group', { name: 'Tasks', exact: true }).count(), 0);
+      assert.equal(indexReads, 3);
+    } finally {
+      await page.close();
+    }
+  }
+});

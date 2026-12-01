@@ -1165,6 +1165,9 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .search-bar .icon { flex: none; min-width: 34px; min-height: 34px; margin: 0; padding: 0; }
 .search-results { flex: 1; min-block-size: 0; overflow: auto; overscroll-behavior: contain; }
 .search-empty { flex: 1; min-block-size: 0; display: grid; place-items: center; padding: 8px; overflow: auto; color: var(--muted); text-align: center; font-size: 13px; }
+.search-results:not([hidden]) + .search-empty { flex: none; padding: 5px 8px; }
+.search-result-group + .search-result-group { margin-block-start: 5px; }
+.search-group-heading { padding: 6px 7px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .search-result { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 4px 7px; border: 0; border-radius: 6px; background: transparent; text-align: start; font-size: 13px; }
 .search-result[aria-selected="true"] { background: var(--active); }
 .search-result > .glyph { flex: none; }

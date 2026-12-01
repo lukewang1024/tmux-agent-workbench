@@ -1641,11 +1641,13 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
   const local = new LocalNode({});
   const card = { id: 5, title: 'Validate the board', state: 'blocked' };
+  const older = { id: 3, title: 'Old task', state: 'done' };
   const calls = [];
   local.coreCommand = async (args, options) => {
     calls.push(args);
     assert.deepEqual(options, { useTmux: false });
-    if (args[1] !== '--id') return JSON.stringify({ tasks: [card], next: 5 });
+    if (args[1] === '--before') return JSON.stringify({ tasks: [{ ...older, preview: 'Previous private note' }], next: null });
+    if (args[1] !== '--id') return JSON.stringify({ tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
     if (args[2] === '5') return JSON.stringify({ ...card, description: 'Confirm the source.' });
     throw Object.assign(new Error('Unknown card'), { stderr: 'tmux-agent-workbench: task not found\n' });
   };
@@ -1654,14 +1656,18 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   const address = 'http://127.0.0.1:' + gateway.address.port;
   const read = (path) => fetch(address + path, { headers: { Cookie: cookie } });
   assert.equal((await fetch(address + '/api/kanban')).status, 401);
+  assert.equal((await fetch(address + '/api/kanban/index')).status, 401);
   assert.equal((await read('/api/kanban?state=invented')).status, 400);
   assert.equal((await read('/api/kanban?before=0')).status, 400);
   assert.deepEqual(await (await read('/api/kanban?node=remote&state=blocked&before=8')).json(),
-    { tasks: [card], next: 5 });
+    { tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
+  assert.deepEqual(await (await read('/api/kanban/index')).json(), { tasks: [card, older] });
   assert.deepEqual(await (await read('/api/kanban/5')).json(), { ...card, description: 'Confirm the source.' });
   assert.equal((await read('/api/kanban/9')).status, 404);
   assert.deepEqual(calls, [
     ['web-kanban', '--state', 'blocked', '--before', '8'],
+    ['web-kanban'],
+    ['web-kanban', '--before', '5'],
     ['web-kanban', '--id', '5'],
     ['web-kanban', '--id', '9'],
   ]);

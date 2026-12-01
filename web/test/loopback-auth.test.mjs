@@ -307,6 +307,7 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.deepEqual((await http(port, '/api/workspace', { headers: operate })).data.nodes.map(({ id }) => id), ['paired-1']);
   assert.equal((await http(port, '/api/history?node=paired-1', { headers: view })).status, 403);
   assert.equal((await http(port, '/api/kanban', { headers: operate })).status, 403);
+  assert.equal((await http(port, '/api/kanban/index', { headers: operate })).status, 403);
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
   const sensitive = 'private test data';

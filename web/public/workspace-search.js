@@ -13,8 +13,8 @@ function searchIndex(machines) {
       ['agents', [...(machine.pinnedAgents || []), ...(machine.agents || [])]],
       ['sessions', machine.sessions || []],
     ]) {
-      for (const { id, title, kind, pane } of records) {
-        const name = route === 'agents' ? workerNames.get(id) || title : title;
+      for (const { id, title, kind, pane, worker } of records) {
+        const name = route === 'agents' ? workerNames.get(id) || worker?.title || title : title;
         if (!name) continue;
         const key = JSON.stringify([route, machine.id, id, pane?.key]);
         entries.set(key, { key, id, route, kind, name, node: machine.id, machine: machine.name,
@@ -25,7 +25,11 @@ function searchIndex(machines) {
   return [...entries.values()];
 }
 
-export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, beforeOpen, openRecord, mark }) {
+const categories = { agents: 'agents', sessions: 'sessions', kanban: 'searchTasks' };
+
+export function mountWorkspaceSearch(dialog, trigger, {
+  t, language, canOpen, beforeOpen, machines, canSearchTasks, readTasks, openRecord, mark,
+}) {
   const sheet = mountSheet(dialog);
   const input = dialog.querySelector('input');
   const list = dialog.querySelector('[role="listbox"]');
@@ -36,14 +40,18 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, be
   trigger.dataset.tooltip = t('searchWorkspace') + ' · ' + shortcut.label;
   trigger.setAttribute('aria-keyshortcuts', shortcut.aria);
   let entries = [];
+  let tasks = [];
+  let taskRequest;
+  let taskError = false;
   let results = [];
+  let options = [];
   let selected = -1;
 
   function select(index, scroll = false) {
-    const previous = list.children[selected];
+    const previous = options[selected];
     previous?.setAttribute('aria-selected', 'false');
     selected = index;
-    const current = list.children[index];
+    const current = options[index];
     if (current) {
       current.setAttribute('aria-selected', 'true');
       input.setAttribute('aria-activedescendant', current.id);
@@ -61,37 +69,92 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, be
     const query = normalize(input.value.trim());
     const words = query ? query.split(/\s+/) : [];
     const previous = reset ? undefined : results[selected]?.key;
-    const score = (name) => name === query ? 0 : name.startsWith(query) ? 1 : 2;
-    results = entries.filter(({ searchable }) => words.every((word) => searchable.includes(word)))
-      .sort((one, two) => score(one.searchable) - score(two.searchable)
-        || collator.compare(one.name, two.name) || collator.compare(one.machine, two.machine));
-    list.replaceChildren(...results.map((entry, index) => {
-      const row = button('', 'search-result', () => activate(entry));
-      row.id = 'workspace-search-result-' + index;
-      row.tabIndex = -1;
-      row.setAttribute('role', 'option');
-      row.setAttribute('aria-selected', 'false');
-      const copy = make('span', 'row-copy');
-      copy.append(make('b', '', entry.name), make('small', '', [entry.machine, t(entry.route === 'agents' ? 'agent' : 'session')].join(' · ')));
-      row.append(mark(entry), copy, glyph('next'));
-      return row;
-    }));
+    const idQuery = /^#?(\d+)$/.exec(query)?.[1];
+    const exactTask = idQuery && tasks.some(({ id }) => String(id) === idQuery);
+    const order = exactTask ? ['kanban', 'agents', 'sessions'] : Object.keys(categories);
+    const score = (entry) => entry.route === 'kanban' && exactTask && String(entry.id) === idQuery ? -1
+      : entry.searchable === query ? 0 : entry.searchable.startsWith(query) ? 1 : 2;
+    const matching = [...entries, ...(query ? tasks : [])].filter((entry) =>
+      words.every((word) => entry.searchable.includes(word)
+        || (entry.route === 'kanban' && word.replace(/^#/, '') === String(entry.id))));
+    results = [];
+    options = [];
+    const groups = [];
+    for (const route of order) {
+      const matches = matching.filter((entry) => entry.route === route)
+        .sort((one, two) => score(one) - score(two)
+          || collator.compare(one.name, two.name)
+          || (route === 'kanban' ? two.id - one.id : collator.compare(one.machine, two.machine)));
+      if (!matches.length) continue;
+      const group = make('div', 'search-result-group');
+      const heading = make('div', 'search-group-heading', t(categories[route]));
+      heading.id = 'workspace-search-group-' + route;
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-labelledby', heading.id);
+      group.append(heading);
+      for (const entry of matches) {
+        const row = button('', 'search-result', () => activate(entry));
+        row.id = 'workspace-search-result-' + results.length;
+        row.tabIndex = -1;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', 'false');
+        const copy = make('span', 'row-copy');
+        const meta = route === 'kanban'
+          ? ['#' + entry.id, entry.state && t('kanbanState_' + entry.state)].filter(Boolean).join(' · ')
+          : entry.machine;
+        copy.append(make('b', '', entry.name), make('small', '', meta));
+        row.append(mark(entry), copy, glyph('next'));
+        options.push(row);
+        results.push(entry);
+        group.append(row);
+      }
+      groups.push(group);
+    }
+    list.replaceChildren(...groups);
     list.hidden = !results.length;
-    status.hidden = Boolean(results.length);
-    status.textContent = status.hidden ? '' : t(query ? 'noSearchResults' : 'searchAcrossMachines');
+    const notice = query && taskRequest ? 'kanbanLoading'
+      : query && taskError ? 'searchTasksUnavailable'
+      : !results.length ? (query ? 'noSearchResults' : withTasksHint()) : '';
+    status.hidden = !notice;
+    status.textContent = notice ? t(notice) : '';
     input.setAttribute('aria-expanded', String(Boolean(results.length)));
     selected = -1;
     select(results.length ? Math.max(0, results.findIndex(({ key }) => key === previous)) : -1);
     if (reset) list.scrollTop = 0;
   }
 
+  async function loadTasks() {
+    const request = Symbol();
+    taskRequest = request;
+    try {
+      const { tasks: cards } = await readTasks();
+      if (request !== taskRequest || !sheet.isOpen) return;
+      tasks = cards.map(({ id, title, state }) => ({
+        id, name: title, state, key: 'task-' + id, route: 'kanban', searchable: normalize(title),
+      }));
+    } catch {
+      if (request !== taskRequest || !sheet.isOpen) return;
+      taskError = true;
+    }
+    taskRequest = undefined;
+    const id = /^#?(\d+)$/.exec(normalize(input.value.trim()))?.[1];
+    render(Boolean(id && tasks.some((task) => String(task.id) === id)));
+  }
+
+  const withTasksHint = () => canSearchTasks() ? 'searchPlaceholder' : 'searchWorkspaceRecords';
+
   function open() {
     if (!canOpen()) return;
     if (sheet.isOpen) { input.focus({ preventScroll: true }); return; }
     beforeOpen();
-    input.value = '';
-    render(true);
+    clear();
+    entries = searchIndex(machines());
+    const withTasks = canSearchTasks();
+    input.placeholder = t(withTasksHint());
+    input.setAttribute('aria-label', input.placeholder);
     sheet.open({ trigger });
+    if (withTasks) loadTasks();
+    render(true);
   }
 
   trigger.addEventListener('click', open);
@@ -130,6 +193,10 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, be
     input.value = '';
     list.replaceChildren();
     results = [];
+    options = [];
+    tasks = [];
+    taskRequest = undefined;
+    taskError = false;
     selected = -1;
     status.textContent = '';
   }
@@ -143,9 +210,10 @@ export function mountWorkspaceSearch(dialog, trigger, { t, language, canOpen, be
       entries = [];
       clear();
     },
-    update(machines) {
-      entries = searchIndex(machines);
-      if (sheet.isOpen) render();
+    update() {
+      if (!sheet.isOpen) return;
+      entries = searchIndex(machines());
+      render();
     },
   };
 }

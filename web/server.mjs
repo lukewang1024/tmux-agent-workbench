@@ -556,6 +556,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
         state: request.searchParams.get('state'), before: request.searchParams.get('before'),
       }));
     }
+    if (path === '/api/kanban/index' && method === 'GET') {
+      const tasks = [];
+      let before;
+      for (;;) {
+        const page = await requestNode(req, session, 'local', 'kanban', { before });
+        for (const { id, title, state } of page.tasks) tasks.push({ id, title, state });
+        if (page.next == null) return json(res, { tasks });
+        if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) {
+          throw new Failure(502, 'Could not read the task board.');
+        }
+        before = String(page.next);
+      }
+    }
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {
       return json(res, await requestNode(req, session, 'local', 'kanban', { id: kanbanTask[1] }));

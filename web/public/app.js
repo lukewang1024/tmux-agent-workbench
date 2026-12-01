@@ -221,7 +221,10 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
     appSettings.close();
   },
   openRecord: openSearchResult,
-  mark: ({ kind, route }) => agentTag(kind, route === 'sessions' ? 'sessions' : 'agents'),
+  machines: scopedMachines,
+  canSearchTasks: () => localAccess && (scope === 'all' || scope === 'local'),
+  readTasks: () => api('/api/kanban/index'),
+  mark: ({ kind, route }) => agentTag(kind, route),
 });
 const appSettings = mountSettings(settingsDialog, {
   canOpen: () => signedIn && !disconnected,
@@ -651,7 +654,6 @@ function paintHeader() {
   if (hidden) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !signedIn;
-  byId('search-trigger').hidden = !isWorkspace();
   byId('new-agent').disabled = !machines.some(canLaunchAgent);
   const machine = machines.find(({ id }) => id === scope);
   const scopeName = machine?.name || t('allMachines');
@@ -1357,7 +1359,12 @@ function openCompletionLink() {
   openRecord(withMachine(agent, machine), { target: 'agents', node: scope === 'all' ? scope : machine.id });
 }
 
-function openSearchResult({ node, id, pane, route: target }) {
+function openSearchResult({ node, id, pane, route: target, name }) {
+  if (target === 'kanban') {
+    if (route !== 'kanban') navigate('kanban');
+    showKanbanTask({ id, title: name }, byId('search-trigger'));
+    return;
+  }
   const machine = machines.find((item) => item.id === node);
   const record = machine && workspaceRecords(machine, target).find((item) => item.id === id && item.pane?.key === pane);
   if (!record) return;
@@ -3099,7 +3106,7 @@ const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/ap
 
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
-  workspaceSearch.update(machines);
+  workspaceSearch.update();
   if (isWorkspace()) {
     if (!restoreWorkspaceView()) paintWorkspace();
   }
