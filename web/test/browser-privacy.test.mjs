@@ -255,6 +255,9 @@ async function seedDraft(page) {
   await input.fill('Private draft');
   await page.locator('#image-picker').setInputFiles({ name: 'private-image.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') });
   await page.locator('#draft-images img').waitFor();
+  const [form, imageRow, entry] = await Promise.all(
+    ['#chat-form', '#draft-images', '#chat-input'].map((selector) => page.locator(selector).boundingBox()));
+  assert.ok(imageRow.y > form.y && imageRow.y + imageRow.height <= entry.y);
   await page.locator('#send').click();
   await page.waitForFunction((prefix) => Object.keys(localStorage).some((key) =>
     key.startsWith(prefix + 'delivery/') && JSON.parse(localStorage.getItem(key)).state === 'failed'), chatPrefix);

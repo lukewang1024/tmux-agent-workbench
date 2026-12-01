@@ -75,6 +75,9 @@ const markdown = window.markdownit(markdownOptions);
 const fileMarkdown = window.markdownit(markdownOptions);
 fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.test(href) && Boolean(workspaceLink(href)));
 let linkMode = linkPreference();
+const kanbanEmptyLanesKey = 'workbench.kanban.show-empty-lanes';
+let showEmptyKanbanLanes = false;
+try { showEmptyKanbanLanes = localStorage.getItem(kanbanEmptyLanesKey) === 'true'; } catch {}
 const macChromiumApp = window.matchMedia('(display-mode: standalone)').matches
   && /^mac/i.test(navigator.userAgentData?.platform || navigator.platform)
   && /\b(?:Chrome|Edg)\//.test(navigator.userAgent);
@@ -110,6 +113,7 @@ function applyAccess(session) {
   document.documentElement.dataset.workbenchAccess = accessRole;
   byId('settings-account').hidden = session.loopback === true;
   byId('settings-passkey-management').hidden = accessRole !== 'owner';
+  byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
 }
 
@@ -192,8 +196,8 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
 const setDetailBackLabel = bindBackButton(byId('back'), back);
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
-const stateFilters = mountStateFilters(byId('state-filter-slot'), {
-  states, names: stateNames,
+const stateFilters = mountStateFilters({
+  label: t('agentStates'), states, names: stateNames,
   onToggle(state) {
     if (hiddenStates.has(state)) hiddenStates.delete(state);
     else hiddenStates.add(state);
@@ -335,7 +339,6 @@ function setDisconnected(value) {
     hideTooltip();
     notifications.hide();
     workspaceSearch.close();
-    stateFilters.close();
     linkPanel.closeTabPicker();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
     if (mainSheet.isOpen && !overlay.open) mainSheet.close();
@@ -427,7 +430,6 @@ function closeTransientPanels() {
   hideTooltip();
   closeSheet();
   notifications.hide();
-  stateFilters.close();
   linkPanel.closeTabPicker();
   toolDetails.close();
 }
@@ -573,7 +575,7 @@ function paintHeader() {
   byId('scope').textContent = machine?.name || t('allShort');
   byId('machine').dataset.tooltip = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
-  stateFilters.setVisible(route === 'agents' && !hidden);
+  paintStateFilters();
 }
 
 function scopedMachines() {
@@ -761,7 +763,6 @@ function paintWorkspace({ revealDirection = false } = {}) {
 }
 
 function paintStateFilters() {
-  if (route !== 'agents') return;
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
   stateFilters.render(states.map((state) => {
     const count = nodes.reduce((sum, machine) => sum + (machine.sidebar?.stats?.find((item) => item.state === state)?.count
@@ -1117,7 +1118,6 @@ function appendDirectionRows(container) {
 
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
-  paintStateFilters();
   // The browser cancels an HTML drag if a catalog refresh removes its source element.
   if ((agentDrag || pinOrder.active) && route === 'agents') return;
   const groups = agentGroups;
@@ -2074,16 +2074,13 @@ async function readHistory(target, query, older) {
     if (target !== transcript) return;
     const { before } = page;
     const messages = page.messages.map(normalizeHistoryMessage);
-    if (page.stopped?.length) {
-      messages.push(...page.stopped.map((id) => ({ id, role: 'stopped' })));
-      messages.sort((left, right) => left.id - right.id);
-    }
+    if (page.stopped?.length) messages.push(...page.stopped.map((id) => ({ id, role: 'stopped' })));
     if (!older && observeChatTurn(target, page.turn)) paintComposer();
     const previous = target.loaded;
     if (!previous) target.before = before;
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
     target.loaded = true;
-    const added = messages.filter(({ id }) => !target.rows.has(id));
+    const added = messages.filter(({ id }) => !target.rows.has(id)).sort((left, right) => left.id - right.id);
     for (const { id, role, tools } of messages) {
       const element = target.elements.get(id);
       if (element && (role === 'assistant' || role === 'user')) paintMessageTools(element, tools, t, language, toolDetails, query);
@@ -2091,6 +2088,7 @@ async function readHistory(target, query, older) {
     for (const message of added) {
       target.rows.set(message.id, message);
       if (Number.isSafeInteger(message.id)) target.latest = Math.max(target.latest, message.id);
+      if (message.role === 'user' && (!target.lastUser || message.id > target.lastUser.id)) target.lastUser = message;
     }
     if (added.length || !previous) renderHistory(target, added, older);
     pageLoaded = true;
@@ -2113,46 +2111,44 @@ function loadEarlierAtTop() {
   if (route === 'agents' && scroller.clientHeight && scroller.scrollTop < 60) loadHistory(true);
 }
 
-function userMessageTargets(target, scroller) {
-  const rows = [...scroller.querySelectorAll('.message.human')];
+function previousUserMessage(target, scroller) {
+  const rows = [...byId('messages').querySelectorAll('.message.human')];
   const anchor = target.messageAnchor;
   if (anchor && Math.abs(scroller.scrollTop - anchor.scrollTop) < 1) {
     const index = rows.indexOf(anchor.row);
-    if (index >= 0) return { previous: rows[index - 1], next: rows[index + 1] };
+    if (index >= 0) return rows[index - 1];
   }
   target.messageAnchor = null;
+  if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) return rows.at(-1);
   const top = scroller.getBoundingClientRect().top + 8;
-  return {
-    previous: rows.findLast((row) => row.getBoundingClientRect().top < top - 1),
-    next: rows.find((row) => row.getBoundingClientRect().top > top + 1),
-  };
+  return rows.findLast((row) => row.getBoundingClientRect().top < top - 1);
 }
 
 function paintMessageNavigation() {
   const target = transcript;
   const scroller = byId('history');
-  const navigation = byId('message-navigation');
-  navigation.hidden = route !== 'agents' || !supportsChat() || !target?.loaded
-    || target.key !== conversationKey() || Boolean(target.selected) || !scroller.clientHeight
-    || (!target.before && scroller.scrollHeight <= scroller.clientHeight);
-  if (navigation.hidden) return;
-  const { previous, next } = userMessageTargets(target, scroller);
-  byId('previous-message').disabled = target.jumping || !(previous || target.before);
-  byId('next-message').disabled = target.jumping || !next;
+  const previous = byId('previous-message');
+  const available = route === 'agents' && supportsChat() && target?.loaded
+    && target.key === conversationKey() && !target.selected && scroller.clientHeight;
+  byId('chat-to-bottom').hidden = !available;
+  previous.hidden = !available || (!target.before && (scroller.scrollHeight <= scroller.clientHeight
+    || (!target.jumping && !previousUserMessage(target, scroller))));
+  previous.disabled = Boolean(target?.jumping);
 }
 
-async function jumpToUserMessage(direction) {
-  if (byId(direction + '-message').disabled || byId('message-navigation').hidden) return;
+async function jumpToPreviousMessage() {
+  const previous = byId('previous-message');
+  if (previous.disabled || previous.hidden) return;
   const target = transcript;
   const scroller = byId('history');
   target.jumping = true;
   paintMessageNavigation();
   try {
-    let row = userMessageTargets(target, scroller)[direction];
-    while (!row && direction === 'previous' && target.before) {
+    let row = previousUserMessage(target, scroller);
+    while (!row && target.before) {
       if (!await loadHistory(true) || target !== transcript || target.selected
           || route !== 'agents' || !scroller.clientHeight) return;
-      row = userMessageTargets(target, scroller).previous;
+      row = previousUserMessage(target, scroller);
     }
     if (row) {
       scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
@@ -2164,7 +2160,10 @@ async function jumpToUserMessage(direction) {
     }
   } finally {
     target.jumping = false;
-    if (target === transcript) paintMessageNavigation();
+    if (target === transcript) {
+      paintMessageNavigation();
+      if (previous.hidden && document.activeElement === previous) scroller.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -2343,17 +2342,18 @@ function paintChatActivity({ confirmations, queue, target, key } = chatActivityC
     openChatActivity = null;
     return;
   }
-  if (openChatActivity.confirmationsTab) {
-    openChatActivity.confirmationsTab.textContent = pending ? t('confirmationCount', { count: pending }) : t('confirmations');
-    openChatActivity.queueTab.textContent = queued ? t('chatQueueCount', { count: queued }) : t('chatQueue');
+  for (const [badge, total] of [[openChatActivity.confirmationBadge, pending], [openChatActivity.queueBadge, queued]]) {
+    if (!badge) continue;
+    badge.textContent = total || '';
+    badge.hidden = !total;
   }
 }
 
 function createConfirmationBoard(target) {
   return confirmationBoard({
     t,
-    read({ resolved, before }) {
-      return api(pathWith('/api/confirmations', { ...target, resolved: resolved ? '1' : '0', ...(before && { before }) }));
+    read(before) {
+      return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }));
     },
     update: canWrite() ? async (id, fields) => {
       const item = await api('/api/confirmations', 'POST', { ...target, id, ...fields });
@@ -2370,43 +2370,33 @@ function createConfirmationBoard(target) {
   });
 }
 
+function chatActivitySection(panel, label, icon, content) {
+  const section = make('section', 'chat-activity-section');
+  const heading = make('h3', 'chat-activity-heading');
+  const badge = make('span', 'chat-activity-count');
+  heading.append(glyph(icon), make('span', '', t(label)), badge);
+  section.append(heading, content);
+  panel.append(section);
+  return badge;
+}
+
 function showChatActivity() {
   const { confirmations, queue, target, key } = chatActivityContext();
   if (!target || disconnected) return;
   const board = confirmations ? createConfirmationBoard(target) : null;
   const panel = make('div', 'chat-activity-panel');
-  const tabs = make('div', 'confirmation-tabs');
-  let mode;
-  const confirmationsTab = confirmations && queue ? button('', 'secondary', () => selectMode('confirmations')) : null;
-  const queueTab = confirmationsTab ? button('', 'secondary', () => selectMode('queue')) : null;
-  if (confirmationsTab) {
-    tabs.append(confirmationsTab, queueTab);
-    panel.append(tabs);
-  }
-  if (board) panel.append(board.panel);
-  if (queue) panel.append(chatQueue.panel);
-
-  function selectMode(next) {
-    if (next === mode) return;
-    mode = next;
-    if (board) board.panel.hidden = mode !== 'confirmations';
-    if (queue) chatQueue.panel.hidden = mode !== 'queue';
-    confirmationsTab?.setAttribute('aria-pressed', String(mode === 'confirmations'));
-    queueTab?.setAttribute('aria-pressed', String(mode === 'queue'));
-    if (mode === 'confirmations') board.refresh();
-    else {
-      chatQueue.paint();
-      chatQueue.refresh(true);
-    }
-  }
-  openChatActivity = { key, panel, confirmationsTab, queueTab,
-    refresh: () => { if (mode === 'confirmations') board.refresh(); } };
-  const title = confirmations && queue ? 'chatActivity' : confirmations ? 'confirmations' : 'chatQueue';
-  showSheet(t(title), [panel], {
+  const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
+  const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
+  openChatActivity = { key, panel, confirmationBadge, queueBadge, refresh: board?.refresh };
+  showSheet(t('chatActivity'), [panel], {
     anchor: mobile.matches ? null : chatActivityTrigger, trigger: chatActivityTrigger, drawer: mobile.matches,
   });
   paintChatActivity();
-  selectMode(confirmations && (!queue || active.confirmationCount || !chatQueue.count) ? 'confirmations' : 'queue');
+  board?.refresh();
+  if (queue) {
+    chatQueue.paint();
+    chatQueue.refresh(true);
+  }
 }
 
 const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment' };
@@ -2701,7 +2691,9 @@ function paintDelivery(article, entry) {
 
 function paintOutgoing() {
   const container = byId('outgoing-messages');
-  const entries = chatState.deliveries(conversationKey());
+  const key = conversationKey();
+  const lastUser = transcript?.key === key ? transcript.lastUser : null;
+  const entries = chatState.visibleDeliveries(key, lastUser);
   container.hidden = !entries.length;
   byId('messages').toggleAttribute('data-outgoing', Boolean(entries.length));
   status('chat-error', entries.findLast((entry) => entry.state === 'failed')?.error);
@@ -2717,13 +2709,30 @@ function paintOutgoing() {
   for (const article of previous.values()) article.remove();
 }
 
+function insertHistoryRows(container, rows) {
+  if (!rows.length) return;
+  const historyId = (row) => Number(row?.dataset.historyId);
+  if (!container.firstElementChild || historyId(rows[0]) > historyId(container.lastElementChild)) {
+    container.append(...rows);
+  } else if (historyId(rows.at(-1)) < historyId(container.firstElementChild)) {
+    container.prepend(...rows);
+  } else {
+    let cursor = container.firstElementChild;
+    for (const row of rows) {
+      while (cursor && historyId(cursor) < historyId(row)) cursor = cursor.nextElementSibling;
+      container.insertBefore(row, cursor);
+    }
+  }
+}
+
 function renderHistory(target, added, older) {
   const messages = byId('messages');
   const scroller = byId('history');
   const height = scroller.scrollHeight;
   const top = scroller.scrollTop;
   const hasStatus = added.some((row) => row.workbench?.kind === 'status');
-  const anchor = older && hasStatus ? [...messages.children].find((row) =>
+  const late = !older && added[0]?.id < Number(messages.lastElementChild?.dataset.historyId);
+  const anchor = (late || older && hasStatus) ? [...messages.children].find((row) =>
     row.classList.contains('message') && !row.classList.contains('workbench-status')
     && row.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top) : null;
   const anchorTop = anchor?.getBoundingClientRect().top;
@@ -2739,12 +2748,14 @@ function renderHistory(target, added, older) {
   const rows = added.map((row) => {
     if (row.role === 'stopped') {
       const notice = make('p', 'turn-stopped', t('turnStopped'));
+      notice.dataset.historyId = row.id;
       target.elements.set(row.id, notice);
       return notice;
     }
     const human = row.role === 'user';
     const workbench = workbenchMessage(row, active.direction, roster, t);
     const element = make('article', human ? 'message human' : 'message');
+    element.dataset.historyId = row.id;
     if (workbench) {
       element.classList.add('workbench-' + workbench.kind);
       target.workbench.set(row.id, workbench);
@@ -2819,8 +2830,7 @@ function renderHistory(target, added, older) {
     }
     if (selectionChanged) paintMessageSelection();
   }
-  if (older) messages.prepend(...rows);
-  else messages.append(...rows);
+  insertHistoryRows(messages, rows);
 
   const newFolds = [];
   for (const [id, limits] of historicalMessageLimits(target.rows)) {
@@ -2831,14 +2841,14 @@ function renderHistory(target, added, older) {
   }
   refreshMessageFolds(newFolds);
 
-  if (older) {
+  if (older || anchor) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
     else scroller.scrollTop = top + scroller.scrollHeight - height;
     if (target.messageAnchor && Math.abs(top - target.messageAnchor.scrollTop) < 1) {
       target.messageAnchor.scrollTop = scroller.scrollTop;
     }
   }
-  if (deliveriesChanged) paintOutgoing();
+  if (deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
 }
 
 async function send(text = chatInput.value, retry = null) {
@@ -2962,7 +2972,7 @@ function switchModule() {
   settings.setAttribute('aria-controls', 'settings-dialog');
   settings.dataset.tooltip = t('settings');
   settings.append(glyph('settings'));
-  footer.append(settings);
+  footer.append(settings, stateFilters.element);
   rows.push(footer);
   actionSheet(t('mainNavigation'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
@@ -3106,6 +3116,7 @@ async function refresh(force = false) {
 }
 
 function configureSettings() {
+  byId('kanban-empty-lanes').checked = showEmptyKanbanLanes;
   const choices = linkModes.map((value) => ({ value, label: t('linkMode_' + value) }));
   setPicker(byId('link-preference'), t('openLinks'), choices, linkMode, (mode) => {
     linkMode = mode;
@@ -3413,6 +3424,7 @@ function mountKanbanPage() {
   openKanbanBoard = kanbanBoard({
     t,
     paged: () => mobile.matches,
+    showEmpty: showEmptyKanbanLanes,
     readPage: ({ state, before }) => api(pathWith('/api/kanban', {
       ...(state && { state }), ...(before && { before }),
     })),
@@ -3439,8 +3451,13 @@ chatActivityTrigger.addEventListener('click', showChatActivity);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => { if (!kanbanTaskDialog.open) setKanbanTaskLocation(null); });
-byId('previous-message').addEventListener('click', () => jumpToUserMessage('previous'));
-byId('next-message').addEventListener('click', () => jumpToUserMessage('next'));
+byId('previous-message').addEventListener('click', jumpToPreviousMessage);
+byId('chat-to-bottom').addEventListener('click', ({ currentTarget }) => {
+  if (transcript) transcript.messageAnchor = null;
+  if (document.activeElement === currentTarget) byId('history').focus({ preventScroll: true });
+  chatScroll.follow();
+  paintMessageNavigation();
+});
 byId('history').addEventListener('scroll', () => {
   loadEarlierAtTop();
   paintMessageNavigation();
@@ -3643,6 +3660,11 @@ document.addEventListener('click', (event) => {
   event.stopImmediatePropagation();
 }, true);
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
+byId('kanban-empty-lanes').addEventListener('change', ({ currentTarget }) => {
+  showEmptyKanbanLanes = currentTarget.checked;
+  try { localStorage.setItem(kanbanEmptyLanesKey, String(showEmptyKanbanLanes)); } catch {}
+  openKanbanBoard?.setShowEmpty(showEmptyKanbanLanes);
+});
 byId('add-key').addEventListener('click', registerSheet);
 byId('invite-device').addEventListener('click', inviteDevice);
 if (openBrowserSignIn) {
@@ -3826,5 +3848,5 @@ setInterval(() => {
     refreshChatStatus();
     if (!disconnected) chatQueue.refresh();
   }
-  if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh();
+  if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh?.();
 }, 3000);

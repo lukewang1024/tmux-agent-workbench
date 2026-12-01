@@ -277,6 +277,16 @@ export class ChatState {
 
   deliveries(key) { return this.#deliveries.get(key)?.entries || []; }
 
+  visibleDeliveries(key, lastUser) {
+    const entries = this.deliveries(key);
+    if (!lastUser) return entries;
+    // Codex may record several inputs as one user message. Keep unmatched
+    // receipts for reconciliation, but do not leave them below later history.
+    const time = Date.parse(lastUser.time);
+    return entries.filter((entry) => entry.state !== 'sent' ||
+      (Number.isSafeInteger(entry.after) ? lastUser.id < entry.after : !(time >= entry.startedAt)));
+  }
+
   failedDelivery(key, text, images, quote) {
     const match = normalizeText(quotedPrompt(text, quote));
     return this.deliveries(key).findLast((entry) =>

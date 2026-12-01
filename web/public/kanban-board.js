@@ -10,6 +10,7 @@ function assigneeHref(owner, executor) {
 }
 
 const states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
+const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', 'done'];
 
 export function kanbanAssignee(agents, owner, executor) {
   if (!owner?.direction || (executor && !executor.thread)) return null;
@@ -172,7 +173,7 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
   return { panel, open };
 }
 
-export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previewText }) {
+export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
   const filter = make('select');
@@ -196,6 +197,8 @@ export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previe
   });
   const footer = make('div', 'kanban-footer');
   footer.append(feedback, more);
+  const emptyBoard = make('p', 'kanban-board-empty sheet-note', t('kanbanEmpty'));
+  emptyBoard.hidden = true;
   toolbar.append(make('span', 'kanban-scope', t('kanbanLocal')), filter, refresh);
   const navigation = make('nav', 'kanban-lane-navigation');
   navigation.setAttribute('aria-label', t('kanbanStatus'));
@@ -205,12 +208,15 @@ export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previe
     navigation.append(dot);
     return dot;
   });
-  panel.append(toolbar, columns, footer, navigation);
+  panel.append(toolbar, columns, emptyBoard, footer, navigation);
 
   const lanes = new Map();
   const pages = new Map();
-  let current = 'done';
+  let current = 'blocked';
+  let visible = [];
   let generation = 0;
+  let preparing = false;
+  let boardError = false;
   const displayedState = () => paged() ? current : filter.value;
 
   function card(task) {
@@ -263,9 +269,18 @@ export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previe
 
   function paintFooter() {
     const page = pages.get(displayedState());
-    feedback.textContent = page?.loading ? t('kanbanLoading') : page?.error ? t('kanbanError') : '';
+    feedback.textContent = preparing || page?.loading ? t('kanbanLoading') : boardError || page?.error ? t('kanbanError') : '';
     more.textContent = page?.error ? t('refresh') : t('kanbanMore');
-    more.hidden = !page || page.loading || (!page.next && !page.error);
+    more.hidden = preparing || !page || page.loading || (!page.next && !page.error);
+  }
+
+  function appendTasks(tasks, state) {
+    for (const task of tasks) {
+      if (!state || task.state === state) lanes.get(task.state)?.items.append(card(task));
+    }
+    for (const [key, { lane }] of lanes) {
+      if (!state || state === key) lane.dataset.loaded = '';
+    }
   }
 
   async function load(state, before) {
@@ -277,55 +292,109 @@ export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previe
     try {
       const { tasks, next: cursor } = await readPage({ state, before });
       if (generation !== request || !panel.isConnected) return;
-      for (const task of tasks) lanes.get(task.state)?.querySelector('.kanban-cards').append(card(task));
-      for (const [key, lane] of lanes) {
-        if (!state || state === key) lane.dataset.loaded = '';
-      }
+      appendTasks(tasks, state);
       page.next = cursor;
     } catch {
       page.error = true;
     } finally {
       page.loading = false;
-      if (generation === request && panel.isConnected) paintFooter();
+      if (generation === request && panel.isConnected) {
+        if (paged() && !preparing) updateVisibleLanes();
+        else paintFooter();
+      }
     }
   }
 
   function activate(state) {
     current = state;
     for (const [index, key] of states.entries()) {
-      const lane = lanes.get(key);
+      const lane = lanes.get(key)?.lane;
       if (lane) lane.inert = key !== state;
       if (key === state) dots[index].setAttribute('aria-current', 'true');
       else dots[index].removeAttribute('aria-current');
     }
-    if (!pages.has(state)) load(state);
-    else paintFooter();
+    paintFooter();
   }
 
   function jumpTo(state) {
-    columns.scrollLeft = states.indexOf(state) * columns.clientWidth;
+    const index = visible.indexOf(state);
+    if (index < 0) return;
+    columns.scrollLeft = index * columns.clientWidth;
     activate(state);
+  }
+
+  function updateVisibleLanes() {
+    const populated = (state) => lanes.get(state).items.childElementCount > 0;
+    const next = states.filter((state) => showEmpty || populated(state) || pages.get(state)?.error);
+    const changed = next.length !== visible.length || next.some((state, index) => state !== visible[index]);
+    visible = next;
+    for (const [index, state] of states.entries()) {
+      const shown = visible.includes(state);
+      lanes.get(state).lane.hidden = !shown;
+      dots[index].hidden = !shown;
+    }
+    columns.hidden = !visible.length;
+    navigation.hidden = visible.length < 2;
+    emptyBoard.hidden = Boolean(visible.length);
+    if (changed && visible.length) {
+      const firstWithTasks = mobilePriority.find(populated);
+      jumpTo(visible.includes(current) ? current : firstWithTasks || visible[0]);
+    } else paintFooter();
+  }
+
+  async function prepareMobile(request) {
+    const live = () => generation === request && panel.isConnected;
+    try {
+      const { tasks, next } = await readPage({ state: '' });
+      if (!live()) return;
+      appendTasks(tasks);
+      // Only lanes missing from a partial board page require their own read.
+      // Reuse the shared cursor to page all tasks below those already shown.
+      const older = [];
+      for (const [state, { lane, items }] of lanes) {
+        if (next && !items.childElementCount) {
+          delete lane.dataset.loaded;
+          older.push(load(state, next));
+        } else pages.set(state, { next });
+      }
+      await Promise.all(older);
+      if (!live()) return;
+      preparing = false;
+      updateVisibleLanes();
+    } catch {
+      if (!live()) return;
+      preparing = false;
+      boardError = true;
+      paintFooter();
+    }
   }
 
   function reset() {
     generation += 1;
     pages.clear();
     lanes.clear();
+    visible = [];
+    boardError = false;
     const paging = paged();
+    preparing = paging;
     panel.toggleAttribute('data-paged', paging);
     filter.hidden = paging;
-    navigation.hidden = !paging;
+    columns.hidden = paging;
+    emptyBoard.hidden = true;
+    navigation.hidden = true;
     columns.replaceChildren();
     for (const state of !paging && filter.value ? [filter.value] : states) {
       const lane = make('section', 'kanban-lane');
       lane.dataset.state = state;
       const items = make('div', 'kanban-cards');
       lane.append(make('h3', '', label(state)), items, make('p', 'kanban-empty', t('kanbanEmpty')));
-      lanes.set(state, lane);
+      lanes.set(state, { lane, items });
       columns.append(lane);
     }
-    if (paging) jumpTo(current);
-    else {
+    if (paging) {
+      paintFooter();
+      prepareMobile(generation);
+    } else {
       columns.scrollLeft = 0;
       load(filter.value);
     }
@@ -333,9 +402,12 @@ export function kanbanBoard({ t, paged, readPage, openTask, openAssignee, previe
 
   columns.addEventListener('scroll', () => {
     if (!paged() || !columns.clientWidth) return;
-    const state = states[Math.round(columns.scrollLeft / columns.clientWidth)];
+    const state = visible[Math.round(columns.scrollLeft / columns.clientWidth)];
     if (state && state !== current) activate(state);
   }, { passive: true });
   filter.addEventListener('change', reset);
-  return { panel, reset };
+  return { panel, reset, setShowEmpty(value) {
+    showEmpty = value;
+    if (paged() && !preparing && !boardError) updateVisibleLanes();
+  } };
 }

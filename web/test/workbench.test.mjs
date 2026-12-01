@@ -503,6 +503,24 @@ test('out-of-order history clears repeated image deliveries while retaining an u
   assert.deepEqual(state.draftImages(key), images);
 });
 
+test('a coalesced user message stops its stale local preview from appearing at the end of the conversation', () => {
+  const state = new ChatState(() => ({ getItem() {}, setItem() {}, removeItem() {} }));
+  const key = 'fixture';
+  const earlier = state.beginDelivery(key, { text: 'Move the filters', after: 10, replaceDraft: true }).entry;
+  state.sent(earlier, { after: 10 });
+  const later = state.beginDelivery(key, { text: 'Update the panel', after: 30, replaceDraft: true }).entry;
+  state.sent(later, { after: 30 });
+  const failed = state.beginDelivery(key, { text: 'A failed request', after: 31, replaceDraft: true }).entry;
+  state.failed(failed, 'Network unavailable');
+  const row = { role: 'user', id: 12, text: 'General settings\nNavigation settings: Move the filters' };
+  assert.deepEqual(state.visibleDeliveries(key, { id: 9 }), [earlier, later, failed]);
+  assert.equal(state.reconcile(key, [row]).changed, false);
+  assert.deepEqual(state.visibleDeliveries(key, row), [later, failed]);
+  assert.deepEqual(state.deliveries(key), [earlier, later, failed]);
+  assert.equal(state.reconcile(key, [{ role: 'user', id: 32, text: later.text }]).changed, true);
+  assert.deepEqual(state.visibleDeliveries(key, { id: 32 }), [failed]);
+});
+
 test('completion notifications only add observed working-to-done transitions', () => {
   const tracker = new CompletionTracker();
   const item = (id, state) => ({ id, title: id, state, pane: { key: id + '.pane' } });

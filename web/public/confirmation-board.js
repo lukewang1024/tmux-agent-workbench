@@ -2,40 +2,23 @@ import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function confirmationBoard({ t, read, update, openAgent }) {
   const panel = make('div', 'confirmation-board');
-  const tabs = make('div', 'confirmation-tabs');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
   alert.hidden = true;
   alert.setAttribute('role', 'status');
   const drafts = new Map();
   const expanded = new Set();
-  let resolved = false;
   let current;
   let next;
   let revision = 0;
   let busy = false;
   let reading = false;
   let pageCount = 1;
-  const pendingButton = button(t('confirmationPending'), 'secondary', () => switchTab(false));
-  const resolvedButton = button(t('confirmationResolved'), 'secondary', () => switchTab(true));
-  tabs.append(pendingButton, resolvedButton);
-  panel.append(tabs, alert, list);
+  panel.append(alert, list);
 
   function report(error) {
     alert.textContent = error?.message || '';
     alert.hidden = !error;
-  }
-
-  function switchTab(showResolved) {
-    if (showResolved === resolved || busy) return;
-    resolved = showResolved;
-    current = undefined;
-    next = undefined;
-    pageCount = 1;
-    reading = false;
-    report();
-    paint();
-    load();
   }
 
   function itemRow(item) {
@@ -94,16 +77,14 @@ export function confirmationBoard({ t, read, update, openAgent }) {
   }
 
   function paint() {
-    pendingButton.setAttribute('aria-pressed', String(!resolved));
-    resolvedButton.setAttribute('aria-pressed', String(resolved));
     if (!current?.length) {
-      const key = current ? resolved ? 'confirmationNoResolved' : 'confirmationNoPending' : 'confirmationLoading';
+      const key = current ? 'confirmationNoPending' : 'confirmationLoading';
       list.replaceChildren(make('p', 'sheet-note', t(key)));
       return;
     }
     const view = current.map(itemRow);
     if (next) {
-      const more = button(t('confirmationMore'), 'secondary', () => load(next));
+      const more = button(t('confirmationMore'), 'plain confirmation-more', () => load(next));
       more.disabled = busy;
       view.push(more);
     }
@@ -114,7 +95,7 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     const version = ++revision;
     reading = true;
     try {
-      let page = await read({ resolved, before });
+      let page = await read(before);
       if (revision !== version || !panel.isConnected) return;
       const existing = before ? current || [] : [];
       const seen = new Set(existing.map(({ id }) => id));
@@ -129,7 +110,7 @@ export function confirmationBoard({ t, read, update, openAgent }) {
       if (before) pageCount++;
       else {
         for (let index = 1; index < pageCount && page.next; index++) {
-          page = await read({ resolved, before: page.next });
+          page = await read(page.next);
           if (revision !== version || !panel.isConnected) return;
           append(page);
         }
@@ -158,12 +139,13 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     try {
       const item = await update(id, fields);
       drafts.delete(id);
-      expanded.add(id);
-      resolved = !item.resolution?.awaitingDelivery?.length;
-      current = undefined;
-      next = undefined;
-      pageCount = 1;
-      paint();
+      if (item.resolution?.awaitingDelivery?.length) {
+        expanded.add(id);
+        current = current.map((entry) => entry.id === id ? item : entry);
+      } else {
+        expanded.delete(id);
+        current = current.filter((entry) => entry.id !== id);
+      }
     } catch (error) {
       report(error);
     } finally {

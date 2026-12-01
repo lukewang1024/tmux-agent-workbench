@@ -15,7 +15,7 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
         row.append(renderItem(item));
         return row;
       }));
-      panel.replaceChildren(make('p', 'sheet-note', t('chatQueueWaiting')), list);
+      panel.replaceChildren(list);
     } else {
       const note = total === 0 ? 'chatQueueEmpty' : state.error ? 'chatQueueUnavailable' : 'chatQueueLoading';
       const status = make('p', 'sheet-note', t(note));

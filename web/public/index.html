@@ -45,7 +45,6 @@
     <symbol id="icon-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 6-3 7-3 9h18c0-2-3-3-3-9m-8 12a2 2 0 0 0 4 0"/></symbol>
     <symbol id="icon-megaphone" viewBox="0 0 24 24"><path d="M3 10v4a2 2 0 0 0 2 2h2l2 4h3l-2-4 9 3V5l-9 3H5a2 2 0 0 0-2 2Zm7-2v8m12-6v4"/></symbol>
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
-    <symbol id="icon-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></symbol>
     <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
     <symbol id="icon-grouped-sort" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="5" rx="1"/><path d="M12 8.5V12m-7 3.5V12h14v3.5"/><rect x="2" y="15.5" width="6" height="5" rx="1"/><rect x="16" y="15.5" width="6" height="5" rx="1"/></symbol>
     <symbol id="icon-priority-sort" viewBox="0 0 24 24"><path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9L12 3Z"/></symbol>
@@ -80,14 +79,6 @@
           <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
           <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
         </button>
-        <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
-          <div class="state-filters" id="state-filters" role="group" aria-label="{{agentStates}}"></div>
-          <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
-            aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{agentStates}}" data-tooltip="{{agentStates}}">
-            <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
-          </button>
-          <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
-        </div>
         <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
@@ -124,14 +115,6 @@
                 </button>
               </div>
             </div>
-            <div class="message-navigation" id="message-navigation" role="group" aria-label="{{jumpBetweenMessages}}" hidden>
-              <button class="row-action" id="previous-message" type="button" aria-label="{{previousUserMessage}}" data-tooltip="{{previousUserMessage}}">
-                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
-              </button>
-              <button class="row-action" id="next-message" type="button" aria-label="{{nextUserMessage}}" data-tooltip="{{nextUserMessage}}">
-                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
-              </button>
-            </div>
             <button class="row-action chat-activity-trigger" id="chat-activity" type="button" aria-label="{{chatActivity}}" data-tooltip="{{chatActivity}}"
                     aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
@@ -157,11 +140,19 @@
           </header>
           <div class="panel" id="chat" aria-label="{{conversation}}" hidden>
             <div class="scroll-edges">
-              <div class="history scrollable" id="history">
+              <button class="chat-scroll-button" id="previous-message" type="button" aria-controls="history"
+                      aria-label="{{previousUserMessage}}" data-tooltip="{{previousUserMessage}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+              </button>
+              <div class="history scrollable" id="history" tabindex="-1">
                 <div class="history-progress" id="history-progress" role="status" hidden><span>{{loadingEarlierMessages}}</span></div>
                 <div id="messages"></div>
                 <div id="outgoing-messages" hidden></div>
               </div>
+              <button class="chat-scroll-button" id="chat-to-bottom" type="button" aria-controls="history"
+                      aria-label="{{scrollToBottom}}" data-tooltip="{{scrollToBottom}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+              </button>
             </div>
             <div class="composer-wrap">
               <div class="composer-inner">
@@ -205,19 +196,21 @@
                     <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
                   </button>
                 </div>
-                <div class="draft-images" id="draft-images" hidden></div>
                 <form class="composer" id="chat-form">
                   <input type="file" id="image-picker" accept="image/*" multiple hidden>
-                  <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" data-tooltip="{{attachImages}}" hidden>
-                    <svg class="glyph" aria-hidden="true"><use href="#icon-attach"></use></svg>
-                  </button>
-                  <textarea class="scrollable" rows="1" id="chat-input" autocomplete="off" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
-                  <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
-                    <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
-                  </button>
-                  <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter">
-                    <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
-                  </button>
+                  <div class="draft-images" id="draft-images" hidden></div>
+                  <div class="composer-input-row">
+                    <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" data-tooltip="{{attachImages}}" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-attach"></use></svg>
+                    </button>
+                    <textarea class="scrollable" rows="1" id="chat-input" autocomplete="off" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
+                    <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
+                    </button>
+                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter">
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
+                    </button>
+                  </div>
                 </form>
               </div>
             </div>
@@ -331,6 +324,10 @@
               <span>{{openLinks}}</span>
               <button class="picker-button" type="button" id="link-preference"></button>
             </div>
+            <label class="preference-row" id="kanban-empty-lanes-row" hidden>
+              <span>{{kanbanShowEmptyLanes}}</span>
+              <input id="kanban-empty-lanes" type="checkbox">
+            </label>
           </section>
           <section class="settings-section" aria-labelledby="push-heading">
             <h3 id="push-heading">{{backgroundNotifications}}</h3>
