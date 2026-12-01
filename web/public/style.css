@@ -1187,3 +1187,23 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   border-top-color: var(--accent); border-radius: 50%;
 }
 :root[data-motion="full"] .connection-progress { animation: sending 950ms linear infinite; }
+
+[data-workbench-access="viewer"] :is(#new-agent, .group-new-agent, .group-sort, #new-shell, #control, #term-form, .keys,
+  #chat-form, .composer-controls, #usage-refresh) {
+  display: none;
+}
+.access-machines {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+.access-machines label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.access-machines input[type="checkbox"] {
+  width: auto;
+}

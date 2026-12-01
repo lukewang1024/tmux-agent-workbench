@@ -1,3 +1,4 @@
+import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, executorAction, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
@@ -87,6 +88,21 @@ const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: '
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
 
 let signedIn = false;
+let accessRole = 'owner';
+let localAccess = true;
+const canWrite = () => accessRole !== 'viewer';
+
+function applyAccess(session) {
+  if (!session?.authenticated) return;
+  accessRole = session.role || 'owner';
+  localAccess = !session.nodes || session.nodes.includes('local');
+  document.documentElement.dataset.workbenchAccess = accessRole;
+  byId('settings-account').hidden = session.loopback === true;
+  byId('settings-passkey-management').hidden = accessRole !== 'owner';
+  byId('kanban-trigger').hidden = !localAccess;
+  document.querySelector('.settings-section.usage').hidden = !localAccess;
+}
+
 let reauthRequired = false;
 let disconnected = false;
 let checkedSession = false;
@@ -195,8 +211,8 @@ const appSettings = mountSettings(settingsDialog, byId('settings-trigger'), {
   },
   onOpen() {
     configureSettings();
-    loadUsage();
-    if (!byId('settings-account').hidden) loadKeys();
+    if (localAccess) loadUsage();
+    if (!byId('settings-account').hidden && accessRole === 'owner') loadKeys();
     pushSettings.refresh();
   },
 });
@@ -297,7 +313,7 @@ function connectionChanged(session) {
   setDisconnected(!session);
   if (!session) return;
   const direct = session.loopback === true;
-  byId('settings-account').hidden = direct;
+  applyAccess(session);
   if (!checkedSession) {
     checkedSession = true;
     if (session.authenticated) signedOn();
@@ -764,7 +780,7 @@ function closeChoice(title, machine, payload, allowed, exited = false) {
 }
 
 function moveDestinations(item, machine) {
-  if (item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
+  if (!canWrite() || item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
   return (machine.sessions || []).filter((session) => session.moveDirection && session.id !== item.pane.session);
 }
 
@@ -801,7 +817,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
-  if (session && item.pane && machine.state === 'online') {
+  if (canWrite() && session && item.pane && machine.state === 'online') {
     const create = choice(t('newTerminal'), '', () => shellSheet(item, trigger));
     create.prepend(glyph('plus'));
     actions.push(create);
@@ -813,7 +829,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     terminal.disabled = disconnected || reauthRequired || machine.state !== 'online';
     actions.push(terminal);
   }
-  if (machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction)) {
+  if (canWrite() && machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
     const assistant = !session && machine.pinnedAgents?.some((card) => card.pane?.window === target && card.assistant);
     const payload = { node: machine.id, scope: session ? 'session' : 'agent', target, pane: item.pane.key, pinned: !pinned };
@@ -826,7 +842,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     pin.disabled = Boolean(assistant) || workspaceChanges.pinPending(payload);
     actions.push(pin);
   }
-  if (!session && item.pane && item.kind !== 'shell') {
+  if (canWrite() && !session && item.pane && item.kind !== 'shell') {
     if (moveDestinations(item, machine).length) {
       const move = choice(t('moveAgent'), '', () => showMoveDestinations(item, machine, title, anchor, trigger));
       move.prepend(glyph('sessions'));
@@ -1058,7 +1074,7 @@ function paintCollection() {
     const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
     if (rack) {
-      const canReorder = route === 'agents' && machine.state === 'online'
+      const canReorder = canWrite() && route === 'agents' && machine.state === 'online'
         && pinned.filter((item) => item.pinOrderKey).length > 1;
       rack.dataset.pinnedFor = route + '/' + machine.id;
       rack.append(make('h4', 'subheading', t('pinned')));
@@ -1172,7 +1188,7 @@ async function acknowledgeOpened(item, pane) {
     ? machine?.agents?.find((record) => record.pane.key === pane && record.completion && !record.exited)
     : item;
   if (agent?.pane) notifications.readAgent(item.node, agent.id, agent.pane.key);
-  if (!agent?.completion) return;
+  if (!canWrite() || !agent?.completion) return;
   try {
     await api('/api/attention', 'POST', { node: item.node, pane: agent.pane.key, agent: agent.id, event: agent.completion });
     await refresh(true);
@@ -1191,7 +1207,7 @@ function directionChats() {
 }
 
 function canAddSubdirection(chats) {
-  return chats?.machine.state === 'online' && chats.machine.directionSubdirectionCreation === true;
+  return canWrite() && chats?.machine.state === 'online' && chats.machine.directionSubdirectionCreation === true;
 }
 
 function paintDirectionContext() {
@@ -2199,11 +2215,11 @@ function showConfirmations() {
     read({ resolved, before }) {
       return api(pathWith('/api/confirmations', { ...target, resolved: resolved ? '1' : '0', ...(before && { before }) }));
     },
-    async update(id, fields) {
+    update: canWrite() ? async (id, fields) => {
       const item = await api('/api/confirmations', 'POST', { ...target, id, ...fields });
       refresh(true);
       return item;
-    },
+    } : null,
     openAgent({ thread }) {
       const machine = machines.find(({ id }) => id === target.node);
       const agent = machine?.agents?.find((item) => item.confirmationThread === thread && !item.exited && !item.stale);
@@ -2944,8 +2960,17 @@ async function loadKeys() {
       const icon = make('span', 'row-glyph');
       icon.append(glyph('key'));
       const copy = make('span', 'row-copy');
-      copy.append(make('b', '', key.label), make('small', '', new Date(key.created).toLocaleDateString(language)));
+      const grant = key.grant || { role: 'owner' };
+      const names = (grant.nodes || []).map((id) => machines.find((machine) => machine.id === id)?.name || id);
+      copy.append(make('b', '', key.label), make('small', '', [accessLabel(t, grant.role), ...names].join(' · ')));
       row.append(icon, copy);
+      row.append(button(t('accessEdit'), 'plain', () => sheet(t('accessRole'), accessForm({
+        t, machines, grant, submitLabel: t('accessSave'), async save(next) {
+          await api('/api/passkeys/access', 'POST', { id: key.id, grant: next });
+          closeSheet();
+          loadKeys();
+        },
+      }))));
       if (keys.length > 1) row.append(button(t('remove'), 'plain', () => sheet(t('removePasskey'),
         make('p', 'sheet-copy', t('removePasskeyConfirmation')),
         button(t('remove'), 'primary', async () => {
@@ -2957,11 +2982,11 @@ async function loadKeys() {
   } catch (error) { if (signedIn) toast(error.message); }
 }
 
-async function inviteDevice(event) {
+function inviteDevice(event) {
   const trigger = event.currentTarget;
-  trigger.disabled = true;
-  try {
-    const { url, expiresInMinutes } = await api('/api/passkeys/invitations', 'POST');
+  const title = t('setupAnotherDevice');
+  const form = accessForm({ t, machines, submitLabel: t('accessCreateInvite'), async save(grant) {
+    const { url, expiresInMinutes } = await api('/api/passkeys/invitations', 'POST', { grant });
     if (!signedIn || !appSettings.isOpen || byId('settings-account').hidden) return;
     const panel = make('div', 'pane-form');
     const label = make('label', '', t('enrollmentLink'));
@@ -2980,10 +3005,9 @@ async function inviteDevice(event) {
       }
     });
     panel.append(label, copy);
-    sheet(t('setupAnotherDevice'), make('p', 'sheet-copy', t('deviceInviteHelp', { count: expiresInMinutes })), panel);
-  } catch (error) {
-    if (signedIn) toast(error.message);
-  } finally { trigger.disabled = false; }
+    sheet(title, make('p', 'sheet-copy', t('deviceInviteHelp', { count: expiresInMinutes })), panel);
+  } });
+  anchoredSheet(trigger, title, form);
 }
 
 function authenticate(invite = null, label = null) {
@@ -3006,6 +3030,7 @@ function registerSheet() {
     submit.disabled = true;
     try {
       await authenticate(enrollment, input.value.trim() || t('passkeyLabel'));
+      applyAccess(await api('/api/session'));
       enrollment = null;
       closeSheet();
       if (!signedIn) signedOn();
@@ -3117,6 +3142,7 @@ async function reauthenticate() {
     }
     await authenticate();
     if (!signedIn || authGeneration !== generation) return;
+    applyAccess(await api('/api/session'));
     resumeAfterSignIn();
   } catch (error) {
     if (signedIn && authGeneration === generation) showPasskeyNotice(error.message);
@@ -3236,7 +3262,7 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
     const label = directionWindowTitle(t, title || active?.title || pane.windowName || pane.pane, [pane]);
     pushChatLayer({ agentTerminal: { node, pane: pane.key, title: label } });
     showAgentTerminal(node, pane, label, trigger);
-    if (takeInput) terminalView.takeInput();
+    if (takeInput && canWrite()) terminalView.takeInput();
     return;
   }
   const machine = machines.find(({ id }) => id === node);
@@ -3248,7 +3274,7 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
   const record = withMachine({ ...session, sessionRecord: true }, machine);
   selectedPane.set(recordKey(record), pane.key);
   openRecord(record, { target: 'sessions', node: route === 'sessions' && scope === 'all' ? scope : node });
-  if (takeInput) terminalView.takeInput();
+  if (takeInput && canWrite()) terminalView.takeInput();
 }
 function openActiveTerminal(event) {
   openPaneTerminal(active?.node, active?.pane, {
@@ -3368,7 +3394,11 @@ byId('passkey').addEventListener('click', async (event) => {
   status('login-error');
   try {
     if (openBrowserSignIn) await openBrowserSignIn();
-    else { await authenticate(); signedOn(); }
+    else {
+      await authenticate();
+      applyAccess(await api('/api/session'));
+      signedOn();
+    }
   }
   catch (error) { status('login-error', error.message); }
   finally { byId('passkey').disabled = false; }

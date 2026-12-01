@@ -1,6 +1,6 @@
 import { isDirectionOwner } from './public/agent-roles.js';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
@@ -19,10 +19,11 @@ import { placePin } from './public/pin-order.js';
 import { readReaderSource } from './reader-source.mjs';
 import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
+import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
@@ -193,12 +194,16 @@ function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
   return requestOrigin.length === 1 && requestOrigin[0] === origin.protocol + '//' + authority;
 }
 
-export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme, pushRequest }) {
+export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme, pushRequest, loopbackAuth = true, trustedProxy = false }) {
   const url = parseOrigin(origin);
-  const directHosts = new Set(loopbackHosts.includes(url.hostname)
+  const isLoopbackOrigin = loopbackHosts.includes(url.hostname);
+  if (trustedProxy && (isLoopbackOrigin || url.protocol !== 'https:')) {
+    throw new Failure(400, 'Trusted proxy mode requires a dedicated HTTPS origin.');
+  }
+  const directHosts = new Set(loopbackAuth && isLoopbackOrigin
     ? loopbackHosts.map((name) => name + (url.port ? ':' + url.port : '')) : []);
   const passkeyHost = !isIP(url.hostname) && /^[A-Za-z0-9][A-Za-z0-9.-]+$/.test(url.hostname);
-  if (!passkeyHost && !directHosts.size) throw new Failure(400, 'Use a DNS name for WebAuthn.');
+  if (!passkeyHost && (!loopbackAuth || !isLoopbackOrigin)) throw new Failure(400, 'Use a DNS name for WebAuthn.');
   const binding = /^(?:127\.0\.0\.1|localhost):(\d+)$/.exec(listen);
   const port = Number(binding?.[1]);
   if (!binding || port > 65535) {
@@ -212,6 +217,49 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const staticFiles = await cachedAssets(locale, await terminalPalettes(terminalTheme));
   const auth = new Auth(store, url);
   const localSession = Symbol('loopback session');
+  const limits = new IngressLimits();
+  const audit = new AccessAudit(store.directory);
+  const auditEvents = new WeakMap();
+  const localAccess = Object.freeze({ role: 'owner', nodes: null });
+
+  function credentialId(session) { return auth.sessions.get(session)?.credentialId; }
+  function actor(session) { return session === localSession ? 'loopback' : auditActor(credentialId(session)); }
+
+  function access(session) {
+    if (session === localSession) return localAccess;
+    const grant = auth.grant(session);
+    if (!grant) throw new Failure(401, 'Sign in to Workbench.');
+    return grant;
+  }
+
+  function canRead(grant, id) {
+    return grant.role === 'owner' || grant.nodes.includes(id);
+  }
+
+  function grantNode(session, id, write = false) {
+    const grant = access(session);
+    if (typeof id !== 'string' || !canRead(grant, id) || (write && grant.role === 'viewer')) {
+      throw new Failure(403, 'This passkey does not allow that operation.');
+    }
+    return id;
+  }
+
+  async function requestNode(req, session, id, method, args, write = false) {
+    const entry = auditEvents.get(req);
+    if (entry) entry.node = id;
+    const result = await node(grantNode(session, id, write)).request(method, args);
+    grantNode(session, id, write);
+    return result;
+  }
+
+  function requireOwner(session) {
+    if (access(session).role !== 'owner') throw new Failure(403, 'An owner passkey is required.');
+  }
+
+  function limitAuth(client) {
+    limits.consume('auth.client', client, 35);
+    limits.consume('auth.total', '*', 600);
+  }
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
   const legacyCompletionPeers = new WeakSet();
@@ -241,7 +289,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
   function node(id) {
     if (id === 'local') return local;
     const peer = remote.get(id);
-    if (!peer || !store.enrolled(id)) throw new Failure(503, 'The node is offline or has not been paired.');
+    if (!peer) throw new Failure(503, 'The node is offline or has not been paired.');
+    if (!peer.authorized()) {
+      peer.socket.terminate();
+      throw new Failure(503, 'The node is offline or has not been paired.');
+    }
     return peer;
   }
 
@@ -258,7 +310,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return orderedAgentPins(pins, undefined, true);
   }
 
-  async function workspace(hidden) {
+  async function workspace(hidden, grant) {
     const pinOrders = store.pinnedAgentOrders();
     const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
     for (const id of store.pendingNodes()) {
@@ -270,7 +322,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const result = await Promise.all([
       { id: 'local', name: localName, state: 'online' }, ...inventory.values(),
-    ].map(async (info) => {
+    ].filter(({ id }) => canRead(grant, id)).map(async (info) => {
       if (info.state !== 'online') return info;
       try {
         const machine = node(info.id);
@@ -308,6 +360,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
   function authorized(req, loopback, touch = req.method !== 'GET') {
     const session = auth.session(req, touch) || (loopback ? localSession : null);
     if (!session) throw new Failure(401, 'Sign in to Workbench.');
+    access(session);
+    const entry = auditEvents.get(req);
+    if (entry) entry.actor = actor(session);
     return session;
   }
 
@@ -316,8 +371,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const request = new URL(req.url, url);
     const path = request.pathname;
     const method = req.method;
-    if (method === 'GET' && (staticFiles.has(path) || path === '/healthz')) {
-      if (path === '/healthz') return json(res, { ok: true });
+    if (method === 'GET' && path === '/healthz') return json(res, { ok: true });
+    const event = auditRoute(path, method);
+    const entry = event && { event };
+    if (event) {
+      auditEvents.set(req, entry);
+      res.once('finish', () => audit.record({ ...entry, status: res.statusCode }));
+    }
+    const client = clientAddress(req, url, trustedProxy);
+    if (entry) entry.client = client;
+    limits.consume('http.client', client, 600);
+    if (method === 'GET' && staticFiles.has(path)) {
       const file = staticFiles.get(path);
       if (path === diagramRenderer) {
         // This frame has an opaque origin even when its URL is opened directly.
@@ -333,7 +397,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
     if (path === '/node/enroll' && method === 'POST') {
       if (req.headers.origin) throw new Failure(403, 'Node pairing requires the connector.');
-      auth.throttle(req);
+      limitAuth(client);
       return json(res, store.enroll((await body(req)).invite), 201);
     }
     const passkeyOnly = path === '/api/logout' || path === '/api/passkeys'
@@ -341,12 +405,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const loopback = !passkeyOnly && acceptsLoopback(req, url, directHosts);
     if ((method === 'POST' || method === 'DELETE') && !loopback) auth.writeOrigin(req);
     if (path === '/api/session' && method === 'GET') {
-      const signedIn = Boolean(auth.session(req, false));
-      return json(res, { authenticated: signedIn || loopback, ...(!signedIn && loopback && { loopback: true }) });
+      const session = auth.session(req, false);
+      const grant = session && auth.grant(session);
+      return json(res, {
+        authenticated: Boolean(grant) || loopback,
+        ...(!grant && loopback && { loopback: true }),
+        ...(grant && grant.role !== 'owner' && { role: grant.role, nodes: grant.nodes }),
+      });
     }
     if (path.startsWith('/api/auth/') && method === 'POST') {
       if (!passkeyHost) throw new Failure(400, 'Use a DNS name for WebAuthn.');
-      auth.throttle(req);
+      limitAuth(client);
       if (path === '/api/auth/register/options') return json(res, await auth.registrationOptions(req, await body(req)));
       if (path === '/api/auth/register/finish') {
         const cookie = await auth.register(req, await body(req));
@@ -359,13 +428,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return json(res, await auth.authenticationOptions(input.browserTicket));
       }
       if (path === '/api/auth/login/finish') {
-        res.setHeader('Set-Cookie', await auth.login(await body(req)));
+        const input = await body(req);
+        const cookie = await auth.login(input);
+        if (entry) entry.actor = auditActor(input.response.id);
+        res.setHeader('Set-Cookie', cookie);
         return json(res, {});
       }
     }
 
     if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
     const session = authorized(req, loopback);
+    if (session !== localSession) limits.consume('http.owner', actor(session), 900);
     if (path === '/api/android-doc' && method === 'GET') {
       const article = await readAndroidDoc(request.searchParams.get('path'));
       res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
@@ -385,7 +458,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/file-preview' && method === 'POST') {
       const input = await body(req);
-      return json(res, await node(input.node).request('file-preview', {
+      return json(res, await requestNode(req, session, input.node, 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
       }));
     }
@@ -412,27 +485,48 @@ export async function startServer({ local, localName, store, listen, origin, cer
       for (const client of browserSockets) if (client.session === session) client.socket.close(4001, 'Signed out');
       return json(res, {});
     }
-    if (path === '/api/passkeys' && method === 'GET') return json(res, auth.passkeys());
+    if (path === '/api/passkeys' && method === 'GET') {
+      requireOwner(session);
+      return json(res, auth.passkeys());
+    }
     if (path === '/api/passkeys' && method === 'DELETE') {
-      auth.revoke((await body(req)).id);
+      const input = await body(req);
+      requireOwner(session);
+      auth.revoke(input.id);
       for (const client of browserSockets) {
         if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey revoked');
       }
       return json(res, {});
     }
     if (path === '/api/passkeys/invitations' && method === 'POST') {
-      auth.throttle(req);
-      return json(res, store.issuePasskeyLink(url.origin), 201);
+      requireOwner(session);
+      limitAuth(client);
+      const input = req.headers['content-length'] > 0 || req.headers['transfer-encoding'] ? await body(req) : {};
+      requireOwner(session);
+      return json(res, store.issuePasskeyLink(url.origin, input.grant), 201);
+    }
+    if (path === '/api/passkeys/access' && method === 'POST') {
+      const input = await body(req);
+      requireOwner(session);
+      auth.setGrant(input.id, input.grant);
+      for (const client of browserSockets) {
+        if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey access changed');
+      }
+      return json(res, {});
     }
     if (path === '/api/workspace' && method === 'GET') {
-      return json(res, await workspace(request.searchParams.getAll('hide').slice(0, 4)));
+      const result = await workspace(request.searchParams.getAll('hide').slice(0, 4), access(session));
+      access(session);
+      return json(res, result);
     }
     if (path === '/api/pinned-agent-order' && method === 'POST') {
       const { node: id, source, target, before } = await body(req);
       if (typeof id !== 'string' || typeof source !== 'string' || typeof target !== 'string'
           || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned Agent order.');
-      const machine = node(id);
+      if (entry) entry.node = id;
+      const machine = node(grantNode(session, id, true));
       const catalog = await machine.request('catalog', { hidden: [], fresh: true });
+      grantNode(session, id, true);
       const current = await catalogPins(machine, catalog, store.pinnedAgentOrders()[id]);
       const ordered = placePin(current, { source, target, before });
       if (ordered === current) throw new Failure(409, 'Pinned Agents changed. Refresh and try again.');
@@ -445,22 +539,22 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, {});
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
-      return json(res, await local.request('usage', { refresh: method === 'POST' }));
+      return json(res, await requestNode(req, session, 'local', 'usage', { refresh: method === 'POST' }, method === 'POST'));
     }
     if (path === '/api/kanban' && method === 'GET') {
-      return json(res, await local.request('kanban', {
+      return json(res, await requestNode(req, session, 'local', 'kanban', {
         state: request.searchParams.get('state'), before: request.searchParams.get('before'),
       }));
     }
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {
-      return json(res, await local.request('kanban', { id: kanbanTask[1] }));
+      return json(res, await requestNode(req, session, 'local', 'kanban', { id: kanbanTask[1] }));
     }
     if (path === '/api/history' && method === 'GET') {
-      const machine = node(request.searchParams.get('node') || 'local');
+      const id = request.searchParams.get('node') || 'local';
       const before = Number(request.searchParams.get('before'));
       const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
-      const page = await machine.request('history', { agent, before, thread });
+      const page = await requestNode(req, session, id, 'history', { agent, before, thread });
       // Older connectors can still include goal context in their history pages.
       const messages = page.messages.flatMap((message) => {
         if (message.role !== 'user') return [message];
@@ -472,7 +566,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/chat-queue' && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
       if (!agent || !hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid queue target.');
-      const queue = await node(request.searchParams.get('node') || 'local').request('chat-queue', { agent, thread, pane });
+      const queue = await requestNode(req, session, request.searchParams.get('node') || 'local', 'chat-queue', { agent, thread, pane });
       if (queue.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
       const items = workbenchHistoryMessages(queue.items.map((item) => ({
         ...item, role: 'user', text: stripGoalContext(item.text),
@@ -481,13 +575,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/confirmations' && method === 'GET') {
       const [agent, thread, pane, before] = ['agent', 'thread', 'pane', 'before'].map((key) => request.searchParams.get(key));
-      return json(res, await node(request.searchParams.get('node') || 'local').request('confirmations', {
+      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', 'confirmations', {
         agent, thread, pane, before, resolved: request.searchParams.get('resolved') === '1',
       }));
     }
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
-      const image = await node(request.searchParams.get('node') || 'local').request('history-image', args);
+      const image = await requestNode(req, session, request.searchParams.get('node') || 'local', 'history-image', args);
       if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mime)) throw new Failure(404, 'Image is unavailable.');
       const content = Buffer.from(image.content, 'base64');
       res.writeHead(200, { 'content-type': image.mime, 'content-length': content.length });
@@ -495,7 +589,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/history-tool-result' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'call', 'result'].map((key) => [key, request.searchParams.get(key)]));
-      return json(res, await node(request.searchParams.get('node') || 'local').request('history-tool-result', args));
+      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', 'history-tool-result', args));
     }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
@@ -505,7 +599,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         throw new Failure(400, 'Invalid Codex capability request.');
       }
       const summary = request.searchParams.get('summary') === '1';
-      return json(res, await node(request.searchParams.get('node') || 'local').request(operation, { agent, thread, pane, kind, summary }));
+      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', operation, { agent, thread, pane, kind, summary }));
     }
     const chatOperation = {
       '/api/prompt': 'prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
@@ -517,20 +611,22 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const attached = chatOperation === 'prompt' && decodePromptImages(input.images).length > 0;
       if (path === '/api/chat-commands') input.kind = 'commands';
       if (typeof input.pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(input.pane)) throw new Failure(400, 'Invalid Pane.');
+      grantNode(session, input.node, chatOperation !== 'chat-capabilities');
       const lease = input.node + ':' + input.pane;
       if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
         ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
       const prompt = {};
       leases.set(lease, prompt);
       try {
-        return json(res, await node(input.node).request(attached ? 'prompt-with-images' : chatOperation, input));
+        return json(res, await requestNode(req, session, input.node,
+          attached ? 'prompt-with-images' : chatOperation, input, chatOperation !== 'chat-capabilities'));
       } finally {
         if (leases.get(lease) === prompt) leases.delete(lease);
       }
     }
     if (path === '/api/panes' && method === 'POST') {
       const input = await body(req);
-      return json(res, await node(input.node).request('create', { split: input.split, session: input.session, anchor: input.anchor }), 201);
+      return json(res, await requestNode(req, session, input.node, 'create', { split: input.split, session: input.session, anchor: input.anchor }, true), 201);
     }
     const operation = {
       '/api/pins': 'pin',
@@ -544,7 +640,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
-      return json(res, await node(input.node).request(operation, input),
+      return json(res, await requestNode(req, session, input.node, operation, input, true),
         operation === 'launch' || operation === 'add-subdirection' ? 201 : 200);
     }
     throw new Failure(404, 'Page not found.');
@@ -561,10 +657,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
   server.requestTimeout = 12_000;
   server.headersTimeout = 8000;
 
-  function terminal(socket, req, request, session) {
-    const client = { socket, session };
+  function terminal(socket, req, request, session, principal, source, machineId) {
+    const client = { socket, session, principal };
     browserSockets.add(client);
-    const machineId = request.searchParams.get('node') || 'local';
+    const connection = randomUUID();
+    const log = (event, status) => audit.record({ event: 'terminal.' + event, node: machineId, actor: principal, client: source, status });
     const pane = request.searchParams.get('pane');
     const lease = machineId + ':' + pane;
     let watch;
@@ -573,7 +670,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
     let reading = false;
     let queued = 0;
     let writes = Promise.resolve();
-    const valid = () => session === localSession || auth.valid(session);
+    let lastTouch = Date.now();
+    const valid = () => {
+      if (session === localSession) return true;
+      const grant = auth.grant(session);
+      return Boolean(grant && canRead(grant, machineId));
+    };
 
     const send = (packet) => {
       if (socket.readyState === WebSocket.OPEN) {
@@ -591,7 +693,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       try {
         const result = await node(machineId).request('read', { watch, after: sequence });
         sequence = result.seq;
-        if (result.initial || result.data) send(result);
+        if (valid() && (result.initial || result.data)) send(result);
       } catch (error) {
         report(error);
         socket.close(1011, 'Terminal connection lost');
@@ -599,14 +701,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }, 120);
 
     socket.on('error', () => {});
-    socket.on('close', () => {
+    socket.on('close', (code) => {
       clearInterval(loop);
+      limits.forget('terminal.message', connection);
+      log('close', code);
       browserSockets.delete(client);
       release();
       closeWatch?.();
     });
     socket.on('message', (data) => {
-      if (session !== localSession && !auth.session(req)) { socket.close(4001, 'Session expired'); return; }
+      if (!valid()) { socket.close(4001, 'Session expired'); return; }
+      try { limits.consume('terminal.message', connection, 300, 10_000); }
+      catch { log('rate-limit', 429); socket.close(1008, 'Too much terminal input'); return; }
       let packet;
       try { packet = JSON.parse(data); } catch { socket.close(1002, 'Invalid terminal message'); return; }
       if (!watch || !packet || typeof packet !== 'object') return;
@@ -616,12 +722,22 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }
       writes = writes.then(async () => {
         if (socket.readyState !== WebSocket.OPEN || !valid()) return;
+        if (['take', 'input', 'resize'].includes(packet.type)) {
+          grantNode(session, machineId, true);
+          if (session !== localSession && Date.now() - lastTouch >= 15_000) {
+            if (!auth.session(req)) { socket.close(4001, 'Session expired'); return; }
+            lastTouch = Date.now();
+          }
+        }
         if (packet.type === 'take') {
           if (leases.has(lease) && leases.get(lease) !== client) throw new Failure(409, 'Another web client has terminal input.');
           leases.set(lease, client);
+          log('input-enabled', 200);
           send({ writable: true });
         } else if (packet.type === 'release') {
+          const owned = leases.get(lease) === client;
           release();
+          if (owned) log('input-released', 200);
           send({ writable: false });
         } else if (packet.type === 'input' || packet.type === 'resize') {
           if (leases.get(lease) !== client) throw new Failure(403, 'Enable terminal input first.');
@@ -635,19 +751,25 @@ export async function startServer({ local, localName, store, listen, origin, cer
             await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });
           }
         }
-      }).catch(report).finally(() => { queued--; });
+      }).catch((error) => {
+        if (packet.type === 'take') log('input-denied', error.status || 502);
+        report(error);
+      }).finally(() => { queued--; });
     });
 
     Promise.resolve().then(async () => {
+      if (!valid()) throw new Failure(401, 'Session expired.');
       if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid Pane.');
       const target = node(machineId);
       const opened = await target.request('open', { pane });
       closeWatch = () => Promise.resolve(target.request('close', { watch: opened.watch })).catch(() => {});
-      if (socket.readyState !== WebSocket.OPEN) { closeWatch(); return; }
+      if (!valid() || socket.readyState !== WebSocket.OPEN) { closeWatch(); return; }
       watch = opened.watch;
       sequence = opened.seq;
+      log('open', 200);
       send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable });
     }).catch((error) => {
+      log('open', error.status || 502);
       report(error);
       socket.close(1011, 'Terminal unavailable');
     });
@@ -657,19 +779,33 @@ export async function startServer({ local, localName, store, listen, origin, cer
     socket.on('error', () => {});
     let request;
     try { request = new URL(req.url, url); } catch { socket.destroy(); return; }
+    const relay = request.pathname === '/node/control';
+    const log = { event: relay ? 'node.connect' : 'terminal.handshake' };
+    let denied = 403;
     try {
-      if (request.pathname === '/node/control' && !req.headers.origin) {
+      log.client = clientAddress(req, url, trustedProxy);
+      limits.consume('upgrade.client', log.client, 90);
+      if (relay && !req.headers.origin) {
         const id = nodeName(req.headers['x-workbench-node']);
+        log.node = id;
         const record = store.enrolled(id);
         const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
-        if (!record || !sameSecret(record.digest, token) || req.headers['x-workbench-protocol'] !== nodeProtocol) throw new Failure(401, 'Node authentication failed.');
+        if (!record || !sameSecret(record.digest, token) || req.headers['x-workbench-protocol'] !== nodeProtocol) {
+          throw new Failure(401, 'Node authentication failed.');
+        }
+        log.actor = 'connector';
         peers.handleUpgrade(req, socket, head, (ws) => {
-          try { store.markConnected(record); } catch { ws.close(1011, 'Unable to record node connection'); return; }
+          const current = () => store.enrolled(id)?.digest === record.digest;
+          try {
+            if (!current()) { ws.close(4001, 'Node credential revoked'); return; }
+            store.markConnected(record);
+          } catch { ws.close(1011, 'Unable to record node connection'); return; }
           remote.get(id)?.socket.close(4000, 'Replaced by node reconnect');
-          const peer = new RemoteNode(ws, () => { if (remote.get(id) === peer) remote.delete(id); });
+          const peer = new RemoteNode(ws, () => { if (remote.get(id) === peer) remote.delete(id); }, current);
           remote.set(id, peer);
           peer.heartbeat = true;
           ws.on('pong', () => { peer.heartbeat = true; });
+          audit.record({ ...log, status: 101 });
         });
         return;
       }
@@ -677,19 +813,28 @@ export async function startServer({ local, localName, store, listen, origin, cer
         const loopback = acceptsLoopback(req, url, directHosts, true);
         if (!loopback) auth.writeOrigin(req);
         const session = authorized(req, loopback, true);
-        if (browserSockets.size >= 20) throw new Failure(401, 'Terminal unavailable.');
-        browser.handleUpgrade(req, socket, head, (ws) => terminal(ws, req, request, session));
+        log.actor = actor(session);
+        const machineId = request.searchParams.get('node') || 'local';
+        log.node = machineId;
+        grantNode(session, machineId);
+        const credentialCount = session === localSession ? 0
+          : [...browserSockets].filter(({ principal }) => principal === log.actor).length;
+        if (browserSockets.size >= 20 || credentialCount >= 6) throw new Failure(429, 'Too many open terminals.');
+        browser.handleUpgrade(req, socket, head, (ws) => terminal(ws, req, request, session, log.actor, log.client, machineId));
         return;
       }
-    } catch {}
-    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    } catch (error) { if (error.status === 429) denied = 429; }
+    audit.record({ ...log, status: denied });
+    const reason = denied === 429 ? 'Too Many Requests' : 'Forbidden';
+    socket.end('HTTP/1.1 ' + denied + ' ' + reason + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   });
 
   const tick = setInterval(() => {
     auth.cleanup();
+    limits.cleanup();
     local.cleanup();
-    for (const [id, peer] of remote) {
-      if (!store.enrolled(id) || !peer.heartbeat) peer.socket.terminate();
+    for (const peer of remote.values()) {
+      if (!peer.authorized() || !peer.heartbeat) peer.socket.terminate();
       else { peer.heartbeat = false; peer.socket.ping(); }
     }
   }, 10_000);
@@ -698,8 +843,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
-  push.start(completionCatalogs, () => new Set([loopbackPushOwner, ...store.keys().map(({ id }) => 'passkey:' + id)]),
-    (title) => locale.messages.agentFinished.replace('{agent}', () => title));
+  push.start(completionCatalogs, () => {
+    const recipients = new Map();
+    if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
+    for (const { id } of store.keys()) {
+      const grant = auth.credentialGrant(id);
+      if (grant) recipients.set('passkey:' + id, grant);
+    }
+    return recipients;
+  }, (title) => locale.messages.agentFinished.replace('{agent}', () => title));
   return {
     address: server.address(),
     async close() {

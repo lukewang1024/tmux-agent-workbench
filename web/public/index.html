@@ -355,11 +355,13 @@
               <span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span>
             </button>
             <div id="settings-account" hidden>
-              <h4>{{passkeys}}</h4>
-              <div id="key-list"></div>
-              <div class="passkey-actions">
-                <button class="secondary" type="button" id="invite-device">{{setupAnotherDevice}}</button>
-                <button class="secondary" type="button" id="add-key">{{addPasskey}}</button>
+              <div id="settings-passkey-management">
+                <h4>{{passkeys}}</h4>
+                <div id="key-list"></div>
+                <div class="passkey-actions">
+                  <button class="secondary" type="button" id="invite-device">{{setupAnotherDevice}}</button>
+                  <button class="secondary" type="button" id="add-key">{{addPasskey}}</button>
+                </div>
               </div>
               <button class="settings-row" type="button" id="signout">
                 <span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-logout"></use></svg></span>

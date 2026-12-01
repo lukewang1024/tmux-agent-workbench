@@ -5,11 +5,14 @@ import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import { defaultState, Failure, nodeName, parseOrigin, readJson, Store, writeJson } from './state.mjs';
 import { LocalNode } from './tmux.mjs';
+import { AccessAudit } from './ingress.mjs';
 
 const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
   + '  serve [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
   + '        [--cert PATH --key PATH] [--fabric-node NAME=EXECUTOR] [--observe-snapshot]\n'
+  + '        [--loopback-auth auto|off] [--trusted-proxy]\n'
   + '  invite --origin URL              Create a one-time Passkey enrollment link\n'
+  + '         [--role owner|operator|viewer] [--node ID ...]\n'
   + '  node invite NAME                Create a one-time node invitation\n'
   + '  node join --gateway URL         Enroll this host (invitation read from stdin)\n'
   + '  node run [--socket PATH] [--observe-snapshot]   Run the enrolled host connector\n'
@@ -27,7 +30,8 @@ function configuration(args) {
       socket: { type: 'string' }, cert: { type: 'string' }, key: { type: 'string' },
       state: { type: 'string' }, gateway: { type: 'string' },
       'fabric-node': { type: 'string', multiple: true },
-      'observe-snapshot': { type: 'boolean' },
+      'observe-snapshot': { type: 'boolean' }, 'trusted-proxy': { type: 'boolean' },
+      'loopback-auth': { type: 'string' }, role: { type: 'string' }, node: { type: 'string', multiple: true },
     },
   });
 }
@@ -86,11 +90,14 @@ async function main() {
       return [nodeName(name), executor];
     });
     const origin = values.origin || 'http://localhost:7080';
+    const loopbackAuth = values['loopback-auth'] ?? 'auto';
+    if (!['auto', 'off'].includes(loopbackAuth)) throw new Failure(400, 'Use --loopback-auth auto or off.');
     const signal = stopSignal();
     const service = await startServer({
       local: local(values), localName: values.name || hostname(), store,
       listen: values.listen || '127.0.0.1:7080', origin, cert: values.cert, key: values.key, fabric,
       terminalTheme: process.env.WORKBENCH_WEB_TERMINAL_THEME,
+      loopbackAuth: loopbackAuth === 'auto', trustedProxy: values['trusted-proxy'] === true,
     });
     process.stderr.write('Workbench Web listening on ' + service.address.address + ':' + service.address.port + ' for ' + origin + '\n');
     if (!signal.aborted) await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
@@ -100,7 +107,11 @@ async function main() {
 
   if (verb === 'invite' && positionals.length === 0) {
     const origin = parseOrigin(values.origin || 'http://localhost:7080').origin;
-    process.stdout.write(store.issuePasskeyLink(origin).url + '\n');
+    const grant = values.role === undefined && values.node === undefined ? undefined
+      : { role: values.role ?? 'owner', ...(values.node && { nodes: values.node }) };
+    const link = store.issuePasskeyLink(origin, grant);
+    new AccessAudit(store.directory).record({ event: 'host.passkey.invite', actor: 'host', status: 201 });
+    process.stdout.write(link.url + '\n');
     return;
   }
 
@@ -118,6 +129,7 @@ async function main() {
     }
     if (action === 'revoke' && name) {
       if (!store.revokeNode(name)) throw new Failure(404, 'Paired node not found.');
+      new AccessAudit(store.directory).record({ event: 'host.node.revoke', actor: 'host', node: name, status: 200 });
       process.stdout.write('Revoked ' + name + '\n');
       return;
     }

@@ -64,12 +64,12 @@ export function confirmationBoard({ t, read, update, openAgent }) {
       answer.append(make('b', '', t('confirmationAnsweredFrom', { agent: response.from.title })),
         make('p', 'confirmation-message', response.message));
       body.append(answer);
-      if (waiting) {
+      if (waiting && update) {
         const retry = button(t('confirmationRetry'), 'secondary', () => submit(item.id, { retry: true }));
         retry.disabled = busy;
         body.append(retry);
       }
-    } else {
+    } else if (update) {
       const form = make('form', 'confirmation-form');
       const input = make('textarea', 'scrollable');
       input.rows = 3;

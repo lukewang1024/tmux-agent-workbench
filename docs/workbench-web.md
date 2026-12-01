@@ -106,11 +106,10 @@ path with tmux display-message -p '#{socket_path}'.
 
 The gateway listens on IPv4 loopback. The default listener is
 127.0.0.1:7080 and the default browser origin is http://localhost:7080.
-With a loopback browser origin, open Workbench directly on localhost or
-127.0.0.1 at the configured scheme and port. Direct loopback requests open
-without a Passkey. Writes and terminal input require the same browser origin.
-Forwarded HTTP requests and gateways configured with a non-loopback browser
-origin require Passkey sign-in.
+With a loopback browser origin, direct localhost and trusted SSH forwards
+open without a passkey. Writes and terminal input require the same browser
+origin. Use `--loopback-auth off` to require a passkey on a localhost origin.
+A non-loopback origin always requires a passkey.
 
 For a Passkey-enabled origin, issue an invitation in a terminal under the
 same account.
@@ -186,17 +185,57 @@ current app shell at the same origin.
 
 ## Use a browser HTTPS origin
 
-When deploying behind an HTTPS reverse proxy, choose a stable browser origin
-and a certificate trusted by the browser. Keep the gateway on loopback.
+For remote access, keep the backend bound to loopback and use a dedicated
+HTTPS origin behind a proxy restricted to your VPN or authorized devices.
+Use a supported Node.js release with current security patches and a
+certificate trusted by the browser.
 
     tmux-agent-workbench web serve \
-      --listen 127.0.0.1:7080 \
+      --listen 127.0.0.1:7443 \
       --origin https://workbench.example.net \
+      --loopback-auth off \
+      --trusted-proxy \
       --name my-devbox
 
-Forward HTTP and WebSocket traffic for that origin to the loopback listener.
-Issue the Passkey invitation against the same HTTPS origin. When the loopback
-hop needs TLS, provide both --cert and --key on the gateway.
+Forward this origin's HTTP and WebSocket traffic. Preserve `Host` including
+any non-default port and preserve the browser's `Origin`. The trusted proxy
+option requires the proxy to overwrite `X-Real-IP` with the actual client
+address and `X-Forwarded-Proto` with `https`, also for WebSocket upgrades.
+The gateway accepts these headers only over its loopback socket with the
+configured host. Untrusted traffic must never reach this backend directly.
+Apply connection and request limits at the edge. A current, authenticated
+TLS reverse proxy is the only public-facing component in this setup.
+
+Issue the passkey invitation for that HTTPS origin. When the loopback hop
+needs TLS, provide both `--cert` and `--key`. To retain a separate
+passwordless localhost service at the same time, use a separate listener
+and private `--state` directory for the HTTPS gateway. A connector can be
+paired to multiple gateways using separate state directories. Do not publish
+a raw TCP forward to the passwordless listener. SSH access to that listener
+is equivalent to local Workbench access.
+
+### Device access
+
+An Owner can manage passkeys and operate every machine. An Operator can view
+and control the machines named in its grant. A Viewer can read the selected
+machines' conversations, files and terminal output. A Viewer cannot submit
+messages, type in a terminal or change workspace state. Existing passkeys
+retain Owner access. All sessions associated with a credential end when
+its grant changes or the credential is revoked.
+
+Open Settings → Passkeys to issue an invitation or edit a grant. The CLI
+can also issue machine-scoped invitations. Use `local` for the gateway
+machine and the connector ID for each paired machine.
+
+    tmux-agent-workbench web invite --origin https://workbench.example.net \
+      --role viewer --node local --node node-a
+
+The gateway writes a private, rotating `access-audit.jsonl` in its state
+directory. It records the credential fingerprint, client address, action,
+target machine and outcome for sensitive operations. It omits credentials,
+request bodies and terminal input. Connection and lease events are recorded
+for browser terminals. Keep access to this file restricted and configure
+retention at the proxy if you need longer-lived audit records.
 
 ## Get background completion notifications
 

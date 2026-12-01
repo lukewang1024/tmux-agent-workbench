@@ -34,9 +34,13 @@ function send(socket, value) {
 export class RemoteNode {
   pending = new Map();
 
-  constructor(socket, removed) {
+  constructor(socket, removed, current = () => true) {
     this.socket = socket;
+    this.authorized = () => {
+      try { return current(); } catch { return false; }
+    };
     socket.on('message', (data) => {
+      if (!this.authorized()) { socket.terminate(); return; }
       try {
         const message = JSON.parse(data);
         const record = this.pending.get(message.id);
@@ -65,6 +69,10 @@ export class RemoteNode {
   }
 
   request(method, args = {}) {
+    if (!this.authorized()) {
+      this.socket.terminate();
+      return Promise.reject(new Failure(503, 'The node credential has been revoked.'));
+    }
     if (this.pending.size >= 64) return Promise.reject(new Failure(429, 'The node is busy.'));
     return new Promise((resolve, reject) => {
       const id = randomUUID();

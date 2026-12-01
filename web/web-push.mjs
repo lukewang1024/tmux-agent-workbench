@@ -161,6 +161,8 @@ export class CompletionPush {
     const now = Date.now();
     const sent = Object.fromEntries(Object.entries(state.sent).filter(([, until]) => until > now));
     const jobs = [];
+    const grants = readOwners();
+    const allowed = (grant, node) => grant?.role === 'owner' || grant?.nodes.includes(node);
     for (const node of nodes) {
       if (node.state !== 'online' || !node.snapshotAvailable) continue;
       for (const agent of node.agents || []) {
@@ -172,12 +174,13 @@ export class CompletionPush {
         if (!url) continue;
         const key = completionKey(node.id, completion);
         if (Object.hasOwn(sent, key)) continue;
-        const devices = Object.entries(state.devices).filter(([, record]) => record.enabledAt < completionAt);
+        const devices = Object.entries(state.devices).filter(([, record]) =>
+          record.enabledAt < completionAt && allowed(grants.get(record.owner), node.id));
         if (!devices.length) continue;
         sent[key] = completionAt + maxAge;
         const label = typeof agent.title === 'string' && agent.title.trim() ? agent.title.trim() : agent.id;
         const payload = JSON.stringify({ title: titleFor([...label].slice(0, 120).join('')), url });
-        for (const [device, record] of devices) jobs.push({ device, record, payload });
+        for (const [device, record] of devices) jobs.push({ device, record, payload, node: node.id });
       }
     }
     // Claim the exact completion before submitting it. A timeout can occur after
@@ -185,7 +188,7 @@ export class CompletionPush {
     if (jobs.length || Object.keys(sent).length !== Object.keys(state.sent).length) this.#save({ ...state, sent });
     for (let index = 0; index < jobs.length && !this.#stop.signal.aborted; index += 8) {
       const owners = readOwners();
-      await Promise.all(jobs.slice(index, index + 8).filter(({ record }) => owners.has(record.owner))
+      await Promise.all(jobs.slice(index, index + 8).filter(({ record, node }) => allowed(owners.get(record.owner), node))
         .map(({ device, record, payload }) => this.#send(device, record, payload)));
     }
   }
