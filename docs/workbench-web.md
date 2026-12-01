@@ -198,6 +198,30 @@ Forward HTTP and WebSocket traffic for that origin to the loopback listener.
 Issue the Passkey invitation against the same HTTPS origin. When the loopback
 hop needs TLS, provide both --cert and --key on the gateway.
 
+## Get background completion notifications
+
+Open **Settings → Background notifications → Enable** on each device and
+allow notifications when the browser asks. Use HTTPS or direct localhost. On
+iOS, install Workbench on the Home Screen and enable notifications from there.
+Choose **Disable** in the same settings to unregister this browser. Signing
+out with the Workbench button also unregisters it.
+
+The gateway sends new Agent completions even when no Workbench page is open.
+The browser or operating system must be able to receive background push.
+The notification contains the Agent title and a link for the original machine,
+Agent, pane and thread. The title can appear on the lock screen. Opening the
+conversation may require signing back in. If the target has since changed or
+gone away, Workbench reports that the original conversation is unavailable.
+
+Keep the gateway running and allow outbound HTTPS to your browser’s push
+service. The gateway accepts subscription URLs for Google FCM, Mozilla
+Autopush, Apple Web Push and Microsoft WNS. Keep the gateway's private Web
+state directory to preserve its push identity and subscriptions across
+restarts. Paired machines need an updated Web connector and synchronized
+clocks. The gateway skips older completions and makes one delivery attempt
+for each new completion per subscribed device. Delivery remains subject to
+browser and OS settings and the push service's availability.
+
 ## Pair a remote host
 
 Issue a separate invitation for each machine on the gateway:

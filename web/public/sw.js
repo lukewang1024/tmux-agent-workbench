@@ -42,3 +42,38 @@ self.addEventListener('fetch', (event) => {
     return cached || (navigation ? Response.error() : fetch(request));
   }));
 });
+
+function completionLink(href) {
+  if (typeof href === 'string' && href.length <= 513 && href.startsWith('/#completion=')) {
+    return new URL(href, self.location.origin);
+  }
+}
+
+self.addEventListener('push', (event) => {
+  let data;
+  try { data = event.data?.json(); } catch { return; }
+  const url = completionLink(data?.url);
+  if (!url || typeof data.title !== 'string' || !data.title.trim() || data.title.length > 300) return;
+  event.waitUntil(self.registration.showNotification(data.title, {
+    icon: '/icon-192.png', tag: url.hash, data: { href: url.pathname + url.hash },
+  }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  const url = completionLink(event.notification.data?.href);
+  if (!url) return;
+  event.notification.close();
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window' });
+    for (const client of windows) {
+      const candidate = new URL(client.url);
+      if (candidate.origin !== url.origin || candidate.pathname !== '/') continue;
+      try {
+        const focused = await client.focus();
+        focused.postMessage({ type: 'workbench-completion', href: url.pathname + url.hash });
+        return;
+      } catch {}
+    }
+    await self.clients.openWindow(url.href);
+  })());
+});

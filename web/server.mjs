@@ -19,12 +19,13 @@ import { placePin } from './public/pin-order.js';
 import { readReaderSource } from './reader-source.mjs';
 import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
+import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
-  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
+  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
@@ -192,7 +193,7 @@ function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
   return requestOrigin.length === 1 && requestOrigin[0] === origin.protocol + '//' + authority;
 }
 
-export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme }) {
+export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme, pushRequest }) {
   const url = parseOrigin(origin);
   const directHosts = new Set(loopbackHosts.includes(url.hostname)
     ? loopbackHosts.map((name) => name + (url.port ? ':' + url.port : '')) : []);
@@ -211,6 +212,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const staticFiles = await cachedAssets(locale, await terminalPalettes(terminalTheme));
   const auth = new Auth(store, url);
   const localSession = Symbol('loopback session');
+  const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
   const leases = new Map();
   const browserSockets = new Set();
@@ -281,6 +283,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }
     }));
     return { nodes: result };
+  }
+
+  async function completionCatalogs() {
+    const catalogs = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => ({
+      ...withAssistantTitles(await node(id).request('catalog', { hidden: [] }), locale.messages.personalAssistant),
+      id, state: 'online',
+    })));
+    return { nodes: catalogs.flatMap((catalog) => catalog.status === 'fulfilled' ? [catalog.value] : []) };
   }
 
   function authorized(req, loopback, touch = req.method !== 'GET') {
@@ -366,6 +376,23 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, await node(input.node).request('file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
       }));
+    }
+    if (path === '/api/push' || path === '/api/logout') {
+      const owner = session === localSession ? loopbackPushOwner : 'passkey:' + auth.sessions.get(session).credentialId;
+      if (path === '/api/push') {
+        if (method === 'GET') return json(res, push.status(owner, request.searchParams.get('device')));
+        if (method === 'POST') {
+          const { device, subscription } = await body(req, 8192);
+          if (session !== localSession && !auth.valid(session)) throw new Failure(401, 'Sign in to Workbench.');
+          return json(res, push.subscribe(owner, device, subscription));
+        }
+        if (method === 'DELETE') {
+          push.remove(owner, (await body(req, 8192)).device);
+          return json(res, {});
+        }
+      } else if (method === 'POST' && (req.headers['content-length'] > 0 || req.headers['transfer-encoding'])) {
+        push.remove(owner, (await body(req)).pushDevice);
+      }
     }
     if (path === '/api/logout' && method === 'POST') {
       auth.endSession(session);
@@ -659,9 +686,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
+  push.start(completionCatalogs, () => new Set([loopbackPushOwner, ...store.keys().map(({ id }) => 'passkey:' + id)]),
+    (title) => locale.messages.agentFinished.replace('{agent}', () => title));
   return {
     address: server.address(),
     async close() {
+      push.close();
       clearInterval(tick);
       for (const client of browserSockets) client.socket.terminate();
       for (const peer of remote.values()) peer.socket.terminate();

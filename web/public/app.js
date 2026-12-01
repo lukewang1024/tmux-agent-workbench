@@ -22,6 +22,8 @@ import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref } from '
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
+import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKBENCH_CACHE_VERSION';
+import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
@@ -160,6 +162,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
 });
 const setDetailBackLabel = bindBackButton(byId('back'), back);
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent });
+const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   states, names: stateNames,
   onToggle(state) {
@@ -194,6 +197,7 @@ const appSettings = mountSettings(settingsDialog, byId('settings-trigger'), {
     configureSettings();
     loadUsage();
     if (!byId('settings-account').hidden) loadKeys();
+    pushSettings.refresh();
   },
 });
 const composerImages = mountComposerImages(byId('attach-image'), byId('image-picker'), chatInput, byId('draft-images'), {
@@ -1128,6 +1132,19 @@ function openCompletedAgent({ node, id, pane }) {
   const targetScope = scope === 'all' || scope === node ? scope : node;
   if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
   openRecord(withMachine(agent, machine));
+}
+
+function openCompletionLink() {
+  const url = new URL(location.href);
+  const target = completionFromHash(url.hash);
+  if (!target) return;
+  url.hash = '';
+  history.replaceState(history.state, '', url);
+  const machine = machines.find(({ id }) => id === target.node);
+  const agent = findCompletionAgent(machine, target);
+  if (!agent) return toast(t('pushConversationUnavailable'));
+  appSettings.close();
+  openRecord(withMachine(agent, machine), { target: 'agents', node: scope === 'all' ? scope : machine.id });
 }
 
 function openSearchResult({ node, id, pane, route: target }) {
@@ -2862,6 +2879,7 @@ async function refresh(force = false) {
       overview = fingerprint;
       paintWorkspaceCatalog();
     }
+    openCompletionLink();
     if (launching?.expires < Date.now()) launching = null;
     if (launching && route === 'agents') {
       const machine = machines.find(({ id }) => id === launching.node);
@@ -3008,6 +3026,7 @@ function signedOn() {
   overview = '';
   scope = 'all';
   opened = false;
+  if (completionFromHash(location.hash)) selection.set('agents', null);
   paint();
   save('replaceState');
   refresh(true);
@@ -3359,8 +3378,16 @@ byId('enroll').addEventListener('click', () => {
   else sheet(t('firstDevice'), make('p', 'sheet-copy', t('inviteInstructions')));
 });
 byId('signout').addEventListener('click', async () => {
-  try { await api('/api/logout', 'POST'); signedOut(); }
-  catch (error) { if (error.status === 401) signedOut(); else if (signedIn) toast(error.message); }
+  try {
+    await api('/api/logout', 'POST', { pushDevice: pushSettings.device() });
+    void pushSettings.clearBrowser();
+    signedOut();
+  } catch (error) {
+    if (error.status === 401) {
+      void pushSettings.clearBrowser();
+      signedOut();
+    } else if (signedIn) toast(error.message);
+  }
 });
 byId('install').addEventListener('click', async () => {
   if (installPrompt) { await installPrompt.prompt(); installPrompt = null; }
@@ -3369,6 +3396,10 @@ byId('install').addEventListener('click', async () => {
 });
 window.addEventListener('beforeinstallprompt', (event) => { event.preventDefault(); installPrompt = event; });
 window.addEventListener('hashchange', () => {
+  if (completionFromHash(location.hash)) {
+    refresh(true);
+    return;
+  }
   const invite = readEnrollment();
   if (invite) {
     enrollment = invite;
@@ -3464,16 +3495,22 @@ function watchAppUpdates() {
   let reportedVersion;
   function checkVersion() { worker.controller?.postMessage('workbench-version'); }
   worker.addEventListener('message', (event) => {
-    const { type, version } = event.data || {};
-    if (event.source !== worker.controller || type !== 'workbench-version' || typeof version !== 'string'
-        || version === reportedVersion) return;
+    if (event.source !== worker.controller) return;
+    const { type, version, href } = event.data || {};
+    if (type === 'workbench-completion' && typeof href === 'string' && href.startsWith('/#')
+        && completionFromHash(href.slice(1))) {
+      history.replaceState(history.state, '', href);
+      refresh(true);
+      return;
+    }
+    if (type !== 'workbench-version' || typeof version !== 'string' || version === reportedVersion) return;
     reportedVersion = version;
     if (version === appVersion) notifications.remove('app-update');
     else notifications.publish({ key: 'app-update', title: t('updateReady'), icon: 'download', public: true,
       actionLabel: t('reloadApp'), action: () => location.reload() });
   });
   worker.addEventListener('controllerchange', checkVersion);
-  worker.register('/sw.js', { updateViaCache: 'none' }).then((registration) => {
+  return worker.register('/sw.js', { updateViaCache: 'none' }).then((registration) => {
     checkVersion();
     let lastCheck = Date.now();
     function check() {
@@ -3484,10 +3521,11 @@ function watchAppUpdates() {
     setInterval(check, 60_000);
     document.addEventListener('visibilitychange', check);
     window.addEventListener('online', check);
-  }).catch(() => {});
+    return registration;
+  }).catch(() => null);
 }
 
-watchAppUpdates();
+const appWorker = watchAppUpdates();
 const checkConnection = monitorGateway(connectionChanged, () => authGeneration);
 setInterval(() => {
   if (document.hidden) return;

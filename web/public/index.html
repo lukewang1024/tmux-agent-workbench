@@ -340,6 +340,13 @@
               <button class="picker-button" type="button" id="link-preference"></button>
             </div>
           </section>
+          <section class="settings-section" aria-labelledby="push-heading">
+            <h3 id="push-heading">{{backgroundNotifications}}</h3>
+            <div class="preference-row">
+              <p id="push-status" class="quota-note" role="status">{{pushChecking}}</p>
+              <button class="secondary" id="push-toggle" type="button" aria-describedby="push-status" disabled>{{pushEnable}}</button>
+            </div>
+          </section>
           <section class="settings-section" aria-labelledby="installation-heading">
             <h3 id="installation-heading">{{installAndSignIn}}</h3>
             <button class="settings-row" type="button" id="install">

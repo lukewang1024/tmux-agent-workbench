@@ -290,6 +290,7 @@ export class LocalNode {
       }
       if (agent.display_state === 'done' && agent.attention?.kind === 'done' && !agent.attention.seen) {
         record.completion = agent.attention.id;
+        record.completionAt = agent.attention.since_unix_ms;
       }
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
