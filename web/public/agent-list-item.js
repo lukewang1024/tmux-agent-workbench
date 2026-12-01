@@ -63,6 +63,13 @@ export function agentListItem(item, options) {
 
   const primary = make('div', 'record-title-group');
   primary.append(row);
+  if (item.confirmationCount > 0) {
+    const count = make('span', 'confirmation-badge', String(item.confirmationCount));
+    count.dataset.tooltip = t('confirmationCount', { count: item.confirmationCount });
+    count.setAttribute('aria-hidden', 'true');
+    primary.append(count);
+    row.append(make('span', 'sr-only', count.dataset.tooltip));
+  }
   const toggle = disclosure(item, options, row.dataset.listItemFocus + '/toggle');
   if (toggle && item.sessionRecord) row.setAttribute('aria-expanded', String(options.sessionExpanded));
   if (toggle && item.sessionRecord) container.append(toggle);
@@ -80,13 +87,6 @@ export function agentListItem(item, options) {
     grip.append(glyph('grip'));
     actions.append(grip);
     if (focusKey === grip.dataset.listItemFocus) restoreFocusOnFrame(grip);
-  }
-  if (item.confirmationCount > 0) {
-    const count = make('span', 'confirmation-badge', String(item.confirmationCount));
-    count.dataset.tooltip = t('confirmationCount', { count: item.confirmationCount });
-    count.setAttribute('aria-hidden', 'true');
-    actions.append(count);
-    row.append(make('span', 'sr-only', count.dataset.tooltip));
   }
   if (pinned && !pinnedSection && !pinnedMember) {
     const pin = glyph('pin');

@@ -532,3 +532,42 @@ test('workspace search groups records and opens Kanban tasks from every page', {
     }
   }
 });
+
+test('pending confirmations stay before the direction disclosure and keep pinned grips aligned', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pins = [
+    { id: 'autorun', title: 'CCMC·AutoRun', confirmationCount: 1 },
+    { id: 'review', title: 'Review direction' },
+  ].map((item, index) => ({
+    ...item, kind: 'codex', state: 'idle', expert: true, direction: item.id, session: item.title,
+    team: { direction: true, workers: 2, blocked: 1, done: 0 },
+    pane: { key: '1.2.3.' + index, pane: '%' + index, session: '$' + index },
+    pinOrderKey: 'pane/1.2.3.' + index,
+  }));
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({
+      viewport: { width: mobile ? 390 : 1440, height: 844 }, hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block',
+    });
+    try {
+      await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: pins, pinnedAgents: pins,
+      }] } }));
+      await page.goto(origin + '/agents');
+      const first = page.locator('.pinned-records .record-row').filter({ hasText: pins[0].title });
+      const second = page.locator('.pinned-records .record-row').filter({ hasText: pins[1].title });
+      const badge = first.locator('.record-title-group > .confirmation-badge');
+      assert.equal(await badge.innerText(), '1');
+      const marker = await badge.boundingBox();
+      const arrow = await first.locator('.direction-toggle').boundingBox();
+      const firstGrip = await first.locator('.pin-grip').boundingBox();
+      const secondGrip = await second.locator('.pin-grip').boundingBox();
+      assert.ok(marker.x + marker.width <= arrow.x && arrow.x + arrow.width <= firstGrip.x);
+      assert.equal(firstGrip.x, secondGrip.x);
+      assert.equal(await first.locator('.record-actions .confirmation-badge').count(), 0);
+    } finally {
+      await page.close();
+    }
+  }
+});

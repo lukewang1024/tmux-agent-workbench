@@ -222,7 +222,7 @@ button:disabled { opacity: .51; cursor: default; }
 .chat-activity-trigger { flex: none; gap: 3px; font-variant-numeric: tabular-nums; }
 .chat-activity-trigger[data-queued] { color: var(--accent); }
 .chat-activity-trigger[data-pending], .confirmation-badge, .confirmation-awaiting { color: var(--state-working); }
-.confirmation-badge { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding-inline: 3px; }
+.confirmation-badge { flex: none; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding-inline: 3px; }
 #overlay:popover-open:has(.chat-activity-panel) { width: min(440px, 100% - 16px); }
 .chat-activity-panel { display: grid; gap: 12px; }
 .chat-activity-section { display: grid; min-width: 0; gap: 6px; }
