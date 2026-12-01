@@ -52,9 +52,13 @@ function newSessionName(value) {
   return name;
 }
 
+function needsHookReview(agent) {
+  return agent.kind === 'codex' && agent.display_state === 'blocked' && agent.rule_id === 'codex-hook-review';
+}
+
 function closableAgent(agent) {
   return !agent.exited && !agent.stale && Boolean(agent.process)
-    && agent.base_state === 'idle' && closeStates.includes(agent.display_state);
+    && (needsHookReview(agent) || agent.base_state === 'idle' && closeStates.includes(agent.display_state));
 }
 
 function matchesThread(agent, thread) {
@@ -285,8 +289,7 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
-        ...(runningCodex && agent.display_state === 'blocked' && agent.rule_id === 'codex-hook-review'
-          && { blockedReason: 'hook_review' }),
+        ...(runningCodex && needsHookReview(agent) && { blockedReason: 'hook_review' }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
         ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),

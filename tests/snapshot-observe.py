@@ -121,6 +121,41 @@ def main():
             closed = close(pane)
             assert closed.returncode == 0, closed.stderr
             assert set(tmux("list-panes", "-aF", "#{pane_id}").splitlines()) == {first, second}
+
+            for fixture, expected, allowed in (
+                ("  Hooks need review\n  1 hook is new or changed.\n\n"
+                 "› 1. Review hooks\n  2. Trust all and continue\n"
+                 "  3. Continue without trusting (hooks won't run)\n\n"
+                 "  enter confirm · esc skip\n", "codex-hook-review", True),
+                ("\n" * 55 + "Would you like to run this command?\n"
+                 "Allow this action?\n", "codex-approval", False),
+            ):
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", "observe", "exec /bin/sh -i")
+                tmux("resize-window", "-t", pane, "-x", "120", "-y", "76")
+                screen = r"\033[2J\033[H" + fixture.replace("\n", r"\n")
+                tmux("send-keys", "-t", pane, "-l",
+                     "printf %b " + shlex.quote(screen) + "; " + shlex.quote(agent))
+                tmux("send-keys", "-t", pane, "Enter")
+                for _ in range(40):
+                    row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
+                    if row and row["display_state"] == "blocked" and row["rule_id"] == expected:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(row)
+                if allowed:
+                    viewport = subprocess.check_output(
+                        ["tmux", "-S", socket, "capture-pane", "-pt", pane],
+                        env=env, text=True, timeout=5,
+                    )
+                    assert "Hooks need review" in viewport and not any(
+                        line.strip() for line in viewport.splitlines()[-40:]
+                    ), viewport
+                result = close(pane, row["instance_id"])
+                assert (result.returncode == 0) == allowed, result
+                if not allowed:
+                    assert "Only idle or done" in result.stderr, result
+                tmux("kill-pane", "-t", pane)
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
             print("PASS read-only inventory and guarded close target exact live tmux panes")

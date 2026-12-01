@@ -143,6 +143,7 @@ struct Entry {
     detail: String,
     target: TmuxTarget,
     state: DisplayState,
+    startup_review: bool,
     current: bool,
 }
 
@@ -249,6 +250,7 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                     detail,
                     target: active.target.clone(),
                     state: state(&group),
+                    startup_review: false,
                     current: if kind == Kind::Session {
                         active.target.session_id == scope.target.session_id
                     } else {
@@ -283,6 +285,7 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                     detail: format!("{} · {}", pane.current_command, pane.current_path),
                     target: pane.target.clone(),
                     state: state(&[pane]),
+                    startup_review: agent.is_some_and(|agent| agent.needs_hook_review()),
                     current: pane.target.pane_id == scope.target.pane_id,
                 });
             }
@@ -309,6 +312,7 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                     ),
                     target: pane.target.clone(),
                     state: agent.display_state,
+                    startup_review: agent.needs_hook_review(),
                     current: pane.target.pane_id == scope.target.pane_id,
                 });
             }
@@ -791,7 +795,11 @@ fn event_loop(
                             && list.navigation.selection_visible
                             && let Some(entry) = list.selected_entry()
                         {
-                            if matches!(entry.state, DisplayState::Working | DisplayState::Blocked)
+                            if !entry.startup_review
+                                && matches!(
+                                    entry.state,
+                                    DisplayState::Working | DisplayState::Blocked
+                                )
                                 || kind == Kind::Agent && entry.state == DisplayState::Unknown
                             {
                                 list.error = Some(
