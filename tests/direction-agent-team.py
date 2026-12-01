@@ -812,7 +812,8 @@ def main():
                     sidebar = wait(lambda: tmux('list-panes', '-t', window, '-f',
                                                 '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
                                    'pinned test Sidebar missing')
-                    wait(lambda: any('report-notices' in line and '▸' in line for line in screen()),
+                    wait(lambda: (lines := screen()) and len(lines) > 3
+                         and 'report-notices' in lines[1] and '▸' in lines[1],
                          'pinned direction did not start collapsed', diagnostic=screen)
                     assert not any('report-notices' in line for line in screen()[4:]), screen()
                     click_direction_arrow('▸')

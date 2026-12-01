@@ -201,8 +201,8 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'\x1b[<0;5;2M\x1b[<32;5;1M\x1b[<0;5;1m')
         drain(.2)
         tmux('send-keys', '-t', sidebar, 'Down', 'Down', 'Enter')
-        b_pane = tmux('display-message', '-p', '-t', 'b-agent', '#{pane_id}')
-        wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'b-agent:{b_pane}',
+        c_pane = tmux('display-message', '-p', '-t', 'c-agent', '#{pane_id}')
+        wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'c-agent:{c_pane}',
              'touch drag did not cross from pinned cards into ordinary rows')
         tmux('switch-client', '-c', client_name, '-t', 'z-source')
         tmux('select-pane', '-t', main)
