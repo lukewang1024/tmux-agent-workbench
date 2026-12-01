@@ -2434,6 +2434,10 @@ function paintChatActivity({ confirmations, queue, target, key } = chatActivityC
   }
 }
 
+function confirmationRequester(machine, thread) {
+  return machine?.agents?.find((item) => item.confirmationThread === thread && !item.exited && !item.stale);
+}
+
 function createConfirmationBoard(target) {
   return confirmationBoard({
     t,
@@ -2447,7 +2451,7 @@ function createConfirmationBoard(target) {
     } : null,
     openAgent({ thread }) {
       const machine = machines.find(({ id }) => id === target.node);
-      const agent = machine?.agents?.find((item) => item.confirmationThread === thread && !item.exited && !item.stale);
+      const agent = confirmationRequester(machine, thread);
       if (!agent) { toast(t('confirmationAgentUnavailable')); return; }
       closeSheet();
       if (active?.id !== agent.id) openRecord(withMachine(agent, machine));
@@ -2550,6 +2554,17 @@ function showKanbanTask(task, trigger) {
   const { panel, open } = kanbanTaskDetails(task.id, {
     t,
     readTask: (id) => api('/api/kanban/' + id),
+    updateConfirmation: canWrite() ? async (id, fields) => {
+      const item = await api('/api/kanban/' + task.id + '/confirmations', 'POST', { id, ...fields });
+      refresh(true);
+      return item;
+    } : null,
+    openRequester({ thread }) {
+      const machine = onlineLocalMachine();
+      const agent = confirmationRequester(machine, thread);
+      if (!agent) { toast(t('confirmationAgentUnavailable')); return; }
+      openKanbanAgent(machine, agent);
+    },
     openAssignee: openKanbanAssignee,
     setTitle: (title) => { heading.textContent = title; },
     formatTime: kanbanTime.format,
@@ -2572,17 +2587,25 @@ function showKanbanTask(task, trigger) {
   open();
 }
 
+function onlineLocalMachine() {
+  return machines.find(({ id, state }) => id === 'local' && state === 'online');
+}
+
 async function openKanbanAssignee(owner, executor, trigger) {
-  const local = () => machines.find(({ id, state }) => id === 'local' && state === 'online');
-  let machine = local();
+  let machine = onlineLocalMachine();
   let agent = kanbanAssignee(machine?.agents || [], owner, executor);
   if (!agent) {
     await refresh(true);
     if (trigger && (!trigger.isConnected || (trigger.closest('dialog') && !trigger.closest('dialog[open]')))) return true;
-    machine = local();
+    machine = onlineLocalMachine();
     agent = kanbanAssignee(machine?.agents || [], owner, executor);
   }
   if (!agent) return false;
+  openKanbanAgent(machine, agent);
+  return true;
+}
+
+function openKanbanAgent(machine, agent) {
   closeSheet();
   const node = scope === 'all' ? scope : machine.id;
   if (supportsChat(agent) && agent.blockedReason !== 'hook_review') {
@@ -2592,7 +2615,6 @@ async function openKanbanAssignee(owner, executor, trigger) {
     if (route !== 'agents' || scope !== node) navigate('agents', node);
     openDirectionMember(machine, { agent, pane: agent.pane, title: agent.title, chat: false });
   }
-  return true;
 }
 
 function kanbanTaskId(url) {

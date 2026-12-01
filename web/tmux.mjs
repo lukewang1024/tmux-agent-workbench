@@ -43,6 +43,15 @@ const terminalNavigationKeys = new Map([
   ['\x1b', 'Escape'], ['\r', 'Enter'],
 ]);
 
+function validTaskId(value) {
+  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+function validConfirmationAnswer(message) {
+  return typeof message === 'string' && Boolean(message.trim())
+    && Buffer.byteLength(message.trim()) <= 6000 && !message.includes('\0');
+}
+
 function newSessionName(value) {
   const name = typeof value === 'string' ? value.trim() : '';
   if (!name || [...name].length > 64 || /^-|[.:;\p{Cc}\p{Zl}\p{Zp}]|#[{\[]/u.test(name)
@@ -151,8 +160,10 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args, { useTmux = true } = {}) {
-    const socket = useTmux && await this.socketPath();
+  async coreCommand(args, { useTmux = true, optionalTmux = false } = {}) {
+    const socket = useTmux && await this.socketPath().catch((error) => {
+      if (!optionalTmux) throw error;
+    });
     const { stdout } = await run(this.core, args, {
       env: socket ? { ...this.env, TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket } : this.env,
       timeout: 8000, maxBuffer: 4 * 1024 * 1024,
@@ -677,8 +688,7 @@ export class LocalNode {
   }
 
   async kanban({ id, state, before }) {
-    const validId = (value) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
-    if ((id != null && !validId(id)) || (before != null && !validId(before))
+    if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
         || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
       throw new Failure(400, 'Invalid task board request.');
     }
@@ -686,17 +696,37 @@ export class LocalNode {
     if (state) args.push('--state', state);
     if (before) args.push('--before', before);
     try {
-      return JSON.parse(await this.coreCommand(args, { useTmux: false }));
+      return JSON.parse(await this.coreCommand(args, id ? { optionalTmux: true } : { useTmux: false }));
     } catch (error) {
       if (id && /(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
       throw new Failure(502, 'Could not read the task board.');
     }
   }
 
+  async updateTaskConfirmation({ task, id, message, retry }) {
+    if (!validTaskId(task) || !hasThread(id)
+        || (retry === true ? message !== undefined : retry !== undefined || !validConfirmationAnswer(message))) {
+      throw new Failure(400, 'Invalid confirmation request.');
+    }
+    const args = ['web-confirmations', retry ? 'task-retry' : 'task-resolve', '--task', task, '--id', id];
+    if (!retry) args.push('--message=' + message.trim());
+    try {
+      return JSON.parse(await this.coreCommand(args));
+    } catch (error) {
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (reason === 'task not found') throw new Failure(404, 'Task not found.');
+      if (reason === 'confirmation was not found for this task') throw new Failure(404, 'This confirmation is unavailable.');
+      if (reason === 'this confirmation has already been answered') throw new Failure(409, 'This confirmation has already been answered.');
+      if (reason === 'this confirmation has no answer to send') throw new Failure(409, 'This confirmation has no answer to send.');
+      throw new Failure(502, 'Could not read or update confirmations.');
+    } finally {
+      this.confirmationRead = null;
+    }
+  }
+
   async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry }, update) {
     if (!hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
-        || (update && (!hasThread(id) || (retry !== true && (typeof message !== 'string' || !message.trim()
-          || Buffer.byteLength(message.trim()) > 6000 || message.includes('\0')))))) {
+        || (update && (!hasThread(id) || (retry !== true && !validConfirmationAnswer(message))))) {
       throw new Failure(400, 'Invalid confirmation request.');
     }
     const entry = await this.chatAgent(agent, thread, pane);
@@ -1262,6 +1292,7 @@ export class LocalNode {
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
+      case 'update-task-confirmation': return this.updateTaskConfirmation(args);
       case 'confirmations': return this.confirmations(args, false);
       case 'resolve-confirmation': return this.confirmations(args, true);
       case 'history-image': return this.transcriptImage(args);

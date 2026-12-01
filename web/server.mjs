@@ -573,6 +573,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (kanbanTask && method === 'GET') {
       return json(res, await requestNode(req, session, 'local', 'kanban', { id: kanbanTask[1] }));
     }
+    const taskConfirmation = path.match(/^\/api\/kanban\/([0-9]+)\/confirmations$/);
+    if (taskConfirmation && method === 'POST') {
+      const input = await body(req);
+      if (Object.keys(input).some((key) => !['id', 'message', 'retry'].includes(key))) {
+        throw new Failure(400, 'Invalid confirmation request.');
+      }
+      return json(res, await requestNode(req, session, 'local', 'update-task-confirmation',
+        { task: taskConfirmation[1], ...input }, true));
+    }
     if (path === '/api/history' && method === 'GET') {
       const id = request.searchParams.get('node') || 'local';
       const before = Number(request.searchParams.get('before'));

@@ -1,4 +1,5 @@
 import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function kanbanTaskHref(id) {
@@ -76,7 +77,9 @@ function taskTime(timestamp, formatTime) {
   return time;
 }
 
-export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, formatTime, setTitle }) {
+export function kanbanTaskDetails(id, {
+  t, readTask, updateConfirmation, openRequester, openAssignee, renderText, formatTime, setTitle,
+}) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
 
@@ -134,6 +137,16 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
       const brief = make('section', 'kanban-task-section');
       brief.append(make('h3', '', t('kanbanDescription')), renderText(task.description));
       main.append(brief);
+    }
+    if (Array.isArray(task.confirmations) && task.confirmations.length) {
+      const section = make('section', 'kanban-task-section');
+      const heading = make('h3', '', t('kanbanConfirmations'));
+      heading.id = 'kanban-task-confirmations-heading';
+      section.setAttribute('aria-labelledby', heading.id);
+      const confirmations = confirmationBoard({ t, items: task.confirmations,
+        update: updateConfirmation, openAgent: openRequester });
+      section.append(heading, confirmations.panel);
+      main.append(section);
     }
     if (history.length) {
       const timeline = make('section', 'kanban-task-section');

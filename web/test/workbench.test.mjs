@@ -1645,7 +1645,7 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   const calls = [];
   local.coreCommand = async (args, options) => {
     calls.push(args);
-    assert.deepEqual(options, { useTmux: false });
+    assert.deepEqual(options, args[1] === '--id' ? { optionalTmux: true } : { useTmux: false });
     if (args[1] === '--before') return JSON.stringify({ tasks: [{ ...older, preview: 'Previous private note' }], next: null });
     if (args[1] !== '--id') return JSON.stringify({ tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
     if (args[2] === '5') return JSON.stringify({ ...card, description: 'Confirm the source.' });
@@ -1670,6 +1670,123 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
     ['web-kanban', '--before', '5'],
     ['web-kanban', '--id', '5'],
     ['web-kanban', '--id', '9'],
+  ]);
+});
+
+test('Kanban detail passes the configured tmux socket and remains readable without a tmux server', async (t) => {
+  const directory = await scratch(t);
+  const core = join(directory, 'core-fixture');
+  await writeFile(core, String.raw`#!/bin/sh
+if [ -n "$TMUX_AGENT_WORKBENCH_TMUX_SOCKET" ]; then
+  printf '{"socket":"%s"}\n' "$TMUX_AGENT_WORKBENCH_TMUX_SOCKET"
+else
+  printf '{}\n'
+fi
+`, { mode: 0o700 });
+  const socket = join(directory, 'explicit-socket');
+  const node = new LocalNode({ core, socket });
+  delete node.env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET;
+  assert.deepEqual(await node.kanban({ id: '5' }), { socket });
+  assert.deepEqual(await node.kanban({}), {});
+
+  node.socket = undefined;
+  const discovered = join(directory, 'discovered-socket');
+  node.tmux = async () => discovered + '\n';
+  assert.deepEqual(await node.kanban({ id: '5' }), { socket: discovered });
+  let probes = 0;
+  node.tmux = async () => {
+    probes++;
+    throw new Error('No tmux server.');
+  };
+  assert.deepEqual(await node.kanban({}), {});
+  assert.equal(probes, 0);
+  assert.deepEqual(await node.kanban({ id: '5' }), {});
+  assert.equal(probes, 1);
+});
+
+test('Kanban confirmations validate writes and keep core results readable on the task', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'owner' },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } },
+    { id: 'remote-operator', grant: { role: 'operator', nodes: ['remote'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const session = (id) => auth.issueSession(id).split(';')[0];
+  const owner = session('owner');
+  const viewer = session('viewer');
+  const remote = session('remote-operator');
+  const local = new LocalNode({});
+  const card = { id: 5, title: 'Validate the board', state: 'blocked' };
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const requester = { title: 'Owner', thread: id };
+  let item = { id, title: 'Choose a source', message: 'Can we proceed?', participants: [requester] };
+  const commands = [];
+  const reject = (reason) => { throw Object.assign(new Error(reason), { stderr: 'tmux-agent-workbench: ' + reason + '\n' }); };
+  local.coreCommand = async (args) => {
+    if (args[0] === 'web-kanban') return JSON.stringify(args[2] === '5' ? { ...card, confirmations: [item] }
+      : { id: 6, state: 'todo', title: 'Unrelated task', confirmations: [] });
+    commands.push(args);
+    if (args[3] === '9') reject('task not found');
+    if (args[3] !== '5' || args[5] !== id) reject('confirmation was not found for this task');
+    if (args[1] === 'task-retry') {
+      if (!item.resolution) reject('this confirmation has no answer to send');
+      item = { ...item, resolution: { ...item.resolution, awaitingDelivery: [] } };
+    } else {
+      if (item.resolution) reject('this confirmation has already been answered');
+      item = { ...item, resolution: { from: requester, via: 'kanban', message: args[6].slice('--message='.length),
+        at: 1, awaitingDelivery: [requester] } };
+    }
+    return JSON.stringify(item);
+  };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const get = (task, Cookie) => fetch(address + '/api/kanban/' + task, { headers: { Cookie } });
+  const post = (task, input, headers = {}) => fetch(address + '/api/kanban/' + task + '/confirmations', {
+    method: 'POST', body: JSON.stringify(input), headers: {
+      Cookie: owner, Origin: origin, 'Content-Type': 'application/json', ...headers,
+    },
+  });
+  const answer = { id, message: '  --Proceed  ' };
+  assert.deepEqual((await (await get(5, viewer)).json()).confirmations, [item]);
+  assert.deepEqual((await (await get(6, owner)).json()).confirmations, []);
+  assert.equal((await post(5, answer, { Cookie: viewer })).status, 403);
+  assert.equal((await post(5, { id, retry: true }, { Cookie: viewer })).status, 403);
+  assert.equal((await post(5, answer, { Cookie: remote })).status, 403);
+  assert.equal((await post(5, answer, { Origin: 'https://other.example' })).status, 403);
+  assert.equal((await post(5, answer, { 'Content-Type': 'text/plain' })).status, 415);
+  for (const invalid of [
+    { ...answer, node: 'remote' }, { ...answer, task: 6 }, { ...answer, retry: true },
+    { ...answer, id: 'invalid' }, { id, message: ' ' }, { id, message: '🦦'.repeat(1501) },
+    { id, message: 'a\0b' }, { id, retry: false }, { id },
+  ]) assert.equal((await post(5, invalid)).status, 400, JSON.stringify(invalid));
+  assert.equal((await post(0, answer)).status, 400);
+  assert.deepEqual(commands, []);
+
+  const expectError = async (task, input, status, error) => {
+    const response = await post(task, input);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error });
+  };
+  await expectError(6, answer, 404, 'This confirmation is unavailable.');
+  await expectError(5, { ...answer, id: '01944000-1111-7777-aaaa-444444444444' }, 404, 'This confirmation is unavailable.');
+  await expectError(9, answer, 404, 'Task not found.');
+  await expectError(5, { id, retry: true }, 409, 'This confirmation has no answer to send.');
+  const delivered = await post(5, answer);
+  assert.equal(delivered.status, 200);
+  assert.equal((await delivered.json()).resolution.message, '--Proceed');
+  assert.deepEqual((await (await get(5, owner)).json()).confirmations, [item]);
+  await expectError(5, { id, message: 'Different answer' }, 409, 'This confirmation has already been answered.');
+  const retried = await post(5, { id, retry: true });
+  assert.equal(retried.status, 200);
+  assert.deepEqual((await retried.json()).resolution.awaitingDelivery, []);
+  assert.deepEqual((await (await get(5, viewer)).json()).confirmations, [item]);
+  assert.deepEqual(commands.slice(-3), [
+    ['web-confirmations', 'task-resolve', '--task', '5', '--id', id, '--message=--Proceed'],
+    ['web-confirmations', 'task-resolve', '--task', '5', '--id', id, '--message=Different answer'],
+    ['web-confirmations', 'task-retry', '--task', '5', '--id', id],
   ]);
 });
 

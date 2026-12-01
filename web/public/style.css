@@ -339,8 +339,8 @@ a.kanban-task-source { color: var(--accent); }
 .confirmation-item[open] > summary::after { transform: rotate(225deg); }
 .confirmation-title { flex: 1; min-width: 0; display: grid; }
 .confirmation-title > * { overflow-wrap: anywhere; }
-.confirmation-title small, .confirmation-awaiting { font-size: 11px; }
-.confirmation-title small { color: var(--muted); }
+.confirmation-title small, .confirmation-awaiting, .confirmation-status { font-size: 11px; }
+.confirmation-title small, .confirmation-status { color: var(--muted); }
 .confirmation-body { padding: 8px 9px 10px; border-block-start: 1px solid var(--line); }
 .confirmation-body > button, .confirmation-form button { justify-self: start; min-height: 35px; }
 .confirmation-body > .plain { min-height: 28px; display: inline-flex; align-items: center; gap: 3px; padding-inline: 0; }

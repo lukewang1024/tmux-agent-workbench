@@ -1,6 +1,6 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function confirmationBoard({ t, read, update, openAgent }) {
+export function confirmationBoard({ t, read, items: initialItems, update, openAgent }) {
   const panel = make('div', 'confirmation-board');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
@@ -8,7 +8,8 @@ export function confirmationBoard({ t, read, update, openAgent }) {
   alert.setAttribute('role', 'status');
   const drafts = new Map();
   const expanded = new Set();
-  let current;
+  let current = initialItems;
+  const keepAnswered = initialItems !== undefined;
   let next;
   let revision = 0;
   let busy = false;
@@ -37,6 +38,7 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     labels.append(make('b', '', item.title), make('small', '', requester.title));
     summary.append(labels);
     if (waiting) summary.append(make('span', 'confirmation-awaiting', t('confirmationDeliveryPending')));
+    else if (keepAnswered) summary.append(make('span', 'confirmation-status', t(response ? 'confirmationAnswered' : 'confirmationPending')));
     const body = make('div', 'confirmation-body');
     body.append(make('p', 'confirmation-message', item.message));
     const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester));
@@ -44,7 +46,9 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     body.append(agent);
     if (response) {
       const answer = make('div', 'confirmation-answer');
-      answer.append(make('b', '', t('confirmationAnsweredFrom', { agent: response.from.title })),
+      const attribution = response.via === 'kanban' ? t('confirmationAnsweredFromKanban')
+        : t('confirmationAnsweredFrom', { agent: response.from.title });
+      answer.append(make('b', '', attribution),
         make('p', 'confirmation-message', response.message));
       body.append(answer);
       if (waiting && update) {
@@ -136,11 +140,16 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     revision++;
     reading = false;
     report();
-    paint();
+    const row = list.children[current.findIndex((entry) => entry.id === id)];
+    const hadFocus = row?.contains(document.activeElement);
+    for (const control of list.querySelectorAll('button.secondary, button.primary, .confirmation-more')) {
+      control.disabled = true;
+    }
+    let failed = false;
     try {
       const item = await update(id, fields);
       drafts.delete(id);
-      if (item.resolution?.awaitingDelivery?.length) {
+      if (keepAnswered || item.resolution?.awaitingDelivery?.length) {
         expanded.add(id);
         current = current.map((entry) => entry.id === id ? item : entry);
       } else {
@@ -148,14 +157,23 @@ export function confirmationBoard({ t, read, update, openAgent }) {
         current = current.filter((entry) => entry.id !== id);
       }
     } catch (error) {
+      failed = true;
       report(error);
     } finally {
+      const active = document.activeElement;
+      const restoreFocus = keepAnswered && hadFocus && (row.contains(active) || active === document.body)
+        && panel.closest('dialog[open]');
       busy = false;
       paint();
-      if (panel.isConnected) load();
+      if (restoreFocus) {
+        const updated = list.children[current.findIndex((entry) => entry.id === id)];
+        const control = failed && updated?.querySelector('textarea, button.secondary');
+        (control || updated?.querySelector('summary'))?.focus({ preventScroll: true });
+      }
+      if (read && panel.isConnected) load();
     }
   }
 
   paint();
-  return { panel, refresh: () => { if (panel.isConnected && !busy && !reading) load(); } };
+  return { panel, refresh: () => { if (read && panel.isConnected && !busy && !reading) load(); } };
 }

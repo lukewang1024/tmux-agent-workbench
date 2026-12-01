@@ -270,6 +270,118 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     await mobile.close();
   });
 
+for (const mobile of [false, true]) {
+  test('task confirmations handle replies, retries, and viewer access on ' + (mobile ? 'mobile' : 'desktop'),
+    { skip: !playwright, timeout: 30_000 }, async (t) => {
+      const { origin, browser } = await fixture(t);
+      const id = '01944000-1111-7777-aaaa-555555555555';
+      const requester = { title: 'Task owner', thread: id };
+      const confirmation = { id, title: 'Check the source', message: 'Can we proceed?', participants: [requester] };
+      const task = { id: 10, state: 'blocked', title: 'Review the task' };
+      const options = {
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+        isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+      };
+      let item = confirmation;
+      let fail = true;
+      const writes = [];
+      const errors = [];
+      async function openPage(viewer) {
+        const page = await browser.newPage(options);
+        page.setDefaultTimeout(5000);
+        page.on('pageerror', (error) => errors.push(error));
+        await page.route('**/api/**', async (route) => {
+          const { pathname } = new URL(route.request().url());
+          if (pathname === '/api/session') {
+            return route.fulfill({ json: viewer ? { authenticated: true, role: 'viewer', nodes: ['local'], viewId: 'fixture-viewer' }
+              : { authenticated: true, loopback: true } });
+          }
+          if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
+            { id: 'local', name: 'Fixture', state: 'online', agents: [] },
+          ] } });
+          if (pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task], next: null } });
+          if (pathname === '/api/kanban/10') return route.fulfill({ json: { ...task, confirmations: [item] } });
+          if (pathname === '/api/kanban/11') return route.fulfill({ json: { ...task, id: 11, title: 'Unrelated', confirmations: [] } });
+          if (pathname === '/api/kanban/12') return route.fulfill({ json: { ...task, id: 12, title: 'Legacy task' } });
+          if (pathname === '/api/kanban/10/confirmations') {
+            const input = route.request().postDataJSON();
+            writes.push(input);
+            if (fail) {
+              fail = false;
+              return route.fulfill({ status: 502, json: { error: 'Could not read or update confirmations.' } });
+            }
+            item = { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban',
+              awaitingDelivery: input.retry ? [] : [requester] } };
+            return route.fulfill({ json: item });
+          }
+          return route.fulfill({ json: {} });
+        });
+        return page;
+      }
+      const taskSection = (page) => page.getByRole('region', { name: 'Task confirmations' });
+      const page = await openPage(false);
+      const dialog = page.locator('#kanban-task-dialog');
+      const section = taskSection(page);
+      const row = section.locator('.confirmation-item');
+      for (const [taskId, title] of [[11, 'Unrelated'], [12, 'Legacy task']]) {
+        await page.goto(origin + '/kanban/' + taskId);
+        await dialog.getByRole('heading', { name: title }).waitFor();
+        await dialog.getByText('#' + taskId, { exact: true }).waitFor();
+        assert.equal(await section.count(), 0);
+      }
+
+      await page.goto(origin + '/kanban/10');
+      const summary = row.locator('summary');
+      await summary.getByText('Awaiting answer').waitFor();
+      if (mobile) await summary.tap();
+      else await summary.press('Enter');
+      const input = row.getByRole('textbox', { name: 'Your answer' });
+      const send = row.getByRole('button', { name: 'Submit answer' });
+      await input.fill('  Proceed  ');
+      if (mobile) await send.tap();
+      else await send.press('Enter');
+      await section.getByRole('status').getByText('Could not read or update confirmations.').waitFor();
+      assert.equal(await input.inputValue(), '  Proceed  ');
+      if (!mobile) assert.equal(await input.evaluate((element) => document.activeElement === element), true);
+
+      await send.click();
+      await summary.getByText('Awaiting delivery').waitFor();
+      await row.getByText('Answered from Kanban').waitFor();
+      await row.getByText('Proceed', { exact: true }).waitFor();
+      await row.getByRole('button', { name: 'Retry delivery' }).click();
+      await summary.getByText('Answered', { exact: true }).waitFor();
+      assert.equal(await row.getByRole('button', { name: 'Retry delivery' }).count(), 0);
+      assert.equal(await row.getByText('Proceed', { exact: true }).isVisible(), true);
+      assert.deepEqual(writes, [{ id, message: 'Proceed' }, { id, message: 'Proceed' }, { id, retry: true }]);
+
+      await page.reload();
+      await summary.getByText('Answered', { exact: true }).waitFor();
+      await summary.click();
+      await row.getByText('Proceed', { exact: true }).waitFor();
+      assert.equal(await dialog.locator('#kanban-task-body').evaluate((body) => body.scrollWidth <= body.clientWidth), true);
+
+      await page.close();
+      const viewer = await openPage(true);
+      const viewerRow = taskSection(viewer).locator('.confirmation-item');
+      const viewerSummary = viewerRow.locator('summary');
+      item = confirmation;
+      await viewer.goto(origin + '/kanban/10');
+      await viewerSummary.getByText('Awaiting answer').waitFor();
+      await viewerSummary.click();
+      assert.equal(await viewerRow.getByRole('textbox', { name: 'Your answer' }).count(), 0);
+      assert.equal(await viewerRow.getByRole('button', { name: 'Submit answer' }).count(), 0);
+      item = { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban', awaitingDelivery: [requester] } };
+      await viewer.reload();
+      await viewerSummary.getByText('Awaiting delivery').waitFor();
+      await viewerSummary.click();
+      await viewerRow.getByText('Proceed', { exact: true }).waitFor();
+      assert.equal(await viewerRow.getByRole('button', { name: 'Retry delivery' }).count(), 0);
+      assert.equal(writes.length, 3);
+      assert.deepEqual(errors, []);
+      await viewer.close();
+    });
+}
+
 test('chat activity shows both lists and refresh inserts late history in recorded order',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);
