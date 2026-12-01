@@ -102,12 +102,13 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     const menu = page.locator('#sheet-body');
     assert.deepEqual(await menu.locator('.navigation-option').evaluateAll((rows) =>
       rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
-    const toolbar = menu.locator('.navigation-tools');
-    assert.equal(await toolbar.locator('button').count(), 1);
-    assert.equal(await toolbar.evaluate((element) => getComputedStyle(element).flexDirection), 'row-reverse');
-    assert.deepEqual(await toolbar.evaluate((element) => [
-      getComputedStyle(element).borderTopWidth, element.getBoundingClientRect().height,
-    ]), ['0px', 36]);
+    const gear = page.locator('#overlay .sheet-head #settings-trigger');
+    await gear.waitFor();
+    assert.equal(await page.locator('#overlay #close').isVisible(), false);
+    assert.equal(await menu.locator('button').count(), 3);
+    await page.touchscreen.tap(380, 800);
+    await gear.waitFor({ state: 'hidden' });
+    await page.locator('#modules').tap();
     await menu.locator('.sheet-row').nth(1).tap();
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
@@ -148,7 +149,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
 
     await page.locator('#modules').tap();
     assert.equal(await menu.locator('[data-filter]').count(), 0);
-    await toolbar.locator('#settings-trigger').tap();
+    await gear.tap();
     const showEmpty = page.locator('#kanban-empty-lanes');
     assert.equal(await showEmpty.isChecked(), false);
     await showEmpty.check();
@@ -161,7 +162,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
 
     tasks = [{ id: 7, state: 'review', title: 'Review only' }];
     await page.locator('#modules').tap();
-    await toolbar.locator('#settings-trigger').tap();
+    await gear.tap();
     await page.locator('#kanban-empty-lanes').uncheck();
     await page.locator('#settings-close').tap();
     await page.reload();
@@ -230,6 +231,12 @@ test('chat activity shows both lists and refresh inserts late history in recorde
       return route.fulfill({ json: {} });
     });
     await page.goto(origin);
+    const settings = page.locator('#overlay .sheet-head #settings-trigger');
+    await page.locator('#modules').click();
+    await settings.waitFor();
+    assert.equal(await page.locator('#overlay #close').isVisible(), false);
+    await page.mouse.click(1300, 150);
+    await settings.waitFor({ state: 'hidden' });
     const agentTitle = page.locator('#groups .record-copy b').getByText(agent.title, { exact: true });
     await agentTitle.click();
     await page.locator('#messages').getByText('Second input').waitFor();
@@ -255,6 +262,8 @@ test('chat activity shows both lists and refresh inserts late history in recorde
       ['20', '40', '50']);
 
     await activityTrigger.click();
+    assert.equal(await page.locator('#overlay #close').isVisible(), true);
+    assert.equal(await settings.isVisible(), false);
     const activity = page.locator('.chat-activity-panel');
     const pending = activity.locator('.confirmation-board');
     const queue = activity.locator('.chat-queue-panel');

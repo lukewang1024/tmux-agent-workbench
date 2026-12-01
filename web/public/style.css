@@ -766,11 +766,6 @@ button { touch-action: manipulation; }
 .machine-trigger .glyph { flex: none; width: 12px; height: 12px; }
 .machine-trigger .machine-mark { width: 15px; height: 15px; }
 .search-trigger { flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
-.navigation-tools {
-  display: flex; flex-direction: row-reverse; align-items: center; gap: 5px; margin-top: 2px; padding-inline: 4px;
-}
-.navigation-tools .row-action { flex: none; min-width: 36px; min-height: 30px; }
-@media (pointer: coarse) { .navigation-tools .row-action { min-height: 36px; } }
 .new-agent { display: inline-grid; place-items: center; flex: none; width: var(--toolbar-control-size); padding: 0; color: var(--accent); }
 .new-agent .glyph { width: 17px; height: 17px; }
 .notification-trigger { position: relative; flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
@@ -1149,6 +1144,10 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay:popover-open::backdrop { background: transparent; }
 .overlay[data-menu]:popover-open > .sheet { padding: 4px; }
 .overlay[data-menu]:popover-open .sheet-head { display: none; }
+#overlay:popover-open .sheet-head:has(#settings-trigger:not([hidden])) { display: flex; margin: 0; padding-inline-start: 7px; }
+#overlay:popover-open .sheet-head:has(#settings-trigger:not([hidden])) h2 { font-size: 14px; }
+#overlay:popover-open #settings-trigger { min-width: 34px; min-height: 32px; margin: 0; }
+#overlay:popover-open #settings-trigger .glyph { width: 17px; height: 17px; }
 .overlay:popover-open .sheet-row { min-height: 35px; border: 0; border-radius: 6px; }
 .overlay:popover-open .sheet-row:focus-visible { outline-offset: -2px; }
 #workspace-search[open] {

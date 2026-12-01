@@ -399,10 +399,12 @@ function pathWith(path, query) {
   return path + '?' + new URLSearchParams(query);
 }
 
-function showSheet(title, contents, options) {
+function showSheet(title, contents, { navigation = false, ...options } = {}) {
   workspaceSearch.close();
   pickerSheet.close();
   byId('sheet-title').textContent = title;
+  byId('close').hidden = navigation;
+  byId('settings-trigger').hidden = !navigation;
   byId('sheet-body').replaceChildren(...contents);
   mainSheet.open(options);
 }
@@ -2970,17 +2972,9 @@ function switchModule() {
     return row;
   });
   const trigger = byId('modules');
-  const footer = make('div', 'navigation-tools');
-  const settings = button('', 'row-action', () => appSettings.open(trigger));
-  settings.id = 'settings-trigger';
-  settings.setAttribute('aria-label', t('settings'));
-  settings.setAttribute('aria-haspopup', 'dialog');
-  settings.setAttribute('aria-controls', 'settings-dialog');
-  settings.dataset.tooltip = t('settings');
-  settings.append(glyph('settings'));
-  footer.append(settings);
-  rows.push(footer);
-  actionSheet(t('mainNavigation'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
+  showSheet(t('mainNavigation'), rows, {
+    anchor: mobile.matches ? null : trigger, trigger, navigation: true, menu: true, position: 'start',
+  });
 }
 
 function switchMachine() {
@@ -3657,6 +3651,7 @@ chatInput.addEventListener('beforeinput', (event) => {
   submitComposer();
 });
 byId('close').addEventListener('click', closeSheet);
+byId('settings-trigger').addEventListener('click', () => appSettings.open(byId('modules')));
 document.addEventListener('pointerdown', () => { suppressHoldClick = false; }, true);
 document.addEventListener('click', (event) => {
   // The release can land on a dialog or a message moved by the selection UI.
