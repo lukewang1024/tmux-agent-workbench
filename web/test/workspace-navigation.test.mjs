@@ -491,6 +491,33 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       assert.equal(indexReads, 3);
 
       await page.goto(origin + '/agents');
+      await trigger.click();
+      const dialog = page.locator('#workspace-search');
+      const clear = dialog.getByRole('button', { name: 'Clear', exact: true });
+      assert.equal(await clear.isVisible(), false);
+      assert.equal(await dialog.getByRole('button', { name: 'Close', exact: true }).count(), 0);
+      await input.fill('#18');
+      await resultList.getByText(task.title, { exact: true }).waitFor();
+      if (mobile) await clear.tap();
+      else {
+        await input.press('Tab');
+        assert.equal(await clear.evaluate((button) => document.activeElement === button), true);
+        await clear.press('Enter');
+      }
+      assert.equal(await input.inputValue(), '');
+      assert.equal(await input.evaluate((field) => document.activeElement === field), true);
+      assert.equal(await clear.isVisible(), false);
+      assert.equal(await dialog.isVisible(), true);
+      assert.equal(await resultList.getByText(task.title, { exact: true }).count(), 0);
+      if (mobile) {
+        await dialog.evaluate((element) => element.style.setProperty('--ime-height', '280px'));
+        assert.ok((await dialog.locator('.sheet').boundingBox()).y >= 24);
+        await page.touchscreen.tap(180, 12);
+      } else await input.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      assert.equal(indexReads, 4);
+
       await page.locator('#modules').click();
       await page.locator('#machine').click();
       await page.locator('#sheet-body').getByText('Remote machine', { exact: true }).click();
@@ -499,7 +526,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       await resultList.getByText('Release remote agent', { exact: true }).waitFor();
       assert.equal(await resultList.getByText('Release agent', { exact: true }).count(), 0);
       assert.equal(await resultList.getByRole('group', { name: 'Tasks', exact: true }).count(), 0);
-      assert.equal(indexReads, 3);
+      assert.equal(indexReads, 4);
     } finally {
       await page.close();
     }

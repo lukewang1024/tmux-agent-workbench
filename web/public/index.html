@@ -423,12 +423,10 @@
         <header class="sheet-head search-bar">
           <h2 class="sr-only" id="workspace-search-title">{{searchWorkspace}}</h2>
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
-          <input type="search" role="combobox" aria-label="{{searchPlaceholder}}" aria-autocomplete="list"
-            aria-controls="workspace-search-results" aria-expanded="false" placeholder="{{searchPlaceholder}}"
-            autocomplete="off" spellcheck="false" autofocus>
-          <button class="plain icon" type="button" id="search-close" aria-label="{{close}}">
-            <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
-          </button>
+          <input type="text" inputmode="search" enterkeyhint="search" role="combobox" aria-label="{{searchPlaceholder}}"
+            aria-autocomplete="list" aria-controls="workspace-search-results" aria-expanded="false"
+            placeholder="{{searchPlaceholder}}" autocomplete="off" spellcheck="false" autofocus>
+          <button class="plain search-clear" type="button" id="search-clear" hidden>{{searchClear}}</button>
         </header>
         <div class="search-results scrollable" id="workspace-search-results" role="listbox" aria-label="{{searchWorkspace}}" hidden></div>
         <p class="search-empty" role="status"></p>

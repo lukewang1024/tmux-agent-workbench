@@ -34,7 +34,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
   const input = dialog.querySelector('input');
   const list = dialog.querySelector('[role="listbox"]');
   const status = dialog.querySelector('[role="status"]');
-  const closeButton = dialog.querySelector('#search-close');
+  const clearButton = dialog.querySelector('#search-clear');
   const collator = new Intl.Collator(language, { sensitivity: 'base', numeric: true });
   const shortcut = primaryShortcut('k');
   trigger.dataset.tooltip = t('searchWorkspace') + ' · ' + shortcut.label;
@@ -66,6 +66,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
   }
 
   function render(reset = false) {
+    clearButton.hidden = !input.value;
     const query = normalize(input.value.trim());
     const words = query ? query.split(/\s+/) : [];
     const previous = reset ? undefined : results[selected]?.key;
@@ -158,7 +159,14 @@ export function mountWorkspaceSearch(dialog, trigger, {
   }
 
   trigger.addEventListener('click', open);
-  closeButton.addEventListener('click', sheet.close);
+  clearButton.addEventListener('pointerdown', (event) => {
+    if (document.activeElement === input) event.preventDefault();
+  });
+  clearButton.addEventListener('click', () => {
+    input.value = '';
+    input.focus({ preventScroll: true });
+    render(true);
+  });
   input.addEventListener('input', () => render(true));
   list.addEventListener('pointerdown', (event) => {
     if (event.pointerType === 'mouse' && event.target.closest('.search-result')) event.preventDefault();
@@ -191,6 +199,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
     input.value = '';
+    clearButton.hidden = true;
     list.replaceChildren();
     results = [];
     options = [];

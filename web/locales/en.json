@@ -4,6 +4,7 @@
     "mainNavigation": "Main navigation",
     "searchWorkspace": "Search Workbench",
     "searchPlaceholder": "Search Agents, Sessions or tasks",
+    "searchClear": "Clear",
     "searchWorkspaceRecords": "Search Agents and Sessions",
     "searchTasks": "Tasks",
     "noSearchResults": "No matches",

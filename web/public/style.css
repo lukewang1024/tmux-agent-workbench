@@ -1143,8 +1143,8 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   height: var(--ime-height, 100dvh);
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
-  padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
-    max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  padding: max(24px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+    max(24px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
 }
 #workspace-search > .sheet {
   display: flex;
@@ -1162,7 +1162,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .search-bar input { min-inline-size: 0; min-block-size: 38px; flex: 1; padding: 0; border: 0; background: none; color: inherit; font-size: 16px; }
 .search-bar input:focus { outline: none; }
 .search-bar:focus-within { box-shadow: inset 0 -1px var(--line); }
-.search-bar .icon { flex: none; min-width: 34px; min-height: 34px; margin: 0; padding: 0; }
+.search-bar .search-clear { flex: none; min-height: 38px; padding-inline: 10px; font-size: 13px; }
 .search-results { flex: 1; min-block-size: 0; overflow: auto; overscroll-behavior: contain; }
 .search-empty { flex: 1; min-block-size: 0; display: grid; place-items: center; padding: 8px; overflow: auto; color: var(--muted); text-align: center; font-size: 13px; }
 .search-results:not([hidden]) + .search-empty { flex: none; padding: 5px 8px; }

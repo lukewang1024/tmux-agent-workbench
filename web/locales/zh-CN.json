@@ -4,6 +4,7 @@
     "mainNavigation": "主导航",
     "searchWorkspace": "全局搜索",
     "searchPlaceholder": "搜索智能体、会话或任务",
+    "searchClear": "清除",
     "searchWorkspaceRecords": "搜索智能体和会话",
     "searchTasks": "任务",
     "noSearchResults": "没有匹配的结果",
