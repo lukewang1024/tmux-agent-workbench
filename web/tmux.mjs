@@ -180,6 +180,17 @@ export class LocalNode {
     return task;
   }
 
+  async completionCandidates({ after }) {
+    const args = ['snapshot', '--json', ...(this.observeSnapshot ? ['--observe'] : [])];
+    const data = JSON.parse(await this.coreCommand(args));
+    if (data.schema_version !== 1 || !Array.isArray(data.agents)) throw new Error('Unsupported Workbench snapshot.');
+    return data.agents.flatMap((agent) => {
+      const event = agent.attention;
+      return agent.display_state === 'done' && !agent.exited && !agent.stale
+        && event?.kind === 'done' && !event.seen && event.since_unix_ms > after ? [event.id] : [];
+    });
+  }
+
   async panes() {
     const rows = await this.tmux(['list-panes', '-a', '-F', paneFormat]);
     return rows.split('\n').map(paneFrom).filter((pane) => pane && !pane.sidebar);
@@ -1225,6 +1236,7 @@ export class LocalNode {
 
   request(method, args) {
     switch (method) {
+      case 'completion-candidates': return this.completionCandidates(args);
       case 'catalog': return this.catalog(args.fresh === true, Array.isArray(args.hidden) ? args.hidden : []);
       case 'seed-pinned-agent-order': return this.seedPinnedAgentOrder(args.order);
       case 'move-pinned-agent': return this.movePinnedAgent(args);

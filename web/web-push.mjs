@@ -9,6 +9,7 @@ const registrationLimit = 32;
 const interval = 3000;
 const maxAge = 5 * 60_000;
 const clockSkew = 30_000;
+const completionKey = (node, event) => hash(JSON.stringify([node, event]));
 const completionPattern = /^[0-9a-f-]{36}\.\d{1,20}$/;
 const devicePattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const loopbackPushOwner = 'loopback';
@@ -60,7 +61,6 @@ export class CompletionPush {
   #timer;
   #checking = false;
   #stop = new AbortController();
-  #started = Date.now();
   #lastWarning = 0;
 
   constructor(directory, origin, { request = fetch } = {}) {
@@ -138,7 +138,11 @@ export class CompletionPush {
           && validEndpoint(subscription.endpoint)));
         if (Object.keys(devices).length !== Object.keys(state.devices).length) this.#save({ ...state, devices });
         if (!Object.keys(devices).length) return;
-        const { nodes } = await readCatalogs();
+        const now = Date.now();
+        const after = Math.max(now - maxAge, Math.min(...Object.values(devices).map(({ enabledAt }) => enabledAt)));
+        const pending = (node, events) => events.some((event) => typeof event === 'string' && completionPattern.test(event)
+          && !(state.sent[completionKey(node, event)] > now));
+        const { nodes } = await readCatalogs(after, pending);
         if (!this.#stop.signal.aborted) await this.#dispatch(nodes, readOwners, titleFor);
       } catch {
         this.#warn('could not check for Agent completions');
@@ -163,10 +167,10 @@ export class CompletionPush {
         const { completion, completionAt } = agent;
         if (agent.state !== 'done' || agent.exited || agent.stale || typeof completion !== 'string'
             || !completionPattern.test(completion) || !Number.isSafeInteger(completionAt)
-            || completionAt <= this.#started || completionAt <= now - maxAge || completionAt > now + clockSkew) continue;
+            || completionAt <= now - maxAge || completionAt > now + clockSkew) continue;
         const url = completionHref(node.id, agent);
         if (!url) continue;
-        const key = hash(JSON.stringify([node.id, completion]));
+        const key = completionKey(node.id, completion);
         if (Object.hasOwn(sent, key)) continue;
         const devices = Object.entries(state.devices).filter(([, record]) => record.enabledAt < completionAt);
         if (!devices.length) continue;

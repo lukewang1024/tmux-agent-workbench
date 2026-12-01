@@ -27,6 +27,11 @@ export function completionFromHash(hash) {
 
 export function findCompletionAgent(machine, { node, id, pane, thread }) {
   if (machine?.id !== node || machine.state !== 'online' || !machine.snapshotAvailable) return;
-  return machine.agents?.find((agent) => !agent.exited && !agent.stale && agent.id === id
-    && agent.pane?.key === pane && (agent.thread || null) === thread);
+  const live = (machine.agents || []).filter((agent) => !agent.exited && !agent.stale && agent.pane?.key);
+  const exact = live.find((agent) => agent.id === id && agent.pane.key === pane
+    && (thread === null || agent.thread === thread));
+  if (exact || thread === null) return exact;
+  // A resumed conversation may have a new Agent ID or pane.
+  const matches = live.filter((agent) => agent.thread === thread);
+  return matches.length === 1 ? matches[0] : undefined;
 }

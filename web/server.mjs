@@ -214,6 +214,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const localSession = Symbol('loopback session');
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
+  const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
   const peers = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
@@ -285,12 +286,23 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return { nodes: result };
   }
 
-  async function completionCatalogs() {
-    const catalogs = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => ({
-      ...withAssistantTitles(await node(id).request('catalog', { hidden: [] }), locale.messages.personalAssistant),
-      id, state: 'online',
-    })));
-    return { nodes: catalogs.flatMap((catalog) => catalog.status === 'fulfilled' ? [catalog.value] : []) };
+  async function completionCatalogs(after, pending) {
+    const catalogs = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => {
+      const machine = node(id);
+      if (!legacyCompletionPeers.has(machine)) {
+        try {
+          const events = await machine.request('completion-candidates', { after });
+          if (!pending(id, events)) return null;
+        } catch (error) {
+          // Only older connectors need the combined catalog poll.
+          if (id === 'local' || error.status !== 400 || error.message !== 'Unknown node operation.') throw error;
+          legacyCompletionPeers.add(machine);
+        }
+      }
+      const catalog = await machine.request('catalog', { hidden: [] });
+      return { ...withAssistantTitles(catalog, locale.messages.personalAssistant), id, state: 'online' };
+    }));
+    return { nodes: catalogs.flatMap(({ status, value }) => status === 'fulfilled' && value ? [value] : []) };
   }
 
   function authorized(req, loopback, touch = req.method !== 'GET') {

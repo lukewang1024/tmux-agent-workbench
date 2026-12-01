@@ -11,6 +11,7 @@ import { loadLocale } from '../i18n.mjs';
 import { completionFromHash, completionHref, findCompletionAgent } from '../public/push-route.js';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
+import { LocalNode } from '../tmux.mjs';
 
 function browser(endpoint) {
   const privateKey = createECDH('prime256v1');
@@ -24,14 +25,19 @@ const finished = {
   pane: { key: '1.2.3.4' }, thread: '12345678-7890-4321-8123-123456789abc',
 };
 
-test('notification routing requires the original node, Agent, pane and thread', () => {
+test('notification routing keeps the original conversation even when it resumes', () => {
   const href = completionHref('node-a', finished);
   const target = completionFromHash(href.slice(1));
   assert.deepEqual(target, { node: 'node-a', id: finished.id, pane: finished.pane.key, thread: finished.thread });
   const machine = { id: 'node-a', state: 'online', snapshotAvailable: true,
     agents: [{ ...finished, thread: randomUUID() }, { ...finished, pane: { key: '1.2.3.5' } }, finished] };
   assert.equal(findCompletionAgent(machine, target), finished);
-  assert.equal(findCompletionAgent({ ...machine, agents: machine.agents.slice(0, 2) }, target), undefined);
+  assert.equal(findCompletionAgent({ ...machine, agents: machine.agents.slice(0, 1) }, target), undefined);
+  assert.equal(findCompletionAgent({ ...machine, agents: machine.agents.slice(0, 2) }, target), machine.agents[1]);
+  const resumed = { ...finished, id: 'agent-' + 'b'.repeat(24), pane: { key: '2.3.4.5' } };
+  assert.equal(findCompletionAgent({ ...machine, agents: [resumed] }, target), resumed);
+  assert.equal(findCompletionAgent({ ...machine, agents: [resumed, machine.agents[1]] }, target), undefined);
+  assert.equal(findCompletionAgent(machine, { ...target, thread: null }), machine.agents[0]);
   assert.equal(findCompletionAgent({ ...machine, id: 'other-node' }, target), undefined);
   assert.equal(findCompletionAgent({ ...machine, state: 'offline' }, target), undefined);
   assert.equal(completionFromHash('#completion=%'), undefined);
@@ -57,9 +63,19 @@ test('gateway sends encrypted Done push independently of browser requests and ke
   let expectedCompletion = () => {};
   const notices = [];
   const requests = [];
-  const local = { cleanup() {}, close() {}, request(operation) {
-    assert.equal(operation, 'catalog');
+  const tmux = new LocalNode({});
+  tmux.coreCommand = async (args) => {
+    assert.deepEqual(args, ['snapshot', '--json']);
+    return JSON.stringify({ schema_version: 1, agents: agents.map(({ state, stale, exited, completion, completionAt }) => ({
+      display_state: state, stale, exited, attention: { id: completion, kind: 'done', since_unix_ms: completionAt },
+    })) });
+  };
+  const local = { cleanup() {}, close() {}, request(operation, { after }) {
     requests.push(operation);
+    if (operation === 'completion-candidates') {
+      return tmux.completionCandidates({ after });
+    }
+    assert.equal(operation, 'catalog');
     return { snapshotAvailable: true, agents };
   } };
   const options = { local, localName: 'Fixture', store, origin, listen: '127.0.0.1:0',
@@ -142,10 +158,16 @@ test('gateway sends encrypted Done push independently of browser requests and ke
   await delay(3100);
   assert.equal(notices.length, 2);
   assert.ok(requests.length > reads);
+  assert.ok(requests.slice(reads).every((operation) => operation === 'completion-candidates'));
+  await gateway.close();
+  agents = [done(6)];
+  gateway = await startServer(options);
+  for (let tries = 0; tries < 40 && notices.length === 2; tries++) await delay(100);
+  assert.equal(notices.length, 3, 'a completion observed after a gateway restart is still new to the device');
   assert.equal((await api('DELETE', { device: first.device })).status, 200);
   agents = [done(7)];
   await delay(3100);
-  assert.equal(notices.length, 2);
+  assert.equal(notices.length, 3);
   assert.equal((await status(first)).enabled, false);
   assert.equal((await subscribe(first)).status, 200);
   assert.equal((await fetch('http://127.0.0.1:' + gateway.address.port + '/api/logout', {
