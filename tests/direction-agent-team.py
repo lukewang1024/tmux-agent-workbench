@@ -617,6 +617,8 @@ def main():
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == 'wb_kanban'
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_kanban action:workbench_quick_agent')
+                assert [tmux('show-option', '-gqv', f'@adaptive_action_{slot}_range') for slot in (1, 2, 3)] == [
+                    'wb_workbench', 'wb_kanban', 'wb_quick_agent']
                 old_status = tmux('show-option', '-gqv', 'status-left')
                 tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
                 with attached_client(primary['session'], 30) as master:

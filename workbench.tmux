@@ -101,6 +101,34 @@ case " $left_order " in
     ;;
 esac
 tmux set-option -gq @adaptive_status_left_neutral_order "$left_order"
+# Older adaptive themes read numbered slots. Bridge an empty or default
+# layout while leaving custom numbered actions in place.
+legacy_left=
+for slot in 1 2 3; do
+  legacy_left="$legacy_left/$(tmux show-option -gqv "@adaptive_action_${slot}_range")"
+done
+case $legacy_left in
+  ///)
+    for slot in 1 2 3; do
+      if [ -n "$(tmux show-option -gqv "@adaptive_action_${slot}_icon")" ]; then legacy_left=custom; fi
+    done
+    ;;
+  /wb_workbench/wb_quick_agent/)
+    if [ -n "$(tmux show-option -gqv @adaptive_action_3_icon)" ]; then legacy_left=custom; fi
+    ;;
+esac
+case $legacy_left in
+  ///|/wb_workbench/wb_quick_agent/|/wb_workbench/wb_kanban/wb_quick_agent)
+    slot=0
+    for action in workbench_menu workbench_kanban workbench_quick_agent; do
+      slot=$((slot + 1))
+      for property in icon range visible active; do
+        tmux set-option -gq "@adaptive_action_${slot}_${property}" \
+          "$(tmux show-option -gqv "@adaptive_action_${action}_${property}")"
+      done
+    done
+    ;;
+esac
 tmux set-option -goq @adaptive_status_right_accent_order 'context'
 tmux set-option -goq @adaptive_status_right_neutral_order \
   'action:workbench_extract cpu time date battery host'
