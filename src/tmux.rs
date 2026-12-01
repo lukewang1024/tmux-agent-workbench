@@ -681,6 +681,28 @@ impl ClientPanes {
     }
 }
 
+impl Tmux {
+    pub(crate) fn capture_visible(&self, pane_id: &str, bytes: usize) -> Result<String, TmuxError> {
+        let output = self.capture(pane_id, &[])?;
+        Ok(tail_utf8(output.trim_end(), bytes.min(65_536)))
+    }
+
+    fn capture(&self, pane_id: &str, range: &[&str]) -> Result<String, TmuxError> {
+        if !valid_pane_id(pane_id) {
+            return Err(TmuxError::InvalidRow(pane_id.to_owned()));
+        }
+        // Background samples remain interruptible by foreground requests.
+        let timeout = if self.sampling_interruptible {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        };
+        let mut args = vec!["capture-pane", "-p", "-t", pane_id];
+        args.extend_from_slice(range);
+        self.output_with_timeout(&args, timeout)
+    }
+}
+
 impl TmuxSource for Tmux {
     fn panes(&self) -> Result<Vec<Pane>, TmuxError> {
         // Explicit user operations also refresh pane targets. Preserve their
@@ -695,29 +717,8 @@ impl TmuxSource for Tmux {
         lines: usize,
         bytes: usize,
     ) -> Result<String, TmuxError> {
-        if !valid_pane_id(pane_id) {
-            return Err(TmuxError::InvalidRow(pane_id.to_owned()));
-        }
         let lines = lines.clamp(1, 200);
-        // A background sample can take longer on a heavily monitored host.
-        // It remains interruptible by foreground requests; standalone callers
-        // keep the shorter existing bound.
-        let timeout = if self.sampling_interruptible {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(250)
-        };
-        let output = self.output_with_timeout(
-            &[
-                "capture-pane",
-                "-p",
-                "-t",
-                pane_id,
-                "-S",
-                &format!("-{lines}"),
-            ],
-            timeout,
-        )?;
+        let output = self.capture(pane_id, &["-S", &format!("-{lines}")])?;
         Ok(tail_utf8(tail_lines(&output, lines), bytes.min(65_536)))
     }
 

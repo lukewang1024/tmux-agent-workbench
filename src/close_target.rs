@@ -5,7 +5,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::ipc::{Request, call};
 use crate::manifest::ManifestSet;
 use crate::menu::{Item, Menu, Role, select};
-use crate::model::{AgentSnapshot, BaseState, DisplayState, HookHealth, Snapshot, StateSource};
+use crate::model::{
+    AgentKind, AgentSnapshot, BaseState, DisplayState, HookHealth, Snapshot, StateSource,
+};
 use crate::paths::Paths;
 use crate::process::{AgentProcess, ProcessSource, ProcessTree, accepts_terminal_input};
 use crate::server::ServerIdentity;
@@ -57,6 +59,7 @@ impl Target<'_> {
             return Err(CHANGED.into());
         }
         let mut hook_idle = false;
+        let mut startup_review = false;
         if !observe {
             let value = call(
                 &paths.socket_for_server(&tmux.server().key),
@@ -79,7 +82,9 @@ impl Target<'_> {
                 (Some(live), [row])
                     if agent_closable(row) && row.process.as_ref() == Some(&live.fingerprint) =>
                 {
-                    hook_idle = row.state_source == StateSource::Hook
+                    startup_review = row.needs_hook_review();
+                    hook_idle = !startup_review
+                        && row.state_source == StateSource::Hook
                         && row.hook_health == HookHealth::Healthy;
                 }
                 _ => return Err(UNVERIFIED.into()),
@@ -93,13 +98,21 @@ impl Target<'_> {
             if title.key != live.key {
                 return Err(CHANGED.into());
             }
-            let screen = manifests.get(agent.kind).classify(&content, &title.title);
+            let screen =
+                manifests.classify_pane(tmux, agent.kind, self.pane, &content, &title.title);
+            let visible_startup_review = agent.kind == AgentKind::Codex && screen.is_hook_review();
             let visible_prompt = screen.state == BaseState::Idle
                 && screen.strong_visible_signal
                 && !screen.skip_state_update
                 && content.lines().any(|line| !line.trim().is_empty());
-            if matches!(screen.state, BaseState::Working | BaseState::Blocked)
-                || !(hook_idle || visible_prompt)
+            let closable_screen = if visible_startup_review {
+                observe || startup_review
+            } else {
+                !startup_review
+                    && !matches!(screen.state, BaseState::Working | BaseState::Blocked)
+                    && (hook_idle || visible_prompt)
+            };
+            if !closable_screen
                 || !tree
                     .interactive_foreground_roots(&[(live.root, agent.clone())].into())
                     .contains(&live.root)
@@ -276,8 +289,9 @@ pub(crate) fn agent_closable(agent: &AgentSnapshot) -> bool {
     !agent.exited
         && !agent.stale
         && agent.process.is_some()
-        && agent.base_state == BaseState::Idle
-        && matches!(agent.display_state, DisplayState::Idle | DisplayState::Done)
+        && (agent.needs_hook_review()
+            || agent.base_state == BaseState::Idle
+                && matches!(agent.display_state, DisplayState::Idle | DisplayState::Done))
 }
 
 pub(crate) fn is_shortcut(key: KeyEvent) -> bool {

@@ -14,6 +14,7 @@ matcher = { all = { items = [
   { line_regex = { value = '^\s*Hooks need review\s*$' } },
   { line_regex = { value = '^\s*[›❯]?\s*1\. Review hooks\s*$' } },
   { line_regex = { value = '^\s*[›❯]?\s*2\. Trust all and continue\s*$' } },
+  { line_regex = { value = '^\s*enter confirm\s*·\s*esc skip\s*$' } },
   { not = { item = { line_regex = { value = '^\s*[›❯]\s*$' } } } }
 ] } }
 

@@ -952,7 +952,13 @@ impl Detector {
                 if let Some(instance) = self.pane_instances.get(&pane_id) {
                     self.machine.mark_capture_success(instance);
                 }
-                let result = manifests.get(process.kind).classify(&content, &pane.title);
+                let result = manifests.classify_pane(
+                    &self.tmux,
+                    process.kind,
+                    &pane_id,
+                    &content,
+                    &pane.title,
+                );
                 let cached = if result.skip_state_update {
                     self.last_classification.get(&pane_id).cloned().unwrap_or(
                         CachedClassification {

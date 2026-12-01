@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::model::{AgentKind, BaseState};
+use crate::tmux::Tmux;
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -289,6 +290,30 @@ impl ManifestSet {
             .expect("all supported manifests are built in")
     }
 
+    pub(crate) fn classify_pane(
+        &self,
+        tmux: &Tmux,
+        kind: AgentKind,
+        pane: &str,
+        content: &str,
+        title: &str,
+    ) -> Classification {
+        let manifest = self.get(kind);
+        // The startup picker is placed at the top of an otherwise blank
+        // viewport. A tall pane can put it outside the usual bottom sample.
+        // Check the visible viewport only, excluding tmux scrollback.
+        if kind == AgentKind::Codex
+            && content.trim().is_empty()
+            && let Ok(visible) = tmux.capture_visible(pane, 16_384)
+        {
+            let screen = manifest.classify(&visible, title);
+            if screen.is_hook_review() {
+                return screen;
+            }
+        }
+        manifest.classify(content, title)
+    }
+
     pub fn aliases(&self) -> HashMap<String, AgentKind> {
         self.manifests
             .iter()
@@ -299,6 +324,15 @@ impl ManifestSet {
                     .map(move |alias| (alias.to_ascii_lowercase(), *kind))
             })
             .collect()
+    }
+}
+
+impl Classification {
+    pub(crate) fn is_hook_review(&self) -> bool {
+        self.state == BaseState::Blocked
+            && self.strong_visible_signal
+            && !self.skip_state_update
+            && self.rule_id.as_deref() == Some("codex-hook-review")
     }
 }
 
