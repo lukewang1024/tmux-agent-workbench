@@ -1272,7 +1272,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         wait_for_text(menu, b'Create', b'Switch', b'Close', b'Layout', b'Extract')
         os.write(master, b'c')
-        rendered = wait_for_text(client_process, b'New direction', b'Agent', b'Pane', b'Window', b'Session')
+        rendered = wait_for_text(client_process, b'New Direction', b'Agent', b'Pane', b'Window', b'Session')
         assert b'Quick create' not in screen_text(rendered)
         create_model = json.loads(subprocess.check_output(
             [core, 'status-menu', 'menu', '--pane', pane, '--client', client,

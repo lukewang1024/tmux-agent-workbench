@@ -25,7 +25,7 @@ const SUBDIRECTION_OPTION: &str = "@workbench_direction_subdirection_owner";
 const COMPLETE_OPTION: &str = "@workbench_direction_complete";
 const PARENT_OPTION: &str = "@workbench_direction_parent";
 const THREAD_OPTION: &str = "@workbench_direction_thread";
-const WINDOW_TITLE: &str = "Direction Expert";
+const WINDOW_TITLE: &str = "Owner";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
@@ -677,7 +677,7 @@ fn start_member(
     let pane = start_window(
         tmux_command,
         session,
-        title.unwrap_or("Subagent"),
+        title.unwrap_or("Executor"),
         directory,
         command,
     )?;

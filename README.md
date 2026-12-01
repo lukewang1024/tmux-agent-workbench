@@ -412,13 +412,14 @@ unknown). Sessions can be sorted by name or priority. Press `d` to toggle
 more detail, including Agent kind, human-readable window/pane indices, process id, state source, hook
 health, and matched rule. Click an item or use the arrow keys to select it.
 
-Use **Create → Direction** in tmux or **New Direction** in Workbench Web to
-open a new session with an expert. **New Subagent** adds a Codex Agent to an
-existing direction. Adopt an existing session with
+Use **Create → New Direction** in tmux or **New Direction** in Workbench Web to
+open a new session with an Owner. **Add Executor** appears inside a managed
+direction. In tmux, enter the name and, for an Executor, an optional initial
+task in the status line. Adopt an existing session with
 `tmux-agent-workbench direction ensure --session '$1'`, using its tmux session
-ID. Workbench inserts the expert as the first window and groups the other agents
-under it, including agents started manually. Expand the expert to see its
-subagents. Their windows can still be opened and pinned individually.
+ID. Workbench inserts the Owner as the first window and groups the other agents
+under it, including agents started manually. Expand the Owner to see its
+Executors. Their windows can still be opened and pinned individually.
 
 Experts and subagents can see the current roster with
 `tmux-agent-workbench direction status`. An expert can create a titled subagent

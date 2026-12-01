@@ -3295,11 +3295,13 @@ fn render_row_with_branches(
         ),
         Row::TeamSub(agent, sort, summary) => {
             let mut text = if summary.direction() {
-                format!(
-                    "   {} · {}",
-                    crate::ui_language::text("Owner", "负责人"),
-                    summary.workers
-                )
+                match (crate::ui_language::name(), summary.workers) {
+                    ("zh", 0) => "   负责人".into(),
+                    ("zh", count) => format!("   负责人（{count} 个执行者）"),
+                    (_, 0) => "   Owner".into(),
+                    (_, 1) => "   Owner (1 Executor)".into(),
+                    (_, count) => format!("   Owner ({count} Executors)"),
+                }
             } else if crate::ui_language::name() == "zh" {
                 format!("   {} 个工作代理", summary.workers)
             } else {
@@ -3358,7 +3360,14 @@ fn render_row_with_branches(
             line
         }
         Row::TeamWorkerSub(agent, display) => aligned_line_with_palette(
-            format!("       {}", display.name),
+            format!(
+                "       {}",
+                if display.direction {
+                    crate::ui_language::text("Executor", "执行者")
+                } else {
+                    &display.name
+                }
+            ),
             agent_status(agent),
             width,
             muted_style_with_palette(palette),

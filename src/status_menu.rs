@@ -148,7 +148,7 @@ pub struct MenuOptions {
     pub scene: Scene,
     #[arg(long, hide = true, value_parser = parse_recommendation_id)]
     pub recommendation: Option<String>,
-    #[arg(long, hide = true, value_parser = decode_launch_error)]
+    #[arg(long, hide = true, value_parser = decode_callback_text)]
     pub launch_error: Option<String>,
     #[arg(long, value_enum, default_value = "root")]
     pub view: View,
@@ -189,7 +189,7 @@ impl MenuOptions {
                 .unwrap_or(crate::ui_language::name()),
             self.launch_error
                 .as_ref()
-                .map(|error| format!(" --launch-error={}", encode_launch_error(error)))
+                .map(|error| format!(" --launch-error={}", encode_callback_text(error)))
                 .unwrap_or_default()
         );
         if self.from_menu {
@@ -428,20 +428,20 @@ fn save_codex_preference<T: Serialize>(paths: &Paths, name: &str, preference: &T
 }
 
 // Callbacks pass through tmux format expansion as well as the shell. Keep
-// external diagnostics opaque in that path; quoting alone does not protect #{}.
-fn encode_launch_error(error: &str) -> String {
-    error.bytes().map(|byte| format!("{byte:02x}")).collect()
+// callback data opaque in that path; quoting alone does not protect #{} or %1.
+fn encode_callback_text(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn decode_launch_error(value: &str) -> std::result::Result<String, String> {
+fn decode_callback_text(value: &str) -> std::result::Result<String, String> {
     if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("invalid encoded launch error".into());
+        return Err("invalid encoded callback text".into());
     }
     let bytes = (0..value.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
         .collect();
-    String::from_utf8(bytes).map_err(|_| "launch error is not UTF-8".into())
+    String::from_utf8(bytes).map_err(|_| "callback text is not UTF-8".into())
 }
 #[derive(Debug)]
 struct Action {
@@ -1281,14 +1281,14 @@ fn actions(
             if kind == StatusMenuKind::Menu {
                 actions.push(Action::new(
                     "new-direction",
-                    tr("New direction", "新建方向"),
+                    tr("New Direction", "新建方向"),
                     'd',
                     ActionCommand::NewDirection,
                 ));
                 if context.direction.is_some() {
                     actions.push(Action::new(
                         "new-subdirection",
-                        tr("Add subdirection", "添加子方向"),
+                        tr("Add Executor", "添加执行者"),
                         'u',
                         ActionCommand::NewSubdirection,
                     ));
@@ -3186,65 +3186,26 @@ fn execute_action(
                 &format!("exec ssh-connect connect {}", shell_quote(host)),
             ])?;
         }
-        ActionCommand::NewDirection => {
-            let executable = std::env::current_exe()?;
-            let command = format!(
-                "sh -c 'printf \"Direction name: \"; IFS= read -r name && exec \"$1\" direction create --name \"$name\"' _ {}",
-                shell_quote(&executable.to_string_lossy())
-            );
-            tmux(&[
-                "display-popup",
-                "-E",
-                "-c",
-                client,
-                "-w",
-                "65%",
-                "-h",
-                "30%",
-                &command,
-            ])?;
-        }
-        ActionCommand::NewSubdirection => {
-            let direction = context
-                .direction
-                .as_deref()
-                .ok_or("choose a managed direction")?;
-            let executable = std::env::current_exe()?;
-            let executable = executable
-                .to_str()
-                .ok_or("invalid Workbench executable path")?;
-            let server = crate::server::ServerIdentity::discover()?;
-            let socket = server
-                .socket_path
-                .to_str()
-                .ok_or("invalid tmux socket path")?;
-            let environment = format!("TMUX_AGENT_WORKBENCH_TMUX_SOCKET={socket}");
-            tmux(&[
-                "display-popup",
-                "-EE",
-                "-c",
-                client,
-                "-e",
-                &environment,
-                "-T",
-                tr("Add subdirection", "添加子方向"),
-                "-w",
-                "65%",
-                "-h",
-                "30%",
-                "/bin/sh",
-                "-c",
-                ADD_SUBDIRECTION_PROMPT,
-                "workbench-add-subdirection",
-                executable,
-                &context.session,
-                direction,
-                tr("Subdirection name ", "子方向名称 "),
-                tr(
-                    "Initial task (optional, Enter to skip) ",
-                    "初始目标（可选，回车跳过） ",
-                ),
-            ])?;
+        ActionCommand::NewDirection | ActionCommand::NewSubdirection => {
+            let executor = if matches!(action.command, ActionCommand::NewSubdirection) {
+                Some((
+                    context.session.clone(),
+                    context
+                        .direction
+                        .clone()
+                        .ok_or("choose a managed direction")?,
+                ))
+            } else {
+                None
+            };
+            DirectionPrompt {
+                pane: context.pane.clone(),
+                client: client.into(),
+                language: crate::ui_language::name().into(),
+                executor,
+                name: None,
+            }
+            .show()?;
         }
         ActionCommand::Launch(settings) => {
             let options = settings.options(options);
@@ -3283,16 +3244,93 @@ fn message(client: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
-const ADD_SUBDIRECTION_PROMPT: &str = r#"printf '%s' "$4"
-IFS= read -r name || exit 0
-printf '%s' "$5"
-IFS= read -r task || exit 0
-set -- "$1" direction add-subdirection "--session=$2" "--direction=$3" "--name=$name"
-if [ -n "$task" ]; then
-    set -- "$@" "--message=$task"
-fi
-exec "$@"
-"#;
+#[derive(Deserialize, Serialize)]
+struct DirectionPrompt {
+    pane: String,
+    client: String,
+    language: String,
+    executor: Option<(String, String)>,
+    name: Option<String>,
+}
+
+impl DirectionPrompt {
+    fn show(&self) -> Result<()> {
+        let label = match (&self.executor, &self.name) {
+            (None, _) => tr("Direction name:", "方向名称："),
+            (Some(_), None) => tr("Executor name:", "执行者名称："),
+            (Some(_), Some(_)) => tr("Initial task (optional):", "初始目标（可选）："),
+        };
+        let buffer = uuid::Uuid::new_v4();
+        let executable = std::env::current_exe()?;
+        let server = crate::server::ServerIdentity::discover()?;
+        let job = format!(
+            "TMUX_AGENT_WORKBENCH_TMUX_SOCKET={} {} direction-prompt {buffer} {}",
+            shell_quote(
+                server
+                    .socket_path
+                    .to_str()
+                    .ok_or("invalid tmux socket path")?
+            ),
+            shell_quote(
+                executable
+                    .to_str()
+                    .ok_or("invalid Workbench executable path")?
+            ),
+            encode_callback_text(&serde_json::to_string(self)?)
+        );
+        // A parsed command list substitutes the answer into the buffer's data
+        // argument. It never reparses the answer as a command or shell syntax.
+        let command = format!(
+            "command-prompt -b -t {} -p {} {{ set-buffer -b {buffer} -- '%1'; run-shell -b {} }}",
+            shell_quote(&self.client),
+            shell_quote(label),
+            shell_quote(&job.replace('#', "##"))
+        );
+        crate::menu::source_callback(&self.pane, &command)
+    }
+}
+
+pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Result<()> {
+    let buffer = uuid::Uuid::parse_str(buffer)?.to_string();
+    let mut prompt: DirectionPrompt = serde_json::from_str(&decode_callback_text(request)?)?;
+    crate::ui_language::set_language(Some(&prompt.language));
+    let input = tmux(&["save-buffer", "-b", &buffer, "-"]);
+    let _ = tmux(&["delete-buffer", "-b", &buffer]);
+    // tmux omits the buffer when Enter submits an empty value.
+    let input = input.unwrap_or_default();
+    if prompt.name.is_none() && input.trim().is_empty() {
+        return Ok(());
+    }
+    if prompt.executor.is_some() && prompt.name.is_none() {
+        prompt.name = Some(input);
+        return prompt.show();
+    }
+    let server = crate::server::ServerIdentity::discover()?;
+    let created = match prompt.executor.as_ref() {
+        Some((session, direction)) => crate::direction::add_subdirection(
+            paths,
+            &server,
+            session,
+            direction,
+            prompt.name.as_deref().ok_or("missing executor name")?,
+            (!input.trim().is_empty()).then_some(input.as_str()),
+        ),
+        None => crate::direction::create(paths, &server, &input),
+    };
+    let pane = match created {
+        Ok(pane) => pane,
+        Err(error) => return message(&prompt.client, &error),
+    };
+    let target = tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{session_id}:#{window_index}",
+    ])?;
+    tmux(&["switch-client", "-c", &prompt.client, "-t", &target])?;
+    Ok(())
+}
 fn validate_pane(pane: &str) -> Result<()> {
     if pane
         .strip_prefix('%')
@@ -3854,14 +3892,14 @@ mod tests {
         assert!(!route.contains("untrusted"));
         let encoded = route.split(" --launch-error=").nth(1).unwrap();
         assert_eq!(
-            decode_launch_error(encoded).unwrap(),
+            decode_callback_text(encoded).unwrap(),
             "untrusted #{pane_id} ' text"
         );
-        assert!(decode_launch_error("f").is_err());
-        assert!(decode_launch_error("zz").is_err());
-        assert!(decode_launch_error("ff").is_err());
+        assert!(decode_callback_text("f").is_err());
+        assert!(decode_callback_text("zz").is_err());
+        assert!(decode_callback_text("ff").is_err());
         assert_eq!(
-            decode_launch_error(&encode_launch_error("模型不可用")),
+            decode_callback_text(&encode_callback_text("模型不可用")),
             Ok("模型不可用".into())
         );
         assert_eq!(
@@ -3957,7 +3995,7 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["New direction", "Agent", "Pane", "Window", "Session"]
+            ["New Direction", "Agent", "Pane", "Window", "Session"]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,

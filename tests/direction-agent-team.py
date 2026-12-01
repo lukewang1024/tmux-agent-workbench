@@ -246,13 +246,13 @@ def main():
                 os.write(master, b'\x1b[<0;2;30m')
                 prompt('新建方向')
                 if managed:
-                    prompt('添加子方向')
+                    prompt('添加执行者')
                 else:
                     prompt('会话')
-                    assert '添加子方向'.encode() not in screen
+                    assert '添加执行者'.encode() not in screen
                 if task is None:
                     os.write(master, b'd')
-                    prompt('Direction name')
+                    prompt('方向名称')
                     os.write(master, (name + '\r').encode())
 
                     def new_direction():
@@ -263,7 +263,7 @@ def main():
                     return wait(new_direction, 'ordinary status + did not create a direction')
 
                 os.write(master, b'u')
-                prompt('子方向名称')
+                prompt('执行者名称')
                 os.write(master, (name + '\r').encode())
                 prompt('初始目标')
                 os.write(master, (task + '\r').encode())
@@ -366,16 +366,15 @@ def main():
                 wait(lambda: any(member['pane'] == product
                                  for batch in roster_updates(root_thread) for member in batch),
                      'direction owner did not receive the existing roster update')
-                menu_name = '菜单 O\'Reilly "目标"'
-                menu_task = '检查 \'$HOME\'、"中文" 和 \\路径'
+                menu_name = '菜单 O\'Reilly "目标" %2'
+                menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
                 assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
                             '@workbench_direction_subdirection_owner') == primary['direction']
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
-                no_task = success(human('add-subdirection', '--session', 'integration',
-                                        '--direction', primary['direction'], '--name', 'No initial task'))['pane']
+                no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
                 assert 'Wait for user guidance' in ready(no_task)['argv'][1]
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
