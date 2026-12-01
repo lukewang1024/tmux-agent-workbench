@@ -254,5 +254,17 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await bottom.click();
     await bottom.waitFor({ state: 'hidden' });
     assert.ok(Math.abs(await position() - end) < 2);
+
+    const distanceToTop = (id) => scroller.evaluate((element, id) =>
+      element.querySelector('[data-history-id="' + id + '"]').getBoundingClientRect().top - element.getBoundingClientRect().top, id);
+    await scroller.evaluate((element) => {
+      const row = element.querySelector('[data-history-id="70"]').getBoundingClientRect();
+      element.scrollTop += row.top - element.getBoundingClientRect().top + row.height / 2;
+    });
+    const partiallyVisible = page.locator('[data-history-id="70"]');
+    const beforeJump = await distanceToTop(70);
+    assert.ok(beforeJump < 0 && beforeJump + (await partiallyVisible.boundingBox()).height > 0);
+    await previous.click();
+    assert.ok(Math.abs(await distanceToTop(60) - 8) < 2);
     assert.deepEqual(errors, []);
   });

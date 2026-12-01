@@ -2111,16 +2111,10 @@ function loadEarlierAtTop() {
   if (route === 'agents' && scroller.clientHeight && scroller.scrollTop < 60) loadHistory(true);
 }
 
-function previousUserMessage(target, scroller) {
+function previousUserMessage(scroller) {
+  const top = scroller.getBoundingClientRect().top + scroller.clientTop;
   const rows = [...byId('messages').querySelectorAll('.message.human')];
-  const anchor = target.messageAnchor;
-  if (anchor && Math.abs(scroller.scrollTop - anchor.scrollTop) < 1) {
-    const index = rows.indexOf(anchor.row);
-    if (index >= 0) return rows[index - 1];
-  }
-  target.messageAnchor = null;
-  const top = scroller.getBoundingClientRect().top + 8;
-  return rows.findLast((row) => row.getBoundingClientRect().top < top - 1);
+  return rows.findLast((row) => row.getBoundingClientRect().bottom <= top);
 }
 
 function paintMessageNavigation() {
@@ -2131,7 +2125,7 @@ function paintMessageNavigation() {
     && target.key === conversationKey() && !target.selected && scroller.clientHeight;
   byId('chat-to-bottom').hidden = !available;
   previous.hidden = !available || (!target.before && (scroller.scrollHeight <= scroller.clientHeight
-    || (!target.jumping && !previousUserMessage(target, scroller))));
+    || (!target.jumping && !previousUserMessage(scroller))));
   previous.disabled = Boolean(target?.jumping);
 }
 
@@ -2143,16 +2137,15 @@ async function jumpToPreviousMessage() {
   target.jumping = true;
   paintMessageNavigation();
   try {
-    let row = previousUserMessage(target, scroller);
+    let row = previousUserMessage(scroller);
     while (!row && target.before) {
       if (!await loadHistory(true) || target !== transcript || target.selected
           || route !== 'agents' || !scroller.clientHeight) return;
-      row = previousUserMessage(target, scroller);
+      row = previousUserMessage(scroller);
     }
     if (row) {
-      scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 8;
+      scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop - 8;
       chatScroll.positionChanged();
-      target.messageAnchor = { row, scrollTop: scroller.scrollTop };
       if (document.documentElement.dataset.motion !== 'reduce') {
         row.animate([{ backgroundColor: 'var(--active)' }, { backgroundColor: 'transparent' }], 700);
       }
@@ -2843,9 +2836,6 @@ function renderHistory(target, added, older) {
   if (older || anchor) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
     else scroller.scrollTop = top + scroller.scrollHeight - height;
-    if (target.messageAnchor && Math.abs(top - target.messageAnchor.scrollTop) < 1) {
-      target.messageAnchor.scrollTop = scroller.scrollTop;
-    }
   }
   if (deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
 }
@@ -3453,7 +3443,6 @@ byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close(
 kanbanTaskDialog.addEventListener('close', () => { if (!kanbanTaskDialog.open) setKanbanTaskLocation(null); });
 byId('previous-message').addEventListener('click', jumpToPreviousMessage);
 byId('chat-to-bottom').addEventListener('click', ({ currentTarget }) => {
-  if (transcript) transcript.messageAnchor = null;
   if (document.activeElement === currentTarget) byId('history').focus({ preventScroll: true });
   chatScroll.follow();
   paintMessageNavigation();
