@@ -105,6 +105,9 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     const toolbar = menu.locator('.navigation-tools');
     assert.equal(await toolbar.locator('button').count(), 1);
     assert.equal(await toolbar.evaluate((element) => getComputedStyle(element).flexDirection), 'row-reverse');
+    assert.deepEqual(await toolbar.evaluate((element) => [
+      getComputedStyle(element).borderTopWidth, element.getBoundingClientRect().height,
+    ]), ['0px', 36]);
     await menu.locator('.sheet-row').nth(1).tap();
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
@@ -180,7 +183,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
     page.setDefaultTimeout(6500);
     const thread = '01944000-1111-7777-aaaa-555555555555';
-    const agent = { id: 'agent-fixture', title: 'Activity fixture', kind: 'codex', state: 'idle', chat: true, thread,
+    const agent = { id: 'agent-fixture', title: 'Office研发', kind: 'codex', state: 'working', chat: true, thread,
       confirmationThread: thread, pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
     const person = { title: 'Owner', thread };
     const confirmation = { id: 'fixture-confirmation', title: 'Check delivery', message: 'Can we proceed?', participants: [person] };
@@ -188,6 +191,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     let confirmations = [confirmation];
     let history = [user(40, 'Second input')];
     let resolvedReads = 0;
+    let delayNextRead;
     const errors = [];
     page.on('pageerror', (error) => errors.push(error));
     await page.addInitScript(({ thread }) => {
@@ -200,14 +204,20 @@ test('chat activity shows both lists and refresh inserts late history in recorde
       const url = new URL(route.request().url());
       if (url.pathname === '/api/session') return route.continue();
       if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
-        { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatQueue: true,
+        { id: 'local', name: 'MacBook-Pro', state: 'online', snapshotAvailable: true, chatQueue: true,
           agents: [{ ...agent, confirmationCount: confirmations.length }] },
       ] } });
+      if (url.pathname === '/api/chat-settings') {
+        return route.fulfill({ json: { model: 'fixture-model', permission: { mode: 'yolo' } } });
+      }
       if (url.pathname === '/api/history') return route.fulfill({ json: { messages: history, before: null } });
       if (url.pathname === '/api/chat-queue') return route.fulfill({ json: { thread, items: [{ text: 'Queued separately' }] } });
       if (url.pathname === '/api/confirmations') {
         if (route.request().method() === 'GET') {
           if (url.searchParams.get('resolved') === '1') resolvedReads++;
+          const delay = delayNextRead;
+          delayNextRead = undefined;
+          if (delay) await delay;
           return route.fulfill({ json: { items: confirmations, next: null } });
         }
         const payload = route.request().postDataJSON();
@@ -220,26 +230,65 @@ test('chat activity shows both lists and refresh inserts late history in recorde
       return route.fulfill({ json: {} });
     });
     await page.goto(origin);
-    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const agentTitle = page.locator('#groups .record-copy b').getByText(agent.title, { exact: true });
+    await agentTitle.click();
     await page.locator('#messages').getByText('Second input').waitFor();
+    const tooltip = page.locator('#workbench-tooltip:popover-open');
+    const activityTrigger = page.locator('#chat-activity');
+    await page.locator('#chat-permission-label').getByText('YOLO', { exact: true }).waitFor();
+    for (const label of [page.locator('.group-name').getByText('MacBook-Pro', { exact: true }),
+      agentTitle, page.locator('#chat-status'), page.locator('#chat-permission')]) {
+      await label.hover();
+      await page.waitForTimeout(180);
+      assert.equal(await tooltip.count(), 0, await label.innerText());
+    }
+    await agentTitle.evaluate((element) => { element.style.maxInlineSize = '20px'; });
+    await agentTitle.hover();
+    await tooltip.getByText(agent.title, { exact: true }).waitFor();
+    await agentTitle.evaluate((element) => { element.style.removeProperty('max-inline-size'); });
+    await activityTrigger.hover();
+    await tooltip.getByText(/^Conversation activity/).waitFor();
     assert.equal(await page.locator('#outgoing-messages').isVisible(), false);
     history = [user(20, 'Authoritative text that includes Old local preview'), ...history, { id: 50, role: 'assistant', text: 'Response' }];
     await page.locator('[data-history-id="50"]').waitFor();
     assert.deepEqual(await page.locator('#messages > [data-history-id]').evaluateAll((rows) => rows.map((el) => el.dataset.historyId)),
       ['20', '40', '50']);
 
-    await page.locator('#chat-activity').click();
+    await activityTrigger.click();
     const activity = page.locator('.chat-activity-panel');
     const pending = activity.locator('.confirmation-board');
     const queue = activity.locator('.chat-queue-panel');
-    await pending.getByText(confirmation.title).click();
+    const isConfirmationRead = (request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/confirmations';
+    async function reopenWhileRefreshing(cached) {
+      await page.keyboard.press('Escape');
+      await activity.waitFor({ state: 'hidden' });
+      const started = page.waitForRequest(isConfirmationRead);
+      const refreshed = page.waitForResponse((response) => isConfirmationRead(response.request()));
+      let resume;
+      delayNextRead = new Promise((resolve) => { resume = resolve; });
+      try {
+        await activityTrigger.click();
+        await started;
+        assert.equal(await cached.isVisible(), true);
+        assert.equal(await pending.getByText('Loading confirmations…').isVisible(), false);
+      } finally { resume(); }
+      await refreshed;
+    }
+    const card = pending.getByText(confirmation.title);
+    await card.waitFor();
+    await reopenWhileRefreshing(card);
+    await card.click();
     await queue.getByText('Queued separately').waitFor();
     assert.equal(await activity.locator('.chat-activity-heading').count(), 2);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
     await pending.getByRole('button', { name: 'Submit answer' }).click();
+    const refreshed = page.waitForResponse((response) => isConfirmationRead(response.request()) && !confirmations.length);
     await pending.getByRole('button', { name: 'Retry delivery' }).click();
-    await pending.getByText('Nothing needs confirmation.').waitFor();
+    const empty = pending.getByText('Nothing needs confirmation.');
+    await empty.waitFor();
+    await refreshed;
+    await reopenWhileRefreshing(empty);
     assert.equal(await queue.getByText('Queued separately').isVisible(), true);
     assert.equal(resolvedReads, 0);
     await page.keyboard.press('Escape');

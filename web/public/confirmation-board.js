@@ -78,8 +78,8 @@ export function confirmationBoard({ t, read, update, openAgent }) {
 
   function paint() {
     if (!current?.length) {
-      const key = current ? 'confirmationNoPending' : 'confirmationLoading';
-      list.replaceChildren(make('p', 'sheet-note', t(key)));
+      if (!current && !alert.hidden) list.replaceChildren();
+      else list.replaceChildren(make('p', 'sheet-note', t(current ? 'confirmationNoPending' : 'confirmationLoading')));
       return;
     }
     const view = current.map(itemRow);
@@ -118,11 +118,12 @@ export function confirmationBoard({ t, read, update, openAgent }) {
       const unchanged = next === page.next && JSON.stringify(current) === JSON.stringify(items);
       current = items;
       next = page.next;
+      report();
       if (!unchanged) paint();
     } catch (error) {
       if (revision === version && panel.isConnected) {
-        if (!current) { current = []; paint(); }
         report(error);
+        if (!current) paint();
       }
     } finally {
       if (revision === version) reading = false;
@@ -150,10 +151,8 @@ export function confirmationBoard({ t, read, update, openAgent }) {
       report(error);
     } finally {
       busy = false;
-      if (panel.isConnected) {
-        paint();
-        load();
-      }
+      paint();
+      if (panel.isConnected) load();
     }
   }
 

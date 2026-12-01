@@ -1,14 +1,33 @@
-const selector = 'button, [role="button"], [data-tooltip]';
+const selector = 'button, [role="button"], [data-tooltip], [data-tooltip-overflow]';
 const hoverDelay = 120;
 const gap = 6;
 const inset = 8;
 
+function cleanLabel(text) { return text.trim().replace(/\s+/g, ' '); }
+
+function clippedLabels(owner) {
+  const selector = owner.dataset.tooltipOverflow;
+  if (selector === undefined) return [];
+  const labels = selector ? [...owner.querySelectorAll(selector)] : [owner];
+  return labels.filter((label) => label.clientWidth > 0 && label.scrollWidth > label.clientWidth)
+    .map((label) => cleanLabel(label.innerText || ''))
+    .filter(Boolean);
+}
+
 function tooltipLabel(owner) {
+  const text = owner.innerText || '';
+  const visible = new Set([cleanLabel(text), ...text.split('\n').map(cleanLabel)]);
+  const clipped = clippedLabels(owner);
+  const explicit = owner.dataset.tooltip;
+  if (explicit !== undefined) {
+    const details = explicit.split('\n').map(cleanLabel).filter((part) => part && !visible.has(part));
+    return [...new Set([...clipped, ...details])].join('\n');
+  }
+  if (clipped.length) return [...new Set(clipped)].join('\n');
+  if (cleanLabel(text)) return '';
   const name = owner.getAttribute('aria-label');
   const references = owner.getAttribute('aria-labelledby')?.trim().split(/\s+/) || [];
-  const labelled = references.map((id) => document.getElementById(id)?.textContent.trim()).filter(Boolean).join(' ');
-  return (owner.dataset.tooltip || name || labelled || owner.querySelector('.choice, .row-copy b, .record-copy b')?.textContent
-    || owner.innerText || '').trim();
+  return name || references.map((id) => document.getElementById(id)?.textContent.trim()).filter(Boolean).join(' ');
 }
 
 export function mountTooltips() {

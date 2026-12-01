@@ -72,11 +72,11 @@
   </svg>
   <main class="app" id="app" data-route="login">
     <header class="toolbar home-bar" id="home-bar" hidden>
-      <button class="module-trigger" id="modules" type="button" aria-haspopup="dialog" aria-label="{{mainNavigation}}">
+      <button class="module-trigger" id="modules" type="button" aria-haspopup="dialog" aria-label="{{mainNavigation}}" data-tooltip-overflow="b">
         <span class="brand-mark" aria-hidden="true"></span><b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
-        <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog">
+        <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
           <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
           <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
         </button>
@@ -116,7 +116,7 @@
             <button id="back" type="button" aria-label="{{backToAgents}}"></button>
             <span class="detail-provider" id="detail-provider" role="img" hidden></span>
             <div class="detail-heading">
-              <h2 id="detail-name" tabindex="-1"></h2>
+              <h2 id="detail-name" tabindex="-1" data-tooltip-overflow></h2>
               <div class="detail-context-row">
                 <p id="detail-context"></p>
                 <button id="detail-direction" class="direction-switch" type="button" aria-haspopup="dialog" aria-controls="overlay" hidden>
@@ -189,11 +189,11 @@
                         aria-keyshortcuts="Shift+Enter" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-lightning"></use></svg>
                     </button>
-                    <button type="button" class="picker-button composer-settings" id="chat-settings" aria-haspopup="dialog" aria-label="{{modelAndThinking}}" hidden>
+                    <button type="button" class="picker-button composer-settings" id="chat-settings" aria-haspopup="dialog" aria-label="{{modelAndThinking}}" data-tooltip-overflow=".picker-value" hidden>
                       <span class="picker-value" id="chat-settings-label">{{loadingModelStatus}}</span>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
                     </button>
-                    <button type="button" class="picker-button composer-permission" id="chat-permission" aria-haspopup="dialog" aria-label="{{permission}}" hidden>
+                    <button type="button" class="picker-button composer-permission" id="chat-permission" aria-haspopup="dialog" aria-label="{{permission}}" data-tooltip-overflow=".picker-value" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-shield"></use></svg>
                       <span class="picker-value" id="chat-permission-label">{{permission}}</span>
                     </button>
@@ -268,7 +268,7 @@
             </button>
             <div class="link-tab-slot">
               <div class="link-tabs" id="link-tabs" role="tablist" aria-label="{{linkTabs}}"></div>
-              <button class="picker-button link-tab-trigger" id="link-tab-trigger" type="button" popovertarget="link-tab-picker" aria-controls="link-tab-picker" aria-expanded="false">
+              <button class="picker-button link-tab-trigger" id="link-tab-trigger" type="button" popovertarget="link-tab-picker" aria-controls="link-tab-picker" aria-expanded="false" data-tooltip-overflow=".picker-value">
                 <span class="picker-value"></span>
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>

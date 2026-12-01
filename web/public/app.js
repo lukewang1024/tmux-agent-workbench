@@ -151,6 +151,7 @@ const expandedPinnedSessions = new Set();
 const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage);
 const chatActivityTrigger = byId('chat-activity');
+const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
 const chatQueue = mountChatQueue({
@@ -879,7 +880,6 @@ function closeChoice(title, machine, payload, allowed, exited = false) {
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
-  if (!allowed) row.dataset.tooltip = t(exited ? 'agentExited' : 'closeIdleOnly');
   return row;
 }
 
@@ -1147,7 +1147,7 @@ function paintCollection() {
         count: (route === 'agents' ? machine.agents : machine.sessions)?.length || 0,
       }) : nodeStates[machine.state];
     const name = make('span', 'group-name', machine.name);
-    name.dataset.tooltip = machine.name;
+    name.dataset.tooltipOverflow = '';
     heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', count));
     if (machine.sidebar) {
       const prioritized = machine.sidebar.sort === 'prioritized';
@@ -1569,7 +1569,8 @@ function paintComposer() {
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
-  display.dataset.tooltip = ready || blocked ? '' : t('agentInputUnavailable');
+  if (ready || blocked) delete display.dataset.tooltip;
+  else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
   stop.hidden = (!working && !pendingStop) || !active.chat || active.pane.inMode;
   stop.disabled = pendingStop || submitting || disconnected;
@@ -2379,7 +2380,15 @@ function chatActivitySection(panel, label, icon, content) {
 function showChatActivity() {
   const { confirmations, queue, target, key } = chatActivityContext();
   if (!target || disconnected) return;
-  const board = confirmations ? createConfirmationBoard(target) : null;
+  let board;
+  if (confirmations) {
+    const confirmationKey = JSON.stringify([target, active.confirmationThread]);
+    board = confirmationBoards.get(confirmationKey);
+    if (!board) {
+      board = createConfirmationBoard(target);
+      confirmationBoards.set(confirmationKey, board);
+    }
+  }
   const panel = make('div', 'chat-activity-panel');
   const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
   const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
@@ -2909,6 +2918,7 @@ async function send(text = chatInput.value, retry = null) {
 
 function choice(label, detail, action) {
   const row = button('', 'sheet-row', action);
+  row.dataset.tooltipOverflow = '.choice, small';
   row.append(make('span', 'choice', label), make('small', '', detail));
   return row;
 }
@@ -2921,6 +2931,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-controls', 'picker-dialog');
   trigger.setAttribute('aria-label', selected ? label + ' · ' + selected.label : label);
+  trigger.dataset.tooltipOverflow = '.picker-value';
   if (trigger.textContent !== (selected?.label || label)) {
     trigger.replaceChildren(make('span', 'picker-value', selected?.label || label), glyph('down'));
   }
@@ -3297,6 +3308,7 @@ function signedOut() {
   agentDrag = highlightedDirection = undefined;
   submitting = composingPrompt = nativeComposerLineBreak = false;
   settingsEditor = openChatActivity = null;
+  confirmationBoards.clear();
   workspaceChanges.clear();
   machines = [];
   workspaceSearch.reset();

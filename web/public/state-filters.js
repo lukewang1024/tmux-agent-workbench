@@ -51,7 +51,7 @@ export function mountStateFilters(root, { states, names, onToggle }) {
       const dot = make('span', 'state-dot');
       const count = make('b', 'filter-count');
       toggle.dataset.filter = state;
-      toggle.dataset.tooltip = name;
+      if (!inMenu) toggle.dataset.tooltip = name;
       dot.setAttribute('aria-hidden', 'true');
       toggle.append(dot);
       if (inMenu) toggle.append(make('span', 'filter-name', name));

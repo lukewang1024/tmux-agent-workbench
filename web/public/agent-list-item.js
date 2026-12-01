@@ -48,6 +48,7 @@ export function agentListItem(item, options) {
   container.style.setProperty('--state-color', color);
 
   const row = button('', 'agent-row', open);
+  row.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
   row.dataset.record = key;
   row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
   if (current) row.setAttribute('aria-current', 'true');
