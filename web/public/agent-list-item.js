@@ -11,9 +11,8 @@ function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
       : t('directionExpertSubtitle');
   }
   const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
-  if (pinnedSection && directionMember && item.session) return item.session;
-  const role = item.pane?.directionSubowner ? t('directionSubowner')
-    : item.worker?.direction ? t('subagent') : item.worker?.title || kindName;
+  const role = directionMember ? t('kanbanExecutor') : item.worker?.title || kindName;
+  if (pinnedSection && directionMember && item.session) return [role, item.session].join(' · ');
   return [role, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
 }
 

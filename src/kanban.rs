@@ -252,6 +252,16 @@ impl Task {
         });
     }
 
+    fn latest_update(&self) -> Option<&Event> {
+        self.history.iter().rev().find(|entry| {
+            entry.kind == "updated"
+                && entry
+                    .note
+                    .as_ref()
+                    .is_some_and(|note| !note.trim().is_empty())
+        })
+    }
+
     fn notify(&mut self, to: Destination) {
         self.delivery = Some(Delivery {
             to,
@@ -398,6 +408,15 @@ pub fn read_operator(
     run_as(paths, command, Actor::observer(), None)
 }
 
+fn card_preview(text: &str) -> String {
+    const MAX_CHARACTERS: usize = 400;
+    let text = text.trim();
+    let Some((end, _)) = text.char_indices().nth(MAX_CHARACTERS) else {
+        return text.to_owned();
+    };
+    format!("{}…", text[..end].trim_end())
+}
+
 fn run_as(
     paths: &Paths,
     command: Command,
@@ -439,10 +458,21 @@ fn run_as(
             let more = tasks.len() > usize::from(limit);
             tasks.truncate(usize::from(limit));
             let next = more.then(|| tasks.last().expect("page is not empty").id);
-            let tasks: Vec<_> = tasks.into_iter().map(|task| json!({
-                "id": task.id, "revision": task.revision, "title": task.title, "state": task.state, "owner": task.owner,
-                "executor": task.executor, "delivery": task.delivery, "retrospective": reviewed.get(&task.id),
-            })).collect();
+            let tasks: Vec<_> = tasks
+                .into_iter()
+                .map(|task| {
+                    let update = task.latest_update().and_then(|entry| {
+                        let note = entry.note.as_deref()?;
+                        Some(json!({ "at": entry.at, "state": entry.state, "text": card_preview(note) }))
+                    });
+                    json!({
+                        "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
+                        "owner": task.owner, "executor": task.executor, "delivery": task.delivery,
+                        "retrospective": reviewed.get(&task.id), "latestUpdate": update,
+                        "preview": update.is_none().then(|| card_preview(&task.description)),
+                    })
+                })
+                .collect();
             Ok(json!({ "tasks": tasks, "next": next }))
         }
         Command::Show { id } => {

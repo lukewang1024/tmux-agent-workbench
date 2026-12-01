@@ -17,7 +17,7 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
-import { kanbanAssignee, kanbanBoard, kanbanTaskDetails } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
@@ -2241,6 +2241,13 @@ function workbenchMessageHeading({ kind, author }, row, pick) {
   return meta;
 }
 
+function setKanbanTaskLocation(id) {
+  const url = new URL(location.href);
+  if (id != null) url.searchParams.set('task', id);
+  else url.searchParams.delete('task');
+  if (url.href !== location.href) history.replaceState(history.state, '', url);
+}
+
 function showKanbanTask(task, trigger) {
   const heading = byId('kanban-task-heading');
   heading.textContent = task.title;
@@ -2263,8 +2270,9 @@ function showKanbanTask(task, trigger) {
   const body = byId('kanban-task-body');
   body.replaceChildren(panel);
   body.scrollTop = 0;
-  trigger.focus({ preventScroll: true });
+  trigger?.focus({ preventScroll: true });
   kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
+  setKanbanTaskLocation(task.id);
   open();
 }
 
@@ -2274,7 +2282,7 @@ async function openKanbanAssignee(owner, executor, trigger) {
   let agent = kanbanAssignee(machine?.agents || [], owner, executor);
   if (!agent) {
     await refresh(true);
-    if (!trigger.closest('dialog[open]')) return true;
+    if (trigger && (!trigger.isConnected || (trigger.closest('dialog') && !trigger.closest('dialog[open]')))) return true;
     machine = local();
     agent = kanbanAssignee(machine?.agents || [], owner, executor);
   }
@@ -2291,17 +2299,37 @@ async function openKanbanAssignee(owner, executor, trigger) {
   return true;
 }
 
+function openWorkbenchLink(url, trigger) {
+  if (url.origin !== location.origin || url.pathname !== '/') return false;
+  const task = url.searchParams.get('task');
+  if (/^[1-9]\d*$/.test(task || '') && Number.isSafeInteger(Number(task))) {
+    showKanbanTask({ id: task, title: t('kanbanNotice', { id: task }) }, trigger);
+    return true;
+  }
+  const direction = url.searchParams.get('direction');
+  const thread = url.searchParams.get('executor');
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (!uuid.test(direction || '') || (thread && !uuid.test(thread))) return false;
+  openKanbanAssignee({ direction }, thread ? { thread } : null, trigger)
+    .then((opened) => { if (!opened) toast(t('kanbanAssigneeUnavailable')); });
+  return true;
+}
+
 function kanbanNoticeHeading(task, pick) {
   const meta = make('div', 'message-meta');
   const label = make('span', 'report-source', t('kanbanNotice', { id: task.id }));
   if (active?.node === 'local') {
-    const open = button(task.title, 'task-notice-title report-author-link', (event) => {
+    const open = make('a', 'task-notice-title report-author-link', task.title);
+    open.href = kanbanTaskHref(task.id);
+    open.addEventListener('click', (event) => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
       if (transcript?.selected) return;
       event.stopPropagation();
       showKanbanTask(task, open);
     });
     open.setAttribute('aria-haspopup', 'dialog');
-    open.dataset.tooltip = t('kanbanOpenTask', { id: task.id });
+    open.dataset.noTooltip = '';
     label.append(open);
   } else label.append(make('strong', 'task-notice-title', task.title));
   if (pick) meta.append(pick);
@@ -2397,7 +2425,7 @@ function directionStatusList(members, machine) {
 function followChatLink(event) {
   if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const link = event.target.closest('a[href]');
-  if (link && linkPanel.openLink(link, chatTarget())) event.preventDefault();
+  if (link && (openWorkbenchLink(new URL(link.href), link) || linkPanel.openLink(link, chatTarget()))) event.preventDefault();
 }
 
 function reconcileDeliveries(key, messages) {
@@ -2986,6 +3014,11 @@ function signedOn() {
   paint();
   save('replaceState');
   refresh(true);
+  const url = new URL(location.href);
+  if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
+    for (const key of ['direction', 'executor']) url.searchParams.delete(key);
+    history.replaceState(history.state, '', url);
+  }
 }
 
 function signedOut() {
@@ -3084,6 +3117,11 @@ byId('kanban-trigger').addEventListener('click', ({ currentTarget: trigger }) =>
     })),
     openTask: showKanbanTask,
     openAssignee: openKanbanAssignee,
+    previewText(text) {
+      const content = document.createElement('template');
+      content.innerHTML = markdown.render(text);
+      return content.content.textContent.replace(/\s+/g, ' ').trim();
+    },
   });
   showSheet(t('kanban'), [board.panel], { trigger, drawer: mobile.matches });
   board.open();
@@ -3099,6 +3137,7 @@ byId('chat-menu').addEventListener('click', (event) => {
 confirmationTrigger.addEventListener('click', showConfirmations);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
+kanbanTaskDialog.addEventListener('close', () => { if (!kanbanTaskDialog.open) setKanbanTaskLocation(null); });
 byId('previous-message').addEventListener('click', () => jumpToUserMessage('previous'));
 byId('next-message').addEventListener('click', () => jumpToUserMessage('next'));
 byId('history').addEventListener('scroll', () => {

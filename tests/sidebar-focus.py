@@ -146,8 +146,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         assert 'a-target' in screen()[2] and 'm-shell' in screen()[4], screen()
         assert ('Agents' not in screen()[0] if language == 'zh' else '智能体' not in screen()[0]), screen()
         assert not any('项已隐藏' in line or ' hidden' in line for line in screen()), screen()
-        wait(lambda: any(line.strip().endswith('Priority task') for line in screen()[6:]),
-             'ordinary agent card')
+        assert not any(line.strip().endswith('Priority task') for line in screen()[6:]), screen()
         before = tmux('list-panes', '-a', '-F', '#{session_name}:#{window_id}:#{pane_pid}')
 
         # The count is a touch target for all pinned tasks, including those

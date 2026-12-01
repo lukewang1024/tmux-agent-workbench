@@ -162,7 +162,7 @@ fn agent_state_counts(snapshot: Option<&Snapshot>) -> [usize; 4] {
 enum PinnedCard {
     Agent(FocusCard),
     Session(SessionSnapshot),
-    DirectionMember(AgentSnapshot, WorkerDisplay),
+    Worker(AgentSnapshot, WorkerDisplay),
 }
 
 impl PinnedCard {
@@ -170,14 +170,14 @@ impl PinnedCard {
         match self {
             Self::Agent(card) => Action::Focus(card.window.id.clone()),
             Self::Session(session) => Action::FocusSession(session.session_id.clone()),
-            Self::DirectionMember(agent, _) => Action::FocusMember(agent.instance_id.clone()),
+            Self::Worker(agent, _) => Action::FocusMember(agent.instance_id.clone()),
         }
     }
 
     fn agent(&self) -> Option<&AgentSnapshot> {
         match self {
             Self::Agent(card) => card.agent.as_ref(),
-            Self::DirectionMember(agent, _) => Some(agent),
+            Self::Worker(agent, _) => Some(agent),
             Self::Session(..) => None,
         }
     }
@@ -186,17 +186,14 @@ impl PinnedCard {
         match (self, action) {
             (Self::Agent(card), Action::Focus(window)) => card.window.id == *window,
             (Self::Session(session), Action::FocusSession(id)) => session.session_id == *id,
-            (Self::DirectionMember(agent, _), Action::FocusMember(id)) => agent.instance_id == *id,
+            (Self::Worker(agent, _), Action::FocusMember(id)) => agent.instance_id == *id,
             _ => false,
         }
     }
 
-    fn direction(&self) -> Option<(&AgentSnapshot, &TeamSummary)> {
+    fn team(&self) -> Option<(&AgentSnapshot, &TeamSummary)> {
         let Self::Agent(card) = self else { return None };
-        Some((
-            card.agent.as_ref()?,
-            card.team.as_ref().filter(|team| team.direction())?,
-        ))
+        Some((card.agent.as_ref()?, card.team.as_ref()?))
     }
 }
 
@@ -520,7 +517,7 @@ fn task_title(text: &str) -> Option<String> {
 fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
     if member.key.starts_with("direction:") {
         return WorkerDisplay {
-            name: crate::ui_language::text("Subagent", "子智能体").into(),
+            name: crate::ui_language::text("Executor", "执行人").into(),
             title: agent_topic(agent).into(),
             direction: true,
         };
@@ -1083,6 +1080,7 @@ fn reveal_foreground_team(
     pane: Option<&str>,
     last_worker: &mut Option<(String, String)>,
     expanded: &mut HashSet<String>,
+    expanded_pins: &mut HashSet<String>,
 ) {
     let worker = pane.and_then(|pane| {
         let member = teams.get(pane)?;
@@ -1099,6 +1097,7 @@ fn reveal_foreground_team(
     if worker != last_worker.as_ref().map(|(agent, team)| (agent, team)) {
         *last_worker = worker.map(|(agent, team)| {
             expanded.insert(team.clone());
+            expanded_pins.insert(team.clone());
             (agent.clone(), team.clone())
         });
     }
@@ -1113,13 +1112,25 @@ fn switch_sidebar_view(
     teams: &TeamIndex,
     expanded: &HashSet<String>,
     state_filter: AgentStateFilter,
+    focused: &FocusWindows,
     rows: &mut Vec<Row>,
     navigation: &mut NavigationList<Action>,
 ) -> io::Result<()> {
     *view = view.toggle();
     persist_sidebar_view(paths, *view)?;
     *rows = snapshot
-        .map(|value| view_rows(value, detailed, sort, teams, expanded, *view, state_filter))
+        .map(|value| {
+            sidebar_rows(
+                value,
+                detailed,
+                sort,
+                teams,
+                expanded,
+                *view,
+                state_filter,
+                focused,
+            )
+        })
         .unwrap_or_default();
     *navigation = sidebar_navigation(rows);
     Ok(())
@@ -1256,13 +1267,14 @@ fn event_loop(
             foreground_pane.as_deref(),
             &mut last_worker,
             &mut expanded,
+            &mut expanded_pins,
         );
     }
     let mut state_filter = AgentStateFilter::default();
     let mut rows = snapshot
         .as_ref()
         .map(|snapshot| {
-            view_rows(
+            sidebar_rows(
                 snapshot,
                 detailed,
                 agent_sort,
@@ -1270,6 +1282,7 @@ fn event_loop(
                 &expanded,
                 view,
                 state_filter,
+                &focused,
             )
         })
         .unwrap_or_default();
@@ -1333,8 +1346,9 @@ fn event_loop(
                         foreground_pane.as_deref(),
                         &mut last_worker,
                         &mut expanded,
+                        &mut expanded_pins,
                     );
-                    rows = view_rows(
+                    rows = sidebar_rows(
                         &fetched,
                         detailed,
                         agent_sort,
@@ -1342,6 +1356,7 @@ fn event_loop(
                         &expanded,
                         view,
                         state_filter,
+                        &focused,
                     );
                     if view_changed {
                         navigation = sidebar_navigation(&rows);
@@ -1418,7 +1433,7 @@ fn event_loop(
         }
         let shown_focus = visible_focus_cards(content_height, notice, focus_cards.len());
         if dirty {
-            pinned_entries = pinned_sidebar_entries(&focus_cards[..shown_focus], state_filter);
+            pinned_entries = pinned_sidebar_entries(&focus_cards, shown_focus, state_filter);
             let leading: Vec<_> = pinned_entries
                 .iter()
                 .map(|card| (Rect::new(0, 0, 1, 1), card.action()))
@@ -1642,7 +1657,7 @@ fn event_loop(
                             }
                             Some(Action::FocusMember(id)) => pinned_entries
                                 .iter()
-                                .find(|card| matches!(card, PinnedCard::DirectionMember(agent, _) if agent.instance_id == *id))
+                                .find(|card| matches!(card, PinnedCard::Worker(agent, _) if agent.instance_id == *id))
                                 .and_then(PinnedCard::agent)
                                 .map(|agent| {
                                     let window = &agent.target.window_id;
@@ -1683,6 +1698,7 @@ fn event_loop(
                             &teams,
                             &expanded,
                             state_filter,
+                            &focused,
                             &mut rows,
                             &mut navigation,
                         )?;
@@ -1708,7 +1724,7 @@ fn event_loop(
                             .and_then(|action| {
                                 pinned_entries.iter().find(|card| card.matches(action))
                             })
-                            .and_then(PinnedCard::direction)
+                            .and_then(PinnedCard::team)
                             .map(|(_, team)| team)
                             .filter(|team| team.workers > 0);
                         if let Some(team) = pin_team {
@@ -1727,7 +1743,7 @@ fn event_loop(
                                 };
                             set_team_expanded(&mut expanded, &team_key, open);
                             if let Some(snapshot) = &snapshot {
-                                rows = view_rows(
+                                rows = sidebar_rows(
                                     snapshot,
                                     detailed,
                                     agent_sort,
@@ -1735,6 +1751,7 @@ fn event_loop(
                                     &expanded,
                                     view,
                                     state_filter,
+                                    &focused,
                                 );
                                 navigation.replace_rows(rows.iter().map(selection_key).collect());
                             }
@@ -1824,7 +1841,7 @@ fn event_loop(
                     KeyCode::Char('d') => {
                         detailed = !detailed;
                         if let Some(snapshot) = &snapshot {
-                            rows = view_rows(
+                            rows = sidebar_rows(
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -1832,6 +1849,7 @@ fn event_loop(
                                 &expanded,
                                 view,
                                 state_filter,
+                                &focused,
                             );
                             navigation.replace_rows(rows.iter().map(selection_key).collect());
                         }
@@ -1955,6 +1973,7 @@ fn event_loop(
                             &teams,
                             &expanded,
                             state_filter,
+                            &focused,
                             &mut rows,
                             &mut navigation,
                         )?;
@@ -1986,7 +2005,7 @@ fn event_loop(
                         };
                         state_filter.toggle(state);
                         if let Some(snapshot) = &snapshot {
-                            rows = view_rows(
+                            rows = sidebar_rows(
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -1994,6 +2013,7 @@ fn event_loop(
                                 &expanded,
                                 view,
                                 state_filter,
+                                &focused,
                             );
                             navigation = sidebar_navigation(&rows);
                             if let Some(index) = selected.as_ref().and_then(|selected| {
@@ -2013,7 +2033,7 @@ fn event_loop(
                         pending_sort = Some((agent_sort, Instant::now()));
                         let _ = refresh_tx.try_send(true);
                         if let Some(snapshot) = &snapshot {
-                            rows = view_rows(
+                            rows = sidebar_rows(
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -2021,6 +2041,7 @@ fn event_loop(
                                 &expanded,
                                 view,
                                 state_filter,
+                                &focused,
                             );
                             navigation = sidebar_navigation(&rows);
                         }
@@ -2037,7 +2058,7 @@ fn event_loop(
                         {
                             if mouse.kind == MouseEventKind::Up(MouseButton::Left)
                                 && usize::from(mouse.row) == 1 + 2 * index
-                                && let Some((agent, team)) = card.direction()
+                                && let Some((agent, team)) = card.team()
                                 && team_arrow_hit(agent, team, mouse.column, size.width)
                             {
                                 set_team_expanded(&mut expanded_pins, &team.key, !team.expanded);
@@ -2067,7 +2088,7 @@ fn event_loop(
                         {
                             set_team_expanded(&mut expanded, &summary.key, !summary.expanded);
                             if let Some(snapshot) = &snapshot {
-                                rows = view_rows(
+                                rows = sidebar_rows(
                                     snapshot,
                                     detailed,
                                     agent_sort,
@@ -2075,6 +2096,7 @@ fn event_loop(
                                     &expanded,
                                     view,
                                     state_filter,
+                                    &focused,
                                 );
                                 navigation.replace_rows(rows.iter().map(selection_key).collect());
                             }
@@ -2720,6 +2742,74 @@ fn view_rows(
     }
 }
 
+fn sidebar_rows(
+    snapshot: &Snapshot,
+    detailed: bool,
+    sort: AgentSort,
+    teams: &TeamIndex,
+    expanded: &HashSet<String>,
+    view: SidebarView,
+    state_filter: AgentStateFilter,
+    focused: &FocusWindows,
+) -> Vec<Row> {
+    let rows = view_rows(
+        snapshot,
+        detailed,
+        sort,
+        teams,
+        expanded,
+        view,
+        state_filter,
+    );
+    if view != SidebarView::Agents || focused.is_empty() {
+        return rows;
+    }
+    let pins = build_pinned_cards(
+        view,
+        detailed,
+        sort,
+        teams,
+        expanded,
+        focused,
+        &FocusSessions::default(),
+        Some(snapshot),
+    );
+    let pinned: HashSet<_> = pins
+        .iter()
+        .filter_map(PinnedCard::agent)
+        .map(|agent| &agent.instance_id)
+        .collect();
+    let mut result = Vec::new();
+    let mut heading = None;
+    let mut hide_team_workers = false;
+    let mut hidden = false;
+    for row in rows {
+        match &row {
+            Row::AgentGroup(_) => {
+                heading = Some(row);
+                continue;
+            }
+            Row::Team(agent, _) => {
+                hidden = pinned.contains(&agent.instance_id);
+                hide_team_workers = hidden;
+            }
+            Row::Agent(agent) => {
+                hidden = pinned.contains(&agent.instance_id);
+                hide_team_workers = false;
+            }
+            Row::TeamWorker(agent, _) => {
+                hidden = hide_team_workers || pinned.contains(&agent.instance_id)
+            }
+            _ => {}
+        }
+        if !hidden {
+            result.extend(heading.take());
+            result.push(row);
+        }
+    }
+    result
+}
+
 fn build_pinned_cards(
     view: SidebarView,
     detailed: bool,
@@ -2803,12 +2893,10 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
                 &b.window.id,
             ))
     });
-    let mut direction = None;
+    let mut team_card = None;
     for row in rows {
         if let Row::TeamWorker(agent, worker) = row {
-            if worker.direction
-                && let Some(index) = direction
-            {
+            if let Some(index) = team_card {
                 let card: &mut FocusCard = &mut cards[index];
                 card.workers.push((agent.clone(), worker.clone()));
             }
@@ -2819,7 +2907,7 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
             Row::Agent(agent) => (agent, None),
             _ => continue,
         };
-        direction = None;
+        team_card = None;
         if agent.exited {
             continue;
         }
@@ -2832,23 +2920,31 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
                 card.agent = Some(agent.clone());
                 card.team = team.cloned();
             }
-            if team.is_some_and(TeamSummary::direction) {
-                direction = Some(index);
+            if team.is_some() {
+                team_card = Some(index);
             }
         }
     }
     cards
 }
 
-fn pinned_sidebar_entries(cards: &[PinnedCard], filter: AgentStateFilter) -> Vec<PinnedCard> {
+fn pinned_sidebar_entries(
+    cards: &[PinnedCard],
+    shown: usize,
+    filter: AgentStateFilter,
+) -> Vec<PinnedCard> {
+    let pinned: HashSet<_> = cards
+        .iter()
+        .filter_map(PinnedCard::agent)
+        .map(|agent| &agent.instance_id)
+        .collect();
     let mut entries = Vec::new();
-    for card in cards {
+    for card in cards.iter().take(shown) {
         entries.push(card.clone());
         if let PinnedCard::Agent(card) = card {
             entries.extend(card.workers.iter().filter_map(|(agent, worker)| {
-                filter
-                    .is_visible(agent.display_state)
-                    .then(|| PinnedCard::DirectionMember(agent.clone(), worker.clone()))
+                (filter.is_visible(agent.display_state) && !pinned.contains(&agent.instance_id))
+                    .then(|| PinnedCard::Worker(agent.clone(), worker.clone()))
             }));
         }
     }
@@ -2874,11 +2970,7 @@ fn render_focus_card_with_palette(
     width: u16,
     palette: SidebarPalette,
 ) -> [Line<'static>; 2] {
-    let title = if let (Some(agent), Some(team)) = (&card.agent, &card.team)
-        && team.direction()
-    {
-        direction_title_line(agent, team, selected, width, palette).0
-    } else if let Some(agent) = &card.agent {
+    let title = if let Some(agent) = &card.agent {
         let mut agent = agent.clone();
         if card.window.fixed_rank.is_some() {
             agent.thread_name = Some(card.window.session_name.clone());
@@ -2886,7 +2978,12 @@ fn render_focus_card_with_palette(
             agent.thread_name =
                 Some(crate::ui_language::text("Personal assistant", "个人助理").into());
         }
-        render_row_with_palette(&Row::Agent(agent), selected, width, palette)
+        let row = if let Some(team) = &card.team {
+            Row::Team(agent, team.clone())
+        } else {
+            Row::Agent(agent)
+        };
+        render_row_with_palette(&row, selected, width, palette)
     } else {
         let title = if card.window.assistant {
             crate::ui_language::text("Personal assistant", "个人助理")
@@ -2946,7 +3043,7 @@ fn render_pinned_card_with_palette(
 ) -> [Line<'static>; 2] {
     match card {
         PinnedCard::Agent(card) => render_focus_card_with_palette(card, selected, width, palette),
-        PinnedCard::DirectionMember(agent, worker) => [
+        PinnedCard::Worker(agent, worker) => [
             render_row_with_palette(
                 &Row::TeamWorker(agent.clone(), worker.clone()),
                 selected,
@@ -3200,7 +3297,7 @@ fn render_row_with_branches(
             let mut text = if summary.direction() {
                 format!(
                     "   {} · {}",
-                    crate::ui_language::text("Expert", "方向专家"),
+                    crate::ui_language::text("Owner", "负责人"),
                     summary.workers
                 )
             } else if crate::ui_language::name() == "zh" {
@@ -4633,7 +4730,7 @@ fn activate_pinned(card: &PinnedCard) -> Result<bool, Box<dyn std::error::Error>
     match card {
         PinnedCard::Agent(card) => activate_focus(card),
         PinnedCard::Session(session) => activate(&[Row::Session(session.clone())], 0),
-        PinnedCard::DirectionMember(agent, worker) => {
+        PinnedCard::Worker(agent, worker) => {
             activate(&[Row::TeamWorker(agent.clone(), worker.clone())], 0)
         }
     }
@@ -4780,7 +4877,7 @@ fn show_pinned_card_menu(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match card {
         PinnedCard::Agent(card) => show_focus_menu(card, anchor),
-        PinnedCard::DirectionMember(agent, worker) => show_row_menu(
+        PinnedCard::Worker(agent, worker) => show_row_menu(
             &[Row::TeamWorker(agent.clone(), worker.clone())],
             0,
             anchor,

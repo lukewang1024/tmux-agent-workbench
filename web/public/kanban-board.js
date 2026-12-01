@@ -1,5 +1,13 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+export function kanbanTaskHref(id) {
+  return '/?' + new URLSearchParams({ task: String(id) });
+}
+
+function assigneeHref(owner, executor) {
+  return '/?' + new URLSearchParams({ direction: owner.direction, ...(executor && { executor: executor.thread }) });
+}
+
 const states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
 
 export function kanbanAssignee(agents, owner, executor) {
@@ -14,8 +22,13 @@ export function kanbanAssignee(agents, owner, executor) {
 function assignee(task, t, openAssignee, executor) {
   const label = executor ? executor.title : task.owner.name;
   let feedback;
-  const action = button(label, 'kanban-assignee report-author-link', async (event) => {
+  const action = make('a', 'kanban-assignee report-author-link');
+  action.href = assigneeHref(task.owner, executor);
+  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', label));
+  action.addEventListener('click', async (event) => {
     event.stopPropagation();
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
     if (action.getAttribute('aria-busy') === 'true') return;
     feedback?.remove();
     action.setAttribute('aria-busy', 'true');
@@ -80,7 +93,10 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
     const state = make('span', 'kanban-task-state', stateLabel(t, task.state));
     state.dataset.state = task.state;
     const header = make('div', 'kanban-task-meta');
-    header.append(make('span', 'kanban-task-id', '#' + task.id), state);
+    const permalink = make('a', 'kanban-task-id', '#' + task.id);
+    permalink.href = kanbanTaskHref(task.id);
+    permalink.setAttribute('aria-label', t('kanbanOpenTask', { id: task.id }));
+    header.append(permalink, state);
     const grid = make('div', 'kanban-task-layout');
     const main = make('div', 'kanban-task-content');
     const fields = make('dl', 'kanban-task-fields');
@@ -151,7 +167,7 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
   return { panel, open };
 }
 
-export function kanbanBoard({ t, readPage, openTask, openAssignee }) {
+export function kanbanBoard({ t, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
   const filter = make('select');
@@ -183,8 +199,14 @@ export function kanbanBoard({ t, readPage, openTask, openAssignee }) {
     const card = make('article', 'kanban-card');
     card.dataset.noTooltip = '';
     const open = () => openTask(task, trigger);
-    const trigger = button('', 'kanban-open-task', open);
+    const trigger = make('a', 'kanban-open-task');
+    trigger.href = kanbanTaskHref(task.id);
     trigger.setAttribute('aria-haspopup', 'dialog');
+    trigger.addEventListener('click', (event) => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      open();
+    });
     const heading = make('span', 'kanban-card-title');
     heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
     trigger.append(heading, glyph('next'));
@@ -192,10 +214,28 @@ export function kanbanBoard({ t, readPage, openTask, openAssignee }) {
     if (task.owner) {
       const links = make('div', 'kanban-owner');
       links.append(assignee(task, t, openAssignee));
-      if (task.executor) links.append(' / ', assignee(task, t, openAssignee, task.executor));
+      if (task.executor) links.append(assignee(task, t, openAssignee, task.executor));
       card.append(links);
     }
-    card.addEventListener('click', (event) => { if (!event.target.closest('button')) open(); });
+    const update = task.latestUpdate;
+    const text = previewText(update?.text || task.preview || '');
+    if (text || (task.delivery && !task.delivery.queuedAt)) {
+      const preview = make('div', 'kanban-card-preview');
+      if (text) {
+        if (update) {
+          const needsAction = update.state === task.state && ['blocked', 'review'].includes(task.state);
+          preview.append(make('b', 'kanban-preview-label', needsAction
+            ? t(task.state === 'blocked' ? 'kanbanBlocker' : 'kanbanNeedsReview')
+            : t('kanbanLatestUpdate')));
+        }
+        preview.append(make('p', '', text));
+      }
+      if (task.delivery && !task.delivery.queuedAt) {
+        preview.append(make('span', 'kanban-preview-label', t('kanbanNoticePending')));
+      }
+      card.append(preview);
+    }
+    card.addEventListener('click', (event) => { if (!event.target.closest('button, a')) open(); });
     return card;
   }
 
