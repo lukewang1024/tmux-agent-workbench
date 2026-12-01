@@ -1694,7 +1694,7 @@ mod focus_tests {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "{}",
+                "{args:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
@@ -1712,7 +1712,7 @@ mod focus_tests {
         for _ in 0..95 {
             run(&["new-window", "-d", "-t", "status:", "true"]);
         }
-        let windows = run(&["list-windows", "-F", "#{window_id}"]);
+        let windows = run(&["list-windows", "-t", "status", "-F", "#{window_id}"]);
         let first = windows.lines().next().unwrap();
         let last = windows.lines().last().unwrap();
         assert_eq!(windows.lines().count(), 96);
@@ -1739,8 +1739,37 @@ mod focus_tests {
         }
         run(&["new-session", "-d", "-s", "linked", "sleep 30"]);
         run(&["link-window", "-s", last, "-t", "linked:1"]);
+
+        // show-messages needs a named client even when checking the server log.
+        // Control mode gives the detached fixture a client without a real TTY.
+        struct ControlClient(std::process::Child);
+        impl Drop for ControlClient {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _client = ControlClient(
+            crate::command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(["-C", "attach-session", "-t", "status"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let client = loop {
+            let name = run(&["list-clients", "-t", "status", "-F", "#{client_name}"]);
+            if !name.is_empty() {
+                break name;
+            }
+            assert!(Instant::now() < deadline, "control client did not attach");
+            thread::sleep(Duration::from_millis(20));
+        };
         let write_count = || {
-            run(&["show-messages"])
+            run(&["show-messages", "-t", &client])
                 .lines()
                 .filter(|line| {
                     line.split_once(" command: ").is_some_and(|(_, command)| {
