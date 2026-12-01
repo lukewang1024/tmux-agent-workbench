@@ -17,6 +17,7 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanBoard } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
@@ -367,17 +368,18 @@ function promoteChats(nodes) {
 
 function focus(id) { byId(id).focus({ preventScroll: true }); }
 
-function historyView(up) {
-  return { workbench: true, route, scope, opened, selected: activeKey || null, up };
+function historyView(up, backAgent = history.state?.backAgent) {
+  return { workbench: true, route, scope, opened, selected: activeKey || null, up, backAgent };
 }
 
-function save(method, up = false) {
+function save(method, up = false, backAgent = null) {
   if (history.state?.messageSelection || history.state?.linkPreview) {
     clearMessageSelection();
     linkPanel.restore(false);
     method = 'replaceState';
   }
-  history[method](historyView(up), '');
+  history[method](historyView(up, backAgent), '');
+  paintDetailBack();
   viewRevision++;
 }
 
@@ -1057,7 +1059,11 @@ function openRecord(item, { target = route, node = scope } = {}) {
   hideAgentTerminal();
   toolDetails.close();
   const changesWorkspace = route !== target || scope !== node;
-  const goesBack = !opened || changesWorkspace;
+  const key = recordKey(item);
+  if (!changesWorkspace && opened && key === activeKey) return;
+  const backAgent = route === 'agents' && target === 'agents' && key !== activeKey
+    && active && (opened || !mobile.matches) ? active.title : null;
+  const goesBack = !opened || changesWorkspace || Boolean(backAgent);
   if (changesWorkspace) {
     closeSheet();
     history.replaceState({ ...history.state, ...historyView(Boolean(history.state?.up)) }, '');
@@ -1066,10 +1072,10 @@ function openRecord(item, { target = route, node = scope } = {}) {
   }
   launching = null;
   opened = true;
-  selection.set(route, recordKey(item));
+  selection.set(route, key);
   if (changesWorkspace) paint({ revealDirection: true });
   else paintWorkspace({ revealDirection: true });
-  save('pushState', goesBack);
+  save('pushState', goesBack, backAgent);
   if (mobile.matches) focus('detail-name');
   acknowledgeOpened(item, selectedPane.get(recordKey(item)) || item.pane?.key);
 }
@@ -2088,6 +2094,15 @@ function updateLinkHistory(visible) {
   } else if (linkPreview) history.back();
 }
 
+function paintDetailBack() {
+  const selecting = Boolean(transcript?.selected);
+  const backAgent = route === 'agents' && history.state?.backAgent;
+  byId('back').toggleAttribute('data-desktop-back', Boolean(backAgent || selecting));
+  setDetailBackLabel(selecting ? t('cancelMessageSelection')
+    : backAgent ? t('backToAgent', { agent: backAgent })
+    : t(route === 'agents' ? 'backToAgents' : 'backToSessions'));
+}
+
 function paintMessageSelection() {
   const count = transcript?.selected?.size || 0;
   const selecting = Boolean(transcript?.selected);
@@ -2105,8 +2120,7 @@ function paintMessageSelection() {
   byId('chat-menu').hidden = selecting || route !== 'agents' || !active?.pane;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || transcript?.key !== conversationKey() || !transcript.rows.size;
-  setDetailBackLabel(t(selecting ? 'cancelMessageSelection'
-    : route === 'agents' ? 'backToAgents' : 'backToSessions'));
+  paintDetailBack();
   byId('messages').classList.toggle('selecting', selecting);
   byId('copy-selection').hidden = !selecting;
   byId('copy-selection').disabled = !count;
@@ -2949,6 +2963,17 @@ async function reauthenticate() {
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
+byId('kanban-trigger').addEventListener('click', ({ currentTarget: trigger }) => {
+  const board = kanbanBoard({
+    t,
+    readPage: ({ state, before }) => api(pathWith('/api/kanban', {
+      ...(state && { state }), ...(before && { before }),
+    })),
+    readTask: (id) => api('/api/kanban/' + id),
+  });
+  showSheet(t('kanban'), [board.panel], { trigger, drawer: mobile.matches });
+  board.open();
+});
 byId('new-agent').addEventListener('click', (event) => newAgentSheet(event.currentTarget));
 byId('new-shell').addEventListener('click', () => shellSheet());
 byId('chat-menu').addEventListener('click', (event) => {
@@ -3207,6 +3232,7 @@ window.addEventListener('popstate', (event) => {
     transcript.selected ??= new Set();
     paintMessageSelection();
   } else clearMessageSelection();
+  paintDetailBack();
   linkPanel.restore(route === 'agents' && Boolean(saved.linkPreview), sameChat);
   if (route === 'agents' && saved.agentTerminal && !disconnected && !reauthRequired) {
     const { node, pane: key, title } = saved.agentTerminal;

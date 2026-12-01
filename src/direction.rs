@@ -933,12 +933,7 @@ pub(crate) fn kanban_actor(
 ) -> Result<crate::kanban::Actor, String> {
     use crate::kanban::{Actor, ActorRole};
     let Some(source) = process::direction_caller()? else {
-        return Ok(Actor {
-            role: ActorRole::Observer,
-            direction: None,
-            thread: None,
-            title: "Local operator".into(),
-        });
+        return Ok(Actor::observer());
     };
     let server = server.ok_or("the calling agent has no Workbench tmux server")?;
     let caller = verified_caller(paths, server, source)?;

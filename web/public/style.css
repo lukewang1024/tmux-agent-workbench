@@ -215,6 +215,36 @@ button:disabled { opacity: .51; cursor: default; }
 .confirmation-trigger[data-pending], .confirmation-badge, .confirmation-awaiting { color: var(--state-working); }
 .confirmation-badge { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding-inline: 3px; }
 #overlay .sheet:has(.confirmation-board) { width: min(100% - 24px, 580px); }
+#overlay .sheet:has(.kanban-board) { width: min(100% - 16px, 1080px); }
+.kanban-toolbar, .kanban-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.kanban-footer { justify-content: flex-end; margin-top: 8px; }
+.kanban-scope { flex: 1; color: var(--muted); font-size: 13px; }
+.kanban-toolbar select { min-height: 36px; padding: 0 8px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
+.kanban-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); align-items: start; gap: 10px; margin-top: 10px; }
+.kanban-lane { --lane-status: var(--muted); min-width: 0; padding: 8px; border-radius: 9px; background: var(--canvas); }
+.kanban-lane[data-state="todo"] { --lane-status: var(--state-idle); }
+.kanban-lane[data-state="in-progress"] { --lane-status: var(--state-working); }
+.kanban-lane[data-state="blocked"] { --lane-status: var(--state-blocked); }
+.kanban-lane:is([data-state="review"], [data-state="done"]) { --lane-status: var(--state-done); }
+.kanban-lane h3 { display: flex; gap: 7px; align-items: center; margin: 0 0 5px; font-size: 13px; }
+.kanban-lane h3::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lane-status); }
+.kanban-empty { display: none; margin: 0; padding: 4px 0 2px; color: var(--muted); font-size: 12px; }
+.kanban-columns[data-loaded] .kanban-cards:empty + .kanban-empty { display: block; }
+.kanban-cards { display: grid; gap: 6px; }
+.kanban-card { min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); }
+.kanban-card summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 2px 6px; padding: 7px 9px; list-style: none; cursor: pointer; }
+.kanban-card summary::-webkit-details-marker { display: none; }
+.kanban-card summary .glyph { margin-top: 2px; color: var(--muted); }
+.kanban-card[open] summary .glyph { transform: rotate(180deg); }
+.kanban-card-title { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; font-size: 13px; }
+.kanban-card-title small, .kanban-owner { color: var(--muted); font-size: 11px; }
+.kanban-owner { grid-column: 1; overflow-wrap: anywhere; }
+.kanban-card-body { padding: 6px 9px 9px; border-top: 1px solid var(--line); overflow-wrap: anywhere; font-size: 13px; }
+.kanban-card-body h4 { margin: 8px 0 2px; }
+.kanban-description, .kanban-history p { margin: 0; white-space: pre-wrap; }
+.kanban-history { margin: 0; padding-left: 16px; color: var(--muted); }
+.kanban-history li + li { margin-top: 4px; }
+.kanban-history span { margin-inline-start: 6px; }
 .confirmation-board, .confirmation-list, .confirmation-body, .confirmation-form { display: grid; gap: 8px; }
 .confirmation-tabs { display: flex; gap: 6px; }
 .confirmation-tabs .secondary { min-height: 35px; }
@@ -629,7 +659,7 @@ button { touch-action: manipulation; }
 .module-trigger .glyph, .machine-trigger .glyph, .sheet-row > .glyph { width: 16px; height: 16px; color: var(--muted); }
 .module-trigger .glyph { flex: none; }
 .workspace-actions { --toolbar-control-size: 30px; display: flex; justify-content: flex-end; align-items: center; min-width: 0; gap: 5px; }
-.workspace-actions :is(.machine-trigger, .new-agent, .notification-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .settings-trigger) {
+.workspace-actions :is(.machine-trigger, .new-agent, .notification-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .settings-trigger, .kanban-trigger) {
   min-block-size: var(--toolbar-control-size);
   block-size: var(--toolbar-control-size);
   border: 1px solid var(--line);
@@ -851,6 +881,7 @@ button { touch-action: manipulation; }
   content: "";
 }
 .detail-bar .back-button { display: none; }
+.detail-bar .back-button[data-desktop-back] { display: inline-grid; }
 .detail-heading h2 { font-size: 17px; letter-spacing: -.025em; }
 .history { display: flex; flex-direction: column; overscroll-behavior: contain; overflow-anchor: none; }
 #messages, #outgoing-messages, .composer-inner { width: min(100%, 710px); margin-inline: auto; }
@@ -961,7 +992,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .terminal-bar .picker-button:hover { background: var(--terminal-control); }
   .primary:hover { background: var(--primary-hover); }
   .composer-send:not(:disabled):hover { background: var(--send-hover); }
-  .workspace-actions :is(.machine-trigger, .new-agent, .notification-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .settings-trigger):not(:disabled):hover { background: var(--control-hover); }
+  .workspace-actions :is(.machine-trigger, .new-agent, .notification-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .settings-trigger, .kanban-trigger):not(:disabled):hover { background: var(--control-hover); }
 }
 .has-item-menu:is(.is-pressed, :has(> .item-menu[aria-expanded="true"])) { background: var(--active); }
 :root[data-motion="full"] .overlay[open]:not([data-position="anchored"]) > .sheet { animation: sheet-in 160ms ease-out; }

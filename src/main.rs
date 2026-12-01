@@ -149,6 +149,17 @@ enum Command {
         #[command(subcommand)]
         command: tmux_agent_workbench::kanban::Command,
     },
+    #[command(hide = true)]
+    KanbanPopup,
+    #[command(hide = true)]
+    WebKanban {
+        #[arg(long, conflicts_with_all = ["state", "before"])]
+        id: Option<u64>,
+        #[arg(long)]
+        state: Option<tmux_agent_workbench::kanban::Status>,
+        #[arg(long)]
+        before: Option<u64>,
+    },
     /// Manage one direction expert and its subagents in a tmux session.
     Direction {
         #[command(subcommand)]
@@ -1777,7 +1788,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
     let paths = if matches!(
         &cli.command,
-        Command::Snapshot { observe: true, .. } | Command::CloseTarget { observe: true, .. }
+        Command::Snapshot { observe: true, .. }
+            | Command::CloseTarget { observe: true, .. }
+            | Command::KanbanPopup
+            | Command::WebKanban { .. }
     ) {
         Paths::discover_read_only()?
     } else {
@@ -2061,6 +2075,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Kanban { command } => {
             println!("{}", tmux_agent_workbench::kanban::run(&paths, command)?);
+        }
+        Command::KanbanPopup => tmux_agent_workbench::kanban::open_popup(&paths)?,
+        Command::WebKanban { id, state, before } => {
+            println!(
+                "{}",
+                tmux_agent_workbench::kanban::read_operator(&paths, id, state, before)?
+            );
         }
         Command::Direction { command } => {
             use tmux_agent_workbench::direction;

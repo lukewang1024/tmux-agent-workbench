@@ -614,6 +614,30 @@ def main():
                 assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
+                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == 'wb_kanban'
+                assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
+                    'action:workbench_menu action:workbench_kanban action:workbench_quick_agent')
+                old_status = tmux('show-option', '-gqv', 'status-left')
+                tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
+                with attached_client(primary['session'], 30) as master:
+                    def expect_screen(text):
+                        screen = bytearray()
+                        deadline = time.monotonic() + 10
+                        while text.encode() not in screen and time.monotonic() < deadline:
+                            if select.select([master], [], [], .1)[0]:
+                                screen.extend(os.read(master, 65536))
+                        assert text.encode() in screen, screen[-2000:].decode(errors='replace')
+
+                    expect_screen(' K ')
+                    os.write(master, b'\x1b[<0;2;30M')
+                    time.sleep(.05)
+                    os.write(master, b'\x1b[<0;2;30m')
+                    expect_screen('No delegation')
+                    os.write(master, b'\r')
+                    expect_screen('Direct task')
+                    os.write(master, b'q')
+                tmux('set-option', '-g', 'status-left', old_status)
+                print('PASS click the real tmux status Kanban and open a locally stored task')
                 for temporary_owner in (inbox, retrospective):
                     tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
                 print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')

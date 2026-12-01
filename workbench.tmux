@@ -75,6 +75,9 @@ tmux set-option -g @adaptive_cpu_range_close '#[range=]'
 tmux set-option -goq @adaptive_action_workbench_menu_icon ''
 tmux set-option -goq @adaptive_action_workbench_menu_range wb_workbench
 tmux set-option -goq @adaptive_action_workbench_menu_visible 1
+tmux set-option -goq @adaptive_action_workbench_kanban_icon '󱂬'
+tmux set-option -goq @adaptive_action_workbench_kanban_range wb_kanban
+tmux set-option -goq @adaptive_action_workbench_kanban_visible 1
 tmux set-option -goq @adaptive_action_workbench_quick_agent_icon '+'
 tmux set-option -goq @adaptive_action_workbench_quick_agent_range wb_quick_agent
 tmux set-option -goq @adaptive_action_workbench_quick_agent_visible 1
@@ -82,8 +85,22 @@ tmux set-option -goq @adaptive_action_workbench_extract_icon ''
 tmux set-option -goq @adaptive_action_workbench_extract_range wb_extract_url
 tmux set-option -goq @adaptive_action_workbench_extract_visible 1
 tmux set-option -goq @adaptive_status_left_accent_order 'session'
-tmux set-option -goq @adaptive_status_left_neutral_order \
-  'action:workbench_menu action:workbench_quick_agent'
+left_order=$(tmux show-option -gqv @adaptive_status_left_neutral_order)
+case " $left_order " in
+  '  ') left_order='action:workbench_menu action:workbench_kanban action:workbench_quick_agent' ;;
+  *' action:workbench_kanban '*) ;;
+  *)
+    # Upgrade an existing order in place. Keep the other registered actions.
+    left_order=$(printf '%s\n' "$left_order" | awk '{
+      for (i = 1; i <= NF; i++) {
+        printf "%s%s", (i == 1 ? "" : " "), $i
+        if ($i == "action:workbench_menu") printf " action:workbench_kanban"
+      }
+      printf "\n"
+    }')
+    ;;
+esac
+tmux set-option -gq @adaptive_status_left_neutral_order "$left_order"
 tmux set-option -goq @adaptive_status_right_accent_order 'context'
 tmux set-option -goq @adaptive_status_right_neutral_order \
   'action:workbench_extract cpu time date battery host'

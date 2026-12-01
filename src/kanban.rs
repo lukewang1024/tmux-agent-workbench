@@ -1,7 +1,7 @@
 //! The local Workbench task board. Task ownership is independent of a tmux
 //! pane's lifetime, and task edits use optimistic revisions under a file lock.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Subcommand, ValueEnum};
@@ -10,6 +10,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
+
+mod popup;
+pub use popup::open as open_popup;
+
+fn board_path(paths: &Paths) -> PathBuf {
+    paths.state_dir.join("kanban").join("tasks.json")
+}
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -101,6 +108,17 @@ pub(crate) struct Actor {
     pub direction: Option<Uuid>,
     pub thread: Option<Uuid>,
     pub title: String,
+}
+
+impl Actor {
+    pub(crate) fn observer() -> Self {
+        Self {
+            role: ActorRole::Observer,
+            direction: None,
+            thread: None,
+            title: "Local operator".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -359,13 +377,36 @@ fn dispatch(
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
     let server = ServerIdentity::discover().ok();
     let actor = direction::kanban_actor(paths, server.as_ref())?;
-    let tmux = || {
-        server
-            .as_ref()
-            .ok_or_else(|| "select a Workbench tmux server".to_owned())
+    run_as(paths, command, actor, server.as_ref())
+}
+
+pub fn read_operator(
+    paths: &Paths,
+    id: Option<u64>,
+    state: Option<Status>,
+    before: Option<u64>,
+) -> Result<Value, String> {
+    let command = match id {
+        Some(id) => Command::Show { id },
+        None => Command::List {
+            state,
+            before,
+            limit: 60,
+            unreviewed: false,
+        },
     };
+    run_as(paths, command, Actor::observer(), None)
+}
+
+fn run_as(
+    paths: &Paths,
+    command: Command,
+    actor: Actor,
+    server: Option<&ServerIdentity>,
+) -> Result<Value, String> {
+    let tmux = || server.ok_or_else(|| "select a Workbench tmux server".to_owned());
     let directory = paths.state_dir.join("kanban");
-    let path = directory.join("tasks.json");
+    let path = board_path(paths);
     let lock = |id: u64| state_file::lock(&directory.join(format!("task-{id}.lock")));
     let load = || state_file::read::<State>(&path);
     let as_json = |value: Task| -> Result<Value, String> {

@@ -145,10 +145,10 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args) {
-    const socket = await this.socketPath();
+  async coreCommand(args, { useTmux = true } = {}) {
+    const socket = useTmux && await this.socketPath();
     const { stdout } = await run(this.core, args, {
-      env: { ...this.env, TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket },
+      env: socket ? { ...this.env, TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket } : this.env,
       timeout: 8000, maxBuffer: 4 * 1024 * 1024,
     });
     return stdout;
@@ -631,6 +631,23 @@ export class LocalNode {
       this.queueReads.set(thread, task);
     }
     return { thread, items: await task };
+  }
+
+  async kanban({ id, state, before }) {
+    const validId = (value) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+    if ((id != null && !validId(id)) || (before != null && !validId(before))
+        || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
+      throw new Failure(400, 'Invalid task board request.');
+    }
+    const args = id ? ['web-kanban', '--id', id] : ['web-kanban'];
+    if (state) args.push('--state', state);
+    if (before) args.push('--before', before);
+    try {
+      return JSON.parse(await this.coreCommand(args, { useTmux: false }));
+    } catch (error) {
+      if (id && /(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
+      throw new Failure(502, 'Could not read the task board.');
+    }
   }
 
   async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry }, update) {
@@ -1197,6 +1214,7 @@ export class LocalNode {
       case 'move-agent': return this.moveAgent(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
+      case 'kanban': return this.kanban(args);
       case 'confirmations': return this.confirmations(args, false);
       case 'resolve-confirmation': return this.confirmations(args, true);
       case 'history-image': return this.transcriptImage(args);

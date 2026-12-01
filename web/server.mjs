@@ -21,7 +21,7 @@ import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 const run = promisify(execFile);
 const browserModules = ['action-menu.js', 'agent-list-item.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
-  'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
+  'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
@@ -344,6 +344,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
       return json(res, await local.request('usage', { refresh: method === 'POST' }));
+    }
+    if (path === '/api/kanban' && method === 'GET') {
+      return json(res, await local.request('kanban', {
+        state: request.searchParams.get('state'), before: request.searchParams.get('before'),
+      }));
+    }
+    const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
+    if (kanbanTask && method === 'GET') {
+      return json(res, await local.request('kanban', { id: kanbanTask[1] }));
     }
     if (path === '/api/history' && method === 'GET') {
       const machine = node(request.searchParams.get('node') || 'local');

@@ -762,6 +762,8 @@ See [Workbench Web setup](docs/workbench-web.md).
 ### Local task Kanban
 
 `tmux-agent-workbench kanban list` reads the shared board for this machine.
+Open **Kanban** from the Workbench Web toolbar or click the Kanban icon between
+the Workbench menu and **+** in the tmux status bar to view the same board.
 The Inbox owner sees the whole board, a direction owner sees that direction's
 cards, and a Window Subagent sees its assignments. Use `kanban show ID` to
 read the task, history, and current revision. `kanban list --state review`
