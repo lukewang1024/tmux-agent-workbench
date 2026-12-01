@@ -102,7 +102,6 @@ const selectedPane = new Map();
 const workspaceChanges = new WorkspaceChanges();
 const hiddenStates = new Set();
 const expandedTeams = new Set();
-const expandedPinnedDirections = new Set();
 const expandedSessions = new Set();
 const expandedPinnedSessions = new Set();
 const chatState = new ChatState(() => localStorage);
@@ -538,56 +537,47 @@ function records(machine) {
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
   const pinned = (machine.pinnedAgents || []).map((item) => withMachine(item, machine));
   const pinsById = new Map(pinned.map((item) => [item.id, item]));
-  const membersByDirection = new Map();
+  const pinnedMembers = new Map();
   const rows = [];
-  let teamOpen = false;
-  let pinnedMembers;
+  let team;
   let heading;
   for (const item of machine.sidebar?.agentRows || [...agents.values()].filter(({ state }) => !hiddenStates.has(state))) {
     if (item.group !== undefined) {
       heading = item;
-      pinnedMembers = undefined;
+      team = undefined;
       continue;
     }
-    if (item.team) teamOpen = expandedTeams.has(machine.id + '/' + item.id);
     if (!item.worker) {
-      pinnedMembers = undefined;
-      const pin = item.team?.direction && pinsById.get(item.id);
-      if (pin) {
-        pin.team = item.team;
-        if (expandedPinnedDirections.has(machine.id + '/' + item.id)) {
-          pinnedMembers = [];
-          membersByDirection.set(item.id, pinnedMembers);
-        }
-      }
+      const pin = pinsById.get(item.id);
+      if (pin && item.team) pin.team = item.team;
+      team = item.team && { id: item.id, pinned: Boolean(pin), open: expandedTeams.has(machine.id + '/' + item.id) };
     }
     const agent = agents.get(item.id);
-    if (!agent) continue;
-    const inList = !item.worker || teamOpen;
-    const inPinnedDirection = item.worker?.direction && pinnedMembers;
-    if (!inList && !inPinnedDirection) continue;
+    if (!agent || pinsById.has(item.id)) continue;
     const row = { ...agent, ...item };
-    if (inPinnedDirection) pinnedMembers.push(row);
-    if (inList) {
-      if (heading) { rows.push(heading); heading = undefined; }
-      rows.push(row);
+    if (item.worker && team) {
+      if (!team.open) continue;
+      if (team.pinned) {
+        if (!pinnedMembers.has(team.id)) pinnedMembers.set(team.id, []);
+        pinnedMembers.get(team.id).push(row);
+        continue;
+      }
     }
+    if (heading) { rows.push(heading); heading = undefined; }
+    rows.push(row);
   }
-  return { rows, pinned, membersByDirection };
+  return { rows, pinned, pinnedMembers };
 }
 
-function revealSelectedDirection(machine, selected) {
+function revealSelectedTeam(machine, selected) {
   if (!selected.startsWith(machine.id + '/')) return;
   const member = machine.agents?.find((item) => recordKey(withMachine(item, machine)) === selected);
-  if (!member) return;
+  if (!member || machine.pinnedAgents?.some((pin) => pin.id === member.id)) return;
   let owner;
-  for (const { id, team, worker } of machine.sidebar?.agentRows || []) {
-    if (!worker) owner = team?.direction ? id : undefined;
-    else if (worker.direction && id === member.id && owner) {
-      const key = machine.id + '/' + owner;
-      if (!expandedPinnedDirections.has(key) || !machine.pinnedAgents?.some((pin) => pin.id === owner)) {
-        expandedTeams.add(key);
-      }
+  for (const { id, group, team, worker } of machine.sidebar?.agentRows || []) {
+    if (!worker) owner = group === undefined && team ? id : undefined;
+    else if (id === member.id && owner) {
+      expandedTeams.add(machine.id + '/' + owner);
       return;
     }
   }
@@ -607,10 +597,9 @@ function paintWorkspace({ revealDirection = false } = {}) {
   const visibleMachines = scopedMachines();
   const selected = selection.get(route);
   const rows = visibleMachines.flatMap((machine) => {
-    if (revealDirection && route === 'agents' && selected) revealSelectedDirection(machine, selected);
-    const { rows, pinned, membersByDirection } = records(machine);
-    const pinnedMembers = membersByDirection ? [...membersByDirection.values()].flat() : [];
-    return [...rows.filter((item) => item.id), ...pinned, ...pinnedMembers];
+    if (revealDirection && route === 'agents' && selected) revealSelectedTeam(machine, selected);
+    const { rows, pinned, pinnedMembers } = records(machine);
+    return [...rows.filter((item) => item.id), ...pinned, ...(pinnedMembers ? [...pinnedMembers.values()].flat() : [])];
   });
   const previous = conversationKey();
   let current = rows.find((item) => recordKey(item) === selected);
@@ -913,7 +902,6 @@ agentGroups.addEventListener('drop', (event) => {
 function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pinnedMember = false } = {}) {
   const key = recordKey(item);
   const teamKey = machine.id + '/' + item.id;
-  const expanded = pinnedSection ? expandedPinnedDirections : expandedTeams;
   const sessions = pinnedSection ? expandedPinnedSessions : expandedSessions;
   const toggleSession = () => {
     if (!item.windows?.length && !item.pendingPanes) return;
@@ -930,12 +918,12 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pin
     state: directionStateName(item.state, item.blockedReason),
     color: stateToken(item.state, machine),
     sessionExpanded: sessions.has(key),
-    teamExpanded: expanded.has(teamKey),
+    teamExpanded: expandedTeams.has(teamKey),
     open: item.sessionRecord ? toggleSession : () => openRecord(item),
     toggleSession,
     toggleTeam() {
-      if (expanded.has(teamKey)) expanded.delete(teamKey);
-      else expanded.add(teamKey);
+      if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
+      else expandedTeams.add(teamKey);
       paintWorkspace();
     },
     mountMenu: (container, actions) =>
@@ -983,7 +971,7 @@ function paintCollection() {
   for (const machine of scopedMachines()) {
     const group = make('section', 'group');
     const header = make('div', 'group-header');
-    const { rows, pinned, membersByDirection } = records(machine);
+    const { rows, pinned, pinnedMembers } = records(machine);
     for (const { team } of [...rows, ...pinned]) {
       if (team && !team.direction) teamCountWidth = Math.max(teamCountWidth, String(team.workers).length);
     }
@@ -1025,7 +1013,7 @@ function paintCollection() {
       heading.append(create);
     }
     header.append(heading);
-    const pinnedIds = new Set(pinned.map((item) => route === 'sessions' ? item.id : item.pane?.window));
+    const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
     if (rack) {
       rack.dataset.pinnedFor = route + '/' + machine.id;
@@ -1033,8 +1021,8 @@ function paintCollection() {
       for (const item of pinned) {
         rack.append(recordRow(item, machine, true, focusKey, { pinnedSection: true }));
         if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) rack.append(renderSessionTree(item));
-        for (const member of membersByDirection?.get(item.id) || []) {
-          rack.append(recordRow(member, machine, pinnedIds.has(member.pane?.window), focusKey, { pinnedMember: true }));
+        for (const member of pinnedMembers?.get(item.id) || []) {
+          rack.append(recordRow(member, machine, false, focusKey, { pinnedMember: true }));
         }
       }
       header.append(rack);
@@ -1055,7 +1043,7 @@ function paintCollection() {
         group.append(heading);
         continue;
       }
-      group.append(recordRow(item, machine, pinnedIds.has(route === 'sessions' ? item.id : item.pane?.window), focusKey));
+      group.append(recordRow(item, machine, pinnedSessions.has(item.id), focusKey));
       if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }
     groups.append(group);
@@ -2890,7 +2878,6 @@ function signedOut() {
   selectedPane.clear();
   hiddenStates.clear();
   expandedTeams.clear();
-  expandedPinnedDirections.clear();
   expandedSessions.clear();
   expandedPinnedSessions.clear();
   launching = null;

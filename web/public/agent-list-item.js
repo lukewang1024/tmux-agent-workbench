@@ -17,8 +17,7 @@ function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
   return [role, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
 }
 
-function disclosure(item, { t, focusKey, pinnedSection, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
-  if (pinnedSection && !item.sessionRecord && !item.team?.direction) return null;
+function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
   const session = item.sessionRecord;
   if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
 
