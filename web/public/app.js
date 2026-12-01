@@ -2119,7 +2119,6 @@ function previousUserMessage(target, scroller) {
     if (index >= 0) return rows[index - 1];
   }
   target.messageAnchor = null;
-  if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2) return rows.at(-1);
   const top = scroller.getBoundingClientRect().top + 8;
   return rows.findLast((row) => row.getBoundingClientRect().top < top - 1);
 }
@@ -2958,6 +2957,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
 function switchModule() {
   const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
     const row = choice(label, '', () => { closeSheet(); navigate(name); });
+    row.classList.add('navigation-option');
     row.prepend(glyph(name));
     row.setAttribute('aria-current', String(name === route));
     if (name === route) row.append(glyph('next'));

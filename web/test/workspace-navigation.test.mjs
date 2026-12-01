@@ -89,6 +89,8 @@ test('mobile Kanban prioritizes blocked work, skips empty lanes, and keeps Agent
     await page.locator('#groups').getByText('Working agent', { exact: true }).waitFor();
     await page.locator('#modules').tap();
     const menu = page.locator('#sheet-body');
+    assert.deepEqual(await menu.locator('.navigation-option').evaluateAll((rows) =>
+      rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
     const toolbar = menu.locator('.navigation-tools');
     const filter = toolbar.getByRole('button', { name: /^Working, / });
     await filter.waitFor();

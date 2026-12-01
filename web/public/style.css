@@ -688,6 +688,7 @@ button.direction-status-member:focus-visible .status-author { text-decoration-co
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .secondary.danger { border-color: var(--danger-line); }
 .sheet-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 4px 7px; border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; }
+.navigation-option { border-block-end: 0; }
 a.sheet-row { color: inherit; text-decoration: none; }
 .sheet-row[aria-current="true"] { color: var(--accent); background: var(--wash); border-radius: 8px; }
 .sheet-row small { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; color: var(--muted); font-size: 11px; text-align: end; text-overflow: ellipsis; white-space: nowrap; }
