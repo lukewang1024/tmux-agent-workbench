@@ -28,7 +28,7 @@ if [ "$kind" = extract-url ]; then
   exec "$core" extract-urls --pane "$pane" --client "$client"
 fi
 if [ "$kind" = kanban ]; then
-  exec tmux display-popup -EE -c "$client" -t "$pane" -w '88%' -h '80%' -T Kanban \
+  exec tmux display-popup -EE -c "$client" -t "$pane" -w '96%' -h '94%' -T Kanban \
     -e WORKBENCH_POPUP=1 "$core" kanban-popup
 fi
 if [ "$kind" = create ]; then

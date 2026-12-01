@@ -1,13 +1,15 @@
 use std::error::Error;
 use std::io::stdout;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Text};
-use ratatui::widgets::{List, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::{State, Status, Task, board_path};
 use crate::{navigation_list::Screen, paths::Paths, state_file, ui_language::text as tr};
@@ -70,39 +72,115 @@ fn detail(task: &Task) -> Text<'static> {
     Text::from(lines)
 }
 
+const LANE_WIDTH: u16 = 21;
+const CARD_HEIGHT: u16 = 2;
+
+struct Lanes {
+    active: usize,
+    first: usize,
+    selections: [ListState; STATUSES.len()],
+    cards: [Rect; STATUSES.len()],
+}
+
+impl Lanes {
+    fn new() -> Self {
+        Self {
+            active: 0,
+            first: 0,
+            selections: std::array::from_fn(|_| ListState::default()),
+            cards: [Rect::default(); STATUSES.len()],
+        }
+    }
+
+    fn visible(&mut self, width: u16) -> std::ops::Range<usize> {
+        let count =
+            usize::from(width.saturating_add(1) / (LANE_WIDTH + 1)).clamp(1, STATUSES.len());
+        self.first = self.first.min(self.active).min(STATUSES.len() - count);
+        if self.active >= self.first + count {
+            self.first = self.active + 1 - count;
+        }
+        self.first..self.first + count
+    }
+
+    fn move_lane(&mut self, offset: isize) {
+        self.active = self
+            .active
+            .saturating_add_signed(offset)
+            .min(STATUSES.len() - 1);
+    }
+
+    fn render(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        tasks: &[Vec<&Task>; STATUSES.len()],
+    ) -> std::ops::Range<usize> {
+        let visible = self.visible(area.width);
+        let layout = Layout::horizontal(std::iter::repeat_n(
+            Constraint::Ratio(1, visible.len() as u32),
+            visible.len(),
+        ))
+        .spacing(1)
+        .split(area);
+        self.cards.fill(Rect::default());
+        for (lane, &column) in visible.clone().zip(layout.iter()) {
+            let items = &tasks[lane];
+            let state = &mut self.selections[lane];
+            let active = lane == self.active;
+            let title = format!(" {} ({}) ", label(STATUSES[lane]), items.len());
+            let block = Block::bordered().title(title).border_style(if active {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default().dim()
+            });
+            let body = block.inner(column);
+            self.cards[lane] = body;
+            frame.render_widget(block, column);
+            if items.is_empty() {
+                state.select(None);
+                frame.render_widget(Line::from(tr("No tasks", "暂无任务")).dim(), body);
+                continue;
+            }
+            let index = state.selected().unwrap_or_default().min(items.len() - 1);
+            state.select(Some(index));
+            let rows = items.iter().map(|task| {
+                let owner = task.owner.as_ref().map_or("", |owner| owner.name.as_str());
+                let lines = vec![
+                    Line::from(format!("#{}  {}", task.id, task.title)).bold(),
+                    Line::from(owner).dim(),
+                ];
+                ListItem::new(Text::from(lines))
+            });
+            let style = if active {
+                Style::default().reversed()
+            } else {
+                Style::default()
+            };
+            frame.render_stateful_widget(List::new(rows).highlight_style(style), body, state);
+        }
+        visible
+    }
+}
+
 pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let path = board_path(paths);
     let mut board: State = state_file::read(&path)?;
     let _screen = Screen::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     terminal.hide_cursor()?;
-    let mut list = ListState::default().with_selected(Some(0));
-    let mut filter = 0;
-    let mut opened = false;
+    let mut lanes = Lanes::new();
+    let mut opened = None;
     let mut scroll = 0u16;
     let mut body = Rect::default();
     loop {
-        let tasks: Vec<_> = board
-            .tasks
-            .values()
-            .rev()
-            .filter(|task| filter == 0 || task.state == STATUSES[filter - 1])
-            .collect();
-        let selected = list
-            .selected()
-            .unwrap_or_default()
-            .min(tasks.len().saturating_sub(1));
-        list.select(if tasks.is_empty() {
-            None
-        } else {
-            Some(selected)
+        let tasks: [Vec<&Task>; STATUSES.len()] = STATUSES.map(|state| {
+            board
+                .tasks
+                .values()
+                .rev()
+                .filter(|task| task.state == state)
+                .collect()
         });
-        let current = tasks.get(selected);
-        let heading = if filter == 0 {
-            tr("All statuses", "所有状态")
-        } else {
-            label(STATUSES[filter - 1])
-        };
         let mut max_scroll = 0;
         terminal.draw(|frame| {
             let [header, content, footer] = Layout::vertical([
@@ -112,16 +190,7 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
             ])
             .areas(frame.area());
             body = content;
-            frame.render_widget(
-                Line::from(if opened {
-                    tr("Task details", "任务详情")
-                } else {
-                    heading
-                })
-                .bold(),
-                header,
-            );
-            if let Some(task) = current.filter(|_| opened) {
+            let (heading, hint) = if let Some(task) = opened.and_then(|id| board.tasks.get(&id)) {
                 let details = Paragraph::new(detail(task)).wrap(Wrap { trim: false });
                 max_scroll = details
                     .line_count(content.width)
@@ -129,71 +198,111 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                     .min(usize::from(u16::MAX)) as u16;
                 scroll = scroll.min(max_scroll);
                 frame.render_widget(details.scroll((scroll, 0)), content);
-            } else if tasks.is_empty() {
-                frame.render_widget(Paragraph::new(tr("No tasks", "暂无任务")), content);
+                (
+                    tr("Task details", "任务详情").to_owned(),
+                    tr("↑↓ Scroll   Esc Back", "↑↓ 滚动   Esc 返回"),
+                )
             } else {
-                let rows = tasks.iter().map(|task| {
-                    Line::from(format!(
-                        "  #{}  {}  {}",
-                        task.id,
-                        label(task.state),
-                        task.title
-                    ))
-                });
-                frame.render_stateful_widget(
-                    List::new(rows)
-                        .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
-                    content,
-                    &mut list,
+                let visible = lanes.render(frame, content, &tasks);
+                let title = format!(
+                    "Kanban   {}–{} / {}",
+                    visible.start + 1,
+                    visible.end,
+                    STATUSES.len()
                 );
-            }
-            let hint = if opened {
-                tr("↑↓ Scroll   Esc Back", "↑↓ 滚动   Esc 返回")
-            } else {
-                tr(
-                    "↑↓ Select   Enter Open   Tab Filter   R Refresh   Esc Close",
-                    "↑↓ 选择   Enter 打开   Tab 筛选   R 刷新   Esc 关闭",
+                (
+                    title,
+                    tr(
+                        "←→ Lane  ↑↓ Task  Enter Open  R Refresh  Esc Close",
+                        "←→ 切列  ↑↓ 选卡  Enter 打开  R 刷新  Esc 关闭",
+                    ),
                 )
             };
+            frame.render_widget(Line::from(heading).bold(), header);
             frame.render_widget(Line::from(hint).dim(), footer);
         })?;
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Char('q') => break,
-                KeyCode::Esc if opened => opened = false,
+                KeyCode::Esc if opened.is_some() => opened = None,
                 KeyCode::Esc => break,
-                KeyCode::Enter if current.is_some() => {
-                    opened = true;
-                    scroll = 0;
+                KeyCode::Down if opened.is_some() => {
+                    scroll = scroll.saturating_add(1).min(max_scroll)
                 }
-                KeyCode::Down if opened => scroll = scroll.saturating_add(1).min(max_scroll),
-                KeyCode::Up if opened => scroll = scroll.saturating_sub(1),
-                KeyCode::PageDown if opened => {
+                KeyCode::Up if opened.is_some() => scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown if opened.is_some() => {
                     scroll = scroll.saturating_add(body.height).min(max_scroll)
                 }
-                KeyCode::PageUp if opened => scroll = scroll.saturating_sub(body.height),
-                KeyCode::Down => list.select_next(),
-                KeyCode::Up => list.select_previous(),
-                KeyCode::Tab if !opened => {
-                    filter = (filter + 1) % (STATUSES.len() + 1);
-                    list = ListState::default().with_selected(Some(0));
+                KeyCode::PageUp if opened.is_some() => scroll = scroll.saturating_sub(body.height),
+                _ if opened.is_some() => {}
+                KeyCode::Left | KeyCode::BackTab => lanes.move_lane(-1),
+                KeyCode::Right | KeyCode::Tab => lanes.move_lane(1),
+                KeyCode::Down => lanes.selections[lanes.active].select_next(),
+                KeyCode::Up => lanes.selections[lanes.active].select_previous(),
+                KeyCode::Enter => {
+                    if let Some(task) = lanes.selections[lanes.active]
+                        .selected()
+                        .and_then(|row| tasks[lanes.active].get(row))
+                    {
+                        opened = Some(task.id);
+                        scroll = 0;
+                    }
                 }
-                KeyCode::Char('r' | 'R') if !opened => board = state_file::read(&path)?,
+                KeyCode::Char('r' | 'R') => board = state_file::read(&path)?,
                 _ => {}
             },
-            Event::Mouse(mouse) if body.contains(Position::new(mouse.column, mouse.row)) => {
-                match mouse.kind {
-                    MouseEventKind::ScrollDown if opened => {
-                        scroll = scroll.saturating_add(3).min(max_scroll)
+            Event::Mouse(mouse) => {
+                if opened.is_some() {
+                    match mouse.kind {
+                        MouseEventKind::ScrollDown => {
+                            scroll = scroll.saturating_add(3).min(max_scroll)
+                        }
+                        MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
+                        _ => {}
                     }
-                    MouseEventKind::ScrollUp if opened => scroll = scroll.saturating_sub(3),
-                    MouseEventKind::ScrollDown => list.select_next(),
-                    MouseEventKind::ScrollUp => list.select_previous(),
-                    MouseEventKind::Down(MouseButton::Left) if !opened => {
-                        let index = list.offset() + usize::from(mouse.row - body.y);
-                        if index < tasks.len() {
-                            list.select(Some(index));
-                            opened = true;
+                    continue;
+                }
+                let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                match mouse.kind {
+                    MouseEventKind::ScrollLeft => {
+                        lanes.move_lane(-1);
+                        continue;
+                    }
+                    MouseEventKind::ScrollRight => {
+                        lanes.move_lane(1);
+                        continue;
+                    }
+                    MouseEventKind::ScrollUp if shift => {
+                        lanes.move_lane(-1);
+                        continue;
+                    }
+                    MouseEventKind::ScrollDown if shift => {
+                        lanes.move_lane(1);
+                        continue;
+                    }
+                    _ => {}
+                }
+                let point = Position::new(mouse.column, mouse.row);
+                let Some(lane) = lanes.cards.iter().position(|area| area.contains(point)) else {
+                    continue;
+                };
+                let state = &mut lanes.selections[lane];
+                match mouse.kind {
+                    MouseEventKind::ScrollDown => {
+                        lanes.active = lane;
+                        state.select_next();
+                    }
+                    MouseEventKind::ScrollUp => {
+                        lanes.active = lane;
+                        state.select_previous();
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        lanes.active = lane;
+                        let row = (mouse.row - lanes.cards[lane].y) / CARD_HEIGHT;
+                        let index = state.offset() + usize::from(row);
+                        if let Some(task) = tasks[lane].get(index) {
+                            state.select(Some(index));
+                            opened = Some(task.id);
                             scroll = 0;
                         }
                     }

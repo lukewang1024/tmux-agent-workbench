@@ -15,6 +15,9 @@ export function kanbanBoard({ t, readPage, readTask }) {
   }
   const refresh = button(t('refresh'), 'secondary', () => reset());
   const columns = make('div', 'kanban-columns');
+  columns.tabIndex = 0;
+  columns.setAttribute('role', 'region');
+  columns.setAttribute('aria-label', t('kanban'));
   const feedback = make('p', 'sheet-note');
   feedback.setAttribute('role', 'status');
   const more = button(t('kanbanMore'), 'secondary', () => load(next));
@@ -92,6 +95,7 @@ export function kanbanBoard({ t, readPage, readTask }) {
     lists.clear();
     delete columns.dataset.loaded;
     columns.replaceChildren();
+    columns.scrollLeft = 0;
     for (const state of filter.value ? [filter.value] : states) {
       const lane = make('section', 'kanban-lane');
       lane.dataset.state = state;

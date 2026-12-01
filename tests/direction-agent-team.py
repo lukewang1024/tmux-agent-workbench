@@ -621,25 +621,28 @@ def main():
                     'wb_workbench', 'wb_kanban', 'wb_quick_agent']
                 old_status = tmux('show-option', '-gqv', 'status-left')
                 tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
-                with attached_client(primary['session'], 30) as master:
-                    def expect_screen(text):
+                with attached_client(primary['session'], 30, columns=70) as master:
+                    def expect_screen(*texts):
                         screen = bytearray()
+                        wanted = [text.encode() for text in texts]
                         deadline = time.monotonic() + 10
-                        while text.encode() not in screen and time.monotonic() < deadline:
+                        while not all(text in screen for text in wanted) and time.monotonic() < deadline:
                             if select.select([master], [], [], .1)[0]:
                                 screen.extend(os.read(master, 65536))
-                        assert text.encode() in screen, screen[-2000:].decode(errors='replace')
+                        assert all(text in screen for text in wanted), screen[-2000:].decode(errors='replace')
 
                     expect_screen(' K ')
                     os.write(master, b'\x1b[<0;2;30M')
                     time.sleep(.05)
                     os.write(master, b'\x1b[<0;2;30m')
-                    expect_screen('No delegation')
+                    expect_screen('待分派', '待处理', '进行中')
+                    os.write(master, b'\x1b[C' * 5)
+                    expect_screen('已完成', 'No delegation')
                     os.write(master, b'\r')
                     expect_screen('Direct task')
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
-                print('PASS click the real tmux status Kanban and open a locally stored task')
+                print('PASS real tmux status Kanban opens a horizontally scrollable board and task detail')
                 for temporary_owner in (inbox, retrospective):
                     tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
                 print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
