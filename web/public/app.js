@@ -57,6 +57,7 @@ const connectionOverlay = byId('connection-overlay');
 const disconnectedSignOut = byId('disconnected-signout');
 const logoutKey = 'workbench.logout-pending';
 const sessionEndedKey = 'workbench.session-ended';
+const sessionViewKey = 'workbench.session-view';
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
@@ -93,11 +94,17 @@ const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
 
 let signedIn = false;
 let accessRole = 'owner';
+let accessView = null;
 let localAccess = true;
 const canWrite = () => accessRole !== 'viewer';
 
+function viewFor(session) {
+  return session.viewId || (session.loopback ? 'loopback' : 'signed-in');
+}
+
 function applyAccess(session) {
   if (!session?.authenticated) return;
+  accessView = viewFor(session);
   accessRole = session.role || 'owner';
   localAccess = !session.nodes || session.nodes.includes('local');
   document.documentElement.dataset.workbenchAccess = accessRole;
@@ -280,7 +287,7 @@ function readEnrollment() {
 
 async function api(path, method = 'GET', payload = null) {
   const logout = path === '/api/logout';
-  const authenticating = path.startsWith('/api/auth/');
+  const authenticating = path === '/api/session' || path.startsWith('/api/auth/');
   if (disconnected) throw new Error(connectionError);
   if (!logout && (logoutPending || (!signedIn && !authenticating))) {
     throw new DOMException('', 'AbortError');
@@ -351,7 +358,6 @@ function connectionChanged(session) {
   const direct = session.loopback === true;
   const firstCheck = !checkedSession;
   checkedSession = true;
-  applyAccess(session);
   if (logoutPending) {
     if (session.authenticated && !direct) {
       void finishLogout();
@@ -359,7 +365,13 @@ function connectionChanged(session) {
     }
     completeLogout();
   }
+  if (signedIn && session.authenticated && accessView !== viewFor(session)) {
+    signedOut();
+    status('login-error', t('passkeyRequired'));
+    return;
+  }
   if (signedIn && (!session.authenticated || direct !== directSession)) requirePasskey();
+  applyAccess(session);
   if (!session.authenticated) {
     if (firstCheck) {
       chatState.forget();
@@ -3123,8 +3135,10 @@ function registerSheet() {
 
 function signedOn(direct = false, restoreDrafts = false) {
   if (signedIn || logoutPending) return;
-  if (restoreDrafts) chatState.restore(t('sendUnconfirmed'));
+  const previousView = sessionMarker(sessionViewKey);
+  if (restoreDrafts && (previousView === accessView || (!previousView && direct))) chatState.restore(t('sendUnconfirmed'));
   else chatState.forget();
+  sessionMarker(sessionViewKey, accessView);
   nextAuthGeneration();
   signedIn = true;
   directSession = direct;
@@ -3148,6 +3162,8 @@ function signedOn(direct = false, restoreDrafts = false) {
 
 function signedOut() {
   nextAuthGeneration();
+  accessView = null;
+  sessionMarker(sessionViewKey, null);
   signedIn = false;
   directSession = false;
   browserSignInRequested = false;

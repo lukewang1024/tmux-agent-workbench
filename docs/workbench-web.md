@@ -328,9 +328,14 @@ the listener. Use an HTTPS browser origin for a reverse proxy and preserve its
 browser origin. A local proxy that rewrites the host and origin and drops all
 forwarding headers is indistinguishable from a direct connection.
 Passkey sessions survive gateway restarts and expire according to their
-original age and idle limits. A new sign-in prompt leaves the current chat and
-draft in place. Sessions can be revoked, and pairing and login attempts are
-rate limited. Browser terminal connections validate their origin and session.
+original age and idle limits. A verified expiry, credential change or
+sign-out closes terminal connections and clears sensitive views and drafts
+on this browser. A temporary outage preserves drafts while the same session
+remains valid. Browser terminal connections validate their origin and session.
+
+External images and embedded websites load after an explicit user action.
+Local attachments continue to display automatically. Clicking a blocked
+preview contacts the third party, which can see the device's IP address.
 
 ## Browser code
 

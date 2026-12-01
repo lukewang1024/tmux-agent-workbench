@@ -413,6 +413,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const grant = session && auth.authorization(session);
       return json(res, {
         authenticated: Boolean(grant) || loopback,
+        ...(grant && { viewId: hash('workbench-ui:' + session).slice(0, 24) }),
         ...(!grant && loopback && { loopback: true }),
         ...(grant && grant.role !== 'owner' && { role: grant.role, nodes: grant.nodes }),
       });

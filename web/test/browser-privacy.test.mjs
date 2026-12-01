@@ -89,6 +89,7 @@ function bounded(promise) {
 async function browserFixture(browser, origin, { direct = false } = {}) {
   const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 } });
   let session = 'valid';
+  let viewId;
   let logout;
   let prompt;
   let workspaceDenied = false;
@@ -113,7 +114,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
       case '/api/session':
         if (direct) return route.continue();
         if (session === 'offline') return route.abort('connectionrefused');
-        return json(route, { authenticated: session === 'valid' });
+        return json(route, { authenticated: session === 'valid', ...(viewId && { viewId }) });
       case '/api/workspace':
         if (workspaceDenied) return json(route, { error: 'Workspace access denied' }, 401);
         return route.continue();
@@ -155,6 +156,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
   return {
     external, returned, unexpected, context,
     session(value) { session = value; },
+    sessionView(value) { viewId = value; },
     setLogout(value) { logout = value; },
     setPrompt(value) { prompt = value; },
     denyWorkspace() { workspaceDenied = true; },
@@ -402,4 +404,18 @@ test('browser treats a private API 401 as auth loss and preserves direct localho
     await local.page.locator('#settings-trigger').click();
     assert.equal(await local.page.locator('#signout').isVisible(), false);
     assert.deepEqual(local.errors, []);
+  });
+
+test('browser discards private content if its signed-in session changes in another tab',
+  { skip: !playwright, timeout: 25_000 }, async (t) => {
+    const { browser, origin } = await fixture(t);
+    const harness = await browserFixture(browser, origin);
+    harness.sessionView('a'.repeat(24));
+    const { page, errors } = await harness.page();
+    await openChat(page, origin);
+    await seedDraft(page);
+    harness.sessionView('b'.repeat(24));
+    await page.locator('#login').waitFor();
+    await assertCleared(page);
+    assert.deepEqual(errors, []);
   });

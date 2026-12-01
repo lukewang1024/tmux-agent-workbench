@@ -110,7 +110,9 @@ test('direct localhost and IPv4 loopback share workspace access at the configure
   assert.equal((await http(port, registration, { method: 'POST', headers: { ...same, ...json }, input: {} })).status, 403);
   const invite = store.issue('passkey');
   assert.equal((await http(port, registration, { method: 'POST', headers: { ...same, ...json }, input: { invite } })).status, 200);
-  assert.deepEqual((await http(port, '/api/session', { headers: { ...same, Cookie: cookie } })).data, { authenticated: true });
+  const signed = (await http(port, '/api/session', { headers: { ...same, Cookie: cookie } })).data;
+  assert.equal(signed.authenticated, true);
+  assert.match(signed.viewId, /^[a-f0-9]{24}$/);
   assert.equal((await http(port, '/api/passkeys', { headers: { ...same, Cookie: cookie } })).status, 200);
   const terminal = await upgrade(port, terminalPath, { headers: { Host: ip.Host }, origin: ip.Origin });
   const socket = terminal.ws;
@@ -228,7 +230,7 @@ test('an external browser origin on a loopback backend keeps Passkey and node au
   }
   assert.equal((await http(port, '/api/usage', { method: 'POST', headers: forwarded })).status, 401);
   const signed = { ...forwarded, Cookie: cookie };
-  assert.deepEqual((await http(port, '/api/session', { headers: signed })).data, { authenticated: true });
+  assert.equal((await http(port, '/api/session', { headers: signed })).data.authenticated, true);
   assert.equal((await http(port, '/api/workspace', { headers: signed })).status, 200);
   assert.equal((await http(port, '/api/usage', { method: 'POST', headers: signed })).status, 200);
   assert.equal((await http(port, '/api/passkeys', { headers: signed })).status, 200);
@@ -295,8 +297,11 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   const { port, store, cookie, cookies, requests } = await fixture(t, origin, '127.0.0.1:0', { keys, nodes: ['paired-1'] });
   const view = { Cookie: cookies['viewer-key'], Origin: origin };
   const operate = { Cookie: cookies['operator-key'], Origin: origin };
-  assert.deepEqual((await http(port, '/api/session', { headers: view })).data,
-    { authenticated: true, role: 'viewer', nodes: ['local'] });
+  const { viewId, ...session } = (await http(port, '/api/session', { headers: view })).data;
+  assert.match(viewId, /^[a-f0-9]{24}$/);
+  assert.equal((await http(port, '/api/session', { headers: view })).data.viewId, viewId);
+  assert.notEqual((await http(port, '/api/session', { headers: operate })).data.viewId, viewId);
+  assert.deepEqual(session, { authenticated: true, role: 'viewer', nodes: ['local'] });
   const catalog = await http(port, '/api/workspace', { headers: view });
   assert.deepEqual(catalog.data.nodes.map(({ id }) => id), ['local']);
   assert.deepEqual((await http(port, '/api/workspace', { headers: operate })).data.nodes.map(({ id }) => id), ['paired-1']);
