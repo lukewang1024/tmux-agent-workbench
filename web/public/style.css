@@ -265,6 +265,7 @@ button:disabled { opacity: .51; cursor: default; }
 .kanban-card-title small, .kanban-owner { color: var(--muted); font-size: 11px; }
 .kanban-owner { padding: 0 9px 7px; overflow-wrap: anywhere; }
 .kanban-assignee { font: inherit; color: var(--accent); text-align: start; }
+.kanban-assignee-error { display: block; color: var(--danger); font-size: 12px; }
 #kanban-task-dialog .kanban-task-sheet { display: flex; flex-direction: column; width: min(100% - 32px, 800px); max-height: min(90dvh, 840px); padding: 0; overflow: hidden; }
 .kanban-task-sheet::before { display: none; }
 .kanban-task-sheet > .sheet-head { flex: none; align-items: start; gap: 12px; margin: 0; padding: 15px 22px 9px; border-bottom: 1px solid var(--line); }

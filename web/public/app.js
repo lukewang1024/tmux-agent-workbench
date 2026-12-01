@@ -2268,10 +2268,17 @@ function showKanbanTask(task, trigger) {
   open();
 }
 
-function openKanbanAssignee(owner, executor) {
-  const machine = machines.find(({ id, state }) => id === 'local' && state === 'online');
-  const agent = kanbanAssignee(machine?.agents || [], owner, executor);
-  if (!agent) { toast(t('kanbanAssigneeUnavailable')); return; }
+async function openKanbanAssignee(owner, executor, trigger) {
+  const local = () => machines.find(({ id, state }) => id === 'local' && state === 'online');
+  let machine = local();
+  let agent = kanbanAssignee(machine?.agents || [], owner, executor);
+  if (!agent) {
+    await refresh(true);
+    if (!trigger.closest('dialog[open]')) return true;
+    machine = local();
+    agent = kanbanAssignee(machine?.agents || [], owner, executor);
+  }
+  if (!agent) return false;
   closeSheet();
   const node = scope === 'all' ? scope : machine.id;
   if (supportsChat(agent) && agent.blockedReason !== 'hook_review') {
@@ -2281,6 +2288,7 @@ function openKanbanAssignee(owner, executor) {
     if (route !== 'agents' || scope !== node) navigate('agents', node);
     openDirectionMember(machine, { agent, pane: agent.pane, title: agent.title, chat: false });
   }
+  return true;
 }
 
 function kanbanNoticeHeading(task, pick) {

@@ -13,9 +13,21 @@ export function kanbanAssignee(agents, owner, executor) {
 
 function assignee(task, t, openAssignee, executor) {
   const label = executor ? executor.title : task.owner.name;
-  const action = button(label, 'kanban-assignee report-author-link', (event) => {
+  let feedback;
+  const action = button(label, 'kanban-assignee report-author-link', async (event) => {
     event.stopPropagation();
-    openAssignee(task.owner, executor);
+    if (action.getAttribute('aria-busy') === 'true') return;
+    feedback?.remove();
+    action.setAttribute('aria-busy', 'true');
+    try {
+      if (!(await openAssignee(task.owner, executor, action))) {
+        feedback = make('span', 'kanban-assignee-error', t('kanbanAssigneeUnavailable'));
+        feedback.setAttribute('role', 'status');
+        action.after(feedback);
+      }
+    } finally {
+      action.removeAttribute('aria-busy');
+    }
   });
   action.setAttribute('aria-label', t(executor ? 'kanbanOpenExecutor' : 'kanbanOpenOwner', { name: label }));
   return action;
