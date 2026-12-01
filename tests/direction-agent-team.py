@@ -799,8 +799,7 @@ def main():
                          diagnostic=screen)
                 print('PASS native Sidebar reveals the foreground subagent on open, pane focus, and window return')
 
-                # Open a fresh Sidebar with a pinned direction and its
-                # independently collapsed copy in the main list.
+                # Open a fresh Sidebar with a direction visible only in Pinned.
                 tmux('set-option', '-w', '-t', lead_window, '@agent_focus', '1')
                 window = tmux('new-window', '-dPF', '#{window_id}', '-t', 'unmanaged:', '-n',
                                'pinned-check', 'exec sleep 120')
@@ -813,8 +812,9 @@ def main():
                     sidebar = wait(lambda: tmux('list-panes', '-t', window, '-f',
                                                 '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
                                    'pinned test Sidebar missing')
-                    wait(lambda: sum('report-notices' in line and '▸' in line for line in screen()) == 2,
-                         'pinned and ordinary groups did not start collapsed', diagnostic=screen)
+                    wait(lambda: any('report-notices' in line and '▸' in line for line in screen()),
+                         'pinned direction did not start collapsed', diagnostic=screen)
+                    assert not any('report-notices' in line for line in screen()[4:]), screen()
                     click_direction_arrow('▸')
                     def pinned_worker():
                         lines = screen()
@@ -834,7 +834,7 @@ def main():
                     wait(lambda: tmux('display-message', '-pt', 'report-notices:', '#{pane_id}') == notice_pane
                          and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
                          'pinned child did not open the target pane')
-                print('PASS native Sidebar pinned directions expand independently and open the correct subagent')
+                print('PASS native Sidebar shows a pinned direction once, expands it and opens the correct executor')
 
         finally:
             run(['tmux', '-S', socket, 'kill-server'])

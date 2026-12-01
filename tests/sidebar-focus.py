@@ -209,10 +209,10 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
 
         # Normal scrolling never dislodges the focus cards.
         tmux('send-keys', '-t', sidebar, '-N', '12', 'Down')
-        wait(lambda: screen()[6].strip() != 'a-target', 'ordinary list did not scroll')
+        wait(lambda: screen()[6].strip() != 'b-agent', 'ordinary list did not scroll')
         assert 'Priority task' in screen()[1] and 'plain-shell' in screen()[3], screen()
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'a-target', 'Home did not restore the top')
+        wait(lambda: screen()[6].strip() == 'b-agent', 'Home did not restore the first unpinned group')
 
         # The selected ordinary agent can be toggled without visiting its pane.
         tmux('select-pane', '-t', sidebar)
@@ -222,7 +222,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'\x1b[<35;5;4M')
         drain(.2)
         tmux('send-keys', '-t', sidebar, 'Home')
-        tmux('send-keys', '-t', sidebar, '-N', '3', 'Down')
+        tmux('send-keys', '-t', sidebar, '-N', '2', 'Down')
         drain(.3)
         b_window = tmux('display-message', '-p', '-t', 'b-agent', '#{window_id}')
         os.write(master, b'p')
@@ -232,10 +232,11 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', b_window, '@agent_focus') == '', 'unfocus b')
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'a-target', 'ordinary list did not return to top')
+        wait(lambda: screen()[6].strip() == 'b-agent', 'ordinary list did not return to top')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '', 'remove with p')
-        wait(lambda: 'plain-shell' in screen()[1], 'updated focus cards')
+        wait(lambda: 'plain-shell' in screen()[1] and any('Priority task' in line for line in screen()[4:]),
+             'unpinned task returns to the ordinary list')
         tmux('send-keys', '-t', sidebar, 'Home', 'Down')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '1', 'add with p')
