@@ -7,6 +7,38 @@ const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'
 const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
 const sourceAliases = { jsonl: 'json', bashrc: 'bash', zshrc: 'bash' };
 
+export function renderMarkdownAtLine(markdown, text, line) {
+  if (!line || line > text.split(/\r\n|\r|\n/).length) return markdown.render(text);
+  const env = {};
+  const tokens = markdown.parse(text, env);
+  const requested = line - 1;
+  let match;
+  let closest = Infinity;
+  let span = Infinity;
+  for (const token of tokens) {
+    if (!token.map || token.hidden || token.type === 'inline') continue;
+    const [start, end] = token.map;
+    const distance = Math.max(start - requested, requested - end + 1, 0);
+    if (distance < closest || (distance === closest && end - start <= span)) {
+      match = token;
+      closest = distance;
+      span = end - start;
+    }
+  }
+  match?.attrSet('data-file-line', String(line));
+  return markdown.renderer.render(tokens, markdown.options, env);
+}
+
+export function revealWorkspaceLine(page) {
+  requestAnimationFrame(() => {
+    const anchor = page.querySelector('[data-file-line-pending]');
+    if (!anchor?.getClientRects().length || !page.clientHeight) return;
+    const offset = anchor.getBoundingClientRect().top - page.getBoundingClientRect().top;
+    page.scrollTop += offset - Math.max(12, (page.clientHeight - anchor.offsetHeight) / 2);
+    delete anchor.dataset.fileLinePending;
+  });
+}
+
 function renderSourceFile(text, name, line) {
   const contents = text.replace(/\r\n?/g, '\n');
   const lineCount = contents.split('\n').length;
@@ -26,9 +58,9 @@ function renderSourceFile(text, name, line) {
   if (line && line <= lineCount) {
     const highlight = make('mark', 'workspace-file-line');
     highlight.setAttribute('aria-hidden', 'true');
+    highlight.dataset.fileLinePending = '';
     highlight.style.setProperty('--line-index', line - 1);
     view.prepend(highlight);
-    requestAnimationFrame(() => highlight.scrollIntoView({ block: 'center', inline: 'nearest' }));
   }
   return view;
 }
@@ -74,10 +106,23 @@ export function renderWorkspaceFile(file, source, { fileMarkdown, openLink, read
   }
   const text = new TextDecoder().decode(Uint8Array.from(atob(file.content), (character) => character.charCodeAt(0)));
   if (!source.line && /\.(?:mmd|mermaid)$/i.test(file.name)) return diagramFigure(text, t);
-  if (file.mime === 'text/markdown' && !source.line) {
+  if (file.mime === 'text/markdown') {
     const article = make('article', 'message-content');
     const template = make('template');
-    template.innerHTML = fileMarkdown.render(text);
+    template.innerHTML = renderMarkdownAtLine(fileMarkdown, text, source.line);
+    const marker = template.content.querySelector('[data-file-line]');
+    if (marker) {
+      let block = marker.closest('pre') || marker;
+      if (marker.matches('pre > code.language-mermaid')) {
+        // Diagram rendering replaces the pre element. Keep the line target around it.
+        const wrapper = make('div');
+        block.replaceWith(wrapper);
+        wrapper.append(block);
+        block = wrapper;
+      }
+      block.classList.add('workspace-markdown-line');
+      block.dataset.fileLinePending = '';
+    }
     const base = 'file://' + encodePath(file.path);
     workspaceImages(article, template.content, base, { source, readFile, t });
     for (const link of template.content.querySelectorAll('a[href]')) {

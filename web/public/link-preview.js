@@ -1,4 +1,4 @@
-import { renderWorkspaceFile } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
+import { renderWorkspaceFile, revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, embeddedImageURL } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { androidMirrorHost, androidOrigin, githubMarkdownEndpoint } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -323,7 +323,9 @@ export function createLinkPage(url, source, options) {
     loadContent(status, async () => {
       try {
         const file = await options.readFile(source.target, source.path);
-        return [renderWorkspaceFile(file, source, options)];
+        const content = renderWorkspaceFile(file, source, options);
+        if (source.line) revealWorkspaceLine(page);
+        return [content];
       } catch (error) {
         const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
           : error.code === 'file_preview_outside' ? 'filePreviewOutside'

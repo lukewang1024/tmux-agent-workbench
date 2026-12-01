@@ -3,9 +3,11 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import MarkdownIt from 'markdown-it';
 import { readWorkspaceFile } from '../file-preview.mjs';
 import { githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
 import { embeddedImageURL } from '../public/image-viewer.js';
+import { renderMarkdownAtLine } from '../public/file-preview.js';
 import { previewResponseError } from '../public/link-preview.js';
 import { androidDocURL } from '../android-docs.mjs';
 
@@ -146,6 +148,16 @@ test('file links preserve the path and supported line anchors', () => {
   for (const href of ['file://a-machine/share/a', 'https://example.com/a', '//example.com/a', '#heading', '/x%00', '/x%zz']) {
     assert.equal(workspaceLink(href), null);
   }
+});
+
+test('Markdown line links mark the matching rendered block and preserve formatting', () => {
+  const md = MarkdownIt({ html: false, breaks: true });
+  const text = '# Introduction\r\n\r\n## Section\r\n\r\n- **first**\r\n- second\r\n\r\n| heading |\r\n| - |\r\n| value |\r\n\r\n```js\r\nconsole.log(1);\r\n```';
+  assert.match(renderMarkdownAtLine(md, text, 3), /<h2 data-file-line="3">Section<\/h2>/);
+  assert.match(renderMarkdownAtLine(md, text, 5), /<li data-file-line="5"><strong>first<\/strong>/);
+  assert.match(renderMarkdownAtLine(md, text, 10), /<tr data-file-line="10">\s*<td>value<\/td>/);
+  assert.match(renderMarkdownAtLine(md, text, 13), /<pre><code data-file-line="13" class="language-js">/);
+  assert.equal(renderMarkdownAtLine(md, text, 99), md.render(text));
 });
 
 test('file previews read bounded content from the selected workspace and reject escapes', async (t) => {

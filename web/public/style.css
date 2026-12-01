@@ -741,6 +741,12 @@ button { touch-action: manipulation; }
 .workspace-file-source .workspace-file-gutter { position: sticky; z-index: 2; inset-inline-start: 0; padding-inline-end: 8px; border-inline-end: 1px solid var(--line); background: var(--paper); color: var(--muted); text-align: end; user-select: none; }
 .workspace-file-text { padding-inline: 8px; }
 .workspace-file-line { position: absolute; inset: calc(var(--line-index) * var(--file-line-height)) 0 auto; block-size: var(--file-line-height); background: var(--active); pointer-events: none; }
+.link-document .workspace-markdown-line {
+  background: color-mix(in srgb, var(--accent) 14%, var(--paper));
+  outline: 1px solid color-mix(in srgb, var(--accent) 55%, var(--line));
+  outline-offset: 2px;
+  border-radius: 3px;
+}
 .workspace-file-text :is(.hljs-comment, .hljs-quote) { color: var(--muted); }
 .workspace-file-text :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-tag) { color: var(--code-keyword); }
 .workspace-file-text :is(.hljs-string, .hljs-regexp, .hljs-addition) { color: var(--code-string); }

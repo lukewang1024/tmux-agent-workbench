@@ -1,4 +1,5 @@
 import { bindBackButton } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { linkPreviewSource, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
@@ -36,7 +37,10 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
         pages.append(page);
         tab.page = page;
       }
-      if (tab.page) tab.page.hidden = !current;
+      if (tab.page) {
+        tab.page.hidden = !current;
+        if (current && tab.source.kind === 'file' && tab.source.line) revealWorkspaceLine(tab.page);
+      }
     }
     tabBar.render(tabs, selected);
   }
