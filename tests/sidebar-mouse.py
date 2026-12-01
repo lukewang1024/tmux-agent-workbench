@@ -84,10 +84,10 @@ def check(height, target, section='agent'):
                                       env=env, stdin=slave, stdout=slave, stderr=slave,
                                       start_new_session=True)
             wait_for(lambda: any('Task ' in line for line in screen()), 'sidebar did not render')
-            def source_cards_marked(expected):
+            def source_card_marked(expected):
                 lines = screen()
                 titles = [index for index, line in enumerate(lines) if 'Task z-source' in line]
-                return len(titles) == 2 and all(
+                return len(titles) == 1 and all(
                     index + 1 < len(lines)
                     and lines[index].startswith('▏') == expected
                     and lines[index + 1].startswith('▏') == expected
@@ -97,19 +97,19 @@ def check(height, target, section='agent'):
             def marker_color_matches(color):
                 lines = tmux('capture-pane', '-p', '-e', '-t', sidebar).splitlines()
                 markers = [line.partition('▏')[0] for line in lines if '▏' in line]
-                return len(markers) == 4 and all(f'38;5;{color}m' in prefix for prefix in markers)
+                return len(markers) == 2 and all(f'38;5;{color}m' in prefix for prefix in markers)
 
             if support is not None:
-                wait_for(lambda: source_cards_marked(True), 'both lines of the foreground cards must be marked')
+                wait_for(lambda: source_card_marked(True), 'both lines of the single pinned foreground card must be marked')
                 wait_for(lambda: marker_color_matches(72), 'foreground markers did not use the idle color')
                 tmux('select-pane', '-t', main, '-T', '⠴ Task z-source')
                 wait_for(lambda: marker_color_matches(166), 'foreground markers did not follow the working state')
                 tmux('select-pane', '-t', main, '-T', 'Ready')
                 wait_for(lambda: marker_color_matches(72), 'foreground markers did not return to the idle color')
                 tmux('select-pane', '-t', support)
-                wait_for(lambda: source_cards_marked(False), 'foreground marker remained while the shell was active')
+                wait_for(lambda: source_card_marked(False), 'foreground marker remained while the shell was active')
                 tmux('select-pane', '-t', main)
-                wait_for(lambda: source_cards_marked(True), 'foreground marker did not return to the Agent')
+                wait_for(lambda: source_card_marked(True), 'foreground marker did not return to the Agent')
             # Let the initial snapshot select the current agent, then browse back
             # to the top without giving the sidebar focus, as mouse scrolling does.
             drain(1.3)
@@ -194,7 +194,7 @@ def check(height, target, section='agent'):
             assert tmux('list-clients', '-F', '#{pane_id}') == sidebar
             if height == 40:
                 drain(1.3)
-                assert source_cards_marked(True), screen()
+                assert source_card_marked(True), screen()
                 assert not any(line.startswith('▏') and target in line for line in screen())
                 print('PASS: foreground markers follow Agent status and pane focus and survive sidebar selection')
                 # Hover over another Agent and use the real keyboard binding.
