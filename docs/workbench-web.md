@@ -1,12 +1,16 @@
 # Workbench Web
 
-Workbench Web is an optional, single-operator PWA distributed in the
-tmux-agent-workbench source tree. The gateway joins the local tmux server with
-any machines you explicitly pair. Use the top-left menu to switch between
-Agents, Sessions, Machines and Profile, and the machine picker to change scope.
+Workbench Web is an optional PWA distributed in the tmux-agent-workbench
+source tree. The gateway joins the local tmux server with any machines you
+explicitly pair. The top-left menu switches between Agents, Kanban and Sessions
+and contains the machine picker and Settings. Refresh returns to the current
+page and conversation in the same tab.
 The Agents and Sessions lists use the Sidebar's grouping, priority, status
 colors and pins. Pinning and sorting update the same state on the target machine
-that its Sidebar reads.
+that its Sidebar reads. Open Search from any of the three pages, or press
+`Ctrl+K` (`Command+K` on macOS). Search follows the selected machine scope.
+The local Kanban is searchable by task number or title when the scope includes
+the gateway machine. Select a task result to open its card.
 
 The Agent view opens the original Codex conversation. A fresh Agent can receive
 its first message while its transcript is empty. Workbench thread metadata or
@@ -14,7 +18,9 @@ the rollout open in the verified Codex process identifies the saved conversation
 Scroll up to load earlier messages. Messages can be copied individually or
 together through the selection control. Chat sends follow-ups while the Agent
 is idle, working or done. Codex handles submitting the message in the active
-conversation. Respond to permission prompts on the Agent's machine.
+conversation. Open the Agent's terminal for CLI permission prompts. The
+conversation activity panel shows pending Workbench confirmations and queued
+messages. Assignments and Executor reports appear as cards with the sender.
 Use **Attach images** or paste an image into the composer to send up to three
 images with an optional caption. Remote Agents need an updated Web connector.
 Press **Enter** to send from the composer. Hold **Shift**, **Ctrl**, **Alt**, or
@@ -40,14 +46,13 @@ available in its workspace. Selecting a suggestion fills in the draft. Send a
 slash command to run it, and open the session Pane for commands that require
 further terminal interaction. Drafts and failed sends stay in the browser.
 
-Use the Web **+** menu or the tmux status bar **+** menu to create a direction
-or add a subdirection to the current managed direction. You can also add a
-subdirection from the direction picker in Web. Enter a name and an optional
-initial goal. Workbench starts the new owner in its own tmux window and adds it
-to the direction picker. The direction owner receives the new member through
-the usual direction updates.
+Use **New Direction** from the Web or tmux status bar **+** menu. In a
+managed direction, use **Add Executor** in either menu or in the Web
+conversation's direction picker. Enter a name and an optional initial goal.
+Workbench starts the Executor in a separate tmux window. In Web, open it once
+the conversation becomes available.
 
-Choose a web link preference in **Profile → Settings**. **Smart preview** is
+Choose a web link preference in **Settings**. **Smart preview** is
 the default. Workbench renders public GitHub Markdown files and READMEs,
 pull request file diffs, GitHub Docs, MDN and Android Developers in the
 preview iframe. Allowlisted web.dev articles and guides use Readability in the
@@ -66,8 +71,9 @@ text, Markdown and PNG, JPEG, GIF or WebP files up to 768 KiB from the Agent's
 workspace. Source previews show line numbers and highlight recognized languages.
 A line suffix such as `src/example.js:24` opens and highlights that line.
 Remote file previews require a connector that supports the file preview command.
-Markdown previews show embedded images from the Agent workspace, HTTPS links
-and raster data URLs. Select an image to open the zoomable image viewer.
+Markdown previews show embedded workspace images and raster data URLs.
+External images and frames load when you select them. Select a loaded image to
+open the zoomable image viewer.
 
 Use **Preview diagram** on a Mermaid code block in a conversation to open the
 diagram in the sidebar. Markdown previews render Mermaid diagrams inline, and
@@ -122,7 +128,7 @@ or --origin value to the invite command.
 Open the resulting link and create a Passkey using the device's screen lock.
 Invitations expire after ten minutes and are consumed by successful enrollment.
 Treat an unused invitation like a credential. For another device, open
-Profile → Passkeys on a signed-in device and choose **Set up another device**.
+Settings → Passkeys on a signed-in device and choose **Set up another device**.
 Copy the link to the device you want to set up and open it in Chrome.
 Passkey management requires a Passkey session. On a localhost configuration,
 open /browser-sign-in at the configured origin to sign in for key management.
@@ -171,7 +177,7 @@ The SSH forward carries the direct connection and Workbench opens without a
 Passkey. Chrome treats localhost as a secure context for Service Workers.
 
 Choose Add to home screen, then Install in
-Chrome. You can also use the installation control in Profile → Settings. Keep the
+Chrome. You can also use the installation control in Settings. Keep the
 tunnel running whenever you open or use the installed app. The service worker
 caches the app shell and provider icons. The top banner shows one notification
 at a time. The bell keeps updates, Agent completions and recent operation

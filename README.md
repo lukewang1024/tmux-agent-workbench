@@ -69,7 +69,7 @@ can also run the [Workbench CLI](#commands) on its host.
 | Directions and Executors | Create a direction or add an Executor. Expand a direction and focus a member, including from Pinned. | Same creation and list navigation. The conversation header also switches between the Owner and Executors. | Shared core actions. An equivalent member switcher could be added to the tmux Agent menu. |
 | Pins and manual order | Pin Agents and sessions. Read the shared manual Agent order. Inbox and Retrospective lead Agents only. | Same pins and fixed positions. Drag or use the keyboard to reorder ordinary pinned Agents. | Shared Agent order per server. Direct reorder controls are missing in tmux; both interfaces use the new order after refresh. |
 | Session and pane navigation | Search and switch to a session, window or pane. | Expand a session to browse windows and open a pane. | Same targets with different navigation. |
-| Find an Agent or session | Searchable Agent and session switchers in the current server. | Workspace search across the selected machines. | Shared lookup within one server. Multi-host search requires a gateway or another aggregator. |
+| Find an Agent, session or task | Searchable Agent and session switchers in the current server. | Workspace search for Agents, sessions and local Kanban tasks within the selected machine scope. | Shared Agent and session lookup on one server. The PWA also searches tasks and spans paired servers. |
 | Launch and close | Launch Agents with local profile choices, create panes and windows, and close targets through the menus. | Launch using the target machine's saved settings, open a new terminal and close eligible Agents. | Common actions exist. Web launch settings and management of non-Agent panes, windows and sessions have fewer controls. |
 | Move an Agent | Native tmux and Workbench CLI operations are available. The Sidebar item menu has no equivalent direction picker. | Drag or choose **Move Agent** for eligible windows on the same machine. | A Sidebar move action can use the same Workbench rules. Moving a live pane to another machine would require runtime migration. |
 | Terminal and approval prompts | Focus the native pane and interact with its CLI. | Open the Agent's pane in a terminal overlay and enter input; blocked chats link to it. | Both reach the approval prompt. Native attach, key maps, client geometry and pane layouts stay with tmux. Browser terminals have a separate input lease; split panes retain their tmux dimensions. |
@@ -181,8 +181,8 @@ choices when VS Code is available.
 Switch and Close each list Agent, Window, Pane and Session; Close confirms its
 target. Extract is in the menu and has its own status-bar button beside
 Workbench. Detach, Host / SSH and CPU / resources remain available. The `+`
-status-bar shortcut launches the last-used Agent setup directly, or opens
-Create when no setup has been saved.
+status-bar shortcut opens Create, including New Direction and, in a managed
+direction, Add Executor. Use **Agent → Quick create** to reuse a saved setup.
 The Sidebar status-bar control opens Sidebar actions directly: visibility,
 details (`d`), next attention (`n`) and reload (`r`). All action menus use the
 custom menu component, including shell-defined menu providers through a
@@ -555,8 +555,9 @@ new-window and VS Code choices when VS Code is available. Switch and Close each
 list Agent, Window, Pane and Session;
 Close confirms its target. Layout contains pane arrangements. Extract is in the menu and has its
 own status-bar button. Detach, Host / SSH and CPU / resources remain available.
-The `+` shortcut repeats the last successful Agent setup, or opens Create when
-no setup has been saved. Sidebar's icon opens its own actions only.
+The `+` shortcut opens Create. In a managed direction it offers Add Executor.
+Use **Agent → Quick create** to reuse the last successful Agent setup.
+The Sidebar icon opens Sidebar actions.
 
 Switch Window lists only the source Session's windows; Switch Pane lists only
 its Window's panes. Sessions and running Agents have separate server-wide views.
