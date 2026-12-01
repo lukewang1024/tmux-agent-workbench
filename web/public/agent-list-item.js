@@ -1,19 +1,20 @@
+import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, executorCountLabel } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-function subtitle(item, { t, sidebar, pinnedSection, kindName }) {
+function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
   if (item.sessionRecord) {
     return [t('agentCount', { count: item.agentCount }), item.branch].filter(Boolean).join(' · ');
   }
-  if (item.expert) {
+  if (role === AgentRole.Owner) {
     const count = item.team?.workers;
+    const owner = agentRoleLabel(t, role);
     return Number.isSafeInteger(count) && count > 0
-      ? t('directionExpertSubtitleWithCount', { count })
-      : t('directionExpertSubtitle');
+      ? t('agentOwnerWithCount', { owner, executors: executorCountLabel(t, count) })
+      : owner;
   }
-  const directionMember = item.worker?.direction || item.direction || item.pane?.directionSubowner;
-  const role = directionMember ? t('kanbanExecutor') : item.worker?.title || kindName;
-  if (pinnedSection && directionMember && item.session) return [role, item.session].join(' · ');
-  return [role, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
+  const label = agentRoleLabel(t, role) || item.worker?.title || kindName;
+  if (pinnedSection && role === AgentRole.Executor && item.session) return [label, item.session].join(' · ');
+  return [label, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
 }
 
 function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
@@ -28,7 +29,7 @@ function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSe
   if (!session && !direction) control.append(make('span', 'team-count', String(item.team.workers)));
   const label = session ? t(expanded ? 'collapseSession' : 'expandSession', { session: item.title })
     : t(direction ? 'directionWorkers' : 'teamWorkers',
-      { count: item.team.workers, blocked: item.team.blocked, done: item.team.done });
+      { executors: executorCountLabel(t, item.team.workers), blocked: item.team.blocked, done: item.team.done });
   control.setAttribute('aria-label', label);
   control.setAttribute('aria-expanded', String(expanded));
   control.dataset.listItemFocus = focusId;
@@ -38,10 +39,11 @@ function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSe
 
 export function agentListItem(item, options) {
   const { t, key, current, focusKey, sidebar, icon, state, color, pinned, pinnedSection, pinnedMember, open, mountMenu } = options;
+  const role = agentRole(item);
   const container = make('div', 'record-row');
   container.classList.toggle('worker-row', Boolean(item.worker));
   container.classList.toggle('direction-member-row', Boolean(item.worker?.direction && !pinnedSection));
-  container.classList.toggle('expert-row', Boolean(item.expert));
+  container.classList.toggle('expert-row', role === AgentRole.Owner);
   container.classList.toggle('session-record', Boolean(item.sessionRecord));
   container.style.setProperty('--state-color', color);
 
@@ -52,8 +54,9 @@ export function agentListItem(item, options) {
   if (focusKey === row.dataset.listItemFocus) restoreFocusOnFrame(row);
 
   const copy = make('span', 'record-copy');
-  const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
-  copy.append(make('b', '', title), make('span', 'agent-meta', subtitle(item, options)));
+  const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
+  const title = agentRoleTitle(t, name, role);
+  copy.append(make('b', '', title), make('span', 'agent-meta', subtitle(item, role, options)));
   if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
   row.append(icon, copy);
 

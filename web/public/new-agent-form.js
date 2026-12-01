@@ -1,3 +1,4 @@
+import { AgentRole, LaunchRole, agentRoleLabel, executorAction } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const canCreateSession = (node) => node?.agentSessionCreation
@@ -40,7 +41,7 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
   }
 
   function selectedNode() { return online.find(({ id }) => id === machine.value); }
-  const createsSession = () => mode.value === 'direction' || mode.value === 'session';
+  const createsSession = () => mode.value === LaunchRole.Direction || mode.value === 'session';
   const addsSubdirection = () => mode.value === 'add-subdirection';
 
   function update() {
@@ -51,11 +52,11 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
     sessionLabel.hidden = creating;
     nameLabel.hidden = !creating;
     name.required = creating;
-    submit.textContent = t(adding ? 'addSubdirection'
-      : node?.directionSubdirectionCreation && mode.value === 'direction' ? 'newDirection' : 'newAgent');
+    submit.textContent = adding || mode.value === LaunchRole.Executor ? executorAction(t)
+      : t(node?.directionSubdirectionCreation && mode.value === LaunchRole.Direction ? 'newDirection' : 'newAgent');
     summary.textContent = !node ? t('noOnlineMachines')
-      : mode.value === 'direction' ? t('directionLaunchHint')
-      : mode.value === 'subagent' ? t('subagentLaunchHint')
+      : mode.value === LaunchRole.Direction ? t('directionLaunchHint', { role: agentRoleLabel(t, AgentRole.Owner) })
+      : mode.value === LaunchRole.Executor ? executorAction(t, 'executorLaunchHint')
       : adding ? (session.value ? '' : t('chooseManagedDirection'))
       : tool ? t('launchUsing', { tool: toolName(tool) })
       : canCreateSession(node) ? '' : t('noAgentLauncher');
@@ -76,18 +77,18 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
   function modes() {
     const node = selectedNode();
     const roles = node?.sidebar?.directionLaunch
-      ? [['direction', 'newDirection']]
-      : [['agent', 'newAgent'], ['session', 'newTmuxSession'], ['direction', 'newDirection']];
-    if (node?.directionSubdirectionCreation) roles.push(['add-subdirection', 'addSubdirection']);
-    else if (node?.sidebar?.directionLaunch) roles.unshift(['subagent', 'newSubagent']);
+      ? [[LaunchRole.Direction, t('newDirection')]]
+      : [['agent', t('newAgent')], ['session', t('newTmuxSession')], [LaunchRole.Direction, t('newDirection')]];
+    if (node?.directionSubdirectionCreation) roles.push(['add-subdirection', executorAction(t)]);
+    else if (node?.sidebar?.directionLaunch) roles.unshift([LaunchRole.Executor, executorAction(t)]);
     const options = roles.filter(([role]) => {
       if (role === 'add-subdirection') return node?.directionSubdirectionCreation;
-      if (role === 'direction') return canCreateDirection(node);
-      if (role === 'agent' || role === 'subagent') {
+      if (role === LaunchRole.Direction) return canCreateDirection(node);
+      if (role === 'agent' || role === LaunchRole.Executor) {
         return node?.sessions?.some(({ pane }) => pane) && (node.sidebar?.directionLaunch || node.sidebar?.launchTool);
       }
       return canCreateSession(node);
-    }).map(([value, key]) => ({ value, label: t(key) }));
+    }).map(([value, label]) => ({ value, label }));
     setPicker(mode, t('createType'), options, mode.value, () => {
       locations(session.value);
       if (createsSession()) name.focus();
@@ -109,7 +110,7 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, toolNa
     }
     const destination = createsSession() ? { newSession: name.value.trim() }
       : { session: target.id, pane: target.pane.key };
-    if (mode.value === 'direction' || mode.value === 'subagent') destination.role = mode.value;
+    if (mode.value === LaunchRole.Direction || mode.value === LaunchRole.Executor) destination.role = mode.value;
     machine.disabled = mode.disabled = session.disabled = name.disabled = submit.disabled = true;
     try {
       await launch(node, destination);

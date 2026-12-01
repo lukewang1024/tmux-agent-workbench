@@ -1,3 +1,4 @@
+import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, executorAction, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
@@ -526,7 +527,8 @@ function stateToken(state, machine) {
 }
 
 function withMachine(item, machine) {
-  return { ...item, node: machine.id, host: machine.name };
+  const title = item.sessionRecord ? item.title : agentRoleTitle(t, item.title, agentRole(item));
+  return { ...item, title, node: machine.id, host: machine.name };
 }
 
 function workspaceRecords(machine, targetRoute) {
@@ -771,7 +773,7 @@ async function moveAgent(item, machine, destination) {
       node: machine.id, agent: item.id, pane: item.pane.key, source: item.pane.session,
       destination: destination.id, direction: destination.moveDirection,
     });
-    const owner = machine.agents?.find((agent) => agent.expert && agent.pane.session === destination.id);
+    const owner = machine.agents?.find((agent) => isDirectionOwner(agent) && agent.pane.session === destination.id);
     if (owner) expandedTeams.add(machine.id + '/' + owner.id);
     toast(t('agentMoved', { direction: destination.title }));
   } catch (error) {
@@ -1196,18 +1198,16 @@ function showDirectionChats() {
   if (trigger.disabled || (!canAdd && (chats?.members.length || 0) < 2)) return;
   const from = activeKey;
   const originRoute = route;
-  const roles = { owner: chats.team ? 'directionOwner' : 'directionExpert',
-    subowner: 'directionSubowner', worker: 'directionTeamWorker', subagent: 'subagent' };
   const rows = chats.members.map((item) => {
     const key = item.pane.key;
     const current = key === chats.pane;
     const detail = [
-      t(roles[item.role]), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
-      item.role === 'subowner' && item.pane.directionComplete && t('done'),
+      agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
+      item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && t('done'),
       item.agent?.blockedReason === 'hook_review' && t('blockedHookReview'),
       !item.chat && t('openTerminal'), current && t('currentConversation'),
     ].filter(Boolean).join(' · ');
-    const row = choice(item.title, detail, () => {
+    const row = choice(agentRoleTitle(t, item.title, item.role), detail, () => {
       closeSheet();
       const latest = directionChats();
       if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
@@ -1222,7 +1222,7 @@ function showDirectionChats() {
   });
   if (canAdd) {
     const target = { node: chats.machine.id, session: chats.session, direction: chats.direction };
-    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(target, trigger));
+    const add = choice(executorAction(t), '', () => showSubdirectionForm(target, trigger));
     add.prepend(glyph('plus'));
     rows.push(add);
   }
@@ -1271,7 +1271,7 @@ function showSubdirectionForm(target, trigger) {
       openDirectionMember(machine, created);
     },
   });
-  anchoredSheet(trigger, t('addSubdirection'), form);
+  anchoredSheet(trigger, executorAction(t), form);
 }
 
 function paintDetail() {
@@ -1324,7 +1324,7 @@ function renderSessionTree(session) {
   const tree = make('div', 'pane-tree');
   for (const window of session.windows || []) {
     const group = make('section', 'window-group');
-    group.append(make('h4', 'subheading', window.index + ': ' + window.title));
+    group.append(make('h4', 'subheading', window.index + ': ' + directionWindowTitle(t, window.title, window.panes)));
     for (const pane of window.panes) {
       const title = t('sessionPane', { index: pane.index, pane: pane.pane });
       const container = make('div', 'pane-actions');
@@ -1375,7 +1375,7 @@ function paintSessionPanes(empty) {
   const session = activeKey;
   const options = windows.flatMap((window) => window.panes.map((item) => ({
     value: item.key, label: t('sessionPane', { index: item.index, pane: item.pane }),
-    group: window.index + ': ' + window.title,
+    group: window.index + ': ' + directionWindowTitle(t, window.title, window.panes),
   })));
   setPicker(picker, t('sessionPanes'), options, pane.key, (key) => {
     if (route !== 'sessions' || activeKey !== session) return;
@@ -2340,8 +2340,7 @@ function kanbanNoticeHeading(task, pick) {
 function renderQueuedMessage(row) {
   const item = make('div', 'chat-queue-item');
   const machine = machines.find(({ id }) => id === active?.node);
-  const metadata = workbenchMessage(row, active?.direction, machine?.agents || [],
-    t('directionReportAuthor'), t('directionExpert'));
+  const metadata = workbenchMessage(row, active?.direction, machine?.agents || [], t);
   let text = row.text;
   const reply = metadata ? null : parseQuotedPrompt(text);
   if (metadata?.kind === 'status') {
@@ -2522,8 +2521,6 @@ function renderHistory(target, added, older) {
   if (target.rows.size === added.length) messages.replaceChildren();
   const machine = machines.find(({ id }) => id === active.node);
   const roster = machine?.agents || [];
-  const reportAuthor = t('directionReportAuthor');
-  const assignmentAuthor = t('directionExpert');
   const rows = added.map((row) => {
     if (row.role === 'stopped') {
       const notice = make('p', 'turn-stopped', t('turnStopped'));
@@ -2531,7 +2528,7 @@ function renderHistory(target, added, older) {
       return notice;
     }
     const human = row.role === 'user';
-    const workbench = workbenchMessage(row, active.direction, roster, reportAuthor, assignmentAuthor);
+    const workbench = workbenchMessage(row, active.direction, roster, t);
     const element = make('article', human ? 'message human' : 'message');
     if (workbench) {
       element.classList.add('workbench-' + workbench.kind);
@@ -3217,7 +3214,7 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
   if (route === 'agents') {
     closeSheet();
     toolDetails.close();
-    const label = title || active?.title || pane.windowName || pane.pane;
+    const label = directionWindowTitle(t, title || active?.title || pane.windowName || pane.pane, [pane]);
     pushChatLayer({ agentTerminal: { node, pane: pane.key, title: label } });
     showAgentTerminal(node, pane, label, trigger);
     if (takeInput) terminalView.takeInput();

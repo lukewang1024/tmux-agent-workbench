@@ -1,3 +1,7 @@
+import { DirectionMemberKind, directionMemberKind, roleForDirectionMember } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+
+const { Owner, SubdirectionOwner, TeamWorker, WindowAgent } = DirectionMemberKind;
+
 export function directionConversations(machine, sessionId, direction) {
   if (!machine || !sessionId || !direction) return null;
   const session = machine.sessions?.find(({ id }) => id === sessionId);
@@ -6,10 +10,11 @@ export function directionConversations(machine, sessionId, direction) {
 
   function add(pane, agent) {
     const chat = Boolean(agent?.chat ?? agent?.structured);
-    const role = agent?.expert || pane.directionExpert ? 'owner' : pane.directionSubowner ? 'subowner'
-      : pane.directionTeamWorker ? 'worker' : 'subagent';
-    const title = agent?.title || (role === 'owner' && session?.title) || pane.windowName || pane.pane;
-    if (!members.has(pane.key) || chat) members.set(pane.key, { pane, agent, role, title, chat });
+    const kind = directionMemberKind(agent, pane);
+    const title = agent?.title || (kind === Owner && session?.title) || pane.windowName || pane.pane;
+    if (!members.has(pane.key) || chat) {
+      members.set(pane.key, { pane, agent, kind, role: roleForDirectionMember(kind), title, chat });
+    }
   }
 
   for (const agent of machine.agents || []) {
@@ -19,21 +24,22 @@ export function directionConversations(machine, sessionId, direction) {
   }
   for (const pane of panes.values()) {
     if (pane.direction !== direction || members.has(pane.key)) continue;
-    if (pane.directionExpert || pane.directionSubowner || pane.directionParent || pane.directionTeamWorker) add(pane);
+    const kind = directionMemberKind(null, pane);
+    if (kind !== WindowAgent || pane.directionParent) add(pane);
   }
 
-  const rank = { owner: 0, subowner: 1, worker: 2, subagent: 2 };
-  const ordered = [...members.values()].sort((a, b) => rank[a.role] - rank[b.role]);
-  const main = ordered.find(({ role }) => role === 'owner');
-  const team = ordered.some(({ role, pane }) => role === 'subowner' || role === 'worker' || pane.directionParent);
-  const owners = new Map(ordered.filter(({ role }) => role === 'owner' || role === 'subowner')
+  const rank = { [Owner]: 0, [SubdirectionOwner]: 1, [TeamWorker]: 2, [WindowAgent]: 2 };
+  const ordered = [...members.values()].sort((a, b) => rank[a.kind] - rank[b.kind]);
+  const main = ordered.find(({ kind }) => kind === Owner);
+  const team = ordered.some(({ kind, pane }) => kind === SubdirectionOwner || kind === TeamWorker || pane.directionParent);
+  const owners = new Map(ordered.filter(({ kind }) => kind === Owner || kind === SubdirectionOwner)
     .map((entry) => [entry.pane.pane, entry]));
   const counts = new Map();
   for (const { title } of ordered) counts.set(title, (counts.get(title) || 0) + 1);
   return {
-    name: session?.title, team,
+    name: session?.title,
     members: ordered.map((entry) => {
-      const fallback = team && (entry.role === 'subowner' || entry.role === 'subagent') ? main : undefined;
+      const fallback = team && (entry.kind === SubdirectionOwner || entry.kind === WindowAgent) ? main : undefined;
       const owner = entry.pane.directionParent ? owners.get(entry.pane.directionParent) : fallback;
       return {
         ...entry, repeatedTitle: counts.get(entry.title) > 1,

@@ -1,3 +1,4 @@
+import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
@@ -239,7 +240,7 @@ export class LocalNode {
     const sidebarRows = sidebar?.agentRows || [];
     const experts = new Set(sidebarRows.filter((item) => item.expert).map((item) => item.id));
     const workers = new Map(sidebarRows.filter((item) => item.worker?.direction).map(({ id, worker }) => [id, worker]));
-    const directionSessions = new Map(raw.filter((pane) => pane.directionExpert).map((pane) => [pane.session, pane.direction]));
+    const directionSessions = new Map(raw.filter((pane) => isDirectionOwner(null, pane)).map((pane) => [pane.session, pane.direction]));
     const movable = agentMove.status === 'fulfilled' && agentMove.value;
     const windowAgents = new Map();
     if (movable) {
@@ -278,10 +279,13 @@ export class LocalNode {
         structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
         ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
       };
+      const memberKind = directionMemberKind(record);
+      if (memberKind) record.directionMemberKind = memberKind;
       if (movable && location && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus
           && windowAgents.get(location.window) === 1
           && sessionWindows.get(location.session)?.get(location.window)?.panes.every((pane) =>
-            !(pane.directionExpert || pane.directionSubowner || pane.teamPane || pane.linked))) {
+            !([DirectionMemberKind.Owner, DirectionMemberKind.SubdirectionOwner].includes(directionMemberKind(null, pane))
+              || pane.teamPane || pane.linked))) {
         record.canMove = true;
       }
       if (agent.display_state === 'done' && agent.attention?.kind === 'done' && !agent.attention.seen) {
@@ -316,7 +320,7 @@ export class LocalNode {
         pane,
       };
     });
-    const fixedExperts = agents.filter((agent) => agent.direction && agent.expert && !agent.exited && !agent.stale
+    const fixedExperts = agents.filter((agent) => agent.direction && isDirectionOwner(agent) && !agent.exited && !agent.stale
       && fixedDirectionRanks.has(agent.session))
       .sort((a, b) => fixedDirectionRanks.get(a.session) - fixedDirectionRanks.get(b.session));
     const fixedWindows = new Set(fixedExperts.map((agent) => agent.pane.window));
@@ -332,7 +336,8 @@ export class LocalNode {
         ...(pane && card.orderKey && { pinOrderKey: card.orderKey }),
         ...(agent?.worker && { worker: agent.worker }),
         ...(agent?.fixedPin && { fixedPin: true }),
-        state: agent?.expert || agent?.blockedReason ? agent.state : card.state,
+        ...(agent?.directionMemberKind && { directionMemberKind: agent.directionMemberKind }),
+        state: (agent && (isDirectionOwner(agent) || agent.blockedReason)) ? agent.state : card.state,
         ...(agent?.blockedReason && { blockedReason: agent.blockedReason }),
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
         structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
@@ -463,24 +468,24 @@ export class LocalNode {
   }
 
   async launch({ session, pane, newSession, role }) {
-    if (role === 'direction') {
+    if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchDirection(['create', '--name', newSessionName(newSession)]);
     }
-    if (role !== undefined && (role !== 'subagent' || newSession !== undefined)) throw new Failure(400, 'Invalid Agent role.');
+    if (role !== undefined && (role !== LaunchRole.Executor || newSession !== undefined)) throw new Failure(400, 'Invalid Agent role.');
     if (newSession !== undefined) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchInNewSession(newSessionName(newSession));
     }
     const catalog = await this.catalog(true);
-    if (!(role === 'subagent' ? catalog.sidebar?.directionLaunch : catalog.sidebar?.launchTool)) {
+    if (!(role === LaunchRole.Executor ? catalog.sidebar?.directionLaunch : catalog.sidebar?.launchTool)) {
       throw new Failure(503, 'No Agent launcher is available on this machine.');
     }
     const target = catalog.sessions.find((item) => item.id === session && item.pane?.key === pane);
     if (!target) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
-    if (role === 'subagent') return this.launchDirection(['spawn', '--session', session], session);
+    if (role === LaunchRole.Executor) return this.launchDirection(['spawn', '--session', session], session);
     return this.launchFrom(live);
   }
 
@@ -532,7 +537,7 @@ export class LocalNode {
       }
       const panes = await this.panes().catch(() => []);
       const pane = panes.find((item) => item.pane === result.pane && item.session === session
-        && item.direction === direction && item.directionSubowner);
+        && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
       return { pane: pane || null };
     } finally {
       this.recentSnapshot = null;

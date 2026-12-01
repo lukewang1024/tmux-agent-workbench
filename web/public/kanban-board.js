@@ -1,3 +1,4 @@
+import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function kanbanTaskHref(id) {
@@ -15,7 +16,7 @@ export function kanbanAssignee(agents, owner, executor) {
   const matches = agents.filter((agent) => agent.direction === owner.direction && agent.pane?.key
     && !agent.exited && !agent.stale && (executor
       ? agent.thread === executor.thread || agent.threadAlias === executor.thread
-      : agent.expert));
+      : isDirectionOwner(agent)));
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -42,7 +43,9 @@ function assignee(task, t, openAssignee, executor) {
       action.removeAttribute('aria-busy');
     }
   });
-  action.setAttribute('aria-label', t(executor ? 'kanbanOpenExecutor' : 'kanbanOpenOwner', { name: label }));
+  action.setAttribute('aria-label', t('openAgentRole', {
+    name: label, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
+  }));
   return action;
 }
 
@@ -104,19 +107,19 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
       const field = make('div');
       const detail = make('dd');
       detail.append(value);
-      field.append(make('dt', '', t(key)), detail);
+      field.append(make('dt', '', key), detail);
       fields.append(field);
     };
 
-    addField('kanbanDirectionOwner', task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
-    if (task.owner && task.executor) addField('kanbanExecutor', assignee(task, t, openAssignee, task.executor));
-    if (task.source) addField('kanbanSource', taskSource(task.source));
-    if (task.retrospective) addField('kanbanRetrospective', '#' + task.retrospective);
+    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
+    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, task.executor));
+    if (task.source) addField(t('kanbanSource'), taskSource(task.source));
+    if (task.retrospective) addField(t('kanbanRetrospective'), '#' + task.retrospective);
     if (task.delivery) {
       const delivery = make('span', 'kanban-task-delivery', t(task.delivery.queuedAt ? 'kanbanNoticeQueued' : 'kanbanNoticePending'));
       const time = taskTime(task.delivery.queuedAt, formatTime);
       if (time) delivery.append(time);
-      addField('kanbanDelivery', delivery);
+      addField(t('kanbanDelivery'), delivery);
     }
 
     const history = (task.history || []).slice().reverse();

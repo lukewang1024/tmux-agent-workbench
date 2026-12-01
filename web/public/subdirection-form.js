@@ -1,3 +1,4 @@
+import { executorAction } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function subdirectionForm({ t, target, create, open }) {
@@ -15,7 +16,7 @@ export function subdirectionForm({ t, target, create, open }) {
   const error = make('p', 'message-error');
   error.setAttribute('role', 'alert');
   error.hidden = true;
-  const submit = make('button', 'primary', t('addSubdirection'));
+  const submit = make('button', 'primary', executorAction(t));
   submit.type = 'submit';
   submit.disabled = true;
   let busy = false;
@@ -34,7 +35,7 @@ export function subdirectionForm({ t, target, create, open }) {
     if (busy || !name.value.trim()) return;
     busy = submit.disabled = name.disabled = goal.disabled = true;
     error.hidden = true;
-    submit.textContent = t('addingSubdirection');
+    submit.textContent = executorAction(t, 'addingAgentRole');
     let result;
     try {
       result = await create({ name: name.value.trim(), ...(goal.value.trim() && { message: goal.value.trim() }) });
@@ -42,7 +43,7 @@ export function subdirectionForm({ t, target, create, open }) {
       error.textContent = failure.message;
       error.hidden = false;
       busy = submit.disabled = name.disabled = goal.disabled = false;
-      submit.textContent = t('addSubdirection');
+      submit.textContent = executorAction(t);
       return;
     }
     const notice = make('p', 'sheet-note', result.hookReview

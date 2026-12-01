@@ -1,3 +1,4 @@
+import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 
 const draftPrefix = 'workbench-chat-v1/draft/';
@@ -49,7 +50,7 @@ export function normalizeHistoryMessage(message) {
   return text === message.text ? message : { ...message, text };
 }
 
-export function workbenchMessage(message, direction, agents, fallback, assignmentFallback = fallback) {
+export function workbenchMessage(message, direction, agents, t) {
   const metadata = message.workbench;
   if (message.role !== 'workbench') return null;
   if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
@@ -57,17 +58,19 @@ export function workbenchMessage(message, direction, agents, fallback, assignmen
   if (!['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
-  function author(member, defaultTitle = fallback) {
+  function author(member, fallbackRole = AgentRole.Executor) {
     const label = title(member.title);
-    if (label) return label;
-    if (!direction || typeof member.pane !== 'string' || !/^%\d+$/.test(member.pane)) return defaultTitle;
+    if (label) return agentRoleTitle(t, label, fallbackRole);
+    if (!direction || typeof member.pane !== 'string' || !/^%\d+$/.test(member.pane)) return agentRoleLabel(t, fallbackRole);
     const matches = agents.filter((agent) => agent.direction === direction && agent.pane?.pane === member.pane
       && !agent.stale && !agent.exited);
-    return matches.length === 1 ? title(matches[0].title) || defaultTitle : defaultTitle;
+    if (matches.length !== 1) return agentRoleLabel(t, fallbackRole);
+    const role = agentRole(matches[0]) || fallbackRole;
+    return agentRoleTitle(t, title(matches[0].title), role) || agentRoleLabel(t, role);
   }
 
   if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
-  if (metadata.kind === 'assignment') return { kind: 'assignment', author: author(metadata, assignmentFallback) };
+  if (metadata.kind === 'assignment') return { kind: 'assignment', author: author(metadata, AgentRole.Owner) };
   const members = Array.isArray(metadata.members) ? metadata.members : [];
   return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
     .map((member) => ({
@@ -78,7 +81,7 @@ export function workbenchMessage(message, direction, agents, fallback, assignmen
 }
 
 export function isWorkbenchInbox(agent) {
-  return agent.expert && (agent.session === 'Inbox' || agent.title === 'Inbox');
+  return isDirectionOwner(agent) && (agent.session === 'Inbox' || agent.title === 'Inbox');
 }
 
 export function workbenchMessageSender(row, recipient, agents) {
@@ -92,7 +95,7 @@ export function workbenchMessageSender(row, recipient, agents) {
     if (fromInbox) return isWorkbenchInbox(agent);
     if (!/^%\d+$/.test(message.pane || '') || agent.pane.pane !== message.pane) return false;
     return Boolean(recipient.direction && agent.direction === recipient.direction)
-      || Boolean(toInbox && title && agent.expert && agent.title === title);
+      || Boolean(toInbox && title && isDirectionOwner(agent) && agent.title === title);
   });
   return matches.length === 1 ? matches[0] : null;
 }

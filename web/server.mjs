@@ -1,3 +1,4 @@
+import { isDirectionOwner } from './public/agent-roles.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -20,7 +21,7 @@ import { Failure, nodeName, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['action-menu.js', 'agent-list-item.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
@@ -81,7 +82,7 @@ function orderedAgentPins(pins, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
   for (const pin of pins) {
-    const fixedRank = pin.expert || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
+    const fixedRank = isDirectionOwner(pin) || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
     if (fixedRank >= 0 || pin.fixedPin) {
       fixed.push({ pin: { ...pin, fixedPin: true, pinOrderKey: undefined },
         fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });

@@ -14,6 +14,7 @@ import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeC
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
+import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
 import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
@@ -298,6 +299,23 @@ test('quoted replies keep their original message and question across draft, retr
   assert.equal(state.draftQuote(key), undefined);
 });
 
+const roleText = (key) => ({ agentRoleOwner: 'Owner', agentRoleExecutor: 'Executor' })[key];
+
+test('normalized direction roles retain topology and older connector metadata', () => {
+  const direction = 'managed-direction';
+  const olderOwner = { direction, expert: true };
+  const olderExecutor = { direction, pane: { directionSubowner: true } };
+  assert.equal(agentRole(olderOwner), AgentRole.Owner);
+  assert.equal(agentRole(olderExecutor), AgentRole.Executor);
+  assert.equal(agentRole({ directionMemberKind: DirectionMemberKind.TeamWorker }), AgentRole.Executor);
+  assert.equal(agentRole({ kind: 'codex' }), null);
+  assert.equal(agentRole({ directionMemberKind: 'unknown', ...olderOwner }), AgentRole.Owner);
+  assert.equal(agentRoleTitle(roleText, '子方向负责人', AgentRole.Executor), 'Executor');
+  assert.equal(agentRoleTitle(roleText, 'Subagent notes', AgentRole.Executor), 'Subagent notes');
+  assert.equal(directionWindowTitle(roleText, 'Direction Expert', [{ direction, directionExpert: true }]), 'Owner');
+  assert.equal(directionWindowTitle(roleText, 'Direction Expert', [{ pane: '%12' }]), 'Direction Expert');
+});
+
 test('Workbench messages resolve only unambiguous direction authors and cannot consume user receipts', () => {
   const direction = 'fixture-direction';
   const agents = [
@@ -307,17 +325,17 @@ test('Workbench messages resolve only unambiguous direction authors and cannot c
     { title: 'Exited author', direction, pane: { pane: '%4' }, exited: true },
   ];
   const message = (kind, fields) => ({ role: 'workbench', workbench: { kind, ...fields } });
-  const present = (row) => workbenchMessage(row, direction, agents, 'Subagent');
+  const present = (row) => workbenchMessage(row, direction, agents, roleText);
   assert.deepEqual(present(message('report', { pane: '%3' })), { kind: 'report', author: 'Live author' });
   assert.deepEqual(present(message('report', { title: 'Original author', pane: '%3' })),
     { kind: 'report', author: 'Original author' });
-  assert.deepEqual(present(message('report', { title: '%4', pane: '%4' })), { kind: 'report', author: 'Subagent' });
-  assert.deepEqual(workbenchMessage(message('report', { pane: '%3' }), direction, [...agents, agents[0]], 'Subagent'),
-    { kind: 'report', author: 'Subagent' });
+  assert.deepEqual(present(message('report', { title: '%4', pane: '%4' })), { kind: 'report', author: 'Executor' });
+  assert.deepEqual(workbenchMessage(message('report', { pane: '%3' }), direction, [...agents, agents[0]], roleText),
+    { kind: 'report', author: 'Executor' });
   assert.deepEqual(present(message('status', { members: [
     { pane: '%3', state: 'done' }, { pane: '%4', state: 'working' }, { title: 'Named author', state: 'idle' }, null,
   ] })), { kind: 'status', members: [
-    { author: 'Live author', state: 'done', pane: '%3' }, { author: 'Subagent', state: 'working', pane: '%4' },
+    { author: 'Live author', state: 'done', pane: '%3' }, { author: 'Executor', state: 'working', pane: '%4' },
     { author: 'Named author', state: 'idle' },
   ] });
   for (const text of ['', 'สวัสดี']) {
@@ -360,9 +378,9 @@ test('expert assignments show the sender and Markdown body as Workbench records'
   assert.deepEqual(assignment, { id: 10, role: 'workbench', text, workbench: { kind: 'assignment', pane: '%3' } });
   assert.equal(ordinary.role, 'user');
   assert.deepEqual(workbenchMessage(assignment, direction, [{ direction, pane: { pane: '%3' }, title: 'Design' }],
-    'Subagent', 'Direction expert'), { kind: 'assignment', author: 'Design' });
-  assert.deepEqual(workbenchMessage(assignment, direction, [], 'Subagent', 'Direction expert'),
-    { kind: 'assignment', author: 'Direction expert' });
+    roleText), { kind: 'assignment', author: 'Design' });
+  assert.deepEqual(workbenchMessage(assignment, direction, [], roleText),
+    { kind: 'assignment', author: 'Owner' });
 });
 
 test('Inbox delegations share the assignment format and reports keep their sender', () => {
@@ -382,7 +400,7 @@ test('Inbox delegations share the assignment format and reports keep their sende
     workbench: { kind: 'assignment', title: 'Inbox', source: 'inbox' } });
   assert.deepEqual(withoutSubject, { ...inbox, text: body });
   assert.deepEqual(unclassified, ordinary);
-  const author = (row, direction, agents = []) => workbenchMessage(row, direction, agents, 'Subagent', 'Direction expert');
+  const author = (row, direction, agents = []) => workbenchMessage(row, direction, agents, roleText);
   assert.deepEqual(author(inbox, 'workbench'), { kind: 'assignment', author: 'Inbox' });
   assert.deepEqual(author(direction, 'workbench', [{ direction: 'workbench', pane: { pane: '%3' }, title: 'Workbench owner' }]),
     { kind: 'assignment', author: 'Workbench owner' });
@@ -997,11 +1015,14 @@ test('direction roles keep team panes individually reachable with or without a c
     });
     const catalog = await node.catalog();
     const { members } = directionConversations(catalog, session, direction);
-    assert.deepEqual(members.map((entry) => [entry.pane.pane, entry.role, entry.owner, entry.chat, entry.repeatedTitle]), [
-      [main, 'owner', undefined, true, false],
-      [sub, 'subowner', 'Fixture direction', true, true],
-      [worker, 'worker', 'Same name · ' + sub, true, true],
-      [terminal, 'worker', 'Fixture direction', false, false],
+    assert.deepEqual(catalog.agents.map((agent) => agent.directionMemberKind), [
+      DirectionMemberKind.Owner, DirectionMemberKind.SubdirectionOwner, DirectionMemberKind.TeamWorker,
+    ]);
+    assert.deepEqual(members.map((entry) => [entry.pane.pane, entry.role, entry.kind, entry.owner, entry.chat, entry.repeatedTitle]), [
+      [main, AgentRole.Owner, DirectionMemberKind.Owner, undefined, true, false],
+      [sub, AgentRole.Executor, DirectionMemberKind.SubdirectionOwner, 'Fixture direction', true, true],
+      [worker, AgentRole.Executor, DirectionMemberKind.TeamWorker, 'Same name · ' + sub, true, true],
+      [terminal, AgentRole.Executor, DirectionMemberKind.TeamWorker, 'Fixture direction', false, false],
     ]);
     assert.equal(members[2].pane.window, members[1].pane.window);
     assert.equal(members[1].pane.directionComplete, true);
@@ -1562,7 +1583,7 @@ test('Kanban notifications become task cards while quotations stay as user text'
   ]);
   const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
   assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
-  assert.deepEqual(workbenchMessage(card, null, [], ''), metadata);
+  assert.deepEqual(workbenchMessage(card, null, [], roleText), metadata);
   assert.deepEqual(crlf.workbench, metadata);
   assert.strictEqual(ordinary, quoted);
   assert.strictEqual(invalid, wrongId);
