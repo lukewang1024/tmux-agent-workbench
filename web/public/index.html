@@ -381,6 +381,17 @@
         <div id="sheet-body"></div>
       </section>
     </dialog>
+    <dialog class="overlay" id="kanban-task-dialog" aria-labelledby="kanban-task-heading">
+      <section class="sheet kanban-task-sheet" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="kanban-task-heading"></h2>
+          <button class="plain icon" type="button" id="kanban-task-close" aria-label="{{close}}" autofocus>
+            <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+          </button>
+        </header>
+        <div id="kanban-task-body" class="scrollable"></div>
+      </section>
+    </dialog>
     <dialog class="overlay" id="picker-dialog" aria-labelledby="picker-title">
       <section class="sheet scrollable" tabindex="-1">
         <header class="sheet-head">

@@ -11,61 +11,140 @@ export function kanbanAssignee(agents, owner, executor) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function assignees(task, t, openAssignee) {
-  if (!task.owner) return null;
-  function link(label, key, executor) {
-    const action = button(label, 'kanban-assignee report-author-link', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      openAssignee(task.owner, executor);
-    });
-    action.setAttribute('aria-label', t(key, { name: label }));
-    return action;
-  }
-  const row = make('span', 'kanban-owner');
-  row.append(link(task.owner.name, 'kanbanOpenOwner'));
-  if (task.executor) row.append(document.createTextNode(' / '), link(task.executor.title, 'kanbanOpenExecutor', task.executor));
-  return row;
+function assignee(task, t, openAssignee, executor) {
+  const label = executor ? executor.title : task.owner.name;
+  const action = button(label, 'kanban-assignee report-author-link', (event) => {
+    event.stopPropagation();
+    openAssignee(task.owner, executor);
+  });
+  action.setAttribute('aria-label', t(executor ? 'kanbanOpenExecutor' : 'kanbanOpenOwner', { name: label }));
+  return action;
 }
 
-export function kanbanTaskDetails(id, { t, readTask, openAssignee }, standalone = false) {
-  const panel = make('div', standalone ? 'kanban-task-details' : 'kanban-card-body');
-  const label = (state) => t('kanbanState_' + state);
+function stateLabel(t, state) {
+  return t(states.includes(state) ? 'kanbanState_' + state : 'unknownStatus');
+}
+
+function taskSource(source) {
+  let url;
+  try { url = new URL(source); } catch {}
+  if (url && ['https:', 'http:'].includes(url.protocol)) {
+    const link = make('a', 'kanban-task-source', url.host);
+    link.href = url.href;
+    link.title = source;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+  }
+  return make('span', 'kanban-task-source', source);
+}
+
+function taskTime(timestamp, formatTime) {
+  if (!timestamp) return null;
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.valueOf())) return null;
+  const time = make('time', '', formatTime(date));
+  time.dateTime = date.toISOString();
+  return time;
+}
+
+export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, formatTime, setTitle }) {
+  const panel = make('div', 'kanban-task-details');
+
+  function activity(entry, label, showStatus = false, skipNote = false) {
+    const item = make('div', 'kanban-event');
+    const meta = make('div', 'kanban-event-meta');
+    if (label) meta.append(make('strong', '', label));
+    if (entry.actor) meta.append(make('span', '', entry.actor));
+    const time = taskTime(entry.at, formatTime);
+    if (time) meta.append(time);
+    if (showStatus) meta.append(make('span', '', stateLabel(t, entry.state)));
+    item.append(meta);
+    if (entry.note && !skipNote) item.append(renderText(entry.note));
+    return item;
+  }
+
+  function render(task) {
+    const state = make('span', 'kanban-task-state', stateLabel(t, task.state));
+    state.dataset.state = task.state;
+    const header = make('div', 'kanban-task-meta');
+    header.append(make('span', 'kanban-task-id', '#' + task.id), state);
+    const grid = make('div', 'kanban-task-layout');
+    const main = make('div', 'kanban-task-content');
+    const fields = make('dl', 'kanban-task-fields');
+    const addField = (key, value) => {
+      const field = make('div');
+      const detail = make('dd');
+      detail.append(value);
+      field.append(make('dt', '', t(key)), detail);
+      fields.append(field);
+    };
+
+    addField('kanbanDirectionOwner', task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
+    if (task.owner && task.executor) addField('kanbanExecutor', assignee(task, t, openAssignee, task.executor));
+    if (task.source) addField('kanbanSource', taskSource(task.source));
+    if (task.retrospective) addField('kanbanRetrospective', '#' + task.retrospective);
+    if (task.delivery) {
+      const delivery = make('span', 'kanban-task-delivery', t(task.delivery.queuedAt ? 'kanbanNoticeQueued' : 'kanbanNoticePending'));
+      const time = taskTime(task.delivery.queuedAt, formatTime);
+      if (time) delivery.append(time);
+      addField('kanbanDelivery', delivery);
+    }
+
+    const history = (task.history || []).slice().reverse();
+    const latest = history.find((entry) => entry.kind === 'updated' && entry.note?.trim());
+    if (latest) {
+      const update = make('section', 'kanban-task-section kanban-latest-update');
+      update.append(make('h3', '', t('kanbanLatestUpdate')), activity(latest, '', latest.state !== task.state));
+      main.append(update);
+    }
+    if (task.description?.trim()) {
+      const brief = make('section', 'kanban-task-section');
+      brief.append(make('h3', '', t('kanbanDescription')), renderText(task.description));
+      main.append(brief);
+    }
+    if (history.length) {
+      const timeline = make('section', 'kanban-task-section');
+      const list = make('ol', 'kanban-history');
+      const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
+        delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated' };
+      for (const entry of history) {
+        const row = make('li');
+        row.append(activity(entry, t(Object.hasOwn(kinds, entry.kind) ? kinds[entry.kind] : 'kanbanEventUpdated'),
+          true, entry === latest));
+        list.append(row);
+      }
+      timeline.append(make('h3', '', t('kanbanHistory')), list);
+      main.append(timeline);
+    }
+    grid.append(main, fields);
+    panel.replaceChildren(header, grid);
+  }
+
   async function open() {
-    panel.replaceChildren(make('p', 'sheet-note', t('kanbanLoading')));
+    const loading = make('p', 'sheet-note', t('kanbanLoading'));
+    loading.setAttribute('role', 'status');
+    panel.replaceChildren(loading);
     try {
-      const item = await readTask(id);
-      panel.replaceChildren();
-      if (standalone) {
-        panel.append(make('p', 'sheet-note', label(item.state)));
-        const links = assignees(item, t, openAssignee);
-        if (links) panel.append(links);
-      }
-      panel.append(make('p', 'kanban-description', item.description));
-      if (item.history?.length) {
-        const history = make('ul', 'kanban-history');
-        for (const entry of item.history) {
-          const row = make('li');
-          row.append(make('b', '', label(entry.state)), make('span', '', entry.actor));
-          if (entry.note) row.append(make('p', '', entry.note));
-          history.append(row);
-        }
-        panel.append(make('h4', '', t('kanbanHistory')), history);
-      }
+      const task = await readTask(id);
+      if (!panel.isConnected) return;
+      setTitle(task.title);
+      render(task);
     } catch {
-      panel.replaceChildren(make('p', 'sheet-note', t('kanbanTaskError')),
-        button(t('refresh'), 'secondary', open));
+      const error = make('p', 'sheet-note', t('kanbanTaskError'));
+      error.setAttribute('role', 'status');
+      panel.replaceChildren(error, button(t('refresh'), 'secondary', open));
     }
   }
   return { panel, open };
 }
 
-export function kanbanBoard({ t, readPage, readTask, openAssignee }) {
+export function kanbanBoard({ t, readPage, openTask, openAssignee }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
   const filter = make('select');
   filter.setAttribute('aria-label', t('kanbanStatus'));
-  const label = (state) => t('kanbanState_' + state);
+  const label = (state) => stateLabel(t, state);
   for (const [value, text] of [['', t('kanbanAll')], ...states.map((state) => [state, label(state)])]) {
     const option = make('option', '', text);
     option.value = value;
@@ -89,19 +168,22 @@ export function kanbanBoard({ t, readPage, readTask, openAssignee }) {
   let next;
 
   function card(task) {
-    const details = make('details', 'kanban-card');
-    const summary = make('summary');
+    const card = make('article', 'kanban-card');
+    const open = () => openTask(task, trigger);
+    const trigger = button('', 'kanban-open-task', open);
+    trigger.setAttribute('aria-haspopup', 'dialog');
     const heading = make('span', 'kanban-card-title');
     heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
-    summary.append(heading, glyph('down'));
-    const links = assignees(task, t, openAssignee);
-    if (links) summary.append(links);
-    const body = kanbanTaskDetails(task.id, { t, readTask, openAssignee });
-    details.append(summary, body.panel);
-    details.addEventListener('toggle', () => {
-      if (details.open && !body.panel.hasChildNodes()) body.open();
-    });
-    return details;
+    trigger.append(heading, glyph('next'));
+    card.append(trigger);
+    if (task.owner) {
+      const links = make('div', 'kanban-owner');
+      links.append(assignee(task, t, openAssignee));
+      if (task.executor) links.append(' / ', assignee(task, t, openAssignee, task.executor));
+      card.append(links);
+    }
+    card.addEventListener('click', (event) => { if (!event.target.closest('button')) open(); });
+    return card;
   }
 
   async function load(before) {

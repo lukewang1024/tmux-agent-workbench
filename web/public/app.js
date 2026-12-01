@@ -36,15 +36,18 @@ const autoSizeComposer = CSS.supports('field-sizing', 'content');
 const appVersion = 'WORKBENCH_CACHE_VERSION';
 const plurals = new Intl.PluralRules(language);
 const percentage = new Intl.NumberFormat(language, { style: 'percent' });
+const kanbanTime = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
 const byId = (id) => document.getElementById(id);
 const app = byId('app');
 const hideTooltip = mountTooltips();
 const overlay = byId('overlay');
 const pickerDialog = byId('picker-dialog');
+const kanbanTaskDialog = byId('kanban-task-dialog');
 const settingsDialog = byId('settings-dialog');
 const searchDialog = byId('workspace-search');
 const mainSheet = mountSheet(overlay);
 const pickerSheet = mountSheet(pickerDialog);
+const kanbanTaskSheet = mountSheet(kanbanTaskDialog);
 const connectionOverlay = byId('connection-overlay');
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
@@ -204,10 +207,10 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onError: toast,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
-  canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen
+  canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanTaskSheet.isOpen
     && !workspaceSearch.isOpen && !appSettings.isOpen,
   isComposing: () => composingPrompt,
-  dialogs: [overlay, pickerDialog, settingsDialog, searchDialog],
+  dialogs: [overlay, pickerDialog, kanbanTaskDialog, settingsDialog, searchDialog],
 });
 
 function t(key, values = {}) {
@@ -260,7 +263,8 @@ function connectionFailed() {
 }
 
 function placeConnectionOverlay() {
-  const layer = pickerDialog.open ? pickerDialog : overlay.open ? overlay : settingsDialog.open ? settingsDialog
+  const layer = kanbanTaskDialog.open ? kanbanTaskDialog : pickerDialog.open ? pickerDialog
+    : overlay.open ? overlay : settingsDialog.open ? settingsDialog
     : terminalDialog.open ? terminalDialog : document.body;
   if (connectionOverlay.parentElement !== layer) layer.append(connectionOverlay);
 }
@@ -331,6 +335,7 @@ function actionSheet(title, actions, anchor, trigger, { drawer, position } = {})
 }
 
 function closeSheet() {
+  kanbanTaskSheet.close();
   pickerSheet.close();
   mainSheet.close();
 }
@@ -2236,7 +2241,32 @@ function workbenchMessageHeading({ kind, author }, row, pick) {
   return meta;
 }
 
-function readKanbanTask(id) { return api('/api/kanban/' + id); }
+function showKanbanTask(task, trigger) {
+  const heading = byId('kanban-task-heading');
+  heading.textContent = task.title;
+  const { panel, open } = kanbanTaskDetails(task.id, {
+    t,
+    readTask: (id) => api('/api/kanban/' + id),
+    openAssignee: openKanbanAssignee,
+    setTitle: (title) => { heading.textContent = title; },
+    formatTime: kanbanTime.format,
+    renderText(text) {
+      const body = make('div', 'message-content');
+      body.innerHTML = markdown.render(text);
+      for (const link of body.querySelectorAll('a')) {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      }
+      return body;
+    },
+  });
+  const body = byId('kanban-task-body');
+  body.replaceChildren(panel);
+  body.scrollTop = 0;
+  trigger.focus({ preventScroll: true });
+  kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
+  open();
+}
 
 function openKanbanAssignee(owner, executor) {
   const machine = machines.find(({ id, state }) => id === 'local' && state === 'online');
@@ -2260,10 +2290,9 @@ function kanbanNoticeHeading(task, pick) {
     const open = button(task.title, 'task-notice-title report-author-link', (event) => {
       if (transcript?.selected) return;
       event.stopPropagation();
-      const details = kanbanTaskDetails(task.id, { t, readTask: readKanbanTask, openAssignee: openKanbanAssignee }, true);
-      showSheet(task.title, [details.panel], { trigger: open, drawer: mobile.matches });
-      details.open();
+      showKanbanTask(task, open);
     });
+    open.setAttribute('aria-haspopup', 'dialog');
     open.dataset.tooltip = t('kanbanOpenTask', { id: task.id });
     label.append(open);
   } else label.append(make('strong', 'task-notice-title', task.title));
@@ -3045,7 +3074,7 @@ byId('kanban-trigger').addEventListener('click', ({ currentTarget: trigger }) =>
     readPage: ({ state, before }) => api(pathWith('/api/kanban', {
       ...(state && { state }), ...(before && { before }),
     })),
-    readTask: readKanbanTask,
+    openTask: showKanbanTask,
     openAssignee: openKanbanAssignee,
   });
   showSheet(t('kanban'), [board.panel], { trigger, drawer: mobile.matches });
@@ -3061,6 +3090,7 @@ byId('chat-menu').addEventListener('click', (event) => {
 });
 confirmationTrigger.addEventListener('click', showConfirmations);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
+byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 byId('previous-message').addEventListener('click', () => jumpToUserMessage('previous'));
 byId('next-message').addEventListener('click', () => jumpToUserMessage('next'));
 byId('history').addEventListener('scroll', () => {
@@ -3080,7 +3110,7 @@ byId('exit-selection').addEventListener('click', () => {
 byId('copy-selection').addEventListener('click', () => copyMessages(selectedMessages()));
 byId('share-selection').addEventListener('click', shareMessages);
 function handleChatEscape(event) {
-  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen
+  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen
       || (!transcript?.selected && !linkPanel.isOpen)) return false;
   event.preventDefault();
   if (linkPanel.closeTabPicker()) return true;
@@ -3089,7 +3119,7 @@ function handleChatEscape(event) {
 }
 
 document.addEventListener('keydown', (event) => {
-  if (terminalDialog.open || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
+  if (terminalDialog.open || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
   if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
   if (handleChatEscape(event)) return;
   if (transcript?.selected && !event.repeat && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c'
@@ -3350,7 +3380,7 @@ workbenchAppearance.subscribe(({ themeChanged }) => {
   linkPanel.updateAppearance(themeChanged);
 });
 syncInstallTheme();
-for (const dialog of [overlay, pickerDialog, settingsDialog, terminalDialog]) {
+for (const dialog of [overlay, pickerDialog, kanbanTaskDialog, settingsDialog, terminalDialog]) {
   dialog.addEventListener('close', () => { if (disconnected) placeConnectionOverlay(); });
   dialog.addEventListener('cancel', (event) => { if (disconnected) event.preventDefault(); });
 }
