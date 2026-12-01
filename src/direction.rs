@@ -379,7 +379,7 @@ fn mark_and_launch(
             direction,
             ";",
             "set-option",
-            "-w",
+            "-p",
             "-t",
             pane,
             "remain-on-exit",
@@ -1346,8 +1346,49 @@ pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Older direction launches set this window-wide so a dead owner could be
+// resumed in place. Keep that behavior on the owner and restore the inherited
+// window default for other panes.
+fn repair_legacy_exit_policy(tmux_command: &Tmux, owner: &PaneRole) -> Result<(), String> {
+    if !owner.is_expert() || !id(&owner.pane, '%') || !id(&owner.window, '@') {
+        return Ok(());
+    }
+    if tmux(
+        tmux_command,
+        &[
+            "show-options",
+            "-wqv",
+            "-t",
+            &owner.window,
+            "remain-on-exit",
+        ],
+    )? != "on"
+        || !tmux(
+            tmux_command,
+            &["show-options", "-pqv", "-t", &owner.pane, "remain-on-exit"],
+        )?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let guard = format!(
+        "#{{&&:#{{==:#{{window_id}},{}}},#{{&&:#{{==:#{{{SESSION_OPTION}}},{}}},#{{==:#{{{EXPERT_OPTION}}},{}}}}}}}",
+        owner.window, owner.direction, owner.direction
+    );
+    let command = format!(
+        "set-option -p -t {} remain-on-exit on ; set-option -wu -t {} remain-on-exit",
+        owner.pane, owner.window
+    );
+    tmux(
+        tmux_command,
+        &["if-shell", "-F", "-t", &owner.pane, &guard, &command],
+    )?;
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct Maintenance {
+    exit_checks: HashMap<String, Option<Instant>>,
     attempts: HashMap<String, Instant>,
     states: HashMap<String, HashMap<String, (DisplayState, bool)>>,
     notice_attempts: HashMap<String, Instant>,
@@ -1412,7 +1453,31 @@ impl Maintenance {
             .retain(|session, _| directions.contains_key(session));
         self.notice_attempts
             .retain(|session, _| directions.contains_key(session));
+        self.exit_checks.retain(|id, _| {
+            roles
+                .iter()
+                .any(|pane| pane.pane == *id && pane.is_expert())
+        });
         for (session, (first, expert)) in directions {
+            if let Some(owner) = expert
+                && self.exit_checks.get(&owner.pane).is_none_or(|retry| {
+                    retry.is_some_and(|at| at.elapsed() >= Duration::from_secs(30))
+                })
+                && roles
+                    .iter()
+                    .filter(|pane| pane.session == *session && pane.is_expert())
+                    .take(2)
+                    .count()
+                    == 1
+            {
+                let retry = repair_legacy_exit_policy(&tmux_command, owner)
+                    .err()
+                    .map(|error| {
+                        eprintln!("tmux-agent-workbench: direction owner exit policy: {error}");
+                        Instant::now()
+                    });
+                self.exit_checks.insert(owner.pane.clone(), retry);
+            }
             if let Some(pane) = expert.filter(|pane| !pane.dead && pane.index == first) {
                 self.report_progress(snapshot, pane);
                 continue;

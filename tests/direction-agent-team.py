@@ -275,9 +275,34 @@ def main():
 
                 return wait(new_pane, 'menu did not create the named window')
 
+        def assert_shell_exits(owner):
+            window = tmux('display-message', '-pt', owner, '#{window_id}')
+            shell = tmux('split-window', '-dPF', '#{pane_id}', '-t', owner, 'exec sh -i')
+            assert tmux('display-message', '-pt', shell, '#{remain-on-exit}') == 'off'
+            tmux('send-keys', '-t', shell, 'C-d')
+            wait(lambda: shell not in tmux('list-panes', '-t', window, '-F', '#{pane_id}').splitlines(),
+                 'Ctrl-D did not close the temporary shell')
+
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
+            tmux('set-option', '-w', '-t', 'unmanaged:', 'remain-on-exit', 'on')
+            legacy = tmux('new-session', '-dPF', '#{pane_id}', '-s', 'legacy-exit', 'exec sh -i')
+            legacy_id = str(uuid.uuid4())
+            legacy_thread = str(uuid.uuid4())
+            tmux('set-option', '-t', 'legacy-exit', '@workbench_direction', legacy_id)
+            tmux('set-option', '-p', '-t', legacy, '@workbench_direction_expert', legacy_id)
+            tmux('set-option', '-p', '-t', legacy, '@workbench_direction_thread', legacy_thread)
+            tmux('set-option', '-w', '-t', legacy, 'remain-on-exit', 'on')
             with running_daemon(core, environment):
+                wait(lambda: tmux('show-options', '-pqv', '-t', legacy, 'remain-on-exit') == 'on'
+                     and not tmux('show-options', '-wqv', '-t', legacy, 'remain-on-exit'),
+                     'legacy window-wide retention was not moved to the owner pane')
+                assert tmux('show-options', '-wqv', '-t', 'unmanaged:', 'remain-on-exit') == 'on'
+                assert_shell_exits(legacy)
+                tmux('send-keys', '-t', legacy, 'C-d')
+                argv = ready(legacy)['argv']
+                assert 'resume' in argv and legacy_thread in argv, argv
+                tmux('kill-session', '-t', 'legacy-exit')
                 tmux('set-option', '-g', '@sidebar_auto_create', 'off')
                 tmux('set-option', '-g', '@workbench-disable-git', 'on')
                 tmux('run-shell', shlex.join(['bash', str(plugin)]))
@@ -292,6 +317,10 @@ def main():
                 new_direction = create_from_status_plus('unmanaged', '快捷新建', managed=False)
                 assert uuid.UUID(new_direction)
                 expert = success(result(run([core, 'direction', 'create', '--name', 'integration'])))['pane']
+                assert tmux('show-options', '-pqv', '-t', expert, 'remain-on-exit') == 'on'
+                assert not tmux('show-options', '-wqv', '-t', expert, 'remain-on-exit')
+                assert_shell_exits(expert)
+                print('PASS direction owners resume in place and temporary shells close on Ctrl-D')
                 root_thread = register(expert)
                 primary = success(actor(expert, 'identity'))
                 assert primary == {
