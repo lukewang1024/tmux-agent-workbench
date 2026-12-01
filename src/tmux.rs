@@ -75,6 +75,8 @@ pub(crate) struct PaneProbe {
 pub(crate) struct SurfaceInventory {
     pub rows: String,
     #[serde(default)]
+    pub pin_panes: HashMap<String, String>,
+    #[serde(default)]
     pub directions: Vec<crate::direction::PaneRole>,
     pub titles: String,
     pub visibility: HashMap<String, bool>,
@@ -426,6 +428,8 @@ impl Tmux {
                 "#{@workbench_direction}",
                 "#{@workbench_direction_expert}",
                 "#{@workbench_direction_thread}",
+                "#{pid}",
+                "#{start_time}",
             ]
             .join(&separator);
             format!("P{separator}{pane_format}{surface_marker}{extra}")
@@ -498,6 +502,7 @@ impl Tmux {
         let mut surface_valid = true;
         let mut surface = with_surface.then(|| SurfaceInventory {
             rows: String::new(),
+            pin_panes: HashMap::new(),
             directions: Vec::new(),
             titles: String::new(),
             visibility: HashMap::new(),
@@ -550,7 +555,7 @@ impl Tmux {
                     let pane: Vec<_> = pane_row.split(&separator).collect();
                     let extra: Vec<_> = extra_row.split(&separator).collect();
                     pane_rows.push(pane.join(&FIELD_SEPARATOR.to_string()));
-                    if pane.len() != 19 || extra.len() != 12 {
+                    if pane.len() != 19 || extra.len() != 14 {
                         // Preserve detection when a sidebar-only option
                         // cannot be represented by the inventory format.
                         surface_valid = false;
@@ -564,6 +569,17 @@ impl Tmux {
                         .join("\t"),
                     );
                     surface.rows.push('\n');
+                    if extra[1] == "0"
+                        && let Some(pane_id) = pane[5].strip_prefix('%')
+                        && [extra[12], extra[13], pane_id, pane[7]]
+                            .iter()
+                            .all(|field| field.parse::<u64>().is_ok())
+                    {
+                        surface.pin_panes.insert(
+                            pane[5].to_owned(),
+                            format!("pane/{}.{}.{}.{}", extra[12], extra[13], pane_id, pane[7]),
+                        );
+                    }
                     if !extra[9].is_empty()
                         && let Ok(index) = pane[3].parse()
                     {

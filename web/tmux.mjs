@@ -329,6 +329,7 @@ export class LocalNode {
         || raw.find((target) => target.session === card.session && target.window === card.window);
       return {
         id: agent?.id || card.window, title: agent?.title || card.title, pane,
+        ...(pane && card.orderKey && { pinOrderKey: card.orderKey }),
         ...(agent?.worker && { worker: agent.worker }),
         ...(agent?.fixedPin && { fixedPin: true }),
         state: agent?.expert || agent?.blockedReason ? agent.state : card.state,
@@ -348,6 +349,7 @@ export class LocalNode {
     const catalog = {
       agents, sessions, terminals,
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
+      ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, chatSpeed: true, chatQueue: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
@@ -443,6 +445,19 @@ export class LocalNode {
   async setSort(sort) {
     if (!['grouped', 'prioritized'].includes(sort)) throw new Failure(400, 'Invalid Sidebar sort.');
     await this.coreCommand(['sidebar-sort', '--sort', sort]);
+    this.recentSnapshot = null;
+    return {};
+  }
+
+  async seedPinnedAgentOrder(order) {
+    const stored = await this.coreCommand(['sidebar-pin-order', 'seed', '--order', JSON.stringify(order)]);
+    this.recentSnapshot = null;
+    return JSON.parse(stored);
+  }
+
+  async movePinnedAgent({ active, source, target, before }) {
+    await this.coreCommand(['sidebar-pin-order', 'move', '--active', JSON.stringify(active),
+      '--source', source, '--target', target, '--before', String(before)]);
     this.recentSnapshot = null;
     return {};
   }
@@ -1204,7 +1219,9 @@ export class LocalNode {
 
   request(method, args) {
     switch (method) {
-      case 'catalog': return this.catalog(false, Array.isArray(args.hidden) ? args.hidden : []);
+      case 'catalog': return this.catalog(args.fresh === true, Array.isArray(args.hidden) ? args.hidden : []);
+      case 'seed-pinned-agent-order': return this.seedPinnedAgentOrder(args.order);
+      case 'move-pinned-agent': return this.movePinnedAgent(args);
       case 'pin': return this.pin(args);
       case 'acknowledge-done': return this.acknowledgeDone(args);
       case 'close-target': return this.closeTarget(args);

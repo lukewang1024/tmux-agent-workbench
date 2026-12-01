@@ -72,7 +72,12 @@ function withAssistantTitles(catalog, title) {
 
 const fixedPinNames = ['Inbox', 'Retrospective'];
 
-function orderedAgentPins(pins, savedOrder) {
+function legacyPinKey(pin) {
+  if (!pin.pane?.key || pin.exited || pin.stale) return undefined;
+  return pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key;
+}
+
+function orderedAgentPins(pins, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
   for (const pin of pins) {
@@ -82,8 +87,7 @@ function orderedAgentPins(pins, savedOrder) {
         fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });
       continue;
     }
-    const key = pin.pane?.key && !pin.exited && !pin.stale
-      ? pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key : undefined;
+    const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
     other.push({ ...pin, pinOrderKey: key });
   }
   const order = Array.isArray(savedOrder) ? savedOrder : [];
@@ -237,6 +241,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return peer;
   }
 
+  async function catalogPins(machine, catalog, savedOrder) {
+    const pins = catalog.pinnedAgents || [];
+    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
+    if (!catalog.sharedPinOrder && catalog.snapshotAvailable !== false && Array.isArray(savedOrder) && savedOrder.length) {
+      // Older Web builds could resolve a thread independently from the core.
+      const aliases = new Map(pins.filter((pin) => pin.pinOrderKey).map((pin) => [legacyPinKey(pin), pin.pinOrderKey]));
+      const order = [...new Set(savedOrder.map((key) => aliases.get(key) || key))];
+      const stored = await machine.request('seed-pinned-agent-order', { order });
+      return orderedAgentPins(pins, stored, true);
+    }
+    return orderedAgentPins(pins, undefined, true);
+  }
+
   async function workspace(hidden) {
     const pinOrders = store.pinnedAgentOrders();
     const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
@@ -252,10 +269,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
     ].map(async (info) => {
       if (info.state !== 'online') return info;
       try {
-        const catalog = await node(info.id).request('catalog', { hidden });
+        const machine = node(info.id);
+        const catalog = await machine.request('catalog', { hidden });
         const display = withAssistantTitles(catalog, locale.messages.personalAssistant);
         if (display.pinnedAgents) return { ...info, ...display,
-          pinnedAgents: orderedAgentPins(display.pinnedAgents, pinOrders[info.id]) };
+          pinnedAgents: await catalogPins(machine, display, pinOrders[info.id]) };
         return { ...info, ...display };
       } catch {
         return { ...info, snapshotAvailable: false };
@@ -373,11 +391,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const { node: id, source, target, before } = await body(req);
       if (typeof id !== 'string' || typeof source !== 'string' || typeof target !== 'string'
           || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned Agent order.');
-      const catalog = await node(id).request('catalog', { hidden: [] });
-      const current = orderedAgentPins(catalog.pinnedAgents || [], store.pinnedAgentOrders()[id]);
+      const machine = node(id);
+      const catalog = await machine.request('catalog', { hidden: [], fresh: true });
+      const current = await catalogPins(machine, catalog, store.pinnedAgentOrders()[id]);
       const ordered = placePin(current, { source, target, before });
       if (ordered === current) throw new Failure(409, 'Pinned Agents changed. Refresh and try again.');
-      store.writePinnedAgentOrder(id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+      if (typeof catalog.sharedPinOrder === 'boolean') {
+        const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
+        await machine.request('move-pinned-agent', { active, source, target, before });
+      } else {
+        store.writePinnedAgentOrder(id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+      }
       return json(res, {});
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {

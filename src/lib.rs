@@ -39,6 +39,8 @@ pub mod resurrect;
 pub mod semantic;
 pub mod server;
 pub mod sidebar;
+#[doc(hidden)]
+pub mod sidebar_pin_order;
 mod state_file;
 pub mod state_machine;
 pub mod status_menu;

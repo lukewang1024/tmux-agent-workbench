@@ -143,6 +143,24 @@ enum WebConfirmationCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum SidebarPinOrderCommand {
+    Seed {
+        #[arg(long)]
+        order: String,
+    },
+    Move {
+        #[arg(long)]
+        active: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        before: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Read and update the single-machine Workbench task board.
     Kanban {
@@ -193,6 +211,11 @@ enum Command {
     SidebarSort {
         #[arg(long, value_enum)]
         sort: tmux_agent_workbench::config::AgentSort,
+    },
+    #[command(hide = true)]
+    SidebarPinOrder {
+        #[command(subcommand)]
+        command: SidebarPinOrderCommand,
     },
     #[command(hide = true)]
     WebLaunchAgent {
@@ -2072,6 +2095,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::SidebarSort { sort } => {
             tmux_agent_workbench::sidebar::persist_agent_sort(&paths, sort)?;
+        }
+        Command::SidebarPinOrder { command } => {
+            use tmux_agent_workbench::sidebar_pin_order;
+            let server = ServerIdentity::discover()?;
+            match command {
+                SidebarPinOrderCommand::Seed { order } => {
+                    let stored = sidebar_pin_order::seed(&paths, &server, &order)?;
+                    println!("{}", serde_json::to_string(&stored)?);
+                }
+                SidebarPinOrderCommand::Move {
+                    active,
+                    source,
+                    target,
+                    before,
+                } => {
+                    sidebar_pin_order::move_pin(
+                        &paths, &server, &active, &source, &target, before,
+                    )?;
+                }
+            }
         }
         Command::Kanban { command } => {
             println!("{}", tmux_agent_workbench::kanban::run(&paths, command)?);

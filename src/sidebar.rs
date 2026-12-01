@@ -22,6 +22,7 @@ use crate::model::{
 use crate::navigation_list::{Hit, NavigationList, Screen};
 use crate::paths::Paths;
 use crate::server::ServerIdentity;
+use crate::sidebar_pin_order;
 
 #[derive(Debug, Clone)]
 enum Row {
@@ -230,9 +231,60 @@ pub(crate) struct SharedSidebarData {
     sort: Option<AgentSort>,
 }
 
+#[derive(Default)]
+struct SidebarPinOrder {
+    stored: Option<Vec<String>>,
+    panes: HashMap<String, String>,
+}
+
+impl SidebarPinOrder {
+    fn key(&self, card: &FocusCard) -> Option<String> {
+        if card.window.fixed_rank.is_some() {
+            return None;
+        }
+        let agent = card
+            .agent
+            .as_ref()
+            .filter(|agent| !agent.exited && !agent.stale);
+        let pane = agent.map_or(&card.window.pane, |agent| &agent.target.pane_id);
+        let pane_key = self.panes.get(pane);
+        let thread_key = agent
+            .filter(|agent| agent.kind == crate::model::AgentKind::Codex)
+            .and_then(|agent| agent.hook_session_id.as_deref())
+            .filter(|thread| thread.len() == 36 && uuid::Uuid::parse_str(thread).is_ok())
+            .map(|thread| format!("thread/{thread}"));
+        if let Some(order) = &self.stored {
+            // A pin may have been ordered before the foreground thread was known.
+            if let Some(key) = &pane_key
+                && order.contains(key)
+                && thread_key
+                    .as_ref()
+                    .is_none_or(|thread| !order.contains(thread))
+            {
+                return Some((*key).clone());
+            }
+        }
+        thread_key.or_else(|| pane_key.cloned())
+    }
+
+    fn sort(&self, cards: &mut [PinnedCard]) {
+        let Some(order) = &self.stored else { return };
+        cards.sort_by_cached_key(|card| match card {
+            PinnedCard::Agent(card) => (
+                card.window.fixed_rank.unwrap_or(u8::MAX),
+                self.key(card)
+                    .and_then(|key| order.iter().position(|saved| *saved == key))
+                    .unwrap_or(usize::MAX),
+            ),
+            _ => (u8::MAX, usize::MAX),
+        });
+    }
+}
+
 struct SidebarFrame {
     snapshot: Snapshot,
     data: SharedSidebarData,
+    pin_order: SidebarPinOrder,
     foreground_pane: Option<String>,
 }
 
@@ -1120,6 +1172,8 @@ fn event_loop(
         .and_then(|(_, surface)| surface.as_ref())
         .and_then(|surface| surface.sidebar.as_ref())
         .is_none();
+    let refresh_paths = paths.clone();
+    let refresh_server = server.clone();
     std::thread::spawn(move || {
         let mut visible = true;
         // A newly started daemon may not have built its shared pane inventory
@@ -1146,7 +1200,7 @@ fn event_loop(
             }
             let shared_palette = surface.map(SidebarPalette::from_surface);
             let (snapshot, surface) = fetched;
-            let result = sidebar_state(snapshot, surface.as_ref());
+            let result = sidebar_state(&refresh_paths, &refresh_server, snapshot, surface.as_ref());
             let _ = snapshot_tx.try_send((result, visible, shared_palette));
         }
     });
@@ -1162,10 +1216,20 @@ fn event_loop(
         .map(SidebarPalette::from_surface);
     let initial_state = initial_snapshot
         .map_err(|error| error.to_string())
-        .and_then(|(snapshot, surface)| sidebar_state(snapshot, surface.as_ref()));
-    let (mut snapshot, initial_data, mut foreground_pane) = match initial_state {
-        Ok(frame) => (Some(frame.snapshot), frame.data, frame.foreground_pane),
-        Err(_) => (None, SharedSidebarData::default(), None),
+        .and_then(|(snapshot, surface)| sidebar_state(paths, server, snapshot, surface.as_ref()));
+    let (mut snapshot, initial_data, mut pin_order, mut foreground_pane) = match initial_state {
+        Ok(frame) => (
+            Some(frame.snapshot),
+            frame.data,
+            frame.pin_order,
+            frame.foreground_pane,
+        ),
+        Err(_) => (
+            None,
+            SharedSidebarData::default(),
+            SidebarPinOrder::default(),
+            None,
+        ),
     };
     if let Some(saved) = initial_data.sort {
         agent_sort = saved;
@@ -1250,9 +1314,11 @@ fn event_loop(
                 Ok(SidebarFrame {
                     snapshot: fetched,
                     data,
+                    pin_order: refreshed_order,
                     foreground_pane: current_pane,
                 }) => {
                     foreground_pane = current_pane;
+                    pin_order = refreshed_order;
                     let view_changed =
                         apply_shared_preference(&mut view, &mut pending_view, data.view);
                     apply_shared_preference(&mut agent_sort, &mut pending_sort, data.sort);
@@ -1348,6 +1414,7 @@ fn event_loop(
                 &focused_sessions,
                 snapshot.as_ref(),
             );
+            pin_order.sort(&mut focus_cards);
         }
         let shown_focus = visible_focus_cards(content_height, notice, focus_cards.len());
         if dirty {
@@ -2104,6 +2171,8 @@ fn fetch_sidebar_frame(
 // A snapshot and its team identities form one display frame. A temporary
 // tmux inventory failure must not promote retained workers to ordinary agents.
 fn sidebar_state(
+    paths: &Paths,
+    server: &ServerIdentity,
     mut snapshot: Snapshot,
     shared: Option<&crate::tmux::SurfaceInventory>,
 ) -> Result<SidebarFrame, String> {
@@ -2116,6 +2185,10 @@ fn sidebar_state(
     Ok(SidebarFrame {
         snapshot,
         data,
+        pin_order: SidebarPinOrder {
+            stored: sidebar_pin_order::read(paths, server).unwrap_or_default(),
+            panes: surface.pin_panes.clone(),
+        },
         foreground_pane: source_pane()
             .and_then(|source| foreground_pane(surface, &source).map(str::to_owned)),
     })
@@ -2203,7 +2276,12 @@ pub fn add_web_view(
             surface
         });
     }
-    let SidebarFrame { snapshot, data, .. } = sidebar_state(snapshot, surface.as_ref())?;
+    let SidebarFrame {
+        snapshot,
+        data,
+        pin_order,
+        ..
+    } = sidebar_state(paths, server, snapshot, surface.as_ref())?;
     let palette = surface
         .as_ref()
         .map(SidebarPalette::from_surface)
@@ -2252,7 +2330,7 @@ pub fn add_web_view(
             _ => None,
         })
         .collect();
-    let pinned: Vec<_> = build_pinned_cards(
+    let mut pinned_cards = build_pinned_cards(
         SidebarView::Agents,
         false,
         sort,
@@ -2261,21 +2339,24 @@ pub fn add_web_view(
         &data.focused,
         &data.sessions,
         Some(&snapshot),
-    )
-    .into_iter()
-    .filter_map(|card| match card {
-        PinnedCard::Agent(card) => Some(json!({
-            "window": card.window.id,
-            "session": card.window.session_id,
-            "pane": card.window.pane,
-            "title": card.window.name,
-            "state": card.window.state,
-            "assistant": card.window.assistant,
-            "agent": card.agent.map(|agent| agent.instance_id),
-        })),
-        _ => None,
-    })
-    .collect();
+    );
+    pin_order.sort(&mut pinned_cards);
+    let pinned: Vec<_> = pinned_cards
+        .into_iter()
+        .filter_map(|card| match card {
+            PinnedCard::Agent(card) => Some(json!({
+                "orderKey": pin_order.key(&card),
+                "window": card.window.id,
+                "session": card.window.session_id,
+                "pane": card.window.pane,
+                "title": card.window.name,
+                "state": card.window.state,
+                "assistant": card.window.assistant,
+                "agent": card.agent.map(|agent| agent.instance_id),
+            })),
+            _ => None,
+        })
+        .collect();
     let pinned_sessions: Vec<_> = build_pinned_cards(
         SidebarView::Sessions,
         false,
@@ -2319,6 +2400,7 @@ pub fn add_web_view(
         "agentRows": agents,
         "sessionRows": sessions,
         "pinnedAgents": pinned,
+        "sharedPinOrder": pin_order.stored.is_some(),
         "pinnedSessions": pinned_sessions,
         "branches": data.branches,
         "launchTool": crate::status_menu::web_launch_tool(paths),

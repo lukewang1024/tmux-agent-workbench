@@ -1501,6 +1501,53 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
   assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
 });
 
+test('the gateway migrates legacy pin keys once and uses the native order on refresh', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const alpha = { id: 'Alpha', pane: { key: '1.2.3.4' }, pinOrderKey: 'pane/1.2.3.4',
+    thread: '01944000-1111-7777-aaaa-555555555555' };
+  const bravo = { id: 'Bravo', pane: { key: '1.2.3.5' }, pinOrderKey: 'pane/1.2.3.5' };
+  const inbox = { id: 'Inbox', session: 'Inbox', expert: true, pane: { key: '1.2.3.6' } };
+  const legacy = [bravo.pinOrderKey, 'thread/' + alpha.thread];
+  store.writePinnedAgentOrder('local', legacy);
+  let native;
+  let migrations = 0;
+  const local = { cleanup() {}, close() {}, request(method, args) {
+    if (method === 'catalog') {
+      const pins = native ? native.map((key) => [alpha, bravo].find((pin) => pin.pinOrderKey === key)) : [alpha, bravo];
+      return { sharedPinOrder: Boolean(native), pinnedAgents: [inbox, ...pins] };
+    }
+    if (method === 'seed-pinned-agent-order') {
+      assert.deepEqual(args.order, [bravo.pinOrderKey, alpha.pinOrderKey]);
+      migrations++;
+      return native = args.order;
+    }
+    assert.equal(method, 'move-pinned-agent');
+    assert.deepEqual(args, { active: [bravo.pinOrderKey, alpha.pinOrderKey],
+      source: alpha.pinOrderKey, target: bravo.pinOrderKey, before: true });
+    native = [alpha.pinOrderKey, bravo.pinOrderKey];
+    return {};
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const order = async () => (await fetch(address + '/api/workspace', { headers: { Cookie: cookie } })
+    .then((response) => response.json())).nodes[0].pinnedAgents.map((pin) => pin.id);
+  assert.deepEqual(await order(), ['Inbox', 'Bravo', 'Alpha']);
+
+  const response = await fetch(address + '/api/pinned-agent-order', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node: 'local', source: alpha.pinOrderKey, target: bravo.pinOrderKey, before: true }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await order(), ['Inbox', 'Alpha', 'Bravo']);
+  assert.equal(migrations, 1);
+  assert.deepEqual(store.pinnedAgentOrders(), { local: legacy });
+});
+
 test('Kanban notifications become task cards while quotations stay as user text', () => {
   const notice = [
     '[Workbench Task · 12 · revision 2]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
