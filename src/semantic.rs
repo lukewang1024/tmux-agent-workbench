@@ -149,6 +149,10 @@ impl SemanticRouter {
         self.accepted_events.iter().cloned().collect()
     }
 
+    pub(crate) fn accepted_event_count(&self) -> usize {
+        self.accepted_events.len()
+    }
+
     pub fn restore_accepted(&mut self, event_ids: impl IntoIterator<Item = String>) {
         self.accepted_events.extend(event_ids);
     }

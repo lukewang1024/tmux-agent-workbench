@@ -162,7 +162,7 @@ fn workspace(paths: &Paths) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn command_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+pub(crate) fn command_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -1,0 +1,413 @@
+import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+
+export function kanbanTaskHref(id) {
+  return '/kanban/' + id;
+}
+
+function assigneeHref(owner, executor) {
+  return '/?' + new URLSearchParams({ direction: owner.direction, ...(executor && { executor: executor.thread }) });
+}
+
+const states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
+const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', 'done'];
+
+export function kanbanAssignee(agents, owner, executor) {
+  if (!owner?.direction || (executor && !executor.thread)) return null;
+  const matches = agents.filter((agent) => agent.direction === owner.direction && agent.pane?.key
+    && !agent.exited && !agent.stale && (executor
+      ? agent.thread === executor.thread || agent.threadAlias === executor.thread
+      : isDirectionOwner(agent)));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function assignee(task, t, openAssignee, executor) {
+  const label = executor ? executor.title : task.owner.name;
+  let feedback;
+  const action = make('a', 'kanban-assignee report-author-link');
+  action.href = assigneeHref(task.owner, executor);
+  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', label));
+  action.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (action.getAttribute('aria-busy') === 'true') return;
+    feedback?.remove();
+    action.setAttribute('aria-busy', 'true');
+    try {
+      if (!(await openAssignee(task.owner, executor, action))) {
+        feedback = make('span', 'kanban-assignee-error', t('kanbanAssigneeUnavailable'));
+        feedback.setAttribute('role', 'status');
+        action.after(feedback);
+      }
+    } finally {
+      action.removeAttribute('aria-busy');
+    }
+  });
+  action.setAttribute('aria-label', t('openAgentRole', {
+    name: label, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
+  }));
+  return action;
+}
+
+function stateLabel(t, state) {
+  return t(states.includes(state) ? 'kanbanState_' + state : 'unknownStatus');
+}
+
+function taskSource(source) {
+  let url;
+  try { url = new URL(source); } catch {}
+  if (url && ['https:', 'http:'].includes(url.protocol)) {
+    const link = make('a', 'kanban-task-source', url.host);
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return link;
+  }
+  return make('span', 'kanban-task-source', source);
+}
+
+function taskTime(timestamp, formatTime) {
+  if (!timestamp) return null;
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.valueOf())) return null;
+  const time = make('time', '', formatTime(date));
+  time.dateTime = date.toISOString();
+  return time;
+}
+
+export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, formatTime, setTitle }) {
+  const panel = make('div', 'kanban-task-details');
+  panel.dataset.noTooltip = '';
+
+  function activity(entry, label, showStatus = false, skipNote = false) {
+    const item = make('div', 'kanban-event');
+    const meta = make('div', 'kanban-event-meta');
+    if (label) meta.append(make('strong', '', label));
+    if (entry.actor) meta.append(make('span', '', entry.actor));
+    const time = taskTime(entry.at, formatTime);
+    if (time) meta.append(time);
+    if (showStatus) meta.append(make('span', '', stateLabel(t, entry.state)));
+    item.append(meta);
+    if (entry.note && !skipNote) item.append(renderText(entry.note));
+    return item;
+  }
+
+  function render(task) {
+    const state = make('span', 'kanban-task-state', stateLabel(t, task.state));
+    state.dataset.state = task.state;
+    const header = make('div', 'kanban-task-meta');
+    const permalink = make('a', 'kanban-task-id', '#' + task.id);
+    permalink.href = kanbanTaskHref(task.id);
+    permalink.setAttribute('aria-label', t('kanbanOpenTask', { id: task.id }));
+    header.append(permalink, state);
+    const grid = make('div', 'kanban-task-layout');
+    const main = make('div', 'kanban-task-content');
+    const fields = make('dl', 'kanban-task-fields');
+    const addField = (key, value) => {
+      const field = make('div');
+      const detail = make('dd');
+      detail.append(value);
+      field.append(make('dt', '', key), detail);
+      fields.append(field);
+    };
+
+    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
+    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, task.executor));
+    if (task.source) addField(t('kanbanSource'), taskSource(task.source));
+    if (task.retrospective) addField(t('kanbanRetrospective'), '#' + task.retrospective);
+    if (task.delivery) {
+      const delivery = make('span', 'kanban-task-delivery', t(task.delivery.queuedAt ? 'kanbanNoticeQueued' : 'kanbanNoticePending'));
+      const time = taskTime(task.delivery.queuedAt, formatTime);
+      if (time) delivery.append(time);
+      addField(t('kanbanDelivery'), delivery);
+    }
+
+    const history = (task.history || []).slice().reverse();
+    const latest = history.find((entry) => entry.kind === 'updated' && entry.note?.trim());
+    if (latest) {
+      const update = make('section', 'kanban-task-section kanban-latest-update');
+      update.append(make('h3', '', t('kanbanLatestUpdate')), activity(latest, '', latest.state !== task.state));
+      main.append(update);
+    }
+    if (task.description?.trim()) {
+      const brief = make('section', 'kanban-task-section');
+      brief.append(make('h3', '', t('kanbanDescription')), renderText(task.description));
+      main.append(brief);
+    }
+    if (history.length) {
+      const timeline = make('section', 'kanban-task-section');
+      const list = make('ol', 'kanban-history');
+      const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
+        delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated',
+        'execution-idle': 'kanbanExecutionIdle',
+        'executor-unavailable': task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable' };
+      for (const entry of history) {
+        const row = make('li');
+        row.append(activity(entry, t(Object.hasOwn(kinds, entry.kind) ? kinds[entry.kind] : 'kanbanEventUpdated'),
+          true, entry === latest));
+        list.append(row);
+      }
+      timeline.append(make('h3', '', t('kanbanHistory')), list);
+      main.append(timeline);
+    }
+    grid.append(main, fields);
+    panel.replaceChildren(header, grid);
+  }
+
+  async function open() {
+    const loading = make('p', 'sheet-note', t('kanbanLoading'));
+    loading.setAttribute('role', 'status');
+    panel.replaceChildren(loading);
+    try {
+      const task = await readTask(id);
+      if (!panel.isConnected) return;
+      setTitle(task.title);
+      render(task);
+    } catch {
+      const error = make('p', 'sheet-note', t('kanbanTaskError'));
+      error.setAttribute('role', 'status');
+      panel.replaceChildren(error, button(t('refresh'), 'secondary', open));
+    }
+  }
+  return { panel, open };
+}
+
+export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssignee, previewText }) {
+  const panel = make('div', 'kanban-board');
+  const toolbar = make('div', 'kanban-toolbar');
+  const filter = make('select');
+  filter.setAttribute('aria-label', t('kanbanStatus'));
+  const label = (state) => stateLabel(t, state);
+  for (const [value, text] of [['', t('kanbanAll')], ...states.map((state) => [state, label(state)])]) {
+    const option = make('option', '', text);
+    option.value = value;
+    filter.append(option);
+  }
+  const refresh = button(t('refresh'), 'secondary', () => reset());
+  const columns = make('div', 'kanban-columns');
+  columns.tabIndex = 0;
+  columns.setAttribute('role', 'region');
+  columns.setAttribute('aria-label', t('kanban'));
+  const feedback = make('p', 'sheet-note');
+  feedback.setAttribute('role', 'status');
+  const more = button(t('kanbanMore'), 'secondary', () => {
+    const state = displayedState();
+    load(state, pages.get(state)?.next);
+  });
+  const footer = make('div', 'kanban-footer');
+  footer.append(feedback, more);
+  const emptyBoard = make('p', 'kanban-board-empty sheet-note', t('kanbanEmpty'));
+  emptyBoard.hidden = true;
+  toolbar.append(make('span', 'kanban-scope', t('kanbanLocal')), filter, refresh);
+  const navigation = make('nav', 'kanban-lane-navigation');
+  navigation.setAttribute('aria-label', t('kanbanStatus'));
+  const dots = states.map((state) => {
+    const dot = button('', 'kanban-lane-dot row-action', () => jumpTo(state));
+    dot.setAttribute('aria-label', label(state));
+    navigation.append(dot);
+    return dot;
+  });
+  panel.append(toolbar, columns, emptyBoard, footer, navigation);
+
+  const lanes = new Map();
+  const pages = new Map();
+  let current = 'blocked';
+  let visible = [];
+  let generation = 0;
+  let preparing = false;
+  let boardError = false;
+  const displayedState = () => paged() ? current : filter.value;
+
+  function card(task) {
+    const card = make('article', 'kanban-card');
+    card.dataset.noTooltip = '';
+    const open = () => openTask(task, trigger);
+    const trigger = make('a', 'kanban-open-task');
+    trigger.href = kanbanTaskHref(task.id);
+    trigger.setAttribute('aria-haspopup', 'dialog');
+    trigger.addEventListener('click', (event) => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      open();
+    });
+    const heading = make('span', 'kanban-card-title');
+    heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
+    trigger.append(heading, glyph('next'));
+    card.append(trigger);
+    if (task.owner) {
+      const links = make('div', 'kanban-owner');
+      links.append(assignee(task, t, openAssignee));
+      if (task.executor) links.append(assignee(task, t, openAssignee, task.executor));
+      card.append(links);
+    }
+    const update = task.latestUpdate;
+    const paused = task.executionPause === 'execution-idle' ? 'kanbanExecutionIdle'
+      : task.executionPause === 'executor-unavailable'
+        ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
+    const text = previewText(update?.text || task.preview || '');
+    if (paused || text || (task.delivery && !task.delivery.queuedAt)) {
+      const preview = make('div', 'kanban-card-preview');
+      if (paused) preview.append(make('b', 'kanban-preview-label', t(paused)));
+      if (text) {
+        if (update && !paused) {
+          const needsAction = update.state === task.state && ['blocked', 'review'].includes(task.state);
+          preview.append(make('b', 'kanban-preview-label', needsAction
+            ? t(task.state === 'blocked' ? 'kanbanBlocker' : 'kanbanNeedsReview')
+            : t('kanbanLatestUpdate')));
+        }
+        preview.append(make('p', '', text));
+      }
+      if (task.delivery && !task.delivery.queuedAt) {
+        preview.append(make('span', 'kanban-preview-label', t('kanbanNoticePending')));
+      }
+      card.append(preview);
+    }
+    card.addEventListener('click', (event) => { if (!event.target.closest('button, a')) open(); });
+    return card;
+  }
+
+  function paintFooter() {
+    const page = pages.get(displayedState());
+    feedback.textContent = preparing || page?.loading ? t('kanbanLoading') : boardError || page?.error ? t('kanbanError') : '';
+    more.textContent = page?.error ? t('refresh') : t('kanbanMore');
+    more.hidden = preparing || !page || page.loading || (!page.next && !page.error);
+  }
+
+  function appendTasks(tasks, state) {
+    for (const task of tasks) {
+      if (!state || task.state === state) lanes.get(task.state)?.items.append(card(task));
+    }
+    for (const [key, { lane }] of lanes) {
+      if (!state || state === key) lane.dataset.loaded = '';
+    }
+  }
+
+  async function load(state, before) {
+    if (pages.get(state)?.loading) return;
+    const request = generation;
+    const page = { loading: true, error: false, next: before };
+    pages.set(state, page);
+    paintFooter();
+    try {
+      const { tasks, next: cursor } = await readPage({ state, before });
+      if (generation !== request || !panel.isConnected) return;
+      appendTasks(tasks, state);
+      page.next = cursor;
+    } catch {
+      page.error = true;
+    } finally {
+      page.loading = false;
+      if (generation === request && panel.isConnected) {
+        if (paged() && !preparing) updateVisibleLanes();
+        else paintFooter();
+      }
+    }
+  }
+
+  function activate(state) {
+    current = state;
+    for (const [index, key] of states.entries()) {
+      const lane = lanes.get(key)?.lane;
+      if (lane) lane.inert = key !== state;
+      if (key === state) dots[index].setAttribute('aria-current', 'true');
+      else dots[index].removeAttribute('aria-current');
+    }
+    paintFooter();
+  }
+
+  function jumpTo(state) {
+    const index = visible.indexOf(state);
+    if (index < 0) return;
+    columns.scrollLeft = index * columns.clientWidth;
+    activate(state);
+  }
+
+  function updateVisibleLanes() {
+    const populated = (state) => lanes.get(state).items.childElementCount > 0;
+    const next = states.filter((state) => showEmpty || populated(state) || pages.get(state)?.error);
+    const changed = next.length !== visible.length || next.some((state, index) => state !== visible[index]);
+    visible = next;
+    for (const [index, state] of states.entries()) {
+      const shown = visible.includes(state);
+      lanes.get(state).lane.hidden = !shown;
+      dots[index].hidden = !shown;
+    }
+    columns.hidden = !visible.length;
+    navigation.hidden = visible.length < 2;
+    emptyBoard.hidden = Boolean(visible.length);
+    if (changed && visible.length) {
+      const firstWithTasks = mobilePriority.find(populated);
+      jumpTo(visible.includes(current) ? current : firstWithTasks || visible[0]);
+    } else paintFooter();
+  }
+
+  async function prepareMobile(request) {
+    const live = () => generation === request && panel.isConnected;
+    try {
+      const { tasks, next } = await readPage({ state: '' });
+      if (!live()) return;
+      appendTasks(tasks);
+      // Only lanes missing from a partial board page require their own read.
+      // Reuse the shared cursor to page all tasks below those already shown.
+      const older = [];
+      for (const [state, { lane, items }] of lanes) {
+        if (next && !items.childElementCount) {
+          delete lane.dataset.loaded;
+          older.push(load(state, next));
+        } else pages.set(state, { next });
+      }
+      await Promise.all(older);
+      if (!live()) return;
+      preparing = false;
+      updateVisibleLanes();
+    } catch {
+      if (!live()) return;
+      preparing = false;
+      boardError = true;
+      paintFooter();
+    }
+  }
+
+  function reset() {
+    generation += 1;
+    pages.clear();
+    lanes.clear();
+    visible = [];
+    boardError = false;
+    const paging = paged();
+    preparing = paging;
+    panel.toggleAttribute('data-paged', paging);
+    filter.hidden = paging;
+    columns.hidden = paging;
+    emptyBoard.hidden = true;
+    navigation.hidden = true;
+    columns.replaceChildren();
+    for (const state of !paging && filter.value ? [filter.value] : states) {
+      const lane = make('section', 'kanban-lane');
+      lane.dataset.state = state;
+      const items = make('div', 'kanban-cards');
+      lane.append(make('h3', '', label(state)), items, make('p', 'kanban-empty', t('kanbanEmpty')));
+      lanes.set(state, { lane, items });
+      columns.append(lane);
+    }
+    if (paging) {
+      paintFooter();
+      prepareMobile(generation);
+    } else {
+      columns.scrollLeft = 0;
+      load(filter.value);
+    }
+  }
+
+  columns.addEventListener('scroll', () => {
+    if (!paged() || !columns.clientWidth) return;
+    const state = visible[Math.round(columns.scrollLeft / columns.clientWidth)];
+    if (state && state !== current) activate(state);
+  }, { passive: true });
+  filter.addEventListener('change', reset);
+  return { panel, reset, setShowEmpty(value) {
+    showEmpty = value;
+    if (paged() && !preparing && !boardError) updateVisibleLanes();
+  } };
+}

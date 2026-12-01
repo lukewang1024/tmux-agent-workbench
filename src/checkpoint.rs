@@ -1,7 +1,10 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +38,7 @@ pub struct RuntimeCheckpoint {
     pub thread_name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_from_command: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delivered_event_ids: Vec<String>,
     #[serde(default)]
     pub pending: Vec<SemanticEvent>,
@@ -101,6 +104,92 @@ pub fn store_server(path: &Path, checkpoint: &ServerCheckpoint) -> io::Result<()
     store_value(path, checkpoint)
 }
 
+pub(crate) type SaveResult = Result<(), String>;
+
+#[derive(Default)]
+struct PendingWrite {
+    next: Option<ServerCheckpoint>,
+    confirmations: Vec<mpsc::Sender<SaveResult>>,
+    closed: bool,
+}
+
+/// A single writer keeps atomic replacements ordered. Each checkpoint
+/// describes the whole server, so a new request can supersede a queued one.
+#[derive(Default)]
+pub(crate) struct ServerWriter {
+    pending: Mutex<PendingWrite>,
+    ready: Condvar,
+}
+
+impl ServerWriter {
+    pub(crate) fn start(path: PathBuf) -> (Arc<Self>, JoinHandle<()>) {
+        let writer = Arc::new(Self::default());
+        let worker = Arc::clone(&writer);
+        let thread =
+            thread::spawn(move || worker.run(|checkpoint| store_server(&path, checkpoint)));
+        (writer, thread)
+    }
+
+    pub(crate) fn queue(
+        &self,
+        checkpoint: ServerCheckpoint,
+        confirmation: Option<mpsc::Sender<SaveResult>>,
+    ) {
+        let mut pending = self.pending.lock().expect("checkpoint queue poisoned");
+        if pending.closed {
+            if let Some(confirmation) = confirmation {
+                let _ = confirmation.send(Err("checkpoint writer is stopping".into()));
+            }
+            return;
+        }
+        pending.next = Some(checkpoint);
+        pending.confirmations.extend(confirmation);
+        self.ready.notify_one();
+    }
+
+    pub(crate) fn close(&self) {
+        self.pending
+            .lock()
+            .expect("checkpoint queue poisoned")
+            .closed = true;
+        self.ready.notify_one();
+    }
+
+    fn run(&self, mut save: impl FnMut(&ServerCheckpoint) -> io::Result<()>) {
+        let mut last_failure: Option<Instant> = None;
+        loop {
+            let (checkpoint, confirmations) = {
+                let pending = self.pending.lock().expect("checkpoint queue poisoned");
+                let mut pending = self
+                    .ready
+                    .wait_while(pending, |pending| pending.next.is_none() && !pending.closed)
+                    .expect("checkpoint queue poisoned");
+                let Some(checkpoint) = pending.next.take() else {
+                    return;
+                };
+                (checkpoint, std::mem::take(&mut pending.confirmations))
+            };
+            let result = save(&checkpoint).map_err(|error| error.to_string());
+            match &result {
+                Ok(()) => last_failure = None,
+                Err(error)
+                    if last_failure
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) =>
+                {
+                    last_failure = Some(Instant::now());
+                    eprintln!(
+                        "tmux-agent-workbench: checkpoint write failed (repeated failures are logged once per minute): {error}"
+                    );
+                }
+                Err(_) => {}
+            }
+            for confirmation in confirmations {
+                let _ = confirmation.send(result.clone());
+            }
+        }
+    }
+}
+
 fn store_value(path: &Path, checkpoint: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
@@ -108,21 +197,84 @@ fn store_value(path: &Path, checkpoint: &impl Serialize) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(&temporary)?;
-    serde_json::to_writer(&mut file, checkpoint).map_err(io::Error::other)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    let result = (|| {
+        let mut file = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut file, checkpoint).map_err(io::Error::other)?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_coalesces_pending_saves_and_flushes_on_close() {
+        let writer = Arc::new(ServerWriter::default());
+        let worker = Arc::clone(&writer);
+        let (started, writes) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            worker.run(|checkpoint| {
+                started.send(checkpoint.updated_unix_ms).unwrap();
+                if checkpoint.updated_unix_ms == 1 {
+                    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                Ok(())
+            })
+        });
+        let checkpoint = |updated_unix_ms| ServerCheckpoint {
+            version: 1,
+            server_incarnation: "fixture".into(),
+            updated_unix_ms,
+            runtimes: Vec::new(),
+        };
+        writer.queue(checkpoint(1), None);
+        assert_eq!(writes.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+        let (confirm_second, second) = mpsc::channel();
+        let (confirm_third, third) = mpsc::channel();
+        writer.queue(checkpoint(2), Some(confirm_second));
+        writer.queue(checkpoint(3), Some(confirm_third));
+        writer.close();
+        release.send(()).unwrap();
+        assert_eq!(writes.recv_timeout(Duration::from_secs(3)).unwrap(), 3);
+        assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), Ok(()));
+        assert_eq!(third.recv_timeout(Duration::from_secs(3)).unwrap(), Ok(()));
+        thread.join().unwrap();
+        assert!(writes.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_replacement_cleans_up_and_the_next_checkpoint_can_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("existing.json");
+        fs::create_dir(&path).unwrap();
+        let checkpoint = ServerCheckpoint {
+            version: 1,
+            server_incarnation: "fixture".into(),
+            updated_unix_ms: 1,
+            runtimes: Vec::new(),
+        };
+        assert!(store_server(&path, &checkpoint).is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        fs::remove_dir(&path).unwrap();
+        store_server(&path, &checkpoint).unwrap();
+        assert_eq!(load_server(&path).unwrap(), Some(checkpoint));
+    }
+
     #[test]
     fn round_trip_is_private_and_reconcile_is_strict() {
         let temp = tempfile::tempdir().unwrap();

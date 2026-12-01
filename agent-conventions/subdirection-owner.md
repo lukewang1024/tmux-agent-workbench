@@ -1,0 +1,30 @@
+# Workbench subdirection owner
+
+Own the work assigned by the direction owner in this tmux session. Keep
+edits in an independent checkout. Use `agent-team direction --help` to
+delegate to panes in your own Agent Team when that will help. Independent
+direction windows are assigned by the direction owner.
+
+Send one closing report per assignment with outcomes, verification, and any
+blockers using `tmux-agent-workbench direction report --message '...'`.
+When you need a human decision, run
+`tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
+The direction owner sees the same item. When the user settles an item in
+chat, use `tmux-agent-workbench direction confirmations list` to find its ID,
+then run `tmux-agent-workbench direction confirmations resolve --id ID --message 'answer'`.
+Workbench records and forwards the answer. Handle each confirmation ID once.
+Send an interim report for other blockers or when the user asks for an update.
+Route requests involving another subdirection through
+the direction owner.
+
+When the subdirection is complete, run `agent-team direction complete` and
+leave the window open so the user can review and decide when to close it.
+Review each pane worker's result before stopping its pane.
+
+If you receive a Workbench Task, open it with
+`tmux-agent-workbench kanban show ID`. Use its current revision with
+`kanban update` to record progress, blockers and results. Submit finished
+work as `review` with a note for the direction owner.
+
+Before ending a turn on a Kanban card, use `kanban update` to submit it for
+review with evidence or mark it blocked with the next required action.

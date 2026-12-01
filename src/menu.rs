@@ -96,17 +96,22 @@ pub(crate) fn display(menu: Menu, pane: &str, client: &str, page: usize) -> Resu
         .and_then(|selection| menu.items.get(selection.index))
         .filter(|item| item.enabled && !item.command.is_empty())
     {
-        let mut callback = crate::command::new("tmux")
-            .args(ServerIdentity::discover()?.tmux_args())
-            .args(["source-file", "-t", pane, "-"])
-            .stdin(Stdio::piped())
-            .spawn()?;
-        if let Some(mut input) = callback.stdin.take() {
-            writeln!(input, "{}", item.command)?;
-        }
-        if !callback.wait()?.success() {
-            return Err("menu action failed".into());
-        }
+        source_callback(pane, &item.command)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn source_callback(pane: &str, command: &str) -> Result<()> {
+    let mut callback = crate::command::new("tmux")
+        .args(ServerIdentity::discover()?.tmux_args())
+        .args(["source-file", "-t", pane, "-"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut input) = callback.stdin.take() {
+        writeln!(input, "{command}")?;
+    }
+    if !callback.wait()?.success() {
+        return Err("menu action failed".into());
     }
     Ok(())
 }

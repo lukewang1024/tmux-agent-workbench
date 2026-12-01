@@ -29,6 +29,9 @@ with tempfile.TemporaryDirectory(prefix='wb-assistant-pin-', dir='/tmp') as root
         env[key] = root + '/' + key
     state = Path(env['XDG_STATE_HOME'], 'tmux-agent-workbench')
     state.mkdir(parents=True)
+    config = Path(env['XDG_CONFIG_HOME'], 'tmux-agent-workbench')
+    config.mkdir(parents=True)
+    (config / 'config.toml').write_text('[sidebar]\npersonal_assistant = true\n')
     thread = str(uuid.uuid4())
     (state / 'personal-assistant.json').write_text(json.dumps(
         {'schema_version': 1, 'kind': 'codex', 'thread_id': thread}))

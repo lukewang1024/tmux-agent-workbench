@@ -305,6 +305,86 @@ class TeamResurrection(unittest.TestCase):
                                          env=self.env, capture_output=True, timeout=20)
                 self.assertNotEqual(restore.returncode, 0)
 
+    def test_direction_worker_only_team_saves_and_blocks_independent_restore(self):
+        token = 'c5a27de3-936f-446e-9de1-797eaa1cfc00'
+        owner = self.tmux('new-session', '-ds', 'direction', '-n', 'Owner', '-PF', '#{pane_id}')
+        session = self.tmux('display-message', '-p', '-t', owner, '#{session_id}')
+        self.tmux('set-option', '-t', session, '@workbench_direction', token)
+        self.tmux('set-option', '-p', '-t', owner, '@workbench_direction_subdirection_owner', token)
+        worker = self.tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', 'Pane Team')
+        window = self.tmux('display-message', '-p', '-t', worker, '#{window_id}')
+        second = self.tmux('split-window', '-dPF', '#{pane_id}', '-t', worker)
+        ident = 'direction-team'
+        team_dir = self.directory.parent / ident
+        team_dir.mkdir()
+        team_state = team_dir / 'state.json'
+        identity = {'direction': token, 'session': session, 'pane': owner, 'role': 'subdirection-owner'}
+        state = {'id': ident, 'socket': self.socket, 'window': window, 'tool': 'codex', 'direction_owner': identity,
+                 'members': {'lead': {'pane': owner, 'status': 'running'}},
+                 'messages': [{'id': 1, 'to': 'worker_one', 'text': 'preserve assignment'}]}
+        assistant = self.root / 'save/assistant-sessions.json'
+        assistant_data = json.loads(assistant.read_text())
+        ordinary_sessions = assistant_data['sessions'].copy()
+        unrelated_relaunch = {'pane': 'team:99.0', 'tool': 'codex', 'cmd': 'codex'}
+        assistant_data['relaunch'] = [unrelated_relaunch, {
+            'pane': 'direction:1.0', 'session_name': 'direction', 'window_index': '1', 'pane_index': '0',
+            'tool': 'codex', 'cmd': 'codex',
+        }]
+        trae = self.root / 'save/workbench-trae-sessions.json'
+        unrelated_trae = {'session_name': 'team', 'window_index': '99', 'pane_index': '1', 'session_id': 'other-trae'}
+        trae.write_text(json.dumps([unrelated_trae, {
+            'session_name': 'direction', 'window_index': '1', 'pane_index': '1', 'session_id': 'worker-trae',
+        }]))
+        for index, (pane, name) in enumerate(((worker, 'worker_one'), (second, 'worker_two'))):
+            for key, value in (('@agent_team', ident), ('@agent_team_role', 'worker'),
+                               ('@agent_team_member', name), ('@workbench_direction_parent', owner)):
+                self.tmux('set-option', '-p', '-t', pane, key, value)
+            state['members'][name] = {'pane': pane, 'status': 'assigned'}
+            assistant_data['sessions'].append({'pane': 'direction:1.' + str(index), 'tool': 'codex',
+                                               'session_id': 'saved-direction-worker-' + str(index)})
+        team_state.write_text(json.dumps(state))
+        assistant.write_text(json.dumps(assistant_data))
+        snapshot = self.root / 'save/last'
+        snapshot.write_text('layout with both teams\nworkbench-assistant-sidecars\t1\n')
+        self.helper('stage', str(snapshot))
+        self.helper('save')
+        sidecar = self.root / 'save/workbench-team-sessions.json'
+        saved = sidecar.read_bytes()
+        teams = {team['id']: team for team in json.loads(saved)['teams']}
+        self.assertEqual(set(teams), {'test-team', ident})
+        self.assertEqual(teams[ident]['direction_owner'], identity)
+        self.assertEqual(teams[ident]['members'], [
+            {'session': 'direction', 'window': '1', 'pane': str(index), 'member': name, 'status': 'assigned'}
+            for index, name in enumerate(('worker_one', 'worker_two'))
+        ])
+        expected_assistant = {'sessions': ordinary_sessions, 'relaunch': [unrelated_relaunch]}
+        self.assertEqual(json.loads(assistant.read_text()), expected_assistant)
+        self.assertEqual(json.loads(trae.read_text()), [unrelated_trae])
+        digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        self.assertTrue((self.root / 'save/workbench-snapshot-sidecars' / (digest + '.json')).is_file())
+
+        # A plausible state file cannot stand in for the live pane's owner marker.
+        self.tmux('set-option', '-p', '-t', worker, '@workbench_direction_parent', second)
+        self.helper('stage', str(snapshot))
+        invalid = subprocess.run([str(HELPER), 'save'], env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(ident, invalid.stderr)
+        self.assertEqual(sidecar.read_bytes(), saved)
+
+        self.restart()
+        self.assertEqual(json.loads(assistant.read_text()), expected_assistant)
+        self.assertEqual(json.loads(trae.read_text()), [unrelated_trae])
+        self.tmux('new-session', '-ds', 'direction', '-n', 'Owner')
+        self.tmux('new-window', '-d', '-t', 'direction:', '-n', 'Pane Team')
+        self.tmux('split-window', '-d', '-t', 'direction:1.0')
+        self.helper('restore')
+        self.assertEqual(self.tmux('show-option', '-pqv', '-t', 'team:0.0', '@agent_team_member'), 'lead')
+        self.assertEqual(self.tmux('show-option', '-pqv', '-t', 'direction:0.0', '@workbench_team_resume_blocked'), '')
+        for target in ('direction:1.0', 'direction:1.1'):
+            self.assertEqual(self.tmux('show-option', '-pqv', '-t', target, '@workbench_team_resume_blocked'), ident)
+            self.assertEqual(self.tmux('show-option', '-pqv', '-t', target, '@agent_team'), '')
+        self.assertEqual(json.loads(team_state.read_text()), state)
+
     def test_missing_target_blocks_other_fresh_team_panes(self):
         self.restart()
         self.tmux('kill-pane', '-t', 'team:0.1')

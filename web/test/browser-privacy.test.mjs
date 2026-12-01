@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { startServer } from '../server.mjs';
+import { Store } from '../state.mjs';
+
+// An installed Playwright can also be supplied through NODE_PATH.
+const require = createRequire(import.meta.url);
+let playwright;
+try { playwright = require('playwright'); } catch (error) {
+  if (error.code !== 'MODULE_NOT_FOUND') throw error;
+}
+
+const thread = '01944000-1111-7777-aaaa-555555555555';
+const key = 'local/thread/' + thread;
+const chatPrefix = 'workbench-chat-v1/';
+const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC';
+const tracker = 'https://privacy.example';
+const agent = {
+  id: 'privacy-fixture', title: 'Private conversation', kind: 'codex', state: 'idle', chat: true, thread,
+  pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2', cols: 80, rows: 24 },
+};
+const conversation = [
+  'Private response',
+  '![Chat image](' + tracker + '/chat.png)',
+  '[![Linked chat image](' + tracker + '/linked.png)](https://elsewhere.example/)',
+  '![Inline attachment](data:image/png;base64,' + image + ')',
+  '![Untrusted same-origin path](/outside-attachment.png)',
+  '<iframe src="' + tracker + '/raw-frame"></iframe>',
+  '[Workspace Markdown](file:///fixture/note.md)',
+  '[External Markdown](https://github.com/owner/repo/blob/main/docs/privacy.md)',
+  '[Reader article](https://web.dev/articles/privacy)',
+  '[External page](' + tracker + '/frame)',
+].join('\n\n');
+const markdownFile = [
+  '# File preview',
+  '![File image](' + tracker + '/file.png)',
+  '![Workspace attachment](./local.png)',
+].join('\n\n');
+const article = '<article><h1>Reader article</h1><p>' + 'Reader content and accompanying images. '.repeat(15) +
+  '</p><p><picture><source srcset="' + tracker + '/source.png"><img alt="Reader image" src="' + tracker +
+  '/reader.png" srcset="' + tracker + '/srcset.png"></picture><iframe src="' + tracker + '/reader-frame"></iframe></p></article>';
+
+async function fixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-browser-privacy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // Start the gateway at its own localhost origin to exercise the loopback exemption.
+  const port = await new Promise((resolve, reject) => {
+    const socket = createServer();
+    socket.on('error', reject);
+    socket.listen(0, '127.0.0.1', () => {
+      const { port } = socket.address();
+      socket.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+  const origin = 'http://localhost:' + port;
+  const store = new Store(directory);
+  const local = { cleanup() {}, close() {}, request(method) {
+    assert.equal(method, 'catalog');
+    return { agents: [agent], imagePrompts: true };
+  } };
+  const previousLocale = process.env.LOCALE;
+  process.env.LOCALE = 'en-US';
+  let gateway;
+  try {
+    gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port });
+  } finally {
+    if (previousLocale === undefined) delete process.env.LOCALE;
+    else process.env.LOCALE = previousLocale;
+  }
+  t.after(() => gateway.close());
+  const browser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  t.after(() => browser.close());
+  return { origin, browser };
+}
+
+function bounded(promise) {
+  return Promise.race([promise, new Promise((_, reject) => {
+    AbortSignal.timeout(5000).addEventListener('abort', () => reject(new Error('Browser request timed out')));
+  })]);
+}
+
+async function browserFixture(browser, origin, { direct = false } = {}) {
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 } });
+  let session = 'valid';
+  let viewId;
+  let logout;
+  let prompt;
+  let workspaceDenied = false;
+  const external = [];
+  const unexpected = [];
+  const localImage = Buffer.from(image, 'base64');
+  const returned = new Set();
+  const task = { id: 7, title: 'Private task title', state: 'todo', description: '![Task image](' + tracker + '/task.png)' };
+  function json(route, data, status = 200) { return route.fulfill({ json: data, status }); }
+  await context.route('**/*', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) {
+      external.push({ path: url.pathname, referer: request.headers().referer });
+      if (url.href === tracker + '/frame') {
+        return route.fulfill({ contentType: 'text/html', body: '<img src="' + tracker + '/iframe-image.png">' });
+      }
+      return route.fulfill({ contentType: 'image/png', body: localImage });
+    }
+    switch (url.pathname) {
+      case '/sw.js': return route.fulfill({ status: 404 });
+      case '/api/session':
+        if (direct) return route.continue();
+        if (session === 'offline') return route.abort('connectionrefused');
+        return json(route, { authenticated: session === 'valid', ...(viewId && { viewId }) });
+      case '/api/workspace':
+        if (workspaceDenied) return json(route, { error: 'Workspace access denied' }, 401);
+        return route.continue();
+      case '/api/history':
+        return json(route, { thread, before: null, latest: 2, messages: [
+          { id: 1, role: 'user', text: 'Private history image', images: 1, time: '2026-11-01T12:00:00Z' },
+          { id: 2, role: 'assistant', text: conversation, time: '2026-11-01T12:00:01Z' },
+        ] });
+      case '/api/history-image': return route.fulfill({ contentType: 'image/png', body: localImage });
+      case '/api/chat-settings': return json(route, { model: 'fixture-model' });
+      case '/api/kanban/7': return json(route, task);
+      case '/api/kanban': return json(route, { tasks: [{ ...task, preview: task.description }] });
+      case '/api/usage': return json(route, {});
+      case '/api/passkeys': return json(route, [{ label: 'Private passkey label', created: 0 }]);
+      case '/api/prompt':
+        if (prompt) return prompt(route);
+        return json(route, { error: 'Fixture delivery failed' }, 502);
+      case '/api/logout':
+        if (logout) return logout(route);
+        session = 'revoked';
+        return json(route, {});
+      case '/api/file-preview': {
+        const { path } = request.postDataJSON();
+        returned.add(path);
+        return path.endsWith('/note.md')
+          ? json(route, { mime: 'text/markdown', content: Buffer.from(markdownFile).toString('base64'), name: 'note.md', path })
+          : json(route, { mime: 'image/png', content: image, name: 'local.png', path });
+      }
+      case '/api/github-markdown':
+        return route.fulfill({ contentType: 'text/plain', body: '![Article image](' + tracker + '/article.png)\n\n<img src="' + tracker + '/raw.png">' });
+      case '/api/reader-source':
+        return route.fulfill({ contentType: 'text/plain', body: article });
+      case '/outside-attachment.png':
+        unexpected.push(url.pathname);
+        return route.abort();
+      default: return route.continue();
+    }
+  });
+  return {
+    external, returned, unexpected, context,
+    session(value) { session = value; },
+    sessionView(value) { viewId = value; },
+    setLogout(value) { logout = value; },
+    setPrompt(value) { prompt = value; },
+    denyWorkspace() { workspaceDenied = true; },
+    async page() {
+      const page = await context.newPage();
+      page.setDefaultTimeout(6000);
+      const errors = [];
+      page.on('pageerror', (error) => errors.push(error));
+      return { page, errors };
+    },
+  };
+}
+
+async function openChat(page, origin) {
+  if (page.url() === 'about:blank') await page.goto(origin);
+  const record = page.locator('#groups').getByText('Private conversation', { exact: true });
+  await record.click();
+  await page.locator('#messages').getByText('Private response', { exact: true }).waitFor();
+}
+
+async function readyImage(locator) {
+  assert.equal(await locator.evaluate(async (image) => {
+    await image.decode();
+    return image.naturalWidth > 0;
+  }), true);
+}
+
+test('browser confirms each external image or iframe and keeps local attachments', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  await harness.context.addInitScript(() => {
+    if (window === window.top) localStorage.setItem('workbench.link-opening', 'iframe');
+  });
+  const { page, errors } = await harness.page();
+  await openChat(page, origin);
+  await readyImage(page.getByAltText('Inline attachment'));
+  await readyImage(page.locator('#messages img[src^="/api/history-image?"]'));
+  assert.deepEqual(harness.external, []);
+
+  const chat = page.getByRole('button', { name: 'Chat image · Load image from privacy.example', exact: true });
+  await chat.evaluate((button) => button.click());
+  assert.deepEqual(harness.external, []);
+  await chat.click();
+  await readyImage(page.getByAltText('Chat image'));
+  assert.deepEqual(harness.external, [{ path: '/chat.png', referer: undefined }]);
+
+  await page.getByRole('link', { name: 'Workspace Markdown' }).click();
+  await readyImage(page.locator('img[alt="Workspace attachment"][src]'));
+  assert.deepEqual([...harness.returned], ['/fixture/note.md', '/fixture/local.png']);
+  assert.equal(harness.external.length, 1);
+  await page.getByRole('button', { name: 'File image · Load image from privacy.example' }).click();
+  await readyImage(page.getByAltText('File image'));
+
+  await page.getByRole('link', { name: 'External Markdown' }).click();
+  const frame = page.frameLocator('iframe[title="External Markdown"]');
+  const articleImage = frame.getByRole('button', { name: 'Article image · Load image from privacy.example' });
+  await articleImage.waitFor();
+  assert.equal(harness.external.length, 2);
+  await articleImage.click();
+  await readyImage(frame.getByAltText('Article image'));
+
+  await page.getByRole('link', { name: 'Reader article' }).click();
+  const reader = page.frameLocator('iframe[title="Reader article"]');
+  const readerImage = reader.getByRole('button', { name: 'Reader image · Load image from privacy.example' });
+  await readerImage.waitFor();
+  assert.equal(harness.external.length, 3);
+  await readerImage.click();
+  await readyImage(reader.getByAltText('Reader image'));
+
+  await page.getByRole('link', { name: 'External page' }).click();
+  const loadPage = page.getByRole('button', { name: 'Load external page from privacy.example' });
+  await loadPage.waitFor();
+  assert.equal(await page.locator('iframe[title="External page"]').count(), 0);
+  assert.deepEqual(harness.external.map(({ path }) => path), ['/chat.png', '/file.png', '/article.png', '/reader.png']);
+  await loadPage.click();
+  await page.frameLocator('iframe[title="External page"]').locator('img').waitFor();
+  const expected = ['/chat.png', '/file.png', '/article.png', '/reader.png', '/frame', '/iframe-image.png'];
+  assert.deepEqual(harness.external.map(({ path }) => path), expected);
+
+  await page.locator('#modules').click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'Kanban', exact: true }).click();
+  await page.getByText('Private task title', { exact: true }).click();
+  const taskImage = page.getByRole('button', { name: 'Task image · Load image from privacy.example' });
+  await taskImage.waitFor();
+  assert.deepEqual(harness.external.map(({ path }) => path), expected);
+  await taskImage.click();
+  await readyImage(page.getByAltText('Task image'));
+  assert.deepEqual(harness.external.map(({ path }) => path), [...expected, '/task.png']);
+  assert.ok(harness.external.every(({ referer }) => !referer));
+  assert.deepEqual(harness.unexpected, []);
+  assert.deepEqual(errors, []);
+});
+
+async function seedDraft(page) {
+  const input = page.locator('#chat-input');
+  await input.fill('Private draft');
+  await page.locator('#image-picker').setInputFiles({ name: 'private-image.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') });
+  await page.locator('#draft-images img').waitFor();
+  const [form, imageRow, entry] = await Promise.all(
+    ['#chat-form', '#draft-images', '#chat-input'].map((selector) => page.locator(selector).boundingBox()));
+  assert.ok(imageRow.y > form.y && imageRow.y + imageRow.height <= entry.y);
+  await page.locator('#send').click();
+  await page.waitForFunction((prefix) => Object.keys(localStorage).some((key) =>
+    key.startsWith(prefix + 'delivery/') && JSON.parse(localStorage.getItem(key)).state === 'failed'), chatPrefix);
+  await page.evaluate(({ key, prefix }) => {
+    localStorage.setItem(prefix + 'settings/' + key, JSON.stringify({ model: 'private-model' }));
+    localStorage.setItem('workbench.link-opening', 'balanced');
+    const draft = JSON.parse(localStorage.getItem(prefix + 'draft/' + key));
+    draft.quote = { id: 1, role: 'user', excerpt: 'Private quote' };
+    localStorage.setItem(prefix + 'draft/' + key, JSON.stringify(draft));
+  }, { key, prefix: chatPrefix });
+}
+
+async function assertCleared(page) {
+  await page.locator('#login').waitFor();
+  assert.deepEqual(await page.evaluate((prefix) => ({
+    text: document.body.innerText.includes('Private'),
+    hidden: document.body.textContent.includes('Private'),
+    input: document.querySelector('#chat-input').value,
+    attachments: document.querySelectorAll('#draft-images img, #outgoing-messages img, .image-viewer, .link-page').length,
+    keys: Object.keys(localStorage).filter((key) => key.startsWith(prefix)),
+    preference: localStorage.getItem('workbench.link-opening'),
+    history: history.state,
+    navigationKeys: Object.keys(sessionStorage).filter((key) => key.startsWith('workbench.navigation-v1/')),
+    path: location.pathname,
+  }), chatPrefix), { text: false, hidden: false, input: '', attachments: 0, keys: [], preference: 'balanced',
+    history: null, navigationKeys: [], path: '/' });
+}
+
+test('browser keeps drafts across refresh and outages, and clears every signed-in tab at revocation', { skip: !playwright, timeout: 35_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  await openChat(page, origin);
+  await seedDraft(page);
+  await page.reload();
+  await openChat(page, origin);
+  assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
+  await page.locator('#draft-images img').waitFor();
+  await page.locator('#draft-quote-preview').getByText('Private quote').waitFor();
+  assert.deepEqual(Object.keys(await page.evaluate(() => history.state)), ['workbench']);
+
+  const sibling = await harness.page();
+  await openChat(sibling.page, origin);
+  harness.session('offline');
+  await page.locator('#connection-overlay').waitFor();
+  assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
+  assert.equal(await page.locator('#messages').getByText('Private response').count(), 1);
+  assert.equal(await page.evaluate((key) => Boolean(localStorage.getItem(key)), chatPrefix + 'draft/' + key), true);
+
+  harness.session('valid');
+  await page.locator('#connection-overlay').waitFor({ state: 'hidden' });
+  const viewerButton = page.locator('#draft-images .image-preview');
+  await viewerButton.press('Enter');
+  await page.locator('.image-viewer[open]').waitFor();
+  harness.session('revoked');
+  await assertCleared(page);
+  await assertCleared(sibling.page);
+  await page.goBack();
+  await page.waitForFunction(() => history.state === null);
+  await page.reload();
+  await assertCleared(page);
+  assert.deepEqual([...errors, ...sibling.errors], []);
+});
+
+test('browser clears before logout reaches the server and aborts a pending retry', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  await openChat(page, origin);
+  await seedDraft(page);
+  const promptStarted = Promise.withResolvers();
+  const logoutStarted = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let logoutRequests = 0;
+  harness.setPrompt(async (route) => {
+    promptStarted.resolve();
+    await finish.promise;
+    await route.fulfill({ json: { error: 'Private late error' }, status: 502 }).catch(() => {});
+  });
+  harness.setLogout(async (route) => {
+    logoutRequests++;
+    logoutStarted.resolve();
+    await finish.promise;
+    harness.session('revoked');
+    await route.fulfill({ json: {} });
+  });
+  try {
+    await page.locator('#send').click();
+    await bounded(promptStarted.promise);
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    await page.locator('#key-list').getByText('Private passkey label').waitFor();
+    await page.locator('#signout').click();
+    await bounded(logoutStarted.promise);
+    await assertCleared(page);
+    assert.equal(await page.locator('#passkey').isDisabled(), true);
+    const sibling = await harness.page();
+    const siblingProbe = sibling.page.waitForResponse('**/api/session');
+    await sibling.page.goto(origin);
+    await siblingProbe;
+    await assertCleared(sibling.page);
+    assert.equal(await sibling.page.locator('#passkey').isDisabled(), true);
+    assert.equal(logoutRequests, 1);
+    assert.deepEqual(sibling.errors, []);
+  } finally { finish.resolve(); }
+  await page.waitForFunction(() => !localStorage.getItem('workbench.logout-pending'));
+  await assertCleared(page);
+  assert.deepEqual(errors, []);
+});
+
+test('browser can sign out during an outage and finishes server logout after reload', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  await openChat(page, origin);
+  await seedDraft(page);
+  harness.session('offline');
+  await page.locator('#disconnected-signout').click();
+  await assertCleared(page);
+  assert.equal(await page.locator('#passkey').isDisabled(), true);
+  await page.reload();
+  await assertCleared(page);
+  assert.equal(await page.locator('#passkey').isDisabled(), true);
+  harness.session('valid');
+  await page.waitForFunction(() => !localStorage.getItem('workbench.logout-pending'));
+  await page.locator('#connection-overlay').waitFor({ state: 'hidden' });
+  await assertCleared(page);
+  assert.equal(await page.locator('#passkey').isDisabled(), false);
+  assert.deepEqual(errors, []);
+});
+
+test('browser treats a private API 401 as auth loss and preserves direct localhost on refresh',
+  { skip: !playwright, timeout: 25_000 }, async (t) => {
+    const { browser, origin } = await fixture(t);
+    const remote = await browserFixture(browser, origin);
+    const expired = await remote.page();
+    await openChat(expired.page, origin);
+    await expired.page.locator('#chat-input').fill('Private draft');
+    remote.denyWorkspace();
+    await expired.page.locator('#login').waitFor();
+    assert.equal(await expired.page.locator('#chat-input').inputValue(), '');
+    assert.equal(await expired.page.locator('#messages').textContent(), '');
+    assert.deepEqual(expired.errors, []);
+
+    const direct = await browserFixture(browser, origin, { direct: true });
+    const local = await direct.page();
+    await openChat(local.page, origin);
+    await local.page.locator('#chat-input').fill('Private localhost draft');
+    await local.page.reload();
+    await openChat(local.page, origin);
+    assert.equal(await local.page.locator('#chat-input').inputValue(), 'Private localhost draft');
+    await local.page.locator('#modules').click();
+    await local.page.locator('#settings-trigger').click();
+    assert.equal(await local.page.locator('#signout').isVisible(), false);
+    assert.deepEqual(local.errors, []);
+  });
+
+test('browser discards private content if its signed-in session changes in another tab',
+  { skip: !playwright, timeout: 25_000 }, async (t) => {
+    const { browser, origin } = await fixture(t);
+    const harness = await browserFixture(browser, origin);
+    harness.sessionView('a'.repeat(24));
+    const { page, errors } = await harness.page();
+    await openChat(page, origin);
+    await seedDraft(page);
+    harness.sessionView('b'.repeat(24));
+    await page.locator('#login').waitFor();
+    await assertCleared(page);
+    assert.deepEqual(errors, []);
+  });

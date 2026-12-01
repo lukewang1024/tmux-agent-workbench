@@ -37,6 +37,7 @@ pub struct Pane {
     pub current_command: String,
     pub current_path: String,
     pub role: Option<String>,
+    pub direction_title: bool,
     pub visible: bool,
     pub window_active: bool,
     pub pane_active: bool,
@@ -73,6 +74,12 @@ pub(crate) struct PaneProbe {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SurfaceInventory {
     pub rows: String,
+    #[serde(default)]
+    pub pin_panes: HashMap<String, String>,
+    #[serde(default)]
+    pub directions: Vec<crate::direction::PaneRole>,
+    #[serde(skip)]
+    pub closed_directions: HashSet<String>,
     pub titles: String,
     pub visibility: HashMap<String, bool>,
     pub palette: String,
@@ -151,60 +158,84 @@ impl Tmux {
         if panes.is_empty() {
             return Ok(());
         }
-        let mut args = Vec::<String>::new();
-        for pane in panes {
-            if !args.is_empty() {
-                args.push(";".into());
+        let current = self.output(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{window_id}\t#{@workbench_agent_actions}\t#{@workbench_window_has_agent}\t#{@workbench_last_agent_pane}",
+        ])?;
+        let mut current_panes = HashMap::new();
+        let mut current_windows = HashMap::new();
+        for row in current.lines() {
+            let parts = row.splitn(5, '\t').collect::<Vec<_>>();
+            if let [pane, window, actions, has_agent, last_agent] = parts.as_slice() {
+                current_panes.insert(*pane, *actions);
+                current_windows.insert(*window, (*has_agent, *last_agent));
             }
-            args.extend([
-                "set-option".into(),
-                "-pq".into(),
-                "-t".into(),
-                pane.target.pane_id.clone(),
-                "@workbench_agent_actions".into(),
-                if roots.contains(&pane.root_pid) {
-                    "1"
-                } else {
-                    "0"
-                }
-                .into(),
-            ]);
         }
-        let mut windows = std::collections::BTreeMap::<&str, bool>::new();
+
+        let mut writes = Vec::new();
+        let mut windows = std::collections::BTreeMap::<&str, (bool, Option<&str>)>::new();
         for pane in panes {
-            *windows.entry(&pane.target.window_id).or_default() |= roots.contains(&pane.root_pid);
+            let target = pane.target.pane_id.as_str();
+            let is_agent = roots.contains(&pane.root_pid);
+            let actions = if is_agent { "1" } else { "0" };
+            if current_panes.get(target).copied() != Some(actions) {
+                writes.push([
+                    "set-option",
+                    "-pq",
+                    "-t",
+                    target,
+                    "@workbench_agent_actions",
+                    actions,
+                ]);
+            }
+            let window = windows.entry(&pane.target.window_id).or_default();
+            window.0 |= is_agent;
+            if is_agent && pane.pane_active {
+                window.1 = Some(target);
+            }
         }
-        for (window, has_agent) in windows {
-            args.extend([
-                ";".into(),
-                "set-option".into(),
-                "-wq".into(),
-                "-t".into(),
-                window.into(),
-                "@workbench_window_has_agent".into(),
-                if has_agent { "1" } else { "0" }.into(),
-            ]);
+        for (window, (has_agent, last_agent)) in windows {
+            let current = current_windows.get(window).copied().unwrap_or_default();
+            let has_agent = if has_agent { "1" } else { "0" };
+            if current.0 != has_agent {
+                writes.push([
+                    "set-option",
+                    "-wq",
+                    "-t",
+                    window,
+                    "@workbench_window_has_agent",
+                    has_agent,
+                ]);
+            }
+            if let Some(last_agent) = last_agent.filter(|pane| *pane != current.1) {
+                writes.push([
+                    "set-option",
+                    "-wq",
+                    "-t",
+                    window,
+                    "@workbench_last_agent_pane",
+                    last_agent,
+                ]);
+            }
         }
-        for pane in panes
-            .iter()
-            .filter(|pane| pane.pane_active && roots.contains(&pane.root_pid))
-        {
-            args.extend([
-                ";".into(),
-                "set-option".into(),
-                "-wq".into(),
-                "-t".into(),
-                pane.target.window_id.clone(),
-                "@workbench_last_agent_pane".into(),
-                pane.target.pane_id.clone(),
-            ]);
+        for batch in writes.chunks(32) {
+            let mut args = Vec::new();
+            for write in batch {
+                if !args.is_empty() {
+                    args.push(";");
+                }
+                args.extend(write);
+            }
+            self.output(&args)?;
         }
-        self.output(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         Ok(())
     }
 
     fn output(&self, args: &[&str]) -> Result<String, TmuxError> {
         let output = crate::command::new("tmux")
+            .arg("-u")
             .arg("-S")
             .arg(&self.server.socket_path)
             .args(args)
@@ -226,6 +257,7 @@ impl Tmux {
             return Err(TmuxError::Interrupted);
         }
         let mut child = crate::command::new("tmux")
+            .arg("-u")
             .arg("-S")
             .arg(&self.server.socket_path)
             .args(args)
@@ -366,7 +398,8 @@ impl Tmux {
             "#{window_name}",
             "#{pane_id}",
             "#{pane_index}",
-            "#{pane_pid}",
+            // A retained pane may have no PID, but still belongs in the inventory.
+            "#{?pane_dead,0,#{pane_pid}}",
             "#{pane_title}",
             "#{pane_current_command}",
             "#{@pane_role}",
@@ -377,6 +410,7 @@ impl Tmux {
             "#{history_size}",
             "#{pane_last}",
             "#{pane_current_path}",
+            crate::direction::TITLE_FORMAT,
         ]
         .join(&separator);
         // The same pane inventory feeds detection and all sidebars. A unique
@@ -384,6 +418,7 @@ impl Tmux {
         // row without a second list-panes query.
         let surface_marker = format!("__workbench_surface_{}__", uuid::Uuid::new_v4().simple());
         let format = if with_surface {
+            let owner_closed = format!("#{{{}}}", crate::direction::OWNER_CLOSED_OPTION);
             let extra = [
                 "#{@agent_team}",
                 "#{pane_dead}",
@@ -394,6 +429,12 @@ impl Tmux {
                 "#{@workbench_task_title}",
                 "#{session_attached}",
                 "#{window_zoomed_flag}",
+                "#{@workbench_direction}",
+                "#{@workbench_direction_expert}",
+                "#{@workbench_direction_thread}",
+                "#{pid}",
+                "#{start_time}",
+                &owner_closed,
             ]
             .join(&separator);
             format!("P{separator}{pane_format}{surface_marker}{extra}")
@@ -466,6 +507,9 @@ impl Tmux {
         let mut surface_valid = true;
         let mut surface = with_surface.then(|| SurfaceInventory {
             rows: String::new(),
+            pin_panes: HashMap::new(),
+            directions: Vec::new(),
+            closed_directions: HashSet::new(),
             titles: String::new(),
             visibility: HashMap::new(),
             palette: String::new(),
@@ -517,7 +561,7 @@ impl Tmux {
                     let pane: Vec<_> = pane_row.split(&separator).collect();
                     let extra: Vec<_> = extra_row.split(&separator).collect();
                     pane_rows.push(pane.join(&FIELD_SEPARATOR.to_string()));
-                    if pane.len() != 18 || extra.len() != 9 {
+                    if pane.len() != 19 || extra.len() != 15 {
                         // Preserve detection when a sidebar-only option
                         // cannot be represented by the inventory format.
                         surface_valid = false;
@@ -531,6 +575,35 @@ impl Tmux {
                         .join("\t"),
                     );
                     surface.rows.push('\n');
+                    if extra[1] == "0"
+                        && let Some(pane_id) = pane[5].strip_prefix('%')
+                        && [extra[12], extra[13], pane_id, pane[7]]
+                            .iter()
+                            .all(|field| field.parse::<u64>().is_ok())
+                    {
+                        surface.pin_panes.insert(
+                            pane[5].to_owned(),
+                            format!("pane/{}.{}.{}.{}", extra[12], extra[13], pane_id, pane[7]),
+                        );
+                    }
+                    if !extra[9].is_empty()
+                        && let Ok(index) = pane[3].parse()
+                    {
+                        if extra[9] == extra[14] {
+                            surface.closed_directions.insert(pane[0].into());
+                        }
+                        surface.directions.push(crate::direction::PaneRole {
+                            session: pane[0].into(),
+                            window: pane[2].into(),
+                            pane: pane[5].into(),
+                            index,
+                            direction: extra[9].into(),
+                            expert: extra[10].into(),
+                            thread: extra[11].into(),
+                            dead: extra[1] == "1",
+                            team: Default::default(),
+                        });
+                    }
                     surface.titles.push_str(&format!(
                         "{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}\n",
                         pane[2], extra[6], pane[5], pane[8]
@@ -608,6 +681,28 @@ impl ClientPanes {
     }
 }
 
+impl Tmux {
+    pub(crate) fn capture_visible(&self, pane_id: &str, bytes: usize) -> Result<String, TmuxError> {
+        let output = self.capture(pane_id, &[])?;
+        Ok(tail_utf8(output.trim_end(), bytes.min(65_536)))
+    }
+
+    fn capture(&self, pane_id: &str, range: &[&str]) -> Result<String, TmuxError> {
+        if !valid_pane_id(pane_id) {
+            return Err(TmuxError::InvalidRow(pane_id.to_owned()));
+        }
+        // Background samples remain interruptible by foreground requests.
+        let timeout = if self.sampling_interruptible {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        };
+        let mut args = vec!["capture-pane", "-p", "-t", pane_id];
+        args.extend_from_slice(range);
+        self.output_with_timeout(&args, timeout)
+    }
+}
+
 impl TmuxSource for Tmux {
     fn panes(&self) -> Result<Vec<Pane>, TmuxError> {
         // Explicit user operations also refresh pane targets. Preserve their
@@ -622,29 +717,8 @@ impl TmuxSource for Tmux {
         lines: usize,
         bytes: usize,
     ) -> Result<String, TmuxError> {
-        if !valid_pane_id(pane_id) {
-            return Err(TmuxError::InvalidRow(pane_id.to_owned()));
-        }
         let lines = lines.clamp(1, 200);
-        // A background sample can take longer on a heavily monitored host.
-        // It remains interruptible by foreground requests; standalone callers
-        // keep the shorter existing bound.
-        let timeout = if self.sampling_interruptible {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(250)
-        };
-        let output = self.output_with_timeout(
-            &[
-                "capture-pane",
-                "-p",
-                "-t",
-                pane_id,
-                "-S",
-                &format!("-{lines}"),
-            ],
-            timeout,
-        )?;
+        let output = self.capture(pane_id, &["-S", &format!("-{lines}")])?;
         Ok(tail_utf8(tail_lines(&output, lines), bytes.min(65_536)))
     }
 
@@ -724,7 +798,7 @@ fn apply_client_visibility(panes: &mut [Pane], clients: &ClientPanes) {
 
 fn parse_pane(line: &str, visible: &HashSet<String>) -> Result<Pane, TmuxError> {
     let fields: Vec<_> = line.split(FIELD_SEPARATOR).collect();
-    if fields.len() != 18 {
+    if fields.len() != 19 {
         return Err(TmuxError::InvalidRow(line.to_owned()));
     }
     let pane_id = fields[5].to_owned();
@@ -752,6 +826,7 @@ fn parse_pane(line: &str, visible: &HashSet<String>) -> Result<Pane, TmuxError> 
         current_command: sanitize_text(fields[9], 256),
         current_path: sanitize_text(fields[17], 1024),
         role: (!fields[10].is_empty()).then(|| fields[10].to_owned()),
+        direction_title: fields[18] == "1",
         visible: visible.contains(&pane_id),
         window_active: fields[11] == "1",
         pane_active: fields[12] == "1",
@@ -772,7 +847,7 @@ fn sanitize_text(value: &str, max_bytes: usize) -> String {
     result
 }
 
-fn valid_pane_id(value: &str) -> bool {
+pub(crate) fn valid_pane_id(value: &str) -> bool {
     value
         .strip_prefix('%')
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
@@ -1032,13 +1107,14 @@ mod tests {
 
     #[test]
     fn parses_inventory_and_visibility() {
-        let row = "$1\u{1f}task\u{1f}@2\u{1f}3\u{1f}agent\u{1f}%4\u{1f}0\u{1f}123\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task";
+        let row = "$1\u{1f}task\u{1f}@2\u{1f}3\u{1f}agent\u{1f}%4\u{1f}0\u{1f}123\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task\u{1f}1";
         let pane = parse_pane(row, &HashSet::from(["%4".into()])).unwrap();
         assert_eq!(pane.target.session_name, "task");
         assert_eq!(pane.root_pid, 123);
         assert!(pane.visible);
         assert_eq!(pane.content_revision, "title:8:9:10");
         assert_eq!(pane.current_path, "/tmp/task");
+        assert!(pane.direction_title);
     }
 
     #[test]
@@ -1048,12 +1124,12 @@ mod tests {
         assert_eq!(clients.unobscured(), HashSet::new());
 
         let sidebar = parse_pane(
-            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%8\u{1f}0\u{1f}123\u{1f}sidebar\u{1f}tmux-agent-workbench\u{1f}sidebar\u{1f}1\u{1f}1\u{1f}0\u{1f}0\u{1f}0\u{1f}0\u{1f}/tmp/task",
+            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%8\u{1f}0\u{1f}123\u{1f}sidebar\u{1f}tmux-agent-workbench\u{1f}sidebar\u{1f}1\u{1f}1\u{1f}0\u{1f}0\u{1f}0\u{1f}0\u{1f}/tmp/task\u{1f}0",
             &clients.unobscured(),
         )
         .unwrap();
         let agent = parse_pane(
-            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}1\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}0\u{1f}8\u{1f}9\u{1f}10\u{1f}1\u{1f}/tmp/task",
+            "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}1\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}0\u{1f}8\u{1f}9\u{1f}10\u{1f}1\u{1f}/tmp/task\u{1f}0",
             &clients.unobscured(),
         )
         .unwrap();
@@ -1071,7 +1147,7 @@ mod tests {
         let clients = parse_client_panes("%4\u{1f}attached,focused,UTF-8\u{1f}1\u{1f}\n");
         let mut panes = vec![
             parse_pane(
-                "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}0\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task",
+                "$1\u{1f}task\u{1f}@2\u{1f}1\u{1f}agent\u{1f}%4\u{1f}0\u{1f}456\u{1f}title\u{1f}codex\u{1f}\u{1f}1\u{1f}1\u{1f}8\u{1f}9\u{1f}10\u{1f}0\u{1f}/tmp/task\u{1f}0",
                 &clients.unobscured(),
             )
             .unwrap(),

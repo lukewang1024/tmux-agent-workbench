@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::checkpoint::{RuntimeCheckpoint, SaveResult, ServerCheckpoint, ServerWriter};
 use crate::client::{ClientRegistry, FocusState};
 use crate::config::{Config, ConfigError};
 use crate::detection::{Detector, MetadataReport};
@@ -75,7 +76,8 @@ struct State {
     client_actions: crate::client_actions::Actions,
     server_incarnation: String,
     recovered_pending: Vec<crate::semantic::SemanticEvent>,
-    recovered_runtimes: Vec<crate::checkpoint::RuntimeCheckpoint>,
+    recovered_runtimes: Vec<RuntimeCheckpoint>,
+    checkpoint_writer: Arc<ServerWriter>,
     attached_focus: AttachedFocus,
     status_projection: Option<Vec<(String, crate::model::DisplayState, bool)>>,
     sidebar_sender: mpsc::SyncSender<SidebarRequest>,
@@ -111,6 +113,26 @@ fn start_sidebar_worker(
     let output = Arc::clone(&shared);
     let paths = paths.clone();
     let server = server.clone();
+    let (direction_sender, direction_receiver) =
+        mpsc::sync_channel::<(Snapshot, Vec<crate::direction::PaneRole>, HashSet<String>)>(1);
+    let direction_paths = paths.clone();
+    let direction_server = server.clone();
+    thread::spawn(move || {
+        let mut maintenance = crate::direction::Maintenance::default();
+        let mut kanban = crate::kanban::ExecutionChecks::default();
+        while let Ok((snapshot, roles, closed)) = direction_receiver.recv() {
+            maintenance.update(
+                &direction_paths,
+                &direction_server,
+                &snapshot,
+                &roles,
+                &closed,
+            );
+            if let Err(error) = kanban.update(&direction_paths, &snapshot, &roles) {
+                eprintln!("tmux-agent-workbench: Kanban execution status: {error}");
+            }
+        }
+    });
     thread::spawn(move || {
         let mut inventory_cache = None;
         while let Ok(request) = receiver.recv() {
@@ -122,6 +144,13 @@ fn start_sidebar_worker(
                 &mut inventory_cache,
                 &surface,
             );
+            if !surface.directions.is_empty() {
+                let _ = direction_sender.try_send((
+                    request.snapshot.clone(),
+                    surface.directions.clone(),
+                    surface.closed_directions.clone(),
+                ));
+            }
             if surface.sidebar.is_some() && request.sampled_at.elapsed() < Duration::from_secs(3) {
                 *output.value.write().expect("sidebar cache poisoned") =
                     Some(CachedSharedSurface {
@@ -310,17 +339,21 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
     let mut recovered_pending = Vec::new();
     let mut recovered_runtimes = Vec::new();
     if let Some(checkpoint) = recovered_checkpoint {
-        let mut seen = std::collections::HashSet::new();
-        let mut delivered = Vec::new();
-        for runtime in checkpoint.runtimes {
-            recovered_runtimes.push(runtime.clone());
-            delivered.extend(runtime.delivered_event_ids);
-            recovered_pending.extend(runtime.pending.into_iter().filter(|event| {
-                now_unix_ms() <= event.deadline_unix_ms && seen.insert(event.id.clone())
-            }));
+        let mut seen = HashSet::new();
+        let now = now_unix_ms();
+        for mut runtime in checkpoint.runtimes {
+            semantic_router.restore_accepted(std::mem::take(&mut runtime.delivered_event_ids));
+            recovered_pending.extend(
+                runtime
+                    .pending
+                    .iter()
+                    .filter(|event| now <= event.deadline_unix_ms && seen.insert(event.id.clone()))
+                    .cloned(),
+            );
+            recovered_runtimes.push(runtime);
         }
-        semantic_router.restore_accepted(delivered);
     }
+    let (checkpoint_writer, checkpoint_worker) = ServerWriter::start(checkpoint_path);
     let (sidebar_sender, shared_surface) = start_sidebar_worker(paths, server);
     let interactive_waiters = Arc::new(AtomicUsize::new(0));
     let mut detector = Detector::new(server.clone());
@@ -338,6 +371,7 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
         server_incarnation,
         recovered_pending,
         recovered_runtimes,
+        checkpoint_writer: Arc::clone(&checkpoint_writer),
         attached_focus: AttachedFocus::default(),
         status_projection: None,
         sidebar_sender,
@@ -388,6 +422,8 @@ pub fn serve(paths: &Paths, server: &ServerIdentity) -> Result<(), DaemonError> 
         paths,
         server,
     );
+    checkpoint_writer.close();
+    let _ = checkpoint_worker.join();
     let _ = fs::remove_file(&socket_path);
     drop(lock);
     outcome
@@ -412,7 +448,7 @@ fn serve_loop(
     let scan_server = server.clone();
     let scan_paths = paths.clone();
     let status_sender = crate::status_metrics::start(paths, server);
-    let _scanner = thread::spawn(move || {
+    let scanner = thread::spawn(move || {
         let tmux = Tmux::new(scan_server.clone());
         let mut title_reaper = crate::task_title::TitleReaper::default();
         let mut last_status_settings = None;
@@ -475,7 +511,10 @@ fn serve_loop(
         }
     });
 
-    while !shutdown.load(Ordering::Relaxed) && server.socket_path.exists() {
+    let outcome = 'serve: loop {
+        if shutdown.load(Ordering::Relaxed) || !server.socket_path.exists() {
+            break Ok(());
+        }
         // A server can have one sidebar per window. Drain the ready queue in a
         // batch so several UIs refreshing together cannot saturate a loop that
         // used to accept only one client every 50 ms.
@@ -536,14 +575,15 @@ fn serve_loop(
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
+                Err(error) => break 'serve Err(error.into()),
             }
         }
         crate::compat::sleep(Duration::from_millis(50));
-    }
+    };
     shutdown.store(true, Ordering::Relaxed);
+    let _ = scanner.join();
     configure_focus_wake_hooks(server, false);
-    Ok(())
+    outcome
 }
 
 // Install only into unused array slots. The marker lets reload and shutdown
@@ -716,18 +756,17 @@ fn update_snapshot(
         }
         if changed {
             state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-            let projection = status_projection(&state.snapshot);
-            if state.status_projection.as_ref() != Some(&projection) {
-                publish_status_fragments(&state.snapshot);
-                state.status_projection = Some(projection);
-            }
         }
+        // Hooks may have published the new snapshot before the detector tick.
+        sync_status_fragments(&mut state, server);
         state.snapshot.observed_at_unix_ms = now;
-        let accepted_before = state.notifications.router.accepted_event_ids().len();
+        let accepted_before = state.notifications.router.accepted_event_count();
         restore_notifications(&mut state, now);
         dispatch_notifications(&mut state, now);
-        if changed || state.notifications.router.accepted_event_ids().len() != accepted_before {
-            persist_checkpoint(paths, server_key, &state);
+        if changed || state.notifications.router.accepted_event_count() != accepted_before {
+            state
+                .checkpoint_writer
+                .queue(build_checkpoint(&state), None);
         }
         *published.write().expect("snapshot poisoned") = state.snapshot.clone();
         if Instant::now() >= state.next_sidebar_surface {
@@ -917,42 +956,23 @@ fn server_incarnation(server: &ServerIdentity) -> String {
     format!("{}:{pid}", server.key)
 }
 
-fn persist_checkpoint(paths: &Paths, server_key: &str, state: &State) {
-    static LAST_CHECKPOINT_FAILURE_LOG: std::sync::Mutex<Option<Instant>> =
-        std::sync::Mutex::new(None);
-    match save_checkpoint(paths, server_key, state) {
-        Ok(()) => {
-            *LAST_CHECKPOINT_FAILURE_LOG
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        }
-        Err(error) => {
-            let mut last = LAST_CHECKPOINT_FAILURE_LOG
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if last
-                .as_ref()
-                .is_none_or(|reported| reported.elapsed() >= Duration::from_secs(60))
-            {
-                *last = Some(Instant::now());
-                eprintln!(
-                    "tmux-agent-workbench: checkpoint write failed (repeated failures are logged once per minute): {error}"
-                );
-            }
-        }
-    }
+fn queue_confirmed_checkpoint(state: &State) -> mpsc::Receiver<SaveResult> {
+    let (confirmation, saved) = mpsc::channel();
+    state
+        .checkpoint_writer
+        .queue(build_checkpoint(state), Some(confirmation));
+    saved
 }
 
-fn save_checkpoint(paths: &Paths, server_key: &str, state: &State) -> io::Result<()> {
+fn build_checkpoint(state: &State) -> ServerCheckpoint {
     let mut pending = state.notifications.scheduler.pending_events();
     pending.extend(state.recovered_pending.clone());
-    let delivered_event_ids = state.notifications.router.accepted_event_ids();
     let recent_endpoint = state
         .clients
         .ranked("notification", now_unix_ms())
         .first()
         .map(|endpoint| endpoint.id.clone());
-    let runtimes = state
+    let mut runtimes: Vec<_> = state
         .snapshot
         .agents
         .iter()
@@ -965,7 +985,7 @@ fn save_checkpoint(paths: &Paths, server_key: &str, state: &State) -> io::Result
                     runtime_id: agent.instance_id.clone(),
                     ..Default::default()
                 });
-            Some(crate::checkpoint::RuntimeCheckpoint {
+            Some(RuntimeCheckpoint {
                 version: 1,
                 server_incarnation: state.server_incarnation.clone(),
                 runtime_id: runtime.runtime_id,
@@ -985,19 +1005,23 @@ fn save_checkpoint(paths: &Paths, server_key: &str, state: &State) -> io::Result
                 previous_session_id: runtime.previous_session_id,
                 thread_name: agent.thread_name.clone(),
                 name_from_command: runtime.name_from_command,
-                delivered_event_ids: delivered_event_ids.clone(),
+                delivered_event_ids: Vec::new(),
                 pending: pending.clone(),
                 recent_endpoint: recent_endpoint.clone(),
             })
         })
         .collect();
-    let checkpoint = crate::checkpoint::ServerCheckpoint {
+    // Readers union these IDs across runtimes. Store them once in the
+    // existing format so older binaries can still recover this file.
+    if let Some(first) = runtimes.first_mut() {
+        first.delivered_event_ids = state.notifications.router.accepted_event_ids();
+    }
+    ServerCheckpoint {
         version: 1,
         server_incarnation: state.server_incarnation.clone(),
         updated_unix_ms: now_unix_ms(),
         runtimes,
-    };
-    crate::checkpoint::store_server(&paths.checkpoint_for_server(server_key), &checkpoint)
+    }
 }
 
 fn status_projection(snapshot: &Snapshot) -> Vec<(String, crate::model::DisplayState, bool)> {
@@ -1014,7 +1038,16 @@ fn status_projection(snapshot: &Snapshot) -> Vec<(String, crate::model::DisplayS
         .collect()
 }
 
-fn publish_status_fragments(snapshot: &Snapshot) {
+fn sync_status_fragments(state: &mut State, server: &ServerIdentity) {
+    let projection = status_projection(&state.snapshot);
+    if state.status_projection.as_ref() != Some(&projection)
+        && publish_status_fragments(&state.snapshot, server)
+    {
+        state.status_projection = Some(projection);
+    }
+}
+
+fn publish_status_fragments(snapshot: &Snapshot, server: &ServerIdentity) -> bool {
     let blocked = snapshot
         .agents
         .iter()
@@ -1057,10 +1090,6 @@ fn publish_status_fragments(snapshot: &Snapshot) {
             ),
         ),
     ];
-    let server = match ServerIdentity::discover() {
-        Ok(server) => server,
-        Err(_) => return,
-    };
     let mut command = crate::command::new("tmux");
     command.arg("-S").arg(&server.socket_path);
     for (index, (name, value)) in fragments.into_iter().enumerate() {
@@ -1069,13 +1098,12 @@ fn publish_status_fragments(snapshot: &Snapshot) {
         }
         command.args(["set-option", "-gq", name, &value]);
     }
-    let _ = command.status();
-    publish_window_statuses(snapshot, &server);
+    let global_updated = command.status().is_ok_and(|status| status.success());
+    let windows_updated = publish_window_statuses(snapshot, server);
+    global_updated && windows_updated
 }
 
-fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) {
-    use std::collections::HashMap;
-
+fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) -> bool {
     let mut by_window: HashMap<&str, Vec<&crate::model::AgentSnapshot>> = HashMap::new();
     for agent in &snapshot.agents {
         by_window
@@ -1087,54 +1115,70 @@ fn publish_window_statuses(snapshot: &Snapshot, server: &ServerIdentity) {
     let output = match crate::command::new("tmux")
         .arg("-S")
         .arg(&server.socket_path)
-        .args(["list-windows", "-a", "-F", "#{window_id}"])
+        .args([
+            "list-windows",
+            "-a",
+            "-F",
+            "#{window_id}\t#{@workbench_window_state}\t#{@workbench_window_label}",
+        ])
         .output()
     {
         Ok(output) if output.status.success() => output,
-        _ => return,
+        _ => return false,
     };
     let windows = String::from_utf8_lossy(&output.stdout);
-    let mut command = crate::command::new("tmux");
-    command.arg("-S").arg(&server.socket_path);
-    let mut first = true;
-    for window in windows.lines().filter(|window| window.starts_with('@')) {
-        if !first {
-            command.arg(";");
+    let mut seen = HashSet::new();
+    let mut changes = Vec::new();
+    for row in windows.lines() {
+        let mut fields = row.splitn(3, '\t');
+        let (Some(window), Some(current_state), Some(current_label)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !window.starts_with('@') || !seen.insert(window) {
+            continue;
         }
-        first = false;
-        command.args(["set-option", "-wu", "-t", window, "@workbench_window_state"]);
-        command.arg(";");
-        command.args(["set-option", "-wu", "-t", window, "@workbench_window_label"]);
-        if let Some(agents) = by_window.get(window) {
-            let (state, count) = window_rollup(agents);
-            let label = if count > 1 {
-                format!("{} {count}", state.to_uppercase())
+        let (state, label) = by_window
+            .get(window)
+            .map(|agents| {
+                let (state, count) = window_rollup(agents);
+                let mut label = state.to_uppercase();
+                if count > 1 {
+                    label.push_str(&format!(" {count}"));
+                }
+                (state, label)
+            })
+            .unwrap_or_default();
+        // Even an unchanged set-option forces a repaint on all attached clients.
+        for (name, current, value) in [
+            ("@workbench_window_state", current_state, state),
+            ("@workbench_window_label", current_label, &label),
+        ] {
+            if current != value {
+                changes.push((window, name, value.to_owned()));
+            }
+        }
+    }
+
+    let mut updated = true;
+    // Keep each command below tmux's command message limit.
+    for batch in changes.chunks(64) {
+        let mut command = crate::command::new("tmux");
+        command.arg("-S").arg(&server.socket_path);
+        for (index, (window, name, value)) in batch.iter().enumerate() {
+            if index > 0 {
+                command.arg(";");
+            }
+            if value.is_empty() {
+                command.args(["set-option", "-wqu", "-t", window, name]);
             } else {
-                state.to_uppercase()
-            };
-            command.arg(";");
-            command.args([
-                "set-option",
-                "-wq",
-                "-t",
-                window,
-                "@workbench_window_state",
-                state,
-            ]);
-            command.arg(";");
-            command.args([
-                "set-option",
-                "-wq",
-                "-t",
-                window,
-                "@workbench_window_label",
-                &label,
-            ]);
+                command.args(["set-option", "-wq", "-t", window, name, value]);
+            }
         }
+        updated &= command.status().is_ok_and(|status| status.success());
     }
-    if !first {
-        let _ = command.status();
-    }
+    updated
 }
 
 fn window_rollup(agents: &[&crate::model::AgentSnapshot]) -> (&'static str, usize) {
@@ -1273,10 +1317,12 @@ fn handle(
                 state.snapshot.sessions = sessions;
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
                 state.snapshot.observed_at_unix_ms = now_unix_ms();
-                let saved = save_checkpoint(paths, &server.key, &state);
-                publish_status_fragments(&state.snapshot);
+                let saved = queue_confirmed_checkpoint(&state);
+                sync_status_fragments(&mut state, server);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
-                saved.map_err(|error| format!("task name updated but could not save recovery state: {error}"))?;
+                drop(state);
+                saved.recv().unwrap_or_else(|_| Err("checkpoint writer stopped".into()))
+                    .map_err(|error| format!("task name updated but could not save recovery state: {error}"))?;
             }
             refreshed?;
             result
@@ -1390,7 +1436,9 @@ fn handle(
         "client.accepted" => parse_params::<ClientAcceptedParams>(request.params).map(|params| {
             let mut state = state.write().expect("state poisoned");
             state.notifications.router.accepted(&params.event_id, &params.endpoint_id);
-            persist_checkpoint(paths, &server.key, &state);
+            let saved = queue_confirmed_checkpoint(&state);
+            drop(state);
+            let _ = saved.recv();
             json!({"accepted": true})
         }),
         "client.detach" => parse_params::<ClientDetachParams>(request.params).and_then(|params| {
@@ -1497,8 +1545,10 @@ fn handle(
                 }
                 state.snapshot.agents = state.detector.machine_snapshots();
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-                persist_checkpoint(paths, &server.key, &state);
+                let saved = queue_confirmed_checkpoint(&state);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
+                drop(state);
+                let _ = saved.recv();
                 Ok(json!({"accepted": true}))
             })
         }
@@ -1560,8 +1610,10 @@ fn handle(
                 }
                 state.snapshot.agents = state.detector.machine_snapshots();
                 state.snapshot.generation = state.snapshot.generation.saturating_add(1);
-                persist_checkpoint(paths, &server.key, &state);
+                let saved = queue_confirmed_checkpoint(&state);
                 *snapshot.write().expect("snapshot poisoned") = state.snapshot.clone();
+                drop(state);
+                let _ = saved.recv();
                 Ok(json!({"accepted": true, "pane_id": report.pane_id}))
             })
         }
@@ -1611,6 +1663,150 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod focus_tests {
     use super::*;
+
+    #[test]
+    fn publishes_window_status_when_the_inventory_exceeds_one_tmux_command() {
+        if crate::command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("wb-window-status-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("tmux.sock");
+        struct ServerCleanup(PathBuf);
+        impl Drop for ServerCleanup {
+            fn drop(&mut self) {
+                let _ = crate::command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _cleanup = ServerCleanup(socket.clone());
+        let run = |args: &[&str]| {
+            let output = crate::command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "status",
+            "sleep 30",
+        ]);
+        run(&["set-option", "-gw", "remain-on-exit", "on"]);
+        for _ in 0..95 {
+            run(&["new-window", "-d", "-t", "status:", "true"]);
+        }
+        let windows = run(&["list-windows", "-t", "status", "-F", "#{window_id}"]);
+        let first = windows.lines().next().unwrap();
+        let last = windows.lines().last().unwrap();
+        assert_eq!(windows.lines().count(), 96);
+        let option = "@workbench_window_state";
+        let label = "@workbench_window_label";
+        run(&["set-option", "-g", "message-limit", "1000"]);
+        let stale_windows = 32;
+        for window in windows.lines().take(stale_windows) {
+            run(&[
+                "set-option",
+                "-w",
+                "-t",
+                window,
+                option,
+                "working",
+                ";",
+                "set-option",
+                "-w",
+                "-t",
+                window,
+                label,
+                "WORKING",
+            ]);
+        }
+        run(&["new-session", "-d", "-s", "linked", "sleep 30"]);
+        run(&["link-window", "-s", last, "-t", "linked:1"]);
+
+        // show-messages needs a named client even when checking the server log.
+        // Control mode gives the detached fixture a client without a real TTY.
+        struct ControlClient(std::process::Child);
+        impl Drop for ControlClient {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _client = ControlClient(
+            crate::command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(["-C", "attach-session", "-t", "status"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let client = loop {
+            let name = run(&["list-clients", "-t", "status", "-F", "#{client_name}"]);
+            if !name.is_empty() {
+                break name;
+            }
+            assert!(Instant::now() < deadline, "control client did not attach");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let write_count = || {
+            run(&["show-messages", "-t", &client])
+                .lines()
+                .filter(|line| {
+                    line.split_once(" command: ").is_some_and(|(_, command)| {
+                        command.starts_with("set-option ")
+                            && (command.contains(option) || command.contains(label))
+                    })
+                })
+                .count()
+        };
+
+        let server = ServerIdentity::from_socket(socket.clone()).unwrap();
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
+        snapshot.agents[0].target.window_id = last.into();
+        for (state, name, expected_writes) in [
+            (
+                crate::model::DisplayState::Working,
+                "working",
+                2 * stale_windows + 2,
+            ),
+            (crate::model::DisplayState::Idle, "idle", 2),
+        ] {
+            snapshot.agents[0].display_state = state;
+            let before = write_count();
+            assert!(publish_window_statuses(&snapshot, &server));
+            assert_eq!(write_count() - before, expected_writes);
+            assert_eq!(run(&["show-option", "-wqv", "-t", last, option]), name);
+            assert_eq!(
+                run(&["show-option", "-wqv", "-t", last, label]),
+                name.to_uppercase()
+            );
+            assert_eq!(run(&["show-option", "-wqv", "-t", first, option]), "");
+            assert_eq!(run(&["show-option", "-wqv", "-t", first, label]), "");
+            assert!(publish_window_statuses(&snapshot, &server));
+            assert_eq!(write_count(), before + expected_writes);
+        }
+    }
 
     #[test]
     fn detached_hook_filter_keeps_unexpected_failures_visible() {

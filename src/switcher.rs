@@ -143,6 +143,7 @@ struct Entry {
     detail: String,
     target: TmuxTarget,
     state: DisplayState,
+    startup_review: bool,
     current: bool,
 }
 
@@ -249,6 +250,7 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                     detail,
                     target: active.target.clone(),
                     state: state(&group),
+                    startup_review: false,
                     current: if kind == Kind::Session {
                         active.target.session_id == scope.target.session_id
                     } else {
@@ -283,6 +285,7 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                     detail: format!("{} · {}", pane.current_command, pane.current_path),
                     target: pane.target.clone(),
                     state: state(&[pane]),
+                    startup_review: agent.is_some_and(|agent| agent.needs_hook_review()),
                     current: pane.target.pane_id == scope.target.pane_id,
                 });
             }
@@ -309,6 +312,7 @@ fn entries(kind: Kind, scope: &Scope, panes: &[Pane], snapshot: Option<&Snapshot
                     ),
                     target: pane.target.clone(),
                     state: agent.display_state,
+                    startup_review: agent.needs_hook_review(),
                     current: pane.target.pane_id == scope.target.pane_id,
                 });
             }
@@ -682,6 +686,7 @@ enum Outcome {
     Close,
     Back,
     Focus(TmuxTarget),
+    ConfirmClose(Vec<String>),
 }
 
 fn event_loop(
@@ -782,6 +787,42 @@ fn event_loop(
                         list.search();
                     }
                     KeyCode::Char('q') if !list.searching => return Ok(Outcome::Close),
+                    _ if !list.searching
+                        && matches!(kind, Kind::Agent | Kind::Pane)
+                        && crate::close_target::is_shortcut(key) =>
+                    {
+                        if list.navigation.focused_action().is_none()
+                            && list.navigation.selection_visible
+                            && let Some(entry) = list.selected_entry()
+                        {
+                            if !entry.startup_review
+                                && matches!(
+                                    entry.state,
+                                    DisplayState::Working | DisplayState::Blocked
+                                )
+                                || kind == Kind::Agent && entry.state == DisplayState::Unknown
+                            {
+                                list.error = Some(
+                                    tr(
+                                        "Only idle or done agents can be closed.",
+                                        "只能关闭空闲或已完成的智能体。",
+                                    )
+                                    .into(),
+                                );
+                            } else {
+                                let args = crate::close_target::confirmation_args(
+                                    server,
+                                    &entry.target.pane_id,
+                                    (kind == Kind::Agent).then_some(entry.key.as_str()),
+                                    &crate::sidebar::current_client()?,
+                                );
+                                match args {
+                                    Ok(args) => return Ok(Outcome::ConfirmClose(args)),
+                                    Err(error) => list.error = Some(clean(&error.to_string())),
+                                }
+                            }
+                        }
+                    }
                     KeyCode::Enter => {
                         action = list
                             .navigation
@@ -881,6 +922,13 @@ pub fn run(
     match event_loop(paths, server, kind, &scope)? {
         Outcome::Close => Ok(None),
         Outcome::Focus(target) => Ok(Some(target)),
+        Outcome::ConfirmClose(args) => {
+            crate::sidebar::run_workbench(
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                true,
+            )?;
+            Ok(None)
+        }
         Outcome::Back => {
             if matches!(return_to, ReturnTo::SidebarPane) {
                 return Ok(None);
@@ -939,6 +987,7 @@ mod tests {
             current_command: "sh".into(),
             current_path: "/project".into(),
             role: None,
+            direction_title: false,
             visible: false,
             window_active: index == 0,
             pane_active: pane_index == 0,

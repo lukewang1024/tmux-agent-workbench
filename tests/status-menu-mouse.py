@@ -219,7 +219,8 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         drain()
         return subprocess.Popen(*args, **kwargs)
 
-    def wait_for_text(proc, needle=b'close', *additional, current_screen=True, absent=(), menu_footer=True, initial=b'', attempts=40):
+    def wait_for_text(proc, needle=b'close', *additional, current_screen=True, absent=(), menu_footer=True,
+                      initial=b'', different_from=None, attempts=40):
         output = initial
         for _ in range(attempts):
             output += drain(0.05)
@@ -227,7 +228,8 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
             # A matching heading can arrive before later rows, especially on
             # slower clients; wait for every requested label and the footer.
             expected = (needle, *additional) + ((b'(esc)',) if menu_footer else ())
-            if all(text in visible for text in expected) and not any(text in visible for text in absent):
+            if (visible != different_from and all(text in visible for text in expected)
+                    and not any(text in visible for text in absent)):
                 return output
             if proc.poll() is not None:
                 probe = subprocess.run(
@@ -1263,7 +1265,7 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         assert tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}') == '0'
         print('PASS stale/missing targets rejected without an output pager')
 
-        # Create first groups the four object types; Agent opens its own picker.
+        # Create includes directions and tmux objects. Agent opens its own picker.
         drain(0.3)
         last_launch = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/last-agent-launch.json'
         last_launch.unlink(missing_ok=True)
@@ -1272,13 +1274,13 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         wait_for_text(menu, b'Create', b'Switch', b'Close', b'Layout', b'Extract')
         os.write(master, b'c')
-        rendered = wait_for_text(client_process, b'Agent', b'Pane', b'Window', b'Session')
+        rendered = wait_for_text(client_process, b'New Direction', b'Agent', b'Pane', b'Window', b'Session')
         assert b'Quick create' not in screen_text(rendered)
         create_model = json.loads(subprocess.check_output(
             [core, 'status-menu', 'menu', '--pane', pane, '--client', client,
              '--view', 'create', '--json'], env=env))
         assert [item['id'] for item in create_model['items'] if item['id'] != 'back'] == [
-            'create-agent', 'create-pane', 'create-window', 'new-session']
+            'new-direction', 'create-agent', 'create-pane', 'create-window', 'new-session']
         os.write(master, b'\x1b')
         drain(0.7)
         # With no editor alternative, selecting Window creates it immediately.
@@ -1519,19 +1521,21 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
         os.write(master, b'\r')
         menu.wait(timeout=3)
         rendered = wait_for_text(client_process, b'Configured model is unavailable', b'(enter)')
+        # tmux may redraw just the changed body rows when paging. Continue
+        # projecting from the previous screen so the unchanged footer counts.
         for key in (b']', b'['):
-            assert re.search(rb'Configured model is unavailable.*?\(enter\)', screen_text(rendered), re.S), rendered
-            drain()
+            rendered += drain()
+            previous = screen_text(rendered)
+            assert re.search(rb'Configured model is unavailable.*?\(enter\)', previous, re.S), previous
             os.write(master, key)
-            rendered = wait_for_text(client_process, b'Configured model is unavailable', b'(enter)')
+            rendered = wait_for_text(client_process, b'Configured model is unavailable', b'(enter)',
+                                     initial=rendered, different_from=previous)
         assert b'(enter)' in screen_text(rendered)
         # A new selection clears the old launch failure and stays on this panel.
-        # Check the current screen; the PTY may still contain older redraws
-        # with the error even after the newly selected scene has replaced it.
-        drain()
+        rendered += drain()
         os.write(master, b'd')
         wait_for_text(client_process, '● Daily development'.encode(), b'(enter)',
-                      current_screen=True, absent=(b'Configured model is unavailable',))
+                      initial=rendered, absent=(b'Configured model is unavailable',))
         os.write(master, b'\x7f')
         wait_for_text(client_process, b'Quick create')
         os.write(master, b'\x1b')

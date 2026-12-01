@@ -1,0 +1,895 @@
+import { isDirectionOwner } from './public/agent-roles.js';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer as httpServer } from 'node:http';
+import { createServer as httpsServer } from 'node:https';
+import { isIP } from 'node:net';
+import { promisify } from 'node:util';
+import { WebSocket, WebSocketServer } from 'ws';
+import { readAndroidDoc } from './android-docs.mjs';
+import { Auth, sameSecret } from './auth.mjs';
+import { RemoteNode, nodeProtocol } from './connector.mjs';
+import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
+import { loadLocale, renderDocument } from './i18n.mjs';
+import { readPublicDocument } from './public-document.mjs';
+import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
+import { githubMarkdownURL } from './public/link-policy.js';
+import { placePin } from './public/pin-order.js';
+import { workspacePathPattern } from './public/workspace-route.js';
+import { readReaderSource } from './reader-source.mjs';
+import { Failure, hash, nodeName, parseOrigin } from './state.mjs';
+import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
+import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
+import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
+
+const run = promisify(execFile);
+const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+  'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
+  'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
+  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
+  'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+const browserSignIn = '/browser-sign-in';
+const diagramRenderer = '/mermaid-renderer.html';
+const diagramScript = '/mermaid-renderer.js';
+const diagramLibrary = '/vendor/mermaid.js';
+const loopbackHosts = ['localhost', '127.0.0.1'];
+const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
+const assets = new Map([
+  ['/', ['public/index.html', 'text/html; charset=utf-8']],
+  [browserSignIn, ['public/browser-sign-in.html', 'text/html; charset=utf-8']],
+  ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
+  ...browserModules.map((name) => ['/' + name, ['public/' + name, 'text/javascript; charset=utf-8']]),
+  ['/reset.css', ['public/reset.css', 'text/css; charset=utf-8']],
+  ['/style.css', ['public/style.css', 'text/css; charset=utf-8']],
+  ['/manifest.webmanifest', ['public/manifest.webmanifest', 'application/manifest+json']],
+  ['/sw.js', ['public/sw.js', 'text/javascript; charset=utf-8']],
+  ['/icon-192.png', ['public/icon-192.png', 'image/png']],
+  ['/icon-512.png', ['public/icon-512.png', 'image/png']],
+  ['/providers/chatgpt.svg', ['public/providers/chatgpt.svg', 'image/svg+xml']],
+  ['/providers/claude.svg', ['public/providers/claude.svg', 'image/svg+xml']],
+  ['/providers/opencode.svg', ['public/providers/opencode.svg', 'image/svg+xml']],
+  ['/providers/trae.png', ['public/providers/trae.png', 'image/png']],
+  ['/vendor/passkeys.js', ['node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/xterm.js', ['node_modules/@xterm/xterm/lib/xterm.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/xterm.css', ['node_modules/@xterm/xterm/css/xterm.css', 'text/css; charset=utf-8']],
+  ['/vendor/fit.js', ['node_modules/@xterm/addon-fit/lib/addon-fit.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/markdown-it.js', ['node_modules/markdown-it/dist/browser/markdown-it.umd.min.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/readability.js', ['node_modules/@mozilla/readability/Readability.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/highlight.js', ['node_modules/@highlightjs/cdn-assets/highlight.min.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/panzoom.js', ['node_modules/@panzoom/panzoom/dist/panzoom.min.js', 'text/javascript; charset=utf-8']],
+  [diagramRenderer, ['public/mermaid-renderer.html', 'text/html; charset=utf-8']],
+  [diagramScript, ['public/mermaid-renderer.js', 'text/javascript; charset=utf-8']],
+  [diagramLibrary, ['node_modules/mermaid/dist/mermaid.min.js', 'text/javascript; charset=utf-8']],
+]);
+
+function withAssistantTitles(catalog, title) {
+  const pinned = catalog.pinnedAgents || [];
+  const assistants = new Set(pinned.filter((card) => card.assistant).map((card) => card.id));
+  if (!assistants.size) return catalog;
+  return {
+    ...catalog,
+    agents: catalog.agents?.map((agent) => assistants.has(agent.id) ? { ...agent, title } : agent),
+    pinnedAgents: pinned.map((card) => card.assistant ? { ...card, title } : card),
+  };
+}
+
+const fixedPinNames = ['Inbox', 'Retrospective'];
+
+function legacyPinKey(pin) {
+  if (!pin.pane?.key || pin.exited || pin.stale) return undefined;
+  return pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key;
+}
+
+function orderedAgentPins(pins, savedOrder, shared = false) {
+  const fixed = [];
+  const other = [];
+  for (const pin of pins) {
+    const fixedRank = isDirectionOwner(pin) || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
+    if (fixedRank >= 0 || pin.fixedPin) {
+      fixed.push({ pin: { ...pin, fixedPin: true, pinOrderKey: undefined },
+        fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });
+      continue;
+    }
+    const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
+    other.push({ ...pin, pinOrderKey: key });
+  }
+  const order = Array.isArray(savedOrder) ? savedOrder : [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  other.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
+  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...other];
+}
+
+function security(res) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  const mdnContent = 'https://raw.githubusercontent.com/mdn/content/main/files/ https://raw.githubusercontent.com/mdn/translated-content/main/files/';
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    + "img-src 'self' data: https:; "
+    + "connect-src 'self' https://api.github.com/repos/ https://docs.github.com/api/article/body " + mdnContent + "; "
+    + "frame-src https: http:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+}
+
+function json(res, result, status = 200) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(result));
+}
+
+async function body(req, limit = 64 * 1024) {
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) {
+    throw new Failure(415, 'Use application/json.');
+  }
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > limit) throw new Failure(413, 'Request is too large.');
+    chunks.push(chunk);
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks).toString());
+    if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error();
+    return value;
+  } catch {
+    throw new Failure(400, 'Invalid JSON request.');
+  }
+}
+
+async function cachedAssets(locale, palettes) {
+  const loaded = new Map();
+  for (const [path, [file, type]] of assets) {
+    const data = await readFile(new URL(file, import.meta.url));
+    loaded.set(path, { data, type });
+  }
+  const { language, messages } = locale;
+  const index = loaded.get('/');
+  index.data = Buffer.from(renderDocument(index.data.toString(), locale)
+    .replaceAll('WORKBENCH_THEME_LIGHT', sidebarPalettes.light.paper)
+    .replaceAll('WORKBENCH_THEME_DARK', sidebarPalettes.dark.paper));
+  const signIn = loaded.get(browserSignIn);
+  signIn.data = Buffer.from(renderDocument(signIn.data.toString(), locale));
+  const reset = loaded.get('/reset.css');
+  const normalize = await readFile(new URL('node_modules/modern-normalize/modern-normalize.css', import.meta.url));
+  reset.data = Buffer.concat([normalize, Buffer.from('\n'), reset.data]);
+  const styles = loaded.get('/style.css');
+  styles.data = Buffer.from(styles.data.toString().replace('/* WORKBENCH_PALETTE */', () => paletteStyles(palettes)));
+  const script = loaded.get('/app.js');
+  script.data = Buffer.from(script.data.toString().replace('WORKBENCH_LOCALE', () => JSON.stringify({ language, messages })));
+  const worker = loaded.get('/sw.js');
+  worker.data = Buffer.from(worker.data.toString()
+    .replace('WORKBENCH_BROWSER_MODULES', () => JSON.stringify(browserModules.map((name) => '/' + name)))
+    .replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)));
+  const manifest = loaded.get('/manifest.webmanifest');
+  // Keep the installed shell on the platform theme until the document supplies its palette.
+  const manifestData = {
+    ...JSON.parse(manifest.data.toString()), lang: language, description: messages.description,
+  };
+  manifest.data = Buffer.from(JSON.stringify(manifestData));
+  for (const [mode, { paper }] of Object.entries(sidebarPalettes)) {
+    loaded.set('/manifest-' + mode + '.webmanifest', {
+      type: manifest.type,
+      data: Buffer.from(JSON.stringify({ ...manifestData, theme_color: paper, background_color: paper })),
+    });
+  }
+  const fingerprint = createHash('sha256');
+  for (const { data } of loaded.values()) fingerprint.update(data);
+  const version = fingerprint.digest('hex').slice(0, 16);
+  for (const path of ['/', browserSignIn, '/app.js', '/sw.js', diagramRenderer, ...browserModules.map((name) => '/' + name)]) {
+    const asset = loaded.get(path);
+    asset.data = Buffer.from(asset.data.toString().replaceAll('WORKBENCH_CACHE_VERSION', version));
+  }
+  return loaded;
+}
+
+function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
+  if (!hosts.size || req.socket.localAddress !== '127.0.0.1' || !req.socket.remoteAddress?.startsWith('127.')
+      || (req.socket.encrypted ? 'https:' : 'http:') !== origin.protocol || !/^\/(?![/\\])/.test(req.url)
+      || Object.keys(req.headers).some((name) => proxyHeader.test(name))) return false;
+  const { host, origin: requestOrigin, 'sec-fetch-site': site } = req.headersDistinct;
+  const authority = host?.[0].toLowerCase();
+  if (host?.length !== 1 || !hosts.has(authority)
+      || (site && (site.length !== 1 || !['same-origin', 'none'].includes(site[0])))) return false;
+  if (!requestOrigin) return !requireOrigin && req.method === 'GET';
+  return requestOrigin.length === 1 && requestOrigin[0] === origin.protocol + '//' + authority;
+}
+
+export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme, pushRequest, loopbackAuth = true, trustedProxy = false }) {
+  const url = parseOrigin(origin);
+  const isLoopbackOrigin = loopbackHosts.includes(url.hostname);
+  if (trustedProxy && (isLoopbackOrigin || url.protocol !== 'https:')) {
+    throw new Failure(400, 'Trusted proxy mode requires a dedicated HTTPS origin.');
+  }
+  const directHosts = new Set(loopbackAuth && isLoopbackOrigin
+    ? loopbackHosts.map((name) => name + (url.port ? ':' + url.port : '')) : []);
+  const passkeyHost = !isIP(url.hostname) && /^[A-Za-z0-9][A-Za-z0-9.-]+$/.test(url.hostname);
+  if (!passkeyHost && (!loopbackAuth || !isLoopbackOrigin)) throw new Failure(400, 'Use a DNS name for WebAuthn.');
+  const binding = /^(?:127\.0\.0\.1|localhost):(\d+)$/.exec(listen);
+  const port = Number(binding?.[1]);
+  if (!binding || port > 65535) {
+    throw new Failure(400, 'Use --listen 127.0.0.1:PORT or localhost:PORT.');
+  }
+  if (Boolean(cert) !== Boolean(key)) {
+    throw new Failure(400, 'Provide both TLS files or neither.');
+  }
+
+  const locale = await loadLocale();
+  const staticFiles = await cachedAssets(locale, await terminalPalettes(terminalTheme));
+  const auth = new Auth(store, url);
+  const localSession = Symbol('loopback session');
+  const limits = new IngressLimits();
+  const audit = new AccessAudit(store.directory);
+  const auditEvents = new WeakMap();
+  const localAccess = Object.freeze({ role: 'owner', nodes: null });
+
+  function credentialId(session) { return auth.sessions.get(session)?.credentialId; }
+  function actor(session) { return session === localSession ? 'loopback' : auditActor(credentialId(session)); }
+
+  function access(session) {
+    if (session === localSession) return localAccess;
+    const grant = auth.authorization(session);
+    if (!grant) throw new Failure(401, 'Sign in to Workbench.');
+    return grant;
+  }
+
+  function pushOwner(id, grant) {
+    return 'passkey:' + id + (grant.version === 'legacy' ? '' : ':' + hash(grant.version));
+  }
+
+  function canRead(grant, id) {
+    return grant.role === 'owner' || grant.nodes.includes(id);
+  }
+
+  function grantNode(session, id, write = false) {
+    const grant = access(session);
+    if (typeof id !== 'string' || !canRead(grant, id) || (write && grant.role === 'viewer')) {
+      throw new Failure(403, 'This passkey does not allow that operation.');
+    }
+    return id;
+  }
+
+  async function requestNode(req, session, id, method, args, write = false) {
+    const entry = auditEvents.get(req);
+    if (entry) entry.node = id;
+    const result = await node(grantNode(session, id, write)).request(method, args);
+    grantNode(session, id, write);
+    return result;
+  }
+
+  function requireOwner(session) {
+    if (access(session).role !== 'owner') throw new Failure(403, 'An owner passkey is required.');
+  }
+
+  function limitAuth(client) {
+    limits.consume('auth.client', client, 35);
+    limits.consume('auth.total', '*', 600);
+  }
+  const push = new CompletionPush(store.directory, url, { request: pushRequest });
+  const remote = new Map();
+  const legacyCompletionPeers = new WeakSet();
+  const leases = new Map();
+  const browserSockets = new Set();
+  const peers = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
+  const browser = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024, perMessageDeflate: false });
+  let fabricCache = { until: 0, task: null };
+
+  function errorMessage(error, fallback) {
+    const message = error instanceof Failure ? error.message : fallback;
+    // English messages also come from connectors running earlier versions.
+    return Object.hasOwn(locale.errors, message) ? locale.errors[message] : message;
+  }
+
+  async function fabricStatus() {
+    if (!fabric.length) return new Map();
+    if (fabricCache.until < Date.now()) {
+      const task = run('machine-fabric', ['context'], { timeout: 3000, maxBuffer: 1_000_000 })
+        .then(({ stdout }) => new Map((JSON.parse(stdout).result?.executors || []).map((item) => [item.executorId, item.health])))
+        .catch(() => new Map());
+      fabricCache = { until: Date.now() + 20_000, task };
+    }
+    return fabricCache.task;
+  }
+
+  function node(id) {
+    if (id === 'local') return local;
+    const peer = remote.get(id);
+    if (!peer) throw new Failure(503, 'The node is offline or has not been paired.');
+    if (!peer.authorized()) {
+      peer.socket.terminate();
+      throw new Failure(503, 'The node is offline or has not been paired.');
+    }
+    return peer;
+  }
+
+  async function catalogPins(machine, catalog, savedOrder) {
+    const pins = catalog.pinnedAgents || [];
+    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
+    if (!catalog.sharedPinOrder && catalog.snapshotAvailable !== false && Array.isArray(savedOrder) && savedOrder.length) {
+      // Older Web builds could resolve a thread independently from the core.
+      const aliases = new Map(pins.filter((pin) => pin.pinOrderKey).map((pin) => [legacyPinKey(pin), pin.pinOrderKey]));
+      const order = [...new Set(savedOrder.map((key) => aliases.get(key) || key))];
+      const stored = await machine.request('seed-pinned-agent-order', { order });
+      return orderedAgentPins(pins, stored, true);
+    }
+    return orderedAgentPins(pins, undefined, true);
+  }
+
+  async function workspace(hidden, grant) {
+    const pinOrders = store.pinnedAgentOrders();
+    const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
+    for (const id of store.pendingNodes()) {
+      if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending' });
+    }
+    const discovered = await fabricStatus();
+    for (const [id, executor] of fabric) {
+      if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending', fabric: discovered.get(executor) || 'unknown' });
+    }
+    const result = await Promise.all([
+      { id: 'local', name: localName, state: 'online' }, ...inventory.values(),
+    ].filter(({ id }) => canRead(grant, id)).map(async (info) => {
+      if (info.state !== 'online') return info;
+      try {
+        const machine = node(info.id);
+        const catalog = await machine.request('catalog', { hidden });
+        const display = withAssistantTitles(catalog, locale.messages.personalAssistant);
+        if (display.pinnedAgents) return { ...info, ...display,
+          pinnedAgents: await catalogPins(machine, display, pinOrders[info.id]) };
+        return { ...info, ...display };
+      } catch {
+        return { ...info, snapshotAvailable: false };
+      }
+    }));
+    return { nodes: result };
+  }
+
+  async function completionCatalogs(after, pending) {
+    const catalogs = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => {
+      const machine = node(id);
+      if (!legacyCompletionPeers.has(machine)) {
+        try {
+          const events = await machine.request('completion-candidates', { after });
+          if (!pending(id, events)) return null;
+        } catch (error) {
+          // Only older connectors need the combined catalog poll.
+          if (id === 'local' || error.status !== 400 || error.message !== 'Unknown node operation.') throw error;
+          legacyCompletionPeers.add(machine);
+        }
+      }
+      const catalog = await machine.request('catalog', { hidden: [] });
+      return { ...withAssistantTitles(catalog, locale.messages.personalAssistant), id, state: 'online' };
+    }));
+    return { nodes: catalogs.flatMap(({ status, value }) => status === 'fulfilled' && value ? [value] : []) };
+  }
+
+  function authorized(req, loopback, touch = req.method !== 'GET') {
+    const session = auth.session(req, touch) || (loopback ? localSession : null);
+    if (!session) throw new Failure(401, 'Sign in to Workbench.');
+    access(session);
+    const entry = auditEvents.get(req);
+    if (entry) entry.actor = actor(session);
+    return session;
+  }
+
+  async function handle(req, res) {
+    security(res);
+    const request = new URL(req.url, url);
+    const path = request.pathname;
+    const method = req.method;
+    if (method === 'GET' && path === '/healthz') return json(res, { ok: true });
+    const event = auditRoute(path, method);
+    const entry = event && { event };
+    if (event) {
+      auditEvents.set(req, entry);
+      res.once('finish', () => audit.record({ ...entry, status: res.statusCode }));
+    }
+    const client = clientAddress(req, url, trustedProxy);
+    if (entry) entry.client = client;
+    limits.consume('http.client', client, 600);
+    const assetPath = workspacePathPattern.test(path) ? '/' : path;
+    if (method === 'GET' && staticFiles.has(assetPath)) {
+      const file = staticFiles.get(assetPath);
+      if (path === diagramRenderer) {
+        // This frame has an opaque origin even when its URL is opened directly.
+        res.removeHeader('X-Frame-Options');
+        res.setHeader('Content-Security-Policy', "sandbox allow-scripts; default-src 'none'; script-src 'self'; "
+          + "style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'");
+      } else if (path === diagramScript || path === diagramLibrary) {
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      }
+      res.writeHead(200, { 'content-type': file.type, 'content-length': file.data.length });
+      return res.end(file.data);
+    }
+
+    if (path === '/node/enroll' && method === 'POST') {
+      if (req.headers.origin) throw new Failure(403, 'Node pairing requires the connector.');
+      limitAuth(client);
+      return json(res, store.enroll((await body(req)).invite), 201);
+    }
+    const passkeyOnly = path === '/api/logout' || path === '/api/passkeys'
+      || path.startsWith('/api/passkeys/') || path.startsWith('/api/auth/');
+    const loopback = !passkeyOnly && acceptsLoopback(req, url, directHosts);
+    if ((method === 'POST' || method === 'DELETE') && !loopback) auth.writeOrigin(req);
+    if (path === '/api/session' && method === 'GET') {
+      const session = auth.session(req, false);
+      const grant = session && auth.authorization(session);
+      return json(res, {
+        authenticated: Boolean(grant) || loopback,
+        ...(grant && { viewId: hash('workbench-ui:' + session).slice(0, 24) }),
+        ...(!grant && loopback && { loopback: true }),
+        ...(grant && grant.role !== 'owner' && { role: grant.role, nodes: grant.nodes }),
+      });
+    }
+    if (path.startsWith('/api/auth/') && method === 'POST') {
+      if (!passkeyHost) throw new Failure(400, 'Use a DNS name for WebAuthn.');
+      limitAuth(client);
+      if (path === '/api/auth/register/options') return json(res, await auth.registrationOptions(req, await body(req)));
+      if (path === '/api/auth/register/finish') {
+        const cookie = await auth.register(req, await body(req));
+        if (cookie) res.setHeader('Set-Cookie', cookie);
+        return json(res, {});
+      }
+      if (path === '/api/auth/browser/start') return json(res, { ticket: auth.issuePending('browser-sign-in') });
+      if (path === '/api/auth/login/options') {
+        const input = req.headers['content-length'] > 0 || req.headers['transfer-encoding'] ? await body(req) : {};
+        return json(res, await auth.authenticationOptions(input.browserTicket));
+      }
+      if (path === '/api/auth/login/finish') {
+        const input = await body(req);
+        const cookie = await auth.login(input);
+        if (entry) entry.actor = auditActor(input.response.id);
+        res.setHeader('Set-Cookie', cookie);
+        return json(res, {});
+      }
+    }
+
+    if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
+    const session = authorized(req, loopback);
+    if (session !== localSession) limits.consume('http.credential', actor(session), 900);
+    if (path === '/api/android-doc' && method === 'GET') {
+      const article = await readAndroidDoc(request.searchParams.get('path'));
+      res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+      return res.end(article);
+    }
+    if (path === '/api/reader-source' && method === 'GET') {
+      const page = await readReaderSource(request.searchParams.get('url'));
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end(page);
+    }
+    if (path === '/api/github-markdown' && method === 'GET') {
+      const source = githubMarkdownURL(request.searchParams.get('path'));
+      if (!source) throw new Failure(400, 'Invalid Markdown preview path.');
+      const markdown = await readPublicDocument(source, { mime: 'text/plain', limit: 512 * 1024 });
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end(markdown);
+    }
+    if (path === '/api/file-preview' && method === 'POST') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, input.node, 'file-preview', {
+        agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
+      }));
+    }
+    if (path === '/api/push' || path === '/api/logout') {
+      const grant = access(session);
+      const owner = session === localSession ? loopbackPushOwner : pushOwner(grant.credentialId, grant);
+      if (path === '/api/push') {
+        if (method === 'GET') return json(res, push.status(owner, request.searchParams.get('device')));
+        if (method === 'POST') {
+          const { device, subscription, includeSummary } = await body(req, 8192);
+          if (session !== localSession && !auth.valid(session)) throw new Failure(401, 'Sign in to Workbench.');
+          return json(res, includeSummary === undefined
+            ? push.subscribe(owner, device, subscription) : push.setSummary(owner, device, includeSummary));
+        }
+        if (method === 'DELETE') {
+          push.remove(owner, (await body(req, 8192)).device);
+          return json(res, {});
+        }
+      } else if (method === 'POST' && (req.headers['content-length'] > 0 || req.headers['transfer-encoding'])) {
+        push.remove(owner, (await body(req)).pushDevice);
+      }
+    }
+    if (path === '/api/logout' && method === 'POST') {
+      auth.endSession(session);
+      res.setHeader('Set-Cookie', auth.cookieHeader('', true));
+      for (const client of browserSockets) if (client.session === session) client.socket.close(4001, 'Signed out');
+      return json(res, {});
+    }
+    if (path === '/api/passkeys' && method === 'GET') {
+      requireOwner(session);
+      return json(res, auth.passkeys(session));
+    }
+    if (path === '/api/passkeys' && method === 'DELETE') {
+      const input = await body(req);
+      requireOwner(session);
+      auth.revoke(session, input.id);
+      for (const client of browserSockets) {
+        if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey revoked');
+      }
+      return json(res, {});
+    }
+    if (path === '/api/passkeys/invitations' && method === 'POST') {
+      requireOwner(session);
+      limitAuth(client);
+      const input = req.headers['content-length'] > 0 || req.headers['transfer-encoding'] ? await body(req) : {};
+      requireOwner(session);
+      return json(res, auth.issuePasskeyInvitation(session, input.grant), 201);
+    }
+    if (path === '/api/passkeys/access' && method === 'POST') {
+      const input = await body(req);
+      requireOwner(session);
+      auth.updateGrant(session, input.id, input.grant);
+      for (const client of browserSockets) {
+        if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey access changed');
+      }
+      return json(res, {});
+    }
+    if (path === '/api/workspace' && method === 'GET') {
+      const result = await workspace(request.searchParams.getAll('hide').slice(0, 4), access(session));
+      access(session);
+      return json(res, result);
+    }
+    if (path === '/api/pinned-agent-order' && method === 'POST') {
+      const { node: id, source, target, before } = await body(req);
+      if (typeof id !== 'string' || typeof source !== 'string' || typeof target !== 'string'
+          || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned Agent order.');
+      if (entry) entry.node = id;
+      const machine = node(grantNode(session, id, true));
+      const catalog = await machine.request('catalog', { hidden: [], fresh: true });
+      grantNode(session, id, true);
+      const current = await catalogPins(machine, catalog, store.pinnedAgentOrders()[id]);
+      const ordered = placePin(current, { source, target, before });
+      if (ordered === current) throw new Failure(409, 'Pinned Agents changed. Refresh and try again.');
+      if (typeof catalog.sharedPinOrder === 'boolean') {
+        const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
+        await machine.request('move-pinned-agent', { active, source, target, before });
+      } else {
+        store.writePinnedAgentOrder(id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+      }
+      return json(res, {});
+    }
+    if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
+      return json(res, await requestNode(req, session, 'local', 'usage', { refresh: method === 'POST' }, method === 'POST'));
+    }
+    if (path === '/api/kanban' && method === 'GET') {
+      return json(res, await requestNode(req, session, 'local', 'kanban', {
+        state: request.searchParams.get('state'), before: request.searchParams.get('before'),
+      }));
+    }
+    if (path === '/api/kanban/index' && method === 'GET') {
+      const tasks = [];
+      let before;
+      for (;;) {
+        const page = await requestNode(req, session, 'local', 'kanban', { before });
+        for (const { id, title, state } of page.tasks) tasks.push({ id, title, state });
+        if (page.next == null) return json(res, { tasks });
+        if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) {
+          throw new Failure(502, 'Could not read the task board.');
+        }
+        before = String(page.next);
+      }
+    }
+    const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
+    if (kanbanTask && method === 'GET') {
+      return json(res, await requestNode(req, session, 'local', 'kanban', { id: kanbanTask[1] }));
+    }
+    if (path === '/api/history' && method === 'GET') {
+      const id = request.searchParams.get('node') || 'local';
+      const before = Number(request.searchParams.get('before'));
+      const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
+      const page = await requestNode(req, session, id, 'history', { agent, before, thread });
+      // Older connectors can still include goal context in their history pages.
+      const messages = page.messages.flatMap((message) => {
+        if (message.role !== 'user') return [message];
+        const text = stripGoalContext(message.text);
+        return text.trim() || message.images ? [{ ...message, text }] : [];
+      });
+      const timeline = workbenchHistoryMessages(messages).filter(({ workbench }) => workbench?.kind !== 'status');
+      return json(res, { ...page, messages: timeline });
+    }
+    if (path === '/api/chat-queue' && method === 'GET') {
+      const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
+      if (!agent || !hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid queue target.');
+      const queue = await requestNode(req, session, request.searchParams.get('node') || 'local', 'chat-queue', { agent, thread, pane });
+      if (queue.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
+      const items = workbenchHistoryMessages(queue.items.map((item) => ({
+        ...item, role: 'user', text: stripGoalContext(item.text),
+      })));
+      return json(res, { thread, items });
+    }
+    if (path === '/api/confirmations' && method === 'GET') {
+      const [agent, thread, pane, before] = ['agent', 'thread', 'pane', 'before'].map((key) => request.searchParams.get(key));
+      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', 'confirmations', {
+        agent, thread, pane, before, resolved: request.searchParams.get('resolved') === '1',
+      }));
+    }
+    if (path === '/api/history-image' && method === 'GET') {
+      const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
+      const image = await requestNode(req, session, request.searchParams.get('node') || 'local', 'history-image', args);
+      if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mime)) throw new Failure(404, 'Image is unavailable.');
+      const content = Buffer.from(image.content, 'base64');
+      res.writeHead(200, { 'content-type': image.mime, 'content-length': content.length });
+      return res.end(content);
+    }
+    if (path === '/api/history-tool-result' && method === 'GET') {
+      const args = Object.fromEntries(['agent', 'thread', 'call', 'result'].map((key) => [key, request.searchParams.get(key)]));
+      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', 'history-tool-result', args));
+    }
+    if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
+      const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
+      const kind = request.searchParams.get('kind');
+      const operation = path === '/api/chat-settings' ? 'chat-settings' : 'chat-capabilities';
+      if (operation === 'chat-capabilities' && !['skills', 'permissions'].includes(kind)) {
+        throw new Failure(400, 'Invalid Codex capability request.');
+      }
+      const summary = request.searchParams.get('summary') === '1';
+      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', operation, { agent, thread, pane, kind, summary }));
+    }
+    const chatOperation = {
+      '/api/prompt': 'prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
+      '/api/chat-permission': 'change-chat-permission', '/api/chat-command': 'slash-command', '/api/chat-speed': 'change-chat-speed',
+      '/api/chat-commands': 'chat-capabilities',
+    }[path];
+    if (typeof chatOperation === 'string' && method === 'POST') {
+      const input = await body(req, chatOperation === 'prompt' ? promptBodyLimit : undefined);
+      const attached = chatOperation === 'prompt' && decodePromptImages(input.images).length > 0;
+      if (path === '/api/chat-commands') input.kind = 'commands';
+      if (typeof input.pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(input.pane)) throw new Failure(400, 'Invalid Pane.');
+      grantNode(session, input.node, chatOperation !== 'chat-capabilities');
+      const lease = input.node + ':' + input.pane;
+      if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
+        ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
+      const prompt = {};
+      leases.set(lease, prompt);
+      try {
+        return json(res, await requestNode(req, session, input.node,
+          attached ? 'prompt-with-images' : chatOperation, input, chatOperation !== 'chat-capabilities'));
+      } finally {
+        if (leases.get(lease) === prompt) leases.delete(lease);
+      }
+    }
+    if (path === '/api/panes' && method === 'POST') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, input.node, 'create', { split: input.split, session: input.session, anchor: input.anchor }, true), 201);
+    }
+    const operation = {
+      '/api/pins': 'pin',
+      '/api/sidebar-sort': 'sidebar-sort',
+      '/api/agents': 'launch',
+      '/api/subdirections': 'add-subdirection',
+      '/api/move-agent': 'move-agent',
+      '/api/close': 'close-target',
+      '/api/attention': 'acknowledge-done',
+      '/api/confirmations': 'resolve-confirmation',
+    }[path];
+    if (method === 'POST' && typeof operation === 'string') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, input.node, operation, input, true),
+        operation === 'launch' || operation === 'add-subdirection' ? 201 : 200);
+    }
+    throw new Failure(404, 'Page not found.');
+  }
+
+  const handler = (req, res) => handle(req, res).catch((error) => {
+    if (res.destroyed) return;
+    if (res.headersSent) { res.destroy(); return; }
+    const status = error instanceof Failure ? error.status : 502;
+    json(res, { error: errorMessage(error, 'Workbench could not complete the operation.'),
+      code: error instanceof Failure ? error.code : undefined }, status);
+  });
+  const server = cert ? httpsServer({ cert: await readFile(cert), key: await readFile(key) }, handler) : httpServer(handler);
+  server.requestTimeout = 12_000;
+  server.headersTimeout = 8000;
+
+  function terminal(socket, req, request, session, principal, source, machineId) {
+    const client = { socket, session, principal };
+    browserSockets.add(client);
+    const connection = randomUUID();
+    const log = (event, status) => audit.record({ event: 'terminal.' + event, node: machineId, actor: principal, client: source, status });
+    const pane = request.searchParams.get('pane');
+    const lease = machineId + ':' + pane;
+    let watch;
+    let closeWatch;
+    let sequence = 0;
+    let reading = false;
+    let queued = 0;
+    let writes = Promise.resolve();
+    let lastTouch = Date.now();
+    const valid = () => {
+      if (session === localSession) return true;
+      const grant = auth.authorization(session);
+      return Boolean(grant && canRead(grant, machineId));
+    };
+
+    const send = (packet) => {
+      if (socket.readyState === WebSocket.OPEN) {
+        if (socket.bufferedAmount > 512 * 1024) socket.close(1013, 'Terminal reader is too slow');
+        else socket.send(JSON.stringify(packet));
+      }
+    };
+    const report = (error) => send({ error: errorMessage(error, 'Terminal unavailable.') });
+    const release = () => { if (leases.get(lease) === client) leases.delete(lease); };
+
+    const loop = setInterval(async () => {
+      if (!valid()) { socket.close(4001, 'Session expired'); return; }
+      if (!watch || reading || socket.readyState !== WebSocket.OPEN) return;
+      reading = true;
+      try {
+        const result = await node(machineId).request('read', { watch, after: sequence });
+        sequence = result.seq;
+        if (valid() && (result.initial || result.data)) send(result);
+      } catch (error) {
+        report(error);
+        socket.close(1011, 'Terminal connection lost');
+      } finally { reading = false; }
+    }, 120);
+
+    socket.on('error', () => {});
+    socket.on('close', (code) => {
+      clearInterval(loop);
+      limits.forget('terminal.message', connection);
+      log('close', code);
+      browserSockets.delete(client);
+      release();
+      closeWatch?.();
+    });
+    socket.on('message', (data) => {
+      if (!valid()) { socket.close(4001, 'Session expired'); return; }
+      try { limits.consume('terminal.message', connection, 300, 10_000); }
+      catch { log('rate-limit', 429); socket.close(1008, 'Too much terminal input'); return; }
+      let packet;
+      try { packet = JSON.parse(data); } catch { socket.close(1002, 'Invalid terminal message'); return; }
+      if (!watch || !packet || typeof packet !== 'object') return;
+      if (++queued > 32) {
+        socket.close(1008, 'Too much terminal input');
+        return;
+      }
+      writes = writes.then(async () => {
+        if (socket.readyState !== WebSocket.OPEN || !valid()) return;
+        if (['take', 'input', 'resize'].includes(packet.type)) {
+          grantNode(session, machineId, true);
+          if (session !== localSession && Date.now() - lastTouch >= 15_000) {
+            if (!auth.session(req)) { socket.close(4001, 'Session expired'); return; }
+            lastTouch = Date.now();
+          }
+        }
+        if (packet.type === 'take') {
+          if (leases.has(lease) && leases.get(lease) !== client) throw new Failure(409, 'Another web client has terminal input.');
+          leases.set(lease, client);
+          log('input-enabled', 200);
+          send({ writable: true });
+        } else if (packet.type === 'release') {
+          const owned = leases.get(lease) === client;
+          release();
+          if (owned) log('input-released', 200);
+          send({ writable: false });
+        } else if (packet.type === 'input' || packet.type === 'resize') {
+          if (leases.get(lease) !== client) throw new Failure(403, 'Enable terminal input first.');
+          if (packet.type === 'input') {
+            // Older connectors forward data verbatim. Keep the Enter in the
+            // wire bytes and let newer ones deliver it as a separate key.
+            const submit = packet.submit === true && typeof packet.data === 'string';
+            const data = submit ? packet.data + '\r' : packet.data;
+            await node(machineId).request('input', { watch, data, bracketed: packet.bracketed === true, submit });
+          } else {
+            await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });
+          }
+        }
+      }).catch((error) => {
+        if (packet.type === 'take') log('input-denied', error.status || 502);
+        report(error);
+      }).finally(() => { queued--; });
+    });
+
+    Promise.resolve().then(async () => {
+      if (!valid()) throw new Failure(401, 'Session expired.');
+      if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid Pane.');
+      const target = node(machineId);
+      const opened = await target.request('open', { pane });
+      closeWatch = () => Promise.resolve(target.request('close', { watch: opened.watch })).catch(() => {});
+      if (!valid() || socket.readyState !== WebSocket.OPEN) { closeWatch(); return; }
+      watch = opened.watch;
+      sequence = opened.seq;
+      log('open', 200);
+      send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable });
+    }).catch((error) => {
+      log('open', error.status || 502);
+      report(error);
+      socket.close(1011, 'Terminal unavailable');
+    });
+  }
+
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {});
+    let request;
+    try { request = new URL(req.url, url); } catch { socket.destroy(); return; }
+    const relay = request.pathname === '/node/control';
+    const log = { event: relay ? 'node.connect' : 'terminal.handshake' };
+    let denied = 403;
+    try {
+      log.client = clientAddress(req, url, trustedProxy);
+      limits.consume('upgrade.client', log.client, 90);
+      if (relay && !req.headers.origin) {
+        const id = nodeName(req.headers['x-workbench-node']);
+        log.node = id;
+        const record = store.enrolled(id);
+        const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+        if (!record || !sameSecret(record.digest, token) || req.headers['x-workbench-protocol'] !== nodeProtocol) {
+          throw new Failure(401, 'Node authentication failed.');
+        }
+        log.actor = 'connector';
+        peers.handleUpgrade(req, socket, head, (ws) => {
+          const current = () => store.enrolled(id)?.digest === record.digest;
+          try {
+            if (!current()) { ws.close(4001, 'Node credential revoked'); return; }
+            store.markConnected(record);
+          } catch { ws.close(1011, 'Unable to record node connection'); return; }
+          remote.get(id)?.socket.close(4000, 'Replaced by node reconnect');
+          const peer = new RemoteNode(ws, () => { if (remote.get(id) === peer) remote.delete(id); }, current);
+          remote.set(id, peer);
+          peer.heartbeat = true;
+          ws.on('pong', () => { peer.heartbeat = true; });
+          audit.record({ ...log, status: 101 });
+        });
+        return;
+      }
+      if (request.pathname === '/api/terminal') {
+        const loopback = acceptsLoopback(req, url, directHosts, true);
+        if (!loopback) auth.writeOrigin(req);
+        const session = authorized(req, loopback, true);
+        log.actor = actor(session);
+        const machineId = request.searchParams.get('node') || 'local';
+        log.node = machineId;
+        grantNode(session, machineId);
+        const credentialCount = session === localSession ? 0
+          : [...browserSockets].filter(({ principal }) => principal === log.actor).length;
+        if (browserSockets.size >= 20 || credentialCount >= 6) throw new Failure(429, 'Too many open terminals.');
+        browser.handleUpgrade(req, socket, head, (ws) => terminal(ws, req, request, session, log.actor, log.client, machineId));
+        return;
+      }
+    } catch (error) { if (error.status === 429) denied = 429; }
+    audit.record({ ...log, status: denied });
+    const reason = denied === 429 ? 'Too Many Requests' : 'Forbidden';
+    socket.end('HTTP/1.1 ' + denied + ' ' + reason + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  });
+
+  const tick = setInterval(() => {
+    auth.cleanup();
+    limits.cleanup();
+    local.cleanup();
+    for (const peer of remote.values()) {
+      if (!peer.authorized() || !peer.heartbeat) peer.socket.terminate();
+      else { peer.heartbeat = false; peer.socket.ping(); }
+    }
+  }, 10_000);
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
+  }).catch((error) => { clearInterval(tick); throw error; });
+  push.start(completionCatalogs, () => {
+    const recipients = new Map();
+    if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
+    for (const credential of store.keys()) {
+      const grant = store.credentialAuthorization(credential);
+      if (grant) recipients.set(pushOwner(credential.id, grant), grant);
+    }
+    return recipients;
+  }, (title) => locale.messages.agentFinished.replace('{agent}', () => title),
+  (id, agent) => node(id).request('completion-summary', {
+    agent: agent.id, thread: agent.thread, pane: agent.pane.key, event: agent.completion, completedAt: agent.completionAt,
+  }));
+  return {
+    address: server.address(),
+    async close() {
+      push.close();
+      clearInterval(tick);
+      for (const client of browserSockets) client.socket.terminate();
+      for (const peer of remote.values()) peer.socket.terminate();
+      peers.close();
+      browser.close();
+      local.close();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}

@@ -146,8 +146,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         assert 'a-target' in screen()[2] and 'm-shell' in screen()[4], screen()
         assert ('Agents' not in screen()[0] if language == 'zh' else '智能体' not in screen()[0]), screen()
         assert not any('项已隐藏' in line or ' hidden' in line for line in screen()), screen()
-        wait(lambda: any(line.strip().endswith('Priority task') for line in screen()[6:]),
-             'ordinary agent card')
+        assert not any(line.strip().endswith('Priority task') for line in screen()[6:]), screen()
         before = tmux('list-panes', '-a', '-F', '#{session_name}:#{window_id}:#{pane_pid}')
 
         # The count is a touch target for all pinned tasks, including those
@@ -202,18 +201,18 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'\x1b[<0;5;2M\x1b[<32;5;1M\x1b[<0;5;1m')
         drain(.2)
         tmux('send-keys', '-t', sidebar, 'Down', 'Down', 'Enter')
-        b_pane = tmux('display-message', '-p', '-t', 'b-agent', '#{pane_id}')
-        wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'b-agent:{b_pane}',
+        c_pane = tmux('display-message', '-p', '-t', 'c-agent', '#{pane_id}')
+        wait(lambda: tmux('list-clients', '-F', '#{session_name}:#{pane_id}') == f'c-agent:{c_pane}',
              'touch drag did not cross from pinned cards into ordinary rows')
         tmux('switch-client', '-c', client_name, '-t', 'z-source')
         tmux('select-pane', '-t', main)
 
         # Normal scrolling never dislodges the focus cards.
         tmux('send-keys', '-t', sidebar, '-N', '12', 'Down')
-        wait(lambda: screen()[6].strip() != 'a-target', 'ordinary list did not scroll')
+        wait(lambda: screen()[6].strip() != 'b-agent', 'ordinary list did not scroll')
         assert 'Priority task' in screen()[1] and 'plain-shell' in screen()[3], screen()
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'a-target', 'Home did not restore the top')
+        wait(lambda: screen()[6].strip() == 'b-agent', 'Home did not restore the first unpinned group')
 
         # The selected ordinary agent can be toggled without visiting its pane.
         tmux('select-pane', '-t', sidebar)
@@ -223,7 +222,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'\x1b[<35;5;4M')
         drain(.2)
         tmux('send-keys', '-t', sidebar, 'Home')
-        tmux('send-keys', '-t', sidebar, '-N', '3', 'Down')
+        tmux('send-keys', '-t', sidebar, '-N', '2', 'Down')
         drain(.3)
         b_window = tmux('display-message', '-p', '-t', 'b-agent', '#{window_id}')
         os.write(master, b'p')
@@ -233,10 +232,11 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', b_window, '@agent_focus') == '', 'unfocus b')
         tmux('send-keys', '-t', sidebar, 'Home')
-        wait(lambda: screen()[6].strip() == 'a-target', 'ordinary list did not return to top')
+        wait(lambda: screen()[6].strip() == 'b-agent', 'ordinary list did not return to top')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '', 'remove with p')
-        wait(lambda: 'plain-shell' in screen()[1], 'updated focus cards')
+        wait(lambda: 'plain-shell' in screen()[1] and any('Priority task' in line for line in screen()[4:]),
+             'unpinned task returns to the ordinary list')
         tmux('send-keys', '-t', sidebar, 'Home', 'Down')
         os.write(master, b'p')
         wait(lambda: tmux('show-option', '-wqv', '-t', target_window, '@agent_focus') == '1', 'add with p')

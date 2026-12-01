@@ -1,0 +1,977 @@
+"""Exercise direction permissions and Sidebar status against real tmux panes and a mock Codex."""
+
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+import uuid
+
+from daemon_fixture import running_daemon
+
+
+MOCK = r"""
+const { readFileSync, writeFileSync, unlinkSync, appendFileSync, renameSync } = require('node:fs');
+const { join } = require('node:path');
+const { execFileSync, spawnSync } = require('node:child_process');
+const root = __dirname;
+const argv = process.argv.slice(2);
+if (argv[0] === 'queue') {
+  if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench Task · ')) {
+    const parent = process.ppid;
+    const command = execFileSync('ps', ['-ww', '-p', String(parent), '-o', 'command='], { encoding: 'utf8' });
+    if (!command.trimStart().startsWith(process.env.WB_FIXTURE_DIRECTION_CORE + ' kanban assign ')) {
+      throw new Error('Refusing to signal a process other than the fixture Kanban assign');
+    }
+    process.kill(parent, 'SIGKILL');
+    process.exit(0);
+  }
+  const reject = process.env.WB_FIXTURE_REJECT_QUEUE === '1';
+  appendFileSync(join(root, reject ? 'rejected-queue.jsonl' : 'queue.jsonl'), JSON.stringify(argv) + '\n');
+  process.exit(reject ? 1 : 0);
+}
+if (argv[0] === 'app-server') {
+  const input = JSON.parse(argv[1]);
+  const result = spawnSync(process.execPath, [
+    join(root, 'runtime.js'), JSON.stringify(input),
+  ], { encoding: 'utf8', env: { ...process.env, ...input.toolEnvironment }, timeout: 8000 });
+  process.stdout.write(result.stdout || '');
+  process.stderr.write(result.stderr || '');
+  process.exit(result.status === null ? 125 : result.status);
+}
+const pane = process.env.TMUX_PANE;
+const ready = join(root, 'ready-' + pane + '.json');
+writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid }));
+const request = join(root, 'request-' + pane + '.json');
+setInterval(() => {
+  let data;
+  try { data = JSON.parse(readFileSync(request, 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  unlinkSync(request);
+  const args = data.argv[0] === 'kanban' ? data.argv : ['direction', ...data.argv];
+  const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE, args,
+    { env: { ...process.env, ...data.env }, encoding: 'utf8', timeout: 8000 });
+  writeFileSync(data.response + '.tmp', JSON.stringify({
+    status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr,
+  }));
+  renameSync(data.response + '.tmp', data.response);
+}, 20);
+"""
+
+RUNTIME = r"""
+const { spawnSync } = require('node:child_process');
+const input = JSON.parse(process.argv[2]);
+const result = spawnSync(process.env.WB_FIXTURE_DIRECTION_CORE,
+  ['direction', ...input.argv], {
+    env: { ...process.env, ...input.nestedEnvironment }, encoding: 'utf8', timeout: 8000,
+  });
+process.stdout.write(result.stdout || '');
+process.stderr.write(result.stderr || '');
+process.exit(result.status === null ? 125 : result.status);
+"""
+
+
+def main():
+    core = str(Path(sys.argv[1]).resolve())
+    plugin = Path(__file__).resolve().parents[1] / 'workbench.tmux'
+    with tempfile.TemporaryDirectory(prefix='wb-dir-team-', dir='/tmp') as temporary:
+        root = Path(temporary)
+        socket = str(root / 'tmux.sock')
+        runtime = root / 'runtime'
+        runtime.mkdir(mode=0o700)
+        node = shlex.quote(shutil.which('node'))
+        codex = root / 'codex'
+        codex.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "codex.js"))} "$@"\n')
+        codex.chmod(0o700)
+        (root / 'codex.js').write_text(MOCK)
+        (root / 'runtime.js').write_text(RUNTIME)
+        config = root / 'config/tmux-agent-workbench'
+        config.mkdir(parents=True)
+        (config / 'config.toml').write_text(
+            '[notifications]\nenabled = false\n'
+            '[auto_split]\nenabled = true\nthreshold = 2\nstrategy = "semantic"\n'
+        )
+        environment = {
+            **os.environ,
+            'PATH': str(root) + os.pathsep + os.environ['PATH'],
+            'TMUX_AGENT_WORKBENCH_BIN': core,
+            'TMUX_AGENT_WORKBENCH_LANGUAGE': 'zh',
+            'TMUX_AGENT_WORKBENCH_TMUX_SOCKET': socket,
+            'XDG_CACHE_HOME': str(root / 'cache'),
+            'XDG_CONFIG_HOME': str(root / 'config'),
+            'XDG_DATA_HOME': str(root / 'data'),
+            'XDG_RUNTIME_DIR': str(runtime),
+            'XDG_STATE_HOME': str(root / 'state'),
+            'WB_FIXTURE_DIRECTION_CORE': core,
+        }
+        for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
+            environment.pop(key, None)
+
+        def run(argv, *, input=None):
+            return subprocess.run(argv, env=environment, input=input, text=True, capture_output=True, timeout=10)
+
+        def tmux(*argv):
+            result = run(['tmux', '-S', socket, *argv])
+            assert result.returncode == 0, result.stderr
+            return result.stdout.strip()
+
+        def success(result):
+            assert result['status'] == 0, result
+            return json.loads(result['stdout'])
+
+        def failure(result, needle):
+            assert result['status'] and needle in result['stderr'], result
+
+        def result(process):
+            return {'status': process.returncode, 'stdout': process.stdout, 'stderr': process.stderr}
+
+        def title(pane, thread, name, destination):
+            return result(run([core, 'title', 'set', name, '--session', destination,
+                               '--pane', pane, '--session-id', thread]))
+
+        def location(pane):
+            return tmux('display-message', '-p', '-t', pane, '#{session_id}:#{window_id}')
+
+        def wait(check, what, *, diagnostic=None):
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                if value := check():
+                    return value
+                time.sleep(.04)
+            raise AssertionError(what if diagnostic is None else (what, diagnostic()))
+
+        def ready(pane):
+            path = root / f'ready-{pane}.json'
+            return wait(lambda: path.exists() and json.loads(path.read_text()), f'{pane} did not start')
+
+        def actor(pane, *argv, env=None):
+            output = root / f'response-{uuid.uuid4()}'
+            request = root / f'request-{pane}.json'
+            staging = request.with_suffix('.tmp')
+            staging.write_text(json.dumps({'argv': argv, 'env': env or {}, 'response': str(output)}))
+            staging.replace(request)
+            return wait(lambda: output.exists() and json.loads(output.read_text()), f'{pane} did not run {argv}')
+
+        def human(*argv):
+            # Run through the isolated tmux daemon to avoid inheriting the
+            # coding agent running the outer test suite as a process ancestor.
+            output = root / f'human-{uuid.uuid4()}'
+            command = shlex.join([core, 'direction', *argv])
+            tmux('run-shell', f'{command} > {shlex.quote(str(output))} 2> {shlex.quote(str(output))}.err; '
+                 f'printf "%s" "$?" > {shlex.quote(str(output))}.rc')
+            return {'status': int(output.with_suffix('.rc').read_text()), 'stdout': output.read_text(),
+                    'stderr': output.with_suffix('.err').read_text()}
+
+        def hook(pane, thread, event, **fields):
+            response = run([core, 'hook', 'ingest', 'codex', event],
+                           input=json.dumps({'session_id': thread, 'agent_pid': ready(pane)['pid'], **fields}))
+            assert response.returncode == 0, response.stderr
+            return json.loads(response.stdout)
+
+        def register(pane, **fields):
+            pid = ready(pane)['pid']
+            thread = str(uuid.uuid4())
+            observed = lambda: json.loads(run([core, 'snapshot', '--json']).stdout)['agents']
+
+            def present():
+                return any(a['target']['pane_id'] == pane and (a.get('process') or {}).get('pid') == pid
+                           for a in observed())
+
+            wait(present, f'{pane} missing in snapshot')
+            hook(pane, thread, 'SessionStart', **fields)
+            wait(lambda: any(a['target']['pane_id'] == pane and a.get('hook_session_id') == thread
+                             for a in observed()), f'{pane} missing its thread')
+            return thread
+
+        def queue_records():
+            log = root / 'queue.jsonl'
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        def roster_updates(thread):
+            prefix = '[Workbench direction · subagent updates]\n'
+            return [json.loads(body.split('\n', 2)[1])
+                    for _, _, recipient, _, body in queue_records()
+                    if recipient == thread and body.startswith(prefix)]
+
+        @contextmanager
+        def attached_client(session, rows, columns=96):
+            master, slave = pty.openpty()
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+                client = subprocess.Popen(['tmux', '-u', '-S', socket, 'attach-session', '-t', session],
+                                          stdin=slave, stdout=slave, stderr=slave,
+                                          env=dict(environment, TERM='xterm-256color'))
+                try:
+                    yield master
+                finally:
+                    if client.poll() is None:
+                        client.terminate()
+                    try:
+                        client.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        client.kill()
+                        client.wait(timeout=5)
+            finally:
+                os.close(slave)
+                os.close(master)
+
+        def make_owner(name):
+            owner = success(result(run([core, 'direction', 'create', '--name', name])))['pane']
+            thread = register(owner)
+            session, window = location(owner).split(':')
+            wait(lambda: tmux('show-options', '-pqv', '-t', owner,
+                              '@workbench_direction_thread') == thread, 'direction thread was not retained')
+            return owner, session, window, thread
+
+        def pane_dead(pane):
+            return tmux('display-message', '-pt', pane, '#{pane_dead}') == '1'
+
+        def close_from_menu(pane, session, scope):
+            with attached_client(session, 28):
+                client = wait(lambda: tmux('list-clients', '-t', session, '-F', '#{client_name}'),
+                              'native close fixture did not attach')
+                args = [core, 'status-menu', 'menu', '--pane', pane, '--client', client,
+                        '--view', 'kill-' + scope, '--json']
+                menu = success(result(run(args)))
+                button = next(item for item in menu['items'] if item['id'] == 'confirm-kill')
+                command = shlex.split(button['command'])
+                assert command[:2] == ['run-shell', '-b'], command
+                call = run(shlex.split(command[2]))
+                assert call.returncode == 0, call.stderr
+
+        def close_from_core(pane):
+            tty = tmux('display-message', '-pt', pane, '#{pane_tty}')
+            with open(tty, 'wb') as stream:
+                stream.write('\x1b]2;codex | Ready | Direction Expert\x07\n› Ask Codex to do anything\n'.encode())
+            key = tmux('display-message', '-pt', pane, '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}')
+            snapshot = success(result(run([core, 'snapshot', '--observe', '--json'])))
+            agent = next(row for row in snapshot['agents'] if row['target']['pane_id'] == pane)
+            call = run([core, 'close-target', '--observe', '--pane', pane, '--key',
+                        key.replace('%', ''), '--agent', agent['instance_id']])
+            assert call.returncode == 0, call.stderr
+
+        def also_remain_closed(pane, initial_pid):
+            wait(lambda: pane_dead(pane) or ready(pane)['pid'] != initial_pid,
+                 'explicit close did not terminate the owner')
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                assert ready(pane)['pid'] == initial_pid and pane_dead(pane), (
+                    'explicitly closed owner resumed', ready(pane))
+                time.sleep(.08)
+
+        def create_from_status_plus(session, name, *, managed, task=None):
+            with attached_client(session, 30) as master:
+                screen = bytearray()
+
+                def prompt(text):
+                    expected = text.encode()
+                    deadline = time.monotonic() + 10
+                    while expected not in screen and time.monotonic() < deadline:
+                        if select.select([master], [], [], .1)[0]:
+                            screen.extend(os.read(master, 65536))
+                    assert expected in screen, screen[-3000:].decode(errors='replace')
+
+                prompt('\x1b[?1006h')
+                prompt('+')
+                # The registered action is padded by one column.
+                os.write(master, b'\x1b[<0;2;30M')
+                time.sleep(.05)
+                os.write(master, b'\x1b[<0;2;30m')
+                prompt('新建方向')
+                if managed:
+                    prompt('添加执行者')
+                else:
+                    prompt('会话')
+                    assert '添加执行者'.encode() not in screen
+                if task is None:
+                    os.write(master, b'd')
+                    prompt('方向名称')
+                    os.write(master, (name + '\r').encode())
+
+                    def new_direction():
+                        rows = tmux('list-sessions', '-F', '#{session_name}\t#{@workbench_direction}')
+                        return next((row.split('\t', 1)[1] for row in rows.splitlines()
+                                     if row.split('\t', 1)[0] == name), None)
+
+                    return wait(new_direction, 'ordinary status + did not create a direction')
+
+                os.write(master, b'u')
+                prompt('执行者名称')
+                os.write(master, (name + '\r').encode())
+                prompt('初始目标')
+                os.write(master, (task + '\r').encode())
+
+                def new_pane():
+                    rows = tmux('list-panes', '-s', '-t', session, '-F', '#{pane_id}\t#{window_name}')
+                    return next((row.split('\t', 1)[0] for row in rows.splitlines()
+                                 if row.split('\t', 1)[1] == name), None)
+
+                return wait(new_pane, 'menu did not create the named window')
+
+        def assert_shell_exits(owner):
+            window = tmux('display-message', '-pt', owner, '#{window_id}')
+            shell = tmux('split-window', '-dPF', '#{pane_id}', '-t', owner, 'exec sh -i')
+            assert tmux('display-message', '-pt', shell, '#{remain-on-exit}') == 'off'
+            tmux('send-keys', '-t', shell, 'C-d')
+            wait(lambda: shell not in tmux('list-panes', '-t', window, '-F', '#{pane_id}').splitlines(),
+                 'Ctrl-D did not close the temporary shell')
+
+        try:
+            tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
+            tmux('set-option', '-w', '-t', 'unmanaged:', 'remain-on-exit', 'on')
+            legacy = tmux('new-session', '-dPF', '#{pane_id}', '-s', 'legacy-exit', 'exec sh -i')
+            legacy_id = str(uuid.uuid4())
+            legacy_thread = str(uuid.uuid4())
+            tmux('set-option', '-t', 'legacy-exit', '@workbench_direction', legacy_id)
+            tmux('set-option', '-p', '-t', legacy, '@workbench_direction_expert', legacy_id)
+            tmux('set-option', '-p', '-t', legacy, '@workbench_direction_thread', legacy_thread)
+            tmux('set-option', '-w', '-t', legacy, 'remain-on-exit', 'on')
+            with running_daemon(core, environment):
+                wait(lambda: tmux('show-options', '-pqv', '-t', legacy, 'remain-on-exit') == 'on'
+                     and not tmux('show-options', '-wqv', '-t', legacy, 'remain-on-exit'),
+                     'legacy window-wide retention was not moved to the owner pane')
+                assert tmux('show-options', '-wqv', '-t', 'unmanaged:', 'remain-on-exit') == 'on'
+                assert_shell_exits(legacy)
+                legacy_session = tmux('display-message', '-pt', legacy, '#{session_id}')
+                tmux('send-keys', '-t', legacy, 'C-d')
+                wait(lambda: tmux('display-message', '-pt', legacy, '#{pane_dead}') == '1'
+                     or (root / f'ready-{legacy}.json').exists(), 'owner pane was not retained')
+                assert success(result(run([core, 'direction', 'ensure', '--session', legacy_session])))['pane'] == legacy
+                argv = ready(legacy)['argv']
+                assert 'resume' in argv and legacy_thread in argv, argv
+                tmux('kill-session', '-t', 'legacy-exit')
+
+                with attached_client('unmanaged', 28):
+                    crashed, crashed_session, _, crashed_thread = make_owner('unexpected-exit')
+                    old_pid = ready(crashed)['pid']
+                    os.kill(old_pid, signal.SIGKILL)
+                    new = wait(lambda: (entry := ready(crashed))['pid'] != old_pid and entry,
+                               'unexpected exit did not resume the retained owner',
+                               diagnostic=lambda: (
+                                   ready(crashed), tmux('display-message', '-pt', crashed,
+                                        '#{pane_dead}|#{pane_dead_signal}|#{pane_pid}|#{remain-on-exit}'),
+                                   sum('respawn-pane' in row and crashed in row
+                                       for row in tmux('show-messages').splitlines())))
+                    assert 'resume' in new['argv'] and crashed_thread in new['argv'], new
+                    assert location(crashed).split(':')[0] == crashed_session
+                    tmux('kill-session', '-t', crashed_session)
+
+                    browser, browser_session, _, browser_thread = make_owner('explicit-core-close')
+                    old_pid = ready(browser)['pid']
+                    close_from_core(browser)
+                    also_remain_closed(browser, old_pid)
+                    explicit = success(result(run([core, 'direction', 'ensure', '--session', browser_session])))
+                    assert explicit['pane'] == browser, explicit
+                    new = wait(lambda: (entry := ready(browser))['pid'] != old_pid and entry,
+                               'explicit ensure did not resume the closed owner')
+                    assert 'resume' in new['argv'] and browser_thread in new['argv'], new
+                    resumed_pid = new['pid']
+                    os.kill(resumed_pid, signal.SIGKILL)
+                    new = wait(lambda: (entry := ready(browser))['pid'] != resumed_pid and entry,
+                               'unexpected exit after manual resume did not recover')
+                    assert 'resume' in new['argv'] and browser_thread in new['argv'], new
+                    tmux('kill-session', '-t', browser_session)
+
+                    native, native_session, _, _ = make_owner('explicit-menu-close')
+                    old_pid = ready(native)['pid']
+                    close_from_menu(native, native_session, 'agent')
+                    also_remain_closed(native, old_pid)
+                    tmux('kill-session', '-t', native_session)
+
+                    owner, session, owner_window, _ = make_owner('explicit-window-close')
+                    other = tmux('new-window', '-dt', session, '-PF', '#{window_id}', 'sleep 90')
+                    close_from_menu(owner, session, 'window')
+                    assert owner_window != other
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        assert tmux('list-windows', '-t', session, '-F', '#{window_id}') == other
+                        time.sleep(.08)
+                    tmux('kill-session', '-t', session)
+                    print('PASS explicit direction Agent and window closes stay closed; crashes and manual resume still work')
+
+                if '--recovery-only' in sys.argv[2:]:
+                    return
+
+                tmux('set-option', '-g', '@sidebar_auto_create', 'off')
+                tmux('set-option', '-g', '@workbench-disable-git', 'on')
+                tmux('run-shell', shlex.join(['bash', str(plugin)]))
+                icon = tmux('show-option', '-gqv', '@adaptive_action_workbench_quick_agent_icon')
+                status_range = tmux('show-option', '-gqv', '@adaptive_action_workbench_quick_agent_range')
+                assert icon == '+' and status_range == 'wb_quick_agent'
+                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_quick_agent_visible') == '1'
+                tmux('set-option', '-g', 'mouse', 'on')
+                tmux('set-option', '-g', 'status-position', 'bottom')
+                tmux('set-option', '-g', 'status-left', f'#[range=user|{status_range}] {icon} #[range=]')
+                tmux('set-option', '-g', 'status-right', '')
+                new_direction = create_from_status_plus('unmanaged', '快捷新建', managed=False)
+                assert uuid.UUID(new_direction)
+                expert = success(result(run([core, 'direction', 'create', '--name', 'integration'])))['pane']
+                assert tmux('show-options', '-pqv', '-t', expert, 'remain-on-exit') == 'on'
+                assert not tmux('show-options', '-wqv', '-t', expert, 'remain-on-exit')
+                assert_shell_exits(expert)
+                print('PASS direction owners resume in place and temporary shells close on Ctrl-D')
+                root_thread = register(expert)
+                primary = success(actor(expert, 'identity'))
+                assert primary == {
+                    'direction': primary['direction'], 'session': primary['session'], 'pane': expert,
+                    'role': 'direction-owner', 'owner': expert, 'socket': str(Path(socket).resolve()),
+                }, primary
+                other_session = tmux('display-message', '-p', '-t', 'unmanaged:', '#{session_id}')
+                failure(actor(expert, 'spawn', '--owner', '--name', 'Outside', '--session', other_session),
+                        'only the direction owner')
+                failure(human('spawn', '--owner', '--name', 'No actor', '--session', primary['session']),
+                        'run from a Workbench agent pane')
+                failure(human('spawn', '--session', primary['session']), 'run from a Workbench agent pane')
+                before_product = tmux('list-windows', '-a', '-F', '#{session_id}:#{window_id}')
+                failure(human('add-subdirection', '--session', primary['session'], '--direction', str(uuid.uuid4()),
+                              '--name', 'Stale direction'), 'direction changed')
+                failure(human('add-subdirection', '--session', other_session, '--direction', primary['direction'],
+                              '--name', 'Unmanaged direction'), 'direction changed')
+                failure(human('add-subdirection', '--session', 'integ', '--direction', primary['direction'],
+                              '--name', 'Unknown target'), 'existing managed Workbench direction')
+                failure(human('add-subdirection', '--session', '$9999', '--direction', primary['direction'],
+                              '--name', 'Removed session'), '')
+                assert tmux('list-windows', '-a', '-F', '#{session_id}:#{window_id}') == before_product
+
+                product_name = '产品添加'
+                product_task = "核对用户的 '目标'\n保留第二行"
+                product = success(human('add-subdirection', '--session', primary['session'],
+                                        '--direction', primary['direction'], '--name', product_name,
+                                        '--message', product_task))['pane']
+                register(product)
+                launched = ready(product)
+                assert launched['argv'][0] == '--yolo' and '--no-alt-screen' not in launched['argv']
+                assert f'[Workbench direction · User assignment]\n{product_task}' in launched['argv'][1]
+                assert (Path(launched['cwd']) / 'AGENTS.md').is_file()
+                assert tmux('display-message', '-p', '-t', product, '#{window_name}') == product_name
+                assert success(actor(product, 'identity')) == {
+                    **primary, 'pane': product, 'role': 'subdirection-owner', 'owner': product,
+                }
+
+                assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
+                menu_name = '菜单 O\'Reilly "目标" %2'
+                menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
+                menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
+                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
+                assert tmux('show-option', '-pqv', '-t', menu_pane,
+                            '@workbench_direction_subdirection_owner') == primary['direction']
+                likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
+                assert uuid.UUID(likewise) and likewise != primary['direction']
+                no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
+                assert 'Wait for user guidance' in ready(no_task)['argv'][1]
+                assignment = "Complete the fixture's scope.\nKeep results in this direction."
+                owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
+                child_thread = register(owner)
+                assert tmux('display-message', '-p', '-t', owner, '#{window_name}') == 'Independent owner'
+                child = success(actor(owner, 'identity', env={'TMUX_PANE': expert}))
+                assert child == {**primary, 'pane': owner, 'role': 'subdirection-owner', 'owner': owner}, child
+                assert (Path(ready(owner)['cwd']) / 'AGENTS.md').is_file()
+                assert Path(ready(owner)['cwd']) != Path(ready(expert)['cwd'])
+                assert ready(owner)['argv'][0] == '--yolo'
+                assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][1]
+                failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
+                failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden', '--session', primary['session']),
+                        'only the direction owner')
+                failure(actor(owner, 'spawn', '--session', primary['session']), 'only the direction owner')
+
+                sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']
+                sibling_title = '中文 "标题" \\路径 [Workbench report metadata] {"title":"测试"}'
+                sibling_thread = register(sibling, thread_name=sibling_title)
+                assert hook(sibling, sibling_thread, 'UserPromptSubmit') == {}
+                assert hook(sibling, sibling_thread, 'Stop') == {}
+                assert success(actor(sibling, 'identity')) == {**primary, 'pane': sibling, 'role': 'subagent'}
+                assert ready(sibling)['argv'][0] == '--yolo'
+                tmux('set-option', '-p', '-t', sibling, '@workbench_direction_expert', primary['direction'])
+                failure(actor(expert, 'identity'), 'multiple live owners')
+                tmux('set-option', '-pu', '-t', sibling, '@workbench_direction_expert')
+                worker = tmux('new-window', '-dPF', '#{pane_id}', '-t', primary['session'], '-n', 'Pane Team', 'exec codex')
+                for key, value in {'@agent_team': 'fixture-team', '@agent_team_role': 'worker',
+                                   '@workbench_direction_parent': owner}.items():
+                    tmux('set-option', '-p', '-t', worker, key, value)
+                worker_thread = register(worker)
+                assert success(actor(worker, 'identity')) == {**primary, 'pane': worker, 'role': 'subagent', 'owner': owner}
+                status = success(actor(owner, 'status', env={'TMUX_PANE': '%9999'}))
+                by_pane = {member['pane']: member for member in status['members']}
+                assert by_pane[expert]['role'] == 'expert'
+                assert by_pane[owner]['role'] == 'subagent' and by_pane[owner]['teamRole'] == 'subdirection-owner'
+                assert by_pane[worker]['teamPane'] and by_pane[worker]['agentTeamRole'] == 'worker'
+                assert by_pane[worker]['owner'] == owner
+
+                first_title = '核验评审记录'
+                titled = success(actor(expert, 'spawn', '--title', first_title, '--message', assignment))['pane']
+                titled_thread = register(titled, thread_name='Provider title')
+                assert success(actor(titled, 'identity')) == {**primary, 'pane': titled, 'role': 'subagent'}
+                assert assignment in ready(titled)['argv'][1]
+
+                def member_title():
+                    members = success(actor(expert, 'status'))['members']
+                    return next(member['title'] for member in members if member['pane'] == titled)
+
+                wait(lambda: member_title() == first_title, 'director title missing from roster')
+                assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == first_title
+                second_title = '复核「评论」, #记录'
+                reassign = ['assign', '--pane', titled, '--title', second_title, '--message', 'fixture reassignment']
+                failure(actor(sibling, *reassign), 'only the direction owner')
+                failure(actor(expert, *reassign, env={'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
+                assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == first_title
+                assert success(actor(expert, *reassign)) == {'queued': True, 'titleApplied': True}
+                assert hook(titled, titled_thread, 'UserPromptSubmit', thread_name='Another provider title') == {}
+                assert hook(titled, titled_thread, 'Stop') == {}
+                wait(lambda: member_title() == second_title, 'reassigned title missing from roster')
+                assert tmux('display-message', '-p', '-t', titled, '#{window_name}') == second_title
+
+                # Exceed the configured split threshold with registered windows.
+                extra_owners = [
+                    success(actor(expert, 'spawn', '--owner', '--name', f'Extra owner {i}'))['pane']
+                    for i in range(5)
+                ]
+                for pane in extra_owners:
+                    register(pane)
+                owner_windows = {pane: location(pane) for pane in (owner, *extra_owners)}
+                assert len(set(owner_windows.values())) == 6
+                assert all(window.startswith(primary['session'] + ':') for window in owner_windows.values())
+
+                ordinary = [
+                    tmux('new-window', '-dPF', '#{pane_id}', '-t', other_session + ':', 'exec codex')
+                    for _ in range(2)
+                ]
+                for pane in ordinary:
+                    register(pane)
+                same = success(title(owner, child_thread, 'Reviewed subdirection', 'integration'))
+                assert same['status'] in ('renamed', 'preserved'), same
+                for destination in ('unmanaged', 'fresh-session'):
+                    failure(title(owner, child_thread, 'Move subdirection', destination),
+                            'registered Workbench direction members keep their direction')
+                assert success(result(run([core, 'auto-split', 'status'])))['pending'] == []
+                assert {pane: location(pane) for pane in owner_windows} == owner_windows
+
+                # A plain agent in the same managed session is still movable.
+                unregistered = tmux('new-window', '-dPF', '#{pane_id}', '-t', primary['session'] + ':', 'exec codex')
+                moved = success(title(unregistered, register(unregistered), 'Ordinary task', 'fresh-session'))
+                assert moved['status'] == 'renamed', moved
+                assert tmux('display-message', '-p', '-t', unregistered, '#{session_name}') == 'fresh-session'
+
+                success(actor(expert, 'assign', '--pane', owner, '--message', 'fixture parent to owner'))
+                success(actor(expert, 'assign', '--pane', sibling, '--message', 'fixture parent to member'))
+                failure(actor(expert, 'assign', '--pane', worker, '--message', 'forbidden'), 'Agent Team pane')
+                failure(actor(expert, 'assign', '--pane', ordinary[0], '--message', 'forbidden'),
+                        'choose a different member of this direction')
+                failure(actor(owner, 'assign', '--pane', sibling, '--message', 'forbidden'), 'only the direction owner')
+                failure(actor(expert, 'complete', '--pane', worker), 'choose a live subdirection')
+                failure(actor(owner, 'complete', '--pane', sibling), 'only the direction owner')
+                completion_option = '@workbench_direction_complete'
+                owner_pid = tmux('display-message', '-p', '-t', owner, '#{pane_pid}')
+                assert success(actor(owner, 'complete')) == {'pane': owner, 'completed': True}
+                assert tmux('display-message', '-p', '-t', owner, '#{pane_dead}') == '0'
+                assert success(actor(expert, 'complete', '--pane', owner))['completed']
+                reopen_message = 'fixture reopens owner'
+                reopen = ['assign', '--pane', owner, '--message', reopen_message]
+                failure(actor(expert, *reopen, env={'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
+                assert tmux('show-option', '-pqv', '-t', owner, completion_option) == primary['direction']
+                assert any(member['pane'] == owner and member.get('completed')
+                           for member in success(actor(expert, 'status'))['members'])
+                success(actor(expert, *reopen))
+                assert tmux('show-option', '-pqv', '-t', owner, completion_option) == ''
+                assert tmux('display-message', '-p', '-t', owner, '#{pane_pid}') == owner_pid
+                assert not any(member['pane'] == owner and member.get('completed')
+                               for member in success(actor(expert, 'status'))['members'])
+                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == {'queued': True}
+                member_report = "中文汇报\n\n保留 '内容' 和正文末尾的换行\n"
+                assert success(actor(sibling, 'report', '--message', member_report,
+                                     env={'TMUX_PANE': expert})) == {'queued': True}
+                failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
+                failure(actor(ordinary[0], 'report', '--message', 'forbidden', env={'TMUX_PANE': sibling}),
+                        'not in a managed direction')
+                failure(human('report', '--message', 'forbidden'), 'run from a Workbench agent pane')
+                records = queue_records()
+                rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
+                retry = ['queue', '--thread', child_thread, '--message',
+                         f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']
+                rejected_reassignment = ['queue', '--thread', titled_thread, '--message',
+                                         f'[Workbench direction · Expert assignment · {expert}]\nfixture reassignment']
+                assert rejected == [rejected_reassignment, retry], rejected
+                assert records.count(retry) == records.count(rejected_reassignment) == 1, records
+                for thread, message in [(child_thread, 'fixture parent to owner'),
+                                        (sibling_thread, 'fixture parent to member')]:
+                    assert ['queue', '--thread', thread, '--message',
+                            f'[Workbench direction · Expert assignment · {expert}]\n{message}'] in records
+                owner_title = next(member['title'] for member in success(actor(expert, 'status'))['members']
+                                   if member['pane'] == owner)
+                for pane, expected_title, message in [(owner, owner_title, 'fixture owner to parent'),
+                                                      (sibling, sibling_title, member_report)]:
+                    header = f'[Workbench direction · Subagent report · {pane}]'
+                    reports = [row[4] for row in records
+                               if row[2] == root_thread and row[4].startswith(header + '\n')]
+                    assert len(reports) == 1, reports
+                    first, metadata, body = reports[0].split('\n', 2)
+                    assert first == header and body == message
+                    prefix = '[Workbench report metadata] '
+                    assert metadata.startswith(prefix)
+                    assert json.loads(metadata[len(prefix):]) == {'title': expected_title}
+                assert all(not row[4].endswith('\nforbidden') for row in records)
+
+                ask = ['confirmations', 'request', '--title', 'Choose a scope', '--message', 'May I include the second host?']
+                pending = success(actor(owner, *ask))
+                uid = pending['id']
+                assert [party['thread'] for party in pending['participants']] == [child_thread, root_thread]
+                assert success(actor(owner, *ask))['id'] == uid
+                assert success(actor(expert, 'confirmations', 'list'))['items'][0]['id'] == uid
+                assert success(actor(sibling, 'confirmations', 'list'))['items'] == []
+                failure(human(*ask), 'run from a Workbench agent pane')
+                failure(actor(sibling, 'confirmations', 'resolve', '--id', uid, '--message', 'Conflicting answer'),
+                        'not found for this agent')
+                assert not any(uid in row[4] for row in queue_records()), 'request should not queue a chat turn'
+                counts = json.loads(run([core, 'web-confirmations', 'counts']).stdout)
+                assert counts[child_thread] == counts[root_thread] == 1
+                reply = ['confirmations', 'resolve', '--id', uid, '--message', 'One host only.']
+                saved = success(actor(owner, *reply, env={'WB_FIXTURE_REJECT_QUEUE': '1'}))['resolution']
+                assert saved['from']['thread'] == child_thread
+                assert [party['thread'] for party in saved['awaitingDelivery']] == [root_thread]
+                assert success(actor(expert, 'confirmations', 'list'))['items'][0]['resolution'] == saved
+                success(actor(expert, 'confirmations', 'retry', '--id', uid))
+                success(actor(owner, *reply))
+                assert success(actor(expert, 'confirmations', 'list'))['items'] == []
+                closed = success(actor(expert, 'confirmations', 'list', '--resolved'))['items'][0]
+                assert closed['id'] == uid and closed['resolution']['awaitingDelivery'] == []
+                deliveries = [row for row in queue_records() if uid in row[4]]
+                assert len(deliveries) == 1 and deliveries[0][2] == root_thread and 'One host only.' in deliveries[0][4]
+                failure(actor(expert, 'confirmations', 'resolve', '--id', uid, '--message', 'Overwrite'),
+                        'already been answered')
+                reverse = success(actor(sibling, 'confirmations', 'request',
+                                        '--title', 'Next host', '--message', 'Use staging?'))['id']
+                receipt = run([core, 'web-confirmations', 'resolve', '--thread', root_thread,
+                               '--id', reverse, '--message', 'Use staging.'])
+                assert receipt.returncode == 0, receipt.stderr
+                assert sorted(row[2] for row in queue_records() if reverse in row[4]) == sorted([root_thread, sibling_thread])
+                nested = success(actor(worker, 'confirmations', 'request',
+                                       '--title', 'Pane Team decision', '--message', 'Which branch?'))
+                assert [party['thread'] for party in nested['participants']] == [worker_thread, child_thread, root_thread]
+                votes = [subprocess.Popen(
+                    [core, 'web-confirmations', 'resolve', '--thread', thread, '--id', nested['id'],
+                     '--message', answer], env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    for thread, answer in [(root_thread, 'Main branch'), (child_thread, 'Feature branch')]]
+                for vote in votes:
+                    vote.communicate(timeout=10)
+                assert sorted(vote.returncode for vote in votes) == [0, 1]
+                assert sorted(row[2] for row in queue_records() if nested['id'] in row[4]) == sorted(
+                    [worker_thread, child_thread, root_thread])
+                print('PASS durable confirmations share one ID, deliver both directions and retry only outstanding recipients')
+
+                inbox = success(result(run([core, 'direction', 'create', '--name', 'Inbox'])))['pane']
+                retrospective = success(result(run([core, 'direction', 'create', '--name', 'Retrospective'])))['pane']
+                register(inbox)
+                register(retrospective)
+                choices = success(actor(inbox, 'kanban', 'directions'))['directions']
+                assert primary['direction'] in {item['direction'] for item in choices}
+                assert all(item['name'] not in ('Inbox', 'Retrospective') for item in choices)
+                create = ['kanban', 'create', '--title', 'Kanban fixture', '--description', 'Deploy after review',
+                          '--source', 'fixture:request:1']
+                failure(actor(expert, *create), 'only the Inbox')
+                task = success(actor(inbox, *create))
+                assert success(actor(inbox, *create)) == task
+                task_id = str(task['id'])
+                assert task['state'] == 'backlog' and task['revision'] == 1
+                assert success(actor(expert, 'kanban', 'list'))['tasks'] == []
+
+                def change(pane, action, task, *args, env=None):
+                    return actor(pane, 'kanban', action, str(task['id']), '--revision',
+                                 str(task['revision']), *args, env=env)
+
+                interrupted = change(inbox, 'assign', task, '--direction', primary['direction'],
+                                     env={'WB_FIXTURE_KILL_KANBAN_ASSIGN': '1'})
+                assert interrupted['signal'] == 'SIGKILL' and interrupted['status'] is None, interrupted
+                board_path = Path(environment['XDG_STATE_HOME']) / 'tmux-agent-workbench/kanban/tasks.json'
+                saved = json.loads(board_path.read_text())['tasks'][task_id]
+                previous_revision = task['revision']
+                task = success(actor(inbox, 'kanban', 'show', task_id))
+                assert task == {**saved, 'retrospective': None}
+                assert task['revision'] == previous_revision + 1 and task['history'][-1]['kind'] == 'assigned'
+                assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
+                assert task['delivery']['queuedAt'] is None and task['executor'] is None
+                assert not any(row[4].startswith(f'[Workbench Task · {task_id} ·') for row in queue_records())
+                task = success(actor(inbox, 'kanban', 'dispatch', task_id))
+                assert task['delivery']['queuedAt']
+                print('PASS Kanban survives SIGKILL during assignment and retries the saved notification')
+                assert success(actor(expert, 'kanban', 'show', task_id)) == task
+                failure(actor(sibling, 'kanban', 'show', task_id), 'task not found')
+                failure(change(sibling, 'update', task, '--note', 'unrelated edit'), 'current owners')
+                failure(change(expert, 'delegate', task, '--pane', worker), 'independent Window Subagent')
+                task = success(change(expert, 'delegate', task, '--pane', owner))
+                assert task['executor']['thread'] == child_thread and task['delivery']['queuedAt']
+                failure(change(expert, 'update', task, '--state', 'in-progress'), 'outside your ownership')
+                stale = task
+                task = success(change(owner, 'update', task, '--state', 'in-progress'))
+                failure(change(owner, 'update', stale, '--note', 'old write'), 'current revision')
+                task = success(change(owner, 'update', task, '--state', 'blocked', '--note', 'waiting on input'))
+                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
+                assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
+                failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
+                task = success(change(expert, 'update', task, '--state', 'in-progress', '--note', 'Verify the artifact'))
+                assert task['state'] == 'todo' and task['delivery']['to'] == 'window-subagent'
+                assert task['delivery']['queuedAt']
+                task = success(change(owner, 'update', task, '--state', 'in-progress'))
+                assert task['state'] == 'in-progress'
+                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'Verification attached'))
+                assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
+                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified'))
+                assert task['state'] == 'done'
+                assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'][0]['id'] == int(task_id)
+                batch = ['kanban', 'retrospective', '--task', task_id, '--summary', 'Keep revision checks.']
+                failure(actor(expert, *batch), 'only the Retrospective')
+                summary = success(actor(retrospective, *batch))
+                assert summary['tasks'] == [int(task_id)]
+                assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
+                assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
+                failure(actor(retrospective, *batch), 'unreviewed card')
+                task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
+                assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread, child_thread, root_thread], task_notices
+                own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
+                own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
+                                     env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert own['delivery']['queuedAt'] is None
+                own = success(actor(inbox, 'kanban', 'dispatch', str(own['id'])))
+                assert own['delivery']['queuedAt']
+                own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
+                assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
+                finished = success(actor(expert, 'kanban', 'show', task_id))
+                assert finished['revision'] == task['revision'] and finished['history'] == task['history']
+                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == 'wb_kanban'
+                assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
+                    'action:workbench_menu action:workbench_kanban action:workbench_quick_agent')
+                assert [tmux('show-option', '-gqv', f'@adaptive_action_{slot}_range') for slot in (1, 2, 3)] == [
+                    'wb_workbench', 'wb_kanban', 'wb_quick_agent']
+                old_status = tmux('show-option', '-gqv', 'status-left')
+                tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
+                with attached_client(primary['session'], 30, columns=70) as master:
+                    def expect_screen(*texts):
+                        screen = bytearray()
+                        wanted = [text.encode() for text in texts]
+                        deadline = time.monotonic() + 10
+                        while not all(text in screen for text in wanted) and time.monotonic() < deadline:
+                            if select.select([master], [], [], .1)[0]:
+                                screen.extend(os.read(master, 65536))
+                        assert all(text in screen for text in wanted), screen[-2000:].decode(errors='replace')
+
+                    expect_screen(' K ')
+                    os.write(master, b'\x1b[<0;2;30M')
+                    time.sleep(.05)
+                    os.write(master, b'\x1b[<0;2;30m')
+                    expect_screen('待分派', '待处理', '进行中')
+                    os.write(master, b'\x1b[C' * 5)
+                    expect_screen('已完成', 'No delegation')
+                    os.write(master, b'\r')
+                    expect_screen('Direct task')
+                    os.write(master, b'q')
+                tmux('set-option', '-g', 'status-left', old_status)
+                print('PASS real tmux status Kanban opens a horizontally scrollable board and task detail')
+                for temporary_owner in (inbox, retrospective):
+                    tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
+                print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
+
+                def detached(thread, argv, nested=None, session=None):
+                    input = {'argv': argv, 'nestedEnvironment': nested or {}, 'toolEnvironment': {
+                        'TMUX_PANE': '%9999',
+                        'CODEX_SESSION_ID': session or thread, 'CODEX_THREAD_ID': thread,
+                        'CODEX_TOOL_CALL_ID': 'exec-' + str(uuid.uuid4()),
+                    }}
+                    return result(run([str(codex), 'app-server', json.dumps(input)]))
+
+                assert success(detached(root_thread, ['identity'])) == primary
+                overrides = {'TMUX_PANE': expert, 'CODEX_THREAD_ID': root_thread, 'CODEX_SESSION_ID': root_thread}
+                assert success(detached(child_thread, ['identity'], overrides)) == child
+                failure(detached(child_thread, ['identity'], session=root_thread), 'verify the Codex tool thread')
+                failure(detached(str(uuid.uuid4()), ['identity']), 'no verified live pane')
+                failure(detached(child_thread, ['spawn', '--owner', '--name', 'Forbidden'], overrides),
+                        'only the direction owner')
+                failure(human('identity'), 'run from a Workbench agent pane')
+                print('PASS direction identity, independent owner launch, Team pane ownership and routing')
+
+                notice_expert = success(result(run([core, 'direction', 'create', '--name', 'report-notices'])))['pane']
+                notice_thread = register(notice_expert)
+                notice_pane = success(actor(notice_expert, 'spawn', '--owner', '--name', 'Report status'))['pane']
+                notice_member_thread = register(notice_pane)
+                def has_member_state(state):
+                    return any(member['pane'] == notice_pane and member['state'] == state
+                               for member in success(actor(notice_expert, 'status'))['members'])
+
+                hook(notice_pane, notice_member_thread, 'Stop')
+                wait(lambda: has_member_state('done'), 'Done did not remain visible in direction status')
+                # Give maintenance its full 15-second queue cooldown and one more sampling cycle.
+                deadline = time.monotonic() + 16.5
+                while time.monotonic() < deadline:
+                    assert not roster_updates(notice_thread), 'New or Done roster queued a direction update'
+                    time.sleep(.1)
+
+                hook(notice_pane, notice_member_thread, 'PermissionRequest')
+                wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
+                blocked = wait(lambda: roster_updates(notice_thread), 'Blocked did not queue a direction update')
+                assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
+                assert any(recipient == notice_thread and 'These members just became blocked' in body
+                           and 'inspect the member' in body for _, _, recipient, _, body in queue_records())
+                print('PASS report metadata and routing, quiet new/Done rosters, and contextual Blocked notice')
+
+                # Check the rendered worker row, not the state label on the
+                # next line. Give each state a distinct custom theme color.
+                tmux('set-option', '-g', '@adaptive_palette', json.dumps({
+                    'version': 1, 'accent': 'colour70', 'warning': 'colour178',
+                    'info': 'colour75', 'alert': 'colour167',
+                }))
+                tmux('set-option', '-g', '@sidebar_width', '40')
+                with attached_client('unmanaged', 50, 160) as master:
+                    wait(lambda: tmux('list-clients', '-t', 'unmanaged', '-F', '#{client_width}') == '160',
+                         'wide Sidebar client did not attach')
+                    window = tmux('display-message', '-pt', 'unmanaged:', '#{window_id}')
+                    wait(lambda: tmux('display-message', '-pt', window, '#{window_width}') == '160',
+                         'test window did not resize to the client')
+                    opened = run([core, 'sidebar-control', 'toggle', window])
+                    assert opened.returncode == 0, opened.stderr
+                    sidebar = wait(lambda: tmux('list-panes', '-t', window,
+                                                '-f', '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
+                                   'Sidebar pane was not created',
+                                   diagnostic=lambda: tmux('list-panes', '-t', window,
+                                                           '-F', '#{pane_id} #{@pane_role} #{pane_width}'))
+
+                    def screen(*flags):
+                        while select.select([master], [], [], 0)[0]:
+                            os.read(master, 65536)
+                        return tmux('capture-pane', '-p', *flags, '-t', sidebar).splitlines()
+
+                    def click_direction_arrow(arrow, title='report-notices', copy=0):
+                        def matches():
+                            return [(i + 1, line) for i, line in enumerate(screen())
+                                    if title in line and arrow in line]
+                        found = wait(lambda: matches() if len(matches()) > copy else None,
+                                     'direction disclosure did not render', diagnostic=screen)
+                        row, line = found[copy]
+                        assert line.index(title) < line.index(arrow), line
+                        assert line.startswith((' ● ', ' ○ ', '▏● ', '▏○ ', ' · ')), line
+                        offset = sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1
+                                     for ch in line[:line.index(arrow)])
+                        column = int(tmux('display-message', '-pt', sidebar, '#{pane_left}')) + offset + 1
+                        os.write(master, f'\x1b[<0;{column};{row}M'.encode())
+                        time.sleep(.05)
+                        os.write(master, f'\x1b[<0;{column};{row}m'.encode())
+
+                    click_direction_arrow('▸')
+                    wait(lambda: any('└' in line and 'Report status' in line for line in screen()),
+                         'expanded direction worker did not render', diagnostic=screen)
+
+                    def colored_worker(state, glyph, color):
+                        expected = f'\x1b[38;5;{color}m{glyph}'
+                        wait(lambda: any(expected in line and '└' in line and 'Report status' in line
+                                         for line in screen('-e')),
+                             f'wrong Sidebar dot color for the {state} direction worker',
+                             diagnostic=lambda: screen('-e'))
+
+                    colored_worker('blocked', '●', 167)
+                    hook(notice_pane, notice_member_thread, 'UserPromptSubmit')
+                    colored_worker('working', '●', 178)
+                    hook(notice_pane, notice_member_thread, 'Stop')
+                    colored_worker('done', '●', 75)
+                    snapshot = json.loads(run([core, 'snapshot', '--json']).stdout)
+                    event = next(a['attention']['id'] for a in snapshot['agents']
+                                 if a['target']['pane_id'] == notice_pane and a['attention'])
+                    result_ack = run([core, 'attention', 'ack', event])
+                    assert result_ack.returncode == 0, result_ack.stderr
+                    colored_worker('idle', '○', 70)
+                print('PASS direction worker dots use the tmux palette for Blocked, Working, Done, and Idle')
+
+                # Start on a child window, then exercise focus changes with
+                # the same real docked Sidebar process still running.
+                child_window = tmux('display-message', '-pt', notice_pane, '#{window_id}')
+                lead_window = tmux('display-message', '-pt', notice_expert, '#{window_id}')
+                shell = tmux('split-window', '-dP', '-F', '#{pane_id}', '-t', notice_pane, 'exec sleep 120')
+                tmux('select-window', '-t', child_window)
+                with attached_client('report-notices', 50, 160) as master:
+                    wait(lambda: tmux('display-message', '-pt', child_window, '#{window_width}') == '160',
+                         'child window did not resize to the client')
+                    opened = run([core, 'sidebar-control', 'toggle', child_window])
+                    assert opened.returncode == 0, opened.stderr
+                    sidebar = wait(lambda: tmux('list-panes', '-t', child_window, '-f',
+                                                '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
+                                   'child Sidebar was not created')
+
+                    def worker_line():
+                        return next((line for line in screen() if '└' in line and 'Report status' in line), '')
+
+                    def collapse_direction():
+                        click_direction_arrow('▾')
+                        wait(lambda: not worker_line(), 'direction did not collapse', diagnostic=screen)
+
+                    wait(lambda: worker_line().startswith('▏'), 'startup did not reveal foreground worker',
+                         diagnostic=screen)
+                    assert any('▸' in line and 'integration' in line for line in screen()), screen()
+                    tmux('select-pane', '-t', shell)
+                    wait(lambda: (line := worker_line()) and not line.startswith('▏'),
+                         'Sidebar did not observe focus leaving the worker', diagnostic=screen)
+                    collapse_direction()
+                    tmux('select-pane', '-t', notice_pane)
+                    wait(lambda: worker_line().startswith('▏'), 'pane focus did not reopen the group',
+                         diagnostic=screen)
+                    collapse_direction()
+                    time.sleep(1.4)
+                    assert not worker_line(), screen()
+                    tmux('select-pane', '-t', notice_pane)
+                    tmux('select-window', '-t', lead_window)
+                    time.sleep(1.4)
+                    tmux('select-window', '-t', child_window)
+                    wait(lambda: worker_line().startswith('▏'), 'returning to the window did not reopen the group',
+                         diagnostic=screen)
+                print('PASS native Sidebar reveals the foreground subagent on open, pane focus, and window return')
+
+                # Open a fresh Sidebar with a direction visible only in Pinned.
+                tmux('set-option', '-w', '-t', lead_window, '@agent_focus', '1')
+                window = tmux('new-window', '-dPF', '#{window_id}', '-t', 'unmanaged:', '-n',
+                               'pinned-check', 'exec sleep 120')
+                tmux('select-window', '-t', window)
+                with attached_client('unmanaged', 50, 160) as master:
+                    wait(lambda: tmux('display-message', '-pt', window, '#{window_width}') == '160',
+                         'pinned Sidebar window did not resize')
+                    opened = run([core, 'sidebar-control', 'toggle', window])
+                    assert opened.returncode == 0, opened.stderr
+                    sidebar = wait(lambda: tmux('list-panes', '-t', window, '-f',
+                                                '#{==:#{@pane_role},sidebar}', '-F', '#{pane_id}'),
+                                   'pinned test Sidebar missing')
+                    wait(lambda: (lines := screen()) and len(lines) > 3
+                         and 'report-notices' in lines[1] and '▸' in lines[1],
+                         'pinned direction did not start collapsed', diagnostic=screen)
+                    assert not any('report-notices' in line for line in screen()[4:]), screen()
+                    click_direction_arrow('▸')
+                    def pinned_worker():
+                        lines = screen()
+                        if not (len(lines) > 3 and 'report-notices' in lines[1] and '▾' in lines[1]):
+                            return None
+                        assert sum('Report status' in line and '└' in line for line in lines) <= 1, lines
+                        return lines[3] if 'Report status' in lines[3] and '└' in lines[3] else None
+
+                    wait(pinned_worker, 'expanded pinned direction did not show its child', diagnostic=screen)
+                    click_direction_arrow('▾')
+                    wait(lambda: not any('Report status' in line and '└' in line for line in screen()),
+                         'pinned child did not collapse', diagnostic=screen)
+                    tmux('select-pane', '-t', sidebar)
+                    os.write(master, b'\x1b[H\x1b[C')
+                    wait(pinned_worker, 'Home and Right did not expand the pinned direction', diagnostic=screen)
+                    os.write(master, b'\x1b[B\r')
+                    wait(lambda: tmux('display-message', '-pt', 'report-notices:', '#{pane_id}') == notice_pane
+                         and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
+                         'pinned child did not open the target pane')
+                print('PASS native Sidebar shows a pinned direction once, expands it and opens the correct executor')
+
+        finally:
+            run(['tmux', '-S', socket, 'kill-server'])
+
+
+if __name__ == '__main__':
+    main()

@@ -57,6 +57,11 @@ with tempfile.TemporaryDirectory(prefix='wb-session-projections-', dir='/tmp') a
     def screen():
         return tmux('capture-pane', '-p', '-t', sidebar)
 
+    def window_state(expected):
+        current = agent()
+        return (current is not None and current['display_state'] == expected
+                and tmux('show-option', '-wqv', '-t', main, '@workbench_window_state') == expected)
+
     def hook(session, event='SessionStart', **extra):
         return core('hook', 'ingest', 'codex', event,
                     data={'session_id': session, 'agent_pid': agent()['process']['pid'],
@@ -193,6 +198,7 @@ with tempfile.TemporaryDirectory(prefix='wb-session-projections-', dir='/tmp') a
                     wait(lambda: agent().get('task_progress') == {'completed': 2, 'total': 5},
                          'previous task progress')
                 hook(old, 'PermissionRequest')
+                wait(lambda: window_state('blocked'), 'approval state reaches the window status bar')
                 wait(lambda: bool(agent().get('attention')), 'previous task attention')
                 if order == 'hook-first':
                     hook(new, source='clear')
@@ -209,6 +215,7 @@ with tempfile.TemporaryDirectory(prefix='wb-session-projections-', dir='/tmp') a
                 else:
                     hook(new, source='clear')
                 hook(new, 'UserPromptSubmit', thread_name='Current ' + order)
+                wait(lambda: window_state('working'), 'active turn reaches the window status bar')
                 wait(lambda: converged(new, 'Current ' + order, old_name),
                      order + ' named projections')
             # Persisted state and the same live sidebar must survive daemon replacement.

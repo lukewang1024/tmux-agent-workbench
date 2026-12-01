@@ -4,9 +4,17 @@ Workbench owns these conventions. Read them with `tmux-agent-workbench conventio
 before operating tmux windows, agents, workspaces, or persistent dev servers.
 Global agent instructions need only point to that command; keep the rules here.
 
-## Automatic direction splits
+## Direction experts
 
-When a direction is full, `title set` leaves the caller in its current window
+A managed direction has one expert in its first tmux window. Its other agents
+stay in the same session. When working in a managed direction, keep the task
+there and send progress to the expert with `tmux-agent-workbench direction report`.
+Open the work of a specific subagent directly when the user asks.
+
+## Automatic direction splits for unmanaged sessions
+
+When legacy auto-split is configured and an unmanaged direction is full,
+`title set` leaves the caller in its current window
 and queues a ticket for Workbench's single machine-wide coding-agent manager
 session. Do not spawn a native subagent or move tmux windows for that ticket.
 Continue the user's task, check `tmux-agent-workbench auto-split status` when
@@ -16,6 +24,10 @@ uses the bundled `reorganise-agents` skill and the scoped
 preserved by every layout plan.
 
 ## Stable task names for ordinary tmux agent windows
+
+In a managed direction, the direction expert names its subagent windows when
+creating or assigning work. Workbench skips agent naming reminders and Stop
+repairs for members of that direction.
 
 The agent thread-name is the shared topic for the sidebar and tmux window.
 When available, Workbench synchronizes it automatically; do not invent a second
@@ -115,6 +127,26 @@ hides caller identity, provide the verified `TMUX_PANE`, or set both
 when multiple tasks exist. `WORKBENCH_FEATURE` remains a legacy session selector.
 Connection failures do not imply an ordinary session or authorize guessing a
 different task.
+
+## Human decisions in Workbench
+
+Create a durable confirmation when you need the user to decide an option or
+approve the next step. Use `tmux-agent-workbench direction confirmations request
+--title 'Decision' --message 'Context and question'`. The Workbench Web board
+shows the same item to you and your direction supervisors.
+
+Use `tmux-agent-workbench direction confirmations list` to find pending items.
+If the user answers in chat, record the answer with
+`tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`
+so the other participants get it. Handle each delivered confirmation ID once.
+
+## Workbench task Kanban
+
+Read your visible task cards with `tmux-agent-workbench kanban list` and open
+one with `kanban show ID`. For an assigned card, use the current revision
+when updating progress or recording a result. Run `kanban --help` for the
+commands for Inbox intake, direction dispatch, execution, and retrospective.
+Use the task card for progress and delivery evidence.
 
 ## Tools, commands, and task cleanup
 

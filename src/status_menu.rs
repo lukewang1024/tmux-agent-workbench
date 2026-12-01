@@ -148,7 +148,7 @@ pub struct MenuOptions {
     pub scene: Scene,
     #[arg(long, hide = true, value_parser = parse_recommendation_id)]
     pub recommendation: Option<String>,
-    #[arg(long, hide = true, value_parser = decode_launch_error)]
+    #[arg(long, hide = true, value_parser = decode_callback_text)]
     pub launch_error: Option<String>,
     #[arg(long, value_enum, default_value = "root")]
     pub view: View,
@@ -189,7 +189,7 @@ impl MenuOptions {
                 .unwrap_or(crate::ui_language::name()),
             self.launch_error
                 .as_ref()
-                .map(|error| format!(" --launch-error={}", encode_launch_error(error)))
+                .map(|error| format!(" --launch-error={}", encode_callback_text(error)))
                 .unwrap_or_default()
         );
         if self.from_menu {
@@ -428,20 +428,20 @@ fn save_codex_preference<T: Serialize>(paths: &Paths, name: &str, preference: &T
 }
 
 // Callbacks pass through tmux format expansion as well as the shell. Keep
-// external diagnostics opaque in that path; quoting alone does not protect #{}.
-fn encode_launch_error(error: &str) -> String {
-    error.bytes().map(|byte| format!("{byte:02x}")).collect()
+// callback data opaque in that path; quoting alone does not protect #{} or %1.
+fn encode_callback_text(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn decode_launch_error(value: &str) -> std::result::Result<String, String> {
+fn decode_callback_text(value: &str) -> std::result::Result<String, String> {
     if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("invalid encoded launch error".into());
+        return Err("invalid encoded callback text".into());
     }
     let bytes = (0..value.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
         .collect();
-    String::from_utf8(bytes).map_err(|_| "launch error is not UTF-8".into())
+    String::from_utf8(bytes).map_err(|_| "callback text is not UTF-8".into())
 }
 #[derive(Debug)]
 struct Action {
@@ -456,6 +456,8 @@ enum ActionCommand {
     Navigate(StatusMenuKind, MenuOptions),
     Tmux(Vec<String>),
     NewSession,
+    NewDirection,
+    NewSubdirection,
     Switch(crate::switcher::Kind),
     Kill(KillTarget),
     SidebarToggle,
@@ -1276,6 +1278,22 @@ fn actions(
         }
         View::Create => {
             title = tr("Create", "创建").into();
+            if kind == StatusMenuKind::Menu {
+                actions.push(Action::new(
+                    "new-direction",
+                    tr("New Direction", "新建方向"),
+                    'd',
+                    ActionCommand::NewDirection,
+                ));
+                if context.direction.is_some() {
+                    actions.push(Action::new(
+                        "new-subdirection",
+                        tr("Add Executor", "添加执行者"),
+                        'u',
+                        ActionCommand::NewSubdirection,
+                    ));
+                }
+            }
             if kind == StatusMenuKind::Menu {
                 actions.extend([
                     nav(
@@ -2721,6 +2739,189 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
     Ok(args)
 }
 
+fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
+    if let Some(saved) = LaunchSettings::load(paths)? {
+        return Ok(
+            (executable(saved.tool.name()) && saved.preset.available(saved.tool))
+                .then(|| saved.options(&MenuOptions::default())),
+        );
+    }
+    Ok([Tool::Codex, Tool::Claude, Tool::Traex, Tool::Opencode]
+        .into_iter()
+        .find(|tool| executable(tool.name()))
+        .map(|tool| MenuOptions {
+            tool,
+            ..MenuOptions::default()
+        }))
+}
+
+pub(crate) fn web_launch_tool(paths: &Paths) -> Option<Tool> {
+    web_launch_options(paths)
+        .ok()
+        .flatten()
+        .map(|options| options.tool)
+}
+
+pub fn launch_web_agent(paths: &Paths, pane: &str, session: &str) -> Result<Option<String>> {
+    validate_pane(pane)?;
+    let context = Context::read_launch(pane)?;
+    if context.session != session {
+        return Err("target session changed".into());
+    }
+    let options = web_launch_options(paths)?.ok_or("no available Agent launcher")?;
+    // A bare Workbench installation can use an installed CLI with its own
+    // defaults. Saved Sidebar options always go through agent-team.
+    let args = if executable("agent-team") {
+        launch_argv(&options)?
+    } else {
+        vec![options.tool.name().into()]
+    };
+    start_agent(&context, &options, &args, true)
+}
+
+fn start_agent(
+    context: &Context,
+    options: &MenuOptions,
+    args: &[String],
+    detached: bool,
+) -> Result<Option<String>> {
+    // Codex can refresh its model catalog during startup. Trae exposes a
+    // live catalog, so keep its launch check when using the launcher.
+    if options.tool == Tool::Traex && args[0] == "agent-team" {
+        let output = Command::new(&args[0])
+            .args(&args[1..])
+            .arg("--check")
+            .env_remove("AGENT_TEAM_DIR")
+            .env_remove("AGENT_TEAM_ROLE")
+            .current_dir(&context.cwd)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_string()
+                .into());
+        }
+    }
+    if options.panes && options.preset.is_team() {
+        // agent-team owns creation of the interactive team window.
+        let mut command = Command::new(&args[0]);
+        command
+            .args(&args[1..])
+            .env_remove("AGENT_TEAM_DIR")
+            .env_remove("AGENT_TEAM_ROLE")
+            .env("TMUX_PANE", &context.pane)
+            .current_dir(&context.cwd);
+        if detached {
+            let server = tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                &context.pane,
+                "#{socket_path},#{pid}",
+            ])?;
+            command.env("TMUX", format!("{server},{}", &context.session[1..]));
+        }
+        let output = command.output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .to_string()
+                .into());
+        }
+        // The resulting lead appears in the next snapshot.
+        return Ok(None);
+    }
+    let command = format!(
+        "exec env -u AGENT_TEAM_DIR -u AGENT_TEAM_ROLE {}",
+        args.iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let mut window = vec![
+        "new-window",
+        "-t",
+        &context.session,
+        "-c",
+        &context.cwd,
+        "-n",
+        options.tool.name(),
+    ];
+    let environment: Vec<_> = if detached {
+        [
+            "PATH",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| format!("{key}={value}"))
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    if detached {
+        window.extend(["-d", "-P", "-F", "#{pane_id}"]);
+        for value in &environment {
+            window.extend(["-e", value]);
+        }
+    }
+    window.push(&command);
+    let pane = tmux(&window)?;
+    Ok(detached.then_some(pane))
+}
+
+fn close_menu_target(target: &KillTarget, context: &Context) -> Result<()> {
+    if matches!(target, KillTarget::Session) {
+        tmux(&["kill-session", "-t", &context.session])?;
+        return Ok(());
+    }
+    let paths = Paths::discover()?;
+    let server = crate::server::ServerIdentity::discover()?;
+    let pane_or_window = if matches!(target, KillTarget::Window) {
+        &context.window
+    } else {
+        &context.pane
+    };
+    crate::direction::with_user_close(&paths, &server, pane_or_window, || {
+        match target {
+            KillTarget::Agent => {
+                // Recheck the process after recording the intent, which may
+                // have waited for the direction maintenance lock.
+                let agent = context.agent.as_ref().ok_or("Agent is no longer running")?;
+                if !crate::process::accepts_terminal_input(agent) {
+                    return Err("Agent is no longer running".into());
+                }
+                let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
+                if pid <= 0 || unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            KillTarget::Window => {
+                tmux(&["kill-window", "-t", &context.window])?;
+            }
+            KillTarget::Pane => {
+                tmux(&["kill-pane", "-t", &context.pane])?;
+            }
+            KillTarget::Session => unreachable!(),
+        }
+        Ok(())
+    })
+}
+
 fn execute_action(
     action: &Action,
     context: &Context,
@@ -2729,28 +2930,7 @@ fn execute_action(
     kind: StatusMenuKind,
 ) -> Result<()> {
     match &action.command {
-        ActionCommand::Kill(target) => {
-            match target {
-                KillTarget::Agent => {
-                    // Context and its process fingerprint have just been read
-                    // and compared with the confirmation's identity guard.
-                    let agent = context.agent.as_ref().ok_or("Agent is no longer running")?;
-                    let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
-                    if pid <= 0 || unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                }
-                KillTarget::Window => {
-                    tmux(&["kill-window", "-t", &context.window])?;
-                }
-                KillTarget::Pane => {
-                    tmux(&["kill-pane", "-t", &context.pane])?;
-                }
-                KillTarget::Session => {
-                    tmux(&["kill-session", "-t", &context.session])?;
-                }
-            }
-        }
+        ActionCommand::Kill(target) => close_menu_target(target, context)?,
         ActionCommand::Tmux(args) => {
             if args[0] == "select-layout" {
                 // Use the same sidebar-preserving path as prefix Alt+4.
@@ -3023,61 +3203,30 @@ fn execute_action(
                 &format!("exec ssh-connect connect {}", shell_quote(host)),
             ])?;
         }
+        ActionCommand::NewDirection | ActionCommand::NewSubdirection => {
+            let executor = if matches!(action.command, ActionCommand::NewSubdirection) {
+                Some((
+                    context.session.clone(),
+                    context
+                        .direction
+                        .clone()
+                        .ok_or("choose a managed direction")?,
+                ))
+            } else {
+                None
+            };
+            DirectionPrompt {
+                pane: context.pane.clone(),
+                client: client.into(),
+                language: crate::ui_language::name().into(),
+                executor,
+                name: None,
+            }
+            .show()?;
+        }
         ActionCommand::Launch(settings) => {
             let options = settings.options(options);
-            let args = launch_argv(&options)?;
-            // Codex may refresh a stale model catalog during startup.
-            // Trae exposes a live catalog, so keep its launch check.
-            if options.tool == Tool::Traex {
-                let output = Command::new(&args[0])
-                    .args(&args[1..])
-                    .arg("--check")
-                    .env_remove("AGENT_TEAM_DIR")
-                    .env_remove("AGENT_TEAM_ROLE")
-                    .current_dir(&context.cwd)
-                    .output()?;
-                if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr)
-                        .trim()
-                        .to_string()
-                        .into());
-                }
-            }
-            if options.panes && options.preset.is_team() {
-                // agent-team owns creation of its entire interactive team window.
-                // Never create an intermediate launcher pane or mix team modes.
-                let output = Command::new(&args[0])
-                    .args(&args[1..])
-                    .env_remove("AGENT_TEAM_DIR")
-                    .env_remove("AGENT_TEAM_ROLE")
-                    .env("TMUX_PANE", &context.pane)
-                    .current_dir(&context.cwd)
-                    .output()?;
-                if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr)
-                        .trim()
-                        .to_string()
-                        .into());
-                }
-            } else {
-                let command = format!(
-                    "exec env -u AGENT_TEAM_DIR -u AGENT_TEAM_ROLE {}",
-                    args.iter()
-                        .map(|a| shell_quote(a))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
-                tmux(&[
-                    "new-window",
-                    "-t",
-                    &context.session,
-                    "-c",
-                    &context.cwd,
-                    "-n",
-                    options.tool.name(),
-                    &command,
-                ])?;
-            }
+            start_agent(&context, &options, &launch_argv(&options)?, false)?;
             if let Err(error) = (|| settings.save(&Paths::discover()?))() {
                 // The new window already exists. Do not reopen Launch and
                 // encourage an accidental duplicate when only saving failed.
@@ -3111,6 +3260,94 @@ fn message(client: &str, text: &str) -> Result<()> {
     ])?;
     Ok(())
 }
+
+#[derive(Deserialize, Serialize)]
+struct DirectionPrompt {
+    pane: String,
+    client: String,
+    language: String,
+    executor: Option<(String, String)>,
+    name: Option<String>,
+}
+
+impl DirectionPrompt {
+    fn show(&self) -> Result<()> {
+        let label = match (&self.executor, &self.name) {
+            (None, _) => tr("Direction name:", "方向名称："),
+            (Some(_), None) => tr("Executor name:", "执行者名称："),
+            (Some(_), Some(_)) => tr("Initial task (optional):", "初始目标（可选）："),
+        };
+        let buffer = uuid::Uuid::new_v4();
+        let executable = std::env::current_exe()?;
+        let server = crate::server::ServerIdentity::discover()?;
+        let job = format!(
+            "TMUX_AGENT_WORKBENCH_TMUX_SOCKET={} {} direction-prompt {buffer} {}",
+            shell_quote(
+                server
+                    .socket_path
+                    .to_str()
+                    .ok_or("invalid tmux socket path")?
+            ),
+            shell_quote(
+                executable
+                    .to_str()
+                    .ok_or("invalid Workbench executable path")?
+            ),
+            encode_callback_text(&serde_json::to_string(self)?)
+        );
+        // A parsed command list substitutes the answer into the buffer's data
+        // argument. It never reparses the answer as a command or shell syntax.
+        let command = format!(
+            "command-prompt -b -t {} -p {} {{ set-buffer -b {buffer} -- '%1'; run-shell -b {} }}",
+            shell_quote(&self.client),
+            shell_quote(label),
+            shell_quote(&job.replace('#', "##"))
+        );
+        crate::menu::source_callback(&self.pane, &command)
+    }
+}
+
+pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Result<()> {
+    let buffer = uuid::Uuid::parse_str(buffer)?.to_string();
+    let mut prompt: DirectionPrompt = serde_json::from_str(&decode_callback_text(request)?)?;
+    crate::ui_language::set_language(Some(&prompt.language));
+    let input = tmux(&["save-buffer", "-b", &buffer, "-"]);
+    let _ = tmux(&["delete-buffer", "-b", &buffer]);
+    // tmux omits the buffer when Enter submits an empty value.
+    let input = input.unwrap_or_default();
+    if prompt.name.is_none() && input.trim().is_empty() {
+        return Ok(());
+    }
+    if prompt.executor.is_some() && prompt.name.is_none() {
+        prompt.name = Some(input);
+        return prompt.show();
+    }
+    let server = crate::server::ServerIdentity::discover()?;
+    let created = match prompt.executor.as_ref() {
+        Some((session, direction)) => crate::direction::add_subdirection(
+            paths,
+            &server,
+            session,
+            direction,
+            prompt.name.as_deref().ok_or("missing executor name")?,
+            (!input.trim().is_empty()).then_some(input.as_str()),
+        ),
+        None => crate::direction::create(paths, &server, &input),
+    };
+    let pane = match created {
+        Ok(pane) => pane,
+        Err(error) => return message(&prompt.client, &error),
+    };
+    let target = tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &pane,
+        "#{session_id}:#{window_index}",
+    ])?;
+    tmux(&["switch-client", "-c", &prompt.client, "-t", &target])?;
+    Ok(())
+}
 fn validate_pane(pane: &str) -> Result<()> {
     if pane
         .strip_prefix('%')
@@ -3133,6 +3370,7 @@ mod tests {
         Context {
             pane: "%1".into(),
             session: "$1".into(),
+            direction: None,
             window: "@1".into(),
             cwd: "/tmp".into(),
             guard: "test".into(),
@@ -3671,14 +3909,14 @@ mod tests {
         assert!(!route.contains("untrusted"));
         let encoded = route.split(" --launch-error=").nth(1).unwrap();
         assert_eq!(
-            decode_launch_error(encoded).unwrap(),
+            decode_callback_text(encoded).unwrap(),
             "untrusted #{pane_id} ' text"
         );
-        assert!(decode_launch_error("f").is_err());
-        assert!(decode_launch_error("zz").is_err());
-        assert!(decode_launch_error("ff").is_err());
+        assert!(decode_callback_text("f").is_err());
+        assert!(decode_callback_text("zz").is_err());
+        assert!(decode_callback_text("ff").is_err());
         assert_eq!(
-            decode_launch_error(&encode_launch_error("模型不可用")),
+            decode_callback_text(&encode_callback_text("模型不可用")),
             Ok("模型不可用".into())
         );
         assert_eq!(
@@ -3774,7 +4012,7 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Agent", "Pane", "Window", "Session"]
+            ["New Direction", "Agent", "Pane", "Window", "Session"]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,

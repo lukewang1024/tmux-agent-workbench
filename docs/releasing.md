@@ -11,10 +11,10 @@ and the installer. Manual CI dispatch runs this suite on Ubuntu and Apple
 Silicon macOS, plus the P2 iSH static-target and Intel title-hook checks.
 Stable releases run the full native release checks; prereleases use the fast
 target set below.
-Linux and Apple Silicon macOS CI build tmux 3.7c with its official SHA-256.
-Ubuntu 24.04's bundled tmux 3.4 lacks the existing menu mouse flags, while
-Homebrew may already ship a newer menu implementation. The macOS source
-build uses Homebrew libevent, ncurses, utf8proc and jemalloc. Intel title-hook
+The required PR gate and extended Linux and Apple Silicon macOS CI build tmux
+3.7c with the official archive SHA-256. This exercises the interactive menu
+and direction flows on the supported tmux version. The macOS source build uses
+Homebrew libevent, ncurses, utf8proc and jemalloc. Intel title-hook
 coverage also checks the current Homebrew tmux.
 The stable aggregate check is named **CI gate**; a failed, skipped, or cancelled
 platform prevents it from passing.

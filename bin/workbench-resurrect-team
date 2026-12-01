@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 
 ID = re.compile(r'^[A-Za-z0-9_-]+$')
 SHELLS = {'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh', 'nu'}
@@ -205,33 +206,54 @@ def restored_index_maps():
     return live_to_saved, saved_to_live
 
 
-def remap_assistant_sidecars(mapping):
+def entry_position(entry):
+    key = tuple('' if entry.get(field) is None else str(entry[field])
+                for field in ('session_name', 'window_index', 'pane_index'))
+    if not all(key) and isinstance(entry.get('pane'), str):
+        try:
+            session, target = entry['pane'].rsplit(':', 1)
+            window, pane = target.rsplit('.', 1)
+            return session, window, pane
+        except ValueError:
+            pass
+    return key
+
+
+def remap_assistant_sidecars(mapping, *, exclude=()):
     directory = sidecar().parent
     for filename in ('assistant-sessions.json', 'workbench-trae-sessions.json'):
         path = directory / filename
         try:
             data = json.loads(path.read_text())
-            entries = data if isinstance(data, list) else data.get('sessions', []) + data.get('relaunch', [])
+            groups = [data] if isinstance(data, list) else [data.get('sessions', []), data.get('relaunch', [])]
             changed = False
-            for entry in entries:
-                key = tuple(str(entry.get(field, '')) for field in ('session_name', 'window_index', 'pane_index'))
-                if not all(key) and isinstance(entry.get('pane'), str):
-                    try:
-                        session, target = entry['pane'].rsplit(':', 1)
-                        window, pane = target.rsplit('.', 1)
-                        key = (session, window, pane)
-                    except ValueError:
-                        continue
-                if key in mapping and mapping[key] is not None and key[2] != mapping[key]:
-                    entry['session_name'], entry['window_index'] = key[:2]
-                    entry['pane_index'] = mapping[key]
-                    if 'pane' in entry:
-                        entry['pane'] = key[0] + ':' + key[1] + '.' + mapping[key]
-                    changed = True
+            for entries in groups:
+                if not isinstance(entries, list):
+                    raise ValueError('invalid assistant sidecar entries')
+                retained = []
+                for entry in entries:
+                    if isinstance(entry, dict):
+                        key = entry_position(entry)
+                        if key in exclude:
+                            changed = True
+                            continue
+                        index = mapping.get(key)
+                        if index is not None and index != key[2]:
+                            entry['session_name'], entry['window_index'] = key[:2]
+                            entry['pane_index'] = index
+                            if 'pane' in entry:
+                                entry['pane'] = key[0] + ':' + key[1] + '.' + index
+                            changed = True
+                    retained.append(entry)
+                entries[:] = retained
             if changed:
                 atomic(path, data)
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
+        except FileNotFoundError:
+            if exclude and filename == 'assistant-sessions.json':
+                raise
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            if exclude:
+                raise ValueError('cannot exclude direction workers from ' + filename) from exc
 
 
 def remap_restored_assistant_sidecars():
@@ -280,15 +302,7 @@ def session_candidates():
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                key = tuple('' if entry.get(field) is None else str(entry.get(field))
-                            for field in ('session_name', 'window_index', 'pane_index'))
-                if not all(key) and isinstance(entry.get('pane'), str):
-                    try:
-                        session, target = entry['pane'].rsplit(':', 1)
-                        window, pane = target.rsplit('.', 1)
-                        key = (session, window, pane)
-                    except ValueError:
-                        continue
+                key = entry_position(entry)
                 if all(key):
                     candidates.setdefault(key, []).append((entry.get('tool') if kind == 'assistant' else 'traex',
                                                             entry.get('session_id')))
@@ -351,6 +365,37 @@ def block_saved_teams(saved, targets, existing_panes):
         block_unconfirmed(resolved, ident, existing_panes)
 
 
+def verify_direction_owner(state, workers):
+    owner = state['direction_owner']
+    keys = ('direction', 'session', 'pane', 'role')
+    if not isinstance(owner, dict) or any(not isinstance(owner.get(key), str) for key in keys):
+        raise ValueError('invalid direction team owner')
+    direction, session, pane, role = (owner[key] for key in keys)
+    owner_options = {'direction-owner': '@workbench_direction_expert',
+                     'subdirection-owner': '@workbench_direction_subdirection_owner'}
+    if (role not in owner_options or str(uuid.UUID(direction)) != direction
+            or not re.fullmatch(r'\$[0-9]+', session) or not re.fullmatch(r'%[0-9]+', pane)
+            or state['members']['lead']['pane'] != pane):
+        raise ValueError('invalid virtual direction team lead')
+
+    fields = ('window_id', '@workbench_direction', owner_options[role], '@agent_team',
+              '@agent_team_role', '@agent_team_member', '@workbench_direction_parent', 'pane_id')
+    fmt = '\t'.join('#{' + field + '}' for field in fields)
+    rows = (line.split('\t') for line in tmux('list-panes', '-s', '-t', session, '-F', fmt).splitlines())
+    live = {row[-1]: row[:-1] for row in rows if len(row) == len(fields)}
+    owner_row = live.get(pane)
+    if (not owner_row or owner_row[0] == state['window'] or owner_row[1:3] != [direction, direction]
+            or owner_row[3] == state['id']):
+        raise ValueError('direction owner does not match a separate tmux pane')
+    for worker, name in workers.items():
+        row = live.get(worker)
+        if (name == 'lead' or not ID.fullmatch(name) or not row
+                or row[0:2] != [state['window'], direction]
+                or row[3:] != [state['id'], 'worker', name, pane]):
+            raise ValueError('direction team worker does not match the verified owner')
+    return {key: owner[key] for key in keys}
+
+
 def save():
     pending = tmux('show-option', '-gqv', '@workbench_resurrect_pending_snapshot')
     tmux('set-option', '-gu', '@workbench_resurrect_pending_snapshot')
@@ -358,11 +403,6 @@ def save():
         raise ValueError('team snapshot requires a complete tmux-resurrect save')
     rows = inventory()
     indexes = restored_indexes()
-    remap_assistant_sidecars(indexes)
-    try:
-        remap_pane_contents(indexes)
-    except (OSError, EOFError, tarfile.TarError) as exc:
-        print('workbench team restore: could not remap pane contents:', exc, file=sys.stderr)
     groups = {}
     for session, win, index, window, pane, ident, command in rows:
         if not ident:
@@ -371,6 +411,7 @@ def save():
             raise ValueError('a pane has an invalid team identity')
         groups.setdefault((ident, window), []).append((session, win, index, pane))
     result = []
+    direction_workers = set()
     socket = tmux('display-message', '-p', '#{socket_path}')
     for (ident, window), panes in groups.items():
         panes = [(s, w, p, pid) for s, w, p, pid in panes if indexes.get((s, w, p), p) is not None]
@@ -395,11 +436,23 @@ def save():
                 mapped = [{'session': s, 'window': w, 'pane': indexes.get((s, w, p), p),
                            'member': members[pid], 'status': state['members'][members[pid]].get('status')}
                           for s, w, p, pid in panes]
-                if sum(m['member'] == 'lead' for m in mapped) != 1:
+                team = {'id': ident, 'members': mapped}
+                if 'direction_owner' in state:
+                    workers = {pid: members[pid] for _, _, _, pid in panes}
+                    team['direction_owner'] = verify_direction_owner(state, workers)
+                    direction_workers.update((s, w, p) for s, w, p, _ in panes)
+                elif sum(m['member'] == 'lead' for m in mapped) != 1:
                     raise ValueError('team lead is missing or ambiguous')
-                result.append({'id': ident, 'members': mapped})
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                result.append(team)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as exc:
             raise ValueError('cannot save incomplete team metadata for ' + ident) from exc
+    # Leave worker positions in the team archive. Standalone assistant
+    # replay must also skip them when a target shell predates this restore.
+    remap_assistant_sidecars(indexes, exclude=direction_workers)
+    try:
+        remap_pane_contents(indexes)
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        print('workbench team restore: could not remap pane contents:', exc, file=sys.stderr)
     stat = os.stat(socket)
     directory = sidecar().parent
     atomic(sidecar(), {'socket_device': stat.st_dev, 'socket_inode': stat.st_ino,
@@ -494,7 +547,7 @@ def restore():
                     resolved.append((record['member'], targets[(record['session'], record['window'], record['pane'])], record))
                 except (KeyError, TypeError):
                     missing = True
-            if missing:
+            if missing or 'direction_owner' in team:
                 block_unconfirmed(resolved, ident, before['panes'])
                 continue
             if not resolved or sum(name == 'lead' for name, _, _ in resolved) != 1 or len({name for name, _, _ in resolved}) != len(resolved):

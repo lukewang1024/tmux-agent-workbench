@@ -3,6 +3,22 @@ min_engine_version = "2.0.0-alpha.3"
 aliases = ["codex", "codex-cli"]
 
 [[rules]]
+id = "codex-hook-review"
+priority = 1210
+state = "blocked"
+reason_category = "hook_review"
+region = "codex_status"
+visible = "blocker"
+# This startup picker appears before the lifecycle hooks can establish state.
+matcher = { all = { items = [
+  { line_regex = { value = '^\s*Hooks need review\s*$' } },
+  { line_regex = { value = '^\s*[›❯]?\s*1\. Review hooks\s*$' } },
+  { line_regex = { value = '^\s*[›❯]?\s*2\. Trust all and continue\s*$' } },
+  { line_regex = { value = '^\s*enter confirm\s*·\s*esc skip\s*$' } },
+  { not = { item = { line_regex = { value = '^\s*[›❯]\s*$' } } } }
+] } }
+
+[[rules]]
 id = "codex-automatic-approval-review"
 priority = 1200
 state = "working"

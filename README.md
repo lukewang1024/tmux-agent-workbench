@@ -51,6 +51,42 @@ The repo has two layers:
 Both layers live in one repo and load from a single `@tpm_plugins` entry —
 see [Install](#install).
 
+## tmux Sidebar and Workbench PWA
+
+The native Sidebar and its status-bar menus control one tmux server on the
+host where that server runs. You can attach to that host over SSH. The PWA
+shows the gateway's local server and any explicitly paired machines in one
+place. It routes Agent, session and terminal actions to the selected machine.
+Remote actions depend on the connector and core versions installed there.
+See [Workbench Web setup](docs/workbench-web.md) for pairing and access.
+
+The table compares the built-in controls. The terminal in either interface
+can also run the [Workbench CLI](#commands) on its host.
+
+| Capability | tmux Sidebar and menus | Workbench PWA | Parity |
+|---|---|---|---|
+| Agent status and attention | State colors, grouping, filters, priority sorting and next-unseen jump | Same live state and colors, grouping, filters, priority sorting and completion links | Shared status. A next-unseen jump would be useful in the PWA. |
+| Directions and Executors | Create a direction or add an Executor. Expand a direction and focus a member, including from Pinned. | Same creation and list navigation. The conversation header also switches between the Owner and Executors. | Shared core actions. An equivalent member switcher could be added to the tmux Agent menu. |
+| Pins and manual order | Pin Agents and sessions. Read the shared manual Agent order. Inbox and Retrospective lead Agents only. | Same pins and fixed positions. Drag or use the keyboard to reorder ordinary pinned Agents. | Shared Agent order per server. Direct reorder controls are missing in tmux; both interfaces use the new order after refresh. |
+| Session and pane navigation | Search and switch to a session, window or pane. | Expand a session to browse windows and open a pane. | Same targets with different navigation. |
+| Find an Agent, session or task | Searchable Agent and session switchers in the current server. | Workspace search for Agents, sessions and local Kanban tasks within the selected machine scope. | Shared Agent and session lookup on one server. The PWA also searches tasks and spans paired servers. |
+| Launch and close | Launch Agents with local profile choices, create panes and windows, and close targets through the menus. | Launch using the target machine's saved settings, open a new terminal and close eligible Agents. | Common actions exist. Web launch settings and management of non-Agent panes, windows and sessions have fewer controls. |
+| Move an Agent | Native tmux and Workbench CLI operations are available. The Sidebar item menu has no equivalent direction picker. | Drag or choose **Move Agent** for eligible windows on the same machine. | A Sidebar move action can use the same Workbench rules. Moving a live pane to another machine would require runtime migration. |
+| Terminal and approval prompts | Focus the native pane and interact with its CLI. | Open the Agent's pane in a terminal overlay and enter input; blocked chats link to it. | Both reach the approval prompt. Native attach, key maps, client geometry and pane layouts stay with tmux. Browser terminals have a separate input lease; split panes retain their tmux dimensions. |
+| Conversation and message actions | Use the Agent's native CLI. There is no Sidebar transcript or composer. | Codex history, attachment and quote replies, queued messages, assignment and report links, Stop, and supported model, speed and permission controls. | Both let you continue the live conversation. Queue inspection and message actions are candidates for tmux popups. Structured history and controls require support from the Agent CLI. |
+| Workspace and task setup | Create a repository-backed task with isolated worktrees; open task-scoped Git and editor tools. | Create tmux sessions and launch Agents; open terminals and workspace previews. | A Web task/worktree setup flow could wrap the existing CLI. |
+| Workspace links and previews | Open paths with the editor or Git tools, or extract and open links from the terminal. | Inline file, Markdown, image, diagram and supported web previews. | Both can reach the artifact. Rendered previews depend on the browser; tmux can hand off to a suitable viewer. |
+| Task Kanban | Status-bar popup with lanes and task details. CLI commands handle assignment and updates. | Board with lanes, card details, latest updates and links to cards and assignees. | Same persisted board on the gateway host. Assignee jumps can be added to the tmux popup. Both use the CLI to change cards; the PWA does not aggregate paired machines' boards. |
+| Confirmations | Read requests and record decisions through `direction confirmations` in the terminal. | Browse and answer from the conversation header on supported machines. | Shared persisted requests and answers. A tmux confirmation panel is missing. |
+| Completion notifications | Daemon delivers native desktop, overlay or sound alerts where configured; click-to-focus depends on the client. | In-app completion notices plus opt-in [background notifications](docs/workbench-web.md#get-background-completion-notifications) that open the conversation. | Both surface Done. System alerts depend on the desktop adapter or browser support and per-device authorization. |
+| Multiple machines and device access | One server per attached client; SSH connects to another host. | Paired machines in one view, with browser access and installation on supported devices. | The Sidebar has no multi-host transport. The PWA needs a reachable gateway and a live connector to act on a paired host. |
+
+Aim for equivalent everyday actions on each surface and shared state where
+both target the same server. The main gaps that can be closed are native pin
+reordering, move and confirmation actions, Kanban assignee jumps, and the
+PWA's next-attention and launch controls. Operating-system notifications and
+terminal or browser presentation will vary by device.
+
 ## Requirements
 
 - **tmux >= 3.6 for interactive status/sidebar menus** (core requires >= 3.2), **git**, and the shipped `tmux-agent-workbench` binary —
@@ -145,8 +181,8 @@ choices when VS Code is available.
 Switch and Close each list Agent, Window, Pane and Session; Close confirms its
 target. Extract is in the menu and has its own status-bar button beside
 Workbench. Detach, Host / SSH and CPU / resources remain available. The `+`
-status-bar shortcut launches the last-used Agent setup directly, or opens
-Create when no setup has been saved.
+status-bar shortcut opens Create, including New Direction and, in a managed
+direction, Add Executor. Use **Agent → Quick create** to reuse a saved setup.
 The Sidebar status-bar control opens Sidebar actions directly: visibility,
 details (`d`), next attention (`n`) and reload (`r`). All action menus use the
 custom menu component, including shell-defined menu providers through a
@@ -304,7 +340,9 @@ without modifying TOML. Older binaries ignore the file, so rollback remains
 safe. To restore normal intervals, set the option to `false` and remove the
 marker file if present; restart sidebars after changing the setting.
 
-Automatic direction splitting is disabled by default. When enabled, a task's
+Managed directions keep their agents together under a direction expert. Legacy
+automatic direction splitting is disabled by default. When enabled for an
+unmanaged direction, a task's
 own agent chooses its direction by meaning, using existing direction names and
 task titles. `title set` counts distinct windows with live local agents in the
 selected direction. Five tasks fit by default. If another placement would
@@ -361,19 +399,45 @@ menu segments are also touchable. Pinned cards stay just below the bar. Select
 an Agent or session and press `p`, or use its item menu, to pin or unpin it.
 In Sessions, tap the pin icon at the right of a row to toggle its pin.
 Press a pinned card's `1`–`9` shortcut to visit it directly. Each view has
-its own pinned items, which also remain in its scrolling list. Keyboard, wheel,
-and touch navigation can move between pinned cards and ordinary rows. On short
+its own pinned items. Pinned Agents appear once, in the pinned area.
+Keyboard, wheel, and touch navigation can move between pinned cards and ordinary rows. On short
 screens, the pinned menu still contains every pinned item.
 
-Window-scoped `@agent_focus` markers follow Agent window moves; session pins use
-a session-scoped `@workbench_session_focus` marker. A designated personal
-assistant stays first in the Agents view and is automatically pinned again
-when the same thread resumes in another window. The view and sort selection are
+Window-scoped `@agent_focus` markers follow Agent window moves, and session pins
+use a session-scoped `@workbench_session_focus` marker. Legacy personal-assistant
+pinning is available with `[sidebar] personal_assistant = true`. The view and sort selection are
 remembered across sidebars. Agents can be sorted by `grouped` (stable
 session/window/pane order) or `prioritized` (blocked > done > working > idle >
 unknown). Sessions can be sorted by name or priority. Press `d` to toggle
 more detail, including Agent kind, human-readable window/pane indices, process id, state source, hook
 health, and matched rule. Click an item or use the arrow keys to select it.
+
+Use **Create → New Direction** in tmux or **New Direction** in Workbench Web to
+open a new session with an Owner. **Add Executor** appears inside a managed
+direction. In tmux, enter the name and, for an Executor, an optional initial
+task in the status line. Adopt an existing session with
+`tmux-agent-workbench direction ensure --session '$1'`, using its tmux session
+ID. Workbench inserts the Owner as the first window and groups the other agents
+under it, including agents started manually. Expand the Owner to see its
+Executors. Their windows can still be opened and pinned individually.
+
+Experts and subagents can see the current roster with
+`tmux-agent-workbench direction status`. An expert can create a titled subagent
+with `direction spawn --title '<task title>' --message '…'` or give an existing
+subagent a new title and assignment with
+`direction assign --pane %123 --title '<task title>' --message '…'`.
+A subagent can send a progress report with `direction report --message '…'`.
+Message delivery uses the live recipient's Codex thread.
+
+For a decision a user needs to make, use
+`tmux-agent-workbench direction confirmations request --title 'Decision' --message 'Context and question'`.
+The Workbench Web conversation header opens the confirmations board for that
+Agent. A direction owner sees requests from the direction, and a pane team's
+owner also sees requests from its workers. The requester and owners share
+the answer and the delivery status. Agents can find an item with
+`tmux-agent-workbench direction confirmations list` and record the user's
+answer with `tmux-agent-workbench direction confirmations resolve --id ID --message 'Answer'`.
+
 Mouse hover previews an item and keeps the current selection. Press Enter or
 click the selected item to focus its pane. This also applies to pinned cards.
 The bar on the left spans both lines of the foreground Agent's card and uses
@@ -491,8 +555,9 @@ new-window and VS Code choices when VS Code is available. Switch and Close each
 list Agent, Window, Pane and Session;
 Close confirms its target. Layout contains pane arrangements. Extract is in the menu and has its
 own status-bar button. Detach, Host / SSH and CPU / resources remain available.
-The `+` shortcut repeats the last successful Agent setup, or opens Create when
-no setup has been saved. Sidebar's icon opens its own actions only.
+The `+` shortcut opens Create. In a managed direction it offers Add Executor.
+Use **Agent → Quick create** to reuse the last successful Agent setup.
+The Sidebar icon opens Sidebar actions.
 
 Switch Window lists only the source Session's windows; Switch Pane lists only
 its Window's panes. Sessions and running Agents have separate server-wide views.
@@ -723,6 +788,46 @@ continues to support only `task.complete` and `input.required`. Raw tool
 payloads are inspected only inside the short-lived reporter and are never sent
 to the daemon or persisted. OpenPeon categories are resolved from the active
 pack, so a separate notification hook such as Peon Ping is not required.
+
+### Workbench Web
+
+Start the optional responsive PWA with `tmux-agent-workbench web serve` to
+view running Agents, continue Codex sessions, open interactive tmux panes, and
+connect multiple machines. The Web module uses Passkeys and can be installed
+on Android from localhost over an SSH tunnel or from an HTTPS reverse proxy.
+See [Workbench Web setup](docs/workbench-web.md).
+
+### Local task Kanban
+
+`tmux-agent-workbench kanban list` reads the shared board for this machine.
+Open **Kanban** in Workbench Web's main navigation or click the Kanban icon
+between the Workbench menu and **+** in the tmux status bar to view the same board.
+The Inbox owner sees the whole board, a direction owner sees that direction's
+cards, and a Window Subagent sees its assignments. Use `kanban show ID` to
+read the task, history, and current revision. `kanban list --state review`
+filters a column.
+
+1. Inbox runs `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`
+   followed by `kanban assign ID --revision REV --direction UUID`.
+   Get the UUID from `kanban directions`. Use `direction create --name NAME`
+   if the request needs a new direction. Omit `--source` when the request has
+   no stable source key.
+2. The direction owner can work directly or run
+   `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
+   Use `kanban update ID --revision REV --state in-progress` when execution
+   begins. A blocker or a submission for review also needs a `--note`.
+3. The direction owner reviews the result and closes it with
+   `kanban update ID --revision REV --state done --note 'Verification'`.
+   Use `--state in-progress` from review to request more work. A missing
+   `delivery.queuedAt` on a non-null delivery is a pending notification.
+   Use `kanban dispatch ID` to retry it.
+4. Retrospective reads `kanban list --unreviewed`, opens the completed cards,
+   and records a batch with `kanban retrospective --task ID --task ID --summary 'Lessons'`.
+   `kanban retrospectives` shows the recorded batches.
+
+Commands emit JSON. Only the Inbox owner can create and assign cards. Only
+current task owners can write progress, and only the direction owner can
+close a card. Each state-changing command checks the revision it was given.
 
 ### Client-aware SSH from Termux
 

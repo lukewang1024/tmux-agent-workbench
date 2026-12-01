@@ -17,7 +17,7 @@ pub(crate) fn agents_are_idle(agents: &[AgentSnapshot]) -> bool {
         .all(|agent| agent.base_state == BaseState::Idle)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayState {
     Working,
@@ -192,6 +192,14 @@ pub struct AgentSnapshot {
     pub exited_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conversations: Vec<ConversationSnapshot>,
+}
+
+impl AgentSnapshot {
+    pub(crate) fn needs_hook_review(&self) -> bool {
+        self.kind == AgentKind::Codex
+            && self.display_state == DisplayState::Blocked
+            && self.rule_id.as_deref() == Some("codex-hook-review")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

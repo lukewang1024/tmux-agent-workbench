@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="{{language}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" id="page-theme-color" content="WORKBENCH_THEME_LIGHT"
+        data-light="WORKBENCH_THEME_LIGHT" data-dark="WORKBENCH_THEME_DARK">
+  <script src="/appearance.js?v=WORKBENCH_CACHE_VERSION"></script>
+  <style>
+    :root { --paper: WORKBENCH_THEME_LIGHT; }
+    :root[data-theme="dark"] { --paper: WORKBENCH_THEME_DARK; }
+    html, body { background-color: var(--paper); }
+  </style>
+  <title>Workbench Web</title>
+  <link rel="manifest" id="app-manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png?v=WORKBENCH_CACHE_VERSION">
+  <link rel="stylesheet" href="/reset.css?v=WORKBENCH_CACHE_VERSION">
+  <link rel="stylesheet" href="/style.css?v=WORKBENCH_CACHE_VERSION">
+  <style id="palette-overrides"></style>
+  <link rel="stylesheet" href="/vendor/xterm.css?v=WORKBENCH_CACHE_VERSION">
+  <script src="/vendor/passkeys.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/xterm.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/fit.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/markdown-it.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/readability.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/highlight.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script src="/vendor/panzoom.js?v=WORKBENCH_CACHE_VERSION" defer></script>
+  <script type="module" src="/app.js?v=WORKBENCH_CACHE_VERSION"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="icon-agents" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="14" rx="3"/><path d="M8 9.5h.01m4 0h.01m4 0h.01M8 14h8"/></symbol>
+    <symbol id="icon-machines" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/></symbol>
+    <symbol id="icon-sessions" viewBox="0 0 24 24"><path d="M3 8V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8Z"/><path d="M7 11h10m-10 4h6"/></symbol>
+    <symbol id="icon-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="m7.5 9 3 3-3 3m6 0h3"/></symbol>
+    <symbol id="icon-back" viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
+    <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
+    <symbol id="icon-down" viewBox="0 0 24 24"><path d="m5.5 9.5 6.5 6.5 6.5-6.5"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="icon-more" viewBox="0 0 24 24"><path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="2.6"/></symbol>
+    <symbol id="icon-grip" viewBox="0 0 24 24"><path d="M9 6h.01m5.99 0h.01M9 12h.01m5.99 0h.01M9 18h.01m5.99 0h.01" stroke-width="2.8"/></symbol>
+    <symbol id="icon-queue" viewBox="0 0 24 24"><path d="M4 6h16M4 12h12M4 18h8"/></symbol>
+    <symbol id="icon-kanban" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9 8v7m3-7v5m3-5v8"/></symbol>
+    <symbol id="icon-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 6-3 7-3 9h18c0-2-3-3-3-9m-8 12a2 2 0 0 0 4 0"/></symbol>
+    <symbol id="icon-megaphone" viewBox="0 0 24 24"><path d="M3 10v4a2 2 0 0 0 2 2h2l2 4h3l-2-4 9 3V5l-9 3H5a2 2 0 0 0-2 2Zm7-2v8m12-6v4"/></symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="icon-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
+    <symbol id="icon-grouped-sort" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="5" rx="1"/><path d="M12 8.5V12m-7 3.5V12h14v3.5"/><rect x="2" y="15.5" width="6" height="5" rx="1"/><rect x="16" y="15.5" width="6" height="5" rx="1"/></symbol>
+    <symbol id="icon-priority-sort" viewBox="0 0 24 24"><path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9L12 3Z"/></symbol>
+    <symbol id="icon-preview-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14 5v14"/></symbol>
+    <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m8 0v4H6V6h4"/></symbol>
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="icon-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="icon-fit-diagram" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="8" y="9" width="8" height="6" rx="1"/></symbol>
+    <symbol id="icon-expand-diagram" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-6 6m-4 10H4v-6m0 6 6-6"/></symbol>
+    <symbol id="icon-send" viewBox="0 0 24 24"><path d="M5 19 19 5m-9 0h9v9"/></symbol>
+    <symbol id="icon-attach" viewBox="0 0 24 24"><path d="m9 14.5 6.5-6.5a2 2 0 0 1 2.8 2.8l-8 8a3.75 3.75 0 0 1-5.3-5.3l8-8"/></symbol>
+    <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
+    <symbol id="icon-lightning" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z"/></symbol>
+    <symbol id="icon-shield" viewBox="0 0 24 24"><path d="M12 3 20 6v6c0 4-3 7-8 9-5-2-8-5-8-9V6l8-3Zm-3 9 2 2 4-4"/></symbol>
+    <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="icon-select" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+    <symbol id="icon-reply" viewBox="0 0 24 24"><path d="m9 6-5 5 5 5M4 11h9a6 6 0 0 1 6 6v1"/></symbol>
+    <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M7 11H5v9h14v-9h-2"/></symbol>
+    <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-4 1.5-3 4v3l-1.5 1.5-7-7L7 10h3l4-3Zm-6 11.5L4 20"/></symbol>
+    <symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="10" r="4"/><path d="m11.2 12.6 6.3 6.4h2.5v-2.6l-1.6-1.6h-2v-2"/></symbol>
+    <symbol id="icon-settings" viewBox="0 0 24 24"><path d="m10 3-.6 2.5-1.7 1-2.5-.7-2 3.4 1.8 1.8v2l-1.8 1.8 2 3.4 2.5-.7 1.7 1L10 21h4l.6-2.5 1.7-1 2.5.7 2-3.4L19 13v-2l1.8-1.8-2-3.4-2.5.7-1.7-1L14 3z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
+    <symbol id="icon-logout" viewBox="0 0 24 24"><path d="M11 4H5v16h6m2-8h8m-4-4 4 4-4 4"/></symbol>
+  </svg>
+  <main class="app" id="app" data-route="login">
+    <header class="toolbar home-bar" id="home-bar" hidden>
+      <button class="module-trigger" id="modules" type="button" aria-haspopup="dialog" aria-label="{{mainNavigation}}" data-tooltip-overflow="b">
+        <span class="brand-mark" aria-hidden="true"></span><b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+      </button>
+      <div class="workspace-actions" id="workspace-actions" hidden>
+        <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
+          <div class="state-filters" id="state-filters" role="group" aria-label="{{agentStates}}"></div>
+          <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
+            aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{agentStates}}" data-tooltip="{{agentStates}}">
+            <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
+          </button>
+          <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
+        </div>
+        <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
+          aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
+        </button>
+        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
+          <span id="notification-count" aria-hidden="true" hidden></span>
+        </button>
+        <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" data-tooltip="{{newAgent}}" aria-haspopup="dialog">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
+        </button>
+      </div>
+    </header>
+    <div class="app-body" id="app-body">
+      <div class="workspace" id="workspace" data-mobile-view="list" data-layout="single" hidden>
+        <section class="screen" id="list" aria-labelledby="list-heading">
+          <h1 class="sr-only" id="list-heading" tabindex="-1">{{agents}}</h1>
+          <div class="list-content scrollable">
+            <div id="groups"></div>
+          </div>
+        </section>
+        <div class="panel-separator" data-resize-panel="list" role="separator" aria-orientation="vertical"
+             aria-controls="list" aria-label="{{resizeList}}" tabindex="0"></div>
+        <section class="screen" id="detail" hidden>
+          <header class="toolbar bar detail-bar">
+            <button id="back" type="button" aria-label="{{backToAgents}}"></button>
+            <span class="detail-provider" id="detail-provider" role="img" hidden></span>
+            <div class="detail-heading">
+              <h2 id="detail-name" tabindex="-1" data-tooltip-overflow></h2>
+              <div class="detail-context-row">
+                <p id="detail-context"></p>
+                <button id="detail-direction" class="direction-switch" type="button" aria-haspopup="dialog" aria-controls="overlay" hidden>
+                  <span></span><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+                </button>
+              </div>
+            </div>
+            <button class="row-action chat-activity-trigger" id="chat-activity" type="button" aria-label="{{chatActivity}}" data-tooltip="{{chatActivity}}"
+                    aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
+            </button>
+            <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" data-tooltip="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-more"></use></svg>
+            </button>
+            <div class="chat-actions" id="chat-actions" hidden>
+              <button class="plain icon" type="button" id="copy-selection" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-copy"></use></svg><span id="selection-count" aria-hidden="true"></span>
+              </button>
+              <button class="plain icon" type="button" id="share-selection" aria-label="{{shareSelectedMessages}}" data-tooltip="{{shareSelectedMessages}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-share"></use></svg>
+              </button>
+              <button class="plain icon" type="button" id="exit-selection" aria-label="{{cancelMessageSelection}}" data-tooltip="{{cancelMessageSelection}}">
+                <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+              </button>
+            </div>
+            <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openLinkPreview}}" data-tooltip="{{openLinkPreview}}" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-preview-panel"></use></svg>
+            </button>
+            <button class="secondary" id="new-shell" type="button" hidden><svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>{{newTerminal}}</button>
+          </header>
+          <div class="panel" id="chat" aria-label="{{conversation}}" hidden>
+            <div class="scroll-edges">
+              <button class="chat-scroll-button" id="previous-message" type="button" aria-controls="history"
+                      aria-label="{{previousUserMessage}}" data-tooltip="{{previousUserMessage}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+              </button>
+              <div class="history scrollable" id="history" tabindex="-1">
+                <div class="history-progress" id="history-progress" role="status" hidden><span>{{loadingEarlierMessages}}</span></div>
+                <div id="messages"></div>
+                <div id="outgoing-messages" hidden></div>
+              </div>
+              <button class="chat-scroll-button" id="chat-to-bottom" type="button" aria-controls="history"
+                      aria-label="{{scrollToBottom}}" data-tooltip="{{scrollToBottom}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+              </button>
+            </div>
+            <div class="composer-wrap">
+              <div class="composer-inner">
+                <p id="chat-error" class="message-error" role="status" hidden></p>
+                <div id="chat-blocked" class="notice chat-blocked" hidden>
+                  <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
+                  <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
+                </div>
+                <div class="command-result scrollable" id="command-result" hidden>
+                  <pre class="scrollable" id="command-result-text" role="status"></pre>
+                  <div class="command-result-actions">
+                    <button class="plain" id="command-open-pane" type="button">{{openTerminal}}</button>
+                    <button class="plain" id="command-dismiss" type="button">{{close}}</button>
+                  </div>
+                </div>
+                <div class="suggestions scrollable" id="chat-suggestions" role="listbox" aria-label="{{chatSuggestions}}" hidden></div>
+                <div class="composer-label" id="composer-label">
+                  <span class="composer-state">
+                    <span class="dot" aria-hidden="true"></span><span id="chat-status" role="status"></span>
+                    <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  </span>
+                  <span class="composer-controls">
+                    <span id="chat-next-turn" hidden>{{nextTurn}}</span>
+                    <button type="button" class="picker-button composer-speed" id="chat-speed" aria-label="{{chatSpeed}}"
+                        aria-keyshortcuts="Shift+Enter" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-lightning"></use></svg>
+                    </button>
+                    <button type="button" class="picker-button composer-settings" id="chat-settings" aria-haspopup="dialog" aria-label="{{modelAndThinking}}" data-tooltip-overflow=".picker-value" hidden>
+                      <span class="picker-value" id="chat-settings-label">{{loadingModelStatus}}</span>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+                    </button>
+                    <button type="button" class="picker-button composer-permission" id="chat-permission" aria-haspopup="dialog" aria-label="{{permission}}" data-tooltip-overflow=".picker-value" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-shield"></use></svg>
+                      <span class="picker-value" id="chat-permission-label">{{permission}}</span>
+                    </button>
+                  </span>
+                </div>
+                <div class="draft-quote" id="draft-quote" hidden>
+                  <div id="draft-quote-preview"></div>
+                  <button class="row-action" id="cancel-quote" type="button" aria-label="{{removeQuote}}" data-tooltip="{{removeQuote}}">
+                    <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+                  </button>
+                </div>
+                <form class="composer" id="chat-form">
+                  <input type="file" id="image-picker" accept="image/*" multiple hidden>
+                  <div class="draft-images" id="draft-images" hidden></div>
+                  <div class="composer-input-row">
+                    <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" data-tooltip="{{attachImages}}" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-attach"></use></svg>
+                    </button>
+                    <textarea class="scrollable" rows="1" id="chat-input" autocomplete="off" enterkeyhint="send" aria-label="{{messageAgent}}" aria-controls="chat-suggestions" placeholder="{{continueConversation}}"></textarea>
+                    <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
+                    </button>
+                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter">
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+          <div class="panel terminal-panel" id="term" aria-label="{{terminal}}" hidden>
+            <div class="terminal">
+              <div class="terminal-bar">
+                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state">{{connecting}}</span>
+                <button type="button" class="control" id="control" aria-pressed="false" disabled>{{enableInput}}</button>
+              </div>
+              <div class="terminal-screen" id="term-screen" aria-label="{{paneOutput}}"></div>
+            </div>
+            <div class="keys" role="group" aria-label="{{terminalShortcuts}}">
+              <button type="button" data-key="Esc" disabled>Esc</button>
+              <button type="button" data-key="Tab" disabled>Tab</button>
+              <button type="button" data-key="Home" disabled>Home</button>
+              <button type="button" data-key="↑" aria-label="{{arrowUp}}" disabled>↑</button>
+              <button type="button" data-key="End" disabled>End</button>
+              <button type="button" data-key="PageUp" aria-label="{{pageUp}}" disabled>PgUp</button>
+              <button type="button" data-key="Ctrl" aria-pressed="false" disabled>Ctrl</button>
+              <button type="button" data-key="Alt" aria-pressed="false" disabled>Alt</button>
+              <button type="button" data-key="←" aria-label="{{arrowLeft}}" disabled>←</button>
+              <button type="button" data-key="↓" aria-label="{{arrowDown}}" disabled>↓</button>
+              <button type="button" data-key="→" aria-label="{{arrowRight}}" disabled>→</button>
+              <button type="button" data-key="PageDown" aria-label="{{pageDown}}" disabled>PgDn</button>
+            </div>
+            <form class="term-entry" id="term-form" hidden>
+              <input id="term-input" autocomplete="off" aria-label="{{terminalText}}" placeholder="{{terminalText}}">
+              <button class="secondary" type="submit">{{enter}}</button>
+            </form>
+          </div>
+          <div class="detail-empty" id="detail-empty" hidden></div>
+          <div class="detail-empty workspace-welcome" id="workspace-welcome" hidden>
+            <img src="/icon-192.png?v=WORKBENCH_CACHE_VERSION" width="80" height="80" alt="">
+            <h2>Workbench Web</h2>
+            <p>{{workbenchBuild}} <code>WORKBENCH_CACHE_VERSION</code></p>
+          </div>
+        </section>
+        <div class="panel-separator" data-resize-panel="preview" role="separator" aria-orientation="vertical"
+             aria-controls="link-panel" aria-label="{{resizePreview}}" tabindex="0"></div>
+        <aside class="link-panel" id="link-panel" aria-label="{{linkPreview}}" hidden>
+          <header class="toolbar link-bar">
+            <button id="back-link-panel" type="button" aria-label="{{backToConversation}}"></button>
+            <button class="row-action link-panel-close" id="close-link-panel" type="button" aria-label="{{closeLinkPreview}}" data-tooltip="{{closeLinkPreview}}">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+            </button>
+            <div class="link-tab-slot">
+              <div class="link-tabs" id="link-tabs" role="tablist" aria-label="{{linkTabs}}"></div>
+              <button class="picker-button link-tab-trigger" id="link-tab-trigger" type="button" popovertarget="link-tab-picker" aria-controls="link-tab-picker" aria-expanded="false" data-tooltip-overflow=".picker-value">
+                <span class="picker-value"></span>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+              </button>
+              <div class="link-tab-picker scrollable" id="link-tab-picker" popover="auto" role="group" aria-label="{{linkTabs}}"></div>
+            </div>
+            <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" data-tooltip="{{openInBrowser}}" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-external"></use></svg>
+            </a>
+          </header>
+          <p class="empty" id="link-preview-empty" hidden>{{noPreviewTabs}}</p>
+          <div class="link-pages" id="link-pages"></div>
+        </aside>
+      </div>
+      <section class="screen kanban-page" id="kanban-page" aria-labelledby="kanban-heading" hidden>
+        <h1 class="sr-only" id="kanban-heading" tabindex="-1">{{kanban}}</h1>
+        <div id="kanban-content"></div>
+      </section>
+      <section class="screen login" id="login">
+        <div class="login-inner">
+          <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Workbench Web</span>
+          <h1 id="login-heading" tabindex="-1">{{signInTitle}}</h1>
+          <p>{{signInDescription}}</p>
+          <p id="login-error" class="message-error" role="alert" hidden></p>
+          <button class="primary" type="button" id="passkey">{{usePasskey}}</button>
+          <button class="plain" type="button" id="enroll">{{firstDevice}}</button>
+          <p id="browser-passkey-help" hidden></p>
+        </div>
+      </section>
+    </div>
+    <dialog id="agent-terminal" class="agent-terminal" aria-labelledby="agent-terminal-heading">
+      <header class="agent-terminal-header">
+        <div>
+          <h2 id="agent-terminal-heading">{{terminal}}</h2>
+          <p id="agent-terminal-target"></p>
+        </div>
+        <button class="secondary" id="agent-terminal-back" type="button" autofocus>
+          <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>{{backToConversation}}
+        </button>
+      </header>
+      <p class="message-error agent-terminal-error" id="agent-terminal-error" role="status" hidden></p>
+    </dialog>
+    <dialog class="overlay" id="settings-dialog" aria-labelledby="settings-heading">
+      <section class="sheet settings-sheet" tabindex="-1">
+        <header class="sheet-head settings-header">
+          <h2 id="settings-heading">{{settings}}</h2>
+          <button class="plain icon" id="settings-close" type="button" aria-label="{{close}}" autofocus>
+            <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+          </button>
+        </header>
+        <div class="settings-content scrollable">
+          <section class="settings-section" aria-labelledby="preferences-heading">
+            <h3 id="preferences-heading">{{preferences}}</h3>
+            <div class="preference-row">
+              <span>{{darkMode}}</span>
+              <button class="picker-button" type="button" id="theme-preference"></button>
+            </div>
+            <div class="preference-row">
+              <span>{{reduceMotion}}</span>
+              <button class="picker-button" type="button" id="motion-preference"></button>
+            </div>
+            <div class="preference-row">
+              <span>{{openLinks}}</span>
+              <button class="picker-button" type="button" id="link-preference"></button>
+            </div>
+            <label class="preference-row" id="kanban-empty-lanes-row" hidden>
+              <span>{{kanbanShowEmptyLanes}}</span>
+              <input id="kanban-empty-lanes" type="checkbox">
+            </label>
+          </section>
+          <section class="settings-section" aria-labelledby="push-heading">
+            <h3 id="push-heading">{{backgroundNotifications}}</h3>
+            <div class="preference-row">
+              <p id="push-status" class="quota-note" role="status">{{pushChecking}}</p>
+              <button class="secondary" id="push-toggle" type="button" aria-describedby="push-status" disabled>{{pushEnable}}</button>
+            </div>
+            <label class="preference-row" id="push-summary-row" hidden>
+              <span>{{pushIncludeSummary}}</span>
+              <input id="push-summary" type="checkbox" aria-describedby="push-status" disabled>
+            </label>
+          </section>
+          <section class="settings-section" aria-labelledby="installation-heading">
+            <h3 id="installation-heading">{{installAndSignIn}}</h3>
+            <button class="settings-row" type="button" id="install">
+              <span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg></span>
+              <span class="row-copy"><b>{{install}}</b><small>{{openFromHomeScreen}}</small></span>
+              <span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span>
+            </button>
+            <div id="settings-account" hidden>
+              <div id="settings-passkey-management">
+                <h4>{{passkeys}}</h4>
+                <div id="key-list"></div>
+                <div class="passkey-actions">
+                  <button class="secondary" type="button" id="invite-device">{{setupAnotherDevice}}</button>
+                  <button class="secondary" type="button" id="add-key">{{addPasskey}}</button>
+                </div>
+              </div>
+              <button class="settings-row" type="button" id="signout">
+                <span class="row-glyph"><svg class="glyph" aria-hidden="true"><use href="#icon-logout"></use></svg></span>
+                <span class="row-copy"><b>{{signOut}}</b><small>{{endBrowserSession}}</small></span>
+                <span class="trailing"><svg class="glyph" aria-hidden="true"><use href="#icon-next"></use></svg></span>
+              </button>
+            </div>
+          </section>
+          <section class="settings-section usage" aria-labelledby="usage-heading">
+            <div class="usage-head">
+              <h3 id="usage-heading">{{usage}} <span class="usage-provider">Codex</span></h3>
+              <button class="plain" type="button" id="usage-refresh">{{refresh}}</button>
+            </div>
+            <div id="usage-windows"></div>
+            <p class="quota-note" id="usage-note"></p>
+          </section>
+        </div>
+      </section>
+    </dialog>
+    <dialog class="overlay" id="overlay" aria-labelledby="sheet-title">
+      <section class="sheet scrollable" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="sheet-title"></h2>
+          <button class="plain icon" type="button" id="close" aria-label="{{close}}" autofocus><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+          <div class="navigation-actions" id="navigation-actions" hidden>
+            <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
+              <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
+              <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
+            </button>
+            <button class="plain icon" type="button" id="settings-trigger" aria-label="{{settings}}" data-tooltip="{{settings}}"
+                    aria-haspopup="dialog" aria-controls="settings-dialog">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg>
+            </button>
+          </div>
+        </header>
+        <div id="sheet-body"></div>
+      </section>
+    </dialog>
+    <dialog class="overlay" id="kanban-task-dialog" aria-labelledby="kanban-task-heading">
+      <section class="sheet kanban-task-sheet" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="kanban-task-heading"></h2>
+          <button class="plain icon" type="button" id="kanban-task-close" aria-label="{{close}}" autofocus>
+            <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+          </button>
+        </header>
+        <div id="kanban-task-body" class="scrollable"></div>
+      </section>
+    </dialog>
+    <dialog class="overlay" id="picker-dialog" aria-labelledby="picker-title">
+      <section class="sheet scrollable" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="picker-title"></h2>
+          <button class="plain icon" type="button" id="picker-close" aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+        </header>
+        <div id="picker-options"></div>
+      </section>
+    </dialog>
+    <dialog class="overlay" id="workspace-search" aria-labelledby="workspace-search-title">
+      <section class="sheet" tabindex="-1">
+        <header class="sheet-head search-bar">
+          <h2 class="sr-only" id="workspace-search-title">{{searchWorkspace}}</h2>
+          <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
+          <input type="text" inputmode="search" enterkeyhint="search" role="combobox" aria-label="{{searchPlaceholder}}"
+            aria-autocomplete="list" aria-controls="workspace-search-results" aria-expanded="false"
+            placeholder="{{searchPlaceholder}}" autocomplete="off" spellcheck="false" autofocus>
+          <button class="plain search-clear" type="button" id="search-clear" hidden>{{searchClear}}</button>
+        </header>
+        <div class="search-results scrollable" id="workspace-search-results" role="listbox" aria-label="{{searchWorkspace}}" hidden></div>
+        <p class="search-empty" role="status"></p>
+      </section>
+    </dialog>
+    <aside class="tool-detail scrollable" id="tool-detail" popover="auto" aria-labelledby="tool-detail-name">
+      <header>
+        <h2 class="tool-name" id="tool-detail-name"></h2>
+        <p id="tool-detail-state"></p>
+      </header>
+      <section id="tool-detail-command" aria-labelledby="tool-command-label" hidden>
+        <h3 id="tool-command-label">{{toolInvocation}}</h3>
+        <pre class="scrollable" tabindex="0" aria-labelledby="tool-command-label"></pre>
+        <p hidden>{{toolInvocationTruncated}}</p>
+      </section>
+      <section id="tool-detail-result" aria-labelledby="tool-result-label" hidden>
+        <h3 id="tool-result-label">{{toolOutput}}</h3>
+        <p id="tool-result-exit" hidden></p>
+        <pre class="scrollable" tabindex="0" aria-labelledby="tool-result-label" hidden></pre>
+        <p id="tool-result-note" role="status" hidden></p>
+      </section>
+    </aside>
+    <section class="notification-center scrollable" id="notification-center" popover="auto" aria-labelledby="notification-heading">
+      <header><h2 id="notification-heading">{{notifications}}</h2><button class="plain" id="notification-clear" type="button">{{clearNotifications}}</button></header>
+      <div id="notification-list"></div>
+    </section>
+    <div class="notification-toast" id="toast" hidden>
+      <span class="notification-icon" id="notification-icon" aria-hidden="true"></span>
+      <span class="notification-title" id="notification-title" role="status"></span>
+      <button type="button" class="plain notification-action" id="notification-action" hidden></button>
+      <button type="button" class="row-action" id="notification-dismiss" aria-label="{{dismissNotification}}" data-tooltip="{{dismissNotification}}">
+        <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+      </button>
+    </div>
+  </main>
+  <section class="connection-overlay" id="connection-overlay" hidden>
+    <div class="connection-notice" role="alert">
+      <span class="connection-progress" aria-hidden="true"></span>
+      <h2>{{connectionLost}}</h2>
+      <p>{{reconnectingWorkbench}}</p>
+      <button class="secondary" type="button" id="disconnected-signout" hidden>{{signOut}}</button>
+    </div>
+  </section>
+
+</body>
+</html>

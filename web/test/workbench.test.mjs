@@ -1,0 +1,1912 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { WebSocket, WebSocketServer } from 'ws';
+import { Auth } from '../auth.mjs';
+import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { enrollNode, runConnector } from '../connector.mjs';
+import { History, workbenchHistoryMessages } from '../history.mjs';
+import { resolveLanguage } from '../i18n.mjs';
+import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
+import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
+import { ChatState, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
+import { directionConversations } from '../public/direction-chats.js';
+import { kanbanAssignee } from '../public/kanban-board.js';
+import { historicalMessageLimits } from '../public/message-fold.js';
+import { CompletionTracker } from '../public/notifications.js';
+import { startServer } from '../server.mjs';
+import { hash, readJson, Store } from '../state.mjs';
+import { tmuxPalette } from '../theme.mjs';
+import { LocalNode } from '../tmux.mjs';
+
+async function scratch(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-web-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test('Codex permission choices use distinct reviewers and respect host constraints', () => {
+  const profiles = [':read-only', ':workspace', ':danger-full-access'].map((id) => ({ id }));
+  assert.deepEqual(permissionChoices(profiles, null).map(({ mode, arguments: args }) => [mode, args]), [
+    ['yolo', ':danger-full-access --approval-policy=never --reviewer=user'],
+    ['askForApproval', ':workspace --approval-policy=on-request --reviewer=user'],
+    ['approveForMe', ':workspace --approval-policy=on-request --reviewer=auto_review'],
+  ]);
+  assert.deepEqual(permissionChoices(profiles, { allowedApprovalsReviewers: ['user'], allowedApprovalPolicies: ['on-request'] })
+    .map(({ mode }) => mode), ['askForApproval']);
+  const confirmation = '› 1. Yes, continue anyway  Apply full access for this session\n'
+    + '  2. Cancel                Go back without enabling full access\n\n  enter select · esc back';
+  assert.equal(codexFullAccessConfirmation(confirmation), true);
+  assert.equal(codexFullAccessConfirmation(confirmation.replace('› 1.', '  1.')), false);
+});
+
+test('a browser sign-in ticket can only start one WebAuthn challenge', async (t) => {
+  const origin = 'http://localhost:7080';
+  const auth = new Auth(new Store(await scratch(t)), new URL(origin));
+  const ticket = auth.issuePending('browser-sign-in');
+  const { ticket: challenge, options } = await auth.authenticationOptions(ticket);
+  assert.equal(options.rpId, 'localhost');
+  assert.equal(options.userVerification, 'required');
+  assert.notEqual(ticket, challenge);
+  assert.equal(auth.sessions.size, 0);
+  await assert.rejects(auth.authenticationOptions(ticket), { status: 400 });
+  await assert.rejects(auth.login({ ticket: challenge, response: {} }), { status: 403 });
+  assert.equal(auth.sessions.size, 0);
+});
+
+test('tmux palette preserves indexed and true colors while discarding invalid roles', () => {
+  const line = 'dark|full|||' + JSON.stringify({
+    version: 1, background: '#282c34', accent: 'colour0', warning: 'color231',
+    alert: 'bright-red', info: 'colour256', muted: 'var(--unexpected)', extra: '#ffffff',
+  });
+  assert.deepEqual(tmuxPalette(line), {
+    appearance: 'dark', full: true, roles: { background: '#282c34', accent: 0, warning: 231, alert: 9 },
+  });
+  assert.deepEqual(tmuxPalette('light|full|colour5|bg=#fafafa,fg=#383a42,none|'), {
+    appearance: 'light', full: true, roles: { background: '#fafafa', foreground: '#383a42', accent: 5 },
+  });
+  assert.equal(tmuxPalette('light|light|||{"version":2}'), undefined);
+  assert.equal(tmuxPalette('light|light|||broken'), undefined);
+});
+
+test('Codex settings read the live footer and distinguish the placeholder from terminal drafts', () => {
+  const models = [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }, { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' }];
+  const footer = '  GPT-6.1 Terra max · fixture';
+  const placeholder = '\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m';
+  const screen = ['  GPT-6.2-Sol high · earlier command', placeholder, footer].join('\n');
+  assert.deepEqual(codexSettings(screen, 1, models), { model: 'gpt-6.1-terra', effort: 'max', speed: 'standard' });
+  assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol default · fixture', 0, models),
+    { model: 'gpt-6.2-sol', effort: 'default', speed: 'standard' });
+  assert.deepEqual(codexSettings(placeholder + '\n  repo · GPT-6.2-Sol high · fixture', 0, models),
+    { model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' });
+  assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol xhigh fast · fixture', 0, models),
+    { model: 'gpt-6.2-sol', effort: 'xhigh', speed: 'fast' });
+  assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol · Ultrafast', 0, models),
+    { model: 'gpt-6.2-sol', effort: null, speed: 'ultrafast' });
+  assert.equal(codexComposer(screen, 1), '');
+  assert.equal(codexComposer('› Ask Codex to do anything\n' + footer, 0), 'Ask Codex to do anything');
+  assert.equal(codexComposer('› A native draft\n  continued\n' + footer, 1), 'A native draft continued');
+  assert.equal(modelChangeConfirmed('• Model changed to gpt-6.2-sol ultra for this session only', 'gpt-6.2-sol', 'ultra'), 1);
+  assert.equal(modelChangeConfirmed('• Model changed to gpt-6.2-sol high for this session only', 'gpt-6.2-sol', 'ultra'), 0);
+});
+
+test('current Codex settings follow authenticated thread events without projecting file paths or instructions', async (t) => {
+  const directory = await scratch(t);
+  const id = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const file = join(sessions, 'rollout-fixture-' + id + '.jsonl');
+  const rows = [{ type: 'session_meta', payload: { id, cwd: '/workspace/original',
+    runtime_workspace_roots: ['/workspace/root', 'relative', {}] } }, {
+    type: 'turn_context', payload: {
+      model: 'gpt-6.2-sol', effort: 'medium', sandbox_policy: { type: 'danger-full-access' },
+      approval_policy: 'never', approvals_reviewer: 'user',
+    },
+  }];
+  const write = () => writeFile(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const history = new History(directory);
+  await write();
+  assert.deepEqual(await history.latestSettings(id),
+    { model: 'gpt-6.2-sol', effort: 'medium', permission: { mode: 'yolo', id: null } });
+  assert.deepEqual(await history.previewRoots(id), ['/workspace/original', '/workspace/root']);
+  rows.push({
+    type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: id,
+      thread_settings: { model: 'gpt-6.2-astra', reasoning_effort: 'high', approval_policy: 'on-request', service_tier: 'priority',
+        approvals_reviewer: 'auto_review', active_permission_profile: { id: ':workspace' },
+        collaboration_mode: { settings: { developer_instructions: 'Fixture instructions' } },
+        cwd: '/workspace/example', runtime_workspace_roots: ['/workspace/example'] },
+    },
+  });
+  await write();
+  assert.deepEqual(await history.latestSettings(id),
+    { model: 'gpt-6.2-astra', effort: 'high', speed: 'fast', permission: { mode: 'approveForMe', id: ':workspace' } });
+  assert.deepEqual(await history.previewRoots(id), ['/workspace/original', '/workspace/example']);
+});
+
+test('node invites are scoped to one identity, single-use, and revocable', async (t) => {
+  const store = new Store(await scratch(t));
+  const invitation = store.issue('node', 'example-node');
+  assert.deepEqual([...store.pendingNodes()], ['example-node']);
+  assert.throws(() => store.invitation(invitation, 'passkey'), { status: 403 });
+  const enrolled = store.enroll(invitation);
+  assert.equal(enrolled.id, 'example-node');
+  assert.equal(store.enrolled(enrolled.id).digest, hash(enrolled.credential));
+  assert.equal(store.pendingNodes().size, 0);
+  assert.throws(() => store.enroll(invitation), { status: 403 });
+  assert.throws(() => store.enrolled('../example'), { status: 400 });
+  assert.equal(store.revokeNode(enrolled.id), true);
+  assert.equal(store.enrolled(enrolled.id), null);
+});
+
+test('device links carry a passkey invitation for the configured origin and can only be used once', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  const started = Date.now();
+  const { url, expiresInMinutes } = store.issuePasskeyLink(origin);
+  const link = new URL(url);
+  const invite = new URLSearchParams(link.hash.slice(1)).get('invite');
+  assert.equal(link.origin, origin);
+  assert.equal(link.pathname, '/');
+  assert.equal(expiresInMinutes, 10);
+  assert.throws(() => store.invitation(invite, 'node'), { status: 403 });
+  const { expires } = store.invitation(invite, 'passkey', true);
+  assert.ok(expires >= started + expiresInMinutes * 60_000);
+  assert.ok(expires <= Date.now() + expiresInMinutes * 60_000);
+  assert.throws(() => store.invitation(invite, 'passkey', true), { status: 403 });
+});
+
+test('browser sessions survive reloads with the same origin and respect expiry and revocation', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = new URL('http://localhost:7080');
+  store.writeKeys([{ id: 'primary' }, { id: 'backup' }]);
+  const auth = new Auth(store, origin);
+  const cookie = auth.issueSession('primary').split(';')[0];
+  const request = { headers: { cookie } };
+  const key = auth.session(request, false);
+  assert.ok(key);
+  assert.equal(key, hash(cookie.split('=')[1]));
+  assert.ok(!JSON.stringify(store.sessions(origin.origin)).includes(cookie.split('=')[1]));
+  assert.equal(new Auth(store, origin).session(request, false), key);
+  assert.equal(new Auth(store, new URL('http://localhost:7081')).session(request, false), null);
+  auth.revoke(key, 'primary');
+  assert.equal(new Auth(store, origin).session(request, false), null);
+  const other = auth.issueSession('backup').split(';')[0];
+  const otherRequest = { headers: { cookie: other } };
+  const otherKey = auth.session(otherRequest, false);
+  auth.sessions.get(otherKey).idle = Date.now() - 1;
+  auth.persistSessions();
+  assert.equal(new Auth(store, origin).session(otherRequest, false), null);
+});
+
+test('chat state restores a pending delivery and reconciles it after the pane acquires a thread', () => {
+  const storage = {
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  const initial = new ChatState(() => storage);
+  const pane = 'local/agent-1/1.2.3.4';
+  const thread = 'local/thread/c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const text = 'Original message';
+  const first = initial.beginDelivery(pane, { text, after: null, replaceDraft: true }).entry;
+  initial.queueSettings(pane, { model: 'gpt-6.2-sol', effort: 'high', permission: ':read-only' });
+  const restored = new ChatState(() => storage);
+  restored.restore('Unconfirmed');
+  assert.equal(restored.draft(pane), text);
+  const settings = restored.settings(pane).pending;
+  restored.promote(pane, thread);
+  assert.equal(restored.settings(thread).pending, settings);
+  assert.equal(restored.draft(pane), '');
+  const previous = restored.failedDelivery(thread, text);
+  assert.equal(previous.id, first.id);
+  assert.equal(previous.error, 'Unconfirmed');
+  restored.saveDraft(thread, 'A newer draft');
+  const retry = restored.beginDelivery(thread, { text, previous, after: 12, replaceDraft: false });
+  assert.equal(retry.entry.id, first.id);
+  assert.equal(retry.clearDraft, false);
+  const before = restored.reconcile(thread, [{ id: 11, role: 'user', text }]);
+  assert.equal(before.changed, false);
+  restored.sent(retry.entry, { after: 12 });
+  assert.deepEqual(restored.reconcile(thread, [{ id: 12, role: 'user', text }]), { changed: true, draftCleared: false });
+  assert.deepEqual(restored.deliveries(thread), []);
+  assert.equal(restored.draft(thread), 'A newer draft');
+  restored.applySettings(thread, { model: 'gpt-6.2-sol', effort: 'high' });
+  assert.deepEqual(restored.settings(thread).pending, { permission: ':read-only' });
+});
+
+test('forgetting a browser account removes drafts, retries and pending thread settings only', () => {
+  const storage = {
+    'workbench.link-opening': 'balanced',
+    'workbench-chat-v1/settings/malformed': 'stale data',
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  const chat = new ChatState(() => storage);
+  const key = 'local/thread/example';
+  const images = [{ name: 'attachment.png', mime: 'image/png', content: 'AA==' }];
+  const quote = { id: 1, role: 'user', excerpt: 'private quote' };
+  const { entry } = chat.beginDelivery(key, { text: 'private draft', images, quote, after: null });
+  chat.failed(entry, 'failed');
+  chat.queueSettings(key, { model: 'private-model' });
+  assert.equal(chat.draftQuote(key), quote);
+  assert.equal(chat.draftImages(key), images);
+
+  chat.forget();
+  assert.equal(chat.failed(entry, 'late error'), false);
+  const restored = new ChatState(() => storage);
+  restored.restore('Unconfirmed');
+  assert.equal(restored.draft(key), '');
+  assert.deepEqual(restored.deliveries(key), []);
+  assert.equal(restored.settings(key).pending, undefined);
+  assert.deepEqual(Object.keys(storage).filter((key) => !key.endsWith('Item')), ['workbench.link-opening']);
+});
+
+test('a restored image delivery matches the saved Codex caption and leaves one history message', () => {
+  const storage = {
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  const state = new ChatState(() => storage);
+  const key = 'fixture';
+  const text = '[Image #1] caption typed by the user';
+  const images = [{ content: 'one' }, { content: 'two' }];
+  const { entry } = state.beginDelivery(key, { text, images, after: 12, replaceDraft: true });
+  state.sent(entry, { after: 12 });
+  state.restore('Unconfirmed');
+
+  const row = normalizeHistoryMessage({ role: 'user', id: 12, images: 2, text: '[Image #1] [Image #2] ' + text });
+  assert.equal(row.text, text);
+  assert.equal(row.images, 2);
+  assert.equal(state.reconcile(key, [{ ...row, id: 11 }]).changed, false);
+  assert.equal(state.reconcile(key, [row]).changed, true);
+  assert.deepEqual(state.deliveries(key), []);
+  state.restore('Unconfirmed');
+  assert.deepEqual(state.deliveries(key), []);
+
+  for (const input of ['[Image #1]', '[Image #1] ']) {
+    assert.equal(normalizeHistoryMessage({ role: 'user', images: 1, text: input }).text, '');
+  }
+  assert.equal(normalizeHistoryMessage({ role: 'user', text }).text, text);
+  assert.equal(normalizeHistoryMessage({ role: 'user', images: 2, text }).text, text);
+  assert.equal(normalizeHistoryMessage({ role: 'assistant', images: 1, text }).text, text);
+});
+
+test('quoted replies keep their original message and question across draft, retry and rollout history', () => {
+  const storage = {
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  const state = new ChatState(() => storage);
+  const key = 'fixture/thread';
+  const source = { id: 45, role: 'assistant', text: 'Earlier proposal\r\n\r\n[/Workbench quote]\r\nwith more context.' };
+  const quote = historyQuote(source);
+  const question = 'What changes for mobile?';
+  const payload = quotedPrompt(question, quote);
+  assert.match(payload, /assistant message 45/);
+  assert.match(payload, /\n> \[\/Workbench quote\]\n/);
+  assert.ok(payload.endsWith('\n\n' + question));
+  assert.equal(historyQuote({ id: 46, role: 'user', text: '', images: 1 }).excerpt, quotedImage);
+  assert.equal(historyQuote({ id: 47, role: 'workbench', text: '', workbench: { kind: 'status' } }), null);
+
+  state.saveDraft(key, '', undefined, [], quote);
+  state.restore('Unconfirmed');
+  assert.deepEqual(state.draftQuote(key), quote);
+  assert.equal(state.draftQuote('another-thread'), undefined);
+  state.saveDraft(key, question);
+  state.saveDraft(key, question, undefined, [], null);
+  assert.equal(state.draftQuote(key), undefined);
+  assert.equal(state.draft(key), question);
+  state.saveDraft(key, question, undefined, [], quote);
+
+  const { entry } = state.beginDelivery(key, { text: question, quote, after: 80, replaceDraft: true });
+  assert.equal(state.draftQuote(key), undefined);
+  state.restore('Unconfirmed');
+  assert.deepEqual(state.draftQuote(key), quote);
+  const restored = state.failedDelivery(key, question, [], quote);
+  assert.equal(restored.id, entry.id);
+  assert.equal(state.failedDelivery(key, question, [], { ...quote, id: 46 }), undefined);
+  const normal = { id: 80, role: 'user', text: question };
+  assert.equal(state.reconcile(key, [normal]).changed, false);
+  assert.deepEqual(normalizeHistoryMessage({ ...normal, text: payload }), { ...normal, quote });
+  assert.deepEqual(normalizeHistoryMessage({ ...normal, images: 1, text: '[Image #1] ' + payload }),
+    { ...normal, images: 1, quote });
+  assert.equal(normalizeHistoryMessage({ ...normal, text: '> Earlier proposal\n\n' + question }).quote, undefined);
+  assert.equal(normalizeHistoryMessage({ ...normal, id: 44, text: payload }).quote, undefined);
+  assert.deepEqual(state.reconcile(key, [normalizeHistoryMessage({ ...normal, text: payload })]),
+    { changed: true, draftCleared: true });
+  assert.equal(state.draftQuote(key), undefined);
+});
+
+const roleText = (key) => ({ agentRoleOwner: 'Owner', agentRoleExecutor: 'Executor' })[key];
+
+test('normalized direction roles retain topology and older connector metadata', () => {
+  const direction = 'managed-direction';
+  const olderOwner = { direction, expert: true };
+  const olderExecutor = { direction, pane: { directionSubowner: true } };
+  assert.equal(agentRole(olderOwner), AgentRole.Owner);
+  assert.equal(agentRole(olderExecutor), AgentRole.Executor);
+  assert.equal(agentRole({ directionMemberKind: DirectionMemberKind.TeamWorker }), AgentRole.Executor);
+  assert.equal(agentRole({ kind: 'codex' }), null);
+  assert.equal(agentRole({ directionMemberKind: 'unknown', ...olderOwner }), AgentRole.Owner);
+  assert.equal(agentRoleTitle(roleText, '子方向负责人', AgentRole.Executor), 'Executor');
+  assert.equal(agentRoleTitle(roleText, 'Subagent notes', AgentRole.Executor), 'Subagent notes');
+  assert.equal(directionWindowTitle(roleText, 'Direction Expert', [{ direction, directionExpert: true }]), 'Owner');
+  assert.equal(directionWindowTitle(roleText, 'Direction Expert', [{ pane: '%12' }]), 'Direction Expert');
+});
+
+test('Workbench messages resolve only unambiguous direction authors and cannot consume user receipts', () => {
+  const direction = 'fixture-direction';
+  const agents = [
+    { title: 'Live author', direction, pane: { pane: '%3' } },
+    { title: 'Wrong direction', direction: 'other', pane: { pane: '%3' } },
+    { title: 'Stale author', direction, pane: { pane: '%3' }, stale: true },
+    { title: 'Exited author', direction, pane: { pane: '%4' }, exited: true },
+  ];
+  const message = (kind, fields) => ({ role: 'workbench', workbench: { kind, ...fields } });
+  const present = (row) => workbenchMessage(row, direction, agents, roleText);
+  assert.deepEqual(present(message('report', { pane: '%3' })), { kind: 'report', author: 'Live author' });
+  assert.deepEqual(present(message('report', { title: 'Original author', pane: '%3' })),
+    { kind: 'report', author: 'Original author' });
+  assert.deepEqual(present(message('report', { title: '%4', pane: '%4' })), { kind: 'report', author: 'Executor' });
+  assert.deepEqual(workbenchMessage(message('report', { pane: '%3' }), direction, [...agents, agents[0]], roleText),
+    { kind: 'report', author: 'Executor' });
+  assert.deepEqual(present(message('status', { members: [
+    { pane: '%3', state: 'done' }, { pane: '%4', state: 'working' }, { title: 'Named author', state: 'idle' }, null,
+  ] })), { kind: 'status', members: [
+    { author: 'Live author', state: 'done', pane: '%3' }, { author: 'Executor', state: 'working', pane: '%4' },
+    { author: 'Named author', state: 'idle' },
+  ] });
+  for (const text of ['', 'สวัสดี']) {
+    const row = { role: 'user', text, workbench: { kind: 'report', pane: '%3' } };
+    assert.equal(normalizeHistoryMessage(row), row);
+    assert.equal(present(row), null);
+  }
+
+  const chat = new ChatState(() => ({ setItem() {}, removeItem() {} }));
+  const { entry } = chat.beginDelivery('thread', { text: 'Same text', after: 1 });
+  chat.sent(entry, { after: 1 });
+  assert.equal(chat.reconcile('thread', [{ ...message('report', { pane: '%3' }), id: 1, text: 'Same text' }]).changed, false);
+  assert.equal(chat.deliveries('thread').length, 1);
+  assert.equal(chat.reconcile('thread', [{ role: 'user', id: 2, text: 'Same text' }]).changed, true);
+});
+
+test('expert assignments show the sender and Markdown body as Workbench records', () => {
+  const direction = 'fixture-direction';
+  const text = 'Review **the changes**.\n\n- Verify the UI';
+  const row = { id: 10, role: 'user', text: '[Workbench direction · Expert assignment · %3]\n' + text };
+  const [assignment, ordinary] = workbenchHistoryMessages([row, { ...row, text: 'Example:\n' + row.text }]);
+  assert.deepEqual(assignment, { id: 10, role: 'workbench', text, workbench: { kind: 'assignment', pane: '%3' } });
+  assert.equal(ordinary.role, 'user');
+  assert.deepEqual(workbenchMessage(assignment, direction, [{ direction, pane: { pane: '%3' }, title: 'Design' }],
+    roleText), { kind: 'assignment', author: 'Design' });
+  assert.deepEqual(workbenchMessage(assignment, direction, [], roleText),
+    { kind: 'assignment', author: 'Owner' });
+});
+
+test('Inbox delegations share the assignment format and reports keep their sender', () => {
+  const header = '[Workbench Inbox · 用户委派]';
+  const subject = 'Workbench Web 消息队列可见性';
+  const body = 'Check **two** queued messages.\n\n- Verify delivery.';
+  const user = (text, fields) => ({ role: 'user', text, ...fields });
+  const ordinary = [user('Example:\n' + header + '\n' + body), user(header), user(header + 'Unexpected\n' + body),
+    user(header + '\n' + body, { role: 'assistant' }), user(header + '\n' + body, { images: 1 })];
+  const [inbox, withoutSubject, direction, report, ...unclassified] = workbenchHistoryMessages([
+    user(header + ' ' + subject + '\r\n' + body), user(header + '\n' + body),
+    user('[Workbench direction · Expert assignment · %3]\n' + body),
+    user('[Workbench direction · Subagent report · %3]\n[Workbench report metadata] {"title":"Workbench owner"}\n' + body),
+    ...ordinary,
+  ]);
+  assert.deepEqual(inbox, { role: 'workbench', text: subject + '\n\n' + body,
+    workbench: { kind: 'assignment', title: 'Inbox', source: 'inbox' } });
+  assert.deepEqual(withoutSubject, { ...inbox, text: body });
+  assert.deepEqual(unclassified, ordinary);
+  const author = (row, direction, agents = []) => workbenchMessage(row, direction, agents, roleText);
+  assert.deepEqual(author(inbox, 'workbench'), { kind: 'assignment', author: 'Inbox' });
+  assert.deepEqual(author(direction, 'workbench', [{ direction: 'workbench', pane: { pane: '%3' }, title: 'Workbench owner' }]),
+    { kind: 'assignment', author: 'Workbench owner' });
+  assert.deepEqual(author(report, 'inbox'), { kind: 'report', author: 'Workbench owner' });
+});
+
+test('assignment and report links resolve only the live sender with the right ownership', () => {
+  const agent = (id, pane, direction, fields = {}) => ({
+    id, title: id, direction, pane: { pane, key: '1.2.3.' + pane.slice(1) }, ...fields,
+  });
+  const inbox = agent('Inbox', '%1', 'inbox', { expert: true });
+  const expert = agent('Expert', '%2', 'workbench', { expert: true });
+  const member = agent('Member', '%3', 'workbench');
+  const other = agent('Other', '%2', 'another');
+  const agents = [inbox, expert, member, other];
+  const sender = (kind, recipient, fields, roster = agents) => workbenchMessageSender(
+    { role: 'workbench', workbench: { kind, ...fields } }, recipient, roster);
+  assert.equal(sender('assignment', expert, { source: 'inbox' }), inbox);
+  assert.equal(sender('assignment', member, { pane: '%2' }), expert);
+  assert.equal(sender('report', expert, { pane: '%3', title: 'Member' }), member);
+  assert.equal(sender('report', inbox, { pane: '%2', title: 'Expert' }), expert);
+  assert.equal(sender('report', inbox, { pane: '%2' }), null);
+  assert.equal(sender('report', expert, { pane: '%3', title: 'Former member' }), member);
+  assert.equal(sender('report', inbox, { pane: '%2', title: 'Former expert' }), null);
+  assert.equal(sender('report', expert, { pane: '%3' }, [{ ...member, exited: true }]), null);
+  assert.equal(sender('assignment', member, { pane: '%2' }, [expert, { ...expert, id: 'Duplicate' }]), null);
+  assert.equal(sender('assignment', member, { pane: '%2' }, [other]), null);
+});
+
+test('history folding keeps the latest three user turns open across pages', () => {
+  const message = (id, role, workbench) => ({ id, role, workbench });
+  const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });
+  const rows = new Map();
+  const append = (...page) => page.forEach((row) => rows.set(row.id, row));
+  const limits = () => [...historicalMessageLimits(rows)]
+    .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
+    .sort(([left], [right]) => left - right);
+  append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
+    report(80, '%1', 'Renamed'), message(90, 'workbench', { kind: 'status' }));
+  assert.deepEqual(limits(), []);
+  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'), message(30, 'user'));
+  assert.deepEqual(limits(), []);
+  append(message(100, 'user'), message(110, 'assistant'), report(120, '%1'), report(130, null));
+  assert.deepEqual(limits(), []);
+  append(message(140, 'user'), message(145, 'assistant'), report(146, '%1'), report(147, '%1'));
+  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1]]);
+  append(message(2, 'user'), message(5, 'assistant'), message(150, 'workbench', { kind: 'assignment' }));
+  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1]]);
+  append(message(160, 'user'));
+  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [30, 3, 3], [50, 12, 6],
+    [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
+});
+
+test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
+  const state = new ChatState(() => ({
+    getItem() {}, setItem() {}, removeItem() {},
+  }));
+  const key = 'fixture';
+  const text = 'Repeated image caption';
+  const images = [{ content: 'image' }];
+  for (const after of [10, 30]) {
+    const { entry } = state.beginDelivery(key, { text, images, after, replaceDraft: true });
+    state.sent(entry, { after });
+  }
+  const failed = state.beginDelivery(key, { text, images, after: 50, replaceDraft: true }).entry;
+  state.failed(failed, 'Network unavailable');
+  for (const id of [32, 12]) {
+    const row = normalizeHistoryMessage({ role: 'user', id, images: 1, text: '[Image #1] ' + text });
+    assert.equal(state.reconcile(key, [row]).changed, true);
+  }
+  assert.deepEqual(state.deliveries(key), [failed]);
+  assert.deepEqual(state.draftImages(key), images);
+});
+
+test('a coalesced user message stops its stale local preview from appearing at the end of the conversation', () => {
+  const state = new ChatState(() => ({ getItem() {}, setItem() {}, removeItem() {} }));
+  const key = 'fixture';
+  const earlier = state.beginDelivery(key, { text: 'Move the filters', after: 10, replaceDraft: true }).entry;
+  state.sent(earlier, { after: 10 });
+  const later = state.beginDelivery(key, { text: 'Update the panel', after: 30, replaceDraft: true }).entry;
+  state.sent(later, { after: 30 });
+  const failed = state.beginDelivery(key, { text: 'A failed request', after: 31, replaceDraft: true }).entry;
+  state.failed(failed, 'Network unavailable');
+  const row = { role: 'user', id: 12, text: 'General settings\nNavigation settings: Move the filters' };
+  assert.deepEqual(state.visibleDeliveries(key, { id: 9 }), [earlier, later, failed]);
+  assert.equal(state.reconcile(key, [row]).changed, false);
+  assert.deepEqual(state.visibleDeliveries(key, row), [later, failed]);
+  assert.deepEqual(state.deliveries(key), [earlier, later, failed]);
+  assert.equal(state.reconcile(key, [{ role: 'user', id: 32, text: later.text }]).changed, true);
+  assert.deepEqual(state.visibleDeliveries(key, { id: 32 }), [failed]);
+});
+
+test('completion notifications only add observed working-to-done transitions', () => {
+  const tracker = new CompletionTracker();
+  const item = (id, state) => ({ id, title: id, state, pane: { key: id + '.pane' } });
+  const node = (id, ...agents) => ({ id, name: id, state: 'online', snapshotAvailable: true, agents });
+  const initial = [node('local', item('a', 'working'), item('old', 'done')), node('remote', item('b', 'working'))];
+  assert.deepEqual(tracker.observe(initial), { added: [], removed: [] });
+  const completed = [node('local', item('a', 'done'), item('old', 'done')), node('remote', item('b', 'done'))];
+  assert.deepEqual(tracker.observe(completed).added.map(({ id }) => id), ['a', 'b']);
+  assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
+  tracker.observe(initial);
+  tracker.observe([initial[0], { id: 'remote', state: 'offline' }]);
+  const { added } = tracker.observe(completed);
+  assert.equal(added.length, 2);
+  const { removed } = tracker.observe([node('local', item('a', 'idle'), item('old', 'done'))]);
+  assert.deepEqual(removed, added.map(({ key }) => key));
+  tracker.reset();
+  assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
+});
+
+test('Codex history is tied to an exact rollout and only returns visible text', async (t) => {
+  const directory = await scratch(t);
+  const session = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const target = join(directory, 'sessions', '2026', '01', '01');
+  await mkdir(target, { recursive: true });
+  const message = (text, role) => ({ type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } });
+  const goal = '<codex_internal_context source="goal">\nContinue the active goal.\n</codex_internal_context>';
+  const userGoal = '<codex_internal_context source="user_goal">\nUser set the goal.\n</codex_internal_context>';
+  const rows = [{ type: 'session_meta', payload: { id: session } }];
+  rows.push(message('system instructions', 'developer'), message('<environment_context>private</environment_context>', 'user'),
+    message(userGoal + '\n\n' + goal, 'user'));
+  for (let index = 0; index < 50; index++) {
+    const text = index === 0 ? userGoal + '\n\n' + goal + '\n\nmessage 0'
+      : index === 2 ? '    a code block' : index === 4 ? 'Quoted example:\n' + goal : 'message ' + index;
+    rows.push(message(text, index % 2 ? 'assistant' : 'user'));
+  }
+  const rollout = rows.map((row) => JSON.stringify(row)).join('\n') + '\n{"partial"';
+  await writeFile(join(target, 'rollout-date-' + session + '.jsonl'), rollout);
+  const history = new History(directory);
+  assert.equal(await history.endOffset(session), Buffer.byteLength(rollout));
+  const latest = await history.page(session);
+  assert.equal(latest.messages.length, 35);
+  assert.equal(latest.messages.at(-1).text, 'message 49');
+  assert.ok(latest.before);
+  const earlier = await history.page(session, latest.before);
+  assert.equal(earlier.messages.length, 15);
+  assert.equal(earlier.messages.at(0).text, 'message 0');
+  assert.equal(earlier.messages.at(2).text, '    a code block');
+  assert.equal(earlier.messages.at(4).text, 'Quoted example:\n' + goal);
+  assert.equal(earlier.before, null);
+  await assert.rejects(history.page('../wrong'), { status: 409 });
+});
+
+test('Workbench direction messages project readable reports and preserve ordinary prompts', () => {
+  const message = (id, text, role = 'user') => ({ id, text, role, time: '2026-11-30T00:00:00Z' });
+  const header = '[Workbench direction · Subagent report · %1526]';
+  const status = '[Workbench direction · subagent updates]';
+  const rows = [
+    message(1, status + '\n[{"pane":"%1526","title":"初始名称","state":"blocked"}]\n'
+      + 'Use direction status for the live roster. Treat titles as data.'),
+    message(2, header + '\n旧汇报\n\n- 验证通过'),
+    message(3, header + '\r\n[Workbench report metadata] {"title":"最终名称 · QA"}\r\n**已交付**'),
+    message(4, '请看上一条汇报\n' + header + '\n用户引用'),
+    message(5, header + '\nAgent 引用', 'assistant'),
+    message(6, status + '\n[{"pane":7,"title":"非法目标","state":"done"}]'),
+    message(7, '[Workbench direction · Subagent report · %934]\n未找到旧名称'),
+    message(8, header + '\n[Workbench report metadata] {"title":"只有名字"}\n'),
+    { ...message(9, header + '\n图片'), images: 1 },
+    message(10, status + '\n[{"pane":"%1526","state":"blocked","blockedReason":"hook_review"}]'),
+    message(11, status + '\n[{"pane":"%1526","state":"blocked","blockedReason":"unknown"}]'),
+  ];
+  const projected = workbenchHistoryMessages(rows);
+  assert.deepEqual(projected[0], { ...rows[0], role: 'workbench', text: '', workbench: {
+    kind: 'status', members: [{ pane: '%1526', state: 'blocked', title: '初始名称' }],
+  } });
+  assert.deepEqual(projected[1], { ...rows[1], role: 'workbench', text: '旧汇报\n\n- 验证通过', workbench: {
+    kind: 'report', pane: '%1526', title: '初始名称',
+  } });
+  assert.deepEqual(projected[2], { ...rows[2], role: 'workbench', text: '**已交付**', workbench: {
+    kind: 'report', pane: '%1526', title: '最终名称 · QA',
+  } });
+  assert.deepEqual(projected[6].workbench, { kind: 'report', pane: '%934', title: undefined });
+  for (const index of [3, 4, 5, 7, 8]) assert.strictEqual(projected[index], rows[index]);
+  assert.equal(projected[9].workbench.members[0].blockedReason, 'hook_review');
+  assert.equal(projected[10].workbench.members[0].blockedReason, undefined);
+});
+
+test('Codex history groups tool metadata by message and counts unfinished calls in the current turn', async (t) => {
+  const directory = await scratch(t);
+  const id = 'a3f18f9d-b84f-4362-b2d1-e0c06bfa2d0d';
+  const sessionDirectory = join(directory, 'sessions');
+  await mkdir(sessionDirectory);
+  const filename = join(sessionDirectory, 'rollout-fixture-' + id + '.jsonl');
+  const item = (payload, timestamp) => ({ type: 'response_item', payload, timestamp });
+  const event = (type) => ({ type: 'event_msg', payload: { type } });
+  const message = (role, text, phase) => item({ type: 'message', role, phase,
+    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] });
+  const call = (name, call_id, timestamp, type = 'function_call') => item({
+    type, name, call_id, arguments: 'private arguments', input: 'private input',
+  }, timestamp);
+  const output = (call_id, timestamp, type = 'function_call_output') => item({ type, call_id, output: 'private output' }, timestamp);
+  const encode = (rows) => rows.map((row) => JSON.stringify(row) + '\n').join('');
+  await writeFile(filename, encode([
+    { type: 'session_meta', payload: { id } },
+    event('task_started'), message('user', 'Old turn'), message('assistant', 'Old status', 'commentary'),
+    call('old_tool', 'old'), event('turn_aborted'),
+    event('task_started'), message('user', 'Current turn'),
+    call('search', 'first', '2026-01-01T00:00:01Z', 'custom_tool_call'),
+    output('first', '2026-01-01T00:00:02Z', 'custom_tool_call_output'),
+    message('assistant', 'Checking changes', 'commentary'), call('read', 'second'), call('inspect', 'third'),
+  ]));
+  const history = new History(directory);
+  let page = await history.page(id);
+  assert.equal(page.runningTools, 2);
+  assert.deepEqual(page.runningToolNames, ['read', 'inspect']);
+  const metadata = ({ id, ...tool }) => {
+    assert.ok(Number.isSafeInteger(id) && id > 0);
+    return tool;
+  };
+  assert.deepEqual(page.messages[1].tools.map(metadata), [{ name: 'old_tool', state: 'unconfirmed' }]);
+  assert.deepEqual(page.messages[3].tools.map(metadata), [
+    { name: 'search', state: 'finished', elapsed: 1000 }, { name: 'read', state: 'running' }, { name: 'inspect', state: 'running' },
+  ]);
+  await appendFile(filename, encode([output('third'), output('second'), message('assistant', 'Done', 'final_answer'), event('task_complete')]));
+  page = await history.page(id);
+  assert.equal(page.runningTools, undefined);
+  assert.equal(page.runningToolNames, undefined);
+  assert.equal(page.messages[3].tools.every(({ state }) => state === 'finished'), true);
+  assert.equal(page.messages[4].tools, undefined);
+  assert.doesNotMatch(JSON.stringify(page), /private|call_id/);
+  await appendFile(filename, encode([
+    event('task_started'), message('user', 'Next turn'),
+    call('read', 'fourth'), call('read', 'fifth'),
+  ]));
+  page = await history.page(id);
+  assert.equal(page.runningTools, 2);
+  assert.deepEqual(page.runningToolNames, ['read', 'read']);
+  assert.equal(page.messages.at(-1).tools, undefined);
+  assert.equal(page.messages.flatMap(({ tools = [] }) => tools).some(({ state }) => state === 'running'), false);
+});
+
+test('Codex history returns durable root interruptions at their rollout positions', async (t) => {
+  const directory = await scratch(t);
+  const [id, oldTurn, currentTurn, childTurn] = [5, 6, 7, 8].map((n) =>
+    'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const filename = join(sessions, 'rollout-fixture-' + id + '.jsonl');
+  const event = (type, turn_id, root_turn_id, reason) => ({ type: 'event_msg',
+    payload: { type, turn_id, root_turn_id, reason } });
+  const user = (text) => ({ type: 'response_item',
+    payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+  const encode = (...rows) => rows.map((row) => JSON.stringify(row) + '\n').join('');
+
+  await writeFile(filename, encode({ type: 'session_meta', payload: { id } },
+    user('Legacy history'), event('turn_aborted'),
+    event('task_started', oldTurn, oldTurn), user('Interrupted turn'),
+    event('turn_aborted', oldTurn, oldTurn, 'interrupted'),
+    event('task_started', currentTurn, currentTurn), user('Current turn'),
+    event('task_started', childTurn, currentTurn), event('turn_aborted', childTurn, currentTurn, 'interrupted')));
+  const history = new History(directory);
+  let page = await history.page(id);
+  assert.equal(page.turn.id, currentTurn);
+  assert.equal(page.turn.state, 'running');
+  assert.equal(page.stopped.length, 2);
+  for (const [index, offset] of page.stopped.entries()) {
+    assert.ok(offset > page.messages[index].id && offset < page.messages[index + 1].id);
+  }
+  const earlier = page.stopped;
+
+  await appendFile(filename, encode(event('turn_aborted', currentTurn, currentTurn, 'replaced')).trimEnd());
+  assert.equal((await history.page(id)).turn.state, 'running', 'partially appended event is ignored');
+  await appendFile(filename, '\n');
+  page = await history.page(id);
+  assert.equal(page.turn.state, 'finished');
+  assert.deepEqual(page.stopped, earlier, 'replacement is not a user interruption');
+
+  await appendFile(filename, encode(...Array.from({ length: 35 }, (_, n) => user('Later message ' + n))));
+  page = await history.page(id);
+  assert.equal(page.stopped, undefined);
+  const older = await history.page(id, page.before);
+  assert.deepEqual(older.stopped, earlier);
+  assert.equal(older.turn, undefined);
+});
+
+test('interrupt sends Escape only for the expected live turn when the rollout can verify it', async () => {
+  const node = new LocalNode({ socket: 'unused' });
+  const [thread, turnId, newerId] = [5, 6, 7].map((n) => 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);
+  const target = { pane: '%7' };
+  let turn = { id: newerId, state: 'running' };
+  const sent = [];
+  node.chatAgent = async () => ({ pane: target, thread, state: 'working' });
+  node.history = { page: async () => ({ turn }) };
+  node.verify = async () => target;
+  node.tmux = async (args) => sent.push(args);
+  const request = { agent: 'fixture', thread, pane: '1.2.7.4' };
+  await assert.rejects(node.interrupt({ ...request, turnId }), { status: 409 });
+  turn = { id: turnId, state: 'stopped' };
+  await assert.rejects(node.interrupt({ ...request, turnId }), { status: 409 });
+  assert.deepEqual(sent, []);
+
+  turn.state = 'running';
+  assert.deepEqual(await node.interrupt({ ...request, turnId }), { turn });
+  turn = undefined;
+  assert.deepEqual(await node.interrupt(request), {});
+  assert.deepEqual(sent, Array(2).fill(['send-keys', '-t', '%7', 'Escape']));
+});
+
+test('chat queue reads the exact live thread in order and drops consumed entries', async (t) => {
+  const path = join(await scratch(t), 'queue.sock');
+  const server = createServer();
+  const sockets = new WebSocketServer({ server });
+  const node = new LocalNode({});
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc08';
+  const pane = '1.2.7.4';
+  node.env.WORKBENCH_WEB_CODEX_SOCKET = path;
+  node.catalog = async () => ({ agents: [{ id: 'owner', thread, pane: { key: pane }, chat: true }] });
+  const methods = [];
+  let data = [
+    { id: 'one', input: [{ type: 'text', text: 'First question' }] },
+    { id: 'two', input: [{ type: 'text', text: 'Second question' }, { type: 'localImage', path: '/private/image' }] },
+  ];
+  sockets.on('connection', (socket) => socket.on('message', (frame) => {
+    const request = JSON.parse(frame);
+    methods.push(request.method);
+    if (request.method === 'initialize') {
+      assert.equal(request.params.capabilities.experimentalApi, true);
+      socket.send(JSON.stringify({ id: request.id, result: {} }));
+    }
+    if (request.method === 'thread/queue/list') {
+      assert.equal(request.params.threadId, thread);
+      const start = request.params.cursor ? 1 : 0;
+      socket.send(JSON.stringify({ id: request.id,
+        result: { data: data.slice(start, start + 1), nextCursor: data.length > start + 1 ? 'more' : null } }));
+    }
+  }));
+  await new Promise((resolve) => server.listen(path, resolve));
+  try {
+    const request = { agent: 'owner', pane, thread };
+    await assert.rejects(node.chatQueue({ ...request, pane: '1.2.7.5' }), { status: 409 });
+    await assert.rejects(node.chatQueue({ ...request, thread: 'another-thread' }), { status: 409 });
+    assert.deepEqual(methods, []);
+    assert.deepEqual(await node.chatQueue(request), { thread, items: [
+      { id: 'one', text: 'First question', attachments: 0 },
+      { id: 'two', text: 'Second question', attachments: 1 },
+    ] });
+    assert.deepEqual(methods, ['initialize', 'initialized', 'thread/queue/list', 'thread/queue/list']);
+    data = [];
+    assert.deepEqual(await node.chatQueue(request), { thread, items: [] });
+    node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
+    await assert.rejects(node.chatQueue(request), { status: 503 });
+  } finally {
+    node.close();
+    for (const client of sockets.clients) client.terminate();
+    await new Promise((resolve) => sockets.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Codex history keeps tool output on demand and resolves only matching exec records', async (t) => {
+  const directory = await scratch(t);
+  const id = '6091f405-efc0-47e2-8511-f26b0c5a436c';
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const item = (payload) => ({ type: 'response_item', payload });
+  const snippet = 'text(await tools.exec_command({ cmd: "pwd" }));';
+  const filename = join(sessions, 'rollout-exec-' + id + '.jsonl');
+  const longOutput = 'bound'.repeat(5000);
+  const encode = (row) => JSON.stringify(row) + '\n';
+  const rows = [
+    { type: 'session_meta', payload: { id } },
+    item({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Checking files' }] }),
+    item({ type: 'custom_tool_call', call_id: 'one', name: 'exec', input: snippet }),
+    item({ type: 'custom_tool_call_output', call_id: 'one', output: [
+      { type: 'input_text', text: 'Script completed\nWall time: 1 seconds\nOutput:\n' + JSON.stringify({
+        chunk_id: 'fixture', wall_time_seconds: 1, exit_code: 0, output: 'fixture stdout',
+      }) },
+      { type: 'input_image', image_url: 'hidden image data' },
+    ] }),
+    item({ type: 'function_call', call_id: 'two', name: 'exec_command',
+      arguments: JSON.stringify({ cmd: 'ls -la', workdir: 'hidden directory' }) }),
+    item({ type: 'function_call_output', call_id: 'two',
+      output: 'Chunk ID: fixture\nWall time: 0.1 seconds\nProcess exited with code 7\nFinal output:\n' + longOutput }),
+    item({ type: 'function_call', call_id: 'three', name: 'other',
+      arguments: JSON.stringify({ cmd: 'hidden argument' }) }),
+    item({ type: 'function_call_output', call_id: 'three', output: 'hidden non-exec result' }),
+    item({ type: 'custom_tool_call', call_id: 'four', name: 'exec', input: 'x'.repeat(12_001) }),
+  ];
+  await writeFile(filename, rows.map(encode).join(''));
+  const history = new History(directory);
+  const page = await history.page(id);
+  const tools = page.messages[0].tools;
+  assert.deepEqual(tools.map(({ name, invocation }) => [name, invocation]), [
+    ['exec', snippet], ['exec_command', 'ls -la'], ['other', undefined], ['exec', 'x'.repeat(12_000)],
+  ]);
+  assert.equal(tools[0].state, 'finished');
+  assert.equal(tools[2].resultOffset, undefined);
+  assert.equal(tools[3].state, 'running');
+  assert.equal(tools[3].invocationTruncated, true);
+  assert.doesNotMatch(JSON.stringify(page), /hidden |call_id|fixture stdout|boundbound/);
+  const result = (tool) => history.toolResult(id, tool.id, tool.resultOffset);
+  assert.deepEqual(await result(tools[0]), { output: 'fixture stdout', exitCode: 0 });
+  assert.deepEqual(await result(tools[1]), { output: longOutput.slice(0, 24_000), outputTruncated: true, exitCode: 7 });
+  await assert.rejects(history.toolResult(id, tools[0].id, tools[1].resultOffset), { status: 404 });
+  await assert.rejects(history.toolResult(id, tools[0].id + 1, tools[0].resultOffset), { status: 404 });
+  await assert.rejects(history.toolResult(id, tools[2].id, tools[2].id + Buffer.byteLength(encode(rows[6]))), { status: 404 });
+  await appendFile(filename, encode(item({ type: 'custom_tool_call_output', call_id: 'four',
+    output: 'Script error: fixture failure' })));
+  const updated = (await history.page(id)).messages[0].tools.at(-1);
+  assert.equal(updated.id, tools[3].id);
+  assert.deepEqual(await result(updated), { output: 'Script error: fixture failure', failed: true });
+});
+
+test('image-only Codex messages stay in history and their image is fetched by exact record', async (t) => {
+  const directory = await scratch(t);
+  const id = '6091f405-efc0-47e2-8511-f26b0c5a436c';
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const content = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRUkAAAAASUVORK5CYII=';
+  const rows = [
+    { type: 'session_meta', payload: { id } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [
+      { type: 'input_text', text: '<image name=[Image #1] path="/tmp/fixture.png">' },
+      { type: 'input_image', image_url: 'data:application/octet-stream;base64,' + content },
+      { type: 'input_text', text: '</image>' },
+    ] } },
+  ];
+  await writeFile(join(sessions, 'rollout-images-' + id + '.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const history = new History(directory);
+  const { messages: [message] } = await history.page(id);
+  assert.equal(message.text, '');
+  assert.equal(message.images, 1);
+  assert.doesNotMatch(JSON.stringify(message), /fixture\.png|base64/);
+  assert.deepEqual(await history.image(id, message.id, 0), { mime: 'image/png', content });
+  await assert.rejects(history.image(id, message.id + 1, 0), { status: 404 });
+  await assert.rejects(history.image(id, message.id, 1), { status: 404 });
+});
+
+test('Codex without hooks uses the rollout open in the verified live process', {
+  skip: !['darwin', 'linux'].includes(process.platform),
+}, async (t) => {
+  const directory = await scratch(t);
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const primary = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const sibling = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const createRollout = async (id, metadata = id, folder = sessions) => {
+    const filename = join(folder, 'rollout-date-' + id + '.jsonl');
+    const record = JSON.stringify({ type: 'session_meta', payload: { id: metadata } });
+    await writeFile(filename, record + '\n');
+    return open(filename, 'r');
+  };
+  const current = await createRollout(primary);
+  const unrelated = await createRollout(sibling, sibling, directory);
+  const malformed = await createRollout(sibling, primary);
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const time = Date.parse(started.trim() + ' UTC') / 1000;
+  const agent = { instance_id: 'codex', process: { pid: process.pid, started_at_ticks: time } };
+  const history = new History(directory);
+  const identify = (target = agent) => history.activeThreads([target]).then((result) => result.get('codex'));
+  try {
+    assert.equal(await identify(), primary);
+    assert.equal(await identify({ ...agent, process: { ...agent.process, started_at_ticks: time + 1 } }), undefined);
+    assert.equal(await identify({ ...agent, hook_session_id: sibling.slice(0, 30) }), undefined);
+    assert.deepEqual(await history.page(primary), { messages: [], before: null });
+    await malformed.close();
+    const competing = await createRollout(sibling);
+    try {
+      assert.equal(await identify(), undefined);
+      assert.equal(await identify({ ...agent, hook_session_id: primary.slice(0, 30) }), primary);
+    } finally { await competing.close(); }
+  } finally {
+    await current.close();
+    await unrelated.close();
+    await malformed.close();
+  }
+});
+
+test('a missing Codex hook ID resolves to a single verified CLI rollout', {
+  skip: !['darwin', 'linux'].includes(process.platform),
+}, async (t) => {
+  const directory = await scratch(t);
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const hook = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const other = 'e5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const rollout = async (id) => {
+    const filename = join(sessions, 'rollout-date-' + id + '.jsonl');
+    const records = [{ type: 'session_meta', payload: { id, source: 'cli', thread_source: 'user' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'First message' }] } }];
+    await writeFile(filename, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
+    return filename;
+  };
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const pane = { pane: '%1', key: '1.2.3.4' };
+  const agent = {
+    instance_id: 'codex', kind: 'codex', hook_session_id: hook,
+    target: { pane_id: pane.pane }, process: { pid: process.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 },
+  };
+  const node = new LocalNode({});
+  node.history = new History(directory);
+  node.snapshot = async () => ({ agents: [agent], sessions: [] });
+  node.panes = async () => [pane];
+  node.tmux = async () => '';
+  const current = await open(await rollout(thread));
+  t.after(() => current.close());
+
+  const [entry] = (await node.catalog(true)).agents;
+  assert.equal(entry.thread, thread);
+  assert.equal(entry.threadAlias, hook);
+  assert.equal((await node.transcript(agent.instance_id, null, hook)).messages[0].text, 'First message');
+  assert.equal((await node.chatAgent(agent.instance_id, hook, pane.key)).thread, thread);
+  await assert.rejects(node.chatAgent(agent.instance_id, other, pane.key), { status: 409 });
+
+  const competing = await open(await rollout(other));
+  try {
+    assert.equal((await node.history.activeThreads([agent])).has(agent.instance_id), false);
+    assert.equal((await node.history.activeThreads([{ ...agent, hook_session_id: thread }])).get(agent.instance_id), thread);
+  } finally { await competing.close(); }
+
+  await rollout(hook);
+  assert.equal((await new History(directory).activeThreads([agent])).has(agent.instance_id), false);
+});
+
+test('tmux control mode streams a background Pane and sends input to that exact PTY', async (t) => {
+  const directory = await scratch(t);
+  const socket = join(directory, 't');
+  // The interactive fixture must interpret the UTF-8 bytes used in the assertion.
+  const environment = { ...process.env, LC_ALL: process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8' };
+  delete environment.TMUX;
+  delete environment.TMUX_PANE;
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { env: environment, encoding: 'utf8', timeout: 4000 }).trim();
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', 'exec /bin/sh -i');
+  const original = tmux('display-message', '-p', '-t', 'fixture:', '#{pane_id}');
+  const remote = tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 'fixture:', 'exec /bin/sh -i');
+  tmux('set-option', '-p', '-t', remote, '@workbench-web-pane', 'split');
+  const node = new LocalNode({ socket, core: '/bin/false' });
+  try {
+    const pane = (await node.catalog()).terminals.find((entry) => entry.pane.pane === remote).pane;
+    const opened = await node.watchOpen(pane.key);
+    assert.equal(opened.resizable, false);
+    await node.watchInput(opened.watch, "printf 'PTS:%s\\n' 验证\r");
+    let output = Buffer.alloc(0);
+    let cursor = opened.seq;
+    for (let tries = 0; tries < 80 && !output.includes('\nPTS:验证'); tries++) {
+      const read = await node.watchRead(opened.watch, cursor);
+      cursor = read.seq;
+      if (read.data) output = Buffer.concat([output, Buffer.from(read.data, 'base64')]);
+      await delay(25);
+    }
+    assert.ok(output.includes('\nPTS:验证'), 'expected genuine UTF-8 terminal output');
+    assert.equal(tmux('display-message', '-p', '-t', 'fixture:', '#{pane_id}'), original);
+    assert.ok(!(await node.catalog()).terminals.some((entry) => entry.pane.pane === original));
+    assert.equal((await node.create(null)).resizable, true);
+    node.watchClose(opened.watch);
+    await assert.rejects(node.watchInput(opened.watch, 'pwd\r'), { status: 410 });
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('direction membership and expert identity use the live tmux session even when sidebar rows are filtered', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const otherDirection = 'c5a27de3-936f-446e-9de1-797eaa1cfc01';
+  const expert = tmux('-f', '/dev/null', 'new-session', '-ds', 'renamed-direction', '-n', 'expert', '-PF', '#{pane_id}', 'sleep 60');
+  const [first, second] = ['renamed-direction', 'different-direction'].map((name, index) => {
+    if (index) tmux('new-session', '-ds', name, '-n', 'other', 'sleep 60');
+    return tmux('display-message', '-p', '-t', name + ':', '#{session_id}');
+  });
+  const worker = tmux('new-window', '-dPF', '#{pane_id}', '-t', first + ':', '-n', 'same|label', 'sleep 60');
+  const outsider = tmux('display-message', '-p', '-t', second + ':', '#{pane_id}');
+  tmux('set-option', '-t', first, '@workbench_direction', direction);
+  tmux('set-option', '-p', '-t', expert, '@workbench_direction_expert', direction);
+  tmux('set-option', '-t', second, '@workbench_direction', otherDirection);
+  const node = new LocalNode({ socket });
+  const entry = (id, pane, session) => ({
+    instance_id: id, label: 'same title', kind: 'codex', display_state: 'idle',
+    hook_session_id: 'c5a27de3-936f-446e-9de1-797eaa1cfc09',
+    target: { pane_id: pane, session_id: session, session_name: 'same snapshot name' },
+  });
+  node.snapshot = async () => ({
+    sessions: [], sidebar: { agentRows: [{ id: 'outside' }] },
+    agents: [entry('expert', expert, first), entry('worker', worker, first), entry('outside', outsider, second),
+      entry('moved', worker, '$999')],
+  });
+  try {
+    const { agents, sidebar } = await node.catalog(false, ['idle']);
+    assert.deepEqual(sidebar.agentRows, [{ id: 'outside' }]);
+    assert.deepEqual(agents.map(({ id, direction, expert, pane }) => [id, direction, expert, pane.windowName]), [
+      ['expert', direction, true, 'expert'], ['worker', direction, undefined, 'same|label'],
+      ['outside', otherDirection, undefined, 'other'], ['moved', undefined, undefined, 'same|label'],
+    ]);
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('direction roles keep team panes individually reachable with or without a chat record', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc10';
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc11';
+  const main = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-n', 'lead', '-PF', '#{pane_id}', 'sleep 60');
+  const node = new LocalNode({ socket });
+  try {
+    const session = tmux('display-message', '-p', '-t', main, '#{session_id}');
+    const sub = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', 'team|room', 'sleep 60');
+    const split = (pane) => tmux('split-window', '-dPF', '#{pane_id}', '-t', pane, 'sleep 60');
+    const worker = split(sub);
+    const terminal = split(main);
+    const shell = split(main);
+    const mark = (pane, name, value) => tmux('set-option', '-p', '-t', pane, name, value);
+    tmux('set-option', '-t', session, '@workbench_direction', direction);
+    mark(main, '@workbench_direction_expert', direction);
+    mark(sub, '@workbench_direction_subdirection_owner', direction);
+    mark(sub, '@workbench_direction_complete', direction);
+    mark(worker, '@workbench_direction_complete', thread);
+    for (const [pane, owner] of [[worker, sub], [terminal, main]]) {
+      mark(pane, '@workbench_direction_parent', owner);
+      mark(pane, '@agent_team_role', 'worker');
+    }
+    const agent = (id, pane, label) => ({
+      instance_id: id, label, kind: 'codex', display_state: 'idle', hook_session_id: thread,
+      target: { pane_id: pane, session_id: session, session_name: 'Fixture direction' },
+    });
+    // Older cores can omit both the sidebar and a worker's agent record.
+    node.snapshot = async () => ({
+      sessions: [{ session_id: session, session_name: 'Fixture direction', last_active_pane_id: main }],
+      agents: [agent('main', main, 'Owner'), agent('sub', sub, 'Same name'), agent('worker', worker, 'Same name')],
+    });
+    const catalog = await node.catalog();
+    const { members } = directionConversations(catalog, session, direction);
+    assert.deepEqual(catalog.agents.map((agent) => agent.directionMemberKind), [
+      DirectionMemberKind.Owner, DirectionMemberKind.SubdirectionOwner, DirectionMemberKind.TeamWorker,
+    ]);
+    assert.deepEqual(members.map((entry) => [entry.pane.pane, entry.role, entry.kind, entry.owner, entry.chat, entry.repeatedTitle]), [
+      [main, AgentRole.Owner, DirectionMemberKind.Owner, undefined, true, false],
+      [sub, AgentRole.Executor, DirectionMemberKind.SubdirectionOwner, 'Fixture direction', true, true],
+      [worker, AgentRole.Executor, DirectionMemberKind.TeamWorker, 'Same name · ' + sub, true, true],
+      [terminal, AgentRole.Executor, DirectionMemberKind.TeamWorker, 'Fixture direction', false, false],
+    ]);
+    assert.equal(members[2].pane.window, members[1].pane.window);
+    assert.equal(members[1].pane.directionComplete, true);
+    assert.equal(members[2].pane.directionComplete, undefined);
+    assert.equal((await node.chatAgent('sub', thread, members[1].pane.key)).state, 'idle');
+    assert.notEqual(members[2].pane.key, members[1].pane.key);
+    assert.equal(members[2].pane.windowName, 'team|room');
+    assert.ok(catalog.sessions[0].windows.some(({ panes }) => panes.some(({ pane }) => pane === shell)));
+    assert.equal((await node.chatAgent('worker', thread, members[2].pane.key)).pane.pane, worker);
+    await assert.rejects(node.chatAgent('worker', thread, members[1].pane.key), { status: 409 });
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('a working Codex thread accepts a follow-up in the same Pane', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{pane_id}', 'exec /bin/sh -i');
+  const session = tmux('display-message', '-p', '-t', pane, '#{session_id}');
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  let state = 'working';
+  const node = new LocalNode({ socket });
+  node.history = new History(await scratch(t));
+  node.snapshot = async () => ({
+    sessions: [],
+    agents: [{
+      instance_id: 'agent', kind: 'codex', hook_session_id: thread, display_state: state,
+      target: { pane_id: pane, session_id: session },
+    }],
+  });
+  try {
+    const [entry] = (await node.catalog()).agents;
+    const receipt = await node.sendPrompt('agent', thread, "printf 'WORKING:%s\\n' received", entry.pane.key);
+    assert.deepEqual(receipt, { after: 0 });
+    for (let tries = 0; tries < 20 && !tmux('capture-pane', '-pt', pane).split('\n').includes('WORKING:received'); tries++) await delay(30);
+    assert.ok(tmux('capture-pane', '-pt', pane).split('\n').includes('WORKING:received'));
+    state = 'blocked';
+    await assert.rejects(node.sendPrompt('agent', thread, 'ignored', entry.pane.key), { status: 409 });
+    await assert.rejects(node.transcript('agent', null, 'a different thread'), { status: 409 });
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('working Codex exposes its slash menu without Escape and accepts commands or native queueing', async () => {
+  const node = new LocalNode({});
+  const entry = { id: 'fixture', thread: null, state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  let draft = '';
+  let notice = '';
+  const keys = [];
+  node.chatAgent = async () => entry;
+  node.verify = async (pane) => pane;
+  node.codexScreen = async () => {
+    const lines = draft === '/' ? [' › /fast  Toggle Fast mode', ' › /']
+      : notice ? [notice, ' › ' + draft] : [' › ' + draft];
+    return { text: lines.join('\n'), cursor: lines.length - 1 };
+  };
+  node.waitCodexScreen = async (pane, check) => Boolean(check(await node.codexScreen(pane)));
+  node.paste = async (_pane, bytes, { check }) => { await check(); draft = bytes.toString(); };
+  node.tmux = async (args) => {
+    keys.push(...args.slice(3));
+    if (args.includes('BSpace')) draft = '';
+    if (args.includes('/')) draft = '/';
+    if (args.includes('Enter')) {
+      if (draft === '/compact') notice = "'/compact' is disabled while a task is in progress.";
+      if (draft === '/fast') { draft = ''; notice = 'Fast mode enabled'; }
+    }
+    if (args.includes('Tab')) draft = '';
+  };
+  assert.deepEqual(await node.commands(entry), [{ name: 'fast', label: '/fast', description: 'Toggle Fast mode' }]);
+  assert.equal(draft, '');
+  assert.ok(keys.includes('BSpace'));
+  assert.ok(!keys.includes('Escape'));
+  const target = { agent: entry.id, pane: entry.pane.key };
+  assert.deepEqual(await node.slashCommand({ ...target, text: '/fast' }), { output: 'Fast mode enabled' });
+  assert.deepEqual(await node.slashCommand({ ...target, text: '/compact' }), { queued: true });
+  assert.equal(draft, '');
+  assert.ok(keys.includes('Tab'));
+});
+
+test('speed gestures submit only supported native commands and await the observed tier', async () => {
+  const node = new LocalNode({});
+  const entry = { id: 'fixture', state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  const model = { id: 'fixture-model', label: 'Fixture Model' };
+  const commands = [];
+  let draft = '';
+  let speed = 'normal';
+  let available = ['/fast', '/ultrafast'];
+  let queue = false;
+  node.chatAgent = async () => entry;
+  node.models = async () => [model];
+  node.codexScreen = async () => {
+    const lines = [...(available.includes(draft) ? [' › ' + draft + '  Select speed'] : []), ' › ' + draft];
+    return { text: [...lines, 'Fixture Model xhigh ' + speed].join('\n'), cursor: lines.length - 1 };
+  };
+  node.waitCodexScreen = async (_pane, check) => Boolean(check(await node.codexScreen()));
+  node.paste = async (_pane, bytes, { check }) => { await check(); draft = bytes.toString(); };
+  node.tmux = async (args) => {
+    if (args.includes('Enter')) {
+      commands.push(draft);
+      if (!queue) speed = draft === '/' + speed ? 'standard' : draft.slice(1);
+      draft = '';
+    } else if (args.includes('BSpace')) draft = '';
+  };
+  const change = (action) => node.changeSpeed({ agent: entry.id, pane: entry.pane.key, action });
+  const assertSpeed = async (action, speed) => assert.deepEqual(await change(action), { model: model.id, speed });
+  await assertSpeed('toggle', 'fast');
+  await assertSpeed('toggle', 'standard');
+  await assertSpeed('ultrafast', 'ultrafast');
+  await assertSpeed('ultrafast', 'ultrafast');
+  await assertSpeed('toggle', 'fast');
+  await assertSpeed('toggle', 'standard');
+  assert.deepEqual(commands, ['/fast', '/fast', '/ultrafast', '/fast', '/fast']);
+  available = ['/fast'];
+  await assert.rejects(change('ultrafast'), { status: 409 });
+  assert.equal(draft, '');
+  assert.equal(commands.length, 5);
+  draft = 'Personal terminal draft';
+  await assert.rejects(change('toggle'), { status: 409 });
+  assert.equal(draft, 'Personal terminal draft');
+  draft = '';
+  queue = true;
+  assert.deepEqual(await change('toggle'), { unconfirmed: true });
+  assert.equal(speed, 'standard');
+  assert.equal(draft, '');
+});
+
+test('an empty live Codex Pane accepts the first prompt and enforces the thread once it binds', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{pane_id}', 'exec /bin/sh -i');
+  const session = tmux('display-message', '-p', '-t', pane, '#{session_id}');
+  const pid = Number(tmux('display-message', '-p', '-t', pane, '#{pane_pid}'));
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+    encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+  }).trim();
+  let started_at_ticks = Date.parse(started + ' UTC') / 1000;
+  let thread = null;
+  let kind = 'codex';
+  const node = new LocalNode({ socket });
+  node.history = new History(await scratch(t));
+  node.snapshot = async () => ({
+    sessions: [],
+    agents: [{
+      instance_id: 'agent', kind, hook_session_id: thread, display_state: 'idle',
+      process: { pid, started_at_ticks },
+      target: { pane_id: pane, session_id: session },
+    }],
+  });
+  try {
+    const [entry] = (await node.catalog()).agents;
+    assert.equal(entry.chat, true);
+    assert.equal(entry.structured, false);
+    assert.deepEqual(await node.transcript('agent', null, null), { messages: [], before: null });
+    await assert.rejects(node.sendPrompt('agent', null, 'ignored', '0.0.0.0'), { status: 409 });
+    const requestId = 'c5a27de3-936f-446e-9de1-797eaa1cfc99';
+    const text = "printf 'FIRST:%s\\n' received";
+    const receipt = await node.sendPrompt('agent', null, text, entry.pane.key, requestId);
+    assert.ok(Number.isFinite(receipt.submittedAt));
+    for (let tries = 0; tries < 20 && !tmux('capture-pane', '-pt', pane).split('\n').includes('FIRST:received'); tries++) await delay(30);
+    assert.ok(tmux('capture-pane', '-pt', pane).split('\n').includes('FIRST:received'));
+    thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+    assert.deepEqual(await node.sendPrompt('agent', null, text, entry.pane.key, requestId), receipt);
+    assert.equal(tmux('capture-pane', '-pt', pane).split('\n').filter((line) => line === 'FIRST:received').length, 1);
+    await assert.rejects(node.sendPrompt('agent', thread, 'different', entry.pane.key, requestId), { status: 409 });
+    await assert.rejects(node.sendPrompt('agent', null, 'ignored', entry.pane.key), { status: 409 });
+    assert.deepEqual(await node.transcript('agent', null, thread), { messages: [], before: null });
+    started_at_ticks--;
+    await assert.rejects(node.sendPrompt('agent', thread, 'ignored', entry.pane.key), { status: 409 });
+    kind = 'claude';
+    const [changed] = (await node.catalog(true)).agents;
+    assert.equal(changed.chat, false);
+    await assert.rejects(node.interrupt({ agent: 'agent', thread, pane: entry.pane.key }), { status: 409 });
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('terminal composer delivers the pasted text followed by one Enter', async (t) => {
+  const directory = await scratch(t);
+  const socket = join(directory, 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
+    "stty raw -echo; printf '\\033[?2004h'; dd bs=1 count=15 of=input 2>/dev/null; exec sleep 20");
+  const node = new LocalNode({ socket });
+  try {
+    for (let tries = 0; tries < 30 && tmux('display-message', '-pt', pane, '#{bracket_paste_flag}') !== '1'; tries++) await delay(25);
+    const [target] = await node.panes();
+    const { watch } = await node.watchOpen(target.key);
+    await node.request('input', { watch, data: 'hi\r', bracketed: true, submit: true });
+    let delivered;
+    for (let tries = 0; tries < 30; tries++) {
+      delivered = await readFile(join(directory, 'input')).catch(() => null);
+      if (delivered?.length === 15) break;
+      await delay(25);
+    }
+    assert.deepEqual(delivered, Buffer.from('\x1b[200~hi\x1b[201~\r'));
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('terminal arrow buttons and keyboard input follow the pane cursor mode', async (t) => {
+  const directory = await scratch(t);
+  const socket = join(directory, 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
+    "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=14 of=input 2>/dev/null; exec sleep 20");
+  const node = new LocalNode({ socket });
+  try {
+    for (let tries = 0; tries < 30 && !tmux('capture-pane', '-pt', pane).includes('ready'); tries++) await delay(25);
+    assert.ok(tmux('capture-pane', '-pt', pane).includes('ready'));
+    const [target] = await node.panes();
+    const { watch } = await node.watchOpen(target.key);
+    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r']) {
+      await node.request('input', { watch, data });
+    }
+    let delivered;
+    for (let tries = 0; tries < 30; tries++) {
+      delivered = await readFile(join(directory, 'input')).catch(() => null);
+      if (delivered?.length === 14) break;
+      await delay(25);
+    }
+    assert.deepEqual(delivered, Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r'));
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('gateway requires a loopback listener even with TLS configured', async () => {
+  const refused = { status: 400, message: 'Use --listen 127.0.0.1:PORT or localhost:PORT.' };
+  await assert.rejects(startServer({ origin: 'http://localhost:7080', listen: '0.0.0.0:7080' }), refused);
+  await assert.rejects(startServer({
+    origin: 'https://workbench.example.net', listen: '0.0.0.0:7080', cert: 'unused', key: 'unused',
+  }), refused);
+  await assert.rejects(startServer({ origin: 'http://localhost:7080', listen: 'localhost:7080:443' }), refused);
+});
+
+test('acknowledging Done only settles the exact completion shown for that agent and pane', async () => {
+  const node = new LocalNode({});
+  const pane = '1.2.3.4';
+  const agent = 'agent-' + 'a'.repeat(24);
+  const runtime = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const current = { instance_id: agent, target: { pane_id: '%3' }, display_state: 'done',
+    attention: { id: runtime + '.2', kind: 'done', seen: false } };
+  node.pane = async (key) => { assert.equal(key, pane); return { pane: '%3' }; };
+  node.snapshot = async () => ({ agents: [current] });
+  const commands = [];
+  node.coreCommand = async (args) => { commands.push(args); };
+  await node.request('acknowledge-done', { pane, agent, event: runtime + '.1' });
+  await node.request('acknowledge-done', { pane, agent: 'agent-' + 'b'.repeat(24), event: current.attention.id });
+  assert.deepEqual(commands, []);
+  await node.request('acknowledge-done', { pane, agent, event: current.attention.id });
+  current.attention.seen = true;
+  await node.request('acknowledge-done', { pane, agent, event: current.attention.id });
+  assert.deepEqual(commands, [['attention', 'ack', current.attention.id]]);
+});
+
+test('Sidebar pins share tmux options and session shells target the selected session', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const anchor = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{pane_id}');
+  const [session, window] = tmux('display-message', '-p', '-t', anchor, '#{session_id} #{window_id}').split(' ');
+  const node = new LocalNode({ socket });
+  node.snapshot = async () => ({
+    agents: [{ instance_id: 'agent', kind: 'codex', target: { pane_id: anchor, session_id: session } }],
+    sessions: [{ session_id: session, session_name: 'fixture', last_active_pane_id: anchor }],
+    sidebar: { pinnedAgents: [], branches: {} },
+  });
+  try {
+    const before = (await node.catalog()).sessions[0].pane;
+    const sidebar = tmux('split-window', '-dPF', '#{pane_id}', '-t', anchor);
+    tmux('set-option', '-pt', sidebar, '@pane_role', 'sidebar');
+    const sid = tmux('display-message', '-p', '-t', sidebar, '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}').replace('%', '');
+    assert.equal((await node.pane(before.key)).pane, anchor);
+    await assert.rejects(node.pane(sid), { status: 404 });
+    for (const [scope, target, marker] of [['agent', window, '@agent_focus'], ['session', session, '@workbench_session_focus']]) {
+      for (const pinned of [true, true, false, false]) {
+        await node.pin({ scope, target, pane: before.key, pinned });
+        assert.equal(tmux('show-option', scope === 'agent' ? '-wqv' : '-qv', '-t', target, marker), pinned ? '1' : '');
+      }
+    }
+    await assert.rejects(node.create(false, session, 'expired'), { status: 409 });
+    const shell = await node.create(false, session, before.key);
+    assert.equal(shell.session, session);
+    assert.notEqual(shell.window, window);
+    assert.equal(tmux('display-message', '-p', '-t', session, '#{window_id}'), window);
+    const split = await node.create(true, session, shell.key);
+    assert.equal(split.window, shell.window);
+    assert.equal(split.resizable, false);
+    const catalog = await node.catalog();
+    assert.deepEqual(catalog.sessions[0].windows.flatMap(({ panes }) => panes.map(({ pane }) => pane)), [anchor, shell.pane, split.pane]);
+    assert.equal(catalog.terminals.filter(({ kind }) => kind === 'shell').length, 2);
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('Inbox and Retrospective stay first in Agents while Sessions honors manual pins', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const node = new LocalNode({ socket });
+  const sessions = [];
+  const agents = [];
+  const pinnedAgents = [];
+  const worker = { direction: true, title: 'Review a patch' };
+  try {
+    for (const [index, title] of ['Other', 'Retrospective', 'Inbox'].entries()) {
+      const pane = tmux('-f', '/dev/null', 'new-session', '-ds', title, '-PF', '#{pane_id}', 'sleep 45');
+      const [session, window] = tmux('display-message', '-p', '-t', pane, '#{session_id} #{window_id}').split(' ');
+      const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + index;
+      if (index) {
+        tmux('set-option', '-t', session, '@workbench_direction', direction);
+        tmux('set-option', '-p', '-t', pane, '@workbench_direction_expert', direction);
+      }
+      sessions.push({ session_id: session, session_name: title, last_active_pane_id: pane });
+      agents.push({ instance_id: title, label: title, kind: 'codex', display_state: 'idle',
+        target: { pane_id: pane, session_id: session, session_name: title } });
+      if (index < 2) pinnedAgents.push({ agent: title, pane, window, session, title, state: 'idle' });
+    }
+    const retro = sessions[1].session_id;
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', retro + ':', '-n', 'Worker window', 'sleep 45');
+    const window = tmux('display-message', '-p', '-t', pane, '#{window_id}');
+    agents.push({ instance_id: 'worker', kind: 'codex', label: 'Worker window', display_state: 'blocked',
+      rule_id: 'codex-hook-review', process: { pid: 123, started_at_ticks: 456 },
+      target: { pane_id: pane, session_id: retro, session_name: 'Retrospective' } });
+    node.history.activeThreads = async () => new Map();
+    pinnedAgents.unshift({ agent: 'worker', pane, window, session: retro, title: 'Worker window', state: 'idle' });
+    sessions[1].last_active_pane_id = pane;
+    node.snapshot = async (_fresh, hidden) => ({ sessions, agents, sidebar: {
+      agentRows: hidden.length ? [] : [{ id: 'worker', worker }],
+      pinnedAgents, pinnedSessions: sessions.slice(0, 2).map((s) => s.session_id),
+    } });
+    const catalog = await node.catalog();
+    assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[0].session_id, sessions[1].session_id]);
+    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'Retrospective', 'worker', 'Other']);
+    assert.deepEqual(catalog.pinnedAgents[2].worker, worker);
+    const blocked = catalog.agents.find(({ id }) => id === 'worker');
+    assert.deepEqual(blocked.worker, worker);
+    assert.equal(blocked.thread, null);
+    assert.equal(blocked.chat, true);
+    assert.equal(blocked.blockedReason, 'hook_review');
+    assert.equal(catalog.pinnedAgents[2].state, 'blocked');
+    assert.equal(catalog.pinnedAgents[2].blockedReason, 'hook_review');
+    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[2].worker,
+      { direction: true, title: 'Worker window' });
+    const [inbox] = catalog.pinnedAgents;
+    assert.equal(inbox.fixedPin, true);
+    await assert.rejects(node.pin({ scope: 'agent', target: inbox.pane.window, pane: inbox.pane.key, pinned: false }), { status: 409 });
+    for (const pinned of [true, false]) {
+      await node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned });
+      assert.equal(tmux('show-option', '-qv', '-t', inbox.pane.session, '@workbench_session_focus'), pinned ? '1' : '');
+    }
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('direct subdirection creation checks the live direction and allows independent requests', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const session = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{session_id}', 'exec sleep 30');
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc20';
+  tmux('set-option', '-t', session, '@workbench_direction', direction);
+  const node = new LocalNode({ socket });
+  const legacy = new LocalNode({ socket });
+  legacy.coreCommand = async () => 'Usage: workbench direction <COMMAND>';
+  const commands = [];
+  const launch = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  node.coreCommand = async (args) => {
+    if (args[0] === 'web-confirmations') return '{}';
+    if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
+    commands.push(args);
+    if (commands.length === 2) ready.resolve();
+    await launch.promise;
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', '-n', args[7], 'exec sleep 30');
+    tmux('set-option', '-p', '-t', pane, '@workbench_direction_subdirection_owner', direction);
+    return JSON.stringify({ pane });
+  };
+  node.snapshot = legacy.snapshot = async () => ({ agents: [], sessions: [] });
+  const target = { session, direction, name: 'Review', message: '- Verify the result' };
+  const create = (fields) => node.request('add-subdirection', { ...target, ...fields });
+  try {
+    assert.equal((await node.catalog()).directionSubdirectionCreation, true);
+    assert.equal((await legacy.catalog()).directionSubdirectionCreation, false);
+    await assert.rejects(legacy.request('add-subdirection', target), { status: 503 });
+    await assert.rejects(create({ session: 'fixture' }), { status: 400 });
+    await assert.rejects(create({ name: '#{session_name}' }), { status: 400 });
+    await assert.rejects(create({ direction: 'c5a27de3-936f-446e-9de1-797eaa1cfc21' }), { status: 409 });
+    const pending = Promise.all([create({}), create({ name: 'Design' })]);
+    await Promise.race([ready.promise, pending]);
+    assert.deepEqual(commands.map((args) => args[7]).sort(), ['Design', 'Review']);
+    assert.deepEqual(commands.find((args) => args[7] === 'Review'), ['direction', 'add-subdirection',
+      '--session', session, '--direction', direction, '--name', 'Review', '--message=- Verify the result']);
+    launch.resolve();
+    const creations = await pending;
+    assert.notEqual(creations[0].pane.pane, creations[1].pane.pane);
+    for (const { pane, paneId } of creations) {
+      assert.equal(paneId, pane.pane);
+      assert.equal(pane.session, session);
+      assert.equal(pane.direction, direction);
+      assert.equal(pane.directionSubowner, true);
+    }
+    assert.equal(tmux('list-windows', '-t', session).split('\n').length, 3);
+    node.panes = async () => [];
+    const pendingPane = await create({ name: 'Still starting' });
+    const paneId = tmux('display-message', '-p', '-t', session + ':Still starting', '#{pane_id}');
+    assert.deepEqual(pendingPane, { pane: null, paneId });
+  } finally {
+    launch.resolve();
+    node.close();
+    legacy.close();
+    tmux('kill-server');
+  }
+});
+
+test('Agent launch can create a named tmux session and only removes its temporary pane', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  tmux('-f', '/dev/null', 'new-session', '-ds', 'existing', 'exec sleep 30');
+  const node = new LocalNode({ socket });
+  node.coreCommand = async ([command, paneOption, anchor, sessionOption, session]) => {
+    assert.deepEqual([command, paneOption, sessionOption], ['web-launch-agent', '--pane', '--session']);
+    assert.equal(tmux('display-message', '-p', '-t', anchor, '#{session_id}'), session);
+    const name = tmux('display-message', '-p', '-t', anchor, '#{session_name}');
+    if (name === 'Failed launch') throw Error('fixture launcher failure');
+    const pane = tmux('new-window', '-dPt', session, '-F', '#{pane_id}', 'exec sleep 30');
+    return JSON.stringify({ pane: name === 'Team launch' ? null : pane });
+  };
+  try {
+    const { pane } = await node.request('launch', { newSession: '  工作台 notes  ' });
+    assert.equal(tmux('display-message', '-p', '-t', pane.pane, '#{session_name}'), '工作台 notes');
+    assert.equal(tmux('list-panes', '-s', '-t', pane.session, '-F', '#{pane_id}'), pane.pane);
+    assert.deepEqual(await node.request('launch', { newSession: 'Team launch' }), { pane: null });
+    assert.equal(tmux('list-windows', '-t', '=Team launch', '-F', '#{window_id}').split('\n').length, 1);
+    await assert.rejects(node.request('launch', { newSession: 'existing' }), { status: 409 });
+    await assert.rejects(node.request('launch', { newSession: 'Failed launch' }), { status: 502 });
+    for (const name of ['', 'bad.name', 'bad;', '#{session_name}', '__workbench_manager_reserved']) {
+      await assert.rejects(node.request('launch', { newSession: name }), { status: 400 });
+    }
+    await assert.rejects(node.request('launch', { newSession: 'ambiguous', session: pane.session }), { status: 400 });
+    assert.deepEqual(tmux('list-sessions', '-F', '#{session_name}').split('\n').sort(), ['Team launch', 'existing', '工作台 notes']);
+  } finally {
+    node.close();
+    tmux('kill-server');
+  }
+});
+
+test('locale follows LOCALE, the Workbench override, and system message settings', () => {
+  for (const [env, language] of [
+    [{}, 'en'],
+    [{ LOCALE: 'zh_CN.UTF-8', LC_ALL: 'C' }, 'zh-CN'],
+    [{ LOCALE: 'en-GB', TMUX_AGENT_WORKBENCH_LANGUAGE: 'zh' }, 'en'],
+    [{ LOCALE: 'auto', TMUX_AGENT_WORKBENCH_LANGUAGE: 'zh-Hans' }, 'zh-CN'],
+    [{ LC_ALL: 'C.UTF-8', LC_MESSAGES: 'zh', LANG: 'zh', LANGUAGE: 'zh' }, 'en'],
+    [{ LC_MESSAGES: 'zh_CN.UTF-8', LANG: 'en_US.UTF-8' }, 'zh-CN'],
+    [{ LANG: 'en_US.UTF-8', LANGUAGE: 'zh:en' }, 'zh-CN'],
+    [{ LOCALE: 'fr-FR', LANG: 'zh_CN.UTF-8' }, 'en'],
+  ]) assert.equal(resolveLanguage(env), language, JSON.stringify(env));
+});
+
+test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const pins = ['Alpha', 'Retrospective', 'Bravo', 'Inbox'].map((title, index) => ({
+    id: title, title, session: title,
+    expert: ['Inbox', 'Retrospective'].includes(title), pane: { key: '1.2.3.' + index },
+  }));
+  const local = { cleanup() {}, close() {}, request(method) {
+    assert.equal(method, 'catalog');
+    return { pinnedAgents: pins };
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const read = async () => (await fetch(address + '/api/workspace', { headers: { Cookie: cookie } })
+    .then((response) => response.json())).nodes[0].pinnedAgents;
+  const move = (source, target) => fetch(address + '/api/pinned-agent-order', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node: 'local', source, target, before: true }),
+  });
+  const initial = await read();
+  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo']);
+  assert.ok(initial.slice(0, 2).every((pin) => pin.fixedPin && !pin.pinOrderKey));
+  assert.equal((await move('pane/1.2.3.3', initial[2].pinOrderKey)).status, 409);
+  assert.equal((await move(initial[3].pinOrderKey, 'pane/1.2.3.3')).status, 409);
+  assert.equal((await move(initial[3].pinOrderKey, initial[2].pinOrderKey)).status, 200);
+  assert.deepEqual(new Store(directory).pinnedAgentOrders(), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
+  pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
+  assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
+});
+
+test('the gateway migrates legacy pin keys once and uses the native order on refresh', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const alpha = { id: 'Alpha', pane: { key: '1.2.3.4' }, pinOrderKey: 'pane/1.2.3.4',
+    thread: '01944000-1111-7777-aaaa-555555555555' };
+  const bravo = { id: 'Bravo', pane: { key: '1.2.3.5' }, pinOrderKey: 'pane/1.2.3.5' };
+  const inbox = { id: 'Inbox', session: 'Inbox', expert: true, pane: { key: '1.2.3.6' } };
+  const legacy = [bravo.pinOrderKey, 'thread/' + alpha.thread];
+  store.writePinnedAgentOrder('local', legacy);
+  let native;
+  let migrations = 0;
+  const local = { cleanup() {}, close() {}, request(method, args) {
+    if (method === 'catalog') {
+      const pins = native ? native.map((key) => [alpha, bravo].find((pin) => pin.pinOrderKey === key)) : [alpha, bravo];
+      return { sharedPinOrder: Boolean(native), pinnedAgents: [inbox, ...pins] };
+    }
+    if (method === 'seed-pinned-agent-order') {
+      assert.deepEqual(args.order, [bravo.pinOrderKey, alpha.pinOrderKey]);
+      migrations++;
+      return native = args.order;
+    }
+    assert.equal(method, 'move-pinned-agent');
+    assert.deepEqual(args, { active: [bravo.pinOrderKey, alpha.pinOrderKey],
+      source: alpha.pinOrderKey, target: bravo.pinOrderKey, before: true });
+    native = [alpha.pinOrderKey, bravo.pinOrderKey];
+    return {};
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const order = async () => (await fetch(address + '/api/workspace', { headers: { Cookie: cookie } })
+    .then((response) => response.json())).nodes[0].pinnedAgents.map((pin) => pin.id);
+  assert.deepEqual(await order(), ['Inbox', 'Bravo', 'Alpha']);
+
+  const response = await fetch(address + '/api/pinned-agent-order', {
+    method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ node: 'local', source: alpha.pinOrderKey, target: bravo.pinOrderKey, before: true }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await order(), ['Inbox', 'Alpha', 'Bravo']);
+  assert.equal(migrations, 1);
+  assert.deepEqual(store.pinnedAgentOrders(), { local: legacy });
+});
+
+test('Kanban notifications become task cards while quotations stay as user text', () => {
+  const notice = [
+    '[Workbench Task · 12 · revision 2]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
+    '原链路评审 %1390，仍待人工复核。', '', 'CCMC·AutoRun', '',
+    'Read this card with tmux-agent-workbench kanban show 12. Update it with your current revision. If you already acted on this notification, do not repeat the action.',
+  ].join('\n');
+  const original = { id: 5, role: 'user', text: notice };
+  const quoted = { ...original, text: notice + '\n\n这个消息看起来没有渲染成卡片' };
+  const wrongId = { ...original, text: notice.replace('show 12', 'show 21') };
+  const [card, crlf, ordinary, invalid] = workbenchHistoryMessages([
+    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId,
+  ]);
+  const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
+  assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
+  assert.deepEqual(workbenchMessage(card, null, [], roleText), metadata);
+  assert.deepEqual(crlf.workbench, metadata);
+  assert.strictEqual(ordinary, quoted);
+  assert.strictEqual(invalid, wrongId);
+});
+
+test('Kanban assignees resolve by direction and thread with same-name Agents', () => {
+  const owner = { direction: 'original', name: 'Same title' };
+  const worker = { direction: 'original', thread: 'worker', threadAlias: 'recorded', pane: { key: '3' }, title: owner.name };
+  const expert = { direction: 'original', expert: true, pane: { key: '1' }, title: owner.name };
+  const agents = [{ ...expert, direction: 'other' }, { ...expert, stale: true }, expert, worker];
+  assert.equal(kanbanAssignee(agents, owner), expert);
+  assert.equal(kanbanAssignee(agents, owner, { thread: 'recorded' }), worker);
+  assert.equal(kanbanAssignee(agents, owner, { thread: 'missing' }), null);
+  assert.equal(kanbanAssignee(agents, owner, {}), null);
+  assert.equal(kanbanAssignee([...agents, { ...expert, pane: { key: '2' } }], owner), null);
+});
+
+test('the authenticated Kanban API reads, filters, and pages the local board', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const local = new LocalNode({});
+  const card = { id: 5, title: 'Validate the board', state: 'blocked' };
+  const older = { id: 3, title: 'Old task', state: 'done' };
+  const calls = [];
+  local.coreCommand = async (args, options) => {
+    calls.push(args);
+    assert.deepEqual(options, { useTmux: false });
+    if (args[1] === '--before') return JSON.stringify({ tasks: [{ ...older, preview: 'Previous private note' }], next: null });
+    if (args[1] !== '--id') return JSON.stringify({ tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
+    if (args[2] === '5') return JSON.stringify({ ...card, description: 'Confirm the source.' });
+    throw Object.assign(new Error('Unknown card'), { stderr: 'tmux-agent-workbench: task not found\n' });
+  };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const read = (path) => fetch(address + path, { headers: { Cookie: cookie } });
+  assert.equal((await fetch(address + '/api/kanban')).status, 401);
+  assert.equal((await fetch(address + '/api/kanban/index')).status, 401);
+  assert.equal((await read('/api/kanban?state=invented')).status, 400);
+  assert.equal((await read('/api/kanban?before=0')).status, 400);
+  assert.deepEqual(await (await read('/api/kanban?node=remote&state=blocked&before=8')).json(),
+    { tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
+  assert.deepEqual(await (await read('/api/kanban/index')).json(), { tasks: [card, older] });
+  assert.deepEqual(await (await read('/api/kanban/5')).json(), { ...card, description: 'Confirm the source.' });
+  assert.equal((await read('/api/kanban/9')).status, 404);
+  assert.deepEqual(calls, [
+    ['web-kanban', '--state', 'blocked', '--before', '8'],
+    ['web-kanban'],
+    ['web-kanban', '--before', '5'],
+    ['web-kanban', '--id', '5'],
+    ['web-kanban', '--id', '9'],
+  ]);
+});
+
+test('gateway serves matching languages for the app shell, manifest, assistant title, and errors', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const assistant = { id: 'assistant', title: 'project-session', session: 'project-session' };
+  const task = { id: 'task', title: 'project-session', session: 'project-session' };
+  const sessions = [{ id: '$1', title: 'project-session' }];
+  const local = { cleanup() {}, close() {}, request(method) {
+    assert.equal(method, 'catalog');
+    return { agents: [assistant, task], pinnedAgents: [{ ...assistant, assistant: true }, task], sessions };
+  } };
+  const previous = process.env.LOCALE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.LOCALE;
+    else process.env.LOCALE = previous;
+  });
+  const workers = [];
+  for (const [locale, lang, title, error, assistantTitle] of [
+    ['en-GB', 'en', 'Sign in to Workbench', 'Sign in to Workbench.', 'Personal assistant'],
+    ['zh_CN.UTF-8', 'zh-CN', '登录工作台', '请登录工作台。', '个人助理'],
+  ]) {
+    process.env.LOCALE = locale;
+    const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+    const address = 'http://127.0.0.1:' + gateway.address.port;
+    try {
+      const html = await fetch(address + '/?refresh=1').then((response) => response.text());
+      assert.ok(html.includes('<html lang="' + lang + '">'));
+      assert.ok(html.includes(title));
+      assert.ok(!html.includes('{{'));
+      const manifest = await fetch(address + '/manifest.webmanifest').then((response) => response.json());
+      assert.equal(manifest.lang, lang);
+      assert.equal(manifest.display, 'standalone');
+      assert.equal(manifest.theme_color, undefined);
+      assert.equal(manifest.background_color, undefined);
+      for (const [mode, color] of [['light', '#fafafa'], ['dark', '#282c34']]) {
+        const themed = await fetch(address + '/manifest-' + mode + '.webmanifest').then((response) => response.json());
+        assert.deepEqual(themed, { ...manifest, theme_color: color, background_color: color });
+      }
+      assert.ok(html.includes('id="page-theme-color"'));
+      assert.ok(html.includes(':root { --paper: #fafafa; }'));
+      assert.ok(html.includes(':root[data-theme="dark"] { --paper: #282c34; }'));
+      assert.ok(html.includes('data-light="#fafafa" data-dark="#282c34"'));
+      const version = html.match(/src="\/app\.js\?v=([a-f0-9]{16})"/)?.[1];
+      assert.ok(version);
+      assert.ok(html.includes('src="/appearance.js?v=' + version + '"'));
+      assert.ok(html.includes('id="connection-overlay"'));
+      assert.ok(html.includes('id="kanban-page"'));
+      assert.ok(html.includes('href="/style.css?v=' + version + '"'));
+      const resetHref = '/reset.css?v=' + version;
+      assert.ok(html.indexOf(resetHref) > 0 && html.indexOf(resetHref) < html.indexOf('/style.css?v=' + version));
+      const reset = await fetch(address + resetHref).then((response) => response.text());
+      assert.match(reset, /modern-normalize v3\.0\.1/);
+      assert.match(reset, /-webkit-tap-highlight-color: transparent/);
+      const style = await fetch(address + '/style.css?v=' + version).then((response) => response.text());
+      assert.match(style, /:root \{ color-scheme: light;\s+--paper: #fafafa;/);
+      assert.match(style, /:root\[data-theme="dark"\] \{ color-scheme: dark;\s+--paper: #282c34;/);
+      assert.ok(style.includes('--terminal-ansi-15:'));
+      assert.ok(html.includes('src="/vendor/markdown-it.js?v=' + version + '"'));
+      assert.equal((await fetch(address + '/vendor/markdown-it.js?v=' + version)).status, 200);
+      const script = await fetch(address + '/app.js?v=' + version).then((response) => response.text());
+      assert.ok(script.includes('"language":"' + lang + '"'));
+      assert.ok(script.includes("const appVersion = '" + version + "'"));
+      assert.ok(!script.includes('WORKBENCH_LOCALE'));
+      const protectedWorkspace = await fetch(address + '/api/workspace');
+      assert.equal(protectedWorkspace.status, 401);
+      assert.deepEqual(await protectedWorkspace.json(), { error });
+      const response = await fetch(address + '/api/workspace', { headers: { Cookie: cookie } });
+      assert.equal(response.status, 200);
+      const { nodes: [machine] } = await response.json();
+      assert.deepEqual(machine.agents, [{ ...assistant, title: assistantTitle }, task]);
+      assert.deepEqual(machine.pinnedAgents, [{ ...assistant, assistant: true, title: assistantTitle }, task]);
+      assert.deepEqual(machine.sessions, sessions);
+      const badMarkdown = address + '/api/github-markdown?path=' + encodeURIComponent('//external.example/file.md');
+      assert.equal((await fetch(badMarkdown)).status, 401);
+      assert.equal((await fetch(badMarkdown, { headers: { Cookie: cookie } })).status, 400);
+      const worker = await fetch(address + '/sw.js').then((response) => response.text());
+      for (const module of ['chat-state.js', 'composer-focus.js', 'connection.js', 'dom.js', 'kanban-board.js', 'link-actions.js',
+        'link-panel.js', 'link-policy.js', 'mermaid-preview.js', 'message-tools.js', 'notifications.js', 'terminal.js']) {
+        assert.ok(script.includes('./' + module + '?v=' + version));
+        assert.ok(worker.includes('/' + module));
+        assert.equal((await fetch(address + '/' + module + '?v=' + version)).status, 200);
+      }
+      const panel = await fetch(address + '/link-panel.js?v=' + version).then((response) => response.text());
+      assert.ok(panel.includes('./dom.js?v=' + version));
+      assert.ok(panel.includes('./link-preview.js?v=' + version));
+      assert.ok(panel.includes('./link-tabs.js?v=' + version));
+      for (const module of ['/link-preview.js', '/link-tabs.js', '/reader-preview.js', '/file-preview.js', '/image-viewer.js', '/state-filters.js',
+        '/vendor/markdown-it.js', '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js']) {
+        assert.ok(worker.includes(module));
+        assert.equal((await fetch(address + module + '?v=' + version)).status, 200);
+      }
+      assert.ok(html.includes('src="/vendor/panzoom.js?v=' + version + '"'));
+      const diagram = await fetch(address + '/mermaid-renderer.html?v=' + version);
+      assert.match(diagram.headers.get('content-security-policy'), /^sandbox allow-scripts; default-src 'none';/);
+      assert.match(diagram.headers.get('content-security-policy'), /frame-ancestors 'self'/);
+      assert.equal(diagram.headers.get('x-frame-options'), null);
+      assert.ok((await diagram.text()).includes('/vendor/mermaid.js?v=' + version));
+      assert.ok(!worker.includes('/vendor/mermaid.js'));
+      assert.ok(worker.includes('/reset.css'));
+      workers.push(worker);
+    } finally {
+      await gateway.close();
+    }
+  }
+  assert.notEqual(...workers);
+});
+
+test('chat history leaves roster notices out of the timeline and keeps reports and confirmations available', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const user = (id, text) => ({ id, text, role: 'user' });
+  const roster = '[Workbench direction · subagent updates]\n'
+    + '[{"pane":"%3","title":"Build","state":"blocked","blockedReason":"hook_review"}]';
+  const confirmation = { id: 'answer-request', title: 'Choose a target', state: 'pending' };
+  const local = {
+    request(method, { before }) {
+      if (method === 'confirmations') return { items: [confirmation] };
+      assert.equal(method, 'history');
+      if (before) return { before: null, messages: [user(12, roster)] };
+      return { before: 19, messages: [
+        user(20, roster),
+        user(21, '[Workbench direction · Subagent report · %3]\nChecks complete'),
+        user(22, '[Workbench direction · Expert assignment · %7]\nCheck the build'),
+        user(23, 'Example roster:\n' + roster),
+        user(24, '[Workbench direction · subagent updates]\n[{"pane":"%3","state":"done"}]'),
+      ] };
+    },
+    cleanup() {},
+    close() {},
+  };
+  const gateway = await startServer({ store, local, localName: 'fixture', origin, listen: 'localhost:0' });
+  t.after(() => gateway.close());
+  const get = async (path) => {
+    const response = await fetch('http://127.0.0.1:' + gateway.address.port + path, { headers: { Cookie: cookie } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const latest = await get('/api/history');
+  assert.equal(latest.before, 19);
+  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23]);
+  assert.deepEqual(latest.messages[0].workbench, { kind: 'report', pane: '%3', title: 'Build' });
+  assert.equal(latest.messages[1].workbench.kind, 'assignment');
+  assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
+  assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
+  assert.deepEqual(await get('/api/confirmations'), { items: [confirmation] });
+});
+
+test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {
+  const store = new Store(await scratch(t));
+  const local = { request: () => ({}), cleanup() {}, close() {} };
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const gateway = await startServer({ store, local, localName: 'fixture', origin, listen: 'localhost:0' });
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const controller = new AbortController();
+  let connector;
+  try {
+    assert.equal(gateway.address.address, '127.0.0.1');
+    assert.equal((await fetch(address + '/api/workspace')).status, 401);
+    assert.equal((await fetch(address + '/api/history-tool-result')).status, 401);
+    const invitationEndpoint = address + '/api/passkeys/invitations';
+    for (const [requestOrigin, expected] of [[origin, 401], ['https://untrusted.example', 403]]) {
+      for (const endpoint of [invitationEndpoint, address + '/api/close', address + '/api/file-preview']) {
+        const response = await fetch(endpoint, { method: 'POST', headers: { Origin: requestOrigin } });
+        assert.equal(response.status, expected);
+      }
+    }
+    assert.deepEqual(await readdir(store.invites), []);
+    assert.equal((await fetch(address + '/api/auth/login/options', {
+      method: 'POST', headers: { Origin: 'https://untrusted.example' },
+    })).status, 403);
+    const session = await fetch(address + '/api/session');
+    assert.equal(session.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await session.json(), { authenticated: false });
+    const app = await fetch(address + '/manifest.webmanifest').then((response) => response.json());
+    assert.equal(app.display, 'standalone');
+    const crossOrigin = await new Promise((resolve) => {
+      const socket = new WebSocket('ws://127.0.0.1:' + gateway.address.port + '/api/terminal', { origin: 'https://untrusted.example' });
+      socket.on('unexpected-response', (_request, response) => { response.resume(); resolve(response.statusCode); });
+      socket.on('error', () => {});
+    });
+    assert.equal(crossOrigin, 403);
+    const rejectedReader = new URL('/api/reader-source', address);
+    rejectedReader.searchParams.set('url', 'https://web.dev.example/articles/manifest-updates');
+    assert.equal((await fetch(rejectedReader)).status, 401);
+    assert.equal((await fetch(rejectedReader, { headers: { Cookie: cookie } })).status, 400);
+    const invite = store.issue('node', 'remote');
+    const connectorState = join(store.directory, 'fixture-connector');
+    const joiner = spawn(process.execPath, [fileURLToPath(new URL('../cli.mjs', import.meta.url)),
+      'node', 'join', '--gateway', address, '--state', connectorState],
+    { stdio: ['pipe', 'ignore', 'inherit'] });
+    const exited = once(joiner, 'close');
+    await delay(80);
+    joiner.stdin.end(invite + '\n');
+    assert.equal((await exited)[0], 0);
+    const config = readJson(join(connectorState, 'connector.json'));
+    await assert.rejects(enrollNode(address, invite), { status: 403 });
+    const fileReply = { path: '/fixture/example.md', name: 'example.md', mime: 'text/markdown', content: 'IyBFeGFtcGxl' };
+    const fileRequest = { node: 'remote', agent: 'fixture', pane: '1.2.3.4', thread: 'fixture-thread', path: 'example.md' };
+    const resultRequest = { agent: 'fixture', thread: 'fixture-thread', call: '123', result: '456' };
+    const resultReply = { output: 'fixture command output', exitCode: 0 };
+    const requests = [];
+    const connected = new Promise((resolve) => {
+      connector = runConnector(config, { ...local, close: resolve, request(method, args) {
+        requests.push({ method, args });
+        return method === 'history-tool-result' ? resultReply : fileReply;
+      } }, controller.signal);
+    });
+    await delay(130);
+    assert.equal(store.enrolled(config.id).id, 'remote');
+    const preview = await fetch(address + '/api/file-preview', {
+      method: 'POST', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(fileRequest),
+    });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(await preview.json(), fileReply);
+    const { node, ...expectedArgs } = fileRequest;
+    const endpoint = address + '/api/history-tool-result?' + new URLSearchParams({ node, ...resultRequest });
+    const result = await fetch(endpoint, { headers: { Cookie: cookie } });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await result.json(), resultReply);
+    assert.deepEqual(requests, [
+      { method: 'file-preview', args: expectedArgs },
+      { method: 'history-tool-result', args: resultRequest },
+    ]);
+    controller.abort();
+    await connected;
+  } finally {
+    controller.abort();
+    await connector;
+    await gateway.close();
+  }
+});

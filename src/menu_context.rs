@@ -18,6 +18,7 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) struct Context {
     pub pane: String,
     pub session: String,
+    pub direction: Option<String>,
     pub window: String,
     pub cwd: String,
     pub guard: String,
@@ -35,6 +36,7 @@ pub(crate) struct Member {
 
 pub(crate) fn tmux(args: &[&str]) -> Result<String> {
     let mut cmd = crate::command::new("tmux");
+    cmd.arg("-u");
     if let Ok(server) = ServerIdentity::discover() {
         cmd.args(server.tmux_args());
     }
@@ -59,18 +61,23 @@ impl Context {
             "-p",
             "-t",
             pane,
-            "#{pane_id}\n#{pane_pid}\n#{session_id}\n#{window_id}\n#{pane_current_path}\n#{pane_dead}",
+            "#{pane_id}|#{pane_pid}|#{session_id}|#{window_id}|#{pane_dead}|#{@workbench_direction}|#{pane_current_path}",
         ])?;
-        let lines: Vec<_> = info.split('\n').collect();
-        if lines.len() != 6 || lines[0] != pane || lines[5] != "0" {
+        // tmux 3.8 replaces control characters in format arguments. Keep
+        // the path last so a delimiter in a directory name remains intact.
+        let fields: Vec<_> = info.splitn(7, '|').collect();
+        if fields.len() != 7 || fields[0] != pane || fields[4] != "0" {
             return Err("pane disappeared".into());
         }
-        let _: u32 = lines[1].parse()?;
+        let _: u32 = fields[1].parse()?;
         Ok(Self {
             pane: pane.into(),
-            session: lines[2].into(),
-            window: lines[3].into(),
-            cwd: lines[4].into(),
+            session: fields[2].into(),
+            direction: uuid::Uuid::parse_str(fields[5])
+                .ok()
+                .map(|_| fields[5].into()),
+            window: fields[3].into(),
+            cwd: fields[6].into(),
             guard: format!("{:x}", Sha256::digest(format!("launch:{info}"))),
             agent: None,
             state: BaseState::Unknown,
@@ -144,6 +151,7 @@ impl Context {
         Ok(Self {
             pane: pane.into(),
             session: lines[2].into(),
+            direction: None,
             window: lines[3].into(),
             cwd: lines[4].into(),
             guard,

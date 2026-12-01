@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::model::{AgentKind, BaseState};
+use crate::tmux::Tmux;
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -289,6 +290,30 @@ impl ManifestSet {
             .expect("all supported manifests are built in")
     }
 
+    pub(crate) fn classify_pane(
+        &self,
+        tmux: &Tmux,
+        kind: AgentKind,
+        pane: &str,
+        content: &str,
+        title: &str,
+    ) -> Classification {
+        let manifest = self.get(kind);
+        // The startup picker is placed at the top of an otherwise blank
+        // viewport. A tall pane can put it outside the usual bottom sample.
+        // Check the visible viewport only, excluding tmux scrollback.
+        if kind == AgentKind::Codex
+            && content.trim().is_empty()
+            && let Ok(visible) = tmux.capture_visible(pane, 16_384)
+        {
+            let screen = manifest.classify(&visible, title);
+            if screen.is_hook_review() {
+                return screen;
+            }
+        }
+        manifest.classify(content, title)
+    }
+
     pub fn aliases(&self) -> HashMap<String, AgentKind> {
         self.manifests
             .iter()
@@ -299,6 +324,15 @@ impl ManifestSet {
                     .map(move |alias| (alias.to_ascii_lowercase(), *kind))
             })
             .collect()
+    }
+}
+
+impl Classification {
+    pub(crate) fn is_hook_review(&self) -> bool {
+        self.state == BaseState::Blocked
+            && self.strong_visible_signal
+            && !self.skip_state_update
+            && self.rule_id.as_deref() == Some("codex-hook-review")
     }
 }
 
@@ -561,6 +595,36 @@ matcher = { contains = { value = "approval ready" } }"#;
         assert_eq!(set.get(AgentKind::Codex).version, 1);
         assert_eq!(set.aliases().get("codex-cli"), Some(&AgentKind::Codex));
         assert_eq!(set.aliases().get("traex"), Some(&AgentKind::Trae));
+    }
+
+    #[test]
+    fn codex_startup_hook_review_is_a_visible_blocker() {
+        let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let codex = set.get(AgentKind::Codex);
+        let picker = "  Hooks need review\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n  1. Review hooks\n  2. Trust all and continue\n› 3. Continue without trusting (hooks won't run)\n  enter confirm · esc skip\n";
+        let blocked = codex.classify(picker, "codex");
+        assert_eq!(blocked.state, BaseState::Blocked);
+        assert_eq!(blocked.reason_category.as_deref(), Some("hook_review"));
+        assert_eq!(blocked.rule_id.as_deref(), Some("codex-hook-review"));
+        assert!(blocked.strong_visible_signal);
+        assert_eq!(
+            codex
+                .classify(
+                    "warning: Hooks need review\n› Ask Codex to do anything\n gpt-5.5",
+                    "codex"
+                )
+                .state,
+            BaseState::Idle
+        );
+        assert_eq!(
+            codex
+                .classify(
+                    &format!("{picker}\n› Ask Codex to do anything\n gpt-5.5"),
+                    "codex"
+                )
+                .state,
+            BaseState::Idle
+        );
     }
 
     #[test]

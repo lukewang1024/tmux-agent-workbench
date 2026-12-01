@@ -13,14 +13,16 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::close_target;
 use crate::config::{AgentSort, Config};
-use crate::ipc::{ClientError, Request, call};
+use crate::ipc::{Request, acknowledge_attention, call};
 use crate::model::{
     AgentSnapshot, ConversationSnapshot, DisplayState, SessionSnapshot, Snapshot, StateSource,
 };
 use crate::navigation_list::{Hit, NavigationList, Screen};
 use crate::paths::Paths;
 use crate::server::ServerIdentity;
+use crate::sidebar_pin_order;
 
 #[derive(Debug, Clone)]
 enum Row {
@@ -48,6 +50,12 @@ struct TeamSummary {
     done: usize,
 }
 
+impl TeamSummary {
+    fn direction(&self) -> bool {
+        self.key.starts_with("direction:")
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct TeamMember {
     key: String,
@@ -63,6 +71,7 @@ struct TeamMember {
 struct WorkerDisplay {
     name: String,
     title: String,
+    direction: bool,
 }
 
 type TeamIndex = HashMap<String, TeamMember>;
@@ -72,6 +81,7 @@ struct FocusCard {
     window: FocusWindow,
     agent: Option<AgentSnapshot>,
     team: Option<TeamSummary>,
+    workers: Vec<(AgentSnapshot, WorkerDisplay)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -152,6 +162,7 @@ fn agent_state_counts(snapshot: Option<&Snapshot>) -> [usize; 4] {
 enum PinnedCard {
     Agent(FocusCard),
     Session(SessionSnapshot),
+    Worker(AgentSnapshot, WorkerDisplay),
 }
 
 impl PinnedCard {
@@ -159,7 +170,30 @@ impl PinnedCard {
         match self {
             Self::Agent(card) => Action::Focus(card.window.id.clone()),
             Self::Session(session) => Action::FocusSession(session.session_id.clone()),
+            Self::Worker(agent, _) => Action::FocusMember(agent.instance_id.clone()),
         }
+    }
+
+    fn agent(&self) -> Option<&AgentSnapshot> {
+        match self {
+            Self::Agent(card) => card.agent.as_ref(),
+            Self::Worker(agent, _) => Some(agent),
+            Self::Session(..) => None,
+        }
+    }
+
+    fn matches(&self, action: &Action) -> bool {
+        match (self, action) {
+            (Self::Agent(card), Action::Focus(window)) => card.window.id == *window,
+            (Self::Session(session), Action::FocusSession(id)) => session.session_id == *id,
+            (Self::Worker(agent, _), Action::FocusMember(id)) => agent.instance_id == *id,
+            _ => false,
+        }
+    }
+
+    fn team(&self) -> Option<(&AgentSnapshot, &TeamSummary)> {
+        let Self::Agent(card) = self else { return None };
+        Some((card.agent.as_ref()?, card.team.as_ref()?))
     }
 }
 
@@ -173,9 +207,12 @@ struct FocusWindow {
     pane: String,
     state: DisplayState,
     assistant: bool,
+    #[serde(skip)]
+    fixed_rank: Option<u8>,
 }
 
 type FocusWindows = HashMap<String, FocusWindow>;
+
 type FocusSessions = HashSet<String>;
 
 /// One daemon-computed view shared by every sidebar on the same server.
@@ -191,9 +228,60 @@ pub(crate) struct SharedSidebarData {
     sort: Option<AgentSort>,
 }
 
+#[derive(Default)]
+struct SidebarPinOrder {
+    stored: Option<Vec<String>>,
+    panes: HashMap<String, String>,
+}
+
+impl SidebarPinOrder {
+    fn key(&self, card: &FocusCard) -> Option<String> {
+        if card.window.fixed_rank.is_some() {
+            return None;
+        }
+        let agent = card
+            .agent
+            .as_ref()
+            .filter(|agent| !agent.exited && !agent.stale);
+        let pane = agent.map_or(&card.window.pane, |agent| &agent.target.pane_id);
+        let pane_key = self.panes.get(pane);
+        let thread_key = agent
+            .filter(|agent| agent.kind == crate::model::AgentKind::Codex)
+            .and_then(|agent| agent.hook_session_id.as_deref())
+            .filter(|thread| thread.len() == 36 && uuid::Uuid::parse_str(thread).is_ok())
+            .map(|thread| format!("thread/{thread}"));
+        if let Some(order) = &self.stored {
+            // A pin may have been ordered before the foreground thread was known.
+            if let Some(key) = &pane_key
+                && order.contains(key)
+                && thread_key
+                    .as_ref()
+                    .is_none_or(|thread| !order.contains(thread))
+            {
+                return Some((*key).clone());
+            }
+        }
+        thread_key.or_else(|| pane_key.cloned())
+    }
+
+    fn sort(&self, cards: &mut [PinnedCard]) {
+        let Some(order) = &self.stored else { return };
+        cards.sort_by_cached_key(|card| match card {
+            PinnedCard::Agent(card) => (
+                card.window.fixed_rank.unwrap_or(u8::MAX),
+                self.key(card)
+                    .and_then(|key| order.iter().position(|saved| *saved == key))
+                    .unwrap_or(usize::MAX),
+            ),
+            _ => (u8::MAX, usize::MAX),
+        });
+    }
+}
+
 struct SidebarFrame {
     snapshot: Snapshot,
     data: SharedSidebarData,
+    pin_order: SidebarPinOrder,
     foreground_pane: Option<String>,
 }
 
@@ -427,6 +515,13 @@ fn task_title(text: &str) -> Option<String> {
 }
 
 fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
+    if member.key.starts_with("direction:") {
+        return WorkerDisplay {
+            name: crate::ui_language::text("Executor", "执行人").into(),
+            title: agent_topic(agent).into(),
+            direction: true,
+        };
+    }
     let thread = agent
         .thread_name
         .as_deref()
@@ -441,6 +536,50 @@ fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
     WorkerDisplay {
         name: member.name.clone(),
         title,
+        direction: false,
+    }
+}
+
+fn group_directions(
+    snapshot: &Snapshot,
+    roles: &[crate::direction::PaneRole],
+    teams: &mut TeamIndex,
+) {
+    let experts: HashMap<_, _> = roles
+        .iter()
+        .filter(|pane| pane.is_expert() && !pane.dead)
+        .map(|pane| (pane.session.as_str(), pane.pane.as_str()))
+        .collect();
+    for agent in &snapshot.agents {
+        if agent.exited
+            || agent.stale
+            || teams
+                .get(&agent.target.pane_id)
+                .is_some_and(|member| member.team_closed || member.pane_missing)
+        {
+            continue;
+        }
+        let session = agent.target.session_id.as_str();
+        let Some(expert) = experts.get(session) else {
+            continue;
+        };
+        teams.insert(
+            agent.target.pane_id.clone(),
+            TeamMember {
+                key: format!("direction:{session}"),
+                window: agent.target.window_id.clone(),
+                name: if *expert == agent.target.pane_id {
+                    "lead"
+                } else {
+                    "subagent"
+                }
+                .into(),
+                brief: None,
+                assignment: None,
+                pane_missing: false,
+                team_closed: false,
+            },
+        );
     }
 }
 
@@ -497,8 +636,14 @@ fn read_inventory(
     let mut marked: HashMap<(String, String), HashSet<String>> = HashMap::new();
     let mut all_panes = HashSet::new();
     let mut focused = FocusWindows::new();
-    let mut focused_sessions = FocusSessions::new();
-    let saved_assistant = assistant_window(paths, snapshot);
+    let mut focused_sessions = FocusSessions::default();
+    let assistant_enabled = Config::load(&paths.config_file())
+        .unwrap_or_default()
+        .sidebar
+        .personal_assistant;
+    let saved_assistant = assistant_enabled
+        .then(|| assistant_window(paths, snapshot))
+        .flatten();
     for line in inventory.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() == 14 {
@@ -506,7 +651,8 @@ fn read_inventory(
             if fields[13] == "1" && safe_target(fields[5], '$') {
                 focused_sessions.insert(fields[5].to_owned());
             }
-            let assistant = fields[12] == "1" || saved_assistant.as_deref() == Some(fields[0]);
+            let assistant = assistant_enabled
+                && (fields[12] == "1" || saved_assistant.as_deref() == Some(fields[0]));
             if (fields[4] == "1" || assistant)
                 && fields[11] != "sidebar"
                 && safe_target(fields[0], '@')
@@ -531,6 +677,7 @@ fn read_inventory(
                         index: fields[8].parse().unwrap_or(0),
                         state,
                         assistant,
+                        fixed_rank: None,
                     });
                 if fields[9] == "1" && window.session_id == fields[5] {
                     window.pane = fields[1].to_owned();
@@ -671,7 +818,7 @@ pub(crate) fn shared_sidebar_data(
     cache: &mut Option<CachedSidebarInventory>,
     surface: &crate::tmux::SurfaceInventory,
 ) -> Option<SharedSidebarData> {
-    let (teams, focused, sessions, live_panes) =
+    let (mut teams, focused, sessions, live_panes) =
         read_inventory(paths, server, snapshot, cache, Some(surface))?;
     let session_paths: HashSet<_> = snapshot
         .sessions
@@ -701,6 +848,7 @@ pub(crate) fn shared_sidebar_data(
             Some((pane.to_owned(), surface.last_panes.get(window)?.clone()))
         })
         .collect();
+    group_directions(snapshot, &surface.directions, &mut teams);
     Some(SharedSidebarData {
         teams,
         focused,
@@ -767,6 +915,7 @@ enum Action {
     Filter(DisplayState),
     Focus(String),
     FocusSession(String),
+    FocusMember(String),
     ToggleSession(String),
 }
 
@@ -925,6 +1074,35 @@ fn is_foreground_agent(agent: &AgentSnapshot, pane: Option<&str>) -> bool {
     !agent.exited && pane == Some(agent.target.pane_id.as_str())
 }
 
+fn reveal_foreground_team(
+    snapshot: &Snapshot,
+    teams: &TeamIndex,
+    pane: Option<&str>,
+    last_worker: &mut Option<(String, String)>,
+    expanded: &mut HashSet<String>,
+    expanded_pins: &mut HashSet<String>,
+) {
+    let worker = pane.and_then(|pane| {
+        let member = teams.get(pane)?;
+        if member.name == "lead" || member.pane_missing || member.team_closed {
+            return None;
+        }
+        let agent = snapshot.agents.iter().find(|agent| {
+            is_foreground_agent(agent, Some(pane))
+                && !agent.stale
+                && agent.target.window_id == member.window
+        })?;
+        Some((&agent.instance_id, &member.key))
+    });
+    if worker != last_worker.as_ref().map(|(agent, team)| (agent, team)) {
+        *last_worker = worker.map(|(agent, team)| {
+            expanded.insert(team.clone());
+            expanded_pins.insert(team.clone());
+            (agent.clone(), team.clone())
+        });
+    }
+}
+
 fn switch_sidebar_view(
     paths: &Paths,
     view: &mut SidebarView,
@@ -934,13 +1112,25 @@ fn switch_sidebar_view(
     teams: &TeamIndex,
     expanded: &HashSet<String>,
     state_filter: AgentStateFilter,
+    focused: &FocusWindows,
     rows: &mut Vec<Row>,
     navigation: &mut NavigationList<Action>,
 ) -> io::Result<()> {
     *view = view.toggle();
     persist_sidebar_view(paths, *view)?;
     *rows = snapshot
-        .map(|value| view_rows(value, detailed, sort, teams, expanded, *view, state_filter))
+        .map(|value| {
+            sidebar_rows(
+                value,
+                detailed,
+                sort,
+                teams,
+                expanded,
+                *view,
+                state_filter,
+                focused,
+            )
+        })
         .unwrap_or_default();
     *navigation = sidebar_navigation(rows);
     Ok(())
@@ -993,6 +1183,8 @@ fn event_loop(
         .and_then(|(_, surface)| surface.as_ref())
         .and_then(|surface| surface.sidebar.as_ref())
         .is_none();
+    let refresh_paths = paths.clone();
+    let refresh_server = server.clone();
     std::thread::spawn(move || {
         let mut visible = true;
         // A newly started daemon may not have built its shared pane inventory
@@ -1019,7 +1211,7 @@ fn event_loop(
             }
             let shared_palette = surface.map(SidebarPalette::from_surface);
             let (snapshot, surface) = fetched;
-            let result = sidebar_state(snapshot, surface.as_ref());
+            let result = sidebar_state(&refresh_paths, &refresh_server, snapshot, surface.as_ref());
             let _ = snapshot_tx.try_send((result, visible, shared_palette));
         }
     });
@@ -1035,10 +1227,20 @@ fn event_loop(
         .map(SidebarPalette::from_surface);
     let initial_state = initial_snapshot
         .map_err(|error| error.to_string())
-        .and_then(|(snapshot, surface)| sidebar_state(snapshot, surface.as_ref()));
-    let (mut snapshot, initial_data, mut foreground_pane) = match initial_state {
-        Ok(frame) => (Some(frame.snapshot), frame.data, frame.foreground_pane),
-        Err(_) => (None, SharedSidebarData::default(), None),
+        .and_then(|(snapshot, surface)| sidebar_state(paths, server, snapshot, surface.as_ref()));
+    let (mut snapshot, initial_data, mut pin_order, mut foreground_pane) = match initial_state {
+        Ok(frame) => (
+            Some(frame.snapshot),
+            frame.data,
+            frame.pin_order,
+            frame.foreground_pane,
+        ),
+        Err(_) => (
+            None,
+            SharedSidebarData::default(),
+            SidebarPinOrder::default(),
+            None,
+        ),
     };
     if let Some(saved) = initial_data.sort {
         agent_sort = saved;
@@ -1054,11 +1256,25 @@ fn event_loop(
     let mut pending_view = None;
     let mut pending_sort = None;
     let mut expanded = HashSet::new();
+    let mut expanded_pins = HashSet::new();
+    let mut pinned_scroll = 0;
+    let mut pinned_entries = Vec::new();
+    let mut last_worker = None;
+    if let Some(snapshot) = &snapshot {
+        reveal_foreground_team(
+            snapshot,
+            &teams,
+            foreground_pane.as_deref(),
+            &mut last_worker,
+            &mut expanded,
+            &mut expanded_pins,
+        );
+    }
     let mut state_filter = AgentStateFilter::default();
     let mut rows = snapshot
         .as_ref()
         .map(|snapshot| {
-            view_rows(
+            sidebar_rows(
                 snapshot,
                 detailed,
                 agent_sort,
@@ -1066,19 +1282,11 @@ fn event_loop(
                 &expanded,
                 view,
                 state_filter,
+                &focused,
             )
         })
         .unwrap_or_default();
-    let mut focus_cards = build_pinned_cards(
-        view,
-        detailed,
-        agent_sort,
-        &teams,
-        &expanded,
-        &focused,
-        &focused_sessions,
-        snapshot.as_ref(),
-    );
+    let mut focus_cards = Vec::new();
     let mut navigation = sidebar_navigation(&rows);
     let mut startup_selection = None;
     if let Some(snapshot) = &snapshot
@@ -1107,6 +1315,9 @@ fn event_loop(
                     palette = updated;
                 }
             }
+            if now_visible && !visible {
+                last_worker = None;
+            }
             visible = now_visible;
             // Low-churn mode avoids subprocesses using a cached inventory;
             // keep IPC fresh even if a window becomes visible without a
@@ -1116,9 +1327,11 @@ fn event_loop(
                 Ok(SidebarFrame {
                     snapshot: fetched,
                     data,
+                    pin_order: refreshed_order,
                     foreground_pane: current_pane,
                 }) => {
                     foreground_pane = current_pane;
+                    pin_order = refreshed_order;
                     let view_changed =
                         apply_shared_preference(&mut view, &mut pending_view, data.view);
                     apply_shared_preference(&mut agent_sort, &mut pending_sort, data.sort);
@@ -1127,7 +1340,15 @@ fn event_loop(
                     focused_sessions = data.sessions;
                     branches = data.branches;
                     selection_targets = data.selection_targets;
-                    rows = view_rows(
+                    reveal_foreground_team(
+                        &fetched,
+                        &teams,
+                        foreground_pane.as_deref(),
+                        &mut last_worker,
+                        &mut expanded,
+                        &mut expanded_pins,
+                    );
+                    rows = sidebar_rows(
                         &fetched,
                         detailed,
                         agent_sort,
@@ -1135,6 +1356,7 @@ fn event_loop(
                         &expanded,
                         view,
                         state_filter,
+                        &focused,
                     );
                     if view_changed {
                         navigation = sidebar_navigation(&rows);
@@ -1202,14 +1424,26 @@ fn event_loop(
                 detailed,
                 agent_sort,
                 &teams,
-                &expanded,
+                &expanded_pins,
                 &focused,
                 &focused_sessions,
                 snapshot.as_ref(),
             );
+            pin_order.sort(&mut focus_cards);
         }
         let shown_focus = visible_focus_cards(content_height, notice, focus_cards.len());
-        let viewport = SidebarViewport::new(content_height, notice, shown_focus);
+        if dirty {
+            pinned_entries = pinned_sidebar_entries(&focus_cards, shown_focus, state_filter);
+            let leading: Vec<_> = pinned_entries
+                .iter()
+                .map(|card| (Rect::new(0, 0, 1, 1), card.action()))
+                .collect();
+            navigation.set_leading_actions(&leading);
+        }
+        let shown_entries = visible_focus_cards(content_height, notice, pinned_entries.len());
+        pinned_scroll = pinned_scroll.min(pinned_entries.len().saturating_sub(shown_entries));
+        let shown_pins = &pinned_entries[pinned_scroll..pinned_scroll + shown_entries];
+        let viewport = SidebarViewport::new(content_height, notice, shown_entries);
         navigation.set_viewport(Rect::new(
             0,
             viewport.first_row as u16,
@@ -1217,19 +1451,6 @@ fn event_loop(
             viewport.row_height as u16,
         ));
         let status_counts = agent_state_counts(snapshot.as_ref());
-        let leading: Vec<_> = action_regions(
-            Rect::new(0, 0, size.width, size.height),
-            view,
-            agent_sort,
-            popup_mode(),
-            status_counts,
-            &focus_cards[..shown_focus],
-            focus_cards.len(),
-        )
-        .into_iter()
-        .filter(|(_, action)| matches!(action, Action::Focus(_) | Action::FocusSession(_)))
-        .collect();
-        navigation.set_leading_actions(&leading);
         if dirty {
             terminal.draw(|frame| {
                 let area = frame.area();
@@ -1248,20 +1469,16 @@ fn event_loop(
                     hovered_action,
                     palette,
                 )];
-                for card in focus_cards.iter().take(shown_focus) {
+                for card in shown_pins {
                     let action = card.action();
                     let selected = navigation.focused_action() == Some(&action);
                     let lines = render_pinned_card_with_palette(
                         card, selected, area.width, palette, &branches,
                     );
-                    let foreground_state = match card {
-                        PinnedCard::Agent(card) => card
-                            .agent
-                            .as_ref()
-                            .filter(|agent| is_foreground_agent(agent, foreground_pane.as_deref()))
-                            .map(|agent| agent.display_state),
-                        PinnedCard::Session(_) => None,
-                    };
+                    let foreground_state = card
+                        .agent()
+                        .filter(|agent| is_foreground_agent(agent, foreground_pane.as_deref()))
+                        .map(|agent| agent.display_state);
                     header.extend(lines.map(|line| {
                         let line = if let Some(state) = foreground_state {
                             mark_foreground(line, state, palette)
@@ -1436,10 +1653,16 @@ fn event_loop(
                     KeyCode::Char('p') => {
                         let result = match navigation.focused_action() {
                             Some(Action::Focus(window)) => {
-                                let assistant =
-                                    focused.get(window).is_some_and(|item| item.assistant);
-                                Some(toggle_focus(server, window, assistant))
+                                Some(toggle_focus(server, window, focused.get(window)))
                             }
+                            Some(Action::FocusMember(id)) => pinned_entries
+                                .iter()
+                                .find(|card| matches!(card, PinnedCard::Worker(agent, _) if agent.instance_id == *id))
+                                .and_then(PinnedCard::agent)
+                                .map(|agent| {
+                                    let window = &agent.target.window_id;
+                                    toggle_focus(server, window, focused.get(window))
+                                }),
                             Some(Action::FocusSession(session)) => {
                                 Some(toggle_session_focus(server, session))
                             }
@@ -1450,10 +1673,7 @@ fn event_loop(
                                     }
                                     _ => {
                                         selected_window(&rows, navigation.selected).map(|window| {
-                                            let assistant = focused
-                                                .get(window)
-                                                .is_some_and(|item| item.assistant);
-                                            toggle_focus(server, window, assistant)
+                                            toggle_focus(server, window, focused.get(window))
                                         })
                                     }
                                 }
@@ -1478,6 +1698,7 @@ fn event_loop(
                             &teams,
                             &expanded,
                             state_filter,
+                            &focused,
                             &mut rows,
                             &mut navigation,
                         )?;
@@ -1485,12 +1706,32 @@ fn event_loop(
                         let _ = refresh_tx.try_send(true);
                     }
                     _ if navigation.navigate(key.code) => {
-                        if navigation.focused_action().is_none() {
+                        if let Some(action) = navigation.focused_action() {
+                            if let Some(index) =
+                                pinned_entries.iter().position(|card| card.matches(action))
+                            {
+                                pinned_scroll = pinned_scroll
+                                    .min(index)
+                                    .max((index + 1).saturating_sub(shown_entries));
+                            }
+                        } else {
                             navigation.selection_visible = true;
                         }
                     }
                     KeyCode::Char(' ' | 'h' | 'l') | KeyCode::Left | KeyCode::Right => {
-                        if navigation.selection_visible
+                        let pin_team = navigation
+                            .focused_action()
+                            .and_then(|action| {
+                                pinned_entries.iter().find(|card| card.matches(action))
+                            })
+                            .and_then(PinnedCard::team)
+                            .map(|(_, team)| team)
+                            .filter(|team| team.workers > 0);
+                        if let Some(team) = pin_team {
+                            if let Some(open) = key_event_direction(key.code, team.expanded) {
+                                set_team_expanded(&mut expanded_pins, &team.key, open);
+                            }
+                        } else if navigation.selection_visible
                             && let Some(Row::Team(_, summary) | Row::TeamSub(_, _, summary)) =
                                 rows.get(navigation.selected)
                         {
@@ -1500,13 +1741,9 @@ fn event_loop(
                                     Some(open) => open,
                                     None => expanded.contains(&team_key),
                                 };
-                            if open {
-                                expanded.insert(team_key);
-                            } else {
-                                expanded.remove(&team_key);
-                            }
+                            set_team_expanded(&mut expanded, &team_key, open);
                             if let Some(snapshot) = &snapshot {
-                                rows = view_rows(
+                                rows = sidebar_rows(
                                     snapshot,
                                     detailed,
                                     agent_sort,
@@ -1514,6 +1751,7 @@ fn event_loop(
                                     &expanded,
                                     view,
                                     state_filter,
+                                    &focused,
                                 );
                                 navigation.replace_rows(rows.iter().map(selection_key).collect());
                             }
@@ -1521,15 +1759,16 @@ fn event_loop(
                     }
                     KeyCode::Enter => {
                         let navigated = match navigation.focused_action() {
-                            Some(action @ (Action::Focus(_) | Action::FocusSession(_))) => {
-                                focus_cards
-                                    .iter()
-                                    .take(shown_focus)
-                                    .find(|card| card.action() == *action)
-                                    .map(activate_pinned)
-                                    .transpose()?
-                                    .unwrap_or(false)
-                            }
+                            Some(
+                                action @ (Action::Focus(_)
+                                | Action::FocusSession(_)
+                                | Action::FocusMember(_)),
+                            ) => pinned_entries
+                                .iter()
+                                .find(|card| card.matches(action))
+                                .map(activate_pinned)
+                                .transpose()?
+                                .unwrap_or(false),
                             _ if navigation.selection_visible => {
                                 activate(&rows, navigation.selected)?
                             }
@@ -1541,14 +1780,22 @@ fn event_loop(
                     }
                     KeyCode::Char('m') => {
                         let shown = match navigation.focused_action() {
-                            Some(action @ (Action::Focus(_) | Action::FocusSession(_))) => {
-                                if let Some((index, card)) = focus_cards
+                            Some(
+                                action @ (Action::Focus(_)
+                                | Action::FocusSession(_)
+                                | Action::FocusMember(_)),
+                            ) => {
+                                if let Some((index, card)) = shown_pins
                                     .iter()
-                                    .take(shown_focus)
                                     .enumerate()
-                                    .find(|(_, card)| card.action() == *action)
+                                    .find(|(_, card)| card.matches(action))
                                 {
-                                    show_pinned_card_menu(card, Some((0, 1 + 2 * index as u16)))?
+                                    show_pinned_card_menu(
+                                        card,
+                                        Some((0, 1 + 2 * index as u16)),
+                                        &focused,
+                                        &focused_sessions,
+                                    )?
                                 } else {
                                     false
                                 }
@@ -1571,10 +1818,30 @@ fn event_loop(
                             return Ok(());
                         }
                     }
+                    _ if close_target::is_shortcut(key) => {
+                        let selected = match navigation.focused_action() {
+                            Some(action @ (Action::Focus(_) | Action::FocusMember(_))) => {
+                                pinned_entries
+                                    .iter()
+                                    .find(|card| card.matches(action))
+                                    .and_then(PinnedCard::agent)
+                            }
+                            None if navigation.selection_visible => rows
+                                .get(navigation.selected)
+                                .filter(|row| !matches!(row, Row::Conversation(..)))
+                                .and_then(row_agent),
+                            _ => None,
+                        };
+                        if let Some(agent) = selected
+                            && confirm_agent_close(server, agent)?
+                        {
+                            return Ok(());
+                        }
+                    }
                     KeyCode::Char('d') => {
                         detailed = !detailed;
                         if let Some(snapshot) = &snapshot {
-                            rows = view_rows(
+                            rows = sidebar_rows(
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -1582,6 +1849,7 @@ fn event_loop(
                                 &expanded,
                                 view,
                                 state_filter,
+                                &focused,
                             );
                             navigation.replace_rows(rows.iter().map(selection_key).collect());
                         }
@@ -1634,14 +1902,30 @@ fn event_loop(
                 }
             }
             Event::Mouse(mouse) => {
+                if mouse.row > 0
+                    && usize::from(mouse.row) <= shown_entries * 2
+                    && pinned_entries.len() > shown_entries
+                {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            pinned_scroll = pinned_scroll.saturating_sub(1);
+                            continue;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            pinned_scroll += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let mut actions = action_regions(
                     Rect::new(0, 0, size.width, size.height),
                     view,
                     agent_sort,
                     popup_mode(),
                     status_counts,
-                    &focus_cards[..shown_focus],
-                    focus_cards.len(),
+                    shown_pins,
+                    (shown_focus, focus_cards.len()),
                 );
                 if view == SidebarView::Sessions && size.width >= 8 {
                     for index in navigation.visible_rows() {
@@ -1663,7 +1947,11 @@ fn event_loop(
                             matches!(
                                 hit,
                                 Hit::Item(_)
-                                    | Hit::Action(Action::Focus(_) | Action::FocusSession(_))
+                                    | Hit::Action(
+                                        Action::Focus(_)
+                                            | Action::FocusSession(_)
+                                            | Action::FocusMember(_)
+                                    )
                             )
                         })
                         .map(|hit| (hit, false))
@@ -1685,6 +1973,7 @@ fn event_loop(
                             &teams,
                             &expanded,
                             state_filter,
+                            &focused,
                             &mut rows,
                             &mut navigation,
                         )?;
@@ -1716,7 +2005,7 @@ fn event_loop(
                         };
                         state_filter.toggle(state);
                         if let Some(snapshot) = &snapshot {
-                            rows = view_rows(
+                            rows = sidebar_rows(
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -1724,6 +2013,7 @@ fn event_loop(
                                 &expanded,
                                 view,
                                 state_filter,
+                                &focused,
                             );
                             navigation = sidebar_navigation(&rows);
                             if let Some(index) = selected.as_ref().and_then(|selected| {
@@ -1743,7 +2033,7 @@ fn event_loop(
                         pending_sort = Some((agent_sort, Instant::now()));
                         let _ = refresh_tx.try_send(true);
                         if let Some(snapshot) = &snapshot {
-                            rows = view_rows(
+                            rows = sidebar_rows(
                                 snapshot,
                                 detailed,
                                 agent_sort,
@@ -1751,18 +2041,36 @@ fn event_loop(
                                 &expanded,
                                 view,
                                 state_filter,
+                                &focused,
                             );
                             navigation = sidebar_navigation(&rows);
                         }
                     }
-                    Hit::Action(action @ (Action::Focus(_) | Action::FocusSession(_))) => {
-                        if let Some(card) = focus_cards
+                    Hit::Action(
+                        action @ (Action::Focus(_)
+                        | Action::FocusSession(_)
+                        | Action::FocusMember(_)),
+                    ) => {
+                        if let Some((index, card)) = shown_pins
                             .iter()
-                            .take(shown_focus)
-                            .find(|card| card.action() == action)
+                            .enumerate()
+                            .find(|(_, card)| card.matches(&action))
                         {
+                            if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                                && usize::from(mouse.row) == 1 + 2 * index
+                                && let Some((agent, team)) = card.team()
+                                && team_arrow_hit(agent, team, mouse.column, size.width)
+                            {
+                                set_team_expanded(&mut expanded_pins, &team.key, !team.expanded);
+                                continue;
+                            }
                             let navigated = if right_click {
-                                show_pinned_card_menu(card, Some((mouse.column, mouse.row)))?
+                                show_pinned_card_menu(
+                                    card,
+                                    Some((mouse.column, mouse.row)),
+                                    &focused,
+                                    &focused_sessions,
+                                )?
                             } else {
                                 was_selected && activate_pinned(card)?
                             };
@@ -1774,28 +2082,25 @@ fn event_loop(
                     Hit::Item(_) => {
                         let clicked_row = navigation.scroll
                             + usize::from(mouse.row.saturating_sub(viewport.first_row as u16));
-                        if mouse.kind == MouseEventKind::Up(MouseButton::Left) && mouse.column <= 2
+                        if mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                            && let Some(Row::Team(agent, summary)) = rows.get(clicked_row)
+                            && team_arrow_hit(agent, summary, mouse.column, size.width)
                         {
-                            if let Some(Row::Team(_, summary)) = rows.get(clicked_row) {
-                                let key = summary.key.clone();
-                                if !expanded.remove(&key) {
-                                    expanded.insert(key);
-                                }
-                                if let Some(snapshot) = &snapshot {
-                                    rows = view_rows(
-                                        snapshot,
-                                        detailed,
-                                        agent_sort,
-                                        &teams,
-                                        &expanded,
-                                        view,
-                                        state_filter,
-                                    );
-                                    navigation
-                                        .replace_rows(rows.iter().map(selection_key).collect());
-                                }
-                                continue;
+                            set_team_expanded(&mut expanded, &summary.key, !summary.expanded);
+                            if let Some(snapshot) = &snapshot {
+                                rows = sidebar_rows(
+                                    snapshot,
+                                    detailed,
+                                    agent_sort,
+                                    &teams,
+                                    &expanded,
+                                    view,
+                                    state_filter,
+                                    &focused,
+                                );
+                                navigation.replace_rows(rows.iter().map(selection_key).collect());
                             }
+                            continue;
                         }
                         let navigated = if right_click {
                             show_row_menu(
@@ -1888,6 +2193,8 @@ fn fetch_sidebar_frame(
 // A snapshot and its team identities form one display frame. A temporary
 // tmux inventory failure must not promote retained workers to ordinary agents.
 fn sidebar_state(
+    paths: &Paths,
+    server: &ServerIdentity,
     mut snapshot: Snapshot,
     shared: Option<&crate::tmux::SurfaceInventory>,
 ) -> Result<SidebarFrame, String> {
@@ -1895,12 +2202,277 @@ fn sidebar_state(
         .and_then(|surface| Some((surface, surface.sidebar.as_ref()?)))
         .ok_or_else(|| "shared sidebar inventory unavailable".to_owned())?;
     prune_closed_pane_tombstones(&mut snapshot, &data.live_panes);
+    let mut data = data.clone();
+    add_fixed_direction_pins(&snapshot, &surface.directions, &mut data);
     Ok(SidebarFrame {
         snapshot,
-        data: data.clone(),
+        data,
+        pin_order: SidebarPinOrder {
+            stored: sidebar_pin_order::read(paths, server).unwrap_or_default(),
+            panes: surface.pin_panes.clone(),
+        },
         foreground_pane: source_pane()
             .and_then(|source| foreground_pane(surface, &source).map(str::to_owned)),
     })
+}
+
+fn fixed_direction_pin_rank(name: &str) -> Option<u8> {
+    match name {
+        "Inbox" => Some(0),
+        "Retrospective" => Some(1),
+        _ => None,
+    }
+}
+
+fn add_fixed_direction_pins(
+    snapshot: &Snapshot,
+    roles: &[crate::direction::PaneRole],
+    data: &mut SharedSidebarData,
+) {
+    for session in &snapshot.sessions {
+        let Some(rank) = fixed_direction_pin_rank(&session.session_name) else {
+            continue;
+        };
+        let roles = roles.iter().filter(|role| {
+            role.session == session.session_id && uuid::Uuid::parse_str(&role.direction).is_ok()
+        });
+        let mut experts = roles.filter(|role| role.is_expert() && !role.dead);
+        let Some(expert) = experts.next() else {
+            continue;
+        };
+        if experts.next().is_some() {
+            continue;
+        }
+        let Some(agent) = snapshot.agents.iter().find(|agent| {
+            !agent.exited
+                && !agent.stale
+                && agent.target.session_id == session.session_id
+                && agent.target.window_id == expert.window
+                && agent.target.pane_id == expert.pane
+        }) else {
+            continue;
+        };
+        let assistant = data
+            .focused
+            .get(&expert.window)
+            .is_some_and(|window| window.assistant);
+        data.focused.insert(
+            expert.window.clone(),
+            FocusWindow {
+                id: expert.window.clone(),
+                session_id: session.session_id.clone(),
+                session_name: session.session_name.clone(),
+                name: session.session_name.clone(),
+                index: agent.target.window_index,
+                pane: expert.pane.clone(),
+                state: agent.display_state,
+                assistant,
+                fixed_rank: Some(rank),
+            },
+        );
+    }
+}
+
+/// Export the native Sidebar presentation without returning the tmux surface.
+pub fn add_web_view(
+    paths: &Paths,
+    server: &ServerIdentity,
+    value: &mut serde_json::Value,
+    hidden: &[DisplayState],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+
+    let mut surface = value
+        .as_object_mut()
+        .ok_or("invalid Workbench snapshot")?
+        .remove("_workbench_surface")
+        .and_then(|value| serde_json::from_value::<crate::tmux::SurfaceInventory>(value).ok())
+        .filter(|surface| surface.sidebar.is_some());
+    let snapshot: Snapshot = serde_json::from_value(value.clone())?;
+    // An observer or an older running daemon can supply the snapshot without
+    // the inventory. Read the same tmux surface in the calling process.
+    if surface.is_none() {
+        let probe = crate::tmux::Tmux::new(server.clone()).surface_probe()?;
+        surface = probe.surface.map(|mut surface| {
+            surface.sidebar = shared_sidebar_data(paths, server, &snapshot, &mut None, &surface);
+            surface
+        });
+    }
+    let SidebarFrame {
+        snapshot,
+        data,
+        pin_order,
+        ..
+    } = sidebar_state(paths, server, snapshot, surface.as_ref())?;
+    let palette = surface
+        .as_ref()
+        .map(SidebarPalette::from_surface)
+        .unwrap_or_default();
+    let sort = persisted_agent_sort(paths)
+        .or(data.sort)
+        .unwrap_or_else(|| {
+            Config::load(&paths.config_file())
+                .unwrap_or_default()
+                .sidebar
+                .agent_sort
+        });
+    let mut filter = AgentStateFilter::default();
+    for state in FILTERED_AGENT_STATES {
+        if hidden.contains(&state) {
+            filter.toggle(state);
+        }
+    }
+    let expanded: HashSet<_> = data
+        .teams
+        .values()
+        .map(|member| member.key.clone())
+        .collect();
+    let rows =
+        |view, filter| view_rows(&snapshot, false, sort, &data.teams, &expanded, view, filter);
+    let agents: Vec<_> = rows(SidebarView::Agents, filter)
+        .into_iter()
+        .filter_map(|row| match row {
+            Row::AgentGroup(name) => Some(json!({ "group": name })),
+            Row::Agent(agent) => Some(json!({ "id": agent.instance_id })),
+            Row::Team(agent, team) => Some(json!({
+                "id": agent.instance_id,
+                "team": { "workers": team.workers, "blocked": team.blocked, "done": team.done, "direction": team.direction() },
+                "expert": team.direction(),
+            })),
+            Row::TeamWorker(agent, worker) => Some(json!({
+                "id": agent.instance_id, "worker": { "name": worker.name, "title": worker.title, "direction": worker.direction },
+            })),
+            _ => None,
+        })
+        .collect();
+    let sessions: Vec<_> = rows(SidebarView::Sessions, AgentStateFilter::default())
+        .into_iter()
+        .filter_map(|row| match row {
+            Row::Session(session) => Some(session.session_id),
+            _ => None,
+        })
+        .collect();
+    let mut pinned_cards = build_pinned_cards(
+        SidebarView::Agents,
+        false,
+        sort,
+        &data.teams,
+        &expanded,
+        &data.focused,
+        &data.sessions,
+        Some(&snapshot),
+    );
+    pin_order.sort(&mut pinned_cards);
+    let pinned: Vec<_> = pinned_cards
+        .into_iter()
+        .filter_map(|card| match card {
+            PinnedCard::Agent(card) => Some(json!({
+                "orderKey": pin_order.key(&card),
+                "window": card.window.id,
+                "session": card.window.session_id,
+                "pane": card.window.pane,
+                "title": card.window.name,
+                "state": card.window.state,
+                "assistant": card.window.assistant,
+                "agent": card.agent.map(|agent| agent.instance_id),
+            })),
+            _ => None,
+        })
+        .collect();
+    let pinned_sessions: Vec<_> = build_pinned_cards(
+        SidebarView::Sessions,
+        false,
+        sort,
+        &data.teams,
+        &expanded,
+        &data.focused,
+        &data.sessions,
+        Some(&snapshot),
+    )
+    .into_iter()
+    .filter_map(|card| match card {
+        PinnedCard::Session(session) => Some(session.session_id),
+        _ => None,
+    })
+    .collect();
+    let stats: Vec<_> = FILTERED_AGENT_STATES
+        .into_iter()
+        .zip(agent_state_counts(Some(&snapshot)))
+        .map(|(state, count)| json!({ "state": state, "count": count }))
+        .collect();
+    let colors = FILTERED_AGENT_STATES
+        .into_iter()
+        .chain([DisplayState::Unknown])
+        .map(|state| {
+            let key = serde_json::to_value(state)?;
+            Ok((
+                key.as_str().unwrap().to_owned(),
+                json!(css_color(
+                    state_color_with_palette(state, palette),
+                    palette.muted
+                )),
+            ))
+        })
+        .collect::<Result<serde_json::Map<String, serde_json::Value>, serde_json::Error>>()?;
+    *value = serde_json::to_value(snapshot)?;
+    value["sidebar"] = json!({
+        "sort": sort,
+        "stats": stats,
+        "colors": colors,
+        "agentRows": agents,
+        "sessionRows": sessions,
+        "pinnedAgents": pinned,
+        "sharedPinOrder": pin_order.stored.is_some(),
+        "pinnedSessions": pinned_sessions,
+        "branches": data.branches,
+        "launchTool": crate::status_menu::web_launch_tool(paths),
+        "directionLaunch": crate::direction::available().is_ok(),
+    });
+    Ok(())
+}
+
+fn css_color(color: Color, muted: Color) -> String {
+    const ANSI: [u32; 16] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f,
+        0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    let index = match color {
+        Color::Rgb(red, green, blue) => return format!("#{red:02x}{green:02x}{blue:02x}"),
+        Color::Indexed(index) => index,
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::DarkGray => 8,
+        Color::LightRed => 9,
+        Color::LightGreen => 10,
+        Color::LightYellow => 11,
+        Color::LightBlue => 12,
+        Color::LightMagenta => 13,
+        Color::LightCyan => 14,
+        Color::White => 15,
+        Color::Reset if muted != Color::Reset => return css_color(muted, Color::Reset),
+        Color::Reset => return "#8d95a3".into(),
+    };
+    match index {
+        0..=15 => format!("#{:06x}", ANSI[usize::from(index)]),
+        16..=231 => {
+            let cube = index - 16;
+            let level = [0, 95, 135, 175, 215, 255];
+            let red = level[usize::from(cube / 36)];
+            let green = level[usize::from(cube / 6 % 6)];
+            let blue = level[usize::from(cube % 6)];
+            format!("#{red:02x}{green:02x}{blue:02x}")
+        }
+        _ => {
+            let gray = 8 + (index - 232) * 10;
+            format!("#{gray:02x}{gray:02x}{gray:02x}")
+        }
+    }
 }
 
 fn foreground_pane<'a>(
@@ -1991,7 +2563,12 @@ fn build_team_rows_filtered(
     state_filter: AgentStateFilter,
 ) -> Vec<Row> {
     let mut agents = snapshot.agents.clone();
-    agents.retain(|agent| state_filter.is_visible(agent.display_state));
+    agents.retain(|agent| {
+        state_filter.is_visible(agent.display_state)
+            || teams
+                .get(&agent.target.pane_id)
+                .is_some_and(|member| member.name == "lead" && member.key.starts_with("direction:"))
+    });
     agents.sort_by_key(stable_agent_key);
     // Only group live agents when the validated lead is present. Unmatched
     // agents remain visible independently.
@@ -2165,6 +2742,74 @@ fn view_rows(
     }
 }
 
+fn sidebar_rows(
+    snapshot: &Snapshot,
+    detailed: bool,
+    sort: AgentSort,
+    teams: &TeamIndex,
+    expanded: &HashSet<String>,
+    view: SidebarView,
+    state_filter: AgentStateFilter,
+    focused: &FocusWindows,
+) -> Vec<Row> {
+    let rows = view_rows(
+        snapshot,
+        detailed,
+        sort,
+        teams,
+        expanded,
+        view,
+        state_filter,
+    );
+    if view != SidebarView::Agents || focused.is_empty() {
+        return rows;
+    }
+    let pins = build_pinned_cards(
+        view,
+        detailed,
+        sort,
+        teams,
+        expanded,
+        focused,
+        &FocusSessions::default(),
+        Some(snapshot),
+    );
+    let pinned: HashSet<_> = pins
+        .iter()
+        .filter_map(PinnedCard::agent)
+        .map(|agent| &agent.instance_id)
+        .collect();
+    let mut result = Vec::new();
+    let mut heading = None;
+    let mut hide_team_workers = false;
+    let mut hidden = false;
+    for row in rows {
+        match &row {
+            Row::AgentGroup(_) => {
+                heading = Some(row);
+                continue;
+            }
+            Row::Team(agent, _) => {
+                hidden = pinned.contains(&agent.instance_id);
+                hide_team_workers = hidden;
+            }
+            Row::Agent(agent) => {
+                hidden = pinned.contains(&agent.instance_id);
+                hide_team_workers = false;
+            }
+            Row::TeamWorker(agent, _) => {
+                hidden = hide_team_workers || pinned.contains(&agent.instance_id)
+            }
+            _ => {}
+        }
+        if !hidden {
+            result.extend(heading.take());
+            result.push(row);
+        }
+    }
+    result
+}
+
 fn build_pinned_cards(
     view: SidebarView,
     detailed: bool,
@@ -2190,10 +2835,23 @@ fn build_pinned_cards(
                     )
                 })
                 .unwrap_or_default();
-            build_focus_cards(&rows, focused)
-                .into_iter()
-                .map(PinnedCard::Agent)
-                .collect()
+            let mut cards = build_focus_cards(&rows, focused);
+            for card in &mut cards {
+                if card.agent.is_none() {
+                    card.agent = snapshot
+                        .into_iter()
+                        .flat_map(|value| &value.agents)
+                        .find(|agent| {
+                            !agent.exited
+                                && agent.target.window_id == card.window.id
+                                && teams
+                                    .get(&agent.target.pane_id)
+                                    .is_some_and(|member| member.key.starts_with("direction:"))
+                        })
+                        .cloned();
+                }
+            }
+            cards.into_iter().map(PinnedCard::Agent).collect()
         }
         SidebarView::Sessions => {
             let mut sessions: Vec<_> = snapshot
@@ -2216,41 +2874,81 @@ fn build_focus_cards(rows: &[Row], focused: &FocusWindows) -> Vec<FocusCard> {
             window,
             agent: None,
             team: None,
+            workers: Vec::new(),
         })
         .collect();
     cards.sort_by(|a, b| {
         (
+            a.window.fixed_rank.unwrap_or(u8::MAX),
             !a.window.assistant,
             &a.window.session_name,
             a.window.index,
             &a.window.id,
         )
             .cmp(&(
+                b.window.fixed_rank.unwrap_or(u8::MAX),
                 !b.window.assistant,
                 &b.window.session_name,
                 b.window.index,
                 &b.window.id,
             ))
     });
+    let mut team_card = None;
     for row in rows {
+        if let Row::TeamWorker(agent, worker) = row {
+            if let Some(index) = team_card {
+                let card: &mut FocusCard = &mut cards[index];
+                card.workers.push((agent.clone(), worker.clone()));
+            }
+            continue;
+        }
         let (agent, team) = match row {
             Row::Team(agent, summary) => (agent, Some(summary)),
             Row::Agent(agent) => (agent, None),
             _ => continue,
         };
+        team_card = None;
         if agent.exited {
             continue;
         }
-        if let Some(card) = cards
-            .iter_mut()
-            .find(|card| card.window.id == agent.target.window_id)
-            && (card.agent.is_none() || (team.is_some() && card.team.is_none()))
+        if let Some(index) = cards
+            .iter()
+            .position(|card| card.window.id == agent.target.window_id)
         {
-            card.agent = Some(agent.clone());
-            card.team = team.cloned();
+            let card = &mut cards[index];
+            if card.agent.is_none() || (team.is_some() && card.team.is_none()) {
+                card.agent = Some(agent.clone());
+                card.team = team.cloned();
+            }
+            if team.is_some() {
+                team_card = Some(index);
+            }
         }
     }
     cards
+}
+
+fn pinned_sidebar_entries(
+    cards: &[PinnedCard],
+    shown: usize,
+    filter: AgentStateFilter,
+) -> Vec<PinnedCard> {
+    let pinned: HashSet<_> = cards
+        .iter()
+        .filter_map(PinnedCard::agent)
+        .map(|agent| &agent.instance_id)
+        .collect();
+    let mut entries = Vec::new();
+    for card in cards.iter().take(shown) {
+        entries.push(card.clone());
+        if let PinnedCard::Agent(card) = card {
+            entries.extend(card.workers.iter().filter_map(|(agent, worker)| {
+                (filter.is_visible(agent.display_state) && !pinned.contains(&agent.instance_id))
+                    .then(|| PinnedCard::Worker(agent.clone(), worker.clone()))
+            }));
+        }
+    }
+    entries
 }
 
 fn visible_focus_cards(content_height: usize, notice: Option<&str>, count: usize) -> usize {
@@ -2274,11 +2972,18 @@ fn render_focus_card_with_palette(
 ) -> [Line<'static>; 2] {
     let title = if let Some(agent) = &card.agent {
         let mut agent = agent.clone();
-        if card.window.assistant {
+        if card.window.fixed_rank.is_some() {
+            agent.thread_name = Some(card.window.session_name.clone());
+        } else if card.window.assistant {
             agent.thread_name =
                 Some(crate::ui_language::text("Personal assistant", "个人助理").into());
         }
-        render_row_with_palette(&Row::Agent(agent), selected, width, palette)
+        let row = if let Some(team) = &card.team {
+            Row::Team(agent, team.clone())
+        } else {
+            Row::Agent(agent)
+        };
+        render_row_with_palette(&row, selected, width, palette)
     } else {
         let title = if card.window.assistant {
             crate::ui_language::text("Personal assistant", "个人助理")
@@ -2338,6 +3043,20 @@ fn render_pinned_card_with_palette(
 ) -> [Line<'static>; 2] {
     match card {
         PinnedCard::Agent(card) => render_focus_card_with_palette(card, selected, width, palette),
+        PinnedCard::Worker(agent, worker) => [
+            render_row_with_palette(
+                &Row::TeamWorker(agent.clone(), worker.clone()),
+                selected,
+                width,
+                palette,
+            ),
+            render_row_with_palette(
+                &Row::TeamWorkerSub(agent.clone(), worker.clone()),
+                selected,
+                width,
+                palette,
+            ),
+        ],
         PinnedCard::Session(session) => {
             let title =
                 render_row_with_palette(&Row::Session(session.clone()), selected, width, palette);
@@ -2423,7 +3142,7 @@ fn persisted_sidebar_view(paths: &Paths) -> Option<SidebarView> {
     }
 }
 
-fn persist_agent_sort(paths: &Paths, sort: AgentSort) -> io::Result<()> {
+pub fn persist_agent_sort(paths: &Paths, sort: AgentSort) -> io::Result<()> {
     std::fs::create_dir_all(&paths.state_dir)?;
     std::fs::write(
         paths.state_dir.join("sidebar-agent-sort"),
@@ -2562,6 +3281,9 @@ fn render_row_with_branches(
                 .map(String::as_str);
             context_line_with_palette(&session_context(session, branch), width, selected, palette)
         }
+        Row::Team(agent, summary) if summary.direction() => {
+            direction_title_line(agent, summary, selected, width, palette).0
+        }
         Row::Team(agent, summary) => icon_title_line_with_palette(
             if summary.expanded { "▾" } else { "▸" },
             agent_topic(agent),
@@ -2572,7 +3294,15 @@ fn render_row_with_branches(
             palette,
         ),
         Row::TeamSub(agent, sort, summary) => {
-            let mut text = if crate::ui_language::name() == "zh" {
+            let mut text = if summary.direction() {
+                match (crate::ui_language::name(), summary.workers) {
+                    ("zh", 0) => "   负责人".into(),
+                    ("zh", count) => format!("   负责人（{count} 个执行者）"),
+                    (_, 0) => "   Owner".into(),
+                    (_, 1) => "   Owner (1 Executor)".into(),
+                    (_, count) => format!("   Owner ({count} Executors)"),
+                }
+            } else if crate::ui_language::name() == "zh" {
                 format!("   {} 个工作代理", summary.workers)
             } else {
                 format!(
@@ -2603,8 +3333,9 @@ fn render_row_with_branches(
             )
         }
         Row::TeamWorker(agent, display) => {
-            let title = format!("   └ {} {}", glyph(agent.display_state), display.title);
-            aligned_line_with_palette(
+            let dot = glyph(agent.display_state);
+            let title = format!("   └ {dot} {}", display.title);
+            let mut line = aligned_line_with_palette(
                 title,
                 String::new(),
                 width,
@@ -2612,10 +3343,31 @@ fn render_row_with_branches(
                 muted_style_with_palette(palette),
                 selected,
                 palette,
-            )
+            );
+            let title_span = &line.spans[0];
+            if display.direction
+                && let Some((prefix, suffix)) = title_span.content.split_once(dot)
+            {
+                let style = title_span.style;
+                let dot_style = style.fg(state_color_with_palette(agent.display_state, palette));
+                let title_spans = [
+                    Span::styled(prefix.to_owned(), style),
+                    Span::styled(dot, dot_style),
+                    Span::styled(suffix.to_owned(), style),
+                ];
+                line.spans.splice(..1, title_spans);
+            }
+            line
         }
         Row::TeamWorkerSub(agent, display) => aligned_line_with_palette(
-            format!("       {}", display.name),
+            format!(
+                "       {}",
+                if display.direction {
+                    crate::ui_language::text("Executor", "执行者")
+                } else {
+                    &display.name
+                }
+            ),
             agent_status(agent),
             width,
             muted_style_with_palette(palette),
@@ -3288,6 +4040,55 @@ fn render_close_with_palette(
     ])
 }
 
+fn direction_title_line(
+    agent: &AgentSnapshot,
+    team: &TeamSummary,
+    selected: bool,
+    width: u16,
+    palette: SidebarPalette,
+) -> (Line<'static>, Option<u16>) {
+    let disclosure = team.workers > 0 && width >= 5;
+    let mut line = icon_title_line_with_palette(
+        glyph(agent.display_state),
+        &agent.target.session_name,
+        width - 2 * u16::from(disclosure),
+        Style::default().fg(state_color_with_palette(agent.display_state, palette)),
+        Style::default()
+            .fg(palette.foreground)
+            .add_modifier(Modifier::BOLD),
+        selected,
+        palette,
+    );
+    let column = disclosure.then(|| {
+        let padding = line.spans.pop().expect("title line includes padding");
+        let column = (line.width() + 1) as u16;
+        let arrow = if team.expanded { " ▾" } else { " ▸" };
+        line.spans
+            .push(Span::styled(arrow, padding.style.fg(palette.muted)));
+        line.spans.push(padding);
+        column
+    });
+    (line, column)
+}
+
+fn team_arrow_hit(agent: &AgentSnapshot, team: &TeamSummary, column: u16, width: u16) -> bool {
+    if team.direction() {
+        direction_title_line(agent, team, false, width, SidebarPalette::default())
+            .1
+            .is_some_and(|arrow| column == arrow || column + 1 == arrow)
+    } else {
+        column <= 2
+    }
+}
+
+fn set_team_expanded(expanded: &mut HashSet<String>, key: &str, open: bool) {
+    if open {
+        expanded.insert(key.to_owned());
+    } else {
+        expanded.remove(key);
+    }
+}
+
 fn action_regions(
     area: Rect,
     view: SidebarView,
@@ -3295,7 +4096,7 @@ fn action_regions(
     is_popup: bool,
     counts: [usize; 4],
     focus_cards: &[PinnedCard],
-    total_focus: usize,
+    (shown_focus, total_focus): (usize, usize),
 ) -> Vec<(Rect, Action)> {
     let mut actions = vec![];
     if area.height > 0 {
@@ -3321,7 +4122,7 @@ fn action_regions(
             view,
             agent_sort,
             total_focus,
-            focus_cards.len(),
+            shown_focus,
             counts,
             AgentStateFilter::default(),
             None,
@@ -3329,16 +4130,24 @@ fn action_regions(
         )
         .regions(area),
     );
-    for (index, card) in focus_cards.iter().enumerate() {
-        let y = 1 + 2 * index as u16;
-        if y < area.height {
-            actions.push((
-                Rect::new(0, y, area.width, 2.min(area.height - y)),
-                card.action(),
-            ));
-        }
-    }
+    actions.extend(pinned_action_regions(area, focus_cards));
     actions
+}
+
+fn pinned_action_regions(area: Rect, cards: &[PinnedCard]) -> Vec<(Rect, Action)> {
+    cards
+        .iter()
+        .enumerate()
+        .filter_map(|(index, card)| {
+            let y = 1 + 2 * index as u16;
+            (y < area.height).then(|| {
+                (
+                    Rect::new(0, y, area.width, 2.min(area.height - y)),
+                    card.action(),
+                )
+            })
+        })
+        .collect()
 }
 
 fn show_help() -> Result<bool, Box<dyn std::error::Error>> {
@@ -3369,6 +4178,10 @@ fn show_help() -> Result<bool, Box<dyn std::error::Error>> {
             "-点击阻塞/完成/进行中/空闲数字 · 筛选智能体",
         ),
         crate::ui_language::text("-m · item menu", "-m · 项目菜单"),
+        crate::ui_language::text(
+            "-Shift+D · close an idle or done agent",
+            "-Shift+D · 关闭空闲或已完成的智能体",
+        ),
         crate::ui_language::text("-N · projects", "-N · 项目"),
         crate::ui_language::text("-i · temporary Git tool", "-i · 临时 Git 工具"),
         crate::ui_language::text("-W · new workspace", "-W · 新建工作区"),
@@ -3449,6 +4262,9 @@ fn meaningful_topic(topic: &str) -> bool {
 }
 
 pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
+    if agent.needs_hook_review() {
+        return crate::ui_language::text("Hook review", "Hook 待确认").to_owned();
+    }
     if agent.display_state == DisplayState::Blocked
         && agent.base_state != crate::model::BaseState::Blocked
         && agent.hook_health == crate::model::HookHealth::Conflict
@@ -3796,24 +4612,6 @@ fn selection_key(row: &Row) -> Option<String> {
     }
 }
 
-fn acknowledge_attention(socket: &std::path::Path, event_id: &str) -> Result<(), ClientError> {
-    match call(
-        socket,
-        &Request::new("attention.ack", serde_json::json!({"event_id": event_id})),
-        Duration::from_secs(1),
-    ) {
-        // A rendered row can outlive its event when another client acknowledges
-        // it or the daemon expires it. The desired state is already reached.
-        Err(ClientError::Remote { code, message })
-            if code == "request_failed" && message == "attention event not found" =>
-        {
-            Ok(())
-        }
-        Ok(_) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 fn selected_window(rows: &[Row], selected: usize) -> Option<&str> {
     match rows.get(selected)? {
         Row::Agent(agent)
@@ -3833,12 +4631,15 @@ fn selected_window(rows: &[Row], selected: usize) -> Option<&str> {
 fn toggle_focus(
     server: &ServerIdentity,
     window: &str,
-    assistant: bool,
+    pin: Option<&FocusWindow>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !safe_target(window, '@') {
         return Err("invalid focus window".into());
     }
-    if assistant {
+    if pin.is_some_and(|pin| pin.fixed_rank.is_some()) {
+        return Ok(());
+    }
+    if pin.is_some_and(|pin| pin.assistant) {
         let _ = crate::tmux::Tmux::new(server.clone()).output_with_timeout(
             &[
                 "display-message",
@@ -3938,6 +4739,9 @@ fn activate_pinned(card: &PinnedCard) -> Result<bool, Box<dyn std::error::Error>
     match card {
         PinnedCard::Agent(card) => activate_focus(card),
         PinnedCard::Session(session) => activate(&[Row::Session(session.clone())], 0),
+        PinnedCard::Worker(agent, worker) => {
+            activate(&[Row::TeamWorker(agent.clone(), worker.clone())], 0)
+        }
     }
 }
 
@@ -3989,7 +4793,7 @@ fn show_pinned_menu(
             continue;
         }
         let PinnedCard::Agent(card) = pinned else {
-            unreachable!()
+            continue;
         };
         let pane = card
             .agent
@@ -4002,7 +4806,9 @@ fn show_pinned_menu(
         {
             continue;
         }
-        let title = if card.window.assistant {
+        let title = if card.window.fixed_rank.is_some() {
+            &card.window.session_name
+        } else if card.window.assistant {
             crate::ui_language::text("Personal assistant", "个人助理")
         } else if let Some(agent) = &card.agent {
             agent_topic(agent)
@@ -4075,9 +4881,18 @@ fn show_pinned_menu(
 fn show_pinned_card_menu(
     card: &PinnedCard,
     anchor: Option<(u16, u16)>,
+    focused: &FocusWindows,
+    focused_sessions: &FocusSessions,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match card {
         PinnedCard::Agent(card) => show_focus_menu(card, anchor),
+        PinnedCard::Worker(agent, worker) => show_row_menu(
+            &[Row::TeamWorker(agent.clone(), worker.clone())],
+            0,
+            anchor,
+            focused,
+            focused_sessions,
+        ),
         PinnedCard::Session(session) if safe_target(&session.session_id, '$') => show_menu(
             crate::ui_language::text("Pinned session", "置顶会话"),
             anchor,
@@ -4095,6 +4910,14 @@ fn show_pinned_card_menu(
     }
 }
 
+fn fixed_pin_menu_item() -> (&'static str, &'static str, String) {
+    (
+        crate::ui_language::text("-Always pinned", "-始终置顶"),
+        "",
+        String::new(),
+    )
+}
+
 fn show_focus_menu(
     card: &FocusCard,
     anchor: Option<(u16, u16)>,
@@ -4102,28 +4925,94 @@ fn show_focus_menu(
     if !safe_target(&card.window.id, '@') {
         return Ok(false);
     }
-    if card.window.assistant {
-        return show_menu(
+    let (title, pin) = if card.window.fixed_rank.is_some() {
+        (
+            crate::ui_language::text("Pinned", "置顶"),
+            fixed_pin_menu_item(),
+        )
+    } else if card.window.assistant {
+        (
             crate::ui_language::text("Personal assistant", "个人助理"),
-            anchor,
-            false,
-            &[(
+            (
                 crate::ui_language::text("-Always pinned", "-始终置顶"),
                 "",
                 String::new(),
-            )],
-        );
+            ),
+        )
+    } else {
+        (
+            crate::ui_language::text("Pinned", "置顶"),
+            (
+                crate::ui_language::text("Unpin task", "取消置顶"),
+                "p",
+                format!("set-option -w -u -t {} @agent_focus", card.window.id),
+            ),
+        )
+    };
+    let mut items = vec![pin];
+    if let Some(agent) = &card.agent {
+        items.push(close_menu_item(agent, false)?);
     }
-    show_menu(
-        crate::ui_language::text("Pinned", "置顶"),
-        anchor,
-        false,
-        &[(
-            crate::ui_language::text("Unpin task", "取消置顶"),
-            "p",
-            format!("set-option -w -u -t {} @agent_focus", card.window.id),
-        )],
-    )
+    show_menu(title, anchor, false, &items)
+}
+
+fn confirm_agent_close(
+    server: &ServerIdentity,
+    agent: &AgentSnapshot,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let client = current_client()?;
+    if !close_target::agent_closable(agent) {
+        close_target::report(server, &client, close_target::UNVERIFIED);
+        return Ok(false);
+    }
+    let args = close_target::confirmation_args(
+        server,
+        &agent.target.pane_id,
+        Some(&agent.instance_id),
+        &client,
+    );
+    match args {
+        Ok(args) => run_workbench(&args.iter().map(String::as_str).collect::<Vec<_>>(), true),
+        Err(error) => {
+            close_target::report(server, &client, &error.to_string());
+            Ok(false)
+        }
+    }
+}
+
+fn close_menu_item(
+    agent: &AgentSnapshot,
+    pane: bool,
+) -> Result<(&'static str, &'static str, String), Box<dyn std::error::Error>> {
+    use crate::ui_language::text as tr;
+    let label = if pane {
+        tr("Close pane", "关闭窗格")
+    } else {
+        tr("Close agent", "关闭智能体")
+    };
+    if close_target::agent_closable(agent)
+        && let Ok(args) = close_target::confirmation_args(
+            &ServerIdentity::discover()?,
+            &agent.target.pane_id,
+            (!pane).then_some(agent.instance_id.as_str()),
+            &current_client()?,
+        )
+    {
+        return Ok((
+            label,
+            if pane { "x" } else { "D" },
+            format!(
+                "run-shell -b {}",
+                shell_quote(&close_target::shell_command(&args)?)
+            ),
+        ));
+    }
+    let disabled = if pane {
+        tr("-Close pane", "-关闭窗格")
+    } else {
+        tr("-Close agent", "-关闭智能体")
+    };
+    Ok((disabled, "", String::new()))
 }
 
 fn activate(rows: &[Row], selected: usize) -> Result<bool, Box<dyn std::error::Error>> {
@@ -4306,6 +5195,11 @@ fn show_row_menu(
             }
             let (focus_label, focus_key, focus_command) = if focused
                 .get(&agent.target.window_id)
+                .is_some_and(|item| item.fixed_rank.is_some())
+            {
+                fixed_pin_menu_item()
+            } else if focused
+                .get(&agent.target.window_id)
                 .is_some_and(|item| item.assistant)
             {
                 (
@@ -4367,16 +5261,8 @@ fn show_row_menu(
                         "z",
                         format!("resize-pane -Z -t {}", agent.target.pane_id),
                     ),
-                    (
-                        crate::ui_language::text("Close pane", "关闭窗格"),
-                        "x",
-                        format!(
-                            "confirm-before -t {} -p '{}' 'kill-pane -t {}'",
-                            shell_quote(&current_client()?),
-                            crate::ui_language::text("Close pane?", "关闭窗格？"),
-                            agent.target.pane_id
-                        ),
-                    ),
+                    close_menu_item(agent, false)?,
+                    close_menu_item(agent, true)?,
                 ],
             )
         }
@@ -4449,8 +5335,10 @@ where
         if !safe_target(&pane, '%') {
             return Err("invalid sidebar pane id".into());
         }
+        let server = ServerIdentity::discover()?;
         let mut deferred = format!(
-            "TMUX_PANE={} WORKBENCH_TARGET_CLIENT={} workbench-popup-action {} {}",
+            "TMUX_AGENT_WORKBENCH_TMUX_SOCKET={} TMUX_PANE={} WORKBENCH_TARGET_CLIENT={} workbench-popup-action {} {}",
+            shell_quote(&server.socket_path.to_string_lossy()),
             shell_quote(&pane),
             shell_quote(&client),
             std::process::id(),
@@ -4463,6 +5351,7 @@ where
         // tmux owns this background job, so closing the current popup cannot
         // kill the deferred action with the popup's process group.
         crate::command::new("tmux")
+            .args(server.tmux_args())
             .args(["run-shell", "-b", &deferred])
             .status()?
             .success()
@@ -4484,7 +5373,7 @@ where
     Ok(false)
 }
 
-fn current_client() -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn current_client() -> Result<String, Box<dyn std::error::Error>> {
     if let Ok(client) = std::env::var("WORKBENCH_TARGET_CLIENT")
         && !client.is_empty()
     {
@@ -4613,7 +5502,7 @@ fn safe_target(value: &str, prefix: char) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -4785,6 +5674,176 @@ mod tests {
     }
 
     #[test]
+    fn direction_expert_status_marker_matches_a_regular_agent() {
+        let (snapshot, _) = team_fixture();
+        let mut expert = snapshot.agents[1].clone();
+        let palette = SidebarPalette::default();
+        for state in [
+            DisplayState::Idle,
+            DisplayState::Working,
+            DisplayState::Done,
+            DisplayState::Blocked,
+            DisplayState::Unknown,
+        ] {
+            expert.display_state = state;
+            for (expanded, chevron) in [(false, "▸"), (true, "▾")] {
+                let summary = TeamSummary {
+                    key: "direction:$1".into(),
+                    expanded,
+                    workers: 1,
+                    blocked: 0,
+                    done: 0,
+                };
+                expert.target.session_name = "资源机与远端 Agent".into();
+                let direction = Row::Team(expert.clone(), summary.clone());
+                let ordinary = Row::Agent(expert.clone());
+                for selected in [false, true] {
+                    for width in [16, 40] {
+                        let direction =
+                            render_row_with_palette(&direction, selected, width, palette);
+                        let ordinary = render_row_with_palette(&ordinary, selected, width, palette);
+                        assert_eq!(direction.spans[0], ordinary.spans[0]);
+                        assert_eq!(direction.width(), usize::from(width));
+                        assert_eq!(direction.spans[2].content, format!(" {chevron}"));
+                        let column =
+                            (direction.spans[0].width() + direction.spans[1].width() + 1) as u16;
+                        assert!(team_arrow_hit(&expert, &summary, column, width));
+                        assert!(!team_arrow_hit(&expert, &summary, 1, width));
+                    }
+                }
+            }
+        }
+        let empty = TeamSummary {
+            key: "direction:$1".into(),
+            expanded: false,
+            workers: 0,
+            blocked: 0,
+            done: 0,
+        };
+        let (title, arrow) = direction_title_line(&expert, &empty, false, 40, palette);
+        assert!(arrow.is_none());
+        assert!(!title.to_string().contains(['▸', '▾']));
+    }
+
+    #[test]
+    fn direction_worker_colors_only_the_status_dot() {
+        let (snapshot, _) = team_fixture();
+        let mut worker = snapshot.agents[0].clone();
+        let team_display = WorkerDisplay {
+            title: "Worker task".into(),
+            name: "worker".into(),
+            direction: false,
+        };
+        let direction_display = WorkerDisplay {
+            direction: true,
+            ..team_display.clone()
+        };
+        for palette in [SidebarPalette::light(), SidebarPalette::dark()] {
+            for state in [
+                DisplayState::Working,
+                DisplayState::Done,
+                DisplayState::Idle,
+                DisplayState::Blocked,
+                DisplayState::Unknown,
+            ] {
+                worker.display_state = state;
+                let team = Row::TeamWorker(worker.clone(), team_display.clone());
+                let direction = Row::TeamWorker(worker.clone(), direction_display.clone());
+                for selected in [false, true] {
+                    let normal = render_row_with_palette(&team, selected, 16, palette);
+                    let colored = render_row_with_palette(&direction, selected, 16, palette);
+                    let narrow = render_row_with_palette(&direction, selected, 5, palette);
+                    assert_eq!(narrow.to_string(), "   └ ");
+                    assert_eq!(colored.to_string(), normal.to_string());
+                    assert_eq!(colored.spans[1].content, glyph(state));
+                    assert_eq!(
+                        colored.spans[1].style,
+                        normal.spans[0]
+                            .style
+                            .fg(state_color_with_palette(state, palette))
+                    );
+                    assert_eq!(colored.spans[0].style, normal.spans[0].style);
+                    assert_eq!(colored.spans[2].style, normal.spans[0].style);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn managed_inbox_and_retrospective_only_force_agent_pins() {
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
+        let session = snapshot.sessions[0].clone();
+        let agent = snapshot.agents[0].clone();
+        snapshot.sessions.clear();
+        snapshot.agents.clear();
+        let mut roles = Vec::new();
+        for (i, name) in [(0, "Ordinary"), (1, "Retrospective"), (2, "Inbox")] {
+            let mut session = session.clone();
+            session.session_id = format!("${i}");
+            session.session_name = name.into();
+            snapshot.sessions.push(session.clone());
+            let mut agent = agent.clone();
+            agent.instance_id = name.into();
+            agent.target.session_id = session.session_id.clone();
+            agent.target.session_name = session.session_name.clone();
+            agent.target.window_id = format!("@{i}");
+            agent.target.pane_id = format!("%{i}");
+            agent.exited = false;
+            agent.stale = false;
+            if i > 0 {
+                let direction = uuid::Uuid::new_v4().to_string();
+                roles.push(crate::direction::PaneRole {
+                    session: session.session_id,
+                    window: agent.target.window_id.clone(),
+                    pane: agent.target.pane_id.clone(),
+                    index: 0,
+                    expert: direction.clone(),
+                    direction,
+                    thread: String::new(),
+                    dead: false,
+                    team: Default::default(),
+                });
+            }
+            snapshot.agents.push(agent);
+        }
+        let mut data: SharedSidebarData = serde_json::from_value(serde_json::json!({
+            "teams": {}, "focused": {"@0": {"id":"@0","session_id":"$0","session_name":"Ordinary",
+                "name":"Ordinary","index":0,"pane":"%0","state":"idle","assistant":false}},
+            "sessions": ["$0", "$1"], "live_panes": [], "branches": {}, "selection_targets": {},
+        }))
+        .unwrap();
+        group_directions(&snapshot, &roles, &mut data.teams);
+        add_fixed_direction_pins(&snapshot, &roles, &mut data);
+        let cards = |view| {
+            build_pinned_cards(
+                view,
+                false,
+                AgentSort::Grouped,
+                &data.teams,
+                &HashSet::new(),
+                &data.focused,
+                &data.sessions,
+                Some(&snapshot),
+            )
+            .into_iter()
+            .map(|card| card.action())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            cards(SidebarView::Agents),
+            ["@2", "@1", "@0"].map(|id| Action::Focus(id.into()))
+        );
+        assert_eq!(
+            cards(SidebarView::Sessions),
+            ["$0", "$1"].map(|id| Action::FocusSession(id.into()))
+        );
+        assert_eq!(data.sessions.len(), 2);
+        assert!(data.focused["@2"].fixed_rank.is_some());
+        assert!(data.focused["@0"].fixed_rank.is_none());
+    }
+
+    #[test]
     fn focus_cards_keep_teams_together_and_show_unobserved_windows() {
         let (snapshot, teams) = team_fixture();
         let agent = &snapshot.agents[1];
@@ -4797,6 +5856,7 @@ mod tests {
             pane: "%2".into(),
             state: DisplayState::Working,
             assistant: true,
+            fixed_rank: None,
         };
         let shell = FocusWindow {
             id: "@10".into(),
@@ -4807,6 +5867,7 @@ mod tests {
             pane: "%10".into(),
             state: DisplayState::Idle,
             assistant: false,
+            fixed_rank: None,
         };
         let focused = FocusWindows::from([(marked.id.clone(), marked), (shell.id.clone(), shell)]);
         for sort in [AgentSort::Grouped, AgentSort::Prioritized] {
@@ -4845,6 +5906,7 @@ mod tests {
             pane: "%2".into(),
             state: DisplayState::Working,
             assistant: false,
+            fixed_rank: None,
         };
         let focused = FocusWindows::from([(window.id.clone(), window)]);
         let rows = build_team_rows(
@@ -4865,7 +5927,7 @@ mod tests {
             false,
             [0; 4],
             &cards,
-            cards.len(),
+            (cards.len(), cards.len()),
         );
         let viewport = SidebarViewport::new(16, None, cards.len());
         let mut list = NavigationList::<Action>::default();
@@ -4931,7 +5993,7 @@ mod tests {
                     false,
                     [1, 2, 3, 4],
                     &[],
-                    2,
+                    (0, 2),
                 );
                 let mut list = NavigationList::<Action>::default();
                 list.replace_rows(vec![]);
@@ -5070,6 +6132,7 @@ mod tests {
             pane: agent.target.pane_id.clone(),
             state: agent.display_state,
             assistant: false,
+            fixed_rank: None,
         };
         let focused = FocusWindows::from([(window.id.clone(), window)]);
         let teams = TeamIndex::new();
@@ -5097,7 +6160,7 @@ mod tests {
             &teams,
             &expanded,
             &focused,
-            &FocusSessions::new(),
+            &FocusSessions::default(),
             Some(&snapshot),
         );
         let [PinnedCard::Agent(card)] = pinned.as_slice() else {
@@ -5173,7 +6236,7 @@ mod tests {
                 false,
                 [1, 2, 3, 4],
                 &[],
-                0,
+                (0, 0),
             );
             assert!(
                 actions
@@ -5573,7 +6636,7 @@ mod tests {
             true,
             [0; 4],
             &[],
-            0,
+            (0, 0),
         );
         assert_eq!(list.hit(0, 0, &actions), Some(Hit::Action(Action::View)));
         assert_eq!(list.hit(20, 1, &actions), None);

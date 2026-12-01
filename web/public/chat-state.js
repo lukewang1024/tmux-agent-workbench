@@ -1,0 +1,336 @@
+import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
+
+const draftPrefix = 'workbench-chat-v1/draft/';
+const deliveryPrefix = 'workbench-chat-v1/delivery/';
+const settingsPrefix = 'workbench-chat-v1/settings/';
+const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix));
+
+function normalizeText(text) {
+  return text.replace(/\r\n?/g, '\n').trim();
+}
+
+function sameImages(left = [], right = []) {
+  return left.length === right.length && left.every((image, index) => image.content === right[index].content);
+}
+
+function matchingDelivery(entries, message) {
+  const text = normalizeText(quotedPrompt(message.text, message.quote));
+  const images = message.images || 0;
+  const time = Date.parse(message.time);
+  let selected = -1;
+  let closest = -Infinity;
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (text !== entry.match || images !== (entry.images?.length || 0)) continue;
+    const eligible = entry.after === null
+      ? entry.state !== 'sending' && time >= entry.startedAt
+      : message.id >= entry.after;
+    // Older pages may arrive after newer ones. Claim the closest preceding receipt.
+    const offset = entry.after ?? -1;
+    if (!eligible || offset <= closest) continue;
+    closest = offset;
+    selected = index;
+  }
+  return selected;
+}
+
+export function normalizeHistoryMessage(message) {
+  const { role, images } = message;
+  if (role !== 'user') return message;
+  // Codex prefixes the caption with one numbered placeholder per pasted image.
+  let { text } = message;
+  for (let index = 1; Number.isSafeInteger(images) && index <= images; index++) {
+    const label = '[Image #' + index + ']';
+    if (index === images && text === label) return { ...message, text: '' };
+    if (!text.startsWith(label + ' ')) return message;
+    text = text.slice(label.length + 1);
+  }
+  const reply = parseQuotedPrompt(text);
+  if (reply && reply.quote.id < message.id && (reply.text.trim() || images)) return { ...message, ...reply };
+  return text === message.text ? message : { ...message, text };
+}
+
+export function workbenchMessage(message, direction, agents, t) {
+  const metadata = message.workbench;
+  if (message.role !== 'workbench') return null;
+  if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
+      && typeof metadata.title === 'string' && metadata.title) return metadata;
+  if (!['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
+
+  const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
+  function author(member, fallbackRole = AgentRole.Executor) {
+    const label = title(member.title);
+    if (label) return agentRoleTitle(t, label, fallbackRole);
+    if (!direction || typeof member.pane !== 'string' || !/^%\d+$/.test(member.pane)) return agentRoleLabel(t, fallbackRole);
+    const matches = agents.filter((agent) => agent.direction === direction && agent.pane?.pane === member.pane
+      && !agent.stale && !agent.exited);
+    if (matches.length !== 1) return agentRoleLabel(t, fallbackRole);
+    const role = agentRole(matches[0]) || fallbackRole;
+    return agentRoleTitle(t, title(matches[0].title), role) || agentRoleLabel(t, role);
+  }
+
+  if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
+  if (metadata.kind === 'assignment') return { kind: 'assignment', author: author(metadata, AgentRole.Owner) };
+  const members = Array.isArray(metadata.members) ? metadata.members : [];
+  return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
+    .map((member) => ({
+      author: author(member), state: member.state,
+      ...(member.state === 'blocked' && member.blockedReason === 'hook_review' && { blockedReason: member.blockedReason }),
+      ...(typeof member.pane === 'string' && { pane: member.pane }),
+    })) };
+}
+
+export function isWorkbenchInbox(agent) {
+  return isDirectionOwner(agent) && (agent.session === 'Inbox' || agent.title === 'Inbox');
+}
+
+export function workbenchMessageSender(row, recipient, agents) {
+  const message = row.workbench;
+  if (row.role !== 'workbench' || !recipient || !['assignment', 'report'].includes(message?.kind)) return null;
+  const fromInbox = message.kind === 'assignment' && message.source === 'inbox';
+  const toInbox = message.kind === 'report' && isWorkbenchInbox(recipient);
+  const title = typeof message.title === 'string' ? message.title.trim() : '';
+  const matches = agents.filter((agent) => {
+    if (agent.id === recipient.id || !agent.pane?.key || agent.stale || agent.exited) return false;
+    if (fromInbox) return isWorkbenchInbox(agent);
+    if (!/^%\d+$/.test(message.pane || '') || agent.pane.pane !== message.pane) return false;
+    return Boolean(recipient.direction && agent.direction === recipient.direction)
+      || Boolean(toInbox && title && isDirectionOwner(agent) && agent.title === title);
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export class ChatState {
+  #storage;
+  #drafts = new Map();
+  #deliveries = new Map();
+  #pendingSettings = new Map();
+  #models = new Map();
+  #permissions = new Map();
+
+  constructor(storage) { this.#storage = storage; }
+
+  #persist(key, value) {
+    try {
+      if (value) this.#storage().setItem(key, JSON.stringify(value));
+      else this.#storage().removeItem(key);
+    } catch {}
+  }
+
+  clear() {
+    this.#drafts.clear();
+    this.#deliveries.clear();
+    this.#pendingSettings.clear();
+    this.#models.clear();
+    this.#permissions.clear();
+  }
+
+  forget() {
+    this.clear();
+    try {
+      const storage = this.#storage();
+      for (const key of Object.keys(storage)) {
+        if (privateStorageKey(key)) storage.removeItem(key);
+      }
+    } catch {}
+  }
+
+  restore(unconfirmedMessage) {
+    this.clear();
+    try {
+      const storage = this.#storage();
+      for (const key of Object.keys(storage)) {
+        if (!privateStorageKey(key)) continue;
+        let value;
+        try { value = JSON.parse(storage.getItem(key)); } catch { continue; }
+        if (key.startsWith(settingsPrefix)) {
+          if (value?.model || value?.permission) this.#pendingSettings.set(key.slice(settingsPrefix.length), value);
+          continue;
+        }
+        if (typeof value?.text !== 'string') continue;
+        if (!validQuote(value.quote)) delete value.quote;
+        if (key.startsWith(draftPrefix)) {
+          if (value.text || value.images?.length || value.quote) this.#drafts.set(key.slice(draftPrefix.length), value);
+          continue;
+        }
+        if ((!value.text && !value.images?.length) || key !== deliveryPrefix + value.id || typeof value.key !== 'string'
+            || !['sending', 'sent', 'failed'].includes(value.state)) continue;
+        if (value.state === 'sending') {
+          value.state = 'failed';
+          value.error = unconfirmedMessage;
+        }
+        this.#queue(value.key).entries.push(value);
+      }
+      for (const [key, queue] of this.#deliveries) {
+        queue.entries.sort((a, b) => a.startedAt - b.startedAt);
+        const failed = queue.entries.findLast((entry) => entry.state === 'failed');
+        if (failed && !this.#drafts.has(key)) this.saveDraft(key, failed.text, failed.id, failed.images, failed.quote);
+      }
+    } catch {}
+  }
+
+  draft(key) { return this.#drafts.get(key)?.text || ''; }
+  draftImages(key) { return this.#drafts.get(key)?.images || []; }
+  draftQuote(key) { return this.#drafts.get(key)?.quote; }
+
+  saveDraft(key, text, retry, images = this.draftImages(key), quote = this.draftQuote(key)) {
+    if (text || images.length || quote) {
+      this.#drafts.set(key, { text, retry, ...(images.length && { images }), ...(quote && { quote }) });
+    }
+    else this.#drafts.delete(key);
+    this.#persist(draftPrefix + key, this.#drafts.get(key));
+  }
+
+  clearDraft(key) { this.saveDraft(key, '', undefined, [], null); }
+
+  settings(key) {
+    return { pending: this.#pendingSettings.get(key), model: this.#models.get(key), permission: this.#permissions.get(key) };
+  }
+
+  observeModel(key, model) { this.#models.set(key, model); }
+
+  observeSettings(key, { model, effort, label, speed, models, permission }) {
+    if (model) this.observeModel(key, { model, effort, speed, label: label || models?.find((item) => item.id === model)?.label || model });
+    if (permission?.mode) this.#permissions.set(key, permission);
+  }
+
+  #setPending(key, settings) {
+    if (settings.model || settings.permission) this.#pendingSettings.set(key, settings);
+    else this.#pendingSettings.delete(key);
+    this.#persist(settingsPrefix + key, this.#pendingSettings.get(key));
+  }
+
+  queueSettings(key, changes) {
+    this.#setPending(key, { ...this.#pendingSettings.get(key), ...changes });
+  }
+
+  applySettings(key, { model, effort, label, permission }) {
+    const pending = { ...this.#pendingSettings.get(key) };
+    if (model) {
+      const current = this.#models.get(key);
+      this.observeModel(key, { model, effort, label, speed: current?.model === model ? current.speed : undefined });
+      delete pending.model;
+      delete pending.effort;
+      delete pending.label;
+    }
+    if (permission) delete pending.permission;
+    this.#setPending(key, pending);
+  }
+
+  promote(previous, key) {
+    if (previous === key) return;
+    for (const records of [this.#models, this.#permissions]) {
+      if (!records.has(previous)) continue;
+      records.set(key, records.get(previous));
+      records.delete(previous);
+    }
+    const pending = this.#pendingSettings.get(previous);
+    if (pending) {
+      const existing = this.#pendingSettings.get(key);
+      this.#setPending(key, existing ? { ...pending, ...existing } : pending);
+      this.#setPending(previous, {});
+    }
+    const draft = this.#drafts.get(previous);
+    if (draft) {
+      if (!this.#drafts.has(key)) this.saveDraft(key, draft.text, draft.retry, draft.images, draft.quote);
+      this.clearDraft(previous);
+    }
+    const queue = this.#deliveries.get(previous);
+    if (queue) {
+      for (const entry of queue.entries) {
+        entry.key = key;
+        this.#persist(deliveryPrefix + entry.id, entry);
+      }
+      const current = this.#deliveries.get(key);
+      if (current) {
+        current.entries.push(...queue.entries);
+        current.entries.sort((a, b) => a.startedAt - b.startedAt);
+        for (const id of queue.matched) current.matched.add(id);
+      } else this.#deliveries.set(key, queue);
+      this.#deliveries.delete(previous);
+    }
+  }
+
+  #queue(key) {
+    let queue = this.#deliveries.get(key);
+    if (!queue) {
+      queue = { entries: [], matched: new Set() };
+      this.#deliveries.set(key, queue);
+    }
+    return queue;
+  }
+
+  deliveries(key) { return this.#deliveries.get(key)?.entries || []; }
+
+  visibleDeliveries(key, lastUser) {
+    const entries = this.deliveries(key);
+    if (!lastUser) return entries;
+    // Codex may record several inputs as one user message. Keep unmatched
+    // receipts for reconciliation, but do not leave them below later history.
+    const time = Date.parse(lastUser.time);
+    return entries.filter((entry) => entry.state !== 'sent' ||
+      (Number.isSafeInteger(entry.after) ? lastUser.id < entry.after : !(time >= entry.startedAt)));
+  }
+
+  failedDelivery(key, text, images, quote) {
+    const match = normalizeText(quotedPrompt(text, quote));
+    return this.deliveries(key).findLast((entry) =>
+      entry.state === 'failed' && entry.text === text && entry.match === match && sameImages(entry.images, images));
+  }
+
+  beginDelivery(key, { text, images = [], quote, previous, after, replaceDraft }) {
+    const entries = this.deliveries(key);
+    if (previous && (previous.state !== 'failed' || !entries.includes(previous))) return null;
+    const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
+      ...(images.length && { images }), ...(quote && { quote }) };
+    entry.state = 'sending';
+    entry.startedAt = Date.now();
+    entry.after = after;
+    if (previous) entries.splice(entries.indexOf(previous), 1);
+    this.#queue(key).entries.push(entry);
+    this.#persist(deliveryPrefix + entry.id, entry);
+    const clearDraft = replaceDraft || this.#drafts.get(key)?.retry === entry.id;
+    if (clearDraft) this.clearDraft(key);
+    return { entry, clearDraft };
+  }
+
+  sent(entry, { after, submittedAt }) {
+    if (!this.deliveries(entry.key).includes(entry)) return;
+    entry.state = 'sent';
+    if (Number.isSafeInteger(after) && after >= 0) entry.after = after;
+    if (Number.isFinite(submittedAt)) entry.startedAt = submittedAt;
+    this.#persist(deliveryPrefix + entry.id, entry);
+  }
+
+  failed(entry, message) {
+    if (!this.deliveries(entry.key).includes(entry)) return false;
+    entry.state = 'failed';
+    entry.error = message;
+    this.#persist(deliveryPrefix + entry.id, entry);
+    if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
+    return true;
+  }
+
+  reconcile(key, messages, onMatch) {
+    const queue = this.#deliveries.get(key);
+    const result = { changed: false, draftCleared: false };
+    if (!queue?.entries.length) return result;
+    for (const message of messages) {
+      if (message.role !== 'user' || queue.matched.has(message.id)) continue;
+      const index = matchingDelivery(queue.entries, message);
+      if (index < 0) continue;
+      const [entry] = queue.entries.splice(index, 1);
+      onMatch?.(message, entry);
+      this.#persist(deliveryPrefix + entry.id, null);
+      if (this.#drafts.get(key)?.retry === entry.id) {
+        this.clearDraft(key);
+        result.draftCleared = true;
+      }
+      queue.matched.add(message.id);
+      result.changed = true;
+    }
+    if (!queue.entries.length) this.#deliveries.delete(key);
+    return result;
+  }
+}
