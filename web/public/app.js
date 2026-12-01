@@ -17,7 +17,7 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
-import { kanbanBoard } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanAssignee, kanbanBoard, kanbanTaskDetails } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
@@ -2023,6 +2023,7 @@ function readableMessages(rows) {
     const workbench = transcript?.workbench.get(row.id);
     if (workbench?.kind === 'report') return [workbench.author, row.text].filter(Boolean).join('\n');
     if (workbench?.kind === 'assignment') return [t('directionAssignmentFrom') + ' ' + workbench.author, row.text].join('\n');
+    if (workbench?.kind === 'task') return [t('kanbanNotice', { id: workbench.id }), workbench.title, row.text].join('\n');
     if (workbench?.kind === 'status') {
       return [t('directionStatus'), ...workbench.members.map(({ author, state, blockedReason }) =>
         author + ' · ' + directionStateName(state, blockedReason))].join('\n');
@@ -2232,6 +2233,42 @@ function workbenchMessageHeading({ kind, author }, row, pick) {
   return meta;
 }
 
+function readKanbanTask(id) { return api('/api/kanban/' + id); }
+
+function openKanbanAssignee(owner, executor) {
+  const machine = machines.find(({ id, state }) => id === 'local' && state === 'online');
+  const agent = kanbanAssignee(machine?.agents || [], owner, executor);
+  if (!agent) { toast(t('kanbanAssigneeUnavailable')); return; }
+  closeSheet();
+  const node = scope === 'all' ? scope : machine.id;
+  if (supportsChat(agent) && agent.blockedReason !== 'hook_review') {
+    openRecord(withMachine(agent, machine), { target: 'agents', node });
+    if (!mobile.matches) focus('detail-name');
+  } else {
+    if (route !== 'agents' || scope !== node) navigate('agents', node);
+    openDirectionMember(machine, { agent, pane: agent.pane, title: agent.title, chat: false });
+  }
+}
+
+function kanbanNoticeHeading(task, pick) {
+  const meta = make('div', 'message-meta');
+  const label = make('span', 'report-source', t('kanbanNotice', { id: task.id }));
+  if (active?.node === 'local') {
+    const open = button(task.title, 'task-notice-title report-author-link', (event) => {
+      if (transcript?.selected) return;
+      event.stopPropagation();
+      const details = kanbanTaskDetails(task.id, { t, readTask: readKanbanTask, openAssignee: openKanbanAssignee }, true);
+      showSheet(task.title, [details.panel], { trigger: open, drawer: mobile.matches });
+      details.open();
+    });
+    open.dataset.tooltip = t('kanbanOpenTask', { id: task.id });
+    label.append(open);
+  } else label.append(make('strong', 'task-notice-title', task.title));
+  if (pick) meta.append(pick);
+  meta.append(glyph('kanban'), label);
+  return meta;
+}
+
 function renderQueuedMessage(row) {
   const item = make('div', 'chat-queue-item');
   const machine = machines.find(({ id }) => id === active?.node);
@@ -2242,6 +2279,8 @@ function renderQueuedMessage(row) {
   if (metadata?.kind === 'status') {
     item.append(make('b', 'sheet-note', t('directionStatus')));
     text = metadata.members.map(({ author, state }) => author + ' · ' + directionStateName(state)).join('\n');
+  } else if (metadata?.kind === 'task') {
+    item.append(kanbanNoticeHeading(metadata));
   } else if (metadata) {
     item.append(workbenchMessageHeading(metadata, row));
   } else if (reply) {
@@ -2469,6 +2508,9 @@ function renderHistory(target, added, older) {
       const assignment = workbench.kind === 'assignment';
       element.setAttribute('aria-label', t(assignment ? 'directionAssignment' : 'directionReport'));
       element.append(workbenchMessageHeading(workbench, row, pick), messageContent(row.text || '', false));
+    } else if (workbench?.kind === 'task') {
+      element.setAttribute('aria-label', t('kanbanNotice', { id: workbench.id }));
+      element.append(kanbanNoticeHeading(workbench, pick), messageContent(row.text, false));
     } else if (workbench?.kind === 'status') {
       element.setAttribute('aria-label', t('directionStatus'));
       element.append(pick, directionStatusList(workbench.members, machine));
@@ -3000,7 +3042,8 @@ byId('kanban-trigger').addEventListener('click', ({ currentTarget: trigger }) =>
     readPage: ({ state, before }) => api(pathWith('/api/kanban', {
       ...(state && { state }), ...(before && { before }),
     })),
-    readTask: (id) => api('/api/kanban/' + id),
+    readTask: readKanbanTask,
+    openAssignee: openKanbanAssignee,
   });
   showSheet(t('kanban'), [board.panel], { trigger, drawer: mobile.matches });
   board.open();
@@ -3143,11 +3186,18 @@ function submitComposer() {
   if (!byId('send').disabled) chatForm.requestSubmit();
 }
 
+let nativeComposerLineBreak = false;
 chatInput.addEventListener('keydown', (event) => {
   if (event.isComposing || composingPrompt || event.keyCode === 229) return;
   if (event.key === 'Enter') {
+    if (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      // Let the editor insert the newline so it reveals the caret and preserves undo.
+      nativeComposerLineBreak = true;
+      setTimeout(() => { nativeComposerLineBreak = false; });
+      return;
+    }
     event.preventDefault();
-    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
+    if (event.ctrlKey || event.altKey || event.metaKey) {
       chatInput.setRangeText('\n', chatInput.selectionStart, chatInput.selectionEnd, 'end');
       chatInput.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak' }));
     } else if (!event.repeat) submitComposer();
@@ -3184,6 +3234,7 @@ chatInput.addEventListener('keydown', (event) => {
 chatInput.addEventListener('beforeinput', (event) => {
   // Some on-screen keyboards send an editing event without an Enter keydown.
   if (event.inputType !== 'insertLineBreak' || !event.cancelable || event.isComposing || composingPrompt) return;
+  if (nativeComposerLineBreak) { nativeComposerLineBreak = false; return; }
   event.preventDefault();
   submitComposer();
 });

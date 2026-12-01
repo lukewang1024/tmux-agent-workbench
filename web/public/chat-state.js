@@ -51,7 +51,10 @@ export function normalizeHistoryMessage(message) {
 
 export function workbenchMessage(message, direction, agents, fallback, assignmentFallback = fallback) {
   const metadata = message.workbench;
-  if (message.role !== 'workbench' || !['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
+  if (message.role !== 'workbench') return null;
+  if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
+      && typeof metadata.title === 'string' && metadata.title) return metadata;
+  if (!['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
   function author(member, defaultTitle = fallback) {

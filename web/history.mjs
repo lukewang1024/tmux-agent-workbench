@@ -116,6 +116,8 @@ export function stripGoalContext(text) {
 const directionReportHeader = /^\[Workbench direction · Subagent report · (%\d+)\]\r?\n/;
 const directionAssignmentHeader = /^\[Workbench direction · Expert assignment · (%\d+)\]\r?\n/;
 const inboxAssignmentHeader = /^\[Workbench Inbox · 用户委派\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
+const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
+const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
@@ -133,6 +135,16 @@ export function workbenchHistoryMessages(messages) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
+    const task = kanbanNoticeHeader.exec(message.text);
+    if (task) {
+      const footer = kanbanNoticeFooter.exec(message.text);
+      const id = Number(task[1]);
+      const revision = Number(task[2]);
+      const title = task[3].trim();
+      const text = footer?.[1] === task[1] && message.text.slice(task[0].length, footer.index).trim();
+      if (!title || !text || !Number.isSafeInteger(id) || !Number.isSafeInteger(revision)) return message;
+      return { ...message, role: 'workbench', text, workbench: { kind: 'task', id, revision, title } };
+    }
     const inbox = message.text.match(inboxAssignmentHeader);
     if (inbox) {
       const body = message.text.slice(inbox[0].length);

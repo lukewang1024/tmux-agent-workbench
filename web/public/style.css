@@ -226,7 +226,7 @@ button:disabled { opacity: .51; cursor: default; }
 .confirmation-badge { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding-inline: 3px; }
 #overlay .sheet:has(.confirmation-board) { width: min(100% - 24px, 580px); }
 #overlay .sheet:has(.kanban-board) {
-  display: flex; flex-direction: column; width: calc(100% - 12px);
+  display: flex; flex-direction: column; width: min(calc(100% - 12px), 1480px);
   height: calc(100% - 12px); max-height: none; min-height: 0; overflow: hidden;
 }
 #sheet-body:has(.kanban-board), .kanban-board { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; }
@@ -264,6 +264,9 @@ button:disabled { opacity: .51; cursor: default; }
 .kanban-card-title { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; font-size: 13px; }
 .kanban-card-title small, .kanban-owner { color: var(--muted); font-size: 11px; }
 .kanban-owner { grid-column: 1; overflow-wrap: anywhere; }
+.kanban-assignee { font: inherit; color: var(--accent); }
+.kanban-task-details { overflow-wrap: anywhere; }
+.kanban-task-details .kanban-owner { display: block; margin-block-end: 8px; font-size: 13px; }
 .kanban-card-body { padding: 6px 9px 9px; border-top: 1px solid var(--line); overflow-wrap: anywhere; font-size: 13px; }
 .kanban-card-body h4 { margin: 8px 0 2px; }
 .kanban-description, .kanban-history p { margin: 0; white-space: pre-wrap; }
@@ -436,9 +439,11 @@ button:disabled { opacity: .51; cursor: default; }
 .message-content hr { border: 0; border-top: 1px solid var(--line); }
 .message-meta { display: flex; align-items: flex-start; gap: 5px; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
 .turn-stopped { margin: 0; color: var(--muted); font-size: 12px; }
-.message:is(.workbench-report, .workbench-assignment) { border-inline-start: 3px solid; padding-inline-start: 7px; }
+.message:is(.workbench-report, .workbench-assignment, .workbench-task) { border-inline-start: 3px solid; padding-inline-start: 7px; }
 .message.workbench-report { border-inline-start-color: var(--report-line, var(--state-done)); }
 .message.workbench-assignment { border-inline-start-color: var(--assignment-line, var(--state-idle)); }
+.message.workbench-task { border-inline-start-color: var(--accent); }
+.task-notice-title { display: block; color: var(--ink); font-weight: 680; }
 .message-meta .glyph { flex: none; inline-size: 14px; block-size: 14px; margin-block-start: 2px; }
 .report-source { overflow-wrap: anywhere; }
 .report-author { color: var(--ink); font-size: 12px; font-weight: 680; }

@@ -2,7 +2,65 @@ import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
 
-export function kanbanBoard({ t, readPage, readTask }) {
+export function kanbanAssignee(agents, owner, executor) {
+  if (!owner?.direction || (executor && !executor.thread)) return null;
+  const matches = agents.filter((agent) => agent.direction === owner.direction && agent.pane?.key
+    && !agent.exited && !agent.stale && (executor
+      ? agent.thread === executor.thread || agent.threadAlias === executor.thread
+      : agent.expert));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function assignees(task, t, openAssignee) {
+  if (!task.owner) return null;
+  function link(label, key, executor) {
+    const action = button(label, 'kanban-assignee report-author-link', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openAssignee(task.owner, executor);
+    });
+    action.setAttribute('aria-label', t(key, { name: label }));
+    return action;
+  }
+  const row = make('span', 'kanban-owner');
+  row.append(link(task.owner.name, 'kanbanOpenOwner'));
+  if (task.executor) row.append(document.createTextNode(' / '), link(task.executor.title, 'kanbanOpenExecutor', task.executor));
+  return row;
+}
+
+export function kanbanTaskDetails(id, { t, readTask, openAssignee }, standalone = false) {
+  const panel = make('div', standalone ? 'kanban-task-details' : 'kanban-card-body');
+  const label = (state) => t('kanbanState_' + state);
+  async function open() {
+    panel.replaceChildren(make('p', 'sheet-note', t('kanbanLoading')));
+    try {
+      const item = await readTask(id);
+      panel.replaceChildren();
+      if (standalone) {
+        panel.append(make('p', 'sheet-note', label(item.state)));
+        const links = assignees(item, t, openAssignee);
+        if (links) panel.append(links);
+      }
+      panel.append(make('p', 'kanban-description', item.description));
+      if (item.history?.length) {
+        const history = make('ul', 'kanban-history');
+        for (const entry of item.history) {
+          const row = make('li');
+          row.append(make('b', '', label(entry.state)), make('span', '', entry.actor));
+          if (entry.note) row.append(make('p', '', entry.note));
+          history.append(row);
+        }
+        panel.append(make('h4', '', t('kanbanHistory')), history);
+      }
+    } catch {
+      panel.replaceChildren(make('p', 'sheet-note', t('kanbanTaskError')),
+        button(t('refresh'), 'secondary', open));
+    }
+  }
+  return { panel, open };
+}
+
+export function kanbanBoard({ t, readPage, readTask, openAssignee }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
   const filter = make('select');
@@ -36,33 +94,12 @@ export function kanbanBoard({ t, readPage, readTask }) {
     const heading = make('span', 'kanban-card-title');
     heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
     summary.append(heading, glyph('down'));
-    if (task.owner) summary.append(make('span', 'kanban-owner',
-      [task.owner.name, task.executor?.title].filter(Boolean).join(' / ')));
-    details.append(summary);
-    const body = make('div', 'kanban-card-body');
-    details.append(body);
-    async function open() {
-      body.replaceChildren(make('p', 'sheet-note', t('kanbanLoading')));
-      try {
-        const item = await readTask(task.id);
-        body.replaceChildren(make('p', 'kanban-description', item.description));
-        if (item.history?.length) {
-          const history = make('ul', 'kanban-history');
-          for (const entry of item.history) {
-            const row = make('li');
-            row.append(make('b', '', label(entry.state)), make('span', '', entry.actor));
-            if (entry.note) row.append(make('p', '', entry.note));
-            history.append(row);
-          }
-          body.append(make('h4', '', t('kanbanHistory')), history);
-        }
-      } catch {
-        body.replaceChildren(make('p', 'sheet-note', t('kanbanTaskError')),
-          button(t('refresh'), 'secondary', open));
-      }
-    }
+    const links = assignees(task, t, openAssignee);
+    if (links) summary.append(links);
+    const body = kanbanTaskDetails(task.id, { t, readTask, openAssignee });
+    details.append(summary, body.panel);
     details.addEventListener('toggle', () => {
-      if (details.open && !body.hasChildNodes()) open();
+      if (details.open && !body.panel.hasChildNodes()) body.open();
     });
     return details;
   }

@@ -17,6 +17,7 @@ import { resolveLanguage } from '../i18n.mjs';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
 import { ChatState, directionStatusDuplicates, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from '../public/chat-state.js';
 import { directionConversations } from '../public/direction-chats.js';
+import { kanbanAssignee } from '../public/kanban-board.js';
 import { historicalMessageLimits } from '../public/message-fold.js';
 import { CompletionTracker } from '../public/notifications.js';
 import { startServer } from '../server.mjs';
@@ -1498,6 +1499,38 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
   assert.deepEqual(new Store(directory).pinnedAgentOrders(), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
   pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
   assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
+});
+
+test('Kanban notifications become task cards while quotations stay as user text', () => {
+  const notice = [
+    '[Workbench Task · 12 · revision 2]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
+    '原链路评审 %1390，仍待人工复核。', '', 'CCMC·AutoRun', '',
+    'Read this card with tmux-agent-workbench kanban show 12. Update it with your current revision. If you already acted on this notification, do not repeat the action.',
+  ].join('\n');
+  const original = { id: 5, role: 'user', text: notice };
+  const quoted = { ...original, text: notice + '\n\n这个消息看起来没有渲染成卡片' };
+  const wrongId = { ...original, text: notice.replace('show 12', 'show 21') };
+  const [card, crlf, ordinary, invalid] = workbenchHistoryMessages([
+    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId,
+  ]);
+  const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
+  assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
+  assert.deepEqual(workbenchMessage(card, null, [], ''), metadata);
+  assert.deepEqual(crlf.workbench, metadata);
+  assert.strictEqual(ordinary, quoted);
+  assert.strictEqual(invalid, wrongId);
+});
+
+test('Kanban assignees resolve by direction and thread with same-name Agents', () => {
+  const owner = { direction: 'original', name: 'Same title' };
+  const worker = { direction: 'original', thread: 'worker', threadAlias: 'recorded', pane: { key: '3' }, title: owner.name };
+  const expert = { direction: 'original', expert: true, pane: { key: '1' }, title: owner.name };
+  const agents = [{ ...expert, direction: 'other' }, { ...expert, stale: true }, expert, worker];
+  assert.equal(kanbanAssignee(agents, owner), expert);
+  assert.equal(kanbanAssignee(agents, owner, { thread: 'recorded' }), worker);
+  assert.equal(kanbanAssignee(agents, owner, { thread: 'missing' }), null);
+  assert.equal(kanbanAssignee(agents, owner, {}), null);
+  assert.equal(kanbanAssignee([...agents, { ...expert, pane: { key: '2' } }], owner), null);
 });
 
 test('the authenticated Kanban API reads, filters, and pages the local board', async (t) => {
