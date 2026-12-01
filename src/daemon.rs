@@ -119,8 +119,12 @@ fn start_sidebar_worker(
     let direction_server = server.clone();
     thread::spawn(move || {
         let mut maintenance = crate::direction::Maintenance::default();
+        let mut kanban = crate::kanban::ExecutionChecks::default();
         while let Ok((snapshot, roles)) = direction_receiver.recv() {
             maintenance.update(&direction_paths, &direction_server, &snapshot, &roles);
+            if let Err(error) = kanban.update(&direction_paths, &snapshot, &roles) {
+                eprintln!("tmux-agent-workbench: Kanban execution status: {error}");
+            }
         }
     });
     thread::spawn(move || {

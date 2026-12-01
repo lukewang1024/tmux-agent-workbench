@@ -40,6 +40,8 @@ confirmation ID once. Create your own item with
 Use `tmux-agent-workbench kanban list` and `kanban show ID` for the local task
 board. As a direction owner, handle a card directly or use `kanban delegate`
 for one Window Subagent. Review delivery before marking the task done.
+Use In progress while actively executing the card. At the end of the turn,
+move it to In review with evidence or to Blocked with the next required action.
 Inbox uses `kanban directions`, `kanban create`, and `kanban assign`.
 Retrospective reads `kanban list --unreviewed` and records completed batches
 with `kanban retrospective`.

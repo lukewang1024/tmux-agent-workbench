@@ -25,3 +25,6 @@ If you receive a Workbench Task, open it with
 `tmux-agent-workbench kanban show ID`. Use its current revision with
 `kanban update` to record progress, blockers and results. Submit finished
 work as `review` with a note for the direction owner.
+
+Before ending a turn on a Kanban card, use `kanban update` to submit it for
+review with evidence or mark it blocked with the next required action.

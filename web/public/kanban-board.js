@@ -135,7 +135,9 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
       const timeline = make('section', 'kanban-task-section');
       const list = make('ol', 'kanban-history');
       const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
-        delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated' };
+        delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated',
+        'execution-idle': 'kanbanExecutionIdle',
+        'executor-unavailable': task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable' };
       for (const entry of history) {
         const row = make('li');
         row.append(activity(entry, t(Object.hasOwn(kinds, entry.kind) ? kinds[entry.kind] : 'kanbanEventUpdated'),
@@ -218,11 +220,15 @@ export function kanbanBoard({ t, readPage, openTask, openAssignee, previewText }
       card.append(links);
     }
     const update = task.latestUpdate;
+    const paused = task.executionPause === 'execution-idle' ? 'kanbanExecutionIdle'
+      : task.executionPause === 'executor-unavailable'
+        ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
     const text = previewText(update?.text || task.preview || '');
-    if (text || (task.delivery && !task.delivery.queuedAt)) {
+    if (paused || text || (task.delivery && !task.delivery.queuedAt)) {
       const preview = make('div', 'kanban-card-preview');
+      if (paused) preview.append(make('b', 'kanban-preview-label', t(paused)));
       if (text) {
-        if (update) {
+        if (update && !paused) {
           const needsAction = update.state === task.state && ['blocked', 'review'].includes(task.state);
           preview.append(make('b', 'kanban-preview-label', needsAction
             ? t(task.state === 'blocked' ? 'kanbanBlocker' : 'kanbanNeedsReview')

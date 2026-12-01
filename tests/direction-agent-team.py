@@ -624,6 +624,12 @@ def main():
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
                 failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
+                task = success(change(expert, 'update', task, '--state', 'in-progress', '--note', 'Verify the artifact'))
+                assert task['state'] == 'todo' and task['delivery']['to'] == 'window-subagent'
+                assert task['delivery']['queuedAt']
+                task = success(change(owner, 'update', task, '--state', 'in-progress'))
+                assert task['state'] == 'in-progress'
+                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'Verification attached'))
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
                 task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified'))
                 assert task['state'] == 'done'
@@ -636,7 +642,7 @@ def main():
                 assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
                 failure(actor(retrospective, *batch), 'unreviewed card')
                 task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
-                assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread], task_notices
+                assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread, child_thread, root_thread], task_notices
                 own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
                 own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
                                      env={'WB_FIXTURE_REJECT_QUEUE': '1'}))

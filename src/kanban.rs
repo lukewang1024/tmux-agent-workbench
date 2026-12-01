@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
 
 mod popup;
+mod settle;
 pub use popup::open as open_popup;
+pub(crate) use settle::ExecutionChecks;
 
 fn board_path(paths: &Paths) -> PathBuf {
     paths.state_dir.join("kanban").join("tasks.json")
@@ -298,10 +300,11 @@ impl Task {
             if matches!(next, Status::Blocked | Status::Review | Status::Done) && note.is_none() {
                 return Err("include a note for a blocker, review, or completion".into());
             }
-            self.state = next;
+            let send_back = next == Status::InProgress && !execution;
+            self.state = if send_back { Status::Todo } else { next };
             if next == Status::Review && !primary {
                 self.notify(Destination::DirectionOwner);
-            } else if next == Status::InProgress && !execution {
+            } else if send_back {
                 self.notify(Destination::WindowSubagent);
             } else if next == Status::Done {
                 self.delivery = None;
@@ -469,6 +472,7 @@ fn run_as(
                         "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
                         "owner": task.owner, "executor": task.executor, "delivery": task.delivery,
                         "retrospective": reviewed.get(&task.id), "latestUpdate": update,
+                        "executionPause": settle::execution_pause(&task),
                         "preview": update.is_none().then(|| card_preview(&task.description)),
                     })
                 })
