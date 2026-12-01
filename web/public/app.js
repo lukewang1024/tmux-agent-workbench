@@ -3164,12 +3164,26 @@ terminalBack.addEventListener('click', back);
 terminalDialog.addEventListener('cancel', (event) => { event.preventDefault(); back(); });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
-chatInput.addEventListener('input', () => {
+let nativeComposerLineBreak = false;
+chatInput.addEventListener('input', (event) => {
+  const pinBottom = nativeComposerLineBreak && event.inputType === 'insertLineBreak'
+    && chatInput.selectionEnd === chatInput.value.length;
+  nativeComposerLineBreak = false;
   suggestionPreview = undefined;
   chatState.saveDraft(conversationKey(), chatInput.value);
   if (route === 'agents' && supportsChat()) paintComposer();
   suggestionIndex = 0;
   updateSuggestions();
+  if (pinBottom) {
+    const { value, selectionEnd } = chatInput;
+    // Wait for the textarea's native caret scroll and the composer resize.
+    requestAnimationFrame(() => {
+      if (document.activeElement === chatInput && chatInput.value === value
+          && chatInput.selectionStart === selectionEnd && chatInput.selectionEnd === selectionEnd) {
+        chatInput.scrollTop = chatInput.scrollHeight;
+      }
+    });
+  }
 });
 chatInput.addEventListener('focus', updateSuggestions);
 chatInput.addEventListener('blur', () => {
@@ -3186,7 +3200,6 @@ function submitComposer() {
   if (!byId('send').disabled) chatForm.requestSubmit();
 }
 
-let nativeComposerLineBreak = false;
 chatInput.addEventListener('keydown', (event) => {
   if (event.isComposing || composingPrompt || event.keyCode === 229) return;
   if (event.key === 'Enter') {
@@ -3234,7 +3247,7 @@ chatInput.addEventListener('keydown', (event) => {
 chatInput.addEventListener('beforeinput', (event) => {
   // Some on-screen keyboards send an editing event without an Enter keydown.
   if (event.inputType !== 'insertLineBreak' || !event.cancelable || event.isComposing || composingPrompt) return;
-  if (nativeComposerLineBreak) { nativeComposerLineBreak = false; return; }
+  if (nativeComposerLineBreak) return;
   event.preventDefault();
   submitComposer();
 });
