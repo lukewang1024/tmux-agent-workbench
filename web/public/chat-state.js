@@ -303,10 +303,11 @@ export class ChatState {
     this.#persist(deliveryPrefix + entry.id, entry);
   }
 
-  failed(entry, message) {
+  failed(entry, message, code) {
     if (!this.deliveries(entry.key).includes(entry)) return false;
     entry.state = 'failed';
     entry.error = message;
+    entry.errorCode = code;
     this.#persist(deliveryPrefix + entry.id, entry);
     if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
     return true;

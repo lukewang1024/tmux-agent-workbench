@@ -26,6 +26,9 @@ import { hash, readJson, Store } from '../state.mjs';
 import { tmuxPalette } from '../theme.mjs';
 import { LocalNode } from '../tmux.mjs';
 
+const codexPrompt = '\x1b[1m›\x1b[0m ';
+const codexPlaceholder = codexPrompt + '\x1b[2mAsk Codex to do anything\x1b[0m';
+
 async function scratch(t) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-web-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -79,7 +82,7 @@ test('tmux palette preserves indexed and true colors while discarding invalid ro
 test('Codex settings read the live footer and distinguish the placeholder from terminal drafts', () => {
   const models = [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }, { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' }];
   const footer = '  GPT-6.1 Terra max · fixture';
-  const placeholder = '\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m';
+  const placeholder = codexPlaceholder;
   const screen = ['  GPT-6.2-Sol high · earlier command', placeholder, footer].join('\n');
   assert.deepEqual(codexSettings(screen, 1, models), { model: 'gpt-6.1-terra', effort: 'max', speed: 'standard' });
   assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol default · fixture', 0, models),
@@ -90,11 +93,25 @@ test('Codex settings read the live footer and distinguish the placeholder from t
     { model: 'gpt-6.2-sol', effort: 'xhigh', speed: 'fast' });
   assert.deepEqual(codexSettings(placeholder + '\n  GPT-6.2-Sol · Ultrafast', 0, models),
     { model: 'gpt-6.2-sol', effort: null, speed: 'ultrafast' });
-  assert.equal(codexComposer(screen, 1), '');
-  assert.equal(codexComposer('› Ask Codex to do anything\n' + footer, 0), 'Ask Codex to do anything');
-  assert.equal(codexComposer('› A native draft\n  continued\n' + footer, 1), 'A native draft continued');
+  assert.equal(codexComposer({ text: screen, cursor: 1, x: 2, cols: 57 }), '');
+  assert.equal(codexComposer({ text: codexPrompt + 'Ask Codex to do anything\n' + footer, cursor: 0 }), 'Ask Codex to do anything');
+  assert.equal(codexComposer({ text: codexPrompt + 'A native draft\n  › continued\n' + footer, cursor: 1 }), 'A native draft › continued');
   assert.equal(modelChangeConfirmed('• Model changed to gpt-6.2-sol ultra for this session only', 'gpt-6.2-sol', 'ultra'), 1);
   assert.equal(modelChangeConfirmed('• Model changed to gpt-6.2-sol high for this session only', 'gpt-6.2-sol', 'ultra'), 0);
+});
+
+test('Codex composer recognizes a clipped dim placeholder without treating native input as empty', () => {
+  const clipped = '\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anythi';
+  const read = (row, x = 2) => codexComposer({
+    text: ['\x1b[1;2m› \x1b[0mEarlier message', '', row, '', '  gpt-5.4 default'].join('\n'), cursor: 2, x, cols: 24,
+  });
+  assert.equal(read(clipped), '');
+  assert.equal(read(clipped.slice(0, -1)), '');
+  assert.equal(read(clipped.replace('[2m', '[48;2;65;69;76m')), 'Ask Codex to do anythi');
+  assert.equal(read(clipped, 3), 'Ask Codex to do anythi');
+  assert.equal(read('\x1b[1m›\x1b[0m\x1b[48;2;65;69;76m ！', 4), '！');
+  assert.equal(read('\x1b[1m›\x1b[0m', 4), null);
+  assert.equal(read('\x1b[1;7m› 1. Yes, proceed (y)'), null);
 });
 
 test('current Codex settings follow authenticated thread events without projecting file paths or instructions', async (t) => {
@@ -1075,6 +1092,7 @@ test('a working Codex thread accepts a follow-up in the same Pane', async (t) =>
   const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
   let state = 'working';
   const node = new LocalNode({ socket });
+  node.codexScreen = async () => ({ text: codexPlaceholder, cursor: 0 });
   node.history = new History(await scratch(t));
   node.snapshot = async () => ({
     sessions: [],
@@ -1098,6 +1116,51 @@ test('a working Codex thread accepts a follow-up in the same Pane', async (t) =>
   }
 });
 
+test('a Codex draft blocks queued settings and delivery until the user resolves it', async () => {
+  const node = new LocalNode({});
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const requestId = 'c5a27de3-936f-446e-9de1-797eaa1cfc99';
+  const entry = { id: 'agent', thread, state: 'idle', pane: { pane: '%1', key: '1.2.3.4' } };
+  const text = '继续处理这条消息';
+  const settings = { permission: 'mode:ask' };
+  const events = [];
+  let screen = codexPrompt + '！';
+  let typeDuringSettings = false;
+  node.chatAgent = async () => entry;
+  node.codexScreen = async () => ({ text: screen, cursor: 0 });
+  node.history.endOffset = async () => 17;
+  node.changePermission = async ({ permission }) => {
+    events.push(permission);
+    if (typeDuringSettings) screen = codexPrompt + 'New terminal draft';
+  };
+  node.pasteParts = async (_pane, parts, { check }) => {
+    await check();
+    events.push(parts[0].toString());
+  };
+  const send = (options) => node.sendPrompt(entry.id, thread, text, entry.pane.key, requestId, options);
+
+  await assert.rejects(send(settings), { status: 409, code: 'codex_terminal_draft' });
+  await assert.rejects(send(), { status: 409, code: 'codex_terminal_draft' });
+  screen = 'Approval dialog without a ready composer';
+  await assert.rejects(send(settings), { status: 409, code: 'codex_composer_unavailable' });
+  assert.deepEqual(events, []);
+
+  screen = codexPlaceholder;
+  typeDuringSettings = true;
+  await assert.rejects(send(settings), { status: 409, code: 'codex_terminal_draft' });
+  assert.equal(screen, codexPrompt + 'New terminal draft');
+  assert.deepEqual(events, ['mode:ask']);
+
+  // An explicit retry after the terminal returns to its empty composer can use the same ID.
+  screen = codexPlaceholder;
+  typeDuringSettings = false;
+  events.length = 0;
+  const receipt = { after: 17, settingsApplied: true };
+  assert.deepEqual(await Promise.all([send(settings), send(settings)]), [receipt, receipt]);
+  assert.deepEqual(await send(settings), receipt);
+  assert.deepEqual(events, ['mode:ask', text]);
+});
+
 test('working Codex exposes its slash menu without Escape and accepts commands or native queueing', async () => {
   const node = new LocalNode({});
   const entry = { id: 'fixture', thread: null, state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
@@ -1107,8 +1170,8 @@ test('working Codex exposes its slash menu without Escape and accepts commands o
   node.chatAgent = async () => entry;
   node.verify = async (pane) => pane;
   node.codexScreen = async () => {
-    const lines = draft === '/' ? [' › /fast  Toggle Fast mode', ' › /']
-      : notice ? [notice, ' › ' + draft] : [' › ' + draft];
+    const input = draft ? codexPrompt + draft : codexPlaceholder;
+    const lines = draft === '/' ? [' › /fast  Toggle Fast mode', input] : notice ? [notice, input] : [input];
     return { text: lines.join('\n'), cursor: lines.length - 1 };
   };
   node.waitCodexScreen = async (pane, check) => Boolean(check(await node.codexScreen(pane)));
@@ -1146,7 +1209,8 @@ test('speed gestures submit only supported native commands and await the observe
   node.chatAgent = async () => entry;
   node.models = async () => [model];
   node.codexScreen = async () => {
-    const lines = [...(available.includes(draft) ? [' › ' + draft + '  Select speed'] : []), ' › ' + draft];
+    const lines = [...(available.includes(draft) ? [' › ' + draft + '  Select speed'] : []),
+      draft ? codexPrompt + draft : codexPlaceholder];
     return { text: [...lines, 'Fixture Model xhigh ' + speed].join('\n'), cursor: lines.length - 1 };
   };
   node.waitCodexScreen = async (_pane, check) => Boolean(check(await node.codexScreen()));
@@ -1194,6 +1258,7 @@ test('an empty live Codex Pane accepts the first prompt and enforces the thread 
   let thread = null;
   let kind = 'codex';
   const node = new LocalNode({ socket });
+  node.codexScreen = async () => ({ text: codexPlaceholder, cursor: 0 });
   node.history = new History(await scratch(t));
   node.snapshot = async () => ({
     sessions: [],
@@ -1258,28 +1323,29 @@ test('terminal composer delivers the pasted text followed by one Enter', async (
   }
 });
 
-test('terminal arrow buttons and keyboard input follow the pane cursor mode', async (t) => {
+test('terminal navigation and Backspace reach the pane as native keys', async (t) => {
   const directory = await scratch(t);
   const socket = join(directory, 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const expected = Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r\x7f\x7f');
   const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
-    "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=14 of=input 2>/dev/null; exec sleep 20");
+    "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=" + expected.length + " of=input 2>/dev/null; exec sleep 20");
   const node = new LocalNode({ socket });
   try {
     for (let tries = 0; tries < 30 && !tmux('capture-pane', '-pt', pane).includes('ready'); tries++) await delay(25);
     assert.ok(tmux('capture-pane', '-pt', pane).includes('ready'));
     const [target] = await node.panes();
     const { watch } = await node.watchOpen(target.key);
-    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r']) {
+    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r', '\x7f', '\b']) {
       await node.request('input', { watch, data });
     }
     let delivered;
     for (let tries = 0; tries < 30; tries++) {
       delivered = await readFile(join(directory, 'input')).catch(() => null);
-      if (delivered?.length === 14) break;
+      if (delivered?.length === expected.length) break;
       await delay(25);
     }
-    assert.deepEqual(delivered, Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r'));
+    assert.deepEqual(delivered, expected);
   } finally {
     node.close();
     tmux('kill-server');

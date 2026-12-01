@@ -41,6 +41,7 @@ const terminalNavigationKeys = new Map([
   ['\x1b[A', 'Up'], ['\x1bOA', 'Up'], ['\x1b[B', 'Down'], ['\x1bOB', 'Down'],
   ['\x1b[C', 'Right'], ['\x1bOC', 'Right'], ['\x1b[D', 'Left'], ['\x1bOD', 'Left'],
   ['\x1b', 'Escape'], ['\r', 'Enter'],
+  ['\x7f', 'BSpace'], ['\b', 'BSpace'],
 ]);
 
 function validTaskId(value) {
@@ -764,13 +765,34 @@ export class LocalNode {
     const previous = this.promptReceipts.get(receiptKey);
     if (previous) {
       if (previous.text !== text || previous.fingerprint !== fingerprint) throw new Failure(409, 'A message request ID was reused with different content.');
-      return previous.response;
+      return previous.delivery;
     }
+    const delivery = this.deliverPrompt(agentId, thread, text, paneKey, settings, images);
+    if (!receiptKey) return delivery;
+    const receipt = { text, fingerprint, delivery, complete: false };
+    this.promptReceipts.set(receiptKey, receipt);
+    try {
+      const response = await delivery;
+      receipt.complete = true;
+      if (this.promptReceipts.size > 256) {
+        for (const [key, candidate] of this.promptReceipts) {
+          if (candidate.complete) { this.promptReceipts.delete(key); break; }
+        }
+      }
+      return response;
+    } catch (error) {
+      this.promptReceipts.delete(receiptKey);
+      throw error;
+    }
+  }
+
+  async deliverPrompt(agentId, thread, text, paneKey, settings, images) {
     const canSend = (entry) => !entry.pane.inMode && (entry.thread ? promptStates.includes(entry.state) : entry.state === 'idle');
     const entry = await this.chatAgent(agentId, thread, paneKey);
     if (!canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
     const settingsApplied = settings && closeStates.includes(entry.state) && (settings.model || settings.permission);
     if (settingsApplied) {
+      await this.requireEmptyCodexComposer(entry.pane);
       const target = { agent: agentId, pane: paneKey, thread };
       if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort });
       if (settings.permission) await this.changePermission({ ...target, permission: settings.permission });
@@ -787,14 +809,11 @@ export class LocalNode {
         if (!canSend(latest)) throw new Failure(409, 'The agent can no longer accept this message.');
         if (latest.thread) after = await this.history.endOffset(latest.thread).catch(() => undefined);
         else submittedAt = Date.now();
+        await this.requireEmptyCodexComposer(latest.pane);
       },
     });
     const response = submittedAt === undefined ? { after } : { submittedAt };
     if (settingsApplied) response.settingsApplied = true;
-    if (receiptKey) {
-      this.promptReceipts.set(receiptKey, { text, fingerprint, response });
-      if (this.promptReceipts.size > 256) this.promptReceipts.delete(this.promptReceipts.keys().next().value);
-    }
     return response;
   }
 
@@ -827,8 +846,23 @@ export class LocalNode {
   async codexScreen(pane) {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, 'Leave tmux copy mode before changing the model.');
-    const text = await this.tmux(['capture-pane', '-p', '-e', '-t', target.pane]);
-    return { text, cursor: target.y };
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}',
+      ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
+    const headerEnd = output.indexOf('\n');
+    const [cursor, x, cols] = output.slice(0, headerEnd).split('|').map(Number);
+    return { text: output.slice(headerEnd + 1), cursor, x, cols };
+  }
+
+  async requireEmptyCodexComposer(pane, command = false) {
+    const screen = await this.codexScreen(pane);
+    const draft = codexComposer(screen);
+    if (draft === '') return screen;
+    if (draft === null) {
+      throw new Failure(409, 'Check the Codex terminal before trying again.', 'codex_composer_unavailable');
+    }
+    const message = command ? 'Finish the draft in the Codex terminal before running this command.'
+      : 'Finish the draft in the Codex terminal before sending this message.';
+    throw new Failure(409, message, 'codex_terminal_draft');
   }
 
   async waitCodexScreen(pane, check, timeout) {
@@ -903,7 +937,7 @@ export class LocalNode {
 
   async clearCodexCommand(pane, command) {
     const screen = await this.codexScreen(pane);
-    if (codexComposer(screen.text, screen.cursor) === command) {
+    if (codexComposer(screen) === command) {
       await this.tmux(['send-keys', '-t', pane.pane, ...Array(command.length).fill('BSpace')]);
     }
   }
@@ -916,10 +950,7 @@ export class LocalNode {
         if (!(allowWorking ? promptStates : closeStates).includes(latest.state) || latest.pane.inMode) {
           throw new Failure(409, 'Wait for the current turn to finish before running this command.');
         }
-        const screen = await this.codexScreen(entry.pane);
-        if (codexComposer(screen.text, screen.cursor) !== '') {
-          throw new Failure(409, 'Finish the draft in the Codex terminal before running this command.');
-        }
+        const screen = await this.requireEmptyCodexComposer(entry.pane, true);
         if (speed) {
           const current = codexSettings(screen.text, screen.cursor, await this.models());
           if (current.model !== speed.model || current.speed !== speed.speed) {
@@ -929,14 +960,11 @@ export class LocalNode {
       },
     });
     const selected = ({ text, cursor }) => codexCommands(text, cursor).some(({ name, selected }) => '/' + name === command && selected);
-    const entered = ({ text, cursor }) =>
-      codexComposer(text, cursor)?.replaceAll(/\s+/g, '') === command.replaceAll(/\s+/g, '');
+    const entered = (screen) => codexComposer(screen)?.replaceAll(/\s+/g, '') === command.replaceAll(/\s+/g, '');
     const ready = (screen) => entered(screen) && (!speed || selected(screen));
-    if (await this.waitCodexScreen(entry.pane, ready, 1400)) {
-      if (!speed || ready(await this.codexScreen(entry.pane))) {
-        await this.tmux(['send-keys', '-t', entry.pane.pane, 'Enter']);
-        return;
-      }
+    if (await this.waitCodexScreen(entry.pane, ready, 1400) && ready(await this.codexScreen(entry.pane))) {
+      await this.tmux(['send-keys', '-t', entry.pane.pane, 'Enter']);
+      return;
     }
     if (speed) {
       await this.clearCodexCommand(entry.pane, command);
@@ -982,7 +1010,7 @@ export class LocalNode {
     const fallback = cached?.items || webCommands;
     if (!promptStates.includes(entry.state) || entry.pane.inMode) return fallback;
     const before = await this.codexScreen(entry.pane).catch(() => null);
-    if (!before || codexComposer(before.text, before.cursor) !== '') return fallback;
+    if (!before || codexComposer(before) !== '') return fallback;
     const target = entry.pane.pane;
     const items = new Map();
     await this.tmux(['send-keys', '-t', target, '-l', '/']);
@@ -991,7 +1019,7 @@ export class LocalNode {
       for (let page = 0; page < 12; page++) {
         let visible;
         const updated = await this.waitCodexScreen(entry.pane, (screen) => {
-          if (codexComposer(screen.text, screen.cursor) !== '/') return false;
+          if (codexComposer(screen) !== '/') return false;
           visible = codexCommands(screen.text, screen.cursor);
           return visible.length && visible.find((item) => item.selected)?.name !== previous;
         }, 360);
@@ -1005,7 +1033,7 @@ export class LocalNode {
       }
     } finally {
       const screen = await this.codexScreen(entry.pane).catch(() => null);
-      if (screen && codexComposer(screen.text, screen.cursor) === '/') {
+      if (screen && codexComposer(screen) === '/') {
         // Escape can interrupt a running turn if the native menu closed.
         await this.tmux(['send-keys', '-t', target, 'BSpace']);
       }
@@ -1062,14 +1090,14 @@ export class LocalNode {
     const output = after ? codexOutput(before.text, after.text) : '';
     const command = text.split(' ', 1)[0].toLowerCase();
     if (after && output.includes("'" + command + "' is disabled while a task is in progress")
-        && codexComposer(after.text, after.cursor) === text.trim()) {
+        && codexComposer(after) === text.trim()) {
       const target = await this.verify(entry.pane);
       const latest = await this.codexScreen(target);
-      if (codexComposer(latest.text, latest.cursor) !== text.trim()) return { output };
+      if (codexComposer(latest) !== text.trim()) return { output };
       // Keep the cursor past the command name so Tab queues the draft in
       // Codex instead of completing the slash menu.
       await this.tmux(['send-keys', '-t', target.pane, '-l', ' ', ';', 'send-keys', '-t', target.pane, 'Tab']);
-      const accepted = await this.waitCodexScreen(target, (screen) => codexComposer(screen.text, screen.cursor) === '', 1400);
+      const accepted = await this.waitCodexScreen(target, (screen) => codexComposer(screen) === '', 1400);
       if (!accepted) throw new Failure(409, 'Codex did not accept the command.');
       return { queued: true };
     }

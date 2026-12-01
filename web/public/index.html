@@ -161,7 +161,10 @@
             </div>
             <div class="composer-wrap">
               <div class="composer-inner">
-                <p id="chat-error" class="message-error" role="status" hidden></p>
+                <div id="chat-delivery-error" class="chat-blocked" hidden>
+                  <p id="chat-error" class="message-error" role="status"></p>
+                  <button id="chat-draft-terminal" type="button" class="secondary" hidden>{{openTerminal}}</button>
+                </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
                   <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>

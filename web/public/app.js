@@ -1660,6 +1660,7 @@ function paintComposer() {
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
+  byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
   if (ready || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
@@ -2787,7 +2788,10 @@ function paintOutgoing() {
   const entries = chatState.visibleDeliveries(key, lastUser);
   container.hidden = !entries.length;
   byId('messages').toggleAttribute('data-outgoing', Boolean(entries.length));
-  status('chat-error', entries.findLast((entry) => entry.state === 'failed')?.error);
+  const failed = entries.findLast((entry) => entry.state === 'failed');
+  status('chat-error', failed?.error);
+  byId('chat-delivery-error').hidden = !failed;
+  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable'].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -2968,7 +2972,7 @@ async function send(text = chatInput.value, retry = null) {
       chatQueue.refresh(true);
     }
   } catch (error) {
-    if (!chatState.failed(entry, error.message)) return;
+    if (!chatState.failed(entry, error.message, error.code)) return;
     if (current()) {
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
@@ -3637,13 +3641,14 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
 }
 function openActiveTerminal(event) {
   openPaneTerminal(active?.node, active?.pane, {
-    takeInput: active?.state === 'blocked',
+    takeInput: active?.state === 'blocked' || event.currentTarget.id === 'chat-draft-terminal',
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }
 terminalBack.addEventListener('click', back);
 terminalDialog.addEventListener('cancel', (event) => { event.preventDefault(); back(); });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
+byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 let nativeComposerLineBreak = false;
 chatInput.addEventListener('input', (event) => {

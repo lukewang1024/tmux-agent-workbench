@@ -10,6 +10,7 @@ const profileId = /^:?[a-z0-9][a-z0-9._-]{0,127}$/i;
 const run = promisify(execFile);
 const plain = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const prompt = /^\s*› ?/u;
+const composerPrompt = /^(?:\x1b\[[0-9;]*m)*\x1b\[(?:0;)?1m›/u;
 
 function queryCodex(env, method, params, failure) {
   return new Promise((resolve, reject) => {
@@ -137,16 +138,24 @@ export function codexFullAccessConfirmation(screen) {
     && /enter select\s*·\s*esc back\s*$/m.test(text);
 }
 
-export function codexComposer(screen, cursorY) {
-  const rows = screen.split('\n').slice(0, cursorY + 1);
-  const start = rows.findLastIndex((line) => prompt.test(plain(line)));
+export function codexComposer({ text, cursor, x, cols }) {
+  const rows = text.split('\n').slice(0, cursor + 1);
+  const start = rows.findLastIndex((line) => composerPrompt.test(line));
   if (start < 0) return null;
   const rendered = rows.slice(start).map(plain);
   rendered[0] = rendered[0].replace(prompt, '');
   const value = rendered.map((line) => line.trim()).join(' ').trim();
-  const placeholder = start === cursorY && /^Ask Codex to do anything(?:\.{3}|…)?$/i.test(value)
-    && /\x1b\[(?:[0-9;]*;)?2(?:;[0-9;]*)?m/.test(rows[start]);
-  return placeholder ? '' : value;
+  const placeholder = 'Ask Codex to do anything';
+  const clippedPlaceholder = cols && [cols - 2, cols - 3].some((width) =>
+    value === placeholder.slice(0, Math.max(0, width)).trimEnd());
+  const style = rows[start].split('›')[1]?.match(/^(?: |\x1b\[[0-9;]*m)*/)?.[0];
+  // An empty Codex composer shows dim placeholder text, even when tmux clips it.
+  // Match dim on the text itself: the prompt marker or an RGB color can also contain "2".
+  if (start === cursor && (x === 2 || x === undefined) && value
+      && (clippedPlaceholder || /^Ask Codex to do anything(?:\.{3}|…)?$/.test(value))
+      && /\x1b\[(?:0;)?2m/.test(style || '')) return '';
+  // tmux can omit trailing spaces. A bare marker can be a whitespace-only draft.
+  return value || null;
 }
 
 export function codexSettings(screen, cursorY, models) {

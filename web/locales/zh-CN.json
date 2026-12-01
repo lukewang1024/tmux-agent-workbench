@@ -511,6 +511,8 @@
     "Select a model and thinking level supported by Codex.": "请选择 Codex 支持的模型和思考强度。",
     "Wait for the current turn to finish before running this command.": "当前一轮结束后可以运行此命令。",
     "Finish the draft in the Codex terminal before running this command.": "请先处理 Codex 终端中的草稿，再运行此命令。",
+    "Finish the draft in the Codex terminal before sending this message.": "请先处理 Codex 终端中的草稿，再发送此消息。",
+    "Check the Codex terminal before trying again.": "请先检查 Codex 终端，再重试。",
     "Could not read the current Codex speed.": "无法读取 Codex 当前的速度档位。",
     "The active Codex speed changed. Try again.": "Codex 当前的速度档位已改变，请重试。",
     "This speed is unavailable in the active Codex model or conversation.": "当前 Codex 模型或对话不支持此速度档位。",
