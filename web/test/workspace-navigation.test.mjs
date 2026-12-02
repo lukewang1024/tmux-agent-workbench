@@ -1511,7 +1511,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
   }
 });
 
-test('one version notice stays pinned and Main nav offers the update on mobile and desktop', {
+test('Main nav keeps its update badge until the app is current on mobile and desktop', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -1574,13 +1574,13 @@ test('one version notice stays pinned and Main nav offers the update on mobile a
       assert.ok(labelGap >= 0 && labelGap <= 6);
       assert.ok(updateButton.x + updateButton.width <= gear.x);
       assert.equal(updateButton.y, gear.y);
-      assert.equal(await updateBadge.isVisible(), false);
-      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav');
+      assert.equal(await updateBadge.evaluate((badge) => badge.hidden), false);
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
       await page.locator('#machine').click();
       assert.equal(await upgrade.isVisible(), false);
       await page.keyboard.press('Escape');
       await version('0011223344556677');
-      assert.equal(await updateBadge.isVisible(), false);
+      assert.equal(await updateBadge.isVisible(), true);
       state = 'done';
       await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '2');
       await trigger.click();
@@ -1593,9 +1593,11 @@ test('one version notice stays pinned and Main nav offers the update on mobile a
       await center.locator('#notification-clear').click();
       assert.equal(await rows.count(), 1);
       assert.match(await rows.first().innerText(), /New version ready/);
+      assert.equal(await updateBadge.isVisible(), true);
       const current = await page.locator('script[type="module"][src^="/app.js"]').evaluate((script) => new URL(script.src).searchParams.get('v'));
       await version(current);
       await updateBadge.waitFor({ state: 'hidden' });
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav');
       assert.equal(await rows.count(), 0);
       await trigger.click();
       await version('aabbccddeeff1122');
@@ -1605,7 +1607,9 @@ test('one version notice stays pinned and Main nav offers the update on mobile a
       await reloaded;
       await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
       await version('aabbccddeeff1122');
-      assert.equal(await updateBadge.isVisible(), false);
+      await updateBadge.waitFor();
+      await version(current);
+      await updateBadge.waitFor({ state: 'hidden' });
     } finally {
       await page.close();
     }
