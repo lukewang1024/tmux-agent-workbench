@@ -100,16 +100,17 @@ function matchesThread(agent, thread) {
   return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
 }
 
-function paneFrom(line) {
+function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
-      || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || dead === '1') return null;
+      || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
     pane, session, window, cols: Number(cols), rows: Number(rows), x: Number(x), y: Number(y),
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
     ...(hasThread(direction) && {
@@ -257,9 +258,9 @@ export class LocalNode {
     });
   }
 
-  async panes() {
+  async panes(includeDead = false) {
     const rows = await this.tmux(['list-panes', '-a', '-F', paneFormat]);
-    return rows.split('\n').map(paneFrom).filter((pane) => pane && !pane.sidebar);
+    return rows.split('\n').map((row) => paneFrom(row, includeDead)).filter((pane) => pane && !pane.sidebar);
   }
 
   supportsSubdirectionCreation() {
@@ -307,7 +308,7 @@ export class LocalNode {
 
   async catalog(fresh = false, hidden = []) {
     const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose] = await Promise.allSettled([
-      this.snapshot(fresh, hidden), this.panes(),
+      this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
       this.supportsAgentMove(),
@@ -316,7 +317,9 @@ export class LocalNode {
       this.supportsGroupClose(),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
-    const raw = panes.status === 'fulfilled' ? panes.value : [];
+    const inventory = panes.status === 'fulfilled' ? panes.value : [];
+    const raw = inventory.filter((pane) => !pane.dead);
+    const retained = new Map(inventory.filter((pane) => pane.dead).map((pane) => [pane.session, pane.key]));
     const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
     const sidebar = data?.sidebar;
     const byPane = new Map(raw.map((pane) => [pane.pane, pane]));
@@ -407,6 +410,7 @@ export class LocalNode {
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
+      const closeKey = pane?.key || retained.get(id);
       const canCloseGroup = groupClose.status === 'fulfilled' && groupClose.value && !session.session_name.startsWith('__workbench_manager_');
       const windows = [...(sessionWindows.get(id)?.values() || [])].map((window) => canCloseGroup ? {
         ...window, canClose: window.panes[0].linked || window.panes.every((pane) => pane.canClose),
@@ -416,7 +420,7 @@ export class LocalNode {
         ...(movable && directionSessions.has(id) && { moveDirection: directionSessions.get(id) }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
         windows,
-        ...(canCloseGroup && pane && { canClose: windows.every((window) => window.canClose) }),
+        ...(canCloseGroup && closeKey && { closeKey, canClose: windows.every((window) => window.canClose) }),
         pane,
       };
     });

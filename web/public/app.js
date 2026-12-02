@@ -1167,10 +1167,11 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     const create = choice(t('newTerminal'), '', () => shellSheet(item, trigger));
     create.prepend(glyph('plus'));
     actions.push(create);
-    if (typeof item.canClose === 'boolean') {
-      const payload = { node: machine.id, scope: 'session', session: item.id, pane: item.pane.key };
-      actions.push(closeChoice(title, machine.name, payload, item.canClose));
-    }
+  }
+  const closeKey = item.closeKey || item.pane?.key;
+  if (canWrite() && session && closeKey && machine.state === 'online' && typeof item.canClose === 'boolean') {
+    const payload = { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
+    actions.push(closeChoice(title, machine.name, payload, item.canClose));
   }
   if (!session && item.pane && !item.exited) {
     const terminal = choice(t('openTerminal'), '', () =>

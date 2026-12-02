@@ -291,7 +291,8 @@ struct GroupPane {
     window: String,
     key: String,
     linked: bool,
-    inspect: bool,
+    dead: bool,
+    sidebar: bool,
 }
 
 fn group_panes(tmux: &Tmux, session: &str, window: Option<&str>) -> Result<Vec<GroupPane>> {
@@ -343,7 +344,8 @@ fn group_panes(tmux: &Tmux, session: &str, window: Option<&str>) -> Result<Vec<G
             window: (*id).to_owned(),
             key: format!("{server}.{start}.{}.{root}", &pane[1..]),
             linked: *linked == "1",
-            inspect: *dead == "0" && *role == "0",
+            dead: *dead == "1",
+            sidebar: *role == "1",
         });
     }
     Ok(group)
@@ -370,12 +372,15 @@ pub fn close_group(
     let group = group_panes(&tmux, session, window)?;
     let anchor = group
         .iter()
-        .find(|pane| pane.inspect && pane.key == key)
+        .find(|pane| !pane.sidebar && pane.key == key)
         .ok_or(CHANGED)?;
     if window.is_some() && linked != Some(anchor.linked) {
         return Err(CHANGED.into());
     }
-    for pane in group.iter().filter(|pane| pane.inspect && !pane.linked) {
+    for pane in group
+        .iter()
+        .filter(|pane| !pane.dead && !pane.sidebar && !pane.linked)
+    {
         Target {
             pane: &pane.pane,
             key: &pane.key,

@@ -660,9 +660,10 @@ test('Session, Window, and Pane close menus confirm and send the scoped target',
   const pane = { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6', index: 0, canClose: true, linked: true };
   const session = { id: '$2', title: 'Close fixture', agentCount: 0, canClose: true, pane,
     windows: [{ id: '@6', title: 'Shell', index: 0, canClose: true, panes: [pane] }] };
+  const retained = { id: '$3', title: 'Retained fixture', agentCount: 0, canClose: true, closeKey: '1.2.9.4', windows: [] };
   const requests = [];
   const { origin, browser } = await fixture(t, (method, input) => {
-    if (method === 'catalog') return { snapshotAvailable: true, sessions: [session], sidebar: { sessionRows: ['$2'] } };
+    if (method === 'catalog') return { snapshotAvailable: true, sessions: [session, retained], sidebar: { sessionRows: ['$2', '$3'] } };
     assert.equal(method, 'close-target');
     requests.push(input);
     return {};
@@ -673,7 +674,7 @@ test('Session, Window, and Pane close menus confirm and send the scoped target',
     try {
       await page.goto(origin + '/sessions');
       const tree = page.locator('#groups');
-      const sessionRow = tree.locator('.session-record');
+      const sessionRow = tree.locator('.session-record').filter({ hasText: session.title });
       await sessionRow.locator('.record-open').click();
       const menu = page.locator('#overlay');
       for (const [kind, row, expected] of [
@@ -695,6 +696,13 @@ test('Session, Window, and Pane close menus confirm and send the scoped target',
         await response;
         assert.deepEqual(requests.at(-1), { scope: kind.toLowerCase(), node: 'local', pane: pane.key, ...expected });
       }
+      await tree.locator('.session-record').filter({ hasText: retained.title }).locator('.item-menu').click();
+      const close = menu.getByRole('button', { name: 'Close Session', exact: true });
+      await close.click();
+      const response = page.waitForResponse((res) => res.url().endsWith('/api/close') && res.ok());
+      await close.click();
+      await response;
+      assert.deepEqual(requests.at(-1), { node: 'local', scope: 'session', session: retained.id, pane: retained.closeKey });
     } finally {
       await page.close();
     }

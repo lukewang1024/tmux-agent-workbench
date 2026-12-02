@@ -186,6 +186,19 @@ def main():
             assert closed_session.returncode == 0, closed_session.stderr
             assert spare not in tmux("list-sessions", "-F", "#{session_id}").splitlines()
             assert window in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
+            retained, dead = tmux("new-session", "-d", "-s", "retained", "-PF",
+                                  "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
+            tmux("set-option", "-wt", dead, "remain-on-exit", "on")
+            tmux("send-keys", "-t", dead, "exit", "Enter")
+            for _ in range(40):
+                if tmux("display-message", "-p", "-t", dead, "#{pane_dead}") == "1":
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("the exited pane was not retained")
+            closed = close_group(retained, dead)
+            assert closed.returncode == 0, closed.stderr
+            assert retained not in tmux("list-sessions", "-F", "#{session_id}").splitlines()
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
             print("PASS read-only inventory and guarded close target exact live tmux panes")
