@@ -525,7 +525,8 @@ a.kanban-task-source { color: var(--accent); }
 }
 #history > .confirmation-context-card { flex: none; width: min(100%, 710px); margin-inline: auto; }
 .confirmation-context-title { margin-block-end: 3px; color: var(--ink); font-size: 13px; }
-:is(.workbench-inbox, .workbench-directionNotice, .workbench-workspaceNotice, .workbench-terminalNotice, .workbench-handoff) {
+:is(.workbench-inbox, .workbench-watch, .workbench-bracketNotice, .workbench-directionNotice,
+    .workbench-workspaceNotice, .workbench-terminalNotice, .workbench-handoff) {
   --workbench-notice-line: var(--terminal-ansi-6);
 }
 .workbench-field-label { display: block; color: var(--muted); font-size: 11px; font-weight: 600; }

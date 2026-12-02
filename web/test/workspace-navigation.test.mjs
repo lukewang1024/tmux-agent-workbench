@@ -1620,6 +1620,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
   const agent = { id: 'build', title: 'Build agent', kind: 'codex', state: 'blocked', pane, chat: true,
     thread: '01944000-1111-7777-aaaa-555555555555', blockedReason: 'hook_review' };
   const messages = workbenchHistoryMessages([
+    { id: 0, role: 'user', text: '[发布结果]\n候选已就绪。' },
     ...Array.from({ length: 6 }, (_, index) => ({
       id: index + 1, role: 'user', text: Array.from({ length: 6 }, (_, line) => 'Turn ' + (index + 1) + ' line ' + line).join('\n'),
     })),
@@ -1629,6 +1630,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
     { id: 10, role: 'user', text: '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]'
       + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
       + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
+    { id: 11, role: 'user', text: '[自动巡检 watch-cbfe98916a] !1011 有新评论。\nhttps://example.com/mr/1011\n通知编号 watch-cbfe98916a' },
   ]);
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(6500);
@@ -1639,7 +1641,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatQueue: true, agents: [agent],
     }] } });
     if (pathname === '/api/history') return route.fulfill({ json: { messages, before: null } });
-    if (pathname === '/api/chat-queue') return route.fulfill({ json: { thread: agent.thread, items: [messages[8]] } });
+    if (pathname === '/api/chat-queue') return route.fulfill({ json: { thread: agent.thread, items: [messages.find(({ id }) => id === 9)] } });
     if (pathname === '/api/confirmations') return route.fulfill({ json: { items: [] } });
     return route.fulfill({ json: { tasks: [] } });
   });
@@ -1655,10 +1657,16 @@ test('chat commands work from the keyboard, history preferences persist, and not
     await notice.getByText('Verify #15').waitFor();
     assert.equal(await notice.locator('.message-content strong').innerText(), 'Yes.');
     assert.doesNotMatch(await notice.innerText(), /already handled|28ed0471/);
+    const watch = page.getByRole('article', { name: 'Automated check' });
+    assert.equal(await watch.locator('.message-meta strong').innerText(), 'watch-cbfe98916a');
+    assert.equal(await watch.getByRole('link').getAttribute('href'), 'https://example.com/mr/1011');
+    assert.doesNotMatch(await watch.locator('.message-content').innerText(), /通知编号/);
+    const generic = page.getByRole('article', { name: '发布结果', exact: true });
+    assert.equal(await generic.locator('.message-content').innerText(), '候选已就绪。');
     for (const mode of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme: mode });
       await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, mode);
-      for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['inbox', '--terminal-ansi-6'],
+      for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['inbox', '--terminal-ansi-6'], ['watch', '--terminal-ansi-6'],
         ['assignment', '--assignment-line, var(--state-idle)'], ['report', '--report-line, var(--state-done)']]) {
         assert.equal(await page.locator('.workbench-' + className).evaluate((element, property) => {
           const { borderInlineStartColor, borderInlineStartWidth } = getComputedStyle(element);

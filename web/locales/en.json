@@ -385,6 +385,7 @@
     "workbenchInboxNotice": "Inbox notice",
     "workbenchNoticeFrom": "Notice from",
     "workbenchWorkspaceNotice": "Workspace update",
+    "workbenchWatch": "Automated check",
     "workbenchTerminalNotice": "Terminal switch result",
     "workbenchHandoff": "Agent handoff",
     "workbenchAttention": "Executors need attention",

@@ -53,10 +53,13 @@ export function normalizeHistoryMessage(message) {
 
 export function workbenchMessage(message, direction, agents, t) {
   const metadata = message.workbench;
+  if (metadata?.kind === 'bracketNotice' && message.role === 'user' && typeof metadata.title === 'string' && metadata.title
+      && Number.isSafeInteger(metadata.headerLength) && metadata.headerLength > 0 && metadata.headerLength < message.text?.length) return metadata;
   if (message.role !== 'workbench') return null;
   if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
   if (['confirmation', 'inbox', 'workspaceNotice', 'terminalNotice', 'handoff'].includes(metadata?.kind)) return metadata;
+  if (metadata?.kind === 'watch' && typeof metadata.title === 'string' && metadata.title) return metadata;
   if (!['report', 'status', 'assignment', 'directionNotice'].includes(metadata?.kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';

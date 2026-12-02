@@ -127,6 +127,8 @@ const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d
 const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
+const watchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
+const bracketHeader = /^\[([^\[\]\r\n]{1,160})\][ \t]*\r?\n/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
 
 function parseMetadata(text) {
@@ -136,6 +138,25 @@ function parseMetadata(text) {
 function reportTitle(title) {
   if (typeof title !== 'string') return undefined;
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
+}
+
+function bracketedNotice(message) {
+  const watch = watchHeader.exec(message.text);
+  if (watch) {
+    const title = watch[1];
+    const lines = message.text.slice(watch[0].length).trim().split(/\r?\n/);
+    if (lines.at(-1) === '通知编号 ' + title) lines.pop();
+    const text = lines.join('\n').trimEnd();
+    if (text) return { ...message, role: 'workbench', text, workbench: { kind: 'watch', title } };
+    return message;
+  }
+  const header = bracketHeader.exec(message.text);
+  const title = header && reportTitle(header[1]);
+  if (!title || /^Workbench (?:Task|confirmation|quote)(?: |$)/.test(title)) return message;
+  const headerLength = header[0].length;
+  return message.text.slice(headerLength).trim()
+    ? { ...message, workbench: { kind: 'bracketNotice', title, headerLength } }
+    : message;
 }
 
 export function workbenchHistoryMessages(messages) {
@@ -207,7 +228,7 @@ export function workbenchHistoryMessages(messages) {
       return { ...message, role: 'workbench', text, workbench: { kind: 'report', pane, title: titles.get(pane) } };
     }
     const status = message.text.match(directionStatusHeader);
-    if (!status) return message;
+    if (!status) return bracketedNotice(message);
     const rows = parseMetadata(status[1]);
     if (!Array.isArray(rows) || !rows.length || rows.some((row) => typeof row?.pane !== 'string'
       || !/^%\d+$/.test(row.pane) || !directionStates.has(row.state))) return message;

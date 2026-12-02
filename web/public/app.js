@@ -2386,7 +2386,7 @@ async function readHistory(target, query, older) {
     const added = messages.filter(({ id }) => !target.rows.has(id)).sort((left, right) => left.id - right.id);
     for (const { id, role, tools } of messages) {
       const element = target.elements.get(id);
-      if (element && (role === 'assistant' || role === 'user')) {
+      if (element && !target.workbench.has(id) && (role === 'assistant' || role === 'user')) {
         target.rows.get(id).tools = tools;
         paintMessageTools(element, tools, t, language, toolDetails, query);
       }
@@ -2476,7 +2476,7 @@ function readableMessages(rows) {
     if (workbench) {
       const { label, fromLabel } = workbenchNoticeStyle(workbench);
       const heading = workbench.author ? [fromLabel || label, workbench.author].join(' ') : label;
-      return [heading, workbench.title,
+      return [heading, workbench.kind !== 'bracketNotice' && workbench.title,
         workbenchNoticeText(workbench, row.text)].filter(Boolean).join('\n');
     }
     return row.quote
@@ -2956,15 +2956,15 @@ function workbenchMessageHeading(notice, row, pick) {
     });
     name.dataset.tooltip = t('openMessageSender', { name: author });
   }
-  source.append(fromLabel || label);
+  source.append(kind === 'bracketNotice' ? make('strong', 'report-author', label) : fromLabel || label);
   if (author) source.append(' ', name);
-  if (title) source.append(make('strong', 'task-notice-title', title));
+  if (title && kind !== 'bracketNotice') source.append(make('strong', 'task-notice-title', title));
   if (pick) meta.append(pick);
   meta.append(glyph(icon), source);
   return meta;
 }
 
-function workbenchNoticeStyle({ kind, type, source, id }) {
+function workbenchNoticeStyle({ kind, type, source, id, title }) {
   if (kind === 'assignment') return {
     label: t(source === 'user' ? 'workbenchUserAssignment' : 'directionAssignment'), icon: 'select',
     ...(source !== 'user' && { fromLabel: t('directionAssignmentFrom') }),
@@ -2974,7 +2974,9 @@ function workbenchNoticeStyle({ kind, type, source, id }) {
   };
   if (kind === 'task') return { label: t('kanbanNotice', { id }), icon: 'kanban' };
   if (kind === 'inbox') return { label: t('workbenchInboxNotice'), icon: 'bell', fromLabel: t('workbenchNoticeFrom') };
+  if (kind === 'bracketNotice') return { label: title, icon: 'bell' };
   const styles = {
+    watch: ['workbenchWatch', 'bell'],
     confirmation: ['workbenchConfirmationResolved', 'check'],
     workspaceNotice: ['workbenchWorkspaceNotice', 'agents'],
     terminalNotice: ['workbenchTerminalNotice', 'terminal'],
@@ -2993,10 +2995,11 @@ function workbenchNoticeStyle({ kind, type, source, id }) {
   return { label: t(label), icon };
 }
 
-function workbenchNoticeText({ members, question }, text) {
+function workbenchNoticeText({ kind, members, question, headerLength }, text) {
   if (members) return members.map(({ author, state, blockedReason }) =>
     author + ' · ' + directionStateName(state, blockedReason)).join('\n');
   if (question) return t('workbenchQuestion') + '\n' + question + '\n\n' + t('workbenchAnswer') + '\n' + text;
+  if (kind === 'bracketNotice') return text.slice(headerLength).trimEnd();
   return text;
 }
 
@@ -3392,8 +3395,8 @@ function renderHistory(target, added, older) {
       target.elements.set(row.id, notice);
       return notice;
     }
-    const human = row.role === 'user';
     const workbench = workbenchMessage(row, active.direction, roster, t);
+    const human = row.role === 'user' && !workbench;
     const element = make('article', human ? 'message human' : 'message');
     element.dataset.historyId = row.id;
     if (workbench) target.workbench.set(row.id, workbench);

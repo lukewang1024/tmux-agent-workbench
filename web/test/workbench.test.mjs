@@ -2191,6 +2191,8 @@ test('history recognizes structured collaboration notices and leaves quoted or i
     ['[Workbench 跨方向依赖 · Sample]\nPlease review.', { kind: 'workspaceNotice', title: '跨方向依赖 · Sample' }, 'Please review.'],
     ['[Workbench #8 / Candidate ready]\nReview link', { kind: 'workspaceNotice', title: '#8 / Candidate ready' }, 'Review link'],
     ['[Workbench direction · 全屏 TUI 切换回执]\nThe switch failed.', { kind: 'terminalNotice' }, 'The switch failed.'],
+    ['[自动巡检 watch-cbfe98916a] !1011 有新评论。\r\nhttps://example.com/mr/1011\r\n通知编号 watch-cbfe98916a',
+      { kind: 'watch', title: 'watch-cbfe98916a' }, '!1011 有新评论。\nhttps://example.com/mr/1011'],
     [handoff, { kind: 'handoff', title: 'Release task' }, 'Run verification next.'],
     ...['assignment update', 'scope update', 'review', 'note'].map((type) => [
       '[Workbench direction · Expert ' + type + ' · %7] Next steps',
@@ -2201,9 +2203,16 @@ test('history recognizes structured collaboration notices and leaves quoted or i
   const rows = cases.map(([text]) => ({ role: 'user', text }));
   assert.deepEqual(workbenchHistoryMessages(rows),
     cases.map(([, workbench, text]) => ({ role: 'workbench', workbench, text })));
-  const ordinary = ['Example:\n' + confirmation, confirmation.split('\r\n\r\nApply')[0], '[Workbench random label]\nTest']
+  const ordinary = ['Example:\n' + confirmation, confirmation.split('\r\n\r\nApply')[0], '[普通标签] 正常正文',
+    '[Documentation](https://example.com)\nDetails', '[Documentation]: https://example.com\nDetails',
+    '[Workbench quote v1: user message 4]\n> A quote\n[/Workbench quote]\n\nA reply']
     .map((text) => ({ role: 'user', text }));
   assert.deepEqual(workbenchHistoryMessages([...ordinary, { ...rows[0], images: 1 }]), [...ordinary, { ...rows[0], images: 1 }]);
+  const heading = '[发布结果]\r\n';
+  const generic = { role: 'user', text: heading + '  保留原文。' };
+  assert.deepEqual(workbenchHistoryMessages([generic]), [
+    { ...generic, workbench: { kind: 'bracketNotice', title: '发布结果', headerLength: heading.length } },
+  ]);
 });
 
 test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {
