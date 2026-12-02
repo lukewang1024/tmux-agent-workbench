@@ -14,6 +14,7 @@ use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
 mod popup;
 mod settle;
 pub use popup::open as open_popup;
+pub(crate) use popup::sidebar_popup_args;
 pub(crate) use settle::ExecutionChecks;
 
 fn board_path(paths: &Paths) -> PathBuf {
@@ -412,7 +413,7 @@ pub fn read_operator(
     run_as(paths, command, Actor::observer(), server.as_ref())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TaskSummary {
     pub(crate) id: u64,
     pub(crate) title: String,
