@@ -1742,9 +1742,16 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   const card = { id: 5, title: 'Validate the board', state: 'blocked' };
   const older = { id: 3, title: 'Old task', state: 'done' };
   const calls = [];
+  let pinned = false;
   local.coreCommand = async (args, options) => {
     calls.push(args);
     assert.deepEqual(options, args[1] === '--id' ? { optionalTmux: true } : { useTmux: false });
+    if (args[0] === 'web-tasks') return JSON.stringify({ tasks: [{ ...card, pinned }, { ...older, pinned: false }] });
+    if (args[0] === 'web-task-pin') {
+      if (args[1] === '9') throw Object.assign(new Error('Unknown card'), { stderr: 'tmux-agent-workbench: task not found\n' });
+      pinned = args[2] === 'true';
+      return JSON.stringify({ pinned });
+    }
     if (args[1] === '--before') return JSON.stringify({ tasks: [{ ...older, preview: 'Previous private note' }], next: null });
     if (args[1] !== '--id') return JSON.stringify({ tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
     if (args[2] === '5') return JSON.stringify({ ...card, description: 'Confirm the source.' });
@@ -1763,12 +1770,29 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   assert.deepEqual(await (await read('/api/kanban/index')).json(), { tasks: [card, older] });
   assert.deepEqual(await (await read('/api/kanban/5')).json(), { ...card, description: 'Confirm the source.' });
   assert.equal((await read('/api/kanban/9')).status, 404);
+  const pin = (id, pinned, requestOrigin = origin) => fetch(address + '/api/tasks/' + id + '/pin', {
+    method: 'POST', headers: { Cookie: cookie, Origin: requestOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pinned }),
+  });
+  assert.equal((await fetch(address + '/api/tasks')).status, 401);
+  assert.deepEqual(await (await read('/api/tasks')).json(), { tasks: [{ ...card, pinned: false }, { ...older, pinned: false }] });
+  assert.equal((await pin(5, true, 'http://example.test')).status, 403);
+  assert.equal((await pin(5, 'true')).status, 400);
+  assert.equal((await pin(9, true)).status, 404);
+  assert.deepEqual(await (await pin(5, true)).json(), { pinned: true });
+  assert.deepEqual((await (await read('/api/tasks')).json()).tasks[0], { ...card, pinned: true });
+  assert.deepEqual(await (await pin(5, false)).json(), { pinned: false });
   assert.deepEqual(calls, [
     ['web-kanban', '--state', 'blocked', '--before', '8'],
     ['web-kanban'],
     ['web-kanban', '--before', '5'],
     ['web-kanban', '--id', '5'],
     ['web-kanban', '--id', '9'],
+    ['web-tasks'],
+    ['web-task-pin', '9', 'true'],
+    ['web-task-pin', '5', 'true'],
+    ['web-tasks'],
+    ['web-task-pin', '5', 'false'],
   ]);
 });
 

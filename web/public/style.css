@@ -234,9 +234,53 @@ button:disabled { opacity: .51; cursor: default; }
   padding-inline: 5px; border-radius: 4px; background: var(--quiet);
   color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums;
 }
-.kanban-page {
-  width: min(100%, 1480px); margin-inline: auto;
-  padding: 10px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+:root {
+  --task-backlog: var(--muted);
+  --task-todo: var(--state-done);
+  --task-in-progress: var(--state-working);
+  --task-blocked: var(--state-blocked);
+  --task-review: var(--terminal-ansi-5, #7553a9);
+  --task-done: var(--state-idle);
+}
+#tasks-workspace {
+  display: grid; min-width: 0; min-height: 0;
+  grid-template-columns: clamp(304px, 25vw, 480px) minmax(0, 1fr);
+}
+#tasks-list { background: var(--sidebar); border-inline-end: 1px solid var(--line); }
+.task-list-tools { flex: none; min-height: 42px; padding-inline: 8px; justify-content: space-between; }
+.kanban-trigger { flex: none; min-inline-size: var(--toolbar-control-size); margin-inline-start: auto; padding: 0; color: var(--accent); }
+.task-pinned { margin-block: 3px 6px; padding-block-start: 2px; border-radius: 7px; background: var(--quiet); }
+.task-row { position: relative; display: flex; align-items: center; gap: 4px; min-height: 46px; border-radius: 7px; padding-inline-end: 4px; }
+.task-row-open { display: flex; flex: 1; min-width: 0; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 7px; text-decoration: none; color: var(--ink); }
+.task-row-title { display: grid; min-width: 0; gap: 3px; line-height: 1.25; }
+.task-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 620; }
+.task-row small { color: var(--muted); font-size: 11px; }
+.task-row:has([aria-current="true"]) { background: var(--active); box-shadow: inset 2px 0 var(--lane-status, var(--muted)); }
+.task-row .state-dot { --state-color: var(--lane-status, var(--muted)); }
+.task-row-pin { flex: none; color: var(--muted); }
+.task-row-pin[aria-pressed="true"] { color: var(--accent); }
+.task-row-pin[aria-busy] { opacity: .55; }
+.task-retry { display: block; margin-inline: auto; }
+#task-view-title { white-space: normal; overflow-wrap: anywhere; }
+#task-view-body { flex: 1; min-height: 0; padding: 18px max(16px, calc((100% - 840px) / 2)) max(20px, env(safe-area-inset-bottom)); }
+#task-view-empty:not([hidden]) + #task-view-body { display: none; }
+#kanban-board-dialog .kanban-board-sheet {
+  display: flex; flex-direction: column; gap: 8px; width: min(100% - 24px, 1480px);
+  height: min(90dvh, 880px); max-height: none; padding: 12px; overflow: hidden;
+}
+.kanban-board-sheet > .sheet-head { flex: none; margin: 0; }
+.kanban-board-sheet::before { display: none; }
+@media (hover: hover) {
+  .task-row:hover { background: var(--hover); }
+  .task-row:has([aria-current="true"]):hover { background: var(--active); }
+}
+@media (max-width: 767px) {
+  #tasks-workspace { grid-template-columns: minmax(0, 1fr); }
+  #tasks-workspace[data-mobile-view="list"] > #task-view,
+  #tasks-workspace[data-mobile-view="detail"] > #tasks-list { display: none; }
+  #tasks-list { border-inline-end: 0; }
+  #tasks-back { display: inline-grid; }
+  #kanban-board-dialog .kanban-board-sheet { width: 100%; height: 94dvh; padding: 12px 15px max(10px, env(safe-area-inset-bottom)); }
 }
 #kanban-content, .kanban-board { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; min-width: 0; }
 .kanban-board > :not(.kanban-columns) { flex-shrink: 0; }
@@ -264,10 +308,11 @@ button:disabled { opacity: .51; cursor: default; }
   display: flex; flex-direction: column; min-width: 0; min-height: 0;
   padding: 8px; border-radius: 9px; background: var(--canvas);
 }
-:is(.kanban-lane, .kanban-task-state)[data-state="todo"] { --lane-status: var(--state-idle); }
-:is(.kanban-lane, .kanban-task-state)[data-state="in-progress"] { --lane-status: var(--state-working); }
-:is(.kanban-lane, .kanban-task-state)[data-state="blocked"] { --lane-status: var(--state-blocked); }
-:is(.kanban-lane, .kanban-task-state):is([data-state="review"], [data-state="done"]) { --lane-status: var(--state-done); }
+:is([data-task-state="todo"], .kanban-lane[data-state="todo"], .kanban-task-state[data-state="todo"]) { --lane-status: var(--task-todo); }
+:is([data-task-state="in-progress"], .kanban-lane[data-state="in-progress"], .kanban-task-state[data-state="in-progress"]) { --lane-status: var(--task-in-progress); }
+:is([data-task-state="blocked"], .kanban-lane[data-state="blocked"], .kanban-task-state[data-state="blocked"]) { --lane-status: var(--task-blocked); }
+:is([data-task-state="review"], .kanban-lane[data-state="review"], .kanban-task-state[data-state="review"]) { --lane-status: var(--task-review); }
+:is([data-task-state="done"], .kanban-lane[data-state="done"], .kanban-task-state[data-state="done"]) { --lane-status: var(--task-done); }
 .kanban-lane h3 { display: flex; flex: none; gap: 7px; align-items: center; margin: 0 0 5px; font-size: 13px; }
 .kanban-lane h3::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lane-status); }
 .kanban-empty { display: none; margin: 0; padding: 4px 0 2px; color: var(--muted); font-size: 12px; }
@@ -761,7 +806,7 @@ button { touch-action: manipulation; }
 .module-trigger .glyph, .machine-trigger .glyph, .sheet-row > .glyph { width: 16px; height: 16px; color: var(--muted); }
 .module-trigger .glyph { flex: none; }
 .workspace-actions { --toolbar-control-size: 30px; display: flex; justify-content: flex-end; align-items: center; min-width: 0; gap: 5px; }
-.workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger) {
+.workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger) {
   min-block-size: var(--toolbar-control-size);
   block-size: var(--toolbar-control-size);
   border: 1px solid var(--line);
@@ -802,7 +847,7 @@ button { touch-action: manipulation; }
 .notification-toast :is(.notification-action, .row-action) { flex: none; min-height: 31px; }
 .notification-toast .notification-action { padding-inline: 6px; font-size: 12px; white-space: nowrap; }
 .app-body { display: grid; min-width: 0; min-height: 0; grid-row: 2; }
-.app[data-route="agents"] .app-body, .app[data-route="sessions"] .app-body { grid-row: 1 / -1; }
+.app:is([data-route="agents"], [data-route="sessions"], [data-route="kanban"]) .app-body { grid-row: 1 / -1; }
 .login { align-items: center; }
 .browser-sign-in { min-block-size: 100dvh; justify-content: center; padding: 16px; }
 .login-inner { width: min(100%, 365px); }
@@ -1105,7 +1150,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .terminal-bar .picker-button:hover { background: var(--terminal-control); }
   .primary:hover { background: var(--primary-hover); }
   .composer-send:not(:disabled):hover { background: var(--send-hover); }
-  .workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger):not(:disabled):hover { background: var(--control-hover); }
+  .workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger):not(:disabled):hover { background: var(--control-hover); }
 }
 .has-item-menu:is(.is-pressed, :has(> .item-menu[aria-expanded="true"])) { background: var(--active); }
 :root[data-motion="full"] .overlay[open]:not([data-position="anchored"]) > .sheet { animation: sheet-in 160ms ease-out; }

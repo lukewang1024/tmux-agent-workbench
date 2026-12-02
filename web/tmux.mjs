@@ -707,6 +707,24 @@ export class LocalNode {
     return { thread, items: await task };
   }
 
+  async tasks() {
+    try {
+      return JSON.parse(await this.coreCommand(['web-tasks'], { useTmux: false }));
+    } catch {
+      throw new Failure(502, 'Could not load tasks.');
+    }
+  }
+
+  async setTaskPin({ id, pinned }) {
+    if (!validTaskId(id) || typeof pinned !== 'boolean') throw new Failure(400, 'Invalid task pin.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-pin', id, String(pinned)], { useTmux: false }));
+    } catch (error) {
+      if (/(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
+      throw new Failure(502, 'Could not update the task pin.');
+    }
+  }
+
   async kanban({ id, state, before }) {
     if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
         || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
@@ -1343,6 +1361,8 @@ export class LocalNode {
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
+      case 'tasks': return this.tasks();
+      case 'task-pin': return this.setTaskPin(args);
       case 'update-task-confirmation': return this.updateTaskConfirmation(args);
       case 'confirmations': return this.confirmations(args, false);
       case 'resolve-confirmation': return this.confirmations(args, true);

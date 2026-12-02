@@ -116,7 +116,11 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
     await menu.locator('.sheet-row').nth(1).tap();
-    assert.equal(new URL(page.url()).pathname, '/kanban');
+    assert.equal(new URL(page.url()).pathname, '/tasks');
+    assert.equal(await page.locator('#module-label').textContent(), 'Tasks');
+    const openBoard = page.locator('#kanban-trigger');
+    const closeBoard = page.locator('#kanban-close');
+    await openBoard.tap();
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
     const activeLane = (state) => page.locator('.kanban-lane[data-state="' + state + '"]:not([inert]):not([hidden])');
@@ -154,6 +158,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await activeLane('in-progress').getByText('Working card').waitFor();
     await dots.nth(0).and(page.locator('[aria-current="true"]')).waitFor();
 
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     assert.equal(await menu.locator('[data-filter]').count(), 0);
     await gear.tap();
@@ -161,22 +166,27 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     assert.equal(await showEmpty.isChecked(), false);
     await showEmpty.check();
     await page.locator('#settings-close').tap();
+    await openBoard.tap();
+    await activeLane('blocked').waitFor();
     assert.deepEqual(await laneNames(), ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done']);
-    await activeLane('in-progress').waitFor();
     await page.reload();
     await activeLane('blocked').waitFor();
     assert.equal(await laneNames().then((lanes) => lanes.length), 6);
     await activeLane('blocked').getByText('Blocked card').tap();
-    assert.equal(new URL(page.url()).pathname, '/kanban/10');
+    assert.equal(new URL(page.url()).pathname, '/tasks');
+    assert.equal(new URL(page.url()).searchParams.get('task'), '10');
     await page.reload();
     await page.locator('#kanban-task-dialog').getByText('Blocked example').waitFor();
     await page.locator('#kanban-task-close').tap();
-    await page.waitForURL('**/kanban');
+    await page.waitForURL('**/tasks?board=1');
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     await machine.tap();
     await menu.locator('.sheet-row').filter({ hasText: 'Fixture' }).tap();
+    await openBoard.tap();
     await page.reload();
     await activeLane('blocked').waitFor();
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     assert.equal(await machine.locator('#scope').textContent(), 'Fixture');
     await page.keyboard.press('Escape');
@@ -186,6 +196,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await gear.tap();
     await page.locator('#kanban-empty-lanes').uncheck();
     await page.locator('#settings-close').tap();
+    await openBoard.tap();
     await page.reload();
     await activeLane('review').getByText('Review only').waitFor();
     assert.deepEqual(await laneNames(), ['review']);
@@ -193,11 +204,62 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await page.reload();
     await page.locator('.kanban-board-empty').waitFor();
     assert.deepEqual(await laneNames(), []);
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     await menu.getByRole('button', { name: 'Sessions', exact: true }).tap();
     assert.equal(await filterSlot.isVisible(), false);
     assert.deepEqual(errors, []);
   });
+
+test('Tasks sidebar filters independently, shares pin state, and restores a detail path', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, serviceWorkers: 'block' });
+  const tasks = [
+    { id: 13, title: 'Review the patch', state: 'review', pinned: false },
+    { id: 12, title: 'Completed delivery', state: 'done', pinned: true },
+    { id: 11, title: 'Continue work', state: 'in-progress', pinned: false },
+  ];
+  await page.route('**/api/**', (request) => {
+    const url = new URL(request.request().url());
+    if (url.pathname === '/api/session') return request.continue();
+    if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
+    if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks } });
+    if (url.pathname === '/api/tasks/13/pin') {
+      tasks[0].pinned = request.request().postDataJSON().pinned;
+      return request.fulfill({ json: { pinned: tasks[0].pinned } });
+    }
+    if (url.pathname === '/api/kanban/13') return request.fulfill({ json: { ...tasks[0], description: 'Validate the result' } });
+    return request.fulfill({ json: {} });
+  });
+
+  await page.goto(origin + '/tasks');
+  const list = page.locator('#tasks-list');
+  await list.locator('.task-pinned [data-task="12"]').waitFor();
+  const taskIds = () => list.locator('[data-task]').evaluateAll((rows) => rows.map((row) => row.dataset.task));
+  assert.deepEqual(await taskIds(), ['12', '13', '11']);
+  const colors = await list.locator('.task-row .state-dot').evaluateAll((dots) => dots.map((dot) => getComputedStyle(dot).backgroundColor));
+  assert.equal(new Set(colors).size, 3);
+  await list.getByRole('button', { name: 'Pin task #13', exact: true }).click();
+  await list.locator('.task-pinned [data-task="13"]').waitFor();
+  assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  const filter = list.locator('[data-filter="review"]:visible');
+  if (!await filter.count()) await list.locator('#task-filter-trigger').click();
+  await filter.click();
+  assert.deepEqual(await taskIds(), ['12', '11']);
+  await filter.click();
+  if (await list.locator('#task-filter-popover').isVisible()) await page.keyboard.press('Escape');
+  await list.getByRole('link', { name: /Review the patch/ }).click();
+  await page.locator('#task-view').getByText('Validate the result').waitFor();
+  assert.equal(new URL(page.url()).pathname, '/tasks/13');
+  await page.reload();
+  await page.locator('#task-view').getByText('Validate the result').waitFor();
+  await list.locator('.task-pinned [data-task="13"]').waitFor();
+  await list.getByRole('button', { name: 'Unpin task #13', exact: true }).click();
+  await list.locator('.task-pinned [data-task="13"]').waitFor({ state: 'detached' });
+  assert.equal(await list.locator('[data-task="13"]').count(), 1);
+});
 
 test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
@@ -757,8 +819,8 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       const resultList = page.locator('#workspace-search-results');
       const input = page.locator('#workspace-search input');
       const trigger = page.locator('#search-trigger');
-      const card = page.locator('#kanban-task-dialog');
-      for (const view of ['agents', 'sessions', 'kanban']) {
+      const card = page.locator('#task-view');
+      for (const view of ['agents', 'sessions', 'tasks']) {
         await page.goto(origin + '/' + view);
         await trigger.click();
         await input.fill('release');
@@ -777,7 +839,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
         else await input.press('Enter');
         await card.getByText(task.title, { exact: true }).waitFor();
         await card.getByText('Ship the changes').waitFor();
-        assert.equal(new URL(page.url()).pathname, '/kanban/18');
+        assert.equal(new URL(page.url()).pathname, '/tasks/18');
       }
       assert.equal(indexReads, 3);
 

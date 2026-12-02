@@ -2,9 +2,9 @@ import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountStateFilters(root, { states, names, onToggle }) {
   const toolbar = root.parentElement;
-  const strip = root.querySelector('#state-filters');
-  const trigger = root.querySelector('#state-filter-trigger');
-  const popover = root.querySelector('#state-filter-popover');
+  const strip = root.querySelector('.state-filters');
+  const trigger = root.querySelector('.state-filter-trigger');
+  const popover = root.querySelector('.state-filter-popover');
   const fixedControls = [...toolbar.children].filter((control) => control !== root);
   const isOpen = () => popover.matches(':popover-open');
 

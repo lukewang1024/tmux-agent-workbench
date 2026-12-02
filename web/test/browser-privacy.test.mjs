@@ -129,6 +129,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
         ] });
       case '/api/history-image': return route.fulfill({ contentType: 'image/png', body: localImage });
       case '/api/chat-settings': return json(route, { model: 'fixture-model' });
+      case '/api/tasks': return json(route, { tasks: [{ id: task.id, title: task.title, state: task.state, pinned: false }] });
       case '/api/kanban/7': return json(route, task);
       case '/api/kanban': return json(route, { tasks: [{ ...task, preview: task.description }] });
       case '/api/usage': return json(route, {});
@@ -241,7 +242,7 @@ test('browser confirms each external image or iframe and keeps local attachments
   assert.deepEqual(harness.external.map(({ path }) => path), expected);
 
   await page.locator('#modules').click();
-  await page.locator('#sheet-body').getByRole('button', { name: 'Kanban', exact: true }).click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'Tasks', exact: true }).click();
   await page.getByText('Private task title', { exact: true }).click();
   const taskImage = page.getByRole('button', { name: 'Task image · Load image from privacy.example' });
   await taskImage.waitFor();

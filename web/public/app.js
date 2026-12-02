@@ -30,6 +30,7 @@ import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTaskList } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { catalogConfirmationMs, WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
@@ -49,6 +50,8 @@ const app = byId('app');
 const hideTooltip = mountTooltips();
 const overlay = byId('overlay');
 const pickerDialog = byId('picker-dialog');
+const kanbanBoardDialog = byId('kanban-board-dialog');
+const kanbanBoardSheet = mountSheet(kanbanBoardDialog);
 const kanbanTaskDialog = byId('kanban-task-dialog');
 const settingsDialog = byId('settings-dialog');
 const searchDialog = byId('workspace-search');
@@ -98,7 +101,7 @@ const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working
 const nodeStates = { pending: t('pending'), offline: t('offline'), online: t('online') };
 const kindNames = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', trae: 'Trae', traex: 'Trae', shell: t('terminal') };
 const providerMarks = { codex: 'chatgpt.svg', claude: 'claude.svg', opencode: 'opencode.svg', trae: 'trae.png' };
-const labels = { agents: t('agents'), kanban: t('kanban'), sessions: t('sessions') };
+const labels = { agents: t('agents'), kanban: t('tasks'), sessions: t('sessions') };
 const states = ['blocked', 'done', 'working', 'idle'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
@@ -163,6 +166,8 @@ const chatActivityTrigger = byId('chat-activity');
 const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
+let taskSelection;
+let taskDetails;
 let kanbanTaskView;
 let kanbanConfirmationReturn;
 let visibleConfirmationContext;
@@ -273,6 +278,13 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onUpdate() { if (imageContext()) paintComposer(); },
   onError: toast,
 });
+const taskList = mountTaskList(byId('task-rows'), byId('task-filter-slot'), {
+  t,
+  read: () => api('/api/tasks'),
+  writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
+  openTask: (task) => selectTask(String(task.id), task.title),
+  onError: toast,
+});
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
   canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanTaskSheet.isOpen
     && !workspaceSearch.isOpen && !appSettings.isOpen,
@@ -359,7 +371,7 @@ async function api(path, method = 'GET', payload = null) {
 }
 
 function placeConnectionOverlay() {
-  const layer = kanbanTaskDialog.open ? kanbanTaskDialog : pickerDialog.open ? pickerDialog
+  const layer = kanbanTaskDialog.open ? kanbanTaskDialog : kanbanBoardDialog.open ? kanbanBoardDialog : pickerDialog.open ? pickerDialog
     : overlay.open ? overlay : settingsDialog.open ? settingsDialog
     : terminalDialog.open ? terminalDialog : document.body;
   if (connectionOverlay.parentElement !== layer) layer.append(connectionOverlay);
@@ -373,6 +385,7 @@ function setDisconnected(value) {
     notifications.hide();
     workspaceSearch.close();
     stateFilters.close();
+    taskList.closeFilters();
     linkPanel.closeTabPicker();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
     if (mainSheet.isOpen && !overlay.open) mainSheet.close();
@@ -461,6 +474,10 @@ function closeSheet() {
     kanbanTaskSheet.close();
     setKanbanTaskLocation(null);
   }
+  if (kanbanBoardSheet.isOpen) {
+    kanbanBoardSheet.close();
+    setBoardLocation(false);
+  }
   pickerSheet.close();
   mainSheet.close();
 }
@@ -470,6 +487,7 @@ function closeTransientPanels() {
   closeSheet();
   notifications.hide();
   stateFilters.close();
+  taskList.closeFilters();
   linkPanel.closeTabPicker();
   toolDetails.close();
 }
@@ -513,10 +531,10 @@ function writeHistoryView(method, view) {
   const reference = method === 'replaceState' && previous ? previous : crypto.randomUUID();
   historyViews.set(reference, view);
   if (view.route === 'kanban') {
-    const task = kanbanTaskId(url);
-    url.pathname = task ? kanbanTaskHref(task) : '/kanban';
-    url.searchParams.delete('task');
+    url.pathname = previousPath?.task && !view.taskSelection && method === 'replaceState'
+      ? kanbanTaskHref(previousPath.task) : taskPath(view.taskSelection);
   } else if (view.route === 'agents' || view.route === 'sessions') {
+    url.searchParams.delete('board');
     const details = view.selected || view.scope !== 'all' || view.agentTerminal || view.sessions?.length || view.pinnedSessions?.length;
     url.pathname = '/' + view.route + (details ? '/' + reference : '');
     if (details) writeWorkspaceView(reference, accessView, view);
@@ -528,13 +546,13 @@ function writeHistoryView(method, view) {
 function stripHistoryReferences() {
   const url = new URL(location.href);
   if (parseWorkspacePath(url.pathname)) url.pathname = '/';
-  for (const key of ['task', 'direction', 'executor']) url.searchParams.delete(key);
+  for (const key of ['task', 'board', 'direction', 'executor']) url.searchParams.delete(key);
   if (completionFromHash(url.hash)) url.hash = '';
   history.replaceState(null, '', url);
 }
 
 function historyView(up, backAgent = currentHistoryView()?.backAgent) {
-  return { route, scope, opened, selected: activeKey || null, up, backAgent,
+  return { route, scope, opened, taskSelection, selected: activeKey || null, up, backAgent,
     conversation: active && { node: active.node, thread: active.thread },
     ...(route === 'sessions' && {
       pane: selectedPane.get(activeKey), sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
@@ -589,6 +607,7 @@ function selectWorkspaceLocation(url) {
   const parsed = parseWorkspacePath(url.pathname);
   const requested = parsed?.route || (url.searchParams.get('view') === 'kanban' || kanbanTaskId(url) ? 'kanban' : 'agents');
   route = requested === 'kanban' && !localAccess ? 'agents' : requested;
+  taskSelection = route === 'kanban' ? parsed?.selectedTask : undefined;
   const cached = readWorkspaceView(parsed?.reference, accessView);
   pendingWorkspaceView = cached?.route === route ? cached : null;
   scope = pendingWorkspaceView?.scope || readWorkspaceMachine(accessView);
@@ -622,6 +641,7 @@ function navigate(target, node = scope) {
   if (target === 'kanban' && !localAccess) return;
   if (target === route && node === scope) {
     if (isWorkspace() && opened) back();
+    if (route === 'kanban' && taskSelection) selectTask();
     return;
   }
   closeSheet();
@@ -630,11 +650,12 @@ function navigate(target, node = scope) {
   pendingWorkspaceView = null;
   launching = null;
   route = target;
+  taskSelection = undefined;
   scope = node;
   opened = false;
   paint();
   save('pushState');
-  focus(route === 'kanban' ? 'kanban-heading' : 'list-heading');
+  focus(route === 'kanban' ? 'tasks-heading' : 'list-heading');
 }
 
 function back() {
@@ -654,10 +675,11 @@ function paint(workspaceOptions) {
   app.dataset.route = route;
   workspace.hidden = !isWorkspace();
   byId('login').hidden = route !== 'login';
-  byId('kanban-page').hidden = route !== 'kanban';
-  if (route !== 'kanban' && openKanbanBoard) {
-    byId('kanban-content').replaceChildren();
-    openKanbanBoard = null;
+  byId('tasks-workspace').hidden = route !== 'kanban';
+  if (route !== 'kanban' && taskDetails) {
+    taskDetails = null;
+    byId('task-view-body').replaceChildren();
+    taskList.closeFilters();
   }
   if (isWorkspace()) paintWorkspace(workspaceOptions);
   else {
@@ -665,20 +687,20 @@ function paint(workspaceOptions) {
     hideAgentTerminal();
     terminalView.close();
     paintHeader();
-    if (route === 'kanban' && !openKanbanBoard) {
+    if (route === 'kanban') {
       active = null;
       activeKey = '';
       transcript = null;
       paintMessageSelection();
-      mountKanbanPage();
+      paintTasks();
     }
   }
 }
 
 function paintHeader() {
   const toolbar = byId('home-bar');
-  const parent = isWorkspace() ? byId('list') : app;
-  if (toolbar.parentElement !== parent) parent.insertBefore(toolbar, isWorkspace() ? parent.firstChild : byId('app-body'));
+  const parent = isWorkspace() ? byId('list') : route === 'kanban' ? byId('tasks-list') : app;
+  if (toolbar.parentElement !== parent) parent.insertBefore(toolbar, parent === app ? byId('app-body') : parent.firstChild);
   const hidden = !signedIn || (opened && mobile.matches);
   toolbar.hidden = hidden;
   if (hidden) notifications.hide();
@@ -1399,7 +1421,7 @@ function openCompletionLink() {
 function openSearchResult({ node, id, pane, route: target, name }) {
   if (target === 'kanban') {
     if (route !== 'kanban') navigate('kanban');
-    showKanbanTask({ id, title: name }, byId('search-trigger'));
+    selectTask(String(id), name);
     return;
   }
   const machine = machines.find((item) => item.id === node);
@@ -2807,29 +2829,27 @@ function paintWorkbenchMessage(element, notice, row, pick) {
     : workbenchMessageHeading(notice, row, pick));
 }
 
+function taskPath(id) { return id ? '/tasks/' + id : '/tasks'; }
+
+function setBoardLocation(open) {
+  const url = new URL(location.href);
+  if (open) url.searchParams.set('board', '1');
+  else url.searchParams.delete('board');
+  if (url.href !== location.href) history.replaceState(history.state, '', url);
+}
+
 function setKanbanTaskLocation(id) {
   const url = new URL(location.href);
-  if (route === 'kanban') {
-    url.pathname = id == null ? '/kanban' : kanbanTaskHref(id);
-    url.searchParams.delete('task');
+  if (route === 'kanban' && parseWorkspacePath(url.pathname)?.task) {
+    if (id) url.pathname = kanbanTaskHref(id);
+    else url.pathname = taskPath(taskSelection);
   } else if (id != null) url.searchParams.set('task', id);
   else url.searchParams.delete('task');
   if (url.href !== location.href) history.replaceState(history.state, '', url);
 }
 
-function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse } = {}) {
-  if (!localAccess) { toast(t('kanbanTaskError')); return; }
-  kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
-  const taskBody = byId('kanban-task-body');
-  if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
-    kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
-    setKanbanTaskLocation(task.id);
-    if (confirmationId) kanbanTaskView.focusConfirmation(confirmationId);
-    return;
-  }
-  const heading = byId('kanban-task-heading');
-  heading.textContent = task.title;
-  const details = kanbanTaskDetails(task.id, {
+function taskDetail(task, heading, split = false) {
+  return kanbanTaskDetails(task.id, {
     t,
     readTask: (id) => api('/api/kanban/' + id),
     updateConfirmation: canWrite() ? async (id, fields) => {
@@ -2839,7 +2859,7 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
     } : null,
     openRequester(requester, item) {
       const machine = onlineLocalMachine();
-      openConfirmationContext(machine, requester, item, { task: { id: task.id, title: heading.textContent } });
+      openConfirmationContext(machine, requester, item, { task: { id: task.id, title: heading.textContent, split } });
     },
     openAssignee: openKanbanAssignee,
     setTitle: (title) => { heading.textContent = title; },
@@ -2854,6 +2874,56 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
       return body;
     },
   });
+}
+
+function selectTask(id, title) {
+  if (route !== 'kanban' || id === taskSelection) return;
+  const fromList = !taskSelection;
+  const canGoBack = fromList || currentHistoryView()?.up;
+  taskSelection = id;
+  paintTasks(title);
+  save(fromList ? 'pushState' : 'replaceState', Boolean(id && canGoBack));
+  if (id && mobile.matches) focus('task-view-title');
+  if (!id) focus('tasks-heading');
+}
+
+function paintTasks(title) {
+  const page = byId('tasks-workspace');
+  const heading = byId('task-view-title');
+  const body = byId('task-view-body');
+  page.dataset.mobileView = taskSelection ? 'detail' : 'list';
+  byId('task-view-header').hidden = !taskSelection;
+  byId('task-view-empty').hidden = Boolean(taskSelection);
+  taskList.show(taskSelection, canWrite());
+  taskList.refresh();
+  if (!taskSelection) {
+    taskDetails = null;
+    heading.textContent = '';
+    body.replaceChildren();
+  } else if (taskDetails?.id !== taskSelection) {
+    const id = taskSelection;
+    heading.textContent = title || t('kanbanNotice', { id });
+    const details = taskDetail({ id }, heading, true);
+    taskDetails = { id, ...details };
+    body.replaceChildren(details.panel);
+    body.scrollTop = 0;
+    details.open();
+  }
+}
+
+function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse } = {}) {
+  if (!localAccess) { toast(t('kanbanTaskError')); return; }
+  kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
+  const taskBody = byId('kanban-task-body');
+  if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
+    kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
+    setKanbanTaskLocation(task.id);
+    if (confirmationId) kanbanTaskView.focusConfirmation(confirmationId);
+    return;
+  }
+  const heading = byId('kanban-task-heading');
+  heading.textContent = task.title;
+  const details = taskDetail(task, heading);
   kanbanTaskView = { id: String(task.id), ...details };
   taskBody.replaceChildren(details.panel);
   taskBody.scrollTop = 0;
@@ -2901,7 +2971,13 @@ function kanbanTaskId(url) {
 
 function openWorkbenchLink(url, trigger) {
   if (url.origin !== location.origin || (url.pathname !== '/' && !parseWorkspacePath(url.pathname))) return false;
+  const selected = parseWorkspacePath(url.pathname)?.selectedTask;
   const task = kanbanTaskId(url);
+  if (selected && !task && trigger && localAccess) {
+    if (route !== 'kanban') navigate('kanban');
+    selectTask(selected);
+    return true;
+  }
   if (task) {
     showKanbanTask({ id: task, title: t('kanbanNotice', { id: task }) }, trigger);
     return true;
@@ -3315,6 +3391,7 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
 
 function switchModule() {
   stateFilters.close();
+  taskList.closeFilters();
   const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
     const row = choice(label, '', () => { closeSheet(); navigate(name); });
     row.classList.add('navigation-option');
@@ -3330,6 +3407,7 @@ function switchModule() {
 }
 
 function switchMachine() {
+  taskList.closeFilters();
   const all = { id: 'all', name: t('allMachines') };
   const rows = [all, ...machines].map((item) => {
     const row = choice(item.name, nodeStates[item.state] || t('machineCount', { count: machines.length }), () => {
@@ -3629,6 +3707,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   overview = '';
   selectWorkspaceLocation(url);
   refresh(true);
+  restoreBoardLocation(url);
   if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
     const destination = new URL(location.href);
     for (const key of ['direction', 'executor', 'task']) destination.searchParams.delete(key);
@@ -3678,6 +3757,9 @@ function signedOut() {
   linkPanel.reset();
   notifications.resetAccount();
   pushSettings.reset();
+  taskList.reset();
+  taskDetails = null;
+  taskSelection = undefined;
   window.getSelection()?.removeAllRanges();
   chatInput.blur();
   delete chatInput.dataset.thread;
@@ -3698,7 +3780,7 @@ function signedOut() {
   for (const id of ['outgoing-messages', 'messages', 'groups', 'usage-windows', 'key-list', 'usage-note',
     'detail-name', 'detail-context', 'detail-empty', 'terminal-pane', 'agent-terminal-target',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
-    'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body']) byId(id).replaceChildren();
+    'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
   for (const id of ['chat-error', 'agent-terminal-error', 'login-error']) status(id);
   for (const id of ['chat-settings', 'chat-permission', 'chat-speed']) {
     const control = byId(id);
@@ -3781,7 +3863,15 @@ window.addEventListener('storage', ({ key, newValue }) => {
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
-function mountKanbanPage() {
+function restoreBoardLocation(url) {
+  if (route === 'kanban' && (url.searchParams.get('board') === '1' || /^\/kanban\/?$/.test(url.pathname))) {
+    showKanbanBoard();
+  }
+}
+
+function showKanbanBoard(trigger = byId('kanban-trigger')) {
+  if (route !== 'kanban' || kanbanBoardSheet.isOpen) return;
+  taskList.closeFilters();
   openKanbanBoard = kanbanBoard({
     t,
     paged: () => mobile.matches,
@@ -3798,8 +3888,22 @@ function mountKanbanPage() {
     },
   });
   byId('kanban-content').replaceChildren(openKanbanBoard.panel);
+  kanbanBoardSheet.open({ trigger, drawer: mobile.matches });
+  setBoardLocation(true);
   openKanbanBoard.reset();
 }
+byId('kanban-trigger').addEventListener('click', ({ currentTarget }) => showKanbanBoard(currentTarget));
+byId('kanban-close').addEventListener('click', () => kanbanBoardSheet.close());
+byId('tasks-back').addEventListener('click', () => {
+  if (currentHistoryView()?.up) history.back();
+  else selectTask();
+});
+kanbanBoardDialog.addEventListener('close', () => {
+  if (kanbanBoardDialog.open) return;
+  openKanbanBoard = null;
+  byId('kanban-content').replaceChildren();
+  setBoardLocation(false);
+});
 byId('new-agent').addEventListener('click', (event) => newAgentSheet(event.currentTarget));
 byId('new-shell').addEventListener('click', () => shellSheet());
 byId('chat-menu').addEventListener('click', (event) => {
@@ -4119,6 +4223,7 @@ window.addEventListener('popstate', (event) => {
   appSettings.close();
   if (!saved) {
     selectWorkspaceLocation(url);
+    restoreBoardLocation(url);
     openWorkbenchLink(url);
     return;
   }
@@ -4134,6 +4239,7 @@ window.addEventListener('popstate', (event) => {
     clearMessageSelection();
     route = Object.hasOwn(labels, saved.route) && (saved.route !== 'kanban' || localAccess) ? saved.route : 'agents';
     scope = saved.scope;
+    taskSelection = saved.taskSelection;
     opened = saved.opened;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
     if (route === 'sessions') restoreSessionList(saved, saved.selected);
@@ -4146,14 +4252,19 @@ window.addEventListener('popstate', (event) => {
   paintDetailBack();
   linkPanel.restore(route === 'agents' && Boolean(saved.linkPreview), sameChat);
   if (route === 'agents') restoreAgentTerminal(saved.agentTerminal);
+  restoreBoardLocation(url);
   if (saved.confirmationReturn?.activity) showChatActivity(saved.confirmationReturn.id);
+  else if (saved.confirmationReturn?.task?.split) taskDetails?.focusConfirmation(saved.confirmationReturn.id);
   else if (saved.confirmationReturn?.task) showKanbanTask(saved.confirmationReturn.task, null, { confirmationId: saved.confirmationReturn.id });
   else if (kanbanTaskId(url)) openWorkbenchLink(url);
   if (saved.confirmationContext) void jumpToConfirmationRequest(saved.confirmationContext);
 });
 mobile.addEventListener('change', () => {
   if (isWorkspace()) paintWorkspace();
-  else openKanbanBoard?.reset();
+  else if (route === 'kanban') {
+    paintTasks();
+    openKanbanBoard?.reset();
+  }
 });
 workbenchAppearance.subscribe(({ themeChanged }) => {
   if (themeChanged) {
@@ -4164,7 +4275,7 @@ workbenchAppearance.subscribe(({ themeChanged }) => {
   linkPanel.updateAppearance(themeChanged);
 });
 syncInstallTheme();
-for (const dialog of [overlay, pickerDialog, kanbanTaskDialog, settingsDialog, terminalDialog]) {
+for (const dialog of [overlay, pickerDialog, kanbanBoardDialog, kanbanTaskDialog, settingsDialog, terminalDialog]) {
   dialog.addEventListener('close', () => { if (disconnected) placeConnectionOverlay(); });
   dialog.addEventListener('cancel', (event) => { if (disconnected) event.preventDefault(); });
 }
@@ -4238,6 +4349,7 @@ const checkConnection = monitorGateway(connectionChanged, () => authGeneration, 
 setInterval(() => {
   if (document.hidden) return;
   refresh();
+  if (signedIn && !disconnected && route === 'kanban' && !document.hidden) taskList.refresh();
   if (signedIn && route === 'agents' && supportsChat() && (opened || !mobile.matches)) {
     loadHistory();
     refreshChatStatus();

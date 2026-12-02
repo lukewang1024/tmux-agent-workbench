@@ -28,7 +28,7 @@ const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -550,6 +550,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
       return json(res, await requestNode(req, session, 'local', 'usage', { refresh: method === 'POST' }, method === 'POST'));
+    }
+    if (path === '/api/tasks' && method === 'GET') {
+      return json(res, await requestNode(req, session, 'local', 'tasks', {}));
+    }
+    const taskPin = path.match(/^\/api\/tasks\/([0-9]+)\/pin$/);
+    if (taskPin && method === 'POST') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, 'local', 'task-pin',
+        { id: taskPin[1], pinned: input.pinned }, true));
     }
     if (path === '/api/kanban' && method === 'GET') {
       return json(res, await requestNode(req, session, 'local', 'kanban', {

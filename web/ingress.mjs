@@ -19,6 +19,7 @@ export function auditRoute(path, method) {
   if (method === 'POST' && /^\/api\/auth\/(?:register\/(?:options|finish)|login\/(?:options|finish)|browser\/start)$/.test(path)) {
     return path.slice(5).replaceAll('/', '.');
   }
+  if (method === 'POST' && /^\/api\/tasks\/[0-9]+\/pin$/.test(path)) return 'http.tasks.pin';
   if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/confirmations$/.test(path)) return 'http.kanban.confirmations';
   const name = path.slice(5);
   if (!path.startsWith('/api/')) return null;

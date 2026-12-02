@@ -286,9 +286,35 @@
           <div class="link-pages" id="link-pages"></div>
         </aside>
       </div>
-      <section class="screen kanban-page" id="kanban-page" aria-labelledby="kanban-heading" hidden>
-        <h1 class="sr-only" id="kanban-heading" tabindex="-1">{{kanban}}</h1>
-        <div id="kanban-content"></div>
+      <section id="tasks-workspace" data-mobile-view="list" hidden>
+        <section class="screen" id="tasks-list" aria-labelledby="tasks-heading">
+          <h1 class="sr-only" id="tasks-heading" tabindex="-1">{{tasks}}</h1>
+          <div class="task-list-tools workspace-actions">
+            <div class="state-filter-slot" id="task-filter-slot" data-compact hidden>
+              <div class="state-filters" role="group" aria-label="{{taskStatus}}"></div>
+              <button class="row-action state-filter-trigger" id="task-filter-trigger" type="button" popovertarget="task-filter-popover"
+                aria-controls="task-filter-popover" aria-expanded="false" aria-label="{{taskStatus}}" data-tooltip="{{taskStatus}}">
+                <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
+              </button>
+              <div class="state-filter-popover" id="task-filter-popover" popover="auto" role="group" aria-label="{{taskStatus}}"></div>
+            </div>
+            <button class="row-action kanban-trigger" id="kanban-trigger" type="button" aria-haspopup="dialog" aria-expanded="false"
+              aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
+            </button>
+          </div>
+          <div id="task-rows" class="list-content scrollable"></div>
+        </section>
+        <section class="screen" id="task-view" aria-labelledby="task-view-title">
+          <header class="toolbar detail-bar" id="task-view-header" hidden>
+            <button class="row-action back-button" id="tasks-back" type="button" aria-label="{{backToTasks}}">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>
+            </button>
+            <div class="detail-heading"><h2 id="task-view-title" tabindex="-1"></h2></div>
+          </header>
+          <p class="detail-empty" id="task-view-empty">{{taskSelect}}</p>
+          <div id="task-view-body" class="scrollable"></div>
+        </section>
       </section>
       <section class="screen login" id="login">
         <div class="login-inner">
@@ -409,6 +435,17 @@
           </div>
         </header>
         <div id="sheet-body"></div>
+      </section>
+    </dialog>
+    <dialog class="overlay" id="kanban-board-dialog" aria-labelledby="kanban-heading">
+      <section class="sheet kanban-board-sheet" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="kanban-heading">{{kanban}}</h2>
+          <button class="plain icon" id="kanban-close" type="button" aria-label="{{close}}" autofocus>
+            <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+          </button>
+        </header>
+        <div id="kanban-content"></div>
       </section>
     </dialog>
     <dialog class="overlay" id="kanban-task-dialog" aria-labelledby="kanban-task-heading">
