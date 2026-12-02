@@ -901,6 +901,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
           }), [12, 12, true]);
         }
         finally { await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); }
+        assert.equal(await drawer.evaluate((sheet) => document.activeElement === sheet), true);
         assert.equal(await drawer.locator('.sheet-row:is(:focus, :active)').count(), 0);
         assert.equal(await page.locator('#messages.selecting').count(), 0);
       } else {

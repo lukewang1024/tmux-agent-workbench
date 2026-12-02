@@ -4586,6 +4586,10 @@ chatInput.addEventListener('beforeinput', (event) => {
 byId('close').addEventListener('click', closeSheet);
 byId('settings-trigger').addEventListener('click', () => appSettings.open(byId('modules')));
 document.addEventListener('pointerdown', () => { suppressHoldClick = false; }, true);
+document.addEventListener('mousedown', (event) => {
+  // The compatibility mouse event may focus a menu row before the click is suppressed.
+  if (suppressHoldClick) event.preventDefault();
+}, true);
 document.addEventListener('click', (event) => {
   // The release can land on a dialog or a message moved by the selection UI.
   if (!suppressHoldClick || !event.detail) return;
