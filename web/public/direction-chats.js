@@ -2,6 +2,15 @@ import { DirectionMemberKind, directionMemberKind, roleForDirectionMember } from
 
 const { Owner, SubdirectionOwner, TeamWorker, WindowAgent } = DirectionMemberKind;
 
+export function blockedDirectionExecutors(machine, owner) {
+  const kind = directionMemberKind(owner);
+  if (kind !== Owner && kind !== SubdirectionOwner) return [];
+  const members = directionConversations(machine, owner.pane?.session, owner.direction)?.members || [];
+  return members.filter((member) => member.role && member.kind !== Owner && member.agent?.state === 'blocked'
+    && member.pane.key !== owner.pane.key
+    && (kind === Owner || member.pane.directionParent === owner.pane.pane));
+}
+
 export function directionConversations(machine, sessionId, direction) {
   if (!machine || !sessionId || !direction) return null;
   const session = machine.sessions?.find(({ id }) => id === sessionId);

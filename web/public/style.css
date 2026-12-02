@@ -136,11 +136,10 @@ button:disabled { opacity: .51; cursor: default; }
 .agent-tag.brand { background: var(--brand-tile); border: 1px solid var(--brand-line); }
 .provider-mark { width: 20px; height: 20px; object-fit: contain; }
 .agent-tag .glyph { width: 17px; height: 17px; }
-.agent-row b, .agent-meta, .agent-meta-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-row b, .agent-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-row b { font-size: 13px; font-weight: 680; }
 .agent-meta { color: var(--muted); font-size: 11px; }
-.agent-meta-line { display: flex; align-items: baseline; gap: 4px; }
-.record-confirmation-count { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
+.record-confirmation-count { font-weight: 700; font-variant-numeric: tabular-nums; }
 .state-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--state-color, var(--muted)); }
 .record-actions {
   --record-icon-gap: 8px;
@@ -228,6 +227,7 @@ button:disabled { opacity: .51; cursor: default; }
 .chat-activity-panel { display: grid; gap: 12px; }
 .chat-activity-section { display: grid; min-width: 0; gap: 6px; }
 .chat-activity-section + .chat-activity-section { border-block-start: 1px solid var(--line); padding-block-start: 10px; }
+.chat-activity-section[hidden] + .chat-activity-section { border-block-start: 0; padding-block-start: 0; }
 .chat-activity-heading { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 650; }
 .chat-activity-heading > .glyph { width: 15px; height: 15px; color: var(--muted); }
 .chat-activity-count {
@@ -507,7 +507,6 @@ a.kanban-task-source { color: var(--accent); }
 .workbench-assignment { --workbench-notice-line: var(--assignment-line, var(--state-idle)); }
 .workbench-task { --workbench-notice-line: var(--accent); }
 .workbench-confirmation { --workbench-notice-line: var(--terminal-ansi-5); }
-.workbench-attention { --workbench-notice-line: var(--state-working); }
 :is(.workbench-inbox, .workbench-directionNotice, .workbench-workspaceNotice, .workbench-terminalNotice, .workbench-handoff) {
   --workbench-notice-line: var(--terminal-ansi-6);
 }
@@ -1037,7 +1036,8 @@ button { touch-action: manipulation; }
 .metric .reset { color: var(--muted); font-size: 11px; }
 .preference-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-block-size: 42px; font-size: 13px; }
 .preference-row .picker-button { max-inline-size: 62%; }
-.preference-row > input[type="number"] { inline-size: 6ch; }
+.settings-sheet .preference-row > input[type="number"] { flex: none; inline-size: 56px; padding: 0 5px; }
+.settings-sheet input[type="number"]::-webkit-inner-spin-button { opacity: 1; }
 .preference-row > input[type="checkbox"] { flex: none; margin: 0; }
 .passkey-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 5px; }
 .passkey-actions .secondary { min-block-size: 32px; font-size: 12px; }

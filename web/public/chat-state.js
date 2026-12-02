@@ -57,7 +57,7 @@ export function workbenchMessage(message, direction, agents, t) {
   if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
   if (['confirmation', 'inbox', 'workspaceNotice', 'terminalNotice', 'handoff'].includes(metadata?.kind)) return metadata;
-  if (!['report', 'status', 'attention', 'assignment', 'directionNotice'].includes(metadata?.kind)) return null;
+  if (!['report', 'status', 'assignment', 'directionNotice'].includes(metadata?.kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
   function author(member, fallbackRole = AgentRole.Executor) {

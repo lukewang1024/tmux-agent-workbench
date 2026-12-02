@@ -46,7 +46,7 @@ export function agentListItem(item, options) {
   container.style.setProperty('--state-color', color);
 
   const row = button('', 'agent-row', open);
-  row.dataset.tooltipOverflow = '.record-copy b, .agent-meta-label, .agent-meta';
+  row.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
   row.dataset.record = key;
   row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
   if (current) row.setAttribute('aria-current', 'true');
@@ -55,11 +55,9 @@ export function agentListItem(item, options) {
   const copy = make('span', 'record-copy');
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
-  const label = subtitle(item, role, options);
-  const meta = make('span', 'agent-meta agent-meta-line');
-  if (label) meta.append(make('span', 'agent-meta-label', label));
+  const meta = make('span', 'agent-meta', subtitle(item, role, options));
   if (item.confirmationCount > 0) {
-    if (label) meta.append(make('span', '', ' · '));
+    if (meta.textContent) meta.append(' · ');
     meta.append(make('span', 'record-confirmation-count', t('confirmationCount', { count: item.confirmationCount })));
   }
   copy.append(make('b', '', title), meta);

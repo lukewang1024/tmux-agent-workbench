@@ -10,7 +10,7 @@ import { ChatState, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage,
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
-import { directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
+import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
 import { bindBackButton, button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
@@ -84,7 +84,7 @@ let unfoldedTurns = defaultUnfoldedTurns;
 try { showEmptyKanbanLanes = localStorage.getItem(kanbanEmptyLanesKey) === 'true'; } catch {}
 try {
   const saved = localStorage.getItem(unfoldedTurnsKey);
-  if (saved !== null && /^\d+$/.test(saved) && Number.isSafeInteger(Number(saved))) unfoldedTurns = Number(saved);
+  if (saved !== null && /^\d+$/.test(saved) && Number.isSafeInteger(Number(saved))) unfoldedTurns = Math.max(1, Number(saved));
 } catch {}
 const macChromiumApp = window.matchMedia('(display-mode: standalone)').matches
   && /^mac/i.test(navigator.userAgentData?.platform || navigator.platform)
@@ -2422,23 +2422,25 @@ function paintMessageSelection() {
 function chatActivityContext() {
   const available = route === 'agents' && active?.pane?.key && (opened || !mobile.matches) && !transcript?.selected;
   const confirmations = Boolean(available && active.confirmationThread);
-  const queue = Boolean(available && supportsChat() && active.thread
-    && machines.find(({ id }) => id === active.node)?.chatQueue);
-  const target = confirmations || queue ? chatTarget() : null;
-  return { confirmations, queue, target, key: target && JSON.stringify([target, active.confirmationThread, queue]) };
+  const machine = available && machines.find(({ id }) => id === active.node);
+  const queue = Boolean(machine?.chatQueue && supportsChat() && active.thread);
+  const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
+    ? blockedDirectionExecutors(machine, active) : [];
+  const target = confirmations || queue || blocked.length ? chatTarget() : null;
+  return { confirmations, queue, blocked, target, key: target && JSON.stringify([target, active.confirmationThread, queue]) };
 }
 
-function paintChatActivity({ confirmations, queue, target, key } = chatActivityContext()) {
+function paintChatActivity({ confirmations, queue, blocked, target, key } = chatActivityContext()) {
   const pending = confirmations ? active.confirmationCount || 0 : 0;
   const queued = queue ? chatQueue.count || 0 : 0;
-  const count = pending + queued;
+  const count = pending + queued + blocked.length;
   const label = count ? t('chatActivityCount', { count }) : t('chatActivity');
   chatActivityTrigger.hidden = !target;
   chatActivityTrigger.disabled = disconnected;
   chatActivityTrigger.setAttribute('aria-label', label);
   chatActivityTrigger.dataset.tooltip = label;
   chatActivityTrigger.querySelector('span').textContent = count || '';
-  chatActivityTrigger.toggleAttribute('data-pending', pending > 0);
+  chatActivityTrigger.toggleAttribute('data-pending', pending > 0 || blocked.length > 0);
   chatActivityTrigger.toggleAttribute('data-queued', queued > 0);
 
   if (!openChatActivity) return;
@@ -2455,6 +2457,29 @@ function paintChatActivity({ confirmations, queue, target, key } = chatActivityC
     badge.textContent = total || '';
     badge.hidden = !total;
   }
+  paintBlockedExecutors(openChatActivity, blocked, target);
+}
+
+function paintBlockedExecutors(activity, members, target) {
+  const { blockedList, blockedBadge } = activity;
+  blockedList.parentElement.hidden = !members.length;
+  blockedBadge.textContent = members.length || '';
+  const fingerprint = JSON.stringify(members.map(({ pane, title, repeatedTitle, agent }) =>
+    [pane.key, title, repeatedTitle, agent.blockedReason]));
+  if (activity.blockedFingerprint === fingerprint) return;
+  activity.blockedFingerprint = fingerprint;
+  blockedList.replaceChildren(...members.map(({ title, pane, role, agent, repeatedTitle }) => {
+    const label = [agentRoleTitle(t, title, role), repeatedTitle && pane.pane].filter(Boolean).join(' · ');
+    const row = choice(label, directionStateName(agent.state, agent.blockedReason), () => {
+      const { blocked } = chatActivityContext();
+      const latest = blocked.find((member) => member.pane.key === pane.key);
+      if (!latest) return;
+      closeSheet();
+      openPaneTerminal(target.node, latest.pane, { takeInput: true, title: latest.title, trigger: chatActivityTrigger });
+    });
+    row.append(glyph('terminal'));
+    return row;
+  }));
 }
 
 function confirmationRequester(machine, thread) {
@@ -2505,9 +2530,11 @@ function showChatActivity() {
     }
   }
   const panel = make('div', 'chat-activity-panel');
+  const blockedList = make('div', 'chat-activity-blocked');
+  const blockedBadge = chatActivitySection(panel, 'workbenchAttention', 'bell', blockedList);
   const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
   const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
-  openChatActivity = { key, panel, confirmationBadge, queueBadge, refresh: board?.refresh };
+  openChatActivity = { key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, refresh: board?.refresh };
   showSheet(t('chatActivity'), [panel], {
     anchor: mobile.matches ? null : chatActivityTrigger, trigger: chatActivityTrigger, drawer: mobile.matches,
   });
@@ -2580,7 +2607,6 @@ function workbenchNoticeStyle({ kind, type, source, id }) {
     workspaceNotice: ['workbenchWorkspaceNotice', 'agents'],
     terminalNotice: ['workbenchTerminalNotice', 'terminal'],
     handoff: ['workbenchHandoff', 'reply'],
-    attention: ['workbenchAttention', 'bell'],
     status: ['directionStatus', 'agents'],
   };
   const directionLabels = {
@@ -3828,7 +3854,7 @@ document.addEventListener('click', (event) => {
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
 byId('unfolded-chat-turns').addEventListener('change', ({ currentTarget }) => {
   const turns = currentTarget.valueAsNumber;
-  if (!Number.isSafeInteger(turns) || turns < 0) {
+  if (!currentTarget.validity.valid || !Number.isSafeInteger(turns)) {
     currentTarget.value = unfoldedTurns;
     return;
   }

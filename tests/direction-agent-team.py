@@ -855,21 +855,16 @@ def main():
                     return any(member['pane'] == notice_pane and member['state'] == state
                                for member in success(actor(notice_expert, 'status'))['members'])
 
-                hook(notice_pane, notice_member_thread, 'Stop')
-                wait(lambda: has_member_state('done'), 'Done did not remain visible in direction status')
-                # Give maintenance its full 15-second queue cooldown and one more sampling cycle.
-                deadline = time.monotonic() + 16.5
-                while time.monotonic() < deadline:
-                    assert not roster_updates(notice_thread), 'New or Done roster queued a direction update'
-                    time.sleep(.1)
-
-                hook(notice_pane, notice_member_thread, 'PermissionRequest')
-                wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
-                blocked = wait(lambda: roster_updates(notice_thread), 'Blocked did not queue a direction update')
-                assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
-                assert any(recipient == notice_thread and 'These members just became blocked' in body
-                           and 'inspect the member' in body for _, _, recipient, _, body in queue_records())
-                print('PASS report metadata and routing, quiet new/Done rosters, and contextual Blocked notice')
+                for index in range(2):
+                    hook(notice_pane, notice_member_thread, 'Stop')
+                    wait(lambda: has_member_state('done'), 'Done did not remain visible in direction status')
+                    if index == 0:
+                        time.sleep(2)
+                    hook(notice_pane, notice_member_thread, 'PermissionRequest')
+                    wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
+                    time.sleep(3)
+                    assert not roster_updates(notice_thread), 'Blocked roster queued a direction update'
+                print('PASS report routing and live status without automatic roster messages')
 
                 # Check the rendered worker row, not the state label on the
                 # next line. Give each state a distinct custom theme color.

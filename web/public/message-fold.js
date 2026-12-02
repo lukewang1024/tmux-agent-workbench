@@ -11,7 +11,7 @@ export function* historicalMessageLimits(rows, unfoldedTurns = defaultUnfoldedTu
   const users = [];
   for (const { id, role } of rows.values()) if (role === 'user') users.push(id);
   if (users.length < unfoldedTurns) return;
-  const boundary = unfoldedTurns ? users.sort((left, right) => right - left)[unfoldedTurns - 1] : Infinity;
+  const boundary = users.sort((left, right) => right - left)[unfoldedTurns - 1];
 
   for (const row of rows.values()) {
     if (row.id >= boundary) continue;

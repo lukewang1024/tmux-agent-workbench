@@ -481,7 +481,8 @@ test('history folding keeps five user turns open by default and honors a custom 
     [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
   assert.deepEqual([...historicalMessageLimits(rows)].map(([id]) => id), [2, 5]);
   assert.deepEqual(limits(7), []);
-  assert.ok(limits(0).some(([id]) => id === 160));
+  assert.ok(limits(1).some(([id]) => id === 140));
+  assert.ok(!limits(1).some(([id]) => id === 160));
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
@@ -1967,7 +1968,7 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
   assert.notEqual(...workers);
 });
 
-test('chat history hides routine roster notices and keeps actionable blockers, reports, and confirmations', async (t) => {
+test('history and the conversation queue omit legacy roster notices while keeping other entries', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'http://localhost:7080';
   store.writeKeys([{ id: 'fixture-browser' }]);
@@ -1975,10 +1976,13 @@ test('chat history hides routine roster notices and keeps actionable blockers, r
   const user = (id, text) => ({ id, text, role: 'user' });
   const roster = '[Workbench direction · subagent updates]\n'
     + '[{"pane":"%3","title":"Build","state":"blocked","blockedReason":"hook_review"}]';
+  const blocker = roster + '\nUse direction status for the live roster. These members just became blocked.';
+  const thread = '28ed0471-72fb-4fe9-9611-db0d9ce784b1';
   const confirmation = { id: 'answer-request', title: 'Choose a target', state: 'pending' };
   const local = {
     request(method, { before }) {
       if (method === 'confirmations') return { items: [confirmation] };
+      if (method === 'chat-queue') return { thread, items: [{ text: blocker }, { text: 'A queued instruction' }] };
       assert.equal(method, 'history');
       if (before) return { before: null, messages: [user(12, roster)] };
       return { before: 19, messages: [
@@ -1987,7 +1991,7 @@ test('chat history hides routine roster notices and keeps actionable blockers, r
         user(22, '[Workbench direction · Expert assignment · %7]\nCheck the build'),
         user(23, 'Example roster:\n' + roster),
         user(24, '[Workbench direction · subagent updates]\n[{"pane":"%3","state":"done"}]'),
-        user(25, roster + '\nUse direction status for the live roster. These members just became blocked.'),
+        user(25, blocker),
       ] };
     },
     cleanup() {},
@@ -2002,13 +2006,14 @@ test('chat history hides routine roster notices and keeps actionable blockers, r
   };
   const latest = await get('/api/history');
   assert.equal(latest.before, 19);
-  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23, 25]);
+  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23]);
   assert.deepEqual(latest.messages[0].workbench, { kind: 'report', pane: '%3', title: 'Build' });
   assert.equal(latest.messages[1].workbench.kind, 'assignment');
   assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
-  assert.deepEqual(latest.messages[3].workbench, { kind: 'attention',
-    members: [{ pane: '%3', title: 'Build', state: 'blocked', blockedReason: 'hook_review' }] });
   assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
+  assert.deepEqual(await get('/api/chat-queue?agent=test&pane=1.2.3.4&thread=' + thread), {
+    thread, items: [{ role: 'user', text: 'A queued instruction' }],
+  });
   assert.deepEqual(await get('/api/confirmations'), { items: [confirmation] });
 });
 

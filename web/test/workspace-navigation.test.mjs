@@ -493,7 +493,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await reopenWhileRefreshing(card);
     await card.click();
     await queue.getByText('Queued separately').waitFor();
-    assert.equal(await activity.locator('.chat-activity-heading').count(), 2);
+    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 2);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
     await pending.getByRole('button', { name: 'Submit answer' }).click();
@@ -541,6 +541,66 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     assert.ok(Math.abs(await distanceToTop(60) - 8) < 2);
     assert.deepEqual(errors, []);
   });
+
+test('Conversation activity tracks live blocked Executors and opens their terminal', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = (id, parent) => ({
+    key: '1.2.3.' + id, pane: '%' + id, window: '@' + id, session: '$2', direction: 'build',
+    ...(parent && { directionParent: '%' + parent }),
+  });
+  const owner = { id: 'owner', title: 'Build direction', kind: 'codex', state: 'idle', pane: pane(4),
+    direction: 'build', expert: true, chat: true, thread: '01944000-1111-7777-aaaa-555555555555' };
+  const executor = { id: 'executor', title: 'Compile Executor', kind: 'codex', pane: pane(5, 4), chat: true,
+    direction: 'build', directionMemberKind: 'subowner', thread: '01944000-1111-7777-aaaa-555555555556' };
+  const other = { ...executor, id: 'other', title: 'Unrelated Executor', state: 'blocked', direction: 'elsewhere',
+    pane: { ...pane(6), session: '$6', direction: 'elsewhere' } };
+  const session = { id: '$2', title: owner.title, windows: [{ panes: [owner.pane, executor.pane] }] };
+  let blocked = true;
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatQueue: true,
+      agents: [owner, { ...executor, state: blocked ? 'blocked' : 'idle',
+        ...(blocked && { blockedReason: 'hook_review' }) }, other], sessions: [session],
+    }] } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [{ id: 1, role: 'user', text: 'Build it.' }] } });
+    if (pathname === '/api/chat-queue') return route.fulfill({ json: { thread: owner.thread, items: [] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(owner.title, { exact: true }).click();
+    const trigger = page.locator('#chat-activity');
+    const prompt = page.getByRole('button', { name: 'Compile Executor Blocked · Hook review' });
+    await trigger.click();
+    await page.getByRole('heading', { name: /Executors need attention/ }).waitFor();
+    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await page.locator('#messages').getByText('Build it.').count(), 1);
+    assert.equal(await page.locator('#messages').getByText('Compile Executor').count(), 0);
+    assert.equal(await page.locator('.chat-activity-panel').getByText(other.title).count(), 0);
+    await prompt.click();
+    await page.locator('#agent-terminal-target').getByText(executor.title).waitFor();
+    await page.locator('#agent-terminal-back').click();
+    await page.locator('#agent-terminal').waitFor({ state: 'hidden' });
+    assert.equal(await trigger.evaluate((element) => element === document.activeElement), true);
+    await trigger.click();
+    await prompt.waitFor();
+    blocked = false;
+    await prompt.waitFor({ state: 'hidden' });
+    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity');
+    blocked = true;
+    await prompt.waitFor();
+    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await prompt.count(), 1);
+  } finally {
+    await page.close();
+  }
+});
 
 test('workspace search groups records and opens Kanban tasks from every page', {
   skip: !playwright, timeout: 30_000,
@@ -663,8 +723,6 @@ test('chat commands work from the keyboard, history preferences persist, and not
     { id: 10, role: 'user', text: '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]'
       + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
       + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
-    { id: 11, role: 'user', text: '[Workbench direction · subagent updates]\n[{"pane":"%7","title":"Verifier","state":"blocked"}]'
-      + '\nUse direction status for the live roster. These members just became blocked.' },
   ]);
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(6500);
@@ -695,8 +753,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
       await page.emulateMedia({ colorScheme: mode });
       await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, mode);
       for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['inbox', '--terminal-ansi-6'],
-        ['assignment', '--assignment-line, var(--state-idle)'], ['report', '--report-line, var(--state-done)'],
-        ['attention', '--state-working']]) {
+        ['assignment', '--assignment-line, var(--state-idle)'], ['report', '--report-line, var(--state-done)']]) {
         assert.equal(await page.locator('.workbench-' + className).evaluate((element, property) => {
           const { borderInlineStartColor, borderInlineStartWidth } = getComputedStyle(element);
           const sample = document.createElement('span');
@@ -741,7 +798,10 @@ test('chat commands work from the keyboard, history preferences persist, and not
     await page.locator('#settings-trigger').click();
     const turns = page.getByRole('spinbutton', { name: 'Recent chat turns to keep expanded' });
     assert.equal(await turns.inputValue(), '5');
-    await turns.fill('6');
+    assert.equal(await turns.getAttribute('min'), '1');
+    assert.ok((await turns.boundingBox()).width <= 60);
+    await turns.press('ArrowUp');
+    assert.equal(await turns.inputValue(), '6');
     await turns.press('Tab');
     await first.locator('[data-collapsed]').waitFor({ state: 'hidden' });
     await page.reload();
@@ -750,6 +810,14 @@ test('chat commands work from the keyboard, history preferences persist, and not
     await page.locator('#modules').click();
     await page.locator('#settings-trigger').click();
     assert.equal(await turns.inputValue(), '6');
+    for (const invalid of ['0', '1.5']) {
+      await turns.fill(invalid);
+      await turns.press('Tab');
+      assert.equal(await turns.inputValue(), '6');
+    }
+    await turns.fill('1');
+    await turns.press('ArrowDown');
+    assert.equal(await turns.inputValue(), '1');
     await turns.fill('2');
     await turns.press('Tab');
     assert.equal(await second.locator('[data-collapsed]').count(), 1);
@@ -794,8 +862,8 @@ test('pending confirmations share the Agent subtitle with executor counts and ke
       assert.equal(await page.locator('.record-row').filter({ hasText: unpinned.title })
         .locator('.agent-meta').textContent(), 'Owner · 2 to confirm');
       const marker = await count.boundingBox();
-      const label = await subtitle.locator('.agent-meta-label').boundingBox();
-      assert.equal(marker.y, label.y);
+      const line = await subtitle.boundingBox();
+      assert.ok(marker.y >= line.y && marker.y + marker.height <= line.y + line.height);
       assert.ok(await subtitle.evaluate((element) => element.scrollWidth <= element.clientWidth));
       assert.notEqual(await count.evaluate((element) => getComputedStyle(element).color),
         await subtitle.evaluate((element) => getComputedStyle(element).color));

@@ -126,8 +126,7 @@ const handoffHeader = /^You are taking over an in-progress coding task from anot
 const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
 const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
-const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\n(Use direction status for the live roster\.[^\r\n]*))?$/;
-const newlyBlocked = 'Use direction status for the live roster. These members just became blocked.';
+const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
 
 function parseMetadata(text) {
@@ -217,9 +216,7 @@ export function workbenchHistoryMessages(messages) {
       if (title) titles.set(pane, title);
       return { pane, state, title, ...(state === 'blocked' && blockedReason === 'hook_review' && { blockedReason }) };
     });
-    const kind = status[2]?.startsWith(newlyBlocked) && members.every(({ state }) => state === 'blocked')
-      ? 'attention' : 'status';
-    return { ...message, role: 'workbench', text: '', workbench: { kind, members } };
+    return { ...message, role: 'workbench', text: '', workbench: { kind: 'status', members } };
   });
 }
 
