@@ -146,6 +146,14 @@ function terminalBytes(value) {
   return decoded.subarray(0, length);
 }
 
+function launchProfileArgs(profile) {
+  if (profile === undefined) return [];
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Failure(400, 'Invalid launch options.');
+  const json = JSON.stringify(profile);
+  if (Buffer.byteLength(json) > 2048) throw new Failure(400, 'Invalid launch options.');
+  return ['--profile=' + json];
+}
+
 export class LocalNode {
   watches = new Map();
   recentSnapshot = null;
@@ -465,8 +473,8 @@ export class LocalNode {
       ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
     if (sidebar) {
-      const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
-      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, launchTool, directionLaunch,
+      const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch, launchProfiles } = sidebar;
+      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, launchTool, directionLaunch, launchProfiles,
         pinnedSessions: pinnedSessions || [] };
     }
     if (palette.status === 'fulfilled' && palette.value) catalog.palette = palette.value;
@@ -581,18 +589,27 @@ export class LocalNode {
     return {};
   }
 
-  async launch({ session, pane, newSession, role }) {
+  async launchOptions() {
+    const options = JSON.parse(await this.coreCommand(['web-launch-profiles'], { useTmux: false }));
+    const models = options.providers.some(({ id }) => id === 'codex') ? await this.models().catch(() => []) : [];
+    return { ...options, models };
+  }
+
+  async launch({ session, pane, newSession, role, profile }) {
+    const options = launchProfileArgs(profile);
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
-      return this.launchDirection(['create', '--name', newSessionName(newSession)]);
+      return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);
     }
     if (role !== undefined && (role !== LaunchRole.Executor || newSession !== undefined)) throw new Failure(400, 'Invalid Agent role.');
     if (newSession !== undefined) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
-      return this.launchInNewSession(newSessionName(newSession));
+      return this.launchInNewSession(newSessionName(newSession), options);
     }
     const catalog = await this.catalog(true);
-    if (!(role === LaunchRole.Executor ? catalog.sidebar?.directionLaunch : catalog.sidebar?.launchTool)) {
+    const canLaunch = role === LaunchRole.Executor ? catalog.sidebar?.directionLaunch
+      : profile === undefined ? catalog.sidebar?.launchTool : catalog.sidebar?.launchProfiles;
+    if (!canLaunch) {
       throw new Failure(503, 'No Agent launcher is available on this machine.');
     }
     const target = catalog.sessions.find((item) => item.id === session && item.pane?.key === pane);
@@ -600,7 +617,7 @@ export class LocalNode {
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     if (role === LaunchRole.Executor) return this.launchDirection(['spawn', '--session', session], session);
-    return this.launchFrom(live);
+    return this.launchFrom(live, options);
   }
 
   async launchDirection(args, session) {
@@ -617,7 +634,8 @@ export class LocalNode {
     return { pane: pane || null };
   }
 
-  async addSubdirection({ session, direction, name, message }) {
+  async addSubdirection({ session, direction, name, message, profile }) {
+    const options = launchProfileArgs(profile);
     if (typeof session !== 'string' || !/^\$\d+$/.test(session) || !hasThread(direction)) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
@@ -635,7 +653,7 @@ export class LocalNode {
       const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
         .then((value) => value.trim(), () => '');
       if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
-      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name];
+      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name, ...options];
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
       try {
@@ -682,7 +700,7 @@ export class LocalNode {
     }
   }
 
-  async launchInNewSession(name) {
+  async launchInNewSession(name, options) {
     let id;
     try {
       id = (await this.tmux(['new-session', '-d', '-s', name, '-n', 'Launch',
@@ -697,7 +715,7 @@ export class LocalNode {
     const anchor = (await this.panes()).find(({ pane }) => pane === id);
     if (!anchor) throw new Failure(502, 'The new Pane exited before it could be opened.');
     try {
-      const result = await this.launchFrom(await this.verify(anchor));
+      const result = await this.launchFrom(await this.verify(anchor), options);
       if (!result.pane && !(await this.panes()).some(({ pane, session }) => pane !== id && session === anchor.session)) {
         throw new Failure(502, 'The new Agent exited before it could be opened.');
       }
@@ -709,10 +727,10 @@ export class LocalNode {
     }
   }
 
-  async launchFrom(live) {
+  async launchFrom(live, options) {
     let result;
     try {
-      result = JSON.parse(await this.coreCommand(['web-launch-agent', '--pane', live.pane, '--session', live.session]));
+      result = JSON.parse(await this.coreCommand(['web-launch-agent', '--pane', live.pane, '--session', live.session, ...options]));
     } catch (error) {
       const reason = (error.stderr || '').trim().replace(/^tmux-agent-workbench: /, '');
       if (reason === 'no available Agent launcher') throw new Failure(503, 'No Agent launcher is available on this machine.');
@@ -1476,6 +1494,7 @@ export class LocalNode {
       case 'acknowledge-done': return this.acknowledgeDone(args);
       case 'close-target': return this.closeTarget(args);
       case 'sidebar-sort': return this.setSort(args.sort);
+      case 'launch-options': return this.launchOptions();
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);

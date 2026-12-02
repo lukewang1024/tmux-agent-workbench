@@ -31,6 +31,8 @@ enum DirectionCommand {
     Create {
         #[arg(long)]
         name: String,
+        #[arg(long, hide = true)]
+        profile: Option<String>,
     },
     Ensure {
         #[arg(long)]
@@ -68,6 +70,8 @@ enum DirectionCommand {
         name: String,
         #[arg(long)]
         message: Option<String>,
+        #[arg(long, hide = true)]
+        profile: Option<String>,
     },
     Assign {
         #[arg(long)]
@@ -305,7 +309,11 @@ enum Command {
         pane: String,
         #[arg(long)]
         session: String,
+        #[arg(long)]
+        profile: Option<String>,
     },
+    #[command(hide = true)]
+    WebLaunchProfiles,
     #[command(hide = true)]
     WebMoveAgent {
         #[arg(long)]
@@ -429,6 +437,11 @@ enum Command {
     },
     #[command(hide = true)]
     DirectionPrompt {
+        buffer: String,
+        request: String,
+    },
+    #[command(hide = true)]
+    LaunchModelPrompt {
         buffer: String,
         request: String,
     },
@@ -2304,8 +2317,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 session.map_or_else(|| direction::calling_session(&server), Ok)
             };
             let result = match command {
-                DirectionCommand::Create { name } => {
-                    serde_json::json!({ "pane": direction::create(&paths, &server, &name)? })
+                DirectionCommand::Create { name, profile } => {
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let pane = direction::create(&paths, &server, &name, profile.as_ref())?;
+                    if let Some(profile) = profile {
+                        profile.remember_direction_launch(&paths, false);
+                    }
+                    serde_json::json!({ "pane": pane })
                 }
                 DirectionCommand::Ensure { session } => {
                     serde_json::json!({ "pane": direction::ensure(&paths, &server, &resolve(session)?)? })
@@ -2343,8 +2361,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     direction: expected,
                     name,
                     message,
+                    profile,
                 } => {
-                    serde_json::json!({ "pane": direction::add_subdirection(&paths, &server, &session, &expected, &name, message.as_deref())?, "launchState": "starting" })
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let pane = direction::add_subdirection(
+                        &paths,
+                        &server,
+                        &session,
+                        &expected,
+                        &name,
+                        message.as_deref(),
+                        profile.as_ref(),
+                    )?;
+                    if let Some(profile) = profile {
+                        profile.remember_direction_launch(&paths, true);
+                    }
+                    serde_json::json!({ "pane": pane, "launchState": "starting" })
                 }
                 DirectionCommand::Assign {
                     pane,
@@ -2392,9 +2424,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("{}", result);
         }
-        Command::WebLaunchAgent { pane, session } => {
-            let pane =
-                tmux_agent_workbench::status_menu::launch_web_agent(&paths, &pane, &session)?;
+        Command::WebLaunchProfiles => {
+            println!(
+                "{}",
+                tmux_agent_workbench::status_menu::web_launch_options_catalog(&paths)
+            );
+        }
+        Command::WebLaunchAgent {
+            pane,
+            session,
+            profile,
+        } => {
+            let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+            let pane = tmux_agent_workbench::status_menu::launch_web_agent(
+                &paths, &pane, &session, profile,
+            )?;
             println!("{}", serde_json::json!({ "pane": pane }));
         }
         Command::WebMoveAgent {
@@ -2592,6 +2636,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::DirectionPrompt { buffer, request } => {
             tmux_agent_workbench::status_menu::submit_direction_prompt(&paths, &buffer, &request)?;
+        }
+        Command::LaunchModelPrompt { buffer, request } => {
+            tmux_agent_workbench::status_menu::submit_launch_model_prompt(&buffer, &request)?;
         }
         Command::StatusMenu {
             kind,

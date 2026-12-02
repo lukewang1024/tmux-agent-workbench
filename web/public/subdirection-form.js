@@ -1,8 +1,9 @@
 import { executorAction } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 import { catalogConfirmationMs } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
 
-export function subdirectionForm({ t, target, create, isOpen, refresh, resolve, open }) {
+export function subdirectionForm({ t, target, node, loadOptions, create, isOpen, refresh, resolve, open }) {
   const form = make('form', 'workspace-form');
   const name = make('input');
   name.name = 'subdirection-name';
@@ -28,22 +29,29 @@ export function subdirectionForm({ t, target, create, isOpen, refresh, resolve, 
     return title;
   }
 
+  const update = () => { submit.disabled = !name.value.trim() || busy || !fields.ready; };
+  const fields = launchFields({ t, target: 'executor', load: loadOptions, update });
   form.append(make('p', 'sheet-note', t('subdirectionTarget', target)),
-    label('subdirectionName', name), label('subdirectionGoal', goal), error, submit);
-  name.addEventListener('input', () => { submit.disabled = !name.value.trim() || busy; });
+    label('subdirectionName', name), label('subdirectionGoal', goal), fields.element, error, submit);
+  fields.machine(node);
+  name.addEventListener('input', update);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (busy || !name.value.trim()) return;
+    if (submit.disabled) return;
     busy = submit.disabled = name.disabled = goal.disabled = true;
+    fields.element.disabled = true;
     error.hidden = true;
     submit.textContent = executorAction(t, 'addingAgentRole');
     let result;
     try {
-      result = await create({ name: name.value.trim(), ...(goal.value.trim() && { message: goal.value.trim() }) });
+      const profile = fields.profile();
+      result = await create({ name: name.value.trim(), ...(goal.value.trim() && { message: goal.value.trim() }),
+        ...(profile && { profile }) });
     } catch (failure) {
       error.textContent = failure.message;
       error.hidden = false;
-      busy = submit.disabled = name.disabled = goal.disabled = false;
+      busy = name.disabled = goal.disabled = fields.element.disabled = false;
+      update();
       submit.textContent = executorAction(t);
       return;
     }

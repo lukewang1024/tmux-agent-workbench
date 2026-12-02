@@ -2913,6 +2913,7 @@ pub fn add_web_view(
         "pinnedSessions": pinned_sessions,
         "branches": data.branches,
         "launchTool": crate::status_menu::web_launch_tool(paths),
+        "launchProfiles": true,
         "directionLaunch": crate::direction::available().is_ok(),
     });
     Ok(())

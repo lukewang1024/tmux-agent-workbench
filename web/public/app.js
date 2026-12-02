@@ -21,7 +21,7 @@ import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
-import { canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
+import { canCreateAgent, canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
   taskAssigneeNode, taskHref, taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
@@ -1675,6 +1675,7 @@ function showSubdirectionForm(target, trigger) {
   if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
   const form = subdirectionForm({
     t, target: { direction: initial.session.title, machine: initial.machine.name },
+    node: initial.machine, loadOptions: loadLaunchOptions,
     create(fields) {
       if (!location()) throw new Error(t('directionChatUnavailable'));
       return api('/api/subdirections', 'POST', { ...target, ...fields });
@@ -3622,8 +3623,12 @@ function switchMachine() {
   actionSheet(t('switchMachine'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
 
+function loadLaunchOptions(node) {
+  return api(pathWith('/api/agent-launch-options', { node: node.id }));
+}
+
 function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope, intent) {
-  const form = newAgentForm({ t, machines, preferred, active, intent, setPicker, toolName: (tool) => agentKindName(tool) || tool,
+  const form = newAgentForm({ t, machines, preferred, active, intent, setPicker, loadOptions: loadLaunchOptions, toolName: (tool) => agentKindName(tool) || tool,
     addSubdirection(node, session) {
       showSubdirectionForm({ node: node.id, session: session.id, direction: session.pane.direction }, trigger);
     },
@@ -3642,7 +3647,8 @@ function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : sco
       } });
     },
   });
-  anchoredSheet(trigger, intent === 'direction' ? t('newDirection') : intent === 'executor' ? executorAction(t) : t('newAgent'), form);
+  anchoredSheet(trigger, intent === 'direction' ? t('newDirection') : intent === 'executor' ? executorAction(t)
+    : t(intent === 'quick-agent' ? 'launchQuickAgent' : 'launchCreateAgent'), form);
 }
 
 const terminalCreation = {
@@ -3666,6 +3672,8 @@ function creationOptions() {
   }
   const online = machines.filter(({ state }) => state === 'online');
   return [
+    ['quick-agent', 'launchQuickAgent', 'lightning', online.some(canCreateAgent)],
+    ['agent', 'launchCreateAgent', 'agents', online.some(canCreateAgent)],
     ['direction', 'createDirectionOption', 'grouped-sort', online.some(canCreateDirection)],
     ['executor', 'agentRoleExecutor', 'terminal', online.some(canCreateExecutor)],
   ].filter(([, , , enabled]) => enabled);

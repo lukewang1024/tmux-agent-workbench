@@ -712,8 +712,9 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .direction-chat-row > .glyph { grid-area: 1 / 2 / span 2; }
 .choice { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; }
 .workspace-form, .pane-form { display: grid; gap: 8px; }
+.launch-fields:not([hidden]) { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; min-width: 0; }
 .workspace-form label, .pane-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 650; }
-.workspace-form :is(.picker-button, input, textarea), .pane-form input { width: 100%; min-width: 0; min-height: 37px; padding: 5px 7px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
+.workspace-form :is(.picker-button, input, textarea, select), .pane-form input { width: 100%; min-width: 0; min-height: 37px; padding: 5px 7px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
 .sheet-note { color: var(--muted); font-size: 12px; }
 .chat-queue-items { margin: 0; padding-inline-start: 23px; }
 .chat-queue-items > li { padding: 5px 3px; }

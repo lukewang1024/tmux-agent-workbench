@@ -10,7 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum StatusMenuKind {
     Menu,
     Sidebar,
@@ -35,6 +35,7 @@ pub enum View {
     Panes,
     Launch,
     Configure,
+    LaunchEffort,
     AgentTarget,
     More,
     ResetCard,
@@ -49,6 +50,8 @@ pub enum Tool {
     Claude,
     Traex,
     Opencode,
+    Antigravity,
+    Pi,
 }
 impl Tool {
     fn name(self) -> &'static str {
@@ -57,14 +60,43 @@ impl Tool {
             Self::Claude => "claude",
             Self::Traex => "traex",
             Self::Opencode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::Pi => "pi",
         }
     }
+
+    fn executable(self) -> &'static str {
+        if self == Self::Antigravity {
+            "agy"
+        } else {
+            self.name()
+        }
+    }
+
+    fn team(self) -> bool {
+        !matches!(self, Self::Antigravity | Self::Pi)
+    }
+
+    fn efforts(self) -> &'static [&'static str] {
+        match self {
+            Self::Codex | Self::Traex => &[
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ],
+            Self::Claude => &["low", "medium", "high", "xhigh", "max"],
+            Self::Antigravity => &["low", "medium", "high"],
+            Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Self::Opencode => &[],
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
             Self::Traex => "Trae",
             Self::Opencode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+            Self::Pi => "Pi",
         }
     }
 }
@@ -79,8 +111,8 @@ impl Preset {
     fn is_team(self) -> bool {
         matches!(self, Self::Team)
     }
-    fn available(self, _tool: Tool) -> bool {
-        executable("agent-team")
+    fn available(self, tool: Tool) -> bool {
+        !self.is_team() || (tool.team() && executable("agent-team"))
     }
     fn name(self) -> &'static str {
         match self {
@@ -148,6 +180,12 @@ pub struct MenuOptions {
     pub scene: Scene,
     #[arg(long, hide = true, value_parser = parse_recommendation_id)]
     pub recommendation: Option<String>,
+    #[arg(long, hide = true, value_parser = parse_launch_model)]
+    pub model: Option<String>,
+    #[arg(long, hide = true)]
+    pub effort: Option<String>,
+    #[arg(long, hide = true, value_enum, default_value = "agent")]
+    launch_target: LaunchTarget,
     #[arg(long, hide = true, value_parser = decode_callback_text)]
     pub launch_error: Option<String>,
     #[arg(long, value_enum, default_value = "root")]
@@ -192,6 +230,18 @@ impl MenuOptions {
                 .map(|error| format!(" --launch-error={}", encode_callback_text(error)))
                 .unwrap_or_default()
         );
+        if self.launch_target != LaunchTarget::Agent {
+            route.push_str(&format!(
+                " --launch-target {}",
+                self.launch_target.to_possible_value().unwrap().get_name()
+            ));
+        }
+        if let Some(model) = &self.model {
+            route.push_str(&format!(" --model={}", shell_quote(model)));
+        }
+        if let Some(effort) = &self.effort {
+            route.push_str(&format!(" --effort={}", shell_quote(effort)));
+        }
         if self.from_menu {
             route.push_str(" --from-menu");
         }
@@ -218,16 +268,39 @@ impl MenuOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, Serialize, Deserialize)]
+enum LaunchTarget {
+    #[default]
+    Agent,
+    Direction,
+    Executor,
+}
+
+impl LaunchTarget {
+    fn state_file(self) -> &'static str {
+        match self {
+            Self::Agent => "last-agent-launch",
+            Self::Direction => "last-direction-launch",
+            Self::Executor => "last-executor-launch",
+        }
+    }
+}
+
 // Remember choices, never a cwd, session, prompt or shell command. Quick Agent
 // starts a fresh session in the invoking pane using the launcher's configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct LaunchSettings {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LaunchSettings {
     tool: Tool,
     preset: Preset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scene: Option<Scene>,
     #[serde(default)]
     recommendation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     no_fast: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -250,6 +323,8 @@ impl LaunchSettings {
             } else {
                 None
             },
+            model: options.model.clone(),
+            effort: options.effort.clone(),
             no_fast: options.tool == Tool::Codex && options.no_fast,
             yolo: options.tool == Tool::Codex && options.yolo,
             panes: options.preset.is_team() && options.panes,
@@ -262,6 +337,8 @@ impl LaunchSettings {
             preset: self.preset,
             scene: self.scene.unwrap_or_default(),
             recommendation: self.recommendation.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
             no_fast: self.no_fast,
             yolo: self.yolo,
             panes: self.panes,
@@ -271,10 +348,22 @@ impl LaunchSettings {
     }
 
     fn load(paths: &Paths) -> Result<Option<Self>> {
-        match std::fs::read(paths.state_dir.join("last-agent-launch.json")) {
+        Self::load_for(paths, LaunchTarget::Agent)
+    }
+
+    fn load_for(paths: &Paths, target: LaunchTarget) -> Result<Option<Self>> {
+        match std::fs::read(
+            paths
+                .state_dir
+                .join(format!("{}.json", target.state_file())),
+        ) {
             Ok(bytes) => {
                 let settings: Self = serde_json::from_slice(&bytes)?;
-                launch_argv(&settings.options(&MenuOptions::default()))?;
+                if target == LaunchTarget::Agent {
+                    launch_argv(&settings.options(&MenuOptions::default()))?;
+                } else {
+                    settings.direction_args()?;
+                }
                 Ok(Some(settings))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -283,10 +372,15 @@ impl LaunchSettings {
     }
 
     fn save(&self, paths: &Paths) -> Result<()> {
+        self.save_for(paths, LaunchTarget::Agent)
+    }
+
+    fn save_for(&self, paths: &Paths, target: LaunchTarget) -> Result<()> {
         std::fs::create_dir_all(&paths.state_dir)?;
+        let name = target.state_file();
         let temporary = paths
             .state_dir
-            .join(format!(".last-agent-launch-{}.json", uuid::Uuid::new_v4()));
+            .join(format!(".{name}-{}.json", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
             let file = std::fs::OpenOptions::new()
                 .write(true)
@@ -294,13 +388,57 @@ impl LaunchSettings {
                 .mode(0o600)
                 .open(&temporary)?;
             serde_json::to_writer(file, self)?;
-            std::fs::rename(&temporary, paths.state_dir.join("last-agent-launch.json"))?;
+            std::fs::rename(&temporary, paths.state_dir.join(format!("{name}.json")))?;
             Ok(())
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
         result
+    }
+
+    pub(crate) fn direction_args(&self) -> Result<Vec<String>> {
+        if self.tool != Tool::Codex
+            || self.preset != Preset::Single
+            || self.panes
+            || self.recommendation.is_some()
+            || self.scene.is_some()
+        {
+            return Err("Managed directions require a single Codex session".into());
+        }
+        let options = self.options(&MenuOptions::default());
+        let mut args = configured_model_args(&options)?;
+        if self.yolo {
+            args.push("--yolo".into());
+        }
+        if self.no_fast {
+            args.extend(["-c".into(), "service_tier=\"default\"".into()]);
+        }
+        Ok(args)
+    }
+
+    pub(crate) fn allows_yolo(&self) -> bool {
+        self.yolo
+    }
+
+    pub(crate) fn managed_default() -> Self {
+        Self {
+            yolo: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
+        if let Err(error) = self.save_for(
+            paths,
+            if executor {
+                LaunchTarget::Executor
+            } else {
+                LaunchTarget::Direction
+            },
+        ) {
+            eprintln!("Agent started; could not save launch options: {error}");
+        }
     }
 
     fn description(&self) -> String {
@@ -311,12 +449,19 @@ impl LaunchSettings {
                 .and_then(codex_radar_recommendation);
             let mut parts = vec![self.tool.label().to_owned()];
             parts.push(
-                recommendation
-                    .as_ref()
-                    .and_then(|item| item.get("model").and_then(serde_json::Value::as_str))
-                    .map(sanitize_remote_label)
+                self.model
+                    .clone()
+                    .or_else(|| {
+                        recommendation
+                            .as_ref()
+                            .and_then(|item| item.get("model").and_then(serde_json::Value::as_str))
+                            .map(sanitize_remote_label)
+                    })
                     .unwrap_or_else(|| tr("Codex defaults", "Codex 默认值").into()),
             );
+            if let Some(effort) = &self.effort {
+                parts.push(effort.clone());
+            }
             parts.push(if self.preset.is_team() {
                 format!(
                     "{} / {}",
@@ -362,7 +507,15 @@ impl LaunchSettings {
                 tr("Native", "原生").into()
             });
         }
-        parts.push(tr("Auto approval", "自动审批").into());
+        if let Some(model) = &self.model {
+            parts.push(model.clone());
+        }
+        if let Some(effort) = &self.effort {
+            parts.push(effort.clone());
+        }
+        if self.tool.team() {
+            parts.push(tr("Auto approval", "自动审批").into());
+        }
         parts.join(" · ")
     }
 }
@@ -458,6 +611,7 @@ enum ActionCommand {
     NewSession,
     NewDirection,
     NewSubdirection,
+    LaunchModelPrompt,
     Switch(crate::switcher::Kind),
     Kill(KillTarget),
     SidebarToggle,
@@ -514,7 +668,7 @@ fn quick_agent(settings: Result<Option<LaunchSettings>>) -> Action {
     let (subtitle, command) = match settings {
         Ok(Some(settings)) => {
             let available =
-                executable(settings.tool.name()) && settings.preset.available(settings.tool);
+                executable(settings.tool.executable()) && settings.preset.available(settings.tool);
             let subtitle = settings.description();
             (
                 subtitle,
@@ -577,7 +731,10 @@ fn quick_create(settings: Result<Option<LaunchSettings>>) -> Action {
 fn launch_context(kind: StatusMenuKind, view: View) -> bool {
     view != View::KillAgent
         && (kind != StatusMenuKind::Agent
-            || matches!(view, View::Launch | View::Configure | View::AgentTarget))
+            || matches!(
+                view,
+                View::Launch | View::Configure | View::LaunchEffort | View::AgentTarget
+            ))
 }
 
 fn agent_targets(window: &str) -> Result<Vec<(String, bool)>> {
@@ -966,7 +1123,10 @@ fn run_with_context(
     {
         return message(client, "Pane or agent changed. Reopen the menu.");
     }
-    let prepared_options = if options.view == View::Configure && options.tool == Tool::Codex {
+    let prepared_options = if options.view == View::Configure
+        && options.tool == Tool::Codex
+        && options.launch_target == LaunchTarget::Agent
+    {
         let mut next = options.clone();
         if let Ok(paths) = Paths::discover() {
             next.no_fast |= CodexFastPreference::load(&paths).unwrap_or(false);
@@ -986,7 +1146,8 @@ fn run_with_context(
                                 item.get("id").and_then(serde_json::Value::as_str) == Some(id)
                             })
                         });
-                    if !recommendation_is_available {
+                    if !recommendation_is_available && next.model.is_none() && next.effort.is_none()
+                    {
                         next.recommendation = recommendations
                             .first()
                             .and_then(|item| item.get("id"))
@@ -1022,7 +1183,9 @@ fn run_with_context(
         if options.guard.is_none() {
             return Err("menu action requires a pane identity guard".into());
         }
-        if matches!(selected.id.as_str(), "fast:toggle" | "permission:toggle") {
+        if options.launch_target == LaunchTarget::Agent
+            && matches!(selected.id.as_str(), "fast:toggle" | "permission:toggle")
+        {
             let save_result = (|| -> Result<()> {
                 let paths = Paths::discover()?;
                 match (&*selected.id, &selected.command) {
@@ -1084,11 +1247,7 @@ fn run_with_context(
         }
         return Ok(());
     }
-    if options.view == View::Configure {
-        let index = actions
-            .iter()
-            .position(|action| action.id == "summary")
-            .expect("launch summary slot");
+    if let Some(index) = actions.iter().position(|action| action.id == "summary") {
         let summary = match launch_summary(options) {
             Ok(lines) => lines
                 .into_iter()
@@ -1493,8 +1652,10 @@ fn actions(
                 (Tool::Claude, 'c'),
                 (Tool::Traex, 't'),
                 (Tool::Opencode, 'o'),
+                (Tool::Antigravity, 'g'),
+                (Tool::Pi, 'i'),
             ] {
-                if executable(tool.name()) {
+                if executable(tool.executable()) {
                     installed_agent = true;
                     actions.push(nav(
                         tool.name(),
@@ -1507,6 +1668,8 @@ fn actions(
                             panes: false,
                             scene: Scene::Daily,
                             recommendation: None,
+                            model: None,
+                            effort: None,
                             launch_error: None,
                             ..options.at(View::Configure)
                         },
@@ -1520,11 +1683,38 @@ fn actions(
                 )));
             }
         }
+        View::LaunchEffort => {
+            title = tr("Reasoning effort", "推理档位").into();
+            back = View::Configure;
+            for (index, effort) in std::iter::once(None)
+                .chain(options.tool.efforts().iter().copied().map(Some))
+                .enumerate()
+            {
+                let label = effort.unwrap_or(tr("CLI default", "CLI 默认值"));
+                actions.push(nav(
+                    &format!("effort:{}", effort.unwrap_or("default")),
+                    &choice_label(label, options.effort.as_deref() == effort),
+                    list_shortcut(index),
+                    kind,
+                    MenuOptions {
+                        effort: effort.map(str::to_owned),
+                        ..options.at(View::Configure)
+                    },
+                ));
+            }
+        }
         View::Configure => {
-            title = format!("{} {}", tr("Launch", "启动"), options.tool.label());
-            back = View::Launch;
-            actions.push(Action::note(&context.cwd));
-            if options.tool == Tool::Codex {
+            let managed = options.launch_target != LaunchTarget::Agent;
+            title = match options.launch_target {
+                LaunchTarget::Agent => format!("{} {}", tr("Launch", "启动"), options.tool.label()),
+                LaunchTarget::Direction => tr("Create Direction", "创建方向").into(),
+                LaunchTarget::Executor => tr("Add Executor", "添加执行者").into(),
+            };
+            back = if managed { View::Create } else { View::Launch };
+            if !managed {
+                actions.push(Action::note(&context.cwd));
+            }
+            if options.tool == Tool::Codex && !managed {
                 let recommendations = codex_radar_menu_recommendations();
                 if recommendations.is_empty() {
                     actions.push(Action::note(tr(
@@ -1562,6 +1752,8 @@ fn actions(
                         kind,
                         MenuOptions {
                             recommendation: Some(id.into()),
+                            model: None,
+                            effort: None,
                             launch_error: None,
                             ..options.at(View::Configure)
                         },
@@ -1636,19 +1828,59 @@ fn actions(
                     ));
                 }
             }
-            actions.push(Action::note(tr("Mode", "模式")));
-            for (preset, key) in [(Preset::Single, 's'), (Preset::Team, 't')] {
-                actions.push(nav(
-                    preset.name(),
-                    &choice_label(preset.label(), options.preset == preset),
-                    key,
-                    kind,
-                    MenuOptions {
-                        preset,
-                        launch_error: None,
-                        ..options.at(View::Configure)
-                    },
+            if !options.preset.is_team() && options.recommendation.is_none() {
+                actions.push(Action::new(
+                    "launch-model",
+                    &format!(
+                        "{} · {}",
+                        tr("Model", "模型"),
+                        options
+                            .model
+                            .as_deref()
+                            .unwrap_or(tr("CLI default", "CLI 默认值"))
+                    ),
+                    'm',
+                    ActionCommand::LaunchModelPrompt,
                 ));
+                if !options.tool.efforts().is_empty() {
+                    actions.push(nav(
+                        "launch-effort",
+                        &format!(
+                            "{} · {}",
+                            tr("Reasoning effort", "推理档位"),
+                            options
+                                .effort
+                                .as_deref()
+                                .unwrap_or(tr("CLI default", "CLI 默认值"))
+                        ),
+                        'e',
+                        kind,
+                        options.at(View::LaunchEffort),
+                    ));
+                }
+            }
+            if !managed && Preset::Team.available(options.tool) {
+                actions.push(Action::note(tr("Mode", "模式")));
+                for (preset, key) in [(Preset::Single, 's'), (Preset::Team, 't')] {
+                    if !preset.available(options.tool) {
+                        continue;
+                    }
+                    actions.push(nav(
+                        preset.name(),
+                        &choice_label(preset.label(), options.preset == preset),
+                        key,
+                        kind,
+                        MenuOptions {
+                            preset,
+                            model: (!preset.is_team()).then(|| options.model.clone()).flatten(),
+                            effort: (!preset.is_team())
+                                .then(|| options.effort.clone())
+                                .flatten(),
+                            launch_error: None,
+                            ..options.at(View::Configure)
+                        },
+                    ));
+                }
             }
             if options.preset.is_team() {
                 actions.push(Action::note(tr("Collaboration", "协作方式")));
@@ -1707,20 +1939,22 @@ fn actions(
                         ..options.at(View::Configure)
                     },
                 ));
-            } else {
+            } else if options.tool.team() {
                 actions.push(Action::note(tr("Auto approval", "自动审批")));
             }
-            actions.push(Action {
-                id: "summary".into(),
-                ..Action::note("")
-            });
+            if !managed {
+                actions.push(Action {
+                    id: "summary".into(),
+                    ..Action::note("")
+                });
+            }
             if let Some(error) = &options.launch_error {
                 actions.push(Action {
                     id: "launch-error".into(),
                     ..Action::note(&format!("{}: {error}", tr("Launch failed", "启动失败")))
                 });
             }
-            if executable(options.tool.name()) && options.preset.available(options.tool) {
+            if executable(options.tool.executable()) && options.preset.available(options.tool) {
                 actions.push(Action::new(
                     "start",
                     tr("▶ Launch", "▶ 启动"),
@@ -2302,7 +2536,13 @@ fn launch_summary(options: &MenuOptions) -> Result<Vec<String>> {
                 }
             }
         }
-        let missing = resolve_codex_summary_tiers(&mut config, team);
+        let mut missing = resolve_codex_summary_tiers(&mut config, team);
+        for (key, value) in [("model", &options.model), ("effort", &options.effort)] {
+            if let Some(value) = value {
+                config.insert(key.into(), serde_json::Value::String(value.clone()));
+                missing = false;
+            }
+        }
         config.remove("fast");
         let mut lines = summary_lines(&serde_json::Value::Object(config), team)?;
         if missing {
@@ -2683,7 +2923,57 @@ fn summary_lines(config: &serde_json::Value, team: bool) -> Result<Vec<String>> 
     Ok(lines)
 }
 
+fn parse_launch_model(input: &str) -> std::result::Result<String, String> {
+    if input.is_empty()
+        || input.len() > 128
+        || input.starts_with('-')
+        || !input
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_/+:@".contains(&byte))
+    {
+        return Err("Invalid model ID".into());
+    }
+    Ok(input.into())
+}
+
+fn configured_model_args(options: &MenuOptions) -> Result<Vec<String>> {
+    if options.preset.is_team() && (options.model.is_some() || options.effort.is_some()) {
+        return Err(
+            "Choose a Team recommendation or use Single to set the model and effort".into(),
+        );
+    }
+    let mut args = Vec::new();
+    if let Some(model) = &options.model {
+        args.extend(["--model".into(), parse_launch_model(model)?]);
+    }
+    if let Some(effort) = &options.effort {
+        if !options.tool.efforts().contains(&effort.as_str()) {
+            return Err("Invalid reasoning effort for this Agent".into());
+        }
+        args.extend(match options.tool {
+            Tool::Codex | Tool::Traex => {
+                vec!["-c".into(), format!("model_reasoning_effort={effort:?}")]
+            }
+            Tool::Pi => vec!["--thinking".into(), effort.clone()],
+            _ => vec!["--effort".into(), effort.clone()],
+        });
+    }
+    Ok(args)
+}
+
 fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
+    let configured = configured_model_args(options)?;
+    if !options.tool.team() || !executable("agent-team") {
+        if options.preset.is_team() || options.recommendation.is_some() {
+            return Err("The selected launch options require agent-team".into());
+        }
+        let mut args = vec![options.tool.executable().into()];
+        args.extend(configured);
+        if options.tool == Tool::Codex && options.yolo {
+            args.push("--yolo".into());
+        }
+        return Ok(args);
+    }
     let mut args = vec![
         "agent-team".into(),
         "start".into(),
@@ -2730,25 +3020,65 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
             Tool::Codex => vec!["--approve-for-me".into()],
             Tool::Claude | Tool::Traex => vec!["--permission-mode".into(), "auto".into()],
             Tool::Opencode => vec!["--auto".into()],
+            Tool::Antigravity | Tool::Pi => unreachable!(),
         });
     }
+    args.extend(configured);
     Ok(args)
 }
 
 fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
     if let Some(saved) = LaunchSettings::load(paths)? {
         return Ok(
-            (executable(saved.tool.name()) && saved.preset.available(saved.tool))
+            (executable(saved.tool.executable()) && saved.preset.available(saved.tool))
                 .then(|| saved.options(&MenuOptions::default())),
         );
     }
-    Ok([Tool::Codex, Tool::Claude, Tool::Traex, Tool::Opencode]
+    Ok(launch_tools()
         .into_iter()
-        .find(|tool| executable(tool.name()))
+        .find(|tool| executable(tool.executable()))
         .map(|tool| MenuOptions {
             tool,
             ..MenuOptions::default()
         }))
+}
+
+fn launch_tools() -> [Tool; 6] {
+    [
+        Tool::Codex,
+        Tool::Claude,
+        Tool::Traex,
+        Tool::Opencode,
+        Tool::Antigravity,
+        Tool::Pi,
+    ]
+}
+
+pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
+    let providers: Vec<_> = launch_tools()
+        .into_iter()
+        .filter(|tool| executable(tool.executable()))
+        .map(|tool| {
+            serde_json::json!({
+                "id": tool,
+                "name": tool.label(),
+                "efforts": tool.efforts(),
+                "team": Preset::Team.available(tool),
+                "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "providers": providers,
+        "recommendations": codex_radar_menu_recommendations().into_iter().filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let label = entry.get("label")?.as_str()?;
+            valid_recommendation_id(id).then(|| serde_json::json!({ "id": id, "label": sanitize_remote_label(label) }))
+        }).collect::<Vec<_>>(),
+        "lastAgent": LaunchSettings::load(paths).ok().flatten(),
+        "lastDirection": LaunchSettings::load_for(paths, LaunchTarget::Direction).ok().flatten(),
+        "lastExecutor": LaunchSettings::load_for(paths, LaunchTarget::Executor).ok().flatten(),
+    })
 }
 
 pub(crate) fn web_launch_tool(paths: &Paths) -> Option<Tool> {
@@ -2758,21 +3088,31 @@ pub(crate) fn web_launch_tool(paths: &Paths) -> Option<Tool> {
         .map(|options| options.tool)
 }
 
-pub fn launch_web_agent(paths: &Paths, pane: &str, session: &str) -> Result<Option<String>> {
+pub fn launch_web_agent(
+    paths: &Paths,
+    pane: &str,
+    session: &str,
+    settings: Option<LaunchSettings>,
+) -> Result<Option<String>> {
     validate_pane(pane)?;
     let context = Context::read_launch(pane)?;
     if context.session != session {
         return Err("target session changed".into());
     }
-    let options = web_launch_options(paths)?.ok_or("no available Agent launcher")?;
-    // A bare Workbench installation can use an installed CLI with its own
-    // defaults. Saved Sidebar options always go through agent-team.
-    let args = if executable("agent-team") {
-        launch_argv(&options)?
-    } else {
-        vec![options.tool.name().into()]
+    let options = match &settings {
+        Some(settings) => settings.options(&MenuOptions::default()),
+        None => web_launch_options(paths)?.ok_or("no available Agent launcher")?,
     };
-    start_agent(&context, &options, &args, true)
+    if !executable(options.tool.executable()) || !options.preset.available(options.tool) {
+        return Err("The selected Agent launcher is unavailable".into());
+    }
+    let pane = start_agent(&context, &options, &launch_argv(&options)?, true)?;
+    if let Some(settings) = settings {
+        if let Err(error) = settings.save(paths) {
+            eprintln!("Agent started; could not save Quick Agent: {error}");
+        }
+    }
+    Ok(pane)
 }
 
 fn start_agent(
@@ -3197,27 +3537,59 @@ fn execute_action(
             ])?;
         }
         ActionCommand::NewDirection | ActionCommand::NewSubdirection => {
-            let executor = if matches!(action.command, ActionCommand::NewSubdirection) {
-                Some((
-                    context.session.clone(),
-                    context
-                        .direction
-                        .clone()
-                        .ok_or("choose a managed direction")?,
-                ))
+            let target = if matches!(action.command, ActionCommand::NewSubdirection) {
+                if context.direction.is_none() {
+                    return Err("Choose a Workbench direction".into());
+                }
+                LaunchTarget::Executor
             } else {
-                None
+                LaunchTarget::Direction
             };
-            DirectionPrompt {
+            let paths = Paths::discover()?;
+            let settings = LaunchSettings::load_for(&paths, target)?
+                .unwrap_or_else(LaunchSettings::managed_default);
+            let next = settings.options(&MenuOptions {
+                launch_target: target,
+                view: View::Configure,
+                ..options.clone()
+            });
+            return run(kind, &context.pane, client, None, 0, &next);
+        }
+        ActionCommand::LaunchModelPrompt => {
+            return ModelPrompt {
                 pane: context.pane.clone(),
                 client: client.into(),
                 language: crate::ui_language::name().into(),
-                executor,
-                name: None,
+                kind,
+                target: options.launch_target,
+                profile: LaunchSettings::from_options(options),
             }
-            .show()?;
+            .show();
         }
         ActionCommand::Launch(settings) => {
+            if options.launch_target != LaunchTarget::Agent {
+                settings.direction_args()?;
+                let executor = if options.launch_target == LaunchTarget::Executor {
+                    Some((
+                        context.session.clone(),
+                        context
+                            .direction
+                            .clone()
+                            .ok_or("Choose a Workbench direction")?,
+                    ))
+                } else {
+                    None
+                };
+                return DirectionPrompt {
+                    pane: context.pane.clone(),
+                    client: client.into(),
+                    language: crate::ui_language::name().into(),
+                    executor,
+                    name: None,
+                    profile: Some(settings.clone()),
+                }
+                .show();
+            }
             let options = settings.options(options);
             start_agent(&context, &options, &launch_argv(&options)?, false)?;
             if let Err(error) = (|| settings.save(&Paths::discover()?))() {
@@ -3261,6 +3633,8 @@ struct DirectionPrompt {
     language: String,
     executor: Option<(String, String)>,
     name: Option<String>,
+    #[serde(default)]
+    profile: Option<LaunchSettings>,
 }
 
 impl DirectionPrompt {
@@ -3270,44 +3644,107 @@ impl DirectionPrompt {
             (Some(_), None) => tr("Executor name:", "执行者名称："),
             (Some(_), Some(_)) => tr("Initial task (optional):", "初始目标（可选）："),
         };
-        let buffer = uuid::Uuid::new_v4();
-        let executable = std::env::current_exe()?;
-        let server = crate::server::ServerIdentity::discover()?;
-        let job = format!(
-            "TMUX_AGENT_WORKBENCH_TMUX_SOCKET={} {} direction-prompt {buffer} {}",
-            shell_quote(
-                server
-                    .socket_path
-                    .to_str()
-                    .ok_or("invalid tmux socket path")?
-            ),
-            shell_quote(
-                executable
-                    .to_str()
-                    .ok_or("invalid Workbench executable path")?
-            ),
-            encode_callback_text(&serde_json::to_string(self)?)
-        );
-        // A parsed command list substitutes the answer into the buffer's data
-        // argument. It never reparses the answer as a command or shell syntax.
-        let command = format!(
-            "command-prompt -b -t {} -p {} {{ set-buffer -b {buffer} -- '%1'; run-shell -b {} }}",
-            shell_quote(&self.client),
-            shell_quote(label),
-            shell_quote(&job.replace('#', "##"))
-        );
-        crate::menu::source_callback(&self.pane, &command)
+        show_launch_prompt(&self.pane, &self.client, label, "direction-prompt", self)
     }
 }
 
-pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Result<()> {
+fn show_launch_prompt(
+    pane: &str,
+    client: &str,
+    label: &str,
+    callback: &str,
+    request: &impl Serialize,
+) -> Result<()> {
+    let buffer = uuid::Uuid::new_v4();
+    let executable = std::env::current_exe()?;
+    let server = crate::server::ServerIdentity::discover()?;
+    let job = format!(
+        "TMUX_AGENT_WORKBENCH_TMUX_SOCKET={} {} {callback} {buffer} {}",
+        shell_quote(
+            server
+                .socket_path
+                .to_str()
+                .ok_or("invalid tmux socket path")?
+        ),
+        shell_quote(
+            executable
+                .to_str()
+                .ok_or("invalid Workbench executable path")?
+        ),
+        encode_callback_text(&serde_json::to_string(request)?)
+    );
+    // A parsed command list substitutes the answer into the buffer's data
+    // argument. It never reparses the answer as a command or shell syntax.
+    let command = format!(
+        "command-prompt -b -t {} -p {} {{ set-buffer -b {buffer} -- '%1'; run-shell -b {} }}",
+        shell_quote(client),
+        shell_quote(label),
+        shell_quote(&job.replace('#', "##"))
+    );
+    crate::menu::source_callback(pane, &command)
+}
+
+fn read_launch_prompt(buffer: &str) -> Result<String> {
     let buffer = uuid::Uuid::parse_str(buffer)?.to_string();
-    let mut prompt: DirectionPrompt = serde_json::from_str(&decode_callback_text(request)?)?;
-    crate::ui_language::set_language(Some(&prompt.language));
     let input = tmux(&["save-buffer", "-b", &buffer, "-"]);
     let _ = tmux(&["delete-buffer", "-b", &buffer]);
-    // tmux omits the buffer when Enter submits an empty value.
-    let input = input.unwrap_or_default();
+    Ok(input.unwrap_or_default())
+}
+
+#[derive(Deserialize, Serialize)]
+struct ModelPrompt {
+    pane: String,
+    client: String,
+    language: String,
+    kind: StatusMenuKind,
+    target: LaunchTarget,
+    profile: LaunchSettings,
+}
+
+impl ModelPrompt {
+    fn show(&self) -> Result<()> {
+        show_launch_prompt(
+            &self.pane,
+            &self.client,
+            tr(
+                "Model ID (blank for CLI default):",
+                "模型 ID（留空使用默认值）：",
+            ),
+            "launch-model-prompt",
+            self,
+        )
+    }
+}
+
+pub fn submit_launch_model_prompt(buffer: &str, request: &str) -> Result<()> {
+    let mut prompt: ModelPrompt = serde_json::from_str(&decode_callback_text(request)?)?;
+    crate::ui_language::set_language(Some(&prompt.language));
+    let input = read_launch_prompt(buffer)?;
+    let input = input.trim();
+    let mut launch_error = None;
+    if input.is_empty() {
+        prompt.profile.model = None;
+    } else {
+        match parse_launch_model(input) {
+            Ok(model) => prompt.profile.model = Some(model),
+            Err(error) => launch_error = Some(error),
+        }
+    }
+    let mut options = prompt.profile.options(&MenuOptions {
+        view: View::Configure,
+        launch_target: prompt.target,
+        radar_prepared: true,
+        language: Some(prompt.language),
+        ..MenuOptions::default()
+    });
+    options.launch_error = launch_error;
+    run(prompt.kind, &prompt.pane, &prompt.client, None, 0, &options)
+}
+
+pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Result<()> {
+    let mut prompt: DirectionPrompt = serde_json::from_str(&decode_callback_text(request)?)?;
+    crate::ui_language::set_language(Some(&prompt.language));
+    let input = read_launch_prompt(buffer)?;
     if prompt.name.is_none() && input.trim().is_empty() {
         return Ok(());
     }
@@ -3324,13 +3761,17 @@ pub fn submit_direction_prompt(paths: &Paths, buffer: &str, request: &str) -> Re
             direction,
             prompt.name.as_deref().ok_or("missing executor name")?,
             (!input.trim().is_empty()).then_some(input.as_str()),
+            prompt.profile.as_ref(),
         ),
-        None => crate::direction::create(paths, &server, &input),
+        None => crate::direction::create(paths, &server, &input, prompt.profile.as_ref()),
     };
     let pane = match created {
         Ok(pane) => pane,
         Err(error) => return message(&prompt.client, &error),
     };
+    if let Some(profile) = &prompt.profile {
+        profile.remember_direction_launch(paths, prompt.executor.is_some());
+    }
     let target = tmux(&[
         "display-message",
         "-p",
@@ -3518,6 +3959,66 @@ mod tests {
     }
 
     #[test]
+    fn launch_profiles_validate_provider_model_and_managed_roles() {
+        let agy = MenuOptions {
+            tool: Tool::Antigravity,
+            model: Some("gemini-3-pro".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            launch_argv(&agy).unwrap(),
+            ["agy", "--model", "gemini-3-pro", "--effort", "high"]
+        );
+        assert!(LaunchSettings::from_options(&agy).direction_args().is_err());
+        assert!(
+            launch_argv(&MenuOptions {
+                effort: Some("xhigh".into()),
+                ..agy.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            launch_argv(&MenuOptions {
+                model: Some("--help".into()),
+                ..agy.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            launch_argv(&MenuOptions {
+                preset: Preset::Team,
+                ..agy
+            })
+            .is_err()
+        );
+        let managed = LaunchSettings {
+            model: Some("gpt-6.2-sol".into()),
+            effort: Some("xhigh".into()),
+            ..LaunchSettings::managed_default()
+        };
+        assert_eq!(
+            managed.direction_args().unwrap(),
+            [
+                "--model",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=\"xhigh\"",
+                "--yolo"
+            ]
+        );
+        assert!(
+            !LaunchSettings {
+                yolo: false,
+                ..managed
+            }
+            .direction_args()
+            .unwrap()
+            .contains(&"--yolo".into())
+        );
+    }
+
+    #[test]
     fn non_codex_launches_keep_their_existing_automatic_approval_flags() {
         for tool in [Tool::Claude, Tool::Traex, Tool::Opencode] {
             for preset in [Preset::Single, Preset::Team] {
@@ -3539,6 +4040,7 @@ mod tests {
                         Tool::Codex => unreachable!(),
                         Tool::Claude | Tool::Traex => &["--permission-mode", "auto"],
                         Tool::Opencode => &["--auto"],
+                        Tool::Antigravity | Tool::Pi => &[],
                     };
                     assert_eq!(&args[args.len() - flags.len()..], flags);
                 }
@@ -3873,7 +4375,14 @@ mod tests {
             for action in &choices {
                 if let ActionCommand::Navigate(_, next) = &action.command {
                     if action.id != "back" {
-                        assert_eq!(next.view, View::Configure);
+                        assert_eq!(
+                            next.view,
+                            if action.id == "launch-effort" {
+                                View::LaunchEffort
+                            } else {
+                                View::Configure
+                            }
+                        );
                         assert!(next.launch_error.is_none());
                     }
                 }

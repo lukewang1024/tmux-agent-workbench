@@ -13,7 +13,7 @@ use crate::model::{AgentKind, AgentSnapshot, Snapshot};
 use crate::paths::Paths;
 use crate::process::{self, AgentProcess, DirectionCaller};
 use crate::server::ServerIdentity;
-use crate::status_menu::shell_quote;
+use crate::status_menu::{LaunchSettings, shell_quote};
 use crate::tmux::Tmux;
 
 mod reports;
@@ -323,15 +323,34 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     .collect())
 }
 
-fn codex_command(thread: &str, prompt: &str) -> String {
+fn codex_command(
+    thread: &str,
+    prompt: &str,
+    profile: Option<&LaunchSettings>,
+) -> Result<String, String> {
     if Uuid::parse_str(thread).is_ok() {
-        format!(
+        if profile.is_some_and(|profile| !profile.allows_yolo()) {
+            return Ok(format!(
+                "exec codex resume --include-non-interactive {}",
+                shell_quote(thread)
+            ));
+        }
+        return Ok(format!(
             "exec codex --yolo resume --include-non-interactive {}",
             shell_quote(thread)
-        )
-    } else {
-        format!("exec codex --yolo {}", shell_quote(prompt))
+        ));
     }
+    let defaults = LaunchSettings::managed_default();
+    let options = profile
+        .unwrap_or(&defaults)
+        .direction_args()
+        .map_err(|error| error.to_string())?;
+    let args = options
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!("exec codex {args} {}", shell_quote(prompt)))
 }
 
 fn launch(
@@ -342,10 +361,12 @@ fn launch(
     thread: &str,
 ) -> Result<(), String> {
     let directory = instruction_directory(paths, direction)?;
+    let profile: Option<LaunchSettings> =
+        crate::state_file::read(&directory.join("launch-profile.json"))?;
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let command = codex_command(thread, EXPERT_PROMPT);
+    let command = codex_command(thread, EXPERT_PROMPT, profile.as_ref())?;
     respawn(tmux_command, pane, directory, &command)
 }
 
@@ -601,13 +622,23 @@ fn ensure_expert(
     Ok(pane)
 }
 
-pub fn create(paths: &Paths, server: &ServerIdentity, name: &str) -> Result<String, String> {
+pub fn create(
+    paths: &Paths,
+    server: &ServerIdentity,
+    name: &str,
+    profile: Option<&LaunchSettings>,
+) -> Result<String, String> {
     let name = crate::task_placement::validate_session(name)?;
     if name.starts_with("__workbench_") {
         return Err("this is a reserved Workbench session".into());
     }
     if name.contains(';') {
         return Err("direction names cannot contain semicolons".into());
+    }
+    if let Some(profile) = profile {
+        profile
+            .direction_args()
+            .map_err(|error| error.to_string())?;
     }
     available()?;
     let _lock = lock(paths, server)?;
@@ -634,7 +665,20 @@ pub fn create(paths: &Paths, server: &ServerIdentity, name: &str) -> Result<Stri
     if !id(session, '$') || !id(pane, '%') {
         return Err("invalid new direction identity".into());
     }
-    if let Err(error) = mark_and_launch(&tmux_command, paths, session, pane, &direction) {
+    let launched = (|| {
+        if let Some(profile) = profile {
+            profile
+                .direction_args()
+                .map_err(|error| error.to_string())?;
+            let directory = instruction_directory(paths, &direction)?;
+            crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
+                *stored = Some(profile.clone());
+                Ok(())
+            })?;
+        }
+        mark_and_launch(&tmux_command, paths, session, pane, &direction)
+    })();
+    if let Err(error) = launched {
         let _ = tmux(&tmux_command, &["kill-pane", "-t", pane]);
         return Err(error);
     }
@@ -717,6 +761,7 @@ pub fn spawn(
         owner,
         name,
         brief.as_deref(),
+        None,
     )
 }
 
@@ -728,6 +773,7 @@ pub fn add_subdirection(
     direction: &str,
     name: &str,
     message: Option<&str>,
+    profile: Option<&LaunchSettings>,
 ) -> Result<String, String> {
     if let Some(message) = message {
         validate_message(message)?;
@@ -747,6 +793,7 @@ pub fn add_subdirection(
         true,
         Some(name),
         brief.as_deref(),
+        profile,
     )
 }
 
@@ -758,6 +805,7 @@ fn start_member(
     owner: bool,
     name: Option<&str>,
     brief: Option<&str>,
+    profile: Option<&LaunchSettings>,
 ) -> Result<String, String> {
     let title = name.map(member_title).transpose()?;
     let prompt = if owner {
@@ -771,6 +819,7 @@ fn start_member(
             |brief| format!("{SUBAGENT_PROMPT} Carry out the assignment below.\n\n{brief}"),
         )
     };
+    let launch = codex_command("", &prompt, profile)?;
     let directory = paths
         .state_dir
         .join("directions")
@@ -785,7 +834,6 @@ fn start_member(
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let launch = codex_command("", &prompt);
     let command = if title.is_some() {
         "exec sleep 45"
     } else {

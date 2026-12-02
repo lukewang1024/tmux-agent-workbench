@@ -1612,6 +1612,94 @@ for (const mobile of [false, true]) {
   });
 }
 
+test('Agent create, quick launch, direction and executor share launch preferences', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = '01944000-1111-7777-aaaa-555555555555';
+  const pane = { key: '1.2.4.5', session: '$2', window: '@3', pane: '%4', direction, windowIndex: 1, index: 0 };
+  const managed = { id: '$2', title: 'Managed fixture', pane, windows: [] };
+  const node = {
+    id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+    agentSessionCreation: true, directionSubdirectionCreation: true,
+    sidebar: { launchProfiles: true, launchTool: 'codex', directionLaunch: true },
+    sessions: [managed], agents: [],
+  };
+  const providers = [
+    { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true },
+    { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], scenes: [], team: false },
+  ];
+  const writes = [];
+  let lastAgent;
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [node] } });
+    if (pathname === '/api/agent-launch-options') return route.fulfill({ json: { providers, lastAgent,
+      models: [{ id: 'gpt-6.2-sol', efforts: ['high', 'xhigh'] }] } });
+    if (['/api/agents', '/api/subdirections'].includes(pathname)) {
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      if (!body.role && pathname === '/api/agents') lastAgent = body.profile;
+      return route.fulfill({ status: 201, json: {} });
+    }
+    return route.fulfill({ json: {} });
+  });
+  const sheet = page.locator('#sheet-body');
+  const effort = () => sheet.getByLabel('Reasoning effort');
+  const model = () => sheet.getByLabel('Model', { exact: true });
+  const plus = async (label) => {
+    await page.locator('#new-agent').click();
+    await sheet.getByRole('button', { name: label, exact: true }).click();
+  };
+  const post = async (path, click) => {
+    const response = page.waitForResponse((result) => new URL(result.url()).pathname === path
+      && result.request().method() === 'POST');
+    await click();
+    await response;
+  };
+  try {
+    await page.goto(origin + '/agents');
+    await plus('Create Agent');
+    await sheet.getByRole('combobox', { name: 'Agent', exact: true }).selectOption('antigravity');
+    assert.equal(await sheet.getByRole('combobox', { name: 'Mode', exact: true }).isVisible(), false);
+    await model().fill('gemini-3-pro');
+    await effort().selectOption('high');
+    await post('/api/agents', () => sheet.getByRole('button', { name: 'New Agent', exact: true }).click());
+    assert.deepEqual(writes[0], { node: 'local', session: '$2', pane: pane.key,
+      profile: { tool: 'antigravity', preset: 'single', model: 'gemini-3-pro', effort: 'high' } });
+
+    await plus('Quick Agent');
+    await sheet.getByText('Antigravity · gemini-3-pro · high', { exact: true }).waitFor();
+    assert.equal(await model().isVisible(), false);
+    await post('/api/agents', () => sheet.getByRole('button', { name: 'New Agent', exact: true }).click());
+    assert.deepEqual(writes[1], writes[0]);
+
+    await plus('Direction');
+    await sheet.getByRole('textbox', { name: 'Session name' }).fill('A new direction');
+    await model().fill('gpt-6.2-sol');
+    await effort().selectOption('xhigh');
+    await post('/api/agents', () => sheet.getByRole('button', { name: 'New Direction', exact: true }).click());
+    assert.deepEqual(writes[2], { node: 'local', newSession: 'A new direction', role: 'direction',
+      profile: { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'xhigh', yolo: true, no_fast: false } });
+
+    await plus('Executor');
+    await sheet.getByRole('button', { name: 'tmux Session', exact: true }).click();
+    await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
+    await model().fill('gpt-6.2-sol');
+    await effort().selectOption('high');
+    await post('/api/subdirections', () => sheet.getByRole('button', { name: 'Add Executor', exact: true }).click());
+    assert.deepEqual(writes[3], { node: 'local', session: '$2', direction, name: 'A new executor',
+      profile: { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: false } });
+  } finally {
+    await page.close();
+  }
+});
+
 test('Agent provider icons share one list and detail rendering path', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

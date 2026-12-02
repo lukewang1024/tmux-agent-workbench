@@ -272,7 +272,7 @@ def main():
                     'explicitly closed owner resumed', ready(pane))
                 time.sleep(.08)
 
-        def create_from_status_plus(session, name, *, managed, task=None):
+        def create_from_status_plus(session, name, *, managed, task=None, customize=False):
             with attached_client(session, 30) as master:
                 screen = bytearray()
 
@@ -296,8 +296,29 @@ def main():
                 else:
                     prompt('会话')
                     assert '添加执行者'.encode() not in screen
+                def launch_config(shortcut):
+                    screen.clear()
+                    os.write(master, shortcut)
+                    prompt('推理档位')
+                    prompt('启动')
+                    if customize:
+                        screen.clear()
+                        os.write(master, b'm')
+                        prompt('模型 ID')
+                        screen.clear()
+                        os.write(master, b'fixture-model\r')
+                        prompt('推理档位')
+                        screen.clear()
+                        os.write(master, b'e')
+                        prompt('xhigh')
+                        screen.clear()
+                        os.write(master, b'7')
+                        prompt('启动')
+                    screen.clear()
+                    os.write(master, b'\r')
+
                 if task is None:
-                    os.write(master, b'd')
+                    launch_config(b'd')
                     prompt('方向名称')
                     os.write(master, (name + '\r').encode())
 
@@ -308,7 +329,7 @@ def main():
 
                     return wait(new_direction, 'ordinary status + did not create a direction')
 
-                os.write(master, b'u')
+                launch_config(b'u')
                 prompt('执行者名称')
                 os.write(master, (name + '\r').encode())
                 prompt('初始目标')
@@ -464,14 +485,18 @@ def main():
                 assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
                 menu_name = '菜单 O\'Reilly "目标" %2'
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
-                menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
-                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
+                menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True,
+                                                    task=menu_task, customize=True)
+                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"', '--yolo']
+                assert ready(menu_pane)['argv'][:-1] == selected
+                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][-1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
                             '@workbench_direction_subdirection_owner') == primary['direction']
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
-                assert 'Wait for user guidance' in ready(no_task)['argv'][1]
+                assert ready(no_task)['argv'][:-1] == selected
+                assert 'Wait for user guidance' in ready(no_task)['argv'][-1]
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)

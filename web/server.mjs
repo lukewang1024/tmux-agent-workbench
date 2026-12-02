@@ -28,7 +28,7 @@ import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
-  'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
+  'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
@@ -666,6 +666,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
         if (client.session !== localSession && !auth.valid(client.session)) client.socket.close(4001, 'Passkey access changed');
       }
       return json(res, {});
+    }
+    if (path === '/api/agent-launch-options' && method === 'GET') {
+      return json(res, await requestNode(req, session, request.searchParams.get('node'), 'launch-options', {}));
     }
     if (path === '/api/workspace' && method === 'GET') {
       const result = await workspace(request.searchParams.getAll('hide').slice(0, 4), access(session));
