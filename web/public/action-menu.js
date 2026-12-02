@@ -94,7 +94,8 @@ export function mountSheet(dialog) {
     get anchor() { return anchor; },
     get invoker() { return invoker; },
     close,
-    open({ anchor: target, trigger, drawer = false, menu = false, position } = {}) {
+    open({ anchor: target, trigger, menu = false, position,
+      drawer = menu && !target && !position && singleColumn.matches } = {}) {
       const source = trigger || (target instanceof Element ? target : undefined);
       if (isOpen() && (anchor !== target || invoker !== source || Boolean(target) !== isPopover())) close();
       anchor = target;
@@ -114,6 +115,10 @@ export function mountSheet(dialog) {
         }
       }
       place();
+      if (menu && drawer) {
+        panel.focus({ preventScroll: true });
+        return;
+      }
       const initial = menu ? choices().find((row) => row.getAttribute('aria-current') === 'true') || choices()[0]
         : panel.querySelector('[autofocus]') || panel.querySelector('.sheet-head button');
       (initial || panel).focus({ preventScroll: true });

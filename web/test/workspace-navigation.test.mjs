@@ -891,13 +891,33 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await row(2).scrollIntoViewIfNeeded();
         const { x, y, width, height } = await row(2).boundingBox();
         const device = await page.context().newCDPSession(page);
+        const drawer = page.locator('#overlay[data-drawer][open] > .sheet');
         await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
-        try { await page.locator('#overlay .message-menu-time').waitFor(); }
+        try {
+          await drawer.waitFor();
+          assert.deepEqual(await drawer.evaluate((sheet) => {
+            const { left, right } = sheet.getBoundingClientRect();
+            return [left, innerWidth - right, document.activeElement === sheet];
+          }), [12, 12, true]);
+        }
         finally { await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); }
-      } else await row(2).click({ button: 'right' });
+        assert.equal(await drawer.locator('.sheet-row:is(:focus, :active)').count(), 0);
+        assert.equal(await page.locator('#messages.selecting').count(), 0);
+      } else {
+        await row(2).click({ button: 'right' });
+        await page.locator('#overlay:popover-open .message-menu-time').waitFor();
+      }
       const exact = page.locator('#overlay .message-menu-time');
       assert.match(await exact.innerText(), /12:04:05\s*PM UTC/);
       assert.equal(await exact.getAttribute('datetime'), time);
+      if (mobile) {
+        await page.keyboard.press('ArrowDown');
+        const reply = page.locator('#overlay').getByRole('button', { name: 'Reply with quote' });
+        assert.equal(await reply.evaluate((button) => document.activeElement === button), true);
+        await reply.tap();
+        await page.locator('#overlay').waitFor({ state: 'hidden' });
+        await page.locator('#draft-quote').getByText('Checking now.').waitFor();
+      }
       await page.close();
     }
   });

@@ -1175,6 +1175,12 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay[data-menu][data-position][open] > .sheet {
   max-width: min(var(--menu-max-width, 28rem), 100%);
 }
+.overlay[data-menu][data-drawer][open] > .sheet {
+  --drawer-gutter: max(12px, env(safe-area-inset-left), env(safe-area-inset-right));
+  width: calc(100% - 2 * var(--drawer-gutter));
+  max-width: none;
+}
+.overlay[data-menu][data-drawer] > .sheet:focus { outline: none; }
 .overlay:popover-open > .sheet {
   width: 100%;
   max-height: var(--menu-max-height, calc(100dvh - 16px));
