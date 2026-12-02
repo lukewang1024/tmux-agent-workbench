@@ -7,10 +7,8 @@ function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
   }
   if (role === AgentRole.Owner) {
     const count = item.team?.workers;
-    const owner = agentRoleLabel(t, role);
-    return Number.isSafeInteger(count) && count > 0
-      ? t('agentOwnerWithCount', { owner, executors: executorCountLabel(t, count) })
-      : owner;
+    const executors = Number.isSafeInteger(count) && count > 0 ? executorCountLabel(t, count) : '';
+    return [agentRoleLabel(t, role), executors].filter(Boolean).join(' · ');
   }
   const label = agentRoleLabel(t, role) || item.worker?.title || kindName;
   if (pinnedSection && role === AgentRole.Executor && item.session) return [label, item.session].join(' · ');
@@ -48,7 +46,7 @@ export function agentListItem(item, options) {
   container.style.setProperty('--state-color', color);
 
   const row = button('', 'agent-row', open);
-  row.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
+  row.dataset.tooltipOverflow = '.record-copy b, .agent-meta-label, .agent-meta';
   row.dataset.record = key;
   row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
   if (current) row.setAttribute('aria-current', 'true');
@@ -57,19 +55,19 @@ export function agentListItem(item, options) {
   const copy = make('span', 'record-copy');
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
-  copy.append(make('b', '', title), make('span', 'agent-meta', subtitle(item, role, options)));
+  const label = subtitle(item, role, options);
+  const meta = make('span', 'agent-meta agent-meta-line');
+  if (label) meta.append(make('span', 'agent-meta-label', label));
+  if (item.confirmationCount > 0) {
+    if (label) meta.append(make('span', '', ' · '));
+    meta.append(make('span', 'record-confirmation-count', t('confirmationCount', { count: item.confirmationCount })));
+  }
+  copy.append(make('b', '', title), meta);
   if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
   row.append(icon, copy);
 
   const primary = make('div', 'record-title-group');
   primary.append(row);
-  if (item.confirmationCount > 0) {
-    const count = make('span', 'confirmation-badge', String(item.confirmationCount));
-    count.dataset.tooltip = t('confirmationCount', { count: item.confirmationCount });
-    count.setAttribute('aria-hidden', 'true');
-    primary.append(count);
-    row.append(make('span', 'sr-only', count.dataset.tooltip));
-  }
   const toggle = disclosure(item, options, row.dataset.listItemFocus + '/toggle');
   if (toggle && item.sessionRecord) row.setAttribute('aria-expanded', String(options.sessionExpanded));
   if (toggle && item.sessionRecord) container.append(toggle);

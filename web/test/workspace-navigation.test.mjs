@@ -758,7 +758,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
   }
 });
 
-test('pending confirmations stay before the direction disclosure and keep pinned grips aligned', {
+test('pending confirmations share the Agent subtitle with executor counts and keep pinned grips aligned', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -771,26 +771,40 @@ test('pending confirmations stay before the direction disclosure and keep pinned
     pane: { key: '1.2.3.' + index, pane: '%' + index, session: '$' + index },
     pinOrderKey: 'pane/1.2.3.' + index,
   }));
+  const unpinned = {
+    ...pins[0], id: 'solo', title: 'Solo direction', direction: 'solo', session: 'Solo direction',
+    team: { direction: true, workers: 0, blocked: 0, done: 0 }, confirmationCount: 2,
+    pane: { key: '1.2.3.8', pane: '%8', session: '$8' }, pinOrderKey: 'pane/1.2.3.8',
+  };
   for (const mobile of [false, true]) {
     const page = await browser.newPage({
       viewport: { width: mobile ? 390 : 1440, height: 844 }, hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block',
     });
     try {
       await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
-        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: pins, pinnedAgents: pins,
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [...pins, unpinned], pinnedAgents: pins,
       }] } }));
       await page.goto(origin + '/agents');
       const first = page.locator('.pinned-records .record-row').filter({ hasText: pins[0].title });
       const second = page.locator('.pinned-records .record-row').filter({ hasText: pins[1].title });
-      const badge = first.locator('.record-title-group > .confirmation-badge');
-      assert.equal(await badge.innerText(), '1');
-      const marker = await badge.boundingBox();
+      const subtitle = first.locator('.agent-meta');
+      const count = subtitle.locator('.record-confirmation-count');
+      assert.equal(await subtitle.textContent(), 'Owner · 2 executors · 1 to confirm');
+      assert.equal(await second.locator('.agent-meta').textContent(), 'Owner · 2 executors');
+      assert.equal(await page.locator('.record-row').filter({ hasText: unpinned.title })
+        .locator('.agent-meta').textContent(), 'Owner · 2 to confirm');
+      const marker = await count.boundingBox();
+      const label = await subtitle.locator('.agent-meta-label').boundingBox();
+      assert.equal(marker.y, label.y);
+      assert.ok(await subtitle.evaluate((element) => element.scrollWidth <= element.clientWidth));
+      assert.notEqual(await count.evaluate((element) => getComputedStyle(element).color),
+        await subtitle.evaluate((element) => getComputedStyle(element).color));
       const arrow = await first.locator('.direction-toggle').boundingBox();
       const firstGrip = await first.locator('.pin-grip').boundingBox();
       const secondGrip = await second.locator('.pin-grip').boundingBox();
       assert.ok(marker.x + marker.width <= arrow.x && arrow.x + arrow.width <= firstGrip.x);
       assert.equal(firstGrip.x, secondGrip.x);
-      assert.equal(await first.locator('.record-actions .confirmation-badge').count(), 0);
+      assert.equal(await first.locator('.record-actions .record-confirmation-count').count(), 0);
     } finally {
       await page.close();
     }

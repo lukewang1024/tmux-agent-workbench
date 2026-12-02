@@ -136,9 +136,11 @@ button:disabled { opacity: .51; cursor: default; }
 .agent-tag.brand { background: var(--brand-tile); border: 1px solid var(--brand-line); }
 .provider-mark { width: 20px; height: 20px; object-fit: contain; }
 .agent-tag .glyph { width: 17px; height: 17px; }
-.agent-row b, .agent-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-row b, .agent-meta, .agent-meta-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-row b { font-size: 13px; font-weight: 680; }
 .agent-meta { color: var(--muted); font-size: 11px; }
+.agent-meta-line { display: flex; align-items: baseline; gap: 4px; }
+.record-confirmation-count { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
 .state-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--state-color, var(--muted)); }
 .record-actions {
   --record-icon-gap: 8px;
@@ -221,8 +223,7 @@ button:disabled { opacity: .51; cursor: default; }
 .direction-switch .glyph { flex: none; width: 13px; height: 13px; }
 .chat-activity-trigger { flex: none; gap: 3px; font-variant-numeric: tabular-nums; }
 .chat-activity-trigger[data-queued] { color: var(--accent); }
-.chat-activity-trigger[data-pending], .confirmation-badge, .confirmation-awaiting { color: var(--state-working); }
-.confirmation-badge { flex: none; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; padding-inline: 3px; }
+.chat-activity-trigger[data-pending], .record-confirmation-count, .confirmation-awaiting { color: var(--state-working); }
 #overlay:popover-open:has(.chat-activity-panel) { width: min(440px, 100% - 16px); }
 .chat-activity-panel { display: grid; gap: 12px; }
 .chat-activity-section { display: grid; min-width: 0; gap: 6px; }
