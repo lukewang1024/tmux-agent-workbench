@@ -26,6 +26,7 @@ language = sys.argv[2] if len(sys.argv) > 2 else 'en'
 # Keep the pinned count visible alongside the four Agent-state filters.
 # Narrow header fallbacks and touch geometry are covered by sidebar-mouse.py.
 sidebar_columns = os.environ.get('WORKBENCH_TEST_SIDEBAR_WIDTH', '54')
+board_icon, filter_icon = '󱂬', ''
 agents, tasks, sessions, pinned_sessions, unpin = (
     ('智能体', '任务', '会话', '置顶的会话', '取消置顶会话') if language == 'zh' else
     ('Agents', 'Tasks', 'Sessions', 'Pinned sessions', 'Unpin session'))
@@ -69,6 +70,18 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
 
     def click(column, row):
         os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
+
+    def column_of(line, label):
+        before = line[:line.index(label)]
+        return 1 + sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+                       for ch in before)
+
+    def assert_no_board():
+        assert board_icon not in screen()[0], screen()
+        drain(.1)
+        tmux('send-keys', '-t', sidebar, 'K')
+        output = drain(.3)
+        assert 'Kanban' not in '\n'.join(screen_rows(output, 160, 24)), output[-1500:]
 
     def click_view(index):
         click(2, 1)
@@ -137,11 +150,13 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
              and 'Priority task' in screen()[1], 'initial Agent view and its pinned task')
         assert not any('b-shell' in line for line in screen()), screen()
         client_name = tmux('list-clients', '-F', '#{client_name}').splitlines()[0]
+        assert_no_board()
         click_view(2)
         wait(lambda: showing_view(sessions, '') and showing_pin_count(0)
              and any('b-shell' in line for line in screen()), 'switch to Session view')
         assert not any('Priority task' in line for line in screen()), screen()
         assert ('Sessions' not in screen()[0] if language == 'zh' else '会话' not in screen()[0]), screen()
+        assert_no_board()
         # The pin icon on the session row works with an ordinary touch/click.
         session_row = next(i for i, line in enumerate(screen()) if 'b-shell' in line)
         sidebar_width = int(tmux('display-message', '-p', '-t', sidebar, '#{pane_width}'))
@@ -207,9 +222,12 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         wait(lambda: showing_view(sessions, '') and 'b-shell' in screen()[1], 'view and pin survive reopen')
         print(f'PASS {language}: independent Agent and Session views, pinning, navigation, menus and persistence', flush=True)
 
-        if language == 'en' and sidebar_columns == '26':
+        if language == 'en' and sidebar_columns in ('26', '54'):
             click_view(1)
             wait(lambda: 'No tasks yet' in screen(), 'empty Kanban state')
+            header = screen()[0]
+            assert 'Kanban' not in header and header.split(board_icon)[1].replace(' ', '').startswith(''), header
+            assert screen()[1].startswith('─' * int(sidebar_columns)), screen()
             kanban = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/kanban'
             kanban.mkdir(exist_ok=True, parents=True)
             states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done']
@@ -222,16 +240,54 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
                 return [line for line in screen() if 'Card ' in line]
 
             wait(lambda: len(task_rows()) == 6, 'Tasks refresh after board changes')
+            assert 'Card 6' in screen()[2], screen()
+
+        if language == 'en' and sidebar_columns == '54':
+            counts = '1  1  1  1  1  1'
+            wait(lambda: counts in screen()[0], 'wide Tasks header has six inline counts')
+            assert filter_icon not in screen()[0], screen()
+            click(column_of(screen()[0], counts), 1)
+            wait(lambda: len(task_rows()) == 5 and all('Card 1' not in row for row in task_rows()),
+                 'clicking the inline Backlog count hides Backlog')
+            assert counts in screen()[0], screen()
+            tmux('send-keys', '-t', sidebar, '1')
+            wait(lambda: len(task_rows()) == 6, 'keyboard restores Backlog from the inline filter')
+            tmux('send-keys', '-t', sidebar, 'K')
+            expect_output('Kanban', 'Backlog (1)', 'Done (1)')
+            os.write(master, b'\x1b')
+            drain(.7)
+            print('PASS wide Tasks header has actionable inline status counts and a Kanban shortcut', flush=True)
+
+        if language == 'en' and sidebar_columns == '26':
+            assert filter_icon in screen()[0], screen()
             # The Tasks dropdown can dismiss without changing the view.
             click(2, 1)
             wait(lambda: sessions in screen()[3], 'Tasks dropdown opens')
             tmux('select-pane', '-t', sidebar)
             tmux('send-keys', '-t', sidebar, 'Escape')
             wait(lambda: tasks in screen()[0] and sessions not in screen()[3], 'Escape closes dropdown')
-            click(2, 3)
-            wait(lambda: len(task_rows()) == 5 and not any('Card 4' in row for row in task_rows()),
-                 'mouse toggles the Blocked filter')
-            tmux('send-keys', '-t', sidebar, '1', '2', '3', '5', '6')
+
+            click(column_of(screen()[0], filter_icon), 1)
+            wait(lambda: any('● 4 Blocked (1)' in row for row in screen()), 'filter icon opens status menu')
+            blocked_row, blocked_line = next((i, row) for i, row in enumerate(screen(), 1)
+                                             if '4 Blocked (1)' in row)
+            click(column_of(blocked_line, '4 Blocked'), blocked_row)
+            wait(lambda: any('○ 4 Blocked (1)' in row for row in screen()), 'mouse disables Blocked')
+            click(1, 12)
+            wait(lambda: len(task_rows()) == 5 and all('Card 4' not in row for row in task_rows()),
+                 'outside click closes the menu and preserves the mouse filter')
+
+            tmux('send-keys', '-t', sidebar, 'f', 'Down', 'Enter')
+            wait(lambda: any('○ 2 To do (1)' in row for row in screen()), 'keyboard navigates the filter menu')
+            tmux('send-keys', '-t', sidebar, 'Escape')
+            wait(lambda: len(task_rows()) == 4 and all('Card 2' not in row for row in task_rows()),
+                 'Escape closes the menu and preserves keyboard filters')
+            tmux('send-keys', '-t', sidebar, 'Tab', 'Home', 'Enter')
+            wait(lambda: showing_view(agents, '󰚩'), 'switch away from filtered Tasks')
+            tmux('send-keys', '-t', sidebar, 'Tab', 'Down', 'Enter')
+            wait(lambda: len(task_rows()) == 4, 'filter state persists across views')
+
+            tmux('send-keys', '-t', sidebar, '1', '3', '5', '6')
             wait(lambda: 'No tasks match filters' in screen(), 'filtered empty state')
             tmux('send-keys', '-t', sidebar, '1', '2', '3', '4', '5', '6')
             wait(lambda: len(task_rows()) == 6, 'keyboard restores all six statuses')
@@ -264,7 +320,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
                                            for i, row in enumerate(detail_rows) if 'Esc Close' in row)
             click(close_column + 1, close_row + 1)
             drain(.5)
-            click(screen()[0].index('Kanban') + 2, 1)
+            click(column_of(screen()[0], board_icon), 1)
             expect_output('Kanban', 'Backlog (1)', 'Done (1)')
             os.write(master, b'\x1b')
             drain(.5)
