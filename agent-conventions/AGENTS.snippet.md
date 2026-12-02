@@ -8,7 +8,10 @@ Global agent instructions need only point to that command; keep the rules here.
 
 A managed direction has one expert in its first tmux window. Its other agents
 stay in the same session. When working in a managed direction, keep the task
-there and send progress to the expert with `tmux-agent-workbench direction report`.
+there and send one concise closing report to the owner with
+`tmux-agent-workbench direction report`. Workbench delivers the latest report
+when the executor finishes its turn. Keep routine progress in the task card
+or executor conversation, and use Confirmations for human decisions.
 Open the work of a specific subagent directly when the user asks.
 
 ## Automatic direction splits for unmanaged sessions
