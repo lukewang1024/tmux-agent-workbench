@@ -2102,7 +2102,7 @@ fn event_loop(
                     KeyCode::Char('f') if task_view => {
                         dropdown = Some(DropdownKind::TaskFilters.open(0));
                     }
-                    KeyCode::Char('K') if task_view => {
+                    KeyCode::Char('K') => {
                         if show_kanban(None)? {
                             return Ok(());
                         }
@@ -4684,7 +4684,6 @@ fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
                 "-1–6 · toggle task status filters",
                 "-1–6 · 切换任务状态筛选",
             ),
-            tr("-Shift+K · open Kanban", "-Shift+K · 打开看板"),
         ],
         _ => &[tr("-1–9 · open a pinned item", "-1–9 · 打开置顶项")],
     };
@@ -4704,6 +4703,7 @@ fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
             "-click team arrow · collapse / expand",
             "-点击团队箭头 · 收起 / 展开",
         ),
+        tr("-Shift+K · open Kanban", "-Shift+K · 打开看板"),
         crate::ui_language::text("-Tab · choose a Sidebar view", "-Tab · 选择侧栏视图"),
         crate::ui_language::text("-p · pin / unpin selection", "-p · 置顶 / 取消置顶选中项"),
         crate::ui_language::text(
