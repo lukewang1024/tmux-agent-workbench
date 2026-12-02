@@ -257,8 +257,8 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   const filter = filterSlot.locator('[data-filter="review"]:visible');
   const board = header.locator('#kanban-trigger');
   const search = header.locator('#search-trigger');
-  assert.ok((await filterSlot.boundingBox()).x > (await search.boundingBox()).x);
-  assert.ok((await board.boundingBox()).x < (await search.boundingBox()).x);
+  assert.ok((await filterSlot.boundingBox()).x < (await search.boundingBox()).x);
+  assert.ok((await search.boundingBox()).x < (await board.boundingBox()).x);
   await filter.click();
   assert.deepEqual(await taskIds(), ['12', '11']);
   await page.setViewportSize({ width: 1024, height: 850 });
@@ -384,7 +384,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   const sort = header.locator('#workspace-sort-trigger');
   await sort.waitFor();
   assert.deepEqual(await header.locator('#workspace-actions > :not([hidden])').evaluateAll((items) => items.map((item) => item.id)),
-    ['new-agent', 'kanban-trigger', 'notification-trigger', 'search-trigger', 'workspace-sort-trigger', 'state-filter-slot']);
+    ['state-filter-slot', 'workspace-sort-trigger', 'search-trigger', 'notification-trigger', 'kanban-trigger', 'new-agent']);
   await sort.click();
   await page.locator('#sheet-body').getByRole('button', { name: 'By Priority', exact: true }).click();
   await page.getByRole('button', { name: /Sort on Local machine.*By Priority/ }).waitFor();
@@ -1197,7 +1197,7 @@ test('one version notice stays pinned and the toolbar offers the same update on 
       await upgrade.locator('.update-badge').waitFor();
       assert.equal(await trigger.getAttribute('aria-label'), '1 notification');
       const plus = page.locator('#new-agent');
-      const controls = [plus, page.locator('#kanban-trigger'), upgrade, trigger, page.locator('#search-trigger')];
+      const controls = [page.locator('#search-trigger'), trigger, upgrade, page.locator('#kanban-trigger'), plus];
       const bounds = await Promise.all(controls.map((control) => control.boundingBox()));
       assert.ok(bounds.every(({ x, width }, index) => x >= 0 && x + width <= (bounds[index + 1]?.x || (mobile ? 320 : 1440))));
       state = 'done';

@@ -78,30 +78,6 @@
         <span class="brand-mark" aria-hidden="true"></span><b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
-        <button class="new-agent" id="new-agent" type="button" aria-label="{{createItem}}" data-tooltip="{{createItem}}" aria-controls="overlay" aria-expanded="false" aria-haspopup="dialog">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
-        </button>
-        <button class="row-action kanban-trigger" id="kanban-trigger" type="button" hidden
-          aria-controls="kanban-board-dialog" aria-haspopup="dialog" aria-expanded="false" aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
-        </button>
-        <button class="row-action update-trigger" id="update-trigger" type="button"
-          aria-label="{{updateWorkbench}}" data-tooltip="{{updateWorkbench}}" hidden>
-          <svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg>
-          <span class="update-badge" aria-hidden="true"></span>
-        </button>
-        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
-          <span id="notification-count" aria-hidden="true" hidden></span>
-        </button>
-        <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
-          aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
-        </button>
-        <button class="row-action workspace-sort-trigger" id="workspace-sort-trigger" type="button" hidden
-          aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{sortSidebar}}">
-          <svg class="glyph" aria-hidden="true"><use href="#icon-sort-desc"></use></svg>
-        </button>
         <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
           <div class="state-filters" id="state-filters" role="group" aria-label="{{agentStates}}"></div>
           <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
@@ -110,6 +86,30 @@
           </button>
           <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
         </div>
+        <button class="row-action workspace-sort-trigger" id="workspace-sort-trigger" type="button" hidden
+          aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{sortSidebar}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-sort-desc"></use></svg>
+        </button>
+        <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
+          aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
+        </button>
+        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
+          <span id="notification-count" aria-hidden="true" hidden></span>
+        </button>
+        <button class="row-action update-trigger" id="update-trigger" type="button"
+          aria-label="{{updateWorkbench}}" data-tooltip="{{updateWorkbench}}" hidden>
+          <svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg>
+          <span class="update-badge" aria-hidden="true"></span>
+        </button>
+        <button class="row-action kanban-trigger" id="kanban-trigger" type="button" hidden
+          aria-controls="kanban-board-dialog" aria-haspopup="dialog" aria-expanded="false" aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
+        </button>
+        <button class="new-agent" id="new-agent" type="button" aria-label="{{createItem}}" data-tooltip="{{createItem}}" aria-controls="overlay" aria-expanded="false" aria-haspopup="dialog">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
+        </button>
       </div>
     </header>
     <div class="app-body" id="app-body">
