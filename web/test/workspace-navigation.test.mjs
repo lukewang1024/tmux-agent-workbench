@@ -555,6 +555,78 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     assert.deepEqual(errors, []);
   });
 
+test('original confirmation messages load older context and Back restores the same open confirmation', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const thread = '01944000-1111-7777-aaaa-555555555556';
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' };
+  const agent = { id: 'requester', title: 'Build requester', kind: 'codex', state: 'idle', pane, chat: true,
+    thread, confirmationThread: thread, confirmationCount: 1 };
+  const confirmation = { id, title: 'Approve scope', message: 'Use the wider scope?', participants: [{ title: agent.title, thread }],
+    createdAt: Date.parse('2026-01-01T12:00:03Z') };
+  const task = { id: 10, title: 'Review scope', state: 'blocked', confirmations: [confirmation] };
+  let showReceipt = true;
+  const message = (id, role, text, time, extras) => ({ id, role, text, time: '2026-01-01T12:' + time + 'Z', ...extras });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } });
+    if (url.pathname === '/api/history') return route.fulfill({ json: url.searchParams.has('before')
+      ? { before: null, messages: [
+        message(3, 'user', 'The original scope question', '00:00'),
+        message(4, 'assistant', 'Request submitted near the scope question', '00:02',
+          { tools: [{ id: 5, name: 'exec', state: 'finished', confirmationRequestAt: confirmation.createdAt,
+            ...(showReceipt ? { confirmationRequests: [id] } : { invocation: confirmation.title + '\n' + confirmation.message }) }] }),
+        message(6, 'assistant', 'Waiting for the decision', '00:04'),
+      ] } : { before: 100, messages: [message(100, 'assistant', 'Later discussion\n\n'.repeat(45), '30:00')] } });
+    if (url.pathname === '/api/confirmations') return route.fulfill({ json: { items: [confirmation] } });
+    if (url.pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task] } });
+    if (url.pathname === '/api/kanban/10') return route.fulfill({ json: task });
+    return route.fulfill({ json: {} });
+  });
+  const activity = page.locator('.chat-activity-panel');
+  const kanban = page.locator('#kanban-task-dialog');
+  const openAndReturn = async (panel, useBrowserBack) => {
+    const summary = panel.locator('.confirmation-item summary');
+    await summary.getByText(confirmation.title).click();
+    const draft = panel.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Draft answer to keep');
+    await panel.getByRole('button', { name: 'Open original message', exact: true }).click();
+    await panel.waitFor({ state: 'hidden' });
+    const original = page.locator('[data-history-id="4"]');
+    await original.locator('.message-tools[open]').waitFor();
+    assert.equal(await page.locator('#messages').getByText('The original scope question').count(), 1);
+    assert.equal(await original.evaluate((element) => {
+      const area = document.querySelector('#history').getBoundingClientRect();
+      const row = element.getBoundingClientRect();
+      return row.bottom > area.top && row.top < area.bottom;
+    }), true);
+    if (useBrowserBack) await page.goBack();
+    else await page.getByRole('button', { name: 'Back to Confirmations', exact: true }).click();
+    await panel.waitFor();
+    assert.equal(await panel.locator('.confirmation-item').getAttribute('open'), '');
+    assert.equal(await draft.inputValue(), 'Draft answer to keep');
+  };
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-activity').click();
+    await openAndReturn(activity, false);
+    showReceipt = false;
+    await page.goto(origin + '/kanban/10');
+    await openAndReturn(kanban, true);
+    assert.equal(new URL(page.url()).pathname, '/kanban/10');
+  } finally {
+    await page.close();
+  }
+});
+
 test('Conversation activity tracks live blocked Executors and opens their terminal', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

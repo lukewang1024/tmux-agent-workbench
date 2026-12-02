@@ -82,6 +82,8 @@ export function kanbanTaskDetails(id, {
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
+  let confirmations;
+  let confirmationId;
 
   function activity(entry, label, showStatus = false, skipNote = false) {
     const item = make('div', 'kanban-event');
@@ -143,7 +145,7 @@ export function kanbanTaskDetails(id, {
       const heading = make('h3', '', t('kanbanConfirmations'));
       heading.id = 'kanban-task-confirmations-heading';
       section.setAttribute('aria-labelledby', heading.id);
-      const confirmations = confirmationBoard({ t, items: task.confirmations,
+      confirmations = confirmationBoard({ t, items: task.confirmations,
         update: updateConfirmation, openAgent: openRequester, canSkip: () => task.confirmationSkip === true });
       section.append(heading, confirmations.panel);
       main.append(section);
@@ -166,6 +168,7 @@ export function kanbanTaskDetails(id, {
     }
     grid.append(main, fields);
     panel.replaceChildren(header, grid);
+    if (confirmationId) confirmations?.focus(confirmationId);
   }
 
   async function open() {
@@ -183,7 +186,10 @@ export function kanbanTaskDetails(id, {
       panel.replaceChildren(error, button(t('refresh'), 'secondary', open));
     }
   }
-  return { panel, open };
+  return { panel, open, focusConfirmation(id) {
+    confirmationId = id;
+    if (confirmations?.panel.isConnected) confirmations.focus(id);
+  } };
 }
 
 export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssignee, previewText }) {

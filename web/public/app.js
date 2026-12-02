@@ -163,6 +163,7 @@ const chatActivityTrigger = byId('chat-activity');
 const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
+let kanbanTaskView;
 const chatQueue = mountChatQueue({
   t,
   read: (target) => api(pathWith('/api/chat-queue', target)),
@@ -1337,13 +1338,13 @@ function paintCollection() {
   if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
 }
 
-function openRecord(item, { target = route, node = scope } = {}) {
+function openRecord(item, { target = route, node = scope, confirmationContext } = {}) {
   pendingWorkspaceView = null;
   hideAgentTerminal();
   toolDetails.close();
   const changesWorkspace = route !== target || scope !== node;
   const key = recordKey(item);
-  if (!changesWorkspace && opened && key === activeKey) return;
+  if (!changesWorkspace && opened && key === activeKey && !confirmationContext) return;
   const backAgent = route === 'agents' && target === 'agents' && key !== activeKey
     && active && (opened || !mobile.matches) ? active.title : null;
   const goesBack = !opened || changesWorkspace || Boolean(backAgent);
@@ -1358,7 +1359,14 @@ function openRecord(item, { target = route, node = scope } = {}) {
   selection.set(route, key);
   if (changesWorkspace) paint({ revealDirection: true });
   else paintWorkspace({ revealDirection: true });
-  save('pushState', goesBack, backAgent);
+  if (confirmationContext) {
+    clearMessageSelection();
+    linkPanel.restore(false);
+    writeHistoryView('pushState', { ...historyView(true, t('confirmations')), confirmationContext });
+    paintDetailBack();
+    viewRevision++;
+    void jumpToConfirmationRequest(confirmationContext);
+  } else save('pushState', goesBack, backAgent);
   if (mobile.matches) focus('detail-name');
   acknowledgeOpened(item, selectedPane.get(recordKey(item)) || item.pane?.key);
 }
@@ -2207,7 +2215,10 @@ async function readHistory(target, query, older) {
     const added = messages.filter(({ id }) => !target.rows.has(id)).sort((left, right) => left.id - right.id);
     for (const { id, role, tools } of messages) {
       const element = target.elements.get(id);
-      if (element && (role === 'assistant' || role === 'user')) paintMessageTools(element, tools, t, language, toolDetails, query);
+      if (element && (role === 'assistant' || role === 'user')) {
+        target.rows.get(id).tools = tools;
+        paintMessageTools(element, tools, t, language, toolDetails, query);
+      }
     }
     for (const message of added) {
       target.rows.set(message.id, message);
@@ -2493,6 +2504,80 @@ function confirmationRequester(machine, thread) {
   return machine?.agents?.find((item) => item.confirmationThread === thread && !item.exited && !item.stale);
 }
 
+function openConfirmationContext(machine, requester, item, origin) {
+  const agent = confirmationRequester(machine, requester.thread);
+  if (!agent?.thread || !supportsChat(agent)) { toast(t('confirmationAgentUnavailable')); return; }
+  closeSheet();
+  const current = currentHistoryView();
+  writeHistoryView('replaceState', { ...current, ...historyView(Boolean(current?.up)),
+    confirmationReturn: { ...origin, id: item.id } });
+  openRecord(withMachine(agent, machine), {
+    target: 'agents', node: scope === 'all' ? scope : machine.id,
+    confirmationContext: { id: item.id, title: item.title, message: item.message, createdAt: item.createdAt },
+  });
+}
+
+async function jumpToConfirmationRequest(context) {
+  const target = transcript;
+  const scroller = byId('history');
+  if (!target) return;
+  const current = () => target === transcript && currentHistoryView()?.confirmationContext === context;
+  const created = Number.isSafeInteger(context.createdAt) ? context.createdAt : null;
+  target.jumping = true;
+  paintMessageNavigation();
+  try {
+    if (!target.loaded) await loadHistory();
+    while (current()) {
+      const rows = [...target.rows.values()];
+      let receiptAnchor;
+      let receiptDistance = Infinity;
+      let commandAnchor;
+      let commandDistance = Infinity;
+      for (const row of rows) {
+        for (const tool of row.tools || []) {
+          const distance = created === null ? 0 : Math.abs(tool.confirmationRequestAt - created);
+          if (tool.confirmationRequests?.includes(context.id) && distance <= 120_000 && distance < receiptDistance) {
+            receiptAnchor = row;
+            receiptDistance = distance;
+          } else if (created !== null && distance <= 15_000 && distance < commandDistance && !tool.confirmationRequests?.length
+              && context.title && context.message && tool.invocation?.includes(context.title) && tool.invocation.includes(context.message)) {
+            commandAnchor = row;
+            commandDistance = distance;
+          }
+        }
+      }
+      const near = rows.filter(({ role, time }) => (role === 'user' || role === 'assistant') && Number.isFinite(Date.parse(time)));
+      const crossed = created !== null && near.some(({ time }) => Date.parse(time) <= created - 120_000);
+      if (receiptDistance <= 15_000 || !target.before || crossed || created === null) {
+        let anchor = receiptAnchor || commandAnchor;
+        const exact = Boolean(anchor);
+        if (!anchor && created !== null) {
+          const distance = (row) => Math.abs(Date.parse(row.time) - created);
+          anchor = near.reduce((best, row) => !best || distance(row) < distance(best) ? row : best, undefined);
+          if (anchor && distance(anchor) > 300_000) anchor = undefined;
+        }
+        const element = anchor && target.elements.get(anchor.id);
+        if (!element) { toast(t('confirmationContextUnavailable')); return; }
+        const tools = exact && element.querySelector('.message-tools');
+        if (tools) tools.open = true;
+        scroller.scrollTop += element.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop - 8;
+        chatScroll.positionChanged();
+        scroller.focus({ preventScroll: true });
+        if (document.documentElement.dataset.motion !== 'reduce') {
+          element.animate([{ backgroundColor: 'var(--active)' }, { backgroundColor: 'transparent' }], 900);
+        }
+        if (!exact) toast(t('confirmationContextApproximate'));
+        return;
+      }
+      if (!await loadHistory(true)) break;
+    }
+    if (current()) toast(t('confirmationContextUnavailable'));
+  } finally {
+    target.jumping = false;
+    if (target === transcript) paintMessageNavigation();
+  }
+}
+
 function createConfirmationBoard(target) {
   return confirmationBoard({
     t,
@@ -2505,12 +2590,9 @@ function createConfirmationBoard(target) {
       refresh(true);
       return item;
     } : null,
-    openAgent({ thread }) {
+    openAgent(requester, item) {
       const machine = machines.find(({ id }) => id === target.node);
-      const agent = confirmationRequester(machine, thread);
-      if (!agent) { toast(t('confirmationAgentUnavailable')); return; }
-      closeSheet();
-      if (active?.id !== agent.id) openRecord(withMachine(agent, machine));
+      openConfirmationContext(machine, requester, item, { activity: true });
     },
   });
 }
@@ -2525,7 +2607,7 @@ function chatActivitySection(panel, label, icon, content) {
   return badge;
 }
 
-function showChatActivity() {
+function showChatActivity(confirmationId) {
   const { confirmations, queue, target, key } = chatActivityContext();
   if (!target || disconnected) return;
   let board;
@@ -2547,6 +2629,7 @@ function showChatActivity() {
     anchor: mobile.matches ? null : chatActivityTrigger, trigger: chatActivityTrigger, drawer: mobile.matches,
   });
   paintChatActivity();
+  if (confirmationId) board?.focus(confirmationId);
   board?.refresh();
   if (queue) {
     chatQueue.paint();
@@ -2653,11 +2736,18 @@ function setKanbanTaskLocation(id) {
   if (url.href !== location.href) history.replaceState(history.state, '', url);
 }
 
-function showKanbanTask(task, trigger) {
+function showKanbanTask(task, trigger, confirmationId) {
   if (!localAccess) { toast(t('kanbanTaskError')); return; }
+  const taskBody = byId('kanban-task-body');
+  if (confirmationId && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
+    kanbanTaskSheet.open({ drawer: mobile.matches });
+    setKanbanTaskLocation(task.id);
+    kanbanTaskView.focusConfirmation(confirmationId);
+    return;
+  }
   const heading = byId('kanban-task-heading');
   heading.textContent = task.title;
-  const { panel, open } = kanbanTaskDetails(task.id, {
+  const details = kanbanTaskDetails(task.id, {
     t,
     readTask: (id) => api('/api/kanban/' + id),
     updateConfirmation: canWrite() ? async (id, fields) => {
@@ -2665,11 +2755,9 @@ function showKanbanTask(task, trigger) {
       refresh(true);
       return item;
     } : null,
-    openRequester({ thread }) {
+    openRequester(requester, item) {
       const machine = onlineLocalMachine();
-      const agent = confirmationRequester(machine, thread);
-      if (!agent) { toast(t('confirmationAgentUnavailable')); return; }
-      openKanbanAgent(machine, agent);
+      openConfirmationContext(machine, requester, item, { task: { id: task.id, title: heading.textContent } });
     },
     openAssignee: openKanbanAssignee,
     setTitle: (title) => { heading.textContent = title; },
@@ -2684,13 +2772,14 @@ function showKanbanTask(task, trigger) {
       return body;
     },
   });
-  const body = byId('kanban-task-body');
-  body.replaceChildren(panel);
-  body.scrollTop = 0;
+  kanbanTaskView = { id: String(task.id), ...details };
+  taskBody.replaceChildren(details.panel);
+  taskBody.scrollTop = 0;
   trigger?.focus({ preventScroll: true });
   kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
   setKanbanTaskLocation(task.id);
-  open();
+  if (confirmationId) details.focusConfirmation(confirmationId);
+  details.open();
 }
 
 function onlineLocalMachine() {
@@ -3488,6 +3577,7 @@ function signedOut() {
   submitting = composingPrompt = nativeComposerLineBreak = false;
   settingsEditor = openChatActivity = null;
   confirmationBoards.clear();
+  kanbanTaskView = null;
   workspaceChanges.clear();
   machines = [];
   workspaceSearch.reset();
@@ -3634,7 +3724,7 @@ byId('chat-menu').addEventListener('click', (event) => {
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
-chatActivityTrigger.addEventListener('click', showChatActivity);
+chatActivityTrigger.addEventListener('click', () => showChatActivity());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => { if (!kanbanTaskDialog.open) setKanbanTaskLocation(null); });
@@ -3965,7 +4055,10 @@ window.addEventListener('popstate', (event) => {
   paintDetailBack();
   linkPanel.restore(route === 'agents' && Boolean(saved.linkPreview), sameChat);
   if (route === 'agents') restoreAgentTerminal(saved.agentTerminal);
-  if (kanbanTaskId(url)) openWorkbenchLink(url);
+  if (saved.confirmationReturn?.activity) showChatActivity(saved.confirmationReturn.id);
+  else if (saved.confirmationReturn?.task) showKanbanTask(saved.confirmationReturn.task, null, saved.confirmationReturn.id);
+  else if (kanbanTaskId(url)) openWorkbenchLink(url);
+  if (saved.confirmationContext) void jumpToConfirmationRequest(saved.confirmationContext);
 });
 mobile.addEventListener('change', () => {
   if (isWorkspace()) paintWorkspace();

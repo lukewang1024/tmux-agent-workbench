@@ -4,6 +4,9 @@ const turnBoundaries = new Set(['task_started', 'task_complete', 'turn_started',
 const toolName = /^[\w.:-]{1,150}$/;
 const maxInvocation = 12_000;
 const maxOutput = 24_000;
+const confirmationRequest = /\bconfirmations[\s'",]+request\b/;
+const keyPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const resultId = /\\*"id\\*"\s*:\s*\\*"([0-9a-f-]{36})\\*"/gi;
 
 function execKind(item) {
   if (typeof item?.name !== 'string') return null;
@@ -61,6 +64,19 @@ export function execResult(call, result) {
   return { ...status, output: output.slice(0, maxOutput), ...(output.length > maxOutput && { outputTruncated: true }) };
 }
 
+function receiptIds(output) {
+  const texts = Array.isArray(output) ? output.map((part) => part?.text) : [output];
+  const ids = new Set();
+  for (const text of texts) {
+    if (typeof text !== 'string' || !text.includes('"id')) continue;
+    for (const [, id] of text.matchAll(resultId)) {
+      if (keyPattern.test(id)) ids.add(id);
+      if (ids.size >= 16) return [...ids];
+    }
+  }
+  return [...ids];
+}
+
 // History pages are scanned from the latest bytes toward the earliest messages.
 export class HistoryTools {
   #calls = [];
@@ -93,7 +109,7 @@ export class HistoryTools {
     }
     if (row?.type !== 'response_item' || typeof item?.call_id !== 'string' || !item.call_id) return;
     if (outputTypes.has(item.type)) {
-      this.#outputs.set(item.call_id, { offset, time: Date.parse(row.timestamp) });
+      this.#outputs.set(item.call_id, { offset, time: Date.parse(row.timestamp), receipts: receiptIds(item.output) });
       return;
     }
     if (!callTypes.has(item.type) || typeof item.name !== 'string' || !toolName.test(item.name)) return;
@@ -101,10 +117,15 @@ export class HistoryTools {
     const elapsed = result?.time - Date.parse(row.timestamp);
     const state = result ? 'finished' : this.#currentTurn ? 'running' : 'unconfirmed';
     const kind = execKind(item);
+    const invocation = execInvocation(item, kind);
+    const fromRequest = kind && result && Number.isFinite(result.time)
+      && confirmationRequest.test(invocation.invocation || '');
     this.#outputs.delete(item.call_id);
     if (state === 'running') this.runningNames.push(item.name);
     this.#calls.push({ id: offset, name: item.name, state, ...(elapsed >= 0 && { elapsed }),
-      ...(kind && result && { resultOffset: result.offset }), ...execInvocation(item, kind) });
+      ...(kind && result && { resultOffset: result.offset }), ...invocation,
+      ...(fromRequest && { confirmationRequestAt: result.time,
+        ...(result.receipts.length > 0 && { confirmationRequests: result.receipts }) }) });
   }
 
   finish() { this.#attach(this.#following); }

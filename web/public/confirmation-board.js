@@ -15,6 +15,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
   let busy = false;
   let reading = false;
   let pageCount = 1;
+  let focusId;
   panel.append(alert, list);
 
   function report(error) {
@@ -28,6 +29,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     const skipped = item.skippedAt != null;
     const waiting = response?.awaitingDelivery?.length > 0;
     const entry = make('details', 'confirmation-item');
+    entry.dataset.confirmationId = item.id;
     entry.dataset.state = skipped ? 'skipped' : response ? 'answered' : 'pending';
     entry.open = expanded.has(item.id);
     entry.addEventListener('toggle', () => {
@@ -44,7 +46,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       t(skipped ? 'confirmationSkipped' : response ? 'confirmationAnswered' : 'confirmationPending')));
     const body = make('div', 'confirmation-body');
     body.append(make('p', 'confirmation-message', item.message));
-    const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester));
+    const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester, item));
     agent.prepend(glyph('next'));
     body.append(agent);
     if (response) {
@@ -103,6 +105,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       view.push(more);
     }
     list.replaceChildren(...view);
+    reveal();
   }
 
   async function load(before) {
@@ -184,6 +187,20 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     }
   }
 
+  function reveal() {
+    if (!focusId || !panel.isConnected) return;
+    const entry = [...list.children].find((row) => row.dataset.confirmationId === focusId);
+    if (!entry) return;
+    expanded.add(focusId);
+    entry.open = true;
+    entry.querySelector('summary').focus();
+    focusId = null;
+  }
+
   paint();
-  return { panel, refresh: () => { if (read && panel.isConnected && !busy && !reading) load(); } };
+  return {
+    panel,
+    focus(id) { focusId = id; reveal(); },
+    refresh() { if (read && panel.isConnected && !busy && !reading) load(); },
+  };
 }

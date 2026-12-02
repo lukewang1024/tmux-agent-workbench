@@ -664,6 +664,35 @@ test('Codex history groups tool metadata by message and counts unfinished calls 
   assert.equal(page.messages.flatMap(({ tools = [] }) => tools).some(({ state }) => state === 'running'), false);
 });
 
+test('Codex history marks the message that requested a confirmation using its tool receipt', async (t) => {
+  const directory = await scratch(t);
+  const thread = 'a3f18f9d-b84f-4362-b2d1-e0c06bfa2d0d';
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const time = '2026-01-01T00:00:01Z';
+  const repeatTime = '2026-01-01T00:05:00Z';
+  const receipt = { id, title: 'Ask before merging', message: 'Proceed?', participants: [{ thread }], createdAt: Date.parse(time) };
+  const session = join(directory, 'sessions');
+  await mkdir(session);
+  const item = (payload, timestamp = time) => ({ type: 'response_item', payload, timestamp });
+  const message = (role, text) => item({ type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] });
+  const call = (call_id, input) => item({ type: 'custom_tool_call', call_id, input, name: 'exec' });
+  const output = (call_id, timestamp) => item({ type: 'custom_tool_call_output', call_id,
+    output: [{ type: 'input_text', text: 'Script completed\nOutput:\n' +
+      JSON.stringify({ chunk_id: 'fixture', wall_time_seconds: 0, exit_code: 0, output: JSON.stringify(receipt) }) }] }, timestamp);
+  await writeFile(join(session, 'rollout-fixture-' + thread + '.jsonl'), [
+    { type: 'session_meta', payload: { id: thread } }, message('user', 'Think about merging'), message('assistant', 'Need a decision'),
+    call('created', "await tools.exec_command({ cmd: 'tmux-agent-workbench direction confirmations request …' })"), output('created'),
+    message('assistant', 'Reading it later'), call('listed', 'tmux-agent-workbench direction confirmations list'), output('listed'),
+    message('assistant', 'Repeated after a long time'), call('repeated', 'tmux-agent-workbench direction confirmations request …'),
+    output('repeated', repeatTime),
+  ].map((entry) => JSON.stringify(entry) + '\n').join(''));
+  const page = await new History(directory).page(thread);
+  assert.deepEqual(page.messages[1].tools[0].confirmationRequests, [id]);
+  assert.equal(page.messages[1].tools[0].confirmationRequestAt, Date.parse(time));
+  assert.equal(page.messages[2].tools[0].confirmationRequests, undefined);
+  assert.equal(page.messages[3].tools[0].confirmationRequestAt, Date.parse(repeatTime));
+});
+
 test('Codex history returns durable root interruptions at their rollout positions', async (t) => {
   const directory = await scratch(t);
   const [id, oldTurn, currentTurn, childTurn] = [5, 6, 7, 8].map((n) =>
