@@ -20,7 +20,7 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
-import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref, taskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
@@ -532,7 +532,7 @@ function writeHistoryView(method, view) {
   historyViews.set(reference, view);
   if (view.route === 'kanban') {
     url.pathname = previousPath?.task && !view.taskSelection && method === 'replaceState'
-      ? kanbanTaskHref(previousPath.task) : taskPath(view.taskSelection);
+      ? kanbanTaskHref(previousPath.task) : taskHref(view.taskSelection);
   } else if (view.route === 'agents' || view.route === 'sessions') {
     url.searchParams.delete('board');
     const details = view.selected || view.scope !== 'all' || view.agentTerminal || view.sessions?.length || view.pinnedSessions?.length;
@@ -2596,7 +2596,9 @@ function showConfirmationRequest(context, message) {
 function openConfirmationContext(machine, requester, item, origin) {
   const agent = confirmationRequester(machine, requester.thread);
   if (!agent?.thread || !supportsChat(agent)) { toast(t('confirmationAgentUnavailable')); return; }
+  const returnUrl = route === 'kanban' ? location.href : null;
   closeSheet();
+  if (returnUrl) history.replaceState(history.state, '', returnUrl);
   const current = currentHistoryView();
   writeHistoryView('replaceState', { ...current, ...historyView(Boolean(current?.up)),
     confirmationReturn: { ...origin, id: item.id } });
@@ -2829,8 +2831,6 @@ function paintWorkbenchMessage(element, notice, row, pick) {
     : workbenchMessageHeading(notice, row, pick));
 }
 
-function taskPath(id) { return id ? '/tasks/' + id : '/tasks'; }
-
 function setBoardLocation(open) {
   const url = new URL(location.href);
   if (open) url.searchParams.set('board', '1');
@@ -2842,7 +2842,7 @@ function setKanbanTaskLocation(id) {
   const url = new URL(location.href);
   if (route === 'kanban' && parseWorkspacePath(url.pathname)?.task) {
     if (id) url.pathname = kanbanTaskHref(id);
-    else url.pathname = taskPath(taskSelection);
+    else url.pathname = taskHref(taskSelection);
   } else if (id != null) url.searchParams.set('task', id);
   else url.searchParams.delete('task');
   if (url.href !== location.href) history.replaceState(history.state, '', url);
@@ -2851,6 +2851,7 @@ function setKanbanTaskLocation(id) {
 function taskDetail(task, heading, split = false) {
   return kanbanTaskDetails(task.id, {
     t,
+    href: split ? taskHref : kanbanTaskHref,
     readTask: (id) => api('/api/kanban/' + id),
     updateConfirmation: canWrite() ? async (id, fields) => {
       const item = await api('/api/kanban/' + task.id + '/confirmations', 'POST', { id, ...fields });

@@ -1,5 +1,5 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, onError }) {
@@ -23,7 +23,7 @@ export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, o
     const row = make('div', 'task-row');
     row.dataset.task = task.id;
     const open = make('a', 'task-row-open');
-    open.href = '/tasks/' + task.id;
+    open.href = taskHref(task.id);
     open.setAttribute('aria-current', String(String(task.id) === selected));
     const dot = make('span', 'state-dot');
     dot.setAttribute('aria-hidden', 'true');

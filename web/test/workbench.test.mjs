@@ -1972,7 +1972,8 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
       assert.ok(version);
       assert.ok(html.includes('src="/appearance.js?v=' + version + '"'));
       assert.ok(html.includes('id="connection-overlay"'));
-      assert.ok(html.includes('id="kanban-page"'));
+      assert.ok(html.includes('id="tasks-workspace"'));
+      assert.ok(html.includes('id="kanban-board-dialog"'));
       assert.ok(html.includes('href="/style.css?v=' + version + '"'));
       const resetHref = '/reset.css?v=' + version;
       assert.ok(html.indexOf(resetHref) > 0 && html.indexOf(resetHref) < html.indexOf('/style.css?v=' + version));

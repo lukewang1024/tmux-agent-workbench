@@ -2,6 +2,8 @@ import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+export function taskHref(id) { return id ? '/tasks/' + id : '/tasks'; }
+
 export function kanbanTaskHref(id) {
   return '/kanban/' + id;
 }
@@ -78,7 +80,7 @@ function taskTime(timestamp, formatTime) {
 }
 
 export function kanbanTaskDetails(id, {
-  t, readTask, updateConfirmation, openRequester, openAssignee, renderText, formatTime, setTitle,
+  t, readTask, updateConfirmation, openRequester, openAssignee, renderText, formatTime, setTitle, href = kanbanTaskHref,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
@@ -103,7 +105,7 @@ export function kanbanTaskDetails(id, {
     state.dataset.state = task.state;
     const header = make('div', 'kanban-task-meta');
     const permalink = make('a', 'kanban-task-id', '#' + task.id);
-    permalink.href = kanbanTaskHref(task.id);
+    permalink.href = href(task.id);
     permalink.setAttribute('aria-label', t('kanbanOpenTask', { id: task.id }));
     header.append(permalink, state);
     const grid = make('div', 'kanban-task-layout');
