@@ -1,5 +1,5 @@
 import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, executorCountLabel } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
-import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 
 function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
@@ -16,7 +16,7 @@ function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
   return [label, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
 }
 
-function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
+function disclosure(item, { t, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
   const session = item.sessionRecord;
   if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
 
@@ -32,12 +32,11 @@ function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSe
   control.setAttribute('aria-label', label);
   control.setAttribute('aria-expanded', String(expanded));
   control.dataset.listItemFocus = focusId;
-  if (focusKey === focusId) restoreFocusOnFrame(control);
   return control;
 }
 
 export function agentListItem(item, options) {
-  const { t, key, current, focusKey, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu } = options;
+  const { t, key, current, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu } = options;
   const role = agentRole(item);
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
@@ -59,15 +58,15 @@ export function agentListItem(item, options) {
     ].filter(Boolean).join(' '),
     openClass: 'agent-row',
     title, subtitle: meta, detail: item.exited && t('agentExited'), icon, open, current,
-    state: { label: state, color }, focusId, focusKey,
+    state: { label: state, color }, focusId,
     expanded: item.sessionRecord && toggle ? options.sessionExpanded : undefined,
     disclosure: toggle && {
       control: toggle,
       position: item.sessionRecord || item.team?.direction ? 'title' : 'after-title',
     },
     grip: options.reorderable && {
-      label: t('reorderPinnedAgent', { agent: title }),
-      description: t('reorderPinnedAgentKeys'),
+      label: item.sessionRecord ? t('reorderPinnedSession', { session: title }) : t('reorderPinnedAgent', { agent: title }),
+      description: t(item.sessionRecord ? 'reorderPinnedSessionKeys' : 'reorderPinnedAgentKeys'),
     },
     menu: canPin || hasAgent ? mountMenu : null,
   });

@@ -12,7 +12,7 @@ import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
-import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
@@ -24,7 +24,7 @@ import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBE
 import { canCreateDirection, canCreateExecutor, canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
   taskAssigneeNode, taskHref, taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
-import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
+import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
 import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKBENCH_CACHE_VERSION';
@@ -841,17 +841,19 @@ function workspaceRecords(machine, targetRoute) {
 }
 
 function records(machine) {
+  const edit = pendingPinOrder.get(route + '/' + machine.id);
   if (route === 'sessions') {
     const sessions = new Map((machine.sessions || []).map((item) => [item.id, withMachine({ ...item, sessionRecord: true }, machine)]));
     const ids = machine.sidebar?.sessionRows || [...sessions.keys()];
+    const pinned = (machine.sidebar?.pinnedSessions || []).map((id) => sessions.get(id)).filter(Boolean)
+      .map((item) => ({ ...item, pinOrderKey: sessionPinKey(item) }));
     return {
       rows: ids.map((id) => sessions.get(id)).filter(Boolean),
-      pinned: (machine.sidebar?.pinnedSessions || []).map((id) => sessions.get(id)).filter(Boolean),
+      pinned: edit ? placePin(pinned, edit) : pinned,
     };
   }
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
   const ordered = machine.pinnedAgents || [];
-  const edit = pendingPinOrder.get(machine.id);
   const pinned = (edit ? placePin(ordered, edit) : ordered).map((item) => withMachine(item, machine));
   const pinsById = new Map(pinned.map((item) => [item.id, item]));
   const pinnedMembers = new Map();
@@ -1255,27 +1257,33 @@ agentGroups.addEventListener('drop', (event) => {
 });
 
 const pinOrder = mountPinOrder(agentGroups, {
-  onCancel: () => paintCollection(),
+  onCancel() { if (isAgentWorkspace()) paintCollection(); },
   async onMove(row, neighbor, before) {
     const node = row.dataset.pinNode;
-    if (pendingPinOrder.has(node)) return;
+    const key = row.closest('.pinned-records').dataset.pinnedFor;
+    if (key !== route + '/' + node) {
+      if (isAgentWorkspace()) paintCollection();
+      return;
+    }
+    if (pendingPinOrder.has(key)) return;
+    const scope = route === 'sessions' ? 'session' : 'agent';
     const edit = { node, source: row.dataset.pinKey, target: neighbor.dataset.pinKey, before };
-    pendingPinOrder.set(node, edit);
+    pendingPinOrder.set(key, edit);
     paintCollection();
     try {
-      await api('/api/pinned-agent-order', 'POST', edit);
+      await api('/api/pinned-' + scope + '-order', 'POST', edit);
       await refresh(true);
     } catch (error) {
       toast(error.message);
       refresh();
     } finally {
-      pendingPinOrder.delete(node);
-      if (route === 'agents') paintCollection();
+      if (pendingPinOrder.get(key) === edit) pendingPinOrder.delete(key);
+      if (isAgentWorkspace()) paintCollection();
     }
   },
 });
 
-function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pinnedMember = false, reorderable = false } = {}) {
+function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember = false, reorderable = false } = {}) {
   const key = recordKey(item);
   const teamKey = machine.id + '/' + item.id;
   const sessions = pinnedSection ? expandedPinnedSessions : expandedSessions;
@@ -1287,7 +1295,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pin
     rememberWorkspaceView();
   };
   const row = agentListItem(item, {
-    t, key, focusKey, pinnedSection, pinnedMember, reorderable,
+    t, key, pinnedSection, pinnedMember, reorderable,
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
@@ -1341,8 +1349,8 @@ function appendDirectionRows(container) {
 
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
-  // The browser cancels an HTML drag if a catalog refresh removes its source element.
-  if ((agentDrag || pinOrder.active) && route === 'agents') return;
+  // Preserve the source element during a drag, even when the catalog refreshes.
+  if (pinOrder.active || (agentDrag && route === 'agents')) return;
   const groups = agentGroups;
   const focusKey = document.activeElement?.dataset.listItemFocus;
   const pinnedScroll = new Map();
@@ -1371,17 +1379,21 @@ function paintCollection() {
     const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
     if (rack) {
-      const canReorder = canWrite() && route === 'agents' && machine.state === 'online'
+      const canReorder = canWrite() && machine.state === 'online'
         && pinned.filter((item) => item.pinOrderKey).length > 1;
       rack.dataset.pinnedFor = route + '/' + machine.id;
       rack.append(make('h4', 'subheading', t('pinned')));
       for (const item of pinned) {
         const reorderable = canReorder && Boolean(item.pinOrderKey);
         const entries = item.team?.direction ? appendDirectionRows(rack) : rack;
-        entries.append(recordRow(item, machine, true, focusKey, { pinnedSection: true, reorderable }));
-        if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) rack.append(renderSessionTree(item, focusKey));
+        entries.append(recordRow(item, machine, true, { pinnedSection: true, reorderable }));
+        if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) {
+          const tree = renderSessionTree(item);
+          if (reorderable) tree.dataset.pinMember = item.pinOrderKey;
+          entries.append(tree);
+        }
         for (const member of pinnedMembers?.get(item.id) || []) {
-          const memberRow = recordRow(member, machine, false, focusKey, { pinnedMember: true });
+          const memberRow = recordRow(member, machine, false, { pinnedMember: true });
           if (reorderable) memberRow.dataset.pinMember = item.pinOrderKey;
           entries.append(memberRow);
         }
@@ -1407,14 +1419,17 @@ function paintCollection() {
         continue;
       }
       if (!item.worker) directionRows = item.team?.direction ? appendDirectionRows(group) : undefined;
-      (directionRows || group).append(recordRow(item, machine, pinnedSessions.has(item.id), focusKey));
-      if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item, focusKey));
+      (directionRows || group).append(recordRow(item, machine, pinnedSessions.has(item.id)));
+      if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }
     groups.append(group);
     if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
   groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
   if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
+  if (focusKey && document.activeElement === document.body) {
+    groups.querySelector('[data-list-item-focus="' + CSS.escape(focusKey) + '"]')?.focus({ preventScroll: true });
+  }
 }
 
 function openRecord(item, { target = route, node = scope, confirmationContext } = {}) {
@@ -1670,7 +1685,7 @@ function paintDetail() {
   }
 }
 
-function renderSessionTree(session, focusKey) {
+function renderSessionTree(session) {
   const tree = make('div', 'pane-tree');
   const windows = session.windows || [];
   const key = recordKey(session);
@@ -1683,7 +1698,7 @@ function renderSessionTree(session, focusKey) {
       className: 'session-window',
       title: window.index + ': ' + directionWindowTitle(t, window.title, window.panes),
       icon: agentTag(null, 'next'),
-      focusId, focusKey, expanded,
+      focusId, expanded,
       open() {
         expandedSessionWindows.set(focusId, !expanded);
         paintCollection();
@@ -1715,7 +1730,6 @@ function renderSessionTree(session, focusKey) {
         icon: agentTag(null, 'terminal'),
         current: opened && activeKey === key && selectedPane.get(key) === pane.key,
         focusId: key + '/pane/' + pane.key,
-        focusKey,
         open,
         menu: (row, actions) => itemMenu(row, (anchor, trigger) => {
           const terminal = choice(t('openTerminal'), '', open);

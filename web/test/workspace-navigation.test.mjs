@@ -15,7 +15,7 @@ try { playwright = require('playwright'); } catch (error) {
   if (error.code !== 'MODULE_NOT_FOUND') throw error;
 }
 
-async function fixture(t) {
+async function fixture(t, request = () => ({})) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-workspace-navigation-'));
   let gateway;
   let browser;
@@ -35,7 +35,7 @@ async function fixture(t) {
     });
   });
   const origin = 'http://localhost:' + port;
-  const local = { cleanup() {}, close() {}, request() { return {}; } };
+  const local = { cleanup() {}, close() {}, request };
   const previousLocale = process.env.LOCALE;
   process.env.LOCALE = 'en-US';
   try {
@@ -580,6 +580,74 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     assert.equal(await mobile.locator('#list').isVisible(), false);
     await mobile.close();
   });
+
+test('pinned Sessions share pointer and keyboard sorting while expanded descendants stay with their session', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const sessions = ['Alpha', 'Bravo', 'Unpinned'].map((title, index) => {
+    const pane = { key: '1.2.' + index + '.4', pane: '%' + index, window: '@' + index, session: '$' + index, index: 0 };
+    return { id: pane.session, title, state: 'idle', agentCount: 0, pane,
+      windows: [{ id: pane.window, index: 0, title: title + ' window', panes: [pane] }] };
+  });
+  const ids = sessions.map(({ id }) => id);
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
+    snapshotAvailable: true, sessions, sidebar: { sort: 'grouped', sessionRows: ids, pinnedSessions: ids.slice(0, 2) },
+  } : {});
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/sessions');
+      const pinned = page.locator('.pinned-records');
+      const alpha = pinned.getByRole('button', { name: 'Reorder Alpha', exact: true });
+      await alpha.waitFor();
+      const titles = () => pinned.locator('.session-record .record-copy b').allTextContents();
+      assert.deepEqual(await titles(), ['Alpha', 'Bravo']);
+      assert.equal(await page.locator('.group > .session-record .pin-grip').count(), 0);
+      const rejected = await page.evaluate(() => fetch('/api/pinned-session-order', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node: 'local', source: 'session/1.2/$2', target: 'session/1.2/$0', before: true }),
+      }).then((res) => res.status));
+      assert.equal(rejected, 409);
+      await pinned.locator('.session-record .record-open').filter({ hasText: 'Bravo' }).click();
+      const tree = pinned.locator('.pane-tree');
+      const grip = await alpha.boundingBox();
+      const target = await tree.boundingBox();
+      const start = [Math.round(grip.x + grip.width / 2), Math.round(grip.y + grip.height / 2)];
+      const end = [Math.round(target.x + target.width / 2), Math.round(target.y + target.height / 2)];
+      let release;
+      if (mobile) {
+        const cdp = await page.context().newCDPSession(page);
+        const touch = (type, point) => cdp.send('Input.dispatchTouchEvent', {
+          type, touchPoints: point ? [{ x: point[0], y: point[1] }] : [],
+        });
+        await touch('touchStart', start);
+        await touch('touchMove', end);
+        release = () => touch('touchEnd');
+      } else {
+        await page.mouse.move(...start);
+        await page.mouse.down();
+        await page.mouse.move(...end, { steps: 5 });
+        release = () => page.mouse.up();
+      }
+      assert.equal(await tree.getAttribute('data-pin-drop'), 'after');
+      const saved = () => page.waitForResponse((res) => res.url().endsWith('/api/pinned-session-order') && res.ok());
+      await Promise.all([saved(), release()]);
+      assert.deepEqual(await titles(), ['Bravo', 'Alpha']);
+      assert.equal(await tree.evaluate((element) => element.previousElementSibling.querySelector('b').textContent), 'Bravo');
+      await page.reload();
+      await alpha.waitFor();
+      assert.deepEqual(await titles(), ['Bravo', 'Alpha']);
+      await alpha.focus();
+      await Promise.all([saved(), page.keyboard.press('ArrowUp')]);
+      assert.deepEqual(await titles(), ['Alpha', 'Bravo']);
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Reorder Alpha');
+    } finally {
+      await page.close();
+    }
+  }
+});
 
 for (const mobile of [false, true]) {
   test('task confirmations handle replies, retries, and viewer access on ' + (mobile ? 'mobile' : 'desktop'),

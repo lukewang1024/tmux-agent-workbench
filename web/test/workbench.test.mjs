@@ -1649,7 +1649,7 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
   assert.equal((await move('pane/1.2.3.3', initial[2].pinOrderKey)).status, 409);
   assert.equal((await move(initial[3].pinOrderKey, 'pane/1.2.3.3')).status, 409);
   assert.equal((await move(initial[3].pinOrderKey, initial[2].pinOrderKey)).status, 200);
-  assert.deepEqual(new Store(directory).pinnedAgentOrders(), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
+  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
   pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
   assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
 });
@@ -1665,7 +1665,7 @@ test('the gateway migrates legacy pin keys once and uses the native order on ref
   const bravo = { id: 'Bravo', pane: { key: '1.2.3.5' }, pinOrderKey: 'pane/1.2.3.5' };
   const inbox = { id: 'Inbox', session: 'Inbox', expert: true, pane: { key: '1.2.3.6' } };
   const legacy = [bravo.pinOrderKey, 'thread/' + alpha.thread];
-  store.writePinnedAgentOrder('local', legacy);
+  store.writePinnedOrder('agent', 'local', legacy);
   let native;
   let migrations = 0;
   const local = { cleanup() {}, close() {}, request(method, args) {
@@ -1698,7 +1698,7 @@ test('the gateway migrates legacy pin keys once and uses the native order on ref
   assert.equal(response.status, 200);
   assert.deepEqual(await order(), ['Inbox', 'Alpha', 'Bravo']);
   assert.equal(migrations, 1);
-  assert.deepEqual(store.pinnedAgentOrders(), { local: legacy });
+  assert.deepEqual(store.pinnedOrders('agent'), { local: legacy });
 });
 
 test('Kanban notifications become task cards while quotations stay as user text', () => {

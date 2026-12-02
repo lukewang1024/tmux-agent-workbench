@@ -1,3 +1,8 @@
+export function sessionPinKey({ id, pane }) {
+  const server = pane?.key?.match(/^(\d+\.\d+)\.\d+\.\d+$/)?.[1];
+  if (server && /^\$\d+$/.test(id)) return 'session/' + server + '/' + id;
+}
+
 export function placePin(pins, { source, target, before }, key = (pin) => pin.pinOrderKey) {
   if (source === target) return pins;
   const from = pins.findIndex((pin) => key(pin) === source);

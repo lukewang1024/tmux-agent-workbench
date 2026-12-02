@@ -15,7 +15,7 @@ import { loadLocale, renderDocument } from './i18n.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
 import { githubMarkdownURL } from './public/link-policy.js';
-import { placePin } from './public/pin-order.js';
+import { placePin, sessionPinKey } from './public/pin-order.js';
 import { workspacePathPattern } from './public/workspace-route.js';
 import { readReaderSource } from './reader-source.mjs';
 import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
@@ -83,6 +83,17 @@ function legacyPinKey(pin) {
   return pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key;
 }
 
+function orderPins(pins, savedOrder) {
+  const order = Array.isArray(savedOrder) ? savedOrder : [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  return pins.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
+}
+
+function orderedSessionPins(catalog, savedOrder) {
+  const keys = new Map((catalog.sessions || []).map((session) => [session.id, sessionPinKey(session)]));
+  return orderPins((catalog.sidebar?.pinnedSessions || []).map((id) => ({ id, pinOrderKey: keys.get(id) })), savedOrder);
+}
+
 function orderedAgentPins(pins, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
@@ -96,10 +107,7 @@ function orderedAgentPins(pins, savedOrder, shared = false) {
     const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
     other.push({ ...pin, pinOrderKey: key });
   }
-  const order = Array.isArray(savedOrder) ? savedOrder : [];
-  const rank = new Map(order.map((key, index) => [key, index]));
-  other.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
-  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...other];
+  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...orderPins(other, savedOrder)];
 }
 
 function security(res) {
@@ -434,7 +442,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function workspace(hidden, grant) {
-    const pinOrders = store.pinnedAgentOrders();
+    const agentPinOrders = store.pinnedOrders('agent');
+    const sessionPinOrders = store.pinnedOrders('session');
     const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
     for (const id of store.pendingNodes()) {
       if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending' });
@@ -451,9 +460,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
         const machine = node(info.id);
         const catalog = await machine.request('catalog', { hidden });
         const display = withAssistantTitles(catalog, locale.messages.personalAssistant);
-        if (display.pinnedAgents) return { ...info, ...display,
-          pinnedAgents: await catalogPins(machine, display, pinOrders[info.id]) };
-        return { ...info, ...display };
+        return { ...info, ...display,
+          ...(display.pinnedAgents && { pinnedAgents: await catalogPins(machine, display, agentPinOrders[info.id]) }),
+          ...(display.sidebar && { sidebar: { ...display.sidebar,
+            pinnedSessions: orderedSessionPins(display, sessionPinOrders[info.id]).map(({ id }) => id) } }),
+        };
       } catch {
         return { ...info, snapshotAvailable: false };
       }
@@ -659,22 +670,25 @@ export async function startServer({ local, localName, store, listen, origin, cer
       access(session);
       return json(res, result);
     }
-    if (path === '/api/pinned-agent-order' && method === 'POST') {
+    const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];
+    if (pinScope && method === 'POST') {
+      const scopeName = pinScope === 'session' ? 'Session' : 'Agent';
       const { node: id, source, target, before } = await body(req);
       if (typeof id !== 'string' || typeof source !== 'string' || typeof target !== 'string'
-          || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned Agent order.');
+          || source === target || typeof before !== 'boolean') throw new Failure(400, `Invalid pinned ${scopeName} order.`);
       if (entry) entry.node = id;
       const machine = node(grantNode(session, id, true));
       const catalog = await machine.request('catalog', { hidden: [], fresh: true });
       grantNode(session, id, true);
-      const current = await catalogPins(machine, catalog, store.pinnedAgentOrders()[id]);
+      const savedOrder = store.pinnedOrders(pinScope)[id];
+      const current = pinScope === 'session' ? orderedSessionPins(catalog, savedOrder) : await catalogPins(machine, catalog, savedOrder);
       const ordered = placePin(current, { source, target, before });
-      if (ordered === current) throw new Failure(409, 'Pinned Agents changed. Refresh and try again.');
-      if (typeof catalog.sharedPinOrder === 'boolean') {
+      if (ordered === current) throw new Failure(409, `Pinned ${scopeName}s changed. Refresh and try again.`);
+      if (pinScope === 'agent' && typeof catalog.sharedPinOrder === 'boolean') {
         const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
         await machine.request('move-pinned-agent', { active, source, target, before });
       } else {
-        store.writePinnedAgentOrder(id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+        store.writePinnedOrder(pinScope, id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
       }
       return json(res, {});
     }

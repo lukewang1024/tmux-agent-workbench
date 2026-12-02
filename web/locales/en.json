@@ -79,6 +79,8 @@
     "kanbanAssigneeUnavailable": "This Agent is no longer available.",
     "reorderPinnedAgent": "Reorder {agent}",
     "reorderPinnedAgentKeys": "Use the up and down arrow keys to move this pinned Agent.",
+    "reorderPinnedSession": "Reorder {session}",
+    "reorderPinnedSessionKeys": "Use the up and down arrow keys to move this pinned session.",
     "reorderPinnedTask": "Reorder {task}",
     "reorderPinnedTaskKeys": "Use the up and down arrow keys to move this pinned task.",
     "confirmationCount": "{count} to confirm",

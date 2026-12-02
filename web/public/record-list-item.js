@@ -1,8 +1,8 @@
-import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
-  state, grip, menu, disclosure, expanded, focusId, focusKey,
+  state, grip, menu, disclosure, expanded, focusId,
 }) {
   const row = make('div', 'record-row ' + className);
   const primary = href ? make('a', 'record-open ' + openClass) : button('', 'record-open ' + openClass, open);
@@ -16,10 +16,7 @@ export function recordListItem({
   }
   if (current) primary.setAttribute('aria-current', 'true');
   if (typeof expanded === 'boolean') primary.setAttribute('aria-expanded', String(expanded));
-  if (focusId) {
-    primary.dataset.listItemFocus = focusId;
-    if (focusId === focusKey) restoreFocusOnFrame(primary);
-  }
+  if (focusId) primary.dataset.listItemFocus = focusId;
   primary.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
   const copy = make('span', 'record-copy');
   copy.append(make('b', '', title));
@@ -41,10 +38,7 @@ export function recordListItem({
       handle.setAttribute('aria-description', grip.description);
       handle.append(glyph('grip'));
       actions.append(handle);
-      if (focusId) {
-        handle.dataset.listItemFocus = focusId + '/grip';
-        if (handle.dataset.listItemFocus === focusKey) restoreFocusOnFrame(handle);
-      }
+      if (focusId) handle.dataset.listItemFocus = focusId + '/grip';
     }
     if (state) {
       row.style.setProperty('--state-color', state.color);
@@ -58,8 +52,7 @@ export function recordListItem({
       }
     }
     row.append(actions);
-    const trigger = menu?.(row, actions);
-    if (focusKey && trigger?.dataset.listItemFocus === focusKey) restoreFocusOnFrame(trigger);
+    menu?.(row, actions);
   }
   row.addEventListener('click', (event) => {
     if (!event.target.closest('button, a')) primary.click();

@@ -79,6 +79,8 @@
     "kanbanAssigneeUnavailable": "此智能体会话当前不可用。",
     "reorderPinnedAgent": "调整 {agent} 的置顶顺序",
     "reorderPinnedAgentKeys": "使用上下方向键移动此置顶智能体。",
+    "reorderPinnedSession": "调整 {session} 的置顶顺序",
+    "reorderPinnedSessionKeys": "使用上下方向键移动此置顶会话。",
     "reorderPinnedTask": "调整 {task} 的置顶顺序",
     "reorderPinnedTaskKeys": "使用上下方向键移动此置顶任务。",
     "confirmationCount": "{count} 项待确认",
