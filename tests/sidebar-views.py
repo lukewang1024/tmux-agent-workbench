@@ -82,8 +82,12 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         assert controls.startswith(f'{sort_icon}{board_icon}'), header
         drain(.1)
         click(column_of(header, board_icon), 1)
-        expect_output('Kanban', *labels)
-        tmux('display-popup', '-C', '-c', client_name)
+        expect_output('Kanban', 'WB_BACKDROP', *labels)
+        tmux('bind-key', '-n', 'MouseDown1Pane', 'set-option', '-g', '@kanban-click-leaked', 'yes')
+        click(160, 24)
+        expect_output('WB_BACKDROP')
+        assert tmux('show-option', '-gqv', '@kanban-click-leaked') == ''
+        tmux('unbind-key', '-n', 'MouseDown1Pane')
         drain(.5)
 
     def exercise_agent_sort():
@@ -139,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         tmux('new-session', '-d', '-s', 'b-shell', '-n', 'other task',
              '-x', '160', '-y', '24', 'exec sleep 120')
         tmux('new-session', '-d', '-s', 'z-source', '-n', 'source',
-             '-x', '160', '-y', '24', 'exec sleep 120')
+             '-x', '160', '-y', '24', r"printf '\033[23;11HWB_BACKDROP'; exec sleep 120")
         a_window = tmux('display-message', '-p', '-t', 'a-target', '#{window_id}')
         b_pane = tmux('display-message', '-p', '-t', 'b-shell', '#{pane_id}')
         b_id = tmux('display-message', '-p', '-t', 'b-shell', '#{session_id}')
@@ -423,7 +427,13 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
                  'CLI sort refreshes the visible Sidebar with the existing filter')
             tmux('send-keys', '-t', sidebar, '4')
             wait(lambda: task_order() == priority, 'restored filter preserves the shared priority sort')
-            print(f'PASS {sidebar_columns}-column Tasks ordering, sort menu, pins and Web CLI sync', flush=True)
+            assert web('web-task-pin-move', '9', '8', 'true') == {}
+            custom = [9, 8, *priority[2:]]
+            wait(lambda: task_order() == custom, 'manual pin order appears in the native Sidebar')
+            assert [task['id'] for task in web('web-tasks')['tasks']] == custom
+            assert web('web-task-sort', 'number-asc') == {'sort': 'number-asc'}
+            wait(lambda: task_order() == [9, 8, *ascending[2:]], 'sort leaves manual pin order intact')
+            print(f'PASS {sidebar_columns}-column Tasks ordering, sort menu and shared manual pin order', flush=True)
     finally:
         os.close(master)
         os.close(slave)

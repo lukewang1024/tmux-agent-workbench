@@ -234,8 +234,10 @@ impl<B: Backend> Surface<B> {
             .or_else(|_| std::env::var("WORKBENCH_MENU_SURFACE"))
             .ok()
             .and_then(|value| {
-                if value == "sidebar" {
-                    return Some(Sizing::Sidebar);
+                match value.as_str() {
+                    "sidebar" => return Some(Sizing::Sidebar),
+                    "kanban" => return Some(Sizing::Kanban),
+                    _ => {}
                 }
                 let list = value.starts_with("list,");
                 let value = value.strip_prefix("list,").unwrap_or(&value);

@@ -1,5 +1,6 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 
 export const taskSortOptions = {
   'number-asc': { label: 'taskNumberAscending', icon: 'sort-asc' },
@@ -9,7 +10,7 @@ export const taskSortOptions = {
 
 const defaultSort = 'number-desc';
 
-export function mountTaskList(root, { t, read, writePin, openTask, onError, onFilterChange, onSortChange }) {
+export function mountTaskList(root, { t, read, writePin, movePin, openTask, onError, onFilterChange, onSortChange }) {
   const excluded = new Set();
   const pending = new Set();
   let rows;
@@ -17,8 +18,35 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
   let selected;
   let editable;
   let request;
+  let pendingOrder;
   let generation = 0;
-  function taskRow(task) {
+  const pinOrder = mountPinOrder(root, {
+    onCancel: render,
+    async onMove(row, neighbor, before) {
+      if (pendingOrder) {
+        render();
+        return;
+      }
+      const account = generation;
+      const edit = { source: row.dataset.pinKey, target: neighbor.dataset.pinKey, before };
+      pendingOrder = edit;
+      render();
+      try {
+        await movePin(edit);
+      } catch (error) {
+        if (account === generation) onError(error.message);
+      } finally {
+        if (account === generation) {
+          await refresh(true);
+          if (account === generation) {
+            pendingOrder = null;
+            render();
+          }
+        }
+      }
+    },
+  });
+  function taskRow(task, reorderable = false) {
     const row = make('div', 'record-row task-row');
     row.dataset.task = task.id;
     const open = make('a', 'task-row-open');
@@ -39,6 +67,15 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
     const primary = make('div', 'record-title-group');
     primary.append(open);
     const actions = make('div', 'record-actions');
+    if (reorderable) {
+      row.dataset.pinKey = String(task.id);
+      const grip = make('button', 'row-action pin-grip');
+      grip.type = 'button';
+      grip.setAttribute('aria-label', t('reorderPinnedTask', { task: task.title }));
+      grip.setAttribute('aria-description', t('reorderPinnedTaskKeys'));
+      grip.append(glyph('grip'));
+      actions.append(grip);
+    }
     const status = make('span', 'record-state');
     status.setAttribute('aria-hidden', 'true');
     status.append(make('span', 'state-dot'));
@@ -85,23 +122,26 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
 
   function render() {
     onFilterChange();
-    if (!rows) return;
+    if (!rows || pinOrder.active) return;
     const focused = document.activeElement;
     const focusedRow = focused?.closest('.task-row');
     const visible = rows.filter(({ state }) => !excluded.has(state));
-    const pinned = visible.filter((task) => task.pinned);
+    const pins = visible.filter((task) => task.pinned);
+    const pinned = pendingOrder ? placePin(pins, pendingOrder, (task) => String(task.id)) : pins;
     const regular = visible.filter((task) => !task.pinned);
     const content = [];
     if (pinned.length) {
       const group = make('section', 'pinned-records task-pinned');
-      group.append(make('h2', 'subheading', t('pinned')), ...pinned.map(taskRow));
+      group.append(make('h2', 'subheading', t('pinned')),
+        ...pinned.map((task) => taskRow(task, editable && pinned.length > 1)));
       content.push(group);
     }
-    content.push(...regular.map(taskRow));
+    content.push(...regular.map((task) => taskRow(task)));
     if (!content.length) content.push(make('p', 'empty', t(rows.length ? 'taskFilteredEmpty' : 'kanbanEmpty')));
     root.replaceChildren(...content);
     if (focusedRow) {
-      const selector = focused.matches('.task-row-pin') ? '.task-row-pin' : '.task-row-open';
+      const selector = focused.matches('.pin-grip') ? '.pin-grip'
+        : focused.matches('.task-row-pin') ? '.task-row-pin' : '.task-row-open';
       root.querySelector('[data-task="' + CSS.escape(focusedRow.dataset.task) + '"] ' + selector)?.focus({ preventScroll: true });
     }
   }
@@ -148,6 +188,7 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
       generation++;
       rows = undefined;
       sort = defaultSort;
+      pendingOrder = null;
       pending.clear();
       excluded.clear();
       root.replaceChildren();

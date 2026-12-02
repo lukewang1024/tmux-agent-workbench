@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::ffi::OsString;
 use std::io::stdout;
 
 use crossterm::event::{
@@ -17,83 +16,31 @@ use crate::{
     confirmations::{Board, Confirmation},
     navigation_list::Screen,
     paths::Paths,
+    popup::{self, Sizing},
+    popup_surface::Surface,
     server::ServerIdentity,
     state_file,
-    tmux::Tmux,
     ui_language::text as tr,
 };
 
-// A Sidebar launch can select a card using the existing kanban-popup command.
-const POPUP_TASK_ID: &str = "WORKBENCH_KANBAN_TASK_ID";
-
-pub(crate) fn sidebar_popup_args(
-    server: &ServerIdentity,
-    pane: &str,
-    client: &str,
+pub fn open(
+    paths: &Paths,
+    target: Option<(&str, &str)>,
     task: Option<u64>,
-) -> Result<Vec<OsString>, Box<dyn Error>> {
-    let columns = Tmux::new(server.clone())
-        .client_format(client, "#{client_width}")?
-        .ok_or("Kanban client disappeared")?
-        .parse::<u16>()?;
-    let width = if columns >= 157 { "150" } else { "96%" };
-    let title = if task.is_some() {
-        tr("Task details", "任务详情")
-    } else {
-        "Kanban"
+    language: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    crate::ui_language::set_language(language);
+    let Some((pane, client)) = target else {
+        return render(paths, task);
     };
-    let mut args = Vec::from(server.tmux_args().map(|arg| arg.as_os_str().to_owned()));
-    args.extend(
-        [
-            "display-popup",
-            "-EE",
-            "-c",
-            client,
-            "-t",
-            pane,
-            "-w",
-            width,
-            "-h",
-            "94%",
-            "-T",
-            title,
-            "-e",
-            "WORKBENCH_POPUP=1",
-        ]
-        .map(OsString::from),
-    );
-    args.extend([
-        OsString::from("-e"),
-        OsString::from(format!(
-            "{POPUP_TASK_ID}={}",
-            task.map(|id| id.to_string()).unwrap_or_default()
-        )),
-        OsString::from("-e"),
-        OsString::from(format!(
-            "TMUX_AGENT_WORKBENCH_LANGUAGE={}",
-            crate::ui_language::name()
-        )),
-    ]);
-    let mut socket = OsString::from("TMUX_AGENT_WORKBENCH_TMUX_SOCKET=");
-    socket.push(&server.socket_path);
-    args.extend([OsString::from("-e"), socket]);
-    for variable in [
-        "XDG_CONFIG_HOME",
-        "XDG_STATE_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_RUNTIME_DIR",
-    ] {
-        if let Some(value) = std::env::var_os(variable) {
-            let mut entry = OsString::from(format!("{variable}="));
-            entry.push(value);
-            args.extend([OsString::from("-e"), entry]);
-        }
+    let server = ServerIdentity::discover()?;
+    let mut args = vec!["kanban-popup", "--language", crate::ui_language::name()];
+    let id;
+    if let Some(task) = task {
+        id = task.to_string();
+        args.extend(["--task", &id]);
     }
-    args.extend([
-        std::env::current_exe()?.into_os_string(),
-        OsString::from("kanban-popup"),
-    ]);
-    Ok(args)
+    popup::open(&server, pane, client, &args, Sizing::Kanban)
 }
 
 const STATUSES: [Status; 6] = [
@@ -268,19 +215,14 @@ impl Lanes {
     }
 }
 
-pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
-    let direct_task = std::env::var(POPUP_TASK_ID)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map(|value| value.parse::<u64>())
-        .transpose()?;
+fn render(paths: &Paths, direct_task: Option<u64>) -> Result<(), Box<dyn Error>> {
     let path = board_path(paths);
     let mut board: State = state_file::read(&path)?;
     let confirmations = ServerIdentity::discover()
         .ok()
         .map(|server| Board::new(paths, &server));
     let _screen = Screen::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let mut terminal = Terminal::new(Surface::from_env(CrosstermBackend::new(stdout()))?)?;
     terminal.hide_cursor()?;
     let mut lanes = Lanes::new();
     let mut opened = direct_task;
@@ -365,9 +307,20 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
             );
             frame.render_widget(exit, exit_area);
         })?;
-        match event::read()? {
+        let input = match terminal.backend_mut().take_pending_input() {
+            Some(input) => input,
+            None => event::read()?,
+        };
+        let from_mouse = matches!(input, Event::Mouse(_));
+        let Some(input) = terminal.backend_mut().input(input)? else {
+            continue;
+        };
+        match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Char('q') => break,
+                // The surface turns a backdrop click into Escape. It dismisses
+                // the whole popup, including when a task was opened in the board.
+                KeyCode::Esc if from_mouse => break,
                 KeyCode::Esc if opened.is_some() && direct_task.is_none() => opened = None,
                 KeyCode::Esc => break,
                 KeyCode::Down if opened.is_some() => {

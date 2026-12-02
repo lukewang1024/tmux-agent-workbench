@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Sizing {
     Sidebar,
+    Kanban,
     Menu { width: u16, height: u16 },
     List { width: u16, height: u16 },
 }
@@ -24,6 +25,11 @@ impl Dimensions {
                 ((u32::from(height) * 9 / 10) as u16).clamp(12, 40),
             ),
             Sizing::Sidebar => (width, height),
+            Sizing::Kanban if border => (
+                ((u32::from(width) * 96 / 100) as u16).min(150),
+                ((u32::from(height) * 94 / 100) as u16).min(height - 2),
+            ),
+            Sizing::Kanban => (width, height),
             Sizing::Menu {
                 width: preferred_width,
                 height: preferred_height,
@@ -83,6 +89,7 @@ pub(crate) fn open(
         Sizing::Menu { width, height } => format!("WORKBENCH_POPUP_SURFACE={width},{height} "),
         Sizing::List { width, height } => format!("WORKBENCH_POPUP_SURFACE=list,{width},{height} "),
         Sizing::Sidebar => "WORKBENCH_POPUP_SURFACE=sidebar ".into(),
+        Sizing::Kanban => "WORKBENCH_POPUP_SURFACE=kanban ".into(),
     };
     let termux = crate::paths::Paths::discover()
         .ok()

@@ -202,7 +202,16 @@ enum Command {
         command: tmux_agent_workbench::kanban::Command,
     },
     #[command(hide = true)]
-    KanbanPopup,
+    KanbanPopup {
+        #[arg(long, requires = "client")]
+        pane: Option<String>,
+        #[arg(long, requires = "pane")]
+        client: Option<String>,
+        #[arg(long)]
+        task: Option<u64>,
+        #[arg(long, value_parser = ["en", "zh"])]
+        language: Option<String>,
+    },
     #[command(hide = true)]
     WebKanban {
         #[arg(long, conflicts_with_all = ["state", "before"])]
@@ -233,6 +242,13 @@ enum Command {
         id: u64,
         #[arg(action = clap::ArgAction::Set)]
         pinned: bool,
+    },
+    #[command(hide = true)]
+    WebTaskPinMove {
+        source: u64,
+        target: u64,
+        #[arg(action = clap::ArgAction::Set)]
+        before: bool,
     },
     /// Manage one direction expert and its subagents in a tmux session.
     Direction {
@@ -1874,7 +1890,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         &cli.command,
         Command::Snapshot { observe: true, .. }
             | Command::CloseTarget { observe: true, .. }
-            | Command::KanbanPopup
+            | Command::KanbanPopup { .. }
             | Command::WebKanban { .. }
             | Command::WebTasks
     ) {
@@ -2181,7 +2197,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Kanban { command } => {
             println!("{}", tmux_agent_workbench::kanban::run(&paths, command)?);
         }
-        Command::KanbanPopup => tmux_agent_workbench::kanban::open_popup(&paths)?,
+        Command::KanbanPopup {
+            pane,
+            client,
+            task,
+            language,
+        } => tmux_agent_workbench::kanban::open_popup(
+            &paths,
+            pane.as_deref().zip(client.as_deref()),
+            task,
+            language.as_deref(),
+        )?,
         Command::WebKanban { id, state, before } => {
             println!(
                 "{}",
@@ -2214,6 +2240,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::WebTaskPin { id, pinned } => {
             tmux_agent_workbench::kanban::set_task_pin(&paths, id, pinned)?;
             println!("{}", serde_json::json!({ "pinned": pinned }));
+        }
+        Command::WebTaskPinMove {
+            source,
+            target,
+            before,
+        } => {
+            tmux_agent_workbench::kanban::move_task_pin(&paths, source, target, before)?;
+            println!("{{}}");
         }
         Command::Direction { command } => {
             use tmux_agent_workbench::direction;

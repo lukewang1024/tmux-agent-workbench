@@ -80,6 +80,8 @@
     "kanbanAssigneeUnavailable": "This Agent is no longer available.",
     "reorderPinnedAgent": "Reorder {agent}",
     "reorderPinnedAgentKeys": "Use the up and down arrow keys to move this pinned Agent.",
+    "reorderPinnedTask": "Reorder {task}",
+    "reorderPinnedTaskKeys": "Use the up and down arrow keys to move this pinned task.",
     "confirmationCount": "{count} to confirm",
     "confirmations": "Confirmations",
     "confirmationLoading": "Loading confirmations…",

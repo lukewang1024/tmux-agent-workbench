@@ -5712,11 +5712,23 @@ fn activate(rows: &[Row], selected: usize) -> Result<bool, Box<dyn std::error::E
 }
 
 fn show_kanban(task: Option<u64>) -> Result<bool, Box<dyn std::error::Error>> {
-    let server = ServerIdentity::discover()?;
     let pane = source_pane().ok_or("sidebar source pane unavailable")?;
     let client = current_client()?;
-    let args = kanban::sidebar_popup_args(&server, &pane, &client, task)?;
-    dispatch_command("tmux", args, true)
+    let mut args = vec![
+        "kanban-popup",
+        "--pane",
+        &pane,
+        "--client",
+        &client,
+        "--language",
+        crate::ui_language::name(),
+    ];
+    let id;
+    if let Some(task) = task {
+        id = task.to_string();
+        args.extend(["--task", &id]);
+    }
+    dispatch_command(std::env::current_exe()?, args, true)
 }
 
 fn show_row_menu(

@@ -299,6 +299,7 @@ const taskList = mountTaskList(byId('task-rows'), {
   t,
   read: () => api('/api/tasks'),
   writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
+  movePin: (edit) => api('/api/tasks/pin-order', 'POST', edit),
   openTask: (task) => selectTask(String(task.id), task.title),
   onError: toast,
   onFilterChange: paintStateFilters,

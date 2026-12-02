@@ -14,7 +14,6 @@ use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
 mod popup;
 mod settle;
 pub use popup::open as open_popup;
-pub(crate) use popup::sidebar_popup_args;
 pub(crate) use settle::ExecutionChecks;
 
 fn board_path(paths: &Paths) -> PathBuf {
@@ -447,6 +446,45 @@ fn pins_path(paths: &Paths) -> PathBuf {
     paths.state_dir.join("kanban").join("pins.json")
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum TaskPins {
+    Legacy(BTreeSet<u64>),
+    Ordered { order: Vec<u64> },
+}
+
+impl Default for TaskPins {
+    fn default() -> Self {
+        Self::Legacy(BTreeSet::new())
+    }
+}
+
+impl TaskPins {
+    fn contains(&self, id: u64) -> bool {
+        match self {
+            Self::Legacy(pins) => pins.contains(&id),
+            Self::Ordered { order } => order.contains(&id),
+        }
+    }
+
+    fn set(&mut self, id: u64, pinned: bool) {
+        match self {
+            Self::Legacy(pins) if pinned => {
+                pins.insert(id);
+            }
+            Self::Legacy(pins) => {
+                pins.remove(&id);
+            }
+            Self::Ordered { order } if pinned => {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+            Self::Ordered { order } => order.retain(|&pin| pin != id),
+        }
+    }
+}
+
 fn task_sort_path(paths: &Paths) -> PathBuf {
     paths.state_dir.join("kanban").join("sort.json")
 }
@@ -460,8 +498,12 @@ pub fn set_task_sort(paths: &Paths, sort: TaskSort) -> Result<(), String> {
 
 pub fn task_summaries(paths: &Paths) -> Result<(TaskSort, Vec<TaskSummary>), String> {
     let board = state_file::read::<State>(&board_path(paths))?;
-    let pins = state_file::read::<BTreeSet<u64>>(&pins_path(paths))?;
+    let pins = state_file::read::<TaskPins>(&pins_path(paths))?;
     let sort = state_file::read::<TaskSort>(&task_sort_path(paths))?;
+    let ranks: BTreeMap<_, _> = match &pins {
+        TaskPins::Legacy(_) => BTreeMap::new(),
+        TaskPins::Ordered { order } => order.iter().copied().zip(0..).collect(),
+    };
     let mut tasks: Vec<_> = board
         .tasks
         .into_values()
@@ -469,18 +511,25 @@ pub fn task_summaries(paths: &Paths) -> Result<(TaskSort, Vec<TaskSummary>), Str
             id: task.id,
             title: task.title,
             state: task.state,
-            pinned: pins.contains(&task.id),
+            pinned: pins.contains(task.id),
         })
         .collect();
-    use std::cmp::Reverse;
-    match sort {
-        TaskSort::NumberAsc => tasks.sort_by_key(|task| (!task.pinned, task.id)),
-        TaskSort::NumberDesc => tasks.sort_by_key(|task| (!task.pinned, Reverse(task.id))),
-        TaskSort::Priority => {
-            tasks.sort_by_key(|task| (!task.pinned, task.state.task_priority(), Reverse(task.id)))
-        }
-    }
+    tasks.sort_by_key(|task| {
+        (
+            !task.pinned,
+            ranks.get(&task.id).copied().unwrap_or(usize::MAX),
+            task_sort_key(sort, task.id, task.state),
+        )
+    });
     Ok((sort, tasks))
+}
+
+fn task_sort_key(sort: TaskSort, id: u64, state: Status) -> (u8, u64) {
+    match sort {
+        TaskSort::NumberAsc => (0, id),
+        TaskSort::NumberDesc => (0, u64::MAX - id),
+        TaskSort::Priority => (state.task_priority(), u64::MAX - id),
+    }
 }
 
 pub fn set_task_pin(paths: &Paths, id: u64, pinned: bool) -> Result<(), String> {
@@ -488,12 +537,43 @@ pub fn set_task_pin(paths: &Paths, id: u64, pinned: bool) -> Result<(), String> 
     if !board.tasks.contains_key(&id) {
         return Err("task not found".into());
     }
-    state_file::update(&pins_path(paths), |pins: &mut BTreeSet<u64>| {
-        if pinned {
-            pins.insert(id);
-        } else {
-            pins.remove(&id);
+    state_file::update(&pins_path(paths), |pins: &mut TaskPins| {
+        pins.set(id, pinned);
+        Ok(())
+    })
+}
+
+pub fn move_task_pin(paths: &Paths, source: u64, target: u64, before: bool) -> Result<(), String> {
+    let board = state_file::read::<State>(&board_path(paths))?;
+    let sort = state_file::read::<TaskSort>(&task_sort_path(paths))?;
+    state_file::update(&pins_path(paths), |pins: &mut TaskPins| {
+        if source == target
+            || ![source, target]
+                .into_iter()
+                .all(|id| pins.contains(id) && board.tasks.contains_key(&id))
+        {
+            return Err("pinned tasks changed".into());
         }
+        let mut order = match pins {
+            TaskPins::Legacy(ids) => {
+                let mut order: Vec<_> = ids.iter().copied().collect();
+                order.sort_by_key(|id| {
+                    board
+                        .tasks
+                        .get(id)
+                        .map(|task| task_sort_key(sort, *id, task.state))
+                });
+                order
+            }
+            TaskPins::Ordered { order } => std::mem::take(order),
+        };
+        order.retain(|&id| id != source);
+        let index = order
+            .iter()
+            .position(|&id| id == target)
+            .ok_or("pinned tasks changed")?;
+        order.insert(index + usize::from(!before), source);
+        *pins = TaskPins::Ordered { order };
         Ok(())
     })
 }
@@ -882,5 +962,18 @@ mod task_list_tests {
             set_task_sort(&paths, sort).unwrap();
             assert_eq!(read(), (sort, ids));
         }
+        set_task_pin(&paths, 1, true).unwrap();
+        set_task_pin(&paths, 7, true).unwrap();
+        assert_eq!(read().1, [7, 6, 1, 5, 4, 3, 2]);
+        move_task_pin(&paths, 1, 7, true).unwrap();
+        assert_eq!(read().1, [1, 7, 6, 5, 4, 3, 2]);
+        set_task_sort(&paths, TaskSort::NumberAsc).unwrap();
+        assert_eq!(read().1, [1, 7, 6, 2, 3, 4, 5]);
+        move_task_pin(&paths, 1, 6, false).unwrap();
+        assert_eq!(read().1, [7, 6, 1, 2, 3, 4, 5]);
+        set_task_pin(&paths, 6, false).unwrap();
+        assert!(move_task_pin(&paths, 1, 6, true).is_err());
+        set_task_pin(&paths, 6, true).unwrap();
+        assert_eq!(read().1, [7, 1, 6, 2, 3, 4, 5]);
     }
 }

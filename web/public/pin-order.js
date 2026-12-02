@@ -1,7 +1,7 @@
-export function placePin(pins, { source, target, before }) {
+export function placePin(pins, { source, target, before }, key = (pin) => pin.pinOrderKey) {
   if (source === target) return pins;
-  const from = pins.findIndex((pin) => pin.pinOrderKey === source);
-  const to = pins.findIndex((pin) => pin.pinOrderKey === target);
+  const from = pins.findIndex((pin) => key(pin) === source);
+  const to = pins.findIndex((pin) => key(pin) === target);
   if (from < 0 || to < 0) return pins;
   const ordered = pins.slice();
   const [pin] = ordered.splice(from, 1);

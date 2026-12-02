@@ -749,6 +749,17 @@ export class LocalNode {
     }
   }
 
+  async moveTaskPin({ source, target, before }) {
+    if (typeof source !== 'string' || !validTaskId(source) || typeof target !== 'string' || !validTaskId(target)
+        || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned task order.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-pin-move', source, target, String(before)], { useTmux: false }));
+    } catch (error) {
+      if (/(?:^|: )pinned tasks changed\s*$/.test(error.stderr || '')) throw new Failure(409, 'Pinned tasks changed. Refresh and try again.');
+      throw new Failure(502, 'Could not reorder pinned tasks.');
+    }
+  }
+
   async kanban({ id, state, before }) {
     if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
         || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
@@ -1389,6 +1400,7 @@ export class LocalNode {
       case 'task-create': return this.createTask(args);
       case 'task-sort': return this.setTaskSort(args);
       case 'task-pin': return this.setTaskPin(args);
+      case 'task-pin-move': return this.moveTaskPin(args);
       case 'update-task-confirmation': return this.updateTaskConfirmation(args);
       case 'confirmations': return this.confirmations(args, false);
       case 'resolve-confirmation': return this.confirmations(args, true);

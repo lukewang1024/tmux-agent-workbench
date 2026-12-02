@@ -234,6 +234,12 @@ test('Tasks header filters independently, shares pin state, and restores a detai
     if (url.pathname === '/api/session') return request.continue();
     if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
     if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks } });
+    if (url.pathname === '/api/tasks/pin-order') {
+      const { source, target, before } = request.request().postDataJSON();
+      const [task] = tasks.splice(tasks.findIndex(({ id }) => id === Number(source)), 1);
+      tasks.splice(tasks.findIndex(({ id }) => id === Number(target)) + Number(!before), 0, task);
+      return request.fulfill({ json: {} });
+    }
     if (url.pathname === '/api/tasks/13/pin') {
       tasks[0].pinned = request.request().postDataJSON().pinned;
       return request.fulfill({ json: { pinned: tasks[0].pinned } });
@@ -249,9 +255,36 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   assert.deepEqual(await taskIds(), ['12', '13', '11']);
   const colors = await list.locator('.task-row .state-dot').evaluateAll((dots) => dots.map((dot) => getComputedStyle(dot).backgroundColor));
   assert.equal(new Set(colors).size, 3);
+  const review = list.locator('[data-task="13"]');
+  const reviewLink = review.getByRole('link');
+  const reviewPin = review.getByRole('button', { name: 'Pin task #13', exact: true });
+  await list.getByRole('button', { name: 'Unpin task #12', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await reviewLink.evaluate((link) => link.matches(':focus-visible')), true);
+  assert.equal(await reviewLink.evaluate((link) => getComputedStyle(link).outlineStyle), 'none');
+  assert.equal(await review.evaluate((row) => getComputedStyle(row).outlineStyle), 'solid');
+  await page.keyboard.press('Tab');
+  assert.equal(await reviewPin.evaluate((pin) => pin.matches(':focus-visible') && getComputedStyle(pin).outlineStyle === 'solid'), true);
+  assert.equal(await review.evaluate((row) => getComputedStyle(row).outlineStyle), 'none');
   await list.getByRole('button', { name: 'Pin task #13', exact: true }).click();
   await list.locator('.task-pinned [data-task="13"]').waitFor();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  const reviewGrip = review.getByRole('button', { name: 'Reorder Review the patch' });
+  const reviewGripBox = await reviewGrip.boundingBox();
+  const completed = list.locator('[data-task="12"]');
+  const completedBox = await completed.boundingBox();
+  await page.mouse.move(reviewGripBox.x + reviewGripBox.width / 2, reviewGripBox.y + reviewGripBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(completedBox.x + completedBox.width / 2, completedBox.y + completedBox.height * .8, { steps: 5 });
+  assert.equal(await completed.getAttribute('data-pin-drop'), 'after');
+  await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.mouse.up()]);
+  await page.reload();
+  await completed.waitFor();
+  assert.deepEqual(await taskIds(), ['12', '13', '11']);
+  await reviewGrip.focus();
+  await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.keyboard.press('ArrowUp')]);
+  assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  assert.equal(await reviewGrip.evaluate((grip) => document.activeElement === grip), true);
   const header = list.locator('#home-bar');
   const filterSlot = header.locator('#state-filter-slot');
   const filter = filterSlot.locator('[data-filter="review"]:visible');
