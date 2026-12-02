@@ -3487,7 +3487,6 @@ function switchModule() {
     row.classList.add('navigation-option');
     row.prepend(glyph(name));
     row.setAttribute('aria-current', String(name === route));
-    if (name === route) row.append(glyph('next'));
     return row;
   });
   const trigger = byId('modules');
