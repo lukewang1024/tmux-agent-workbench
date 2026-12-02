@@ -2617,7 +2617,10 @@ function clearConfirmationContext(keep) {
 
 function confirmationTask(machine, requester, item) {
   if (!localAccess || !machine) return null;
-  if (Number.isSafeInteger(item.taskId) && item.taskId > 0) return { id: item.taskId };
+  if (Number.isSafeInteger(item.taskId) && item.taskId > 0) {
+    return machine.id === 'local' || item.sharedTask === true ? { id: item.taskId } : null;
+  }
+  if (machine.id !== 'local') return null;
   // Older requests named their task in the title. Verify the assignment before opening it.
   const id = Number(/^(?:Task\s+)?#([1-9]\d{0,15})(?:\s|$)/i.exec(item.title)?.[1]);
   if (!Number.isSafeInteger(id) || id < 1) return null;
@@ -2685,7 +2688,7 @@ function openConfirmationContext(machine, requester, item, origin) {
   openRecord(withMachine(agent, machine), {
     target: 'agents', node: scope === 'all' ? scope : machine.id,
     confirmationContext: { id: item.id, title: item.title, message: item.message, createdAt: item.createdAt,
-      task: confirmationTask(machine, requester, item) },
+      task: origin.task ? { id: origin.task.id } : confirmationTask(machine, requester, item) },
   });
 }
 

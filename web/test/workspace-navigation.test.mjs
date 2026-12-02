@@ -1148,7 +1148,7 @@ for (const mobile of [false, true]) {
     const localOwner = agent(1, id(3), { expert: true });
     const localRequester = agent(2, executorThread);
     const owner = agent(3, id(4), { expert: true });
-    const executor = agent(4, executorThread, { direction: id(5) });
+    const executor = agent(4, executorThread, { direction: id(5), confirmationCount: 3 });
     const alias = agent(5, id(6), { threadAlias: executorThread });
     const nodes = [
       { id: 'local', name: 'Fixture', agents: [localOwner, localRequester] },
@@ -1161,6 +1161,9 @@ for (const mobile of [false, true]) {
     });
     const remoteRequest = { ...confirmation(id(7), 'Remote request'), node: 'executor-node' };
     const localRequest = confirmation(id(8), 'Legacy request');
+    const sharedActivity = { ...confirmation(id(9), 'Shared remote activity'), sharedTask: true };
+    const legacyActivity = confirmation(id('a'), 'Legacy remote activity');
+    const incompleteActivity = { ...confirmation(id('b'), '#21 Older request'), sharedTask: true, taskId: undefined };
     const crossTask = {
       id: 21, title: 'Release cross-machine', state: 'blocked', node: 'executor-node',
       owner: { direction, name: 'Same Agent', node: 'owner-node' },
@@ -1199,6 +1202,10 @@ for (const mobile of [false, true]) {
         writes.push(request.request().postDataJSON());
         return request.fulfill({ json: { ...confirmation(id(7), 'Remote request'),
           resolution: { from: requester, message: 'Approved', via: 'kanban', awaitingDelivery: [] } } });
+      }
+      if (url.pathname === '/api/confirmations') {
+        return request.fulfill({ json: { items: node === 'executor-node'
+          ? [sharedActivity, legacyActivity, incompleteActivity] : [] } });
       }
       if (url.pathname === '/api/history') return request.fulfill({ json: { messages: [] } });
       return request.fulfill({ json: {} });
@@ -1259,6 +1266,26 @@ for (const mobile of [false, true]) {
       assert.equal(new URL(page.url()).pathname, '/tasks/21');
       const executorLink = detail.getByRole('link', { name: 'Open Executor Same Agent · Compute' });
       await openAgent('executor-node', executor, () => executorLink.click());
+      await page.locator('#chat-activity').click();
+      const activity = page.locator('.chat-activity-panel');
+      const sharedRow = activity.locator('.confirmation-item').filter({ hasText: sharedActivity.title });
+      await sharedRow.locator('summary').click();
+      await sharedRow.getByRole('button', { name: 'Open task #21', exact: true }).click();
+      const taskDialog = page.locator('#kanban-task-dialog');
+      await taskDialog.getByRole('heading', { name: crossTask.title, exact: true }).waitFor();
+      await page.locator('#kanban-task-close').click();
+
+      for (const item of [legacyActivity, incompleteActivity]) {
+        const row = activity.locator('.confirmation-item').filter({ hasText: item.title });
+        await row.locator('summary').click();
+        assert.equal(await row.getByRole('button', { name: 'Open task #21', exact: true }).count(), 0);
+      }
+      const legacyRow = activity.locator('.confirmation-item').filter({ hasText: legacyActivity.title });
+      await legacyRow.getByRole('button', { name: 'Open original message' }).click();
+      const requestContext = page.locator('.confirmation-context-card');
+      await requestContext.getByText(legacyActivity.title, { exact: true }).waitFor();
+      assert.equal(await requestContext.getByRole('button', { name: 'Open task #21', exact: true }).count(), 0);
+
       await openAgent('owner-node', owner, () => page.goto(origin + ownerHref));
       await openAgent('executor-node', executor, () => page.goto(origin + executorHref));
 
@@ -1276,6 +1303,7 @@ for (const mobile of [false, true]) {
       assert.deepEqual(writes, [{ id: id(7), message: 'Approved' }]);
       await openAgent('executor-node', executor, () => remoteItem.getByRole('button', { name: 'Open original message' }).click());
       await page.locator('.confirmation-context-card').getByText('Remote request', { exact: true }).waitFor();
+      await page.locator('.confirmation-context-card').getByRole('button', { name: 'Open task #21', exact: true }).waitFor();
       await page.goBack();
       await detail.locator('.confirmation-item[open]').getByText('Remote request', { exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, '/tasks/21');
