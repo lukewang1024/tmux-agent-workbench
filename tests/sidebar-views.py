@@ -76,8 +76,20 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         return 1 + sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
                        for ch in before)
 
-    def assert_board_icon_hidden():
-        assert board_icon not in screen()[0], screen()
+    def open_header_board(sort_icon, *labels):
+        header = screen()[0]
+        controls = header[header.index(sort_icon):].replace(' ', '')
+        assert controls.startswith(f'{sort_icon}{board_icon}'), header
+        drain(.1)
+        click(column_of(header, board_icon), 1)
+        expect_output('Kanban', *labels)
+        tmux('display-popup', '-C', '-c', client_name)
+        drain(.5)
+
+    def exercise_agent_sort():
+        for current, target in (('', ''), ('', '')):
+            click(column_of(screen()[0], current), 1)
+            wait(lambda: target in screen()[0], 'sort control changes the grouping')
 
     def click_view(index):
         click(2, 1)
@@ -146,7 +158,8 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
              and 'Priority task' in screen()[1], 'initial Agent view and its pinned task')
         assert not any('b-shell' in line for line in screen()), screen()
         client_name = tmux('list-clients', '-F', '#{client_name}').splitlines()[0]
-        assert_board_icon_hidden()
+        open_header_board('', '(0)')
+        exercise_agent_sort()
         if language == 'en' and sidebar_columns == '26':
             drain(.1)
             tmux('send-keys', '-t', sidebar, 'K')
@@ -159,7 +172,8 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
              and any('b-shell' in line for line in screen()), 'switch to Session view')
         assert not any('Priority task' in line for line in screen()), screen()
         assert ('Sessions' not in screen()[0] if language == 'zh' else '会话' not in screen()[0]), screen()
-        assert_board_icon_hidden()
+        open_header_board('', '(0)')
+        exercise_agent_sort()
         # The pin icon on the session row works with an ordinary touch/click.
         session_row = next(i for i, line in enumerate(screen()) if 'b-shell' in line)
         sidebar_width = int(tmux('display-message', '-p', '-t', sidebar, '#{pane_width}'))
@@ -255,6 +269,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
             assert counts in screen()[0], screen()
             tmux('send-keys', '-t', sidebar, '1')
             wait(lambda: len(task_rows()) == 6, 'keyboard restores Backlog from the inline filter')
+            open_header_board('↓', 'Backlog (1)', 'Done (1)')
             tmux('send-keys', '-t', sidebar, 'K')
             expect_output('Kanban', 'Backlog (1)', 'Done (1)')
             os.write(master, b'\x1b')
@@ -323,10 +338,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
                                            for i, row in enumerate(detail_rows) if 'Esc Close' in row)
             click(close_column + 1, close_row + 1)
             drain(.5)
-            click(column_of(screen()[0], board_icon), 1)
-            expect_output('Kanban', 'Backlog (1)', 'Done (1)')
-            os.write(master, b'\x1b')
-            drain(.5)
+            open_header_board('↓', 'Backlog (1)', 'Done (1)')
 
             # The responsive Sidebar and card details both occupy a tmux popup.
             # The handoff must close the Sidebar before opening the card.
