@@ -807,11 +807,12 @@ def main():
                 assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
-                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == 'wb_kanban'
+                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
-                    'action:workbench_menu action:workbench_kanban action:workbench_quick_agent')
+                    'action:workbench_menu action:workbench_quick_agent')
                 assert [tmux('show-option', '-gqv', f'@adaptive_action_{slot}_range') for slot in (1, 2, 3)] == [
-                    'wb_workbench', 'wb_kanban', 'wb_quick_agent']
+                    'wb_workbench', 'wb_quick_agent', '']
+                # A custom legacy range still reaches the same board popup.
                 old_status = tmux('show-option', '-gqv', 'status-left')
                 tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
                 with attached_client(primary['session'], 30, columns=70) as master:
@@ -839,7 +840,7 @@ def main():
                     expect_screen('确认事项', '已答复', 'fixture.')
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
-                print('PASS real tmux status Kanban opens a horizontally scrollable board and task detail')
+                print('PASS real tmux legacy Kanban shortcut opens a horizontally scrollable board and task detail')
                 for temporary_owner in (inbox, retrospective):
                     tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
                 print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
