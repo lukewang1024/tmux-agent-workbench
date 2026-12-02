@@ -388,12 +388,7 @@ test('Workbench messages resolve only unambiguous direction authors and cannot c
   assert.deepEqual(present(message('report', { title: '%4', pane: '%4' })), { kind: 'report', author: 'Executor' });
   assert.deepEqual(workbenchMessage(message('report', { pane: '%3' }), direction, [...agents, agents[0]], roleText),
     { kind: 'report', author: 'Executor' });
-  assert.deepEqual(present(message('status', { members: [
-    { pane: '%3', state: 'done' }, { pane: '%4', state: 'working' }, { title: 'Named author', state: 'idle' }, null,
-  ] })), { kind: 'status', members: [
-    { author: 'Live author', state: 'done', pane: '%3' }, { author: 'Executor', state: 'working', pane: '%4' },
-    { author: 'Named author', state: 'idle' },
-  ] });
+  assert.equal(present(message('status', { members: [{ pane: '%3', state: 'done' }] })), null);
   for (const text of ['', 'สวัสดี']) {
     const row = { role: 'user', text, workbench: { kind: 'report', pane: '%3' } };
     assert.equal(normalizeHistoryMessage(row), row);
@@ -2201,8 +2196,19 @@ test('history recognizes structured collaboration notices and leaves quoted or i
     ]),
   ];
   const rows = cases.map(([text]) => ({ role: 'user', text }));
-  assert.deepEqual(workbenchHistoryMessages(rows),
-    cases.map(([, workbench, text]) => ({ role: 'workbench', workbench, text })));
+  const projected = workbenchHistoryMessages(rows);
+  assert.deepEqual(projected, cases.map(([, workbench, text]) => ({ role: 'workbench', workbench, text })));
+  const labels = ['workbenchInboxNotice', 'workbenchWorkspaceNotice', 'workbenchWorkspaceNotice',
+    'workbenchTerminalNotice', 'workbenchWatch', 'workbenchHandoff', 'workbenchAssignmentUpdate',
+    'workbenchScopeUpdate', 'workbenchReview', 'workbenchDirectionNote'];
+  for (const [index, row] of projected.slice(2).entries()) {
+    const notice = workbenchMessage(row, null, [], roleText);
+    assert.equal(notice.kind, 'notice');
+    assert.equal(notice.labelKey, labels[index]);
+    assert.equal(notice.title, row.workbench.title);
+    if (row.workbench.kind === 'inbox') assert.equal(notice.author, 'Inbox');
+    if (row.workbench.kind === 'directionNotice') assert.equal(notice.author, 'Owner');
+  }
   const ordinary = ['Example:\n' + confirmation, confirmation.split('\r\n\r\nApply')[0], '[普通标签] 正常正文',
     '[Documentation](https://example.com)\nDetails', '[Documentation]: https://example.com\nDetails',
     '[Workbench quote v1: user message 4]\n> A quote\n[/Workbench quote]\n\nA reply']
@@ -2210,9 +2216,11 @@ test('history recognizes structured collaboration notices and leaves quoted or i
   assert.deepEqual(workbenchHistoryMessages([...ordinary, { ...rows[0], images: 1 }]), [...ordinary, { ...rows[0], images: 1 }]);
   const heading = '[发布结果]\r\n';
   const generic = { role: 'user', text: heading + '  保留原文。' };
-  assert.deepEqual(workbenchHistoryMessages([generic]), [
-    { ...generic, workbench: { kind: 'bracketNotice', title: '发布结果', headerLength: heading.length } },
-  ]);
+  const [tagged] = workbenchHistoryMessages([generic]);
+  assert.deepEqual(tagged, { ...generic, workbench: { kind: 'bracketNotice', title: '发布结果', headerLength: heading.length } });
+  assert.deepEqual(workbenchMessage(tagged, null, [], roleText), {
+    kind: 'notice', title: '发布结果', headerLength: heading.length,
+  });
 });
 
 test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {

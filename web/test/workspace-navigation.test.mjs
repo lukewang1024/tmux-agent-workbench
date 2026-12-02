@@ -1631,6 +1631,9 @@ test('chat commands work from the keyboard, history preferences persist, and not
       + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
       + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
     { id: 11, role: 'user', text: '[自动巡检 watch-cbfe98916a] !1011 有新评论。\nhttps://example.com/mr/1011\n通知编号 watch-cbfe98916a' },
+    { id: 12, role: 'user', text: '[Workbench direction · Expert scope update · %7] Recheck the result.' },
+    { id: 13, role: 'user', text: '[Workbench 跨方向依赖 · Sample]\nCheck https://example.com/status' },
+    { id: 14, role: 'user', text: '[Workbench direction · 全屏 TUI 切换回执]\nThe switch failed.' },
   ]);
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(6500);
@@ -1663,10 +1666,18 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.doesNotMatch(await watch.locator('.message-content').innerText(), /通知编号/);
     const generic = page.getByRole('article', { name: '发布结果', exact: true });
     assert.equal(await generic.locator('.message-content').innerText(), '候选已就绪。');
+    const notices = page.locator('#messages .workbench-notice');
+    assert.equal(await notices.count(), 6);
+    assert.deepEqual(await notices.locator('.message-meta svg use').evaluateAll((icons) =>
+      [...new Set(icons.map((icon) => icon.getAttribute('href')))]), ['#icon-bell']);
+    await notices.getByText('Recheck the result.').waitFor();
+    await notices.getByText('The switch failed.').waitFor();
+    assert.equal(await notices.getByRole('link', { name: 'https://example.com/status' }).getAttribute('href'),
+      'https://example.com/status');
     for (const mode of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme: mode });
       await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, mode);
-      for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['inbox', '--terminal-ansi-6'], ['watch', '--terminal-ansi-6'],
+      for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['notice[aria-label="Automated check"]', '--terminal-ansi-6'],
         ['assignment', '--assignment-line, var(--state-idle)'], ['report', '--report-line, var(--state-done)']]) {
         assert.equal(await page.locator('.workbench-' + className).evaluate((element, property) => {
           const { borderInlineStartColor, borderInlineStartWidth } = getComputedStyle(element);
@@ -1680,7 +1691,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
       }
     }
     await page.locator('#chat-activity').click();
-    await page.locator('.chat-queue-panel .workbench-inbox').getByText('Inbox', { exact: true }).waitFor();
+    await page.locator('.chat-queue-panel .workbench-notice').getByText('Inbox', { exact: true }).waitFor();
     await page.keyboard.press('Escape');
 
     const search = page.locator('#workspace-search');

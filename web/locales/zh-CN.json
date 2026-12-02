@@ -370,7 +370,6 @@
     "directionAssignmentFrom": "派单来自",
     "openMessageSender": "打开 {name}",
     "directionReportFrom": "来自",
-    "directionStatus": "方向状态",
     "workbenchUserAssignment": "用户指派",
     "workbenchAssignmentUpdate": "派单更新",
     "workbenchScopeUpdate": "范围更新",

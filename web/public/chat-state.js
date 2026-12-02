@@ -51,16 +51,37 @@ export function normalizeHistoryMessage(message) {
   return text === message.text ? message : { ...message, text };
 }
 
+const noticeLabels = {
+  inbox: 'workbenchInboxNotice',
+  watch: 'workbenchWatch',
+  workspaceNotice: 'workbenchWorkspaceNotice',
+  terminalNotice: 'workbenchTerminalNotice',
+  handoff: 'workbenchHandoff',
+};
+const directionNoticeLabels = {
+  'assignment update': 'workbenchAssignmentUpdate',
+  'scope update': 'workbenchScopeUpdate',
+  review: 'workbenchReview',
+  note: 'workbenchDirectionNote',
+};
+
 export function workbenchMessage(message, direction, agents, t) {
   const metadata = message.workbench;
-  if (metadata?.kind === 'bracketNotice' && message.role === 'user' && typeof metadata.title === 'string' && metadata.title
-      && Number.isSafeInteger(metadata.headerLength) && metadata.headerLength > 0 && metadata.headerLength < message.text?.length) return metadata;
-  if (message.role !== 'workbench') return null;
-  if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
+  const kind = metadata?.kind;
+  if (kind === 'bracketNotice' && message.role === 'user' && typeof metadata.title === 'string' && metadata.title
+      && Number.isSafeInteger(metadata.headerLength) && metadata.headerLength > 0 && metadata.headerLength < message.text?.length) {
+    return { kind: 'notice', title: metadata.title, headerLength: metadata.headerLength };
+  }
+  if (message.role !== 'workbench' || !kind) return null;
+  if (kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
-  if (['confirmation', 'inbox', 'workspaceNotice', 'terminalNotice', 'handoff'].includes(metadata?.kind)) return metadata;
-  if (metadata?.kind === 'watch' && typeof metadata.title === 'string' && metadata.title) return metadata;
-  if (!['report', 'status', 'assignment', 'directionNotice'].includes(metadata?.kind)) return null;
+  if (kind === 'confirmation') return metadata;
+  if (kind === 'watch' && !(typeof metadata.title === 'string' && metadata.title)) return null;
+  if (Object.hasOwn(noticeLabels, kind)) return {
+    kind: 'notice', labelKey: noticeLabels[kind], title: metadata.title,
+    ...(kind === 'inbox' && { author: 'Inbox', fromLabelKey: 'workbenchNoticeFrom' }),
+  };
+  if (!['report', 'assignment', 'directionNotice'].includes(kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
   function author(member, fallbackRole = AgentRole.Executor) {
@@ -74,18 +95,13 @@ export function workbenchMessage(message, direction, agents, t) {
     return agentRoleTitle(t, title(matches[0].title), role) || agentRoleLabel(t, role);
   }
 
-  if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
-  if (metadata.kind === 'assignment' || metadata.kind === 'directionNotice') {
-    if (metadata.source === 'user') return { kind: 'assignment', source: 'user' };
-    return { kind: metadata.kind, author: author(metadata, AgentRole.Owner), ...(metadata.type && { type: metadata.type }) };
-  }
-  const members = Array.isArray(metadata.members) ? metadata.members : [];
-  return { kind: metadata.kind, members: members.filter((member) => typeof member?.state === 'string')
-    .map((member) => ({
-      author: author(member), state: member.state,
-      ...(member.state === 'blocked' && member.blockedReason === 'hook_review' && { blockedReason: member.blockedReason }),
-      ...(typeof member.pane === 'string' && { pane: member.pane }),
-    })) };
+  if (kind === 'report') return { kind, author: author(metadata) };
+  if (kind === 'assignment') return metadata.source === 'user'
+    ? { kind, source: 'user' }
+    : { kind, author: author(metadata, AgentRole.Owner) };
+  const labelKey = Object.hasOwn(directionNoticeLabels, metadata.type)
+    ? directionNoticeLabels[metadata.type] : directionNoticeLabels.note;
+  return { kind: 'notice', labelKey, author: author(metadata, AgentRole.Owner) };
 }
 
 export function isWorkbenchInbox(agent) {

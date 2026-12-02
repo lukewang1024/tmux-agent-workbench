@@ -2476,7 +2476,7 @@ function readableMessages(rows) {
     if (workbench) {
       const { label, fromLabel } = workbenchNoticeStyle(workbench);
       const heading = workbench.author ? [fromLabel || label, workbench.author].join(' ') : label;
-      return [heading, workbench.kind !== 'bracketNotice' && workbench.title,
+      return [heading, !workbench.headerLength && workbench.title,
         workbenchNoticeText(workbench, row.text)].filter(Boolean).join('\n');
     }
     return row.quote
@@ -2931,8 +2931,7 @@ function quoteBlock(quote) {
 }
 
 function workbenchMessageHeading(notice, row, pick) {
-  const { kind, title } = notice;
-  const author = notice.author || (kind === 'inbox' ? 'Inbox' : '');
+  const { author, title, headerLength } = notice;
   const { label, icon, fromLabel } = workbenchNoticeStyle(notice);
   const meta = make('div', 'message-meta');
   const source = make('span', 'report-source');
@@ -2943,7 +2942,7 @@ function workbenchMessageHeading(notice, row, pick) {
     const agent = machine && workbenchMessageSender(row, active, machine.agents || []);
     return agent ? { machine, agent } : null;
   };
-  let name = make('strong', 'report-author', author);
+  let name = author && make('strong', 'report-author', author);
   if (author && sender()) {
     name = button(author, 'report-author report-author-link', (event) => {
       if (transcript?.selected) return;
@@ -2956,15 +2955,15 @@ function workbenchMessageHeading(notice, row, pick) {
     });
     name.dataset.tooltip = t('openMessageSender', { name: author });
   }
-  source.append(kind === 'bracketNotice' ? make('strong', 'report-author', label) : fromLabel || label);
+  source.append(headerLength ? make('strong', 'report-author', label) : fromLabel || label);
   if (author) source.append(' ', name);
-  if (title && kind !== 'bracketNotice') source.append(make('strong', 'task-notice-title', title));
+  if (title && !headerLength) source.append(make('strong', 'task-notice-title', title));
   if (pick) meta.append(pick);
   meta.append(glyph(icon), source);
   return meta;
 }
 
-function workbenchNoticeStyle({ kind, type, source, id, title }) {
+function workbenchNoticeStyle({ kind, source, id, title, labelKey, fromLabelKey }) {
   if (kind === 'assignment') return {
     label: t(source === 'user' ? 'workbenchUserAssignment' : 'directionAssignment'), icon: 'select',
     ...(source !== 'user' && { fromLabel: t('directionAssignmentFrom') }),
@@ -2973,33 +2972,17 @@ function workbenchNoticeStyle({ kind, type, source, id, title }) {
     label: t('directionReport'), icon: 'megaphone', fromLabel: t('directionReportFrom'),
   };
   if (kind === 'task') return { label: t('kanbanNotice', { id }), icon: 'kanban' };
-  if (kind === 'inbox') return { label: t('workbenchInboxNotice'), icon: 'bell', fromLabel: t('workbenchNoticeFrom') };
-  if (kind === 'bracketNotice') return { label: title, icon: 'bell' };
-  const styles = {
-    watch: ['workbenchWatch', 'bell'],
-    confirmation: ['workbenchConfirmationResolved', 'check'],
-    workspaceNotice: ['workbenchWorkspaceNotice', 'agents'],
-    terminalNotice: ['workbenchTerminalNotice', 'terminal'],
-    handoff: ['workbenchHandoff', 'reply'],
-    status: ['directionStatus', 'agents'],
+  if (kind === 'confirmation') return { label: t('workbenchConfirmationResolved'), icon: 'check' };
+  return {
+    label: labelKey ? t(labelKey) : title,
+    icon: 'bell',
+    ...(fromLabelKey && { fromLabel: t(fromLabelKey) }),
   };
-  const directionLabels = {
-    'assignment update': 'workbenchAssignmentUpdate',
-    'scope update': 'workbenchScopeUpdate',
-    review: 'workbenchReview',
-    note: 'workbenchDirectionNote',
-  };
-  const [label, icon] = kind === 'directionNotice'
-    ? [Object.hasOwn(directionLabels, type) ? directionLabels[type] : 'workbenchDirectionNote', 'megaphone']
-    : styles[kind];
-  return { label: t(label), icon };
 }
 
-function workbenchNoticeText({ kind, members, question, headerLength }, text) {
-  if (members) return members.map(({ author, state, blockedReason }) =>
-    author + ' · ' + directionStateName(state, blockedReason)).join('\n');
+function workbenchNoticeText({ question, headerLength }, text) {
   if (question) return t('workbenchQuestion') + '\n' + question + '\n\n' + t('workbenchAnswer') + '\n' + text;
-  if (kind === 'bracketNotice') return text.slice(headerLength).trimEnd();
+  if (headerLength) return text.slice(headerLength).trimEnd();
   return text;
 }
 
