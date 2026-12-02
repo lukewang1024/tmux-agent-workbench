@@ -300,8 +300,22 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
   await page.reload();
   await openChat(page, origin);
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
-  await page.locator('#draft-images img').waitFor();
-  await page.locator('#draft-quote-preview').getByText('Private quote').waitFor();
+  const form = page.locator('#chat-form');
+  const quote = form.locator('#draft-quote');
+  const images = form.locator('#draft-images');
+  await images.locator('img').waitFor();
+  await quote.getByText('Private quote').waitFor();
+  const [frame, quoteRow, imageRow, inputRow] = await Promise.all(
+    [form, quote, images, form.locator('.composer-input-row')].map((row) => row.boundingBox()));
+  assert.ok(frame.y < quoteRow.y && quoteRow.y + quoteRow.height <= imageRow.y
+    && imageRow.y + imageRow.height <= inputRow.y && inputRow.y + inputRow.height < frame.y + frame.height);
+  await quote.locator('#cancel-quote').click();
+  await quote.waitFor({ state: 'hidden' });
+  assert.equal(await images.locator('img').count(), 1);
+  assert.equal(await form.locator('textarea').inputValue(), 'Private draft');
+  await page.locator('#messages').getByText('Private history image', { exact: true }).click({ button: 'right' });
+  await page.getByRole('button', { name: 'Reply with quote', exact: true }).click();
+  await quote.getByText('Private history image').waitFor();
   assert.deepEqual(Object.keys(await page.evaluate(() => history.state)), ['workbench']);
 
   const sibling = await harness.page();

@@ -1432,13 +1432,21 @@ function paintCollection() {
   }
 }
 
-function openRecord(item, { target = route, node = scope, confirmationContext } = {}) {
+function openRecord(item, { target = route, node = scope, confirmationContext, focusComposer = true } = {}) {
   pendingWorkspaceView = null;
   hideAgentTerminal();
   toolDetails.close();
   const changesWorkspace = route !== target || scope !== node;
   const key = recordKey(item);
-  if (!changesWorkspace && opened && key === activeKey && !confirmationContext) return;
+  const focusDetail = () => {
+    if (route === 'agents' && focusComposer && !confirmationContext) {
+      focus(supportsChat() && canWrite() && !disconnected ? 'chat-input' : 'detail-name');
+    } else if (mobile.matches) focus('detail-name');
+  };
+  if (!changesWorkspace && opened && key === activeKey && !confirmationContext) {
+    focusDetail();
+    return;
+  }
   const backAgent = route === 'agents' && target === 'agents' && key !== activeKey
     && active && (opened || !mobile.matches) ? active.title : null;
   const detailBack = (route === 'kanban' ? Boolean(taskSelection) : opened)
@@ -1463,7 +1471,7 @@ function openRecord(item, { target = route, node = scope, confirmationContext } 
     viewRevision++;
     void jumpToConfirmationRequest(confirmationContext);
   } else save('pushState', goesBack, backAgent, detailBack);
-  if (mobile.matches) focus('detail-name');
+  focusDetail();
   acknowledgeOpened(item, selectedPane.get(recordKey(item)) || item.pane?.key);
 }
 
@@ -1486,7 +1494,7 @@ function openCompletionLink() {
   const agent = findCompletionAgent(machine, target);
   if (!agent) return toast(t('pushConversationUnavailable'));
   appSettings.close();
-  openRecord(withMachine(agent, machine), { target: 'agents', node: scope === 'all' ? scope : machine.id });
+  openRecord(withMachine(agent, machine), { target: 'agents', node: scope === 'all' ? scope : machine.id, focusComposer: false });
 }
 
 function openSearchResult({ node, id, pane, route: target, name }) {
@@ -1511,7 +1519,6 @@ function openSearchResult({ node, id, pane, route: target, name }) {
     return;
   }
   openRecord(item);
-  if (!mobile.matches) focus('detail-name');
 }
 
 async function acknowledgeOpened(item, pane) {
@@ -1604,7 +1611,6 @@ function openDirectionMember(machine, member) {
   const targetScope = scope === 'all' ? scope : machine.id;
   if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
   openRecord(withMachine(member.agent, machine));
-  if (!mobile.matches) focus('detail-name');
 }
 
 function showSubdirectionForm(target, trigger) {
@@ -3055,7 +3061,6 @@ function openKanbanAgent(machine, agent) {
   const node = scope === 'all' ? scope : machine.id;
   if (supportsChat(agent) && agent.blockedReason !== 'hook_review') {
     openRecord(withMachine(agent, machine), { target: 'agents', node });
-    if (!mobile.matches) focus('detail-name');
   } else {
     if (route !== 'agents' || scope !== node) navigate('agents', node);
     openDirectionMember(machine, { agent, pane: agent.pane, title: agent.title, chat: false });
@@ -3716,7 +3721,9 @@ async function refresh(force = false) {
     if (launching && route === 'agents') {
       const machine = machines.find(({ id }) => id === launching.node);
       const agent = machine?.agents?.find(({ pane }) => pane.key === launching.pane);
-      if (agent && !agent.exited && (scope === 'all' || scope === machine.id)) openRecord(withMachine(agent, machine));
+      if (agent && !agent.exited && (scope === 'all' || scope === machine.id)) {
+        openRecord(withMachine(agent, machine), { focusComposer: false });
+      }
     }
   } catch (error) {
     if (signedIn && force) toast(error.message);

@@ -517,12 +517,16 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     };
     const desktop = await testPage({ width: 1440, height: 900 });
     const group = desktop.locator('#groups');
+    const desktopInput = desktop.locator('#chat-input');
     const detail = (page, title) => page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
     const welcome = desktop.locator('#workspace-welcome img');
     await welcome.waitFor();
     const welcomePosition = await welcome.boundingBox();
     assert.equal(await group.locator('.group-header > h3 button').count(), 0);
     await group.getByText(first.title, { exact: true }).click();
+    assert.equal(await desktopInput.evaluate((field) => field === document.activeElement), true);
+    await desktop.keyboard.insertText('Typed on open');
+    assert.equal(await desktopInput.inputValue(), 'Typed on open');
     const firstPath = new URL(desktop.url()).pathname;
     assert.match(firstPath, /^\/agents\/[a-f0-9-]{36}$/);
     await group.getByText(second.title, { exact: true }).click();
@@ -574,6 +578,7 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     const mobile = await testPage({ width: 390, height: 844 }, true);
     await mobile.locator('#groups').getByText(first.title, { exact: true }).tap();
     await detail(mobile, first.title);
+    assert.equal(await mobile.locator('#chat-input').evaluate((field) => field === document.activeElement), true);
     await mobile.reload();
     await detail(mobile, first.title);
     assert.equal(await mobile.locator('#detail').isVisible(), true);
