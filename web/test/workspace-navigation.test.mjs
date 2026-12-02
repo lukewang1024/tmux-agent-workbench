@@ -398,7 +398,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
     await header.locator('#kanban-trigger').click();
     await board.waitFor();
     assert.equal(new URL(page.url()).pathname.split('/')[1], path);
-    await board.getByRole('button', { name: 'Close', exact: true }).click();
+    await board.locator('#kanban-close').click();
     await board.waitFor({ state: 'hidden' });
   }
 
