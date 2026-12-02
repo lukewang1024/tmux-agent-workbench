@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
 
@@ -642,6 +643,118 @@ test('workspace search groups records and opens Kanban tasks from every page', {
     } finally {
       await page.close();
     }
+  }
+});
+
+test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', windowIndex: 1, index: 0 };
+  const agent = { id: 'build', title: 'Build agent', kind: 'codex', state: 'blocked', pane, chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', blockedReason: 'hook_review' };
+  const messages = workbenchHistoryMessages([
+    ...Array.from({ length: 6 }, (_, index) => ({
+      id: index + 1, role: 'user', text: Array.from({ length: 6 }, (_, line) => 'Turn ' + (index + 1) + ' line ' + line).join('\n'),
+    })),
+    { id: 7, role: 'user', text: '[Workbench direction · User assignment]\nCheck the release.' },
+    { id: 8, role: 'user', text: '[Workbench direction · Subagent report · %7]\nChecks complete.' },
+    { id: 9, role: 'user', text: '[Workbench Inbox · 用户补充]\nKeep this in the original direction.' },
+    { id: 10, role: 'user', text: '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]'
+      + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
+      + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
+    { id: 11, role: 'user', text: '[Workbench direction · subagent updates]\n[{"pane":"%7","title":"Verifier","state":"blocked"}]'
+      + '\nUse direction status for the live roster. These members just became blocked.' },
+  ]);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatQueue: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages, before: null } });
+    if (pathname === '/api/chat-queue') return route.fulfill({ json: { thread: agent.thread, items: [messages[8]] } });
+    if (pathname === '/api/confirmations') return route.fulfill({ json: { items: [] } });
+    return route.fulfill({ json: { tasks: [] } });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const chatPath = new URL(page.url()).pathname;
+    const first = page.locator('[data-history-id="1"]');
+    const second = page.locator('[data-history-id="2"]');
+    await first.locator('[data-collapsed]').waitFor();
+    assert.equal(await second.locator('[data-collapsed]').count(), 0);
+    const notice = page.getByRole('article', { name: 'Confirmation answered' });
+    await notice.getByText('Verify #15').waitFor();
+    assert.equal(await notice.locator('.message-content strong').innerText(), 'Yes.');
+    assert.doesNotMatch(await notice.innerText(), /already handled|28ed0471/);
+    for (const mode of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: mode });
+      await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, mode);
+      for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['inbox', '--terminal-ansi-6'],
+        ['assignment', '--assignment-line, var(--state-idle)'], ['report', '--report-line, var(--state-done)'],
+        ['attention', '--state-working']]) {
+        assert.equal(await page.locator('.workbench-' + className).evaluate((element, property) => {
+          const { borderInlineStartColor, borderInlineStartWidth } = getComputedStyle(element);
+          const sample = document.createElement('span');
+          element.append(sample);
+          sample.style.color = 'var(' + property + ')';
+          const expected = getComputedStyle(sample).color;
+          sample.remove();
+          return borderInlineStartWidth === '3px' && borderInlineStartColor === expected;
+        }, color), true, className + ' in ' + mode);
+      }
+    }
+    await page.locator('#chat-activity').click();
+    await page.locator('.chat-queue-panel .workbench-inbox').getByText('Inbox', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+
+    const search = page.locator('#workspace-search');
+    const input = search.getByRole('combobox');
+    const composer = page.locator('#chat-input');
+    await page.keyboard.press('Control+k');
+    await input.waitFor();
+    await input.pressSequentially('focus message');
+    assert.equal(await search.getByRole('option', { selected: true }).innerText(), 'Focus message input');
+    await input.press('Enter');
+    assert.equal(await composer.evaluate((field) => field === document.activeElement), true);
+    await page.keyboard.type('Keep this draft');
+
+    const invoker = page.locator('#chat-open-terminal');
+    await invoker.press('Enter');
+    const terminal = page.locator('#agent-terminal');
+    await terminal.waitFor();
+    await page.keyboard.press('Control+k');
+    await input.waitFor();
+    assert.equal(await search.getByRole('option', { name: 'Focus message input' }).count(), 0);
+    await input.pressSequentially('close terminal');
+    await input.press('Enter');
+    await terminal.waitFor({ state: 'hidden' });
+    assert.equal(await invoker.evaluate((control) => control === document.activeElement), true);
+    assert.equal(new URL(page.url()).pathname, chatPath);
+    assert.equal(await composer.inputValue(), 'Keep this draft');
+
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    const turns = page.getByRole('spinbutton', { name: 'Recent chat turns to keep expanded' });
+    assert.equal(await turns.inputValue(), '5');
+    await turns.fill('6');
+    await turns.press('Tab');
+    await first.locator('[data-collapsed]').waitFor({ state: 'hidden' });
+    await page.reload();
+    await notice.waitFor();
+    assert.equal(await first.locator('[data-collapsed]').count(), 0);
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    assert.equal(await turns.inputValue(), '6');
+    await turns.fill('2');
+    await turns.press('Tab');
+    assert.equal(await second.locator('[data-collapsed]').count(), 1);
+  } finally {
+    await page.close();
   }
 });
 

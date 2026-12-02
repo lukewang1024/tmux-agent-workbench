@@ -3,24 +3,21 @@ import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 const userLimits = { threshold: 3, previewLines: 3 };
 const reportLimits = { threshold: 1, previewLines: 1 };
 const assistantLimits = { threshold: 12, previewLines: 6 };
-const unfoldedTurns = 3;
+const workbenchNotices = new Set(['confirmation', 'inbox', 'directionNotice', 'workspaceNotice', 'terminalNotice', 'handoff']);
+export const defaultUnfoldedTurns = 5;
 
-export function* historicalMessageLimits(rows) {
+export function* historicalMessageLimits(rows, unfoldedTurns = defaultUnfoldedTurns) {
   // Older pages can arrive after the newest page, so use message order.
-  const recentUsers = [];
-  for (const { id, role } of rows.values()) {
-    if (role !== 'user' || (recentUsers.length === unfoldedTurns && id < recentUsers[0])) continue;
-    recentUsers.push(id);
-    recentUsers.sort((left, right) => left - right);
-    if (recentUsers.length > unfoldedTurns) recentUsers.shift();
-  }
-  if (recentUsers.length < unfoldedTurns) return;
+  const users = [];
+  for (const { id, role } of rows.values()) if (role === 'user') users.push(id);
+  if (users.length < unfoldedTurns) return;
+  const boundary = unfoldedTurns ? users.sort((left, right) => right - left)[unfoldedTurns - 1] : Infinity;
 
   for (const row of rows.values()) {
-    if (row.id >= recentUsers[0]) continue;
+    if (row.id >= boundary) continue;
     if (row.role === 'workbench' && row.workbench?.kind === 'report') {
       yield [row.id, reportLimits];
-    } else if (row.role === 'user') {
+    } else if (row.role === 'user' || (row.role === 'workbench' && workbenchNotices.has(row.workbench?.kind))) {
       yield [row.id, userLimits];
     } else if (row.role === 'assistant') {
       yield [row.id, assistantLimits];
@@ -49,14 +46,15 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
   body.append(fold);
 
   let canFold = false;
+  let historical = true;
   let manualOpen;
 
   function paint() {
-    const collapsed = canFold && !manualOpen;
+    const collapsed = historical && canFold && !manualOpen;
     fold.toggleAttribute('data-collapsed', collapsed);
     // Keep clipped links and controls out of keyboard navigation.
     full.inert = collapsed;
-    toggle.hidden = !canFold;
+    toggle.hidden = !historical || !canFold;
     toggle.setAttribute('aria-expanded', String(!collapsed));
     label.textContent = t(collapsed ? 'expandMessage' : 'collapseMessage');
   }
@@ -82,7 +80,11 @@ export function prepareMessageFold(element, id, { threshold, previewLines }, t) 
   }
 
   full.addEventListener('load', () => update(measure()), true);
-  return { measure, update };
+  return { measure, update, setHistorical(value) {
+    if (historical === value) return;
+    historical = value;
+    paint();
+  } };
 }
 
 export function refreshMessageFolds(folds) {

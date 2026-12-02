@@ -27,6 +27,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     const response = item.resolution;
     const waiting = response?.awaitingDelivery?.length > 0;
     const entry = make('details', 'confirmation-item');
+    entry.dataset.state = response ? 'answered' : 'pending';
     entry.open = expanded.has(item.id);
     entry.addEventListener('toggle', () => {
       if (!entry.isConnected) return;

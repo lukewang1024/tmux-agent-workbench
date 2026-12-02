@@ -25,10 +25,10 @@ function searchIndex(machines) {
   return [...entries.values()];
 }
 
-const categories = { agents: 'agents', sessions: 'sessions', kanban: 'searchTasks' };
+const categories = { commands: 'searchCommands', agents: 'agents', sessions: 'sessions', kanban: 'searchTasks' };
 
 export function mountWorkspaceSearch(dialog, trigger, {
-  t, language, canOpen, beforeOpen, machines, canSearchTasks, readTasks, openRecord, mark,
+  t, language, canOpen, beforeOpen, commands, machines, canSearchTasks, readTasks, openRecord, mark,
 }) {
   const sheet = mountSheet(dialog);
   const input = dialog.querySelector('input');
@@ -60,9 +60,10 @@ export function mountWorkspaceSearch(dialog, trigger, {
   }
 
   function activate(entry) {
-    if (!canOpen()) return;
+    if (!canOpen() || !entry || (entry.available && !entry.available())) return;
     sheet.close();
-    openRecord(entry);
+    if (entry.run) entry.run();
+    else openRecord(entry);
   }
 
   function render(reset = false) {
@@ -75,7 +76,11 @@ export function mountWorkspaceSearch(dialog, trigger, {
     const order = exactTask ? ['kanban', 'agents', 'sessions'] : Object.keys(categories);
     const score = (entry) => entry.route === 'kanban' && exactTask && String(entry.id) === idQuery ? -1
       : entry.searchable === query ? 0 : entry.searchable.startsWith(query) ? 1 : 2;
-    const matching = [...entries, ...(query ? tasks : [])].filter((entry) =>
+    const actions = commands.filter(({ available }) => available()).map((command) => {
+      const name = t(command.label);
+      return { ...command, name, route: 'commands', searchable: normalize(name) };
+    });
+    const matching = [...actions, ...entries, ...(query ? tasks : [])].filter((entry) =>
       words.every((word) => entry.searchable.includes(word)
         || (entry.route === 'kanban' && word.replace(/^#/, '') === String(entry.id))));
     results = [];
@@ -103,8 +108,9 @@ export function mountWorkspaceSearch(dialog, trigger, {
         const meta = route === 'kanban'
           ? ['#' + entry.id, entry.state && t('kanbanState_' + entry.state)].filter(Boolean).join(' · ')
           : entry.machine;
-        copy.append(make('b', '', entry.name), make('small', '', meta));
-        row.append(mark(entry), copy, glyph('next'));
+        copy.append(make('b', '', entry.name));
+        if (meta) copy.append(make('small', '', meta));
+        row.append(entry.icon ? glyph(entry.icon) : mark(entry), copy, glyph('next'));
         options.push(row);
         results.push(entry);
         group.append(row);
@@ -115,7 +121,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     list.hidden = !results.length;
     const notice = query && taskRequest ? 'kanbanLoading'
       : query && taskError ? 'searchTasksUnavailable'
-      : !results.length ? (query ? 'noSearchResults' : withTasksHint()) : '';
+      : !results.length ? (query ? 'noSearchResults' : placeholder()) : '';
     status.hidden = !notice;
     status.textContent = notice ? t(notice) : '';
     input.setAttribute('aria-expanded', String(Boolean(results.length)));
@@ -142,7 +148,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     render(Boolean(id && tasks.some((task) => String(task.id) === id)));
   }
 
-  const withTasksHint = () => canSearchTasks() ? 'searchPlaceholder' : 'searchWorkspaceRecords';
+  const placeholder = () => canSearchTasks() ? 'searchAllWithCommands' : 'searchRecordsWithCommands';
 
   function open() {
     if (!canOpen()) return;
@@ -151,7 +157,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     clear();
     entries = searchIndex(machines());
     const withTasks = canSearchTasks();
-    input.placeholder = t(withTasksHint());
+    input.placeholder = t(placeholder());
     input.setAttribute('aria-label', input.placeholder);
     sheet.open({ trigger });
     if (withTasks) loadTasks();

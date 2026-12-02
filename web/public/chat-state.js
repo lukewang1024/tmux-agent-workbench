@@ -56,7 +56,8 @@ export function workbenchMessage(message, direction, agents, t) {
   if (message.role !== 'workbench') return null;
   if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
-  if (!['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
+  if (['confirmation', 'inbox', 'workspaceNotice', 'terminalNotice', 'handoff'].includes(metadata?.kind)) return metadata;
+  if (!['report', 'status', 'attention', 'assignment', 'directionNotice'].includes(metadata?.kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
   function author(member, fallbackRole = AgentRole.Executor) {
@@ -71,9 +72,12 @@ export function workbenchMessage(message, direction, agents, t) {
   }
 
   if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
-  if (metadata.kind === 'assignment') return { kind: 'assignment', author: author(metadata, AgentRole.Owner) };
+  if (metadata.kind === 'assignment' || metadata.kind === 'directionNotice') {
+    if (metadata.source === 'user') return { kind: 'assignment', source: 'user' };
+    return { kind: metadata.kind, author: author(metadata, AgentRole.Owner), ...(metadata.type && { type: metadata.type }) };
+  }
   const members = Array.isArray(metadata.members) ? metadata.members : [];
-  return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
+  return { kind: metadata.kind, members: members.filter((member) => typeof member?.state === 'string')
     .map((member) => ({
       author: author(member), state: member.state,
       ...(member.state === 'blocked' && member.blockedReason === 'hook_review' && { blockedReason: member.blockedReason }),
@@ -87,8 +91,8 @@ export function isWorkbenchInbox(agent) {
 
 export function workbenchMessageSender(row, recipient, agents) {
   const message = row.workbench;
-  if (row.role !== 'workbench' || !recipient || !['assignment', 'report'].includes(message?.kind)) return null;
-  const fromInbox = message.kind === 'assignment' && message.source === 'inbox';
+  if (row.role !== 'workbench' || !recipient || !['assignment', 'report', 'directionNotice', 'inbox'].includes(message?.kind)) return null;
+  const fromInbox = (message.kind === 'assignment' && message.source === 'inbox') || message.kind === 'inbox';
   const toInbox = message.kind === 'report' && isWorkbenchInbox(recipient);
   const title = typeof message.title === 'string' ? message.title.trim() : '';
   const matches = agents.filter((agent) => {

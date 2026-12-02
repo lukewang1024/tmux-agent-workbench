@@ -327,6 +327,8 @@ a.kanban-task-source { color: var(--accent); }
 .confirmation-board, .confirmation-list, .confirmation-body, .confirmation-form { display: grid; gap: 8px; }
 .confirmation-more { justify-self: start; min-height: 32px; font-size: 12px; }
 .confirmation-item { border: 1px solid var(--line); border-radius: 8px; }
+.confirmation-item[data-state="pending"] { border-inline-start: 3px solid var(--state-working); }
+.confirmation-item[data-state="answered"] { border-inline-start: 3px solid var(--terminal-ansi-5); }
 .confirmation-item > summary {
   display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 6px 9px;
   cursor: pointer; list-style: none;
@@ -499,10 +501,17 @@ a.kanban-task-source { color: var(--accent); }
 .message-content hr { border: 0; border-top: 1px solid var(--line); }
 .message-meta { display: flex; align-items: flex-start; gap: 5px; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
 .turn-stopped { margin: 0; color: var(--muted); font-size: 12px; }
-.message:is(.workbench-report, .workbench-assignment, .workbench-task) { border-inline-start: 3px solid; padding-inline-start: 7px; }
-.message.workbench-report { border-inline-start-color: var(--report-line, var(--state-done)); }
-.message.workbench-assignment { border-inline-start-color: var(--assignment-line, var(--state-idle)); }
-.message.workbench-task { border-inline-start-color: var(--accent); }
+.workbench-message { border-inline-start: 3px solid var(--workbench-notice-line, var(--muted)); padding-inline-start: 7px; }
+.workbench-report { --workbench-notice-line: var(--report-line, var(--state-done)); }
+.workbench-assignment { --workbench-notice-line: var(--assignment-line, var(--state-idle)); }
+.workbench-task { --workbench-notice-line: var(--accent); }
+.workbench-confirmation { --workbench-notice-line: var(--terminal-ansi-5); }
+.workbench-attention { --workbench-notice-line: var(--state-working); }
+:is(.workbench-inbox, .workbench-directionNotice, .workbench-workspaceNotice, .workbench-terminalNotice, .workbench-handoff) {
+  --workbench-notice-line: var(--terminal-ansi-6);
+}
+.workbench-field-label { display: block; color: var(--muted); font-size: 11px; font-weight: 600; }
+.workbench-confirmation-question { margin-block: 4px 8px; }
 .task-notice-title { display: block; color: var(--ink); font-weight: 680; }
 .message-meta .glyph { flex: none; inline-size: 14px; block-size: 14px; margin-block-start: 2px; }
 .report-source { overflow-wrap: anywhere; }
@@ -1027,6 +1036,7 @@ button { touch-action: manipulation; }
 .metric .reset { color: var(--muted); font-size: 11px; }
 .preference-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-block-size: 42px; font-size: 13px; }
 .preference-row .picker-button { max-inline-size: 62%; }
+.preference-row > input[type="number"] { inline-size: 6ch; }
 .preference-row > input[type="checkbox"] { flex: none; margin: 0; }
 .passkey-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 5px; }
 .passkey-actions .secondary { min-block-size: 32px; font-size: 12px; }

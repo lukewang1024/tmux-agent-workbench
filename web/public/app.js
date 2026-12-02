@@ -17,7 +17,7 @@ import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
-import { historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
+import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
@@ -78,8 +78,14 @@ const fileMarkdown = window.markdownit(markdownOptions);
 fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.test(href) && Boolean(workspaceLink(href)));
 let linkMode = linkPreference();
 const kanbanEmptyLanesKey = 'workbench.kanban.show-empty-lanes';
+const unfoldedTurnsKey = 'workbench.chat.unfolded-turns';
 let showEmptyKanbanLanes = false;
+let unfoldedTurns = defaultUnfoldedTurns;
 try { showEmptyKanbanLanes = localStorage.getItem(kanbanEmptyLanesKey) === 'true'; } catch {}
+try {
+  const saved = localStorage.getItem(unfoldedTurnsKey);
+  if (saved !== null && /^\d+$/.test(saved) && Number.isSafeInteger(Number(saved))) unfoldedTurns = Number(saved);
+} catch {}
 const macChromiumApp = window.matchMedia('(display-mode: standalone)').matches
   && /^mac/i.test(navigator.userAgentData?.platform || navigator.platform)
   && /\b(?:Chrome|Edg)\//.test(navigator.userAgent);
@@ -220,6 +226,19 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
     closeTransientPanels();
     appSettings.close();
   },
+  commands: [
+    {
+      key: 'focus-composer', label: 'commandFocusComposer', icon: 'reply',
+      available: () => route === 'agents' && canWrite() && !terminalDialog.open
+        && !chatInput.disabled && chatInput.getClientRects().length > 0,
+      run: () => focus('chat-input'),
+    },
+    {
+      key: 'close-terminal', label: 'commandCloseTerminal', icon: 'terminal',
+      available: () => terminalDialog.open,
+      run: back,
+    },
+  ],
   openRecord: openSearchResult,
   machines: scopedMachines,
   canSearchTasks: () => localAccess && (scope === 'all' || scope === 'local'),
@@ -2265,9 +2284,12 @@ function directionStateName(state, blockedReason) {
 function readableMessages(rows) {
   return rows.map((row) => {
     const workbench = transcript?.workbench.get(row.id);
-    if (workbench?.kind === 'report') return [workbench.author, row.text].filter(Boolean).join('\n');
-    if (workbench?.kind === 'assignment') return [t('directionAssignmentFrom') + ' ' + workbench.author, row.text].join('\n');
-    if (workbench?.kind === 'task') return [t('kanbanNotice', { id: workbench.id }), workbench.title, row.text].join('\n');
+    if (workbench) {
+      const { label, fromLabel } = workbenchNoticeStyle(workbench);
+      const heading = workbench.author ? [fromLabel || label, workbench.author].join(' ') : label;
+      return [heading, workbench.title,
+        workbenchNoticeText(workbench, row.text)].filter(Boolean).join('\n');
+    }
     return row.quote
       ? [quoteLabel(row.quote), row.quote.excerpt.split('\n').map((line) => '> ' + line).join('\n'), row.text]
         .filter(Boolean).join('\n\n')
@@ -2497,7 +2519,8 @@ function showChatActivity() {
   }
 }
 
-const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment' };
+const quoteLabels = { assistant: 'quotedAgent', user: 'quotedUser', report: 'quotedReport', assignment: 'quotedAssignment',
+  notice: 'quotedWorkbenchNotice' };
 
 function quoteLabel(quote) { return t(quoteLabels[quote.role]); }
 
@@ -2508,8 +2531,10 @@ function quoteBlock(quote) {
   return block;
 }
 
-function workbenchMessageHeading({ kind, author }, row, pick) {
-  const assignment = kind === 'assignment';
+function workbenchMessageHeading(notice, row, pick) {
+  const { kind, title } = notice;
+  const author = notice.author || (kind === 'inbox' ? 'Inbox' : '');
+  const { label, icon, fromLabel } = workbenchNoticeStyle(notice);
   const meta = make('div', 'message-meta');
   const source = make('span', 'report-source');
   const from = activeKey;
@@ -2520,7 +2545,7 @@ function workbenchMessageHeading({ kind, author }, row, pick) {
     return agent ? { machine, agent } : null;
   };
   let name = make('strong', 'report-author', author);
-  if (sender()) {
+  if (author && sender()) {
     name = button(author, 'report-author report-author-link', (event) => {
       if (transcript?.selected) return;
       event.stopPropagation();
@@ -2532,10 +2557,56 @@ function workbenchMessageHeading({ kind, author }, row, pick) {
     });
     name.dataset.tooltip = t('openMessageSender', { name: author });
   }
-  source.append(t(assignment ? 'directionAssignmentFrom' : 'directionReportFrom') + ' ', name);
+  source.append(fromLabel || label);
+  if (author) source.append(' ', name);
+  if (title) source.append(make('strong', 'task-notice-title', title));
   if (pick) meta.append(pick);
-  meta.append(glyph(assignment ? 'select' : 'megaphone'), source);
+  meta.append(glyph(icon), source);
   return meta;
+}
+
+function workbenchNoticeStyle({ kind, type, source, id }) {
+  if (kind === 'assignment') return {
+    label: t(source === 'user' ? 'workbenchUserAssignment' : 'directionAssignment'), icon: 'select',
+    ...(source !== 'user' && { fromLabel: t('directionAssignmentFrom') }),
+  };
+  if (kind === 'report') return {
+    label: t('directionReport'), icon: 'megaphone', fromLabel: t('directionReportFrom'),
+  };
+  if (kind === 'task') return { label: t('kanbanNotice', { id }), icon: 'kanban' };
+  if (kind === 'inbox') return { label: t('workbenchInboxNotice'), icon: 'bell', fromLabel: t('workbenchNoticeFrom') };
+  const styles = {
+    confirmation: ['workbenchConfirmationResolved', 'check'],
+    workspaceNotice: ['workbenchWorkspaceNotice', 'agents'],
+    terminalNotice: ['workbenchTerminalNotice', 'terminal'],
+    handoff: ['workbenchHandoff', 'reply'],
+    attention: ['workbenchAttention', 'bell'],
+    status: ['directionStatus', 'agents'],
+  };
+  const directionLabels = {
+    'assignment update': 'workbenchAssignmentUpdate',
+    'scope update': 'workbenchScopeUpdate',
+    review: 'workbenchReview',
+    note: 'workbenchDirectionNote',
+  };
+  const [label, icon] = kind === 'directionNotice'
+    ? [Object.hasOwn(directionLabels, type) ? directionLabels[type] : 'workbenchDirectionNote', 'megaphone']
+    : styles[kind];
+  return { label: t(label), icon };
+}
+
+function workbenchNoticeText({ members, question }, text) {
+  if (members) return members.map(({ author, state, blockedReason }) =>
+    author + ' · ' + directionStateName(state, blockedReason)).join('\n');
+  if (question) return t('workbenchQuestion') + '\n' + question + '\n\n' + t('workbenchAnswer') + '\n' + text;
+  return text;
+}
+
+function paintWorkbenchMessage(element, notice, row, pick) {
+  element.classList.add('workbench-message', 'workbench-' + notice.kind);
+  element.setAttribute('aria-label', workbenchNoticeStyle(notice).label);
+  element.append(notice.kind === 'task' ? kanbanNoticeHeading(notice, pick)
+    : workbenchMessageHeading(notice, row, pick));
 }
 
 function setKanbanTaskLocation(id) {
@@ -2667,13 +2738,9 @@ function renderQueuedMessage(row) {
   const metadata = workbenchMessage(row, active?.direction, machine?.agents || [], t);
   let text = row.text;
   const reply = metadata ? null : parseQuotedPrompt(text);
-  if (metadata?.kind === 'status') {
-    item.append(make('b', 'sheet-note', t('directionStatus')));
-    text = metadata.members.map(({ author, state }) => author + ' · ' + directionStateName(state)).join('\n');
-  } else if (metadata?.kind === 'task') {
-    item.append(kanbanNoticeHeading(metadata));
-  } else if (metadata) {
-    item.append(workbenchMessageHeading(metadata, row));
+  if (metadata) {
+    paintWorkbenchMessage(item, metadata, row);
+    text = workbenchNoticeText(metadata, text);
   } else if (reply) {
     item.append(quoteBlock(reply.quote));
     text = reply.text;
@@ -2820,6 +2887,19 @@ function insertHistoryRows(container, rows) {
   }
 }
 
+function syncMessageFolds(target) {
+  const historical = new Map(historicalMessageLimits(target.rows, unfoldedTurns));
+  for (const [id, fold] of target.folds) fold?.setHistorical(historical.has(id));
+  const newFolds = [];
+  for (const [id, limits] of historical) {
+    if (target.folds.has(id)) continue;
+    const fold = prepareMessageFold(target.elements.get(id), id, limits, t);
+    target.folds.set(id, fold);
+    newFolds.push(fold);
+  }
+  refreshMessageFolds(newFolds);
+}
+
 function renderHistory(target, added, older) {
   const messages = byId('messages');
   const scroller = byId('history');
@@ -2850,10 +2930,7 @@ function renderHistory(target, added, older) {
     const workbench = workbenchMessage(row, active.direction, roster, t);
     const element = make('article', human ? 'message human' : 'message');
     element.dataset.historyId = row.id;
-    if (workbench) {
-      element.classList.add('workbench-' + workbench.kind);
-      target.workbench.set(row.id, workbench);
-    }
+    if (workbench) target.workbench.set(row.id, workbench);
     target.elements.set(row.id, element);
     const pick = make('input', 'message-pick');
     pick.type = 'checkbox';
@@ -2875,9 +2952,10 @@ function renderHistory(target, added, older) {
       }
       select(true);
     };
-    const reply = quoteRole(row) && (row.text.trim() || row.images) ? () => {
+    const referenceText = workbench?.question ? [workbench.title, workbenchNoticeText(workbench, row.text)].join('\n\n') : row.text;
+    const reply = quoteRole(row) && (referenceText.trim() || row.images) ? () => {
       if (target !== transcript) return;
-      const quote = historyQuote(row);
+      const quote = historyQuote({ ...row, text: referenceText });
       if (quote) setDraftQuote(quote);
     } : null;
     bindChatPress(element, startSelection, reply);
@@ -2889,13 +2967,18 @@ function renderHistory(target, added, older) {
       }
       followChatLink(event);
     });
-    if (workbench?.kind === 'report' || workbench?.kind === 'assignment') {
-      const assignment = workbench.kind === 'assignment';
-      element.setAttribute('aria-label', t(assignment ? 'directionAssignment' : 'directionReport'));
-      element.append(workbenchMessageHeading(workbench, row, pick), messageContent(row.text || '', false));
-    } else if (workbench?.kind === 'task') {
-      element.setAttribute('aria-label', t('kanbanNotice', { id: workbench.id }));
-      element.append(kanbanNoticeHeading(workbench, pick), messageContent(row.text, false));
+    if (workbench) {
+      paintWorkbenchMessage(element, workbench, row, pick);
+      if (workbench.question) {
+        const content = messageContent(workbench.question, false);
+        content.classList.add('workbench-confirmation-question');
+        content.prepend(make('small', 'workbench-field-label', t('workbenchQuestion')));
+        const answer = messageContent(row.text, false);
+        answer.prepend(make('small', 'workbench-field-label', t('workbenchAnswer')));
+        const notice = make('div', 'message-content');
+        notice.append(content, answer);
+        element.append(notice);
+      } else element.append(messageContent(workbenchNoticeText(workbench, row.text), false));
     } else {
       element.setAttribute('aria-label', t(human ? 'you' : 'agent'));
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
@@ -2910,14 +2993,7 @@ function renderHistory(target, added, older) {
   });
   insertHistoryRows(messages, rows);
 
-  const newFolds = [];
-  for (const [id, limits] of historicalMessageLimits(target.rows)) {
-    if (target.folds.has(id)) continue;
-    const fold = prepareMessageFold(target.elements.get(id), id, limits, t);
-    target.folds.set(id, fold);
-    newFolds.push(fold);
-  }
-  refreshMessageFolds(newFolds);
+  syncMessageFolds(target);
 
   if (older || anchor) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
@@ -3193,6 +3269,7 @@ async function refresh(force = false) {
 
 function configureSettings() {
   byId('kanban-empty-lanes').checked = showEmptyKanbanLanes;
+  byId('unfolded-chat-turns').value = unfoldedTurns;
   const choices = linkModes.map((value) => ({ value, label: t('linkMode_' + value) }));
   setPicker(byId('link-preference'), t('openLinks'), choices, linkMode, (mode) => {
     linkMode = mode;
@@ -3580,7 +3657,7 @@ function showAgentTerminal(node, pane, title, trigger) {
   const target = node + '/' + pane.key;
   if (terminalDialog.open && terminalDialog.dataset.target === target) return;
   hideAgentTerminal();
-  terminalInvoker = trigger;
+  terminalInvoker = trigger || (document.activeElement !== document.body ? document.activeElement : null);
   terminalDialog.dataset.target = target;
   status('agent-terminal-error');
   byId('agent-terminal-target').textContent = title;
@@ -3749,6 +3826,16 @@ document.addEventListener('click', (event) => {
   event.stopImmediatePropagation();
 }, true);
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
+byId('unfolded-chat-turns').addEventListener('change', ({ currentTarget }) => {
+  const turns = currentTarget.valueAsNumber;
+  if (!Number.isSafeInteger(turns) || turns < 0) {
+    currentTarget.value = unfoldedTurns;
+    return;
+  }
+  unfoldedTurns = turns;
+  try { localStorage.setItem(unfoldedTurnsKey, String(turns)); } catch {}
+  if (transcript) syncMessageFolds(transcript);
+});
 byId('kanban-empty-lanes').addEventListener('change', ({ currentTarget }) => {
   showEmptyKanbanLanes = currentTarget.checked;
   try { localStorage.setItem(kanbanEmptyLanesKey, String(showEmptyKanbanLanes)); } catch {}

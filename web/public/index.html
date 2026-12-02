@@ -332,6 +332,10 @@
               <span>{{openLinks}}</span>
               <button class="picker-button" type="button" id="link-preference"></button>
             </div>
+            <label class="preference-row">
+              <span>{{unfoldedChatTurns}}</span>
+              <input class="picker-button" id="unfolded-chat-turns" type="number" min="0" max="9007199254740991" step="1" required>
+            </label>
             <label class="preference-row" id="kanban-empty-lanes-row" hidden>
               <span>{{kanbanShowEmptyLanes}}</span>
               <input id="kanban-empty-lanes" type="checkbox">
@@ -426,9 +430,9 @@
         <header class="sheet-head search-bar">
           <h2 class="sr-only" id="workspace-search-title">{{searchWorkspace}}</h2>
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
-          <input type="text" inputmode="search" enterkeyhint="search" role="combobox" aria-label="{{searchPlaceholder}}"
+          <input type="text" inputmode="search" enterkeyhint="search" role="combobox" aria-label="{{searchAllWithCommands}}"
             aria-autocomplete="list" aria-controls="workspace-search-results" aria-expanded="false"
-            placeholder="{{searchPlaceholder}}" autocomplete="off" spellcheck="false" autofocus>
+            placeholder="{{searchAllWithCommands}}" autocomplete="off" spellcheck="false" autofocus>
           <button class="plain search-clear" type="button" id="search-clear" hidden>{{searchClear}}</button>
         </header>
         <div class="search-results scrollable" id="workspace-search-results" role="listbox" aria-label="{{searchWorkspace}}" hidden></div>

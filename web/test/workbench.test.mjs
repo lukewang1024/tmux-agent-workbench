@@ -457,12 +457,12 @@ test('assignment and report links resolve only the live sender with the right ow
   assert.equal(sender('assignment', member, { pane: '%2' }, [other]), null);
 });
 
-test('history folding keeps the latest three user turns open across pages', () => {
+test('history folding keeps five user turns open by default and honors a custom count across pages', () => {
   const message = (id, role, workbench) => ({ id, role, workbench });
   const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });
   const rows = new Map();
   const append = (...page) => page.forEach((row) => rows.set(row.id, row));
-  const limits = () => [...historicalMessageLimits(rows)]
+  const limits = (turns = 3) => [...historicalMessageLimits(rows, turns)]
     .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
     .sort(([left], [right]) => left - right);
   append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
@@ -479,6 +479,9 @@ test('history folding keeps the latest three user turns open across pages', () =
   append(message(160, 'user'));
   assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [30, 3, 3], [50, 12, 6],
     [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
+  assert.deepEqual([...historicalMessageLimits(rows)].map(([id]) => id), [2, 5]);
+  assert.deepEqual(limits(7), []);
+  assert.ok(limits(0).some(([id]) => id === 160));
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
@@ -1964,7 +1967,7 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
   assert.notEqual(...workers);
 });
 
-test('chat history leaves roster notices out of the timeline and keeps reports and confirmations available', async (t) => {
+test('chat history hides routine roster notices and keeps actionable blockers, reports, and confirmations', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'http://localhost:7080';
   store.writeKeys([{ id: 'fixture-browser' }]);
@@ -1984,6 +1987,7 @@ test('chat history leaves roster notices out of the timeline and keeps reports a
         user(22, '[Workbench direction · Expert assignment · %7]\nCheck the build'),
         user(23, 'Example roster:\n' + roster),
         user(24, '[Workbench direction · subagent updates]\n[{"pane":"%3","state":"done"}]'),
+        user(25, roster + '\nUse direction status for the live roster. These members just became blocked.'),
       ] };
     },
     cleanup() {},
@@ -1998,12 +2002,55 @@ test('chat history leaves roster notices out of the timeline and keeps reports a
   };
   const latest = await get('/api/history');
   assert.equal(latest.before, 19);
-  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23]);
+  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23, 25]);
   assert.deepEqual(latest.messages[0].workbench, { kind: 'report', pane: '%3', title: 'Build' });
   assert.equal(latest.messages[1].workbench.kind, 'assignment');
   assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
+  assert.deepEqual(latest.messages[3].workbench, { kind: 'attention',
+    members: [{ pane: '%3', title: 'Build', state: 'blocked', blockedReason: 'hook_review' }] });
   assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
   assert.deepEqual(await get('/api/confirmations'), { items: [confirmation] });
+});
+
+test('history recognizes structured collaboration notices and leaves quoted or incomplete text as user messages', () => {
+  const confirmation = [
+    '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]',
+    '#15 本机验收', '', 'Question: Can we proceed?', '', 'Answer: Yes, proceed.',
+    '', 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.',
+  ].join('\r\n');
+  const handoff = [
+    'You are taking over an in-progress coding task from another coding agent.',
+    'Continue the task autonomously from the existing working directory. Inspect the',
+    'current worktree before editing. Use the summary as the current state and consult',
+    "the source agent's transcript only if the summary points to it or more detail is",
+    'needed. Do not merely acknowledge this handoff or wait for confirmation: begin',
+    'working toward the stated objective immediately.',
+    '', '[workbench context]', 'source_session: Workspace', 'source_window: Release task', 'source_pane: %7',
+    'source_agent: codex', 'source_profile: codex', 'target_profile: other', 'cwd: /tmp/private',
+    'repo_root: unknown', 'branch: main', 'HEAD: unknown', 'timestamp: 2026-12-01T09:00:00Z',
+    '', '[agent handoff]', 'Run verification next.',
+  ].join('\n');
+  const cases = [
+    [confirmation, { kind: 'confirmation', id: '28ed0471-72fb-4fe9-9611-db0d9ce784b1',
+      title: '#15 本机验收', question: 'Can we proceed?' }, 'Yes, proceed.'],
+    ['[Workbench direction · User assignment]\nReview it.', { kind: 'assignment', source: 'user' }, 'Review it.'],
+    ['[Workbench Inbox · 用户补充] Supplement\nDetails', { kind: 'inbox', title: '用户补充' }, 'Supplement\n\nDetails'],
+    ['[Workbench 跨方向依赖 · Sample]\nPlease review.', { kind: 'workspaceNotice', title: '跨方向依赖 · Sample' }, 'Please review.'],
+    ['[Workbench #8 / Candidate ready]\nReview link', { kind: 'workspaceNotice', title: '#8 / Candidate ready' }, 'Review link'],
+    ['[Workbench direction · 全屏 TUI 切换回执]\nThe switch failed.', { kind: 'terminalNotice' }, 'The switch failed.'],
+    [handoff, { kind: 'handoff', title: 'Release task' }, 'Run verification next.'],
+    ...['assignment update', 'scope update', 'review', 'note'].map((type) => [
+      '[Workbench direction · Expert ' + type + ' · %7] Next steps',
+      { kind: 'directionNotice', type, pane: '%7' },
+      'Next steps',
+    ]),
+  ];
+  const rows = cases.map(([text]) => ({ role: 'user', text }));
+  assert.deepEqual(workbenchHistoryMessages(rows),
+    cases.map(([, workbench, text]) => ({ role: 'workbench', workbench, text })));
+  const ordinary = ['Example:\n' + confirmation, confirmation.split('\r\n\r\nApply')[0], '[Workbench random label]\nTest']
+    .map((text) => ({ role: 'user', text }));
+  assert.deepEqual(workbenchHistoryMessages([...ordinary, { ...rows[0], images: 1 }]), [...ordinary, { ...rows[0], images: 1 }]);
 });
 
 test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {
