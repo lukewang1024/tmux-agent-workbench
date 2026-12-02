@@ -239,9 +239,18 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
             click(25, row_one)
             wait(lambda: 'Card 1' in task_rows()[0] and json.loads((kanban / 'pins.json').read_text()) == [1],
                  'mouse pins a task and moves it to the top')
+            def web_summary():
+                return json.loads(subprocess.check_output([core, 'web-tasks'], env=env, text=True))['tasks']
+
+            assert [task['id'] for task in web_summary() if task['pinned']] == [1]
             tmux('send-keys', '-t', sidebar, 'Home', 'p')
-            wait(lambda: 'Card 6' in task_rows()[0] and json.loads((kanban / 'pins.json').read_text()) == [],
-                 'keyboard unpins a task')
+            wait(lambda: 'Card 6' in task_rows()[0] and not any(task['pinned'] for task in web_summary()),
+                 'keyboard unpins a task in the Web catalog')
+
+            subprocess.check_call([core, 'web-task-pin', '3', 'true'], env=env, stdout=subprocess.DEVNULL)
+            wait(lambda: 'Card 3' in task_rows()[0], 'Web pin appears in the running Sidebar')
+            subprocess.check_call([core, 'web-task-pin', '3', 'false'], env=env, stdout=subprocess.DEVNULL)
+            wait(lambda: 'Card 6' in task_rows()[0], 'Web unpin appears in the running Sidebar')
 
             drain(.2)
             tmux('send-keys', '-t', sidebar, 'Home', 'Enter')
