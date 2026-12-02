@@ -4830,6 +4830,8 @@ pub(crate) fn agent_kind_name(kind: crate::model::AgentKind) -> &'static str {
         crate::model::AgentKind::Claude => "claude",
         crate::model::AgentKind::Trae => "trae",
         crate::model::AgentKind::Opencode => "opencode",
+        crate::model::AgentKind::Pi => "pi",
+        crate::model::AgentKind::Antigravity => "antigravity",
     }
 }
 
@@ -4878,6 +4880,9 @@ fn meaningful_topic(topic: &str) -> bool {
 }
 
 pub(crate) fn agent_status(agent: &AgentSnapshot) -> String {
+    if agent.kind.observation_only() && agent.display_state == DisplayState::Unknown {
+        return crate::ui_language::text("Status unavailable", "无法识别状态").to_owned();
+    }
     if agent.needs_hook_review() {
         return crate::ui_language::text("Hook review", "Hook 待确认").to_owned();
     }

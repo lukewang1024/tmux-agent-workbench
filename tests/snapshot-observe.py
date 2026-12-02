@@ -2,6 +2,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,42 @@ def main():
             closed = close_group(retained, dead)
             assert closed.returncode == 0, closed.stderr
             assert retained not in tmux("list-sessions", "-F", "#{session_id}").splitlines()
+            native_panes = {}
+            for command, kind in (("pi", "pi"), ("agy", "antigravity")):
+                executable = root / command
+                shutil.copyfile(agent, executable)
+                executable.chmod(0o700)
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, str(executable))
+                native_panes[pane] = kind
+            node = shutil.which("node")
+            if node:
+                script = root / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+                script.parent.mkdir(parents=True)
+                script.write_text("setInterval(() => {}, 1000);")
+                npm_bin = root / "npm/bin/pi"
+                npm_bin.parent.mkdir(parents=True)
+                npm_bin.symlink_to(script)
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(npm_bin))
+                native_panes[pane] = "pi"
+                unrelated = root / "pi.js"
+                shutil.copyfile(script, unrelated)
+                ignored = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(unrelated))
+            for _ in range(40):
+                view = observe("--sidebar")
+                rows = {row["target"]["pane_id"]: row for row in view["agents"]}
+                if native_panes.keys() <= rows.keys():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError(view)
+            if node:
+                assert ignored not in rows, rows
+            sidebar_ids = {row.get("id") for row in view["sidebar"]["agentRows"]}
+            for pane, kind in native_panes.items():
+                row = rows[pane]
+                assert row["kind"] == kind and row["display_state"] == "unknown", row
+                assert row["instance_id"] in sidebar_ids, row
+                assert close(pane, row["instance_id"]).returncode != 0
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
             print("PASS read-only inventory and guarded close target exact live tmux panes")

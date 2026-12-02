@@ -294,6 +294,7 @@
     "openAgentNotice": "Open",
     "passkeyRequired": "Sign-in required",
     "unknownStatus": "Checking",
+    "providerStatusUnavailable": "Status unavailable",
     "pending": "Pending",
     "offline": "Offline",
     "online": "Online",

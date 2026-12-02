@@ -2186,8 +2186,8 @@ test('history recognizes structured collaboration notices and leaves quoted or i
     ['[Workbench 跨方向依赖 · Sample]\nPlease review.', { kind: 'workspaceNotice', title: '跨方向依赖 · Sample' }, 'Please review.'],
     ['[Workbench #8 / Candidate ready]\nReview link', { kind: 'workspaceNotice', title: '#8 / Candidate ready' }, 'Review link'],
     ['[Workbench direction · 全屏 TUI 切换回执]\nThe switch failed.', { kind: 'terminalNotice' }, 'The switch failed.'],
-    ['[自动巡检 watch-cbfe98916a] !1011 有新评论。\r\nhttps://example.com/mr/1011\r\n通知编号 watch-cbfe98916a',
-      { kind: 'watch', title: 'watch-cbfe98916a' }, '!1011 有新评论。\nhttps://example.com/mr/1011'],
+    ['[自动巡检 watch-fixture01] Scheduled check found a new result.\r\nhttps://example.com/check/42\r\n通知编号 watch-fixture01',
+      { kind: 'watch', title: 'watch-fixture01' }, 'Scheduled check found a new result.\nhttps://example.com/check/42'],
     [handoff, { kind: 'handoff', title: 'Release task' }, 'Run verification next.'],
     ...['assignment update', 'scope update', 'review', 'note'].map((type) => [
       '[Workbench direction · Expert ' + type + ' · %7] Next steps',

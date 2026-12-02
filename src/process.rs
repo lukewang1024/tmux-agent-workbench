@@ -64,18 +64,20 @@ pub(crate) fn accepts_terminal_input(agent: &AgentProcess) -> bool {
 }
 
 fn interactive_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
-    !args.iter().skip(1).any(|arg| {
-        let arg = arg.to_string_lossy();
-        match kind {
-            AgentKind::Codex | AgentKind::Trae => {
-                matches!(arg.as_ref(), "exec" | "app-server" | "mcp-server")
+    !kind.observation_only()
+        && !args.iter().skip(1).any(|arg| {
+            let arg = arg.to_string_lossy();
+            match kind {
+                AgentKind::Codex | AgentKind::Trae => {
+                    matches!(arg.as_ref(), "exec" | "app-server" | "mcp-server")
+                }
+                AgentKind::Claude => {
+                    matches!(arg.as_ref(), "-p" | "--print") || arg.starts_with("--print=")
+                }
+                AgentKind::Opencode => matches!(arg.as_ref(), "run" | "serve" | "web"),
+                AgentKind::Pi | AgentKind::Antigravity => false,
             }
-            AgentKind::Claude => {
-                matches!(arg.as_ref(), "-p" | "--print") || arg.starts_with("--print=")
-            }
-            AgentKind::Opencode => matches!(arg.as_ref(), "run" | "serve" | "web"),
-        }
-    })
+        })
 }
 
 fn foreground_ids(rows: &str) -> HashSet<u32> {
@@ -300,6 +302,8 @@ fn agent_aliases() -> HashMap<String, AgentKind> {
         ("trae".into(), AgentKind::Trae),
         ("traex".into(), AgentKind::Trae),
         ("opencode".into(), AgentKind::Opencode),
+        ("pi".into(), AgentKind::Pi),
+        ("agy".into(), AgentKind::Antigravity),
     ])
 }
 
@@ -520,13 +524,33 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
         if !matches!(runtime, "node" | "bun" | "deno") {
             return None;
         }
-        process.cmd().iter().find_map(|arg| {
-            identify_token(
+        let args = process.cmd();
+        if args
+            .get(1)
+            .is_some_and(|script| is_pi_script(Path::new(script)))
+            && let Some(kind) = aliases.get("pi")
+        {
+            return Some(*kind);
+        }
+        args.iter().find_map(|arg| {
+            let kind = identify_token(
                 Path::new(arg).file_name().unwrap_or(arg.as_os_str()),
                 aliases,
-            )
+            )?;
+            (!kind.observation_only()).then_some(kind)
         })
     })
+}
+
+fn is_pi_script(script: &Path) -> bool {
+    let belongs_to_pi = |script: &Path| {
+        script.ends_with("pi-coding-agent/dist/cli.js")
+            || script.ends_with("pi-coding-agent/dist/bundle/cli.js")
+    };
+    belongs_to_pi(script)
+        || (script.is_absolute()
+            && script.file_name().is_some_and(|name| name == "pi")
+            && script.canonicalize().is_ok_and(|path| belongs_to_pi(&path)))
 }
 
 fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option<AgentKind> {

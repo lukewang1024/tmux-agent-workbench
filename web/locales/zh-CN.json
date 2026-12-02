@@ -294,6 +294,7 @@
     "openAgentNotice": "打开",
     "passkeyRequired": "需要重新登录",
     "unknownStatus": "检测中",
+    "providerStatusUnavailable": "无法识别状态",
     "pending": "待接入",
     "offline": "离线",
     "online": "在线",

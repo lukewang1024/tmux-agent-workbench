@@ -52,6 +52,8 @@ const assets = new Map([
   ['/providers/claude.svg', ['public/providers/claude.svg', 'image/svg+xml']],
   ['/providers/opencode.svg', ['public/providers/opencode.svg', 'image/svg+xml']],
   ['/providers/trae.png', ['public/providers/trae.png', 'image/png']],
+  ['/providers/pi.svg', ['public/providers/pi.svg', 'image/svg+xml']],
+  ['/providers/antigravity.svg', ['public/providers/antigravity.svg', 'image/svg+xml']],
   ['/vendor/passkeys.js', ['node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js', 'text/javascript; charset=utf-8']],
   ['/vendor/xterm.js', ['node_modules/@xterm/xterm/lib/xterm.js', 'text/javascript; charset=utf-8']],
   ['/vendor/xterm.css', ['node_modules/@xterm/xterm/css/xterm.css', 'text/css; charset=utf-8']],

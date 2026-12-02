@@ -14,6 +14,11 @@ persists prompt text by default. See the durable
 [v2 specification](docs/attention-v2.md) and
 [implementation status](docs/attention-v2-status.md).
 
+Pi and Antigravity CLI (`agy`) also appear in the native and Web Agents lists
+when running in tmux. They can be opened in the terminal. Built-in discovery
+reports an unknown activity state for these providers. Managed launch, lifecycle
+hooks, and structured Web chat require separate provider support.
+
 ## What it is / why
 
 A direction often has several tasks in flight. Workbench gives each task a

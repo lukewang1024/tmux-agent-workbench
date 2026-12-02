@@ -2159,12 +2159,7 @@ fn agent_title(context: &Context) -> String {
             context.pane
         );
     };
-    let name = match agent.kind {
-        AgentKind::Codex => "Codex",
-        AgentKind::Claude => "Claude",
-        AgentKind::Trae => "Trae",
-        AgentKind::Opencode => "OpenCode",
-    };
+    let name = agent.kind.display_name();
     let state = match context.state {
         BaseState::Idle => tr("idle", "空闲"),
         BaseState::Working => tr("working", "运行中"),
@@ -2226,6 +2221,7 @@ fn catalog(kind: AgentKind) -> &'static [(&'static str, char, bool, bool)] {
             ("/details", 'd', false, true),
             ("/thinking", 't', false, true),
         ],
+        AgentKind::Pi | AgentKind::Antigravity => &[],
     }
 }
 
@@ -3133,15 +3129,12 @@ fn execute_action(
                 .env("WORKBENCH_SOURCE_PANE", &context.pane)
                 .env("WORKBENCH_USAGE_GUARD", &context.guard)
                 .env("TMUX_AGENT_WORKBENCH_LANGUAGE", crate::ui_language::name());
-            if let Some(agent) = &context.agent {
+            if let Some(agent) = &context.agent
+                && !agent.kind.observation_only()
+            {
                 command.env(
                     "WORKBENCH_USAGE_SOURCE",
-                    match agent.kind {
-                        AgentKind::Codex => "codex",
-                        AgentKind::Claude => "claude",
-                        AgentKind::Trae => "trae",
-                        AgentKind::Opencode => "opencode",
-                    },
+                    crate::sidebar::agent_kind_name(agent.kind),
                 );
             }
             let status = command.status()?;

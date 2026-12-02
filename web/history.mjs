@@ -127,7 +127,8 @@ const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d
 const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
-const watchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
+// Compatibility with earlier plain-text watcher messages.
+const legacyWatchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
 const bracketHeader = /^\[([^\[\]\r\n]{1,160})\][ \t]*\r?\n/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
 
@@ -141,7 +142,7 @@ function reportTitle(title) {
 }
 
 function bracketedNotice(message) {
-  const watch = watchHeader.exec(message.text);
+  const watch = legacyWatchHeader.exec(message.text);
   if (watch) {
     const title = watch[1];
     const lines = message.text.slice(watch[0].length).trim().split(/\r?\n/);

@@ -110,8 +110,23 @@ const loopback = location.protocol === 'http:' && location.hostname === 'localho
 const connectionError = t(loopback ? 'sshTunnelUnavailable' : 'gatewayUnavailable');
 const stateNames = { idle: t('idle'), blocked: t('blocked'), working: t('working'), done: t('done'), unknown: t('unknownStatus') };
 const nodeStates = { pending: t('pending'), offline: t('offline'), online: t('online') };
-const kindNames = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', trae: 'Trae', traex: 'Trae', shell: t('terminal') };
-const providerMarks = { codex: 'chatgpt.svg', claude: 'claude.svg', opencode: 'opencode.svg', trae: 'trae.png' };
+const agentProviders = {
+  codex: { name: 'Codex', mark: 'chatgpt.svg' },
+  claude: { name: 'Claude Code', mark: 'claude.svg' },
+  opencode: { name: 'OpenCode', mark: 'opencode.svg' },
+  trae: { name: 'Trae', mark: 'trae.png' },
+  pi: { name: 'Pi', mark: 'pi.svg', observationOnly: true },
+  antigravity: { name: 'Antigravity', mark: 'antigravity.svg', observationOnly: true },
+};
+
+function agentProvider(kind) {
+  const key = kind === 'traex' ? 'trae' : kind;
+  return Object.hasOwn(agentProviders, key) ? agentProviders[key] : null;
+}
+
+function agentKindName(kind) {
+  return kind === 'shell' ? t('terminal') : agentProvider(kind)?.name;
+}
 const labels = { agents: t('agents'), kanban: t('tasks'), sessions: t('sessions') };
 const agentSortOptions = {
   grouped: { label: 'groupBySession', icon: 'grouped-sort' },
@@ -1216,12 +1231,12 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
 
 function agentTag(kind, fallback = 'terminal') {
   const icon = make('span', 'agent-tag');
-  const provider = Object.hasOwn(providerMarks, kind) && providerMarks[kind];
+  const provider = agentProvider(kind);
   if (provider) {
     const mark = make('img', 'provider-mark');
     mark.alt = '';
     mark.draggable = false;
-    mark.src = '/providers/' + provider + '?v=' + appVersion;
+    mark.src = '/providers/' + provider.mark + '?v=' + appVersion;
     icon.classList.add('brand');
     icon.append(mark);
   } else icon.append(glyph(fallback));
@@ -1334,8 +1349,9 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
-    kindName: kindNames[item.kind],
-    state: directionStateName(item.state, item.blockedReason),
+    kindName: agentKindName(item.kind),
+    state: item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
+      ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason),
     color: stateToken(item.state, machine),
     sessionExpanded: sessions.has(key),
     teamExpanded: expandedTeams.has(teamKey),
@@ -1697,11 +1713,11 @@ function paintDetail() {
   }
   byId('detail-name').textContent = active.title;
   const provider = byId('detail-provider');
-  const kind = route === 'agents' && active.kind !== 'shell' && Object.hasOwn(kindNames, active.kind) ? active.kind : '';
+  const kind = route === 'agents' && agentProvider(active.kind) ? active.kind : '';
   provider.hidden = !kind;
   if (kind && provider.dataset.kind !== kind) {
     provider.dataset.kind = kind;
-    provider.dataset.tooltip = kindNames[kind];
+    provider.dataset.tooltip = agentKindName(kind);
     provider.setAttribute('aria-label', provider.dataset.tooltip);
     provider.replaceChildren(agentTag(kind));
   }
@@ -3607,7 +3623,7 @@ function switchMachine() {
 }
 
 function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope, intent) {
-  const form = newAgentForm({ t, machines, preferred, active, intent, setPicker, toolName: (tool) => kindNames[tool] || tool,
+  const form = newAgentForm({ t, machines, preferred, active, intent, setPicker, toolName: (tool) => agentKindName(tool) || tool,
     addSubdirection(node, session) {
       showSubdirectionForm({ node: node.id, session: session.id, direction: session.pane.direction }, trigger);
     },

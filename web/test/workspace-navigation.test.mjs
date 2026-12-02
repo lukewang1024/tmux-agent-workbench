@@ -1612,6 +1612,59 @@ for (const mobile of [false, true]) {
   });
 }
 
+test('Agent provider icons share one list and detail rendering path', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const providers = [
+    ['codex', 'Codex', 'chatgpt.svg'], ['claude', 'Claude Code', 'claude.svg'],
+    ['opencode', 'OpenCode', 'opencode.svg'], ['traex', 'Trae', 'trae.png'],
+    ['pi', 'Pi', 'pi.svg'], ['antigravity', 'Antigravity', 'antigravity.svg'],
+  ];
+  const agents = providers.map(([kind, title], index) => ({
+    id: kind, title, kind, state: 'unknown', chat: false, canClose: false,
+    pane: { key: '1.2.' + index + '.4', session: '$2', window: '@3', pane: '%' + index, windowIndex: index, index: 0 },
+  }));
+  const context = await browser.newContext({ viewport: { width: 1260, height: 880 }, serviceWorkers: 'block' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents,
+    }] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .provider-mark').first().waitFor();
+    await page.waitForFunction(() => {
+      const marks = [...document.querySelectorAll('#groups .provider-mark')];
+      return marks.length === 6 && marks.every((mark) => mark.complete && mark.naturalWidth > 0);
+    });
+    for (const [kind, name, file] of providers) {
+      const row = page.locator('#groups .record-row').filter({ has: page.getByText(name, { exact: true }) });
+      const open = row.locator('.record-open');
+      assert.equal(new URL(await row.locator('img').getAttribute('src'), origin).pathname, '/providers/' + file);
+      if (kind !== 'pi' && kind !== 'antigravity') continue;
+      assert.ok((await open.innerText()).includes('Status unavailable'));
+      await open.click();
+      const provider = page.locator('#detail-provider');
+      assert.equal(await provider.getAttribute('aria-label'), name);
+      assert.equal(new URL(await provider.locator('img').getAttribute('src'), origin).pathname, '/providers/' + file);
+      assert.equal(await page.locator('#chat-input').isVisible(), false);
+      await row.locator('.item-menu').click();
+      await page.getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await page.locator('#agent-terminal').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('#agent-terminal').waitFor({ state: 'hidden' });
+    }
+  } finally {
+    await context.close();
+  }
+});
+
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -1630,7 +1683,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
     { id: 10, role: 'user', text: '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]'
       + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
       + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
-    { id: 11, role: 'user', text: '[自动巡检 watch-cbfe98916a] !1011 有新评论。\nhttps://example.com/mr/1011\n通知编号 watch-cbfe98916a' },
+    { id: 11, role: 'user', text: '[自动巡检 watch-fixture01] Scheduled check found a new result.\nhttps://example.com/check/42\n通知编号 watch-fixture01' },
     { id: 12, role: 'user', text: '[Workbench direction · Expert scope update · %7] Recheck the result.' },
     { id: 13, role: 'user', text: '[Workbench 跨方向依赖 · Sample]\nCheck https://example.com/status' },
     { id: 14, role: 'user', text: '[Workbench direction · 全屏 TUI 切换回执]\nThe switch failed.' },
@@ -1661,8 +1714,8 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.equal(await notice.locator('.message-content strong').innerText(), 'Yes.');
     assert.doesNotMatch(await notice.innerText(), /already handled|28ed0471/);
     const watch = page.getByRole('article', { name: 'Automated check' });
-    assert.equal(await watch.locator('.message-meta strong').innerText(), 'watch-cbfe98916a');
-    assert.equal(await watch.getByRole('link').getAttribute('href'), 'https://example.com/mr/1011');
+    assert.equal(await watch.locator('.message-meta strong').innerText(), 'watch-fixture01');
+    assert.equal(await watch.getByRole('link').getAttribute('href'), 'https://example.com/check/42');
     assert.doesNotMatch(await watch.locator('.message-content').innerText(), /通知编号/);
     const generic = page.getByRole('article', { name: '发布结果', exact: true });
     assert.equal(await generic.locator('.message-content').innerText(), '候选已就绪。');
