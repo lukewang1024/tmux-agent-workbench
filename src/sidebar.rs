@@ -16,7 +16,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use crate::close_target;
 use crate::config::{AgentSort, Config};
 use crate::ipc::{Request, acknowledge_attention, call};
-use crate::kanban::{self, Status, TaskSummary};
+use crate::kanban::{self, Status, TaskSort, TaskSummary};
 use crate::model::{
     AgentSnapshot, ConversationSnapshot, DisplayState, SessionSnapshot, Snapshot, StateSource,
 };
@@ -123,6 +123,28 @@ const TASK_STATES: [Status; 6] = [
     Status::Done,
 ];
 
+const TASK_SORTS: [TaskSort; 3] = [
+    TaskSort::NumberAsc,
+    TaskSort::NumberDesc,
+    TaskSort::Priority,
+];
+
+fn task_sort_icon(sort: TaskSort) -> &'static str {
+    match sort {
+        TaskSort::NumberAsc => "↑",
+        TaskSort::NumberDesc => "↓",
+        TaskSort::Priority => "",
+    }
+}
+
+fn task_sort_label(sort: TaskSort) -> &'static str {
+    match sort {
+        TaskSort::NumberAsc => tr("Number ascending", "编号正序"),
+        TaskSort::NumberDesc => tr("Number descending", "编号倒序"),
+        TaskSort::Priority => tr("Status priority", "状态优先级"),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TaskFilters {
     counts: [usize; TASK_STATES.len()],
@@ -141,9 +163,11 @@ impl Default for TaskFilters {
 #[derive(Default)]
 struct TaskList {
     tasks: Vec<TaskSummary>,
+    sort: TaskSort,
     filters: TaskFilters,
     load_failed: bool,
     pin_failed: bool,
+    sort_failed: bool,
 }
 
 fn task_state_index(state: Status) -> usize {
@@ -163,8 +187,8 @@ fn task_filter_shortcut(key: KeyCode) -> Option<usize> {
 impl TaskList {
     fn refresh(&mut self, paths: &Paths) {
         match kanban::task_summaries(paths) {
-            Ok(mut tasks) => {
-                tasks.sort_by_key(|task| (!task.pinned, std::cmp::Reverse(task.id)));
+            Ok((sort, tasks)) => {
+                self.sort = sort;
                 self.filters.counts.fill(0);
                 for task in &tasks {
                     self.filters.counts[task_state_index(task.state)] += 1;
@@ -179,6 +203,24 @@ impl TaskList {
                 self.load_failed = true;
             }
         }
+    }
+
+    fn set_sort(
+        &mut self,
+        paths: &Paths,
+        sort: TaskSort,
+        rows: &mut Vec<Row>,
+        navigation: &mut NavigationList<Action>,
+    ) {
+        self.sort_failed = match kanban::set_task_sort(paths, sort) {
+            Ok(()) => false,
+            Err(error) => {
+                append_sidebar_log(paths, &format!("task-sort error={error}"));
+                true
+            }
+        };
+        self.refresh(paths);
+        self.update_rows(rows, navigation);
     }
 
     fn toggle_pin(
@@ -234,6 +276,8 @@ impl TaskList {
             Some(tr("Could not load tasks", "无法加载任务"))
         } else if self.pin_failed {
             Some(tr("Could not save pin", "无法保存置顶"))
+        } else if self.sort_failed {
+            Some(tr("Could not save task sort", "无法保存任务排序"))
         } else {
             None
         }
@@ -1308,6 +1352,7 @@ fn switch_sidebar_view(
 enum DropdownKind {
     Views,
     TaskFilters,
+    TaskSort,
 }
 
 struct HeaderDropdown {
@@ -1320,6 +1365,7 @@ impl DropdownKind {
         match self {
             Self::Views => SidebarView::ALL.len(),
             Self::TaskFilters => TASK_STATES.len(),
+            Self::TaskSort => TASK_SORTS.len(),
         }
     }
 
@@ -1327,13 +1373,14 @@ impl DropdownKind {
         match self {
             Self::Views => Action::View,
             Self::TaskFilters => Action::TaskFilters,
+            Self::TaskSort => Action::Sort,
         }
     }
 
     fn area(self, width: u16, content_height: usize) -> Rect {
         let (left, menu_width) = match self {
             Self::Views => (0, width.min(16)),
-            Self::TaskFilters => (width.saturating_sub(22), width.min(22)),
+            Self::TaskFilters | Self::TaskSort => (width.saturating_sub(22), width.min(22)),
         };
         Rect::new(
             left,
@@ -1365,11 +1412,20 @@ impl HeaderDropdown {
         )
     }
 
+    fn task_sort(sort: TaskSort) -> Self {
+        DropdownKind::TaskSort.open(
+            TASK_SORTS
+                .iter()
+                .position(|&option| option == sort)
+                .unwrap(),
+        )
+    }
+
     fn render(
         &self,
         frame: &mut ratatui::Frame,
         area: Rect,
-        filters: TaskFilters,
+        tasks: &TaskList,
         palette: SidebarPalette,
     ) {
         frame.render_widget(Clear, area);
@@ -1390,14 +1446,24 @@ impl HeaderDropdown {
                         "{} {} ({})",
                         index + 1,
                         task_state_label(state),
-                        filters.counts[index]
+                        tasks.filters.counts[index]
                     );
-                    let (indicator, color) = if filters.visible[index] {
+                    let (indicator, color) = if tasks.filters.visible[index] {
                         ("●", task_state_color(state, palette))
                     } else {
                         ("○", palette.muted)
                     };
                     (indicator, label, color)
+                }
+                DropdownKind::TaskSort => {
+                    let sort = TASK_SORTS[index];
+                    let icon = task_sort_icon(sort);
+                    let label = if sort == tasks.sort {
+                        format!("{} ✓", task_sort_label(sort))
+                    } else {
+                        task_sort_label(sort).to_owned()
+                    };
+                    (icon, label, palette.header_foreground)
                 }
             };
             icon_title_line_with_palette(
@@ -1771,10 +1837,11 @@ fn event_loop(
                 agent_sort,
                 focus_cards.len(),
                 shown_focus,
-                HeaderFilters {
+                HeaderState {
                     agent_counts: agent_state_counts(snapshot.as_ref()),
                     agents: state_filter,
                     tasks: tasks.filters,
+                    task_sort: tasks.sort,
                 },
                 active_dropdown.as_ref().or(hovered_action),
                 palette,
@@ -1906,7 +1973,7 @@ fn event_loop(
                     );
                 }
                 if let Some(menu) = &dropdown {
-                    menu.render(frame, menu_area, tasks.filters, palette);
+                    menu.render(frame, menu_area, &tasks, palette);
                 }
             })?;
             if !runtime_registered && snapshot.is_some() {
@@ -1955,7 +2022,8 @@ fn event_loop(
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => (None, true),
                     KeyCode::Char('f') if kind == DropdownKind::TaskFilters => (None, true),
-                    KeyCode::Enter => (Some(menu.menu.selected), kind == DropdownKind::Views),
+                    KeyCode::Char('o') if kind == DropdownKind::TaskSort => (None, true),
+                    KeyCode::Enter => (Some(menu.menu.selected), kind != DropdownKind::TaskFilters),
                     KeyCode::Char(' ') if kind == DropdownKind::TaskFilters => {
                         (Some(menu.menu.selected), false)
                     }
@@ -1977,7 +2045,7 @@ fn event_loop(
                     {
                         (None, true)
                     } else if menu.menu.mouse(mouse, &[]).is_some() {
-                        (Some(menu.menu.selected), kind == DropdownKind::Views)
+                        (Some(menu.menu.selected), kind != DropdownKind::TaskFilters)
                     } else {
                         (None, false)
                     }
@@ -1995,6 +2063,9 @@ fn event_loop(
                 match kind {
                     DropdownKind::TaskFilters => {
                         tasks.toggle_filter(index, &mut rows, &mut navigation);
+                    }
+                    DropdownKind::TaskSort => {
+                        tasks.set_sort(paths, TASK_SORTS[index], &mut rows, &mut navigation);
                     }
                     DropdownKind::Views => {
                         let requested = SidebarView::ALL[index];
@@ -2101,6 +2172,9 @@ fn event_loop(
                     }
                     KeyCode::Char('f') if task_view => {
                         dropdown = Some(DropdownKind::TaskFilters.open(0));
+                    }
+                    KeyCode::Char('o') if task_view => {
+                        dropdown = Some(HeaderDropdown::task_sort(tasks.sort));
                     }
                     KeyCode::Char('K') => {
                         if show_kanban(None)? {
@@ -2433,6 +2507,9 @@ fn event_loop(
                                 navigation.select(index);
                             }
                         }
+                    }
+                    Hit::Action(Action::Sort) if task_view => {
+                        dropdown = Some(HeaderDropdown::task_sort(tasks.sort));
                     }
                     Hit::Action(Action::Sort) => {
                         agent_sort = match agent_sort {
@@ -4035,10 +4112,11 @@ const KANBAN_ICON: &str = "󱂬";
 const FILTER_ICON: &str = "";
 
 #[derive(Default)]
-struct HeaderFilters {
+struct HeaderState {
     agent_counts: [usize; 4],
     agents: AgentStateFilter,
     tasks: TaskFilters,
+    task_sort: TaskSort,
 }
 
 /// One configured part sequence drives rendering, width selection and hit regions.
@@ -4054,14 +4132,18 @@ impl HeaderLayout {
         sort: AgentSort,
         total: usize,
         shown: usize,
-        filters: HeaderFilters,
+        filters: HeaderState,
         hovered: Option<&Action>,
         palette: SidebarPalette,
     ) -> Self {
         let (label, view_icon) = (view.label(), view.icon());
-        let sort_icon = match sort {
-            AgentSort::Grouped => "",
-            AgentSort::Prioritized => "",
+        let sort_icon = if view == SidebarView::Tasks {
+            task_sort_icon(filters.task_sort)
+        } else {
+            match sort {
+                AgentSort::Grouped => "",
+                AgentSort::Prioritized => "",
+            }
         };
         let count = if shown < total {
             format!("{shown}/{total}")
@@ -4427,17 +4509,16 @@ fn header_right_parts(
         });
     }
     let mut items = Vec::new();
-    if view == SidebarView::Tasks {
-        if sections.is_empty() {
-            let mut filter = control(FILTER_ICON, Action::TaskFilters);
-            if has_hidden_tasks && hovered != Some(&Action::TaskFilters) {
-                filter.style = filter.style.fg(palette.warning);
-            }
-            items.push(filter);
+    if view == SidebarView::Tasks && sections.is_empty() {
+        let mut filter = control(FILTER_ICON, Action::TaskFilters);
+        if has_hidden_tasks && hovered != Some(&Action::TaskFilters) {
+            filter.style = filter.style.fg(palette.warning);
         }
+        items.push(filter);
+    }
+    items.push(control(sort_icon, Action::Sort));
+    if view == SidebarView::Tasks {
         items.push(control(KANBAN_ICON, Action::Kanban));
-    } else {
-        items.push(control(sort_icon, Action::Sort));
     }
     items.push(control("", Action::Menu));
     sections.push(HeaderSection {
@@ -4529,10 +4610,10 @@ fn render_header_with_palette(
         sort,
         total,
         shown,
-        HeaderFilters {
+        HeaderState {
             agent_counts: counts,
             agents: state_filter,
-            ..HeaderFilters::default()
+            ..HeaderState::default()
         },
         hovered,
         palette,
@@ -4650,9 +4731,9 @@ fn action_regions(
         agent_sort,
         total_focus,
         shown_focus,
-        HeaderFilters {
+        HeaderState {
             agent_counts: counts,
-            ..HeaderFilters::default()
+            ..HeaderState::default()
         },
         None,
         SidebarPalette::default(),
@@ -4679,6 +4760,7 @@ fn pinned_action_regions(area: Rect, cards: &[PinnedCard]) -> Vec<(Rect, Action)
 fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
     let shortcuts: &[_] = match view {
         SidebarView::Tasks => &[
+            tr("-o · choose task sort order", "-o · 选择任务排序"),
             tr("-f · open task status filters", "-f · 打开任务状态筛选"),
             tr(
                 "-1–6 · toggle task status filters",
@@ -6525,9 +6607,9 @@ mod tests {
                     AgentSort::Prioritized,
                     2,
                     2,
-                    HeaderFilters {
+                    HeaderState {
                         agent_counts: [1, 2, 3, 4],
-                        ..HeaderFilters::default()
+                        ..HeaderState::default()
                     },
                     None,
                     SidebarPalette::default(),
@@ -6594,9 +6676,9 @@ mod tests {
                 AgentSort::Grouped,
                 0,
                 0,
-                HeaderFilters {
+                HeaderState {
                     tasks: filters,
-                    ..HeaderFilters::default()
+                    ..HeaderState::default()
                 },
                 None,
                 palette,
@@ -6606,10 +6688,17 @@ mod tests {
                 .iter()
                 .position(|(_, action)| *action == Action::Kanban)
                 .unwrap();
+            assert_eq!(actions[board - 1].1, Action::Sort);
             assert_eq!(actions[board + 1].1, Action::Menu);
             assert!(header.line().to_string().contains(KANBAN_ICON));
+            assert!(
+                header
+                    .line()
+                    .to_string()
+                    .contains(task_sort_icon(TaskSort::default()))
+            );
             if width == 26 {
-                assert_eq!(actions[board - 1].1, Action::TaskFilters);
+                assert_eq!(actions[board - 2].1, Action::TaskFilters);
                 assert!(
                     !actions
                         .iter()
