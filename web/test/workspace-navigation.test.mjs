@@ -483,6 +483,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   await page.waitForURL('**/tasks');
   await header.locator('#new-agent').click();
   assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Task']);
+  assert.ok((await page.locator('#overlay > .sheet').boundingBox()).width < 160);
   await menu.getByRole('button', { name: 'Task', exact: true }).click();
   await menu.getByRole('textbox', { name: 'Task title' }).fill('Verify the new toolbar');
   await menu.getByRole('textbox', { name: 'Task brief' }).fill('Confirm all the creation paths.');

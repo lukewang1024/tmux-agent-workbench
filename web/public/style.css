@@ -702,6 +702,7 @@ a.kanban-task-source { color: var(--accent); }
 a.sheet-row { color: inherit; text-decoration: none; }
 .sheet-row[aria-current="true"] { color: var(--accent); background: var(--wash); border-radius: 8px; }
 .sheet-row small { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; color: var(--muted); font-size: 11px; text-align: end; text-overflow: ellipsis; white-space: nowrap; }
+.sheet-row small:empty { display: none; }
 .direction-chat-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-content: center; padding-block: 6px; }
 .direction-chat-row .choice, .direction-chat-row small { grid-column: 1; }
 .direction-chat-row small { max-width: 100%; text-align: start; white-space: normal; overflow-wrap: anywhere; }
@@ -866,7 +867,7 @@ button { touch-action: manipulation; }
 .link-tab-slot[data-compact] .link-tabs { position: absolute; inset: 0; visibility: hidden; }
 .link-tab-slot[data-compact] .link-tab-trigger { display: flex; }
 .link-tab-trigger[aria-expanded="true"] .glyph { transform: rotate(180deg); }
-.link-tab-picker { position: fixed; inset: var(--picker-top) auto auto var(--picker-left); inline-size: var(--picker-width); max-block-size: min(60dvh, 420px); margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--outline); border-radius: 9px; background: var(--paper); color: var(--ink); box-shadow: 0 8px 26px var(--shadow); }
+.link-tab-picker { position: fixed; inset: var(--picker-top) auto auto var(--picker-left); inline-size: max-content; max-inline-size: var(--picker-width); max-block-size: min(60dvh, 420px); margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--outline); border-radius: 9px; background: var(--paper); color: var(--ink); box-shadow: 0 8px 26px var(--shadow); }
 .link-tab-picker .link-tab { max-inline-size: none; min-block-size: 36px; background: transparent; }
 .link-tab-picker .link-tab + .link-tab { margin-block-start: 2px; }
 .link-tab-picker .link-tab-title { flex: 1; text-align: start; white-space: normal; overflow-wrap: anywhere; }
@@ -968,10 +969,12 @@ button { touch-action: manipulation; }
 .workspace-actions .filter-chip[aria-pressed="false"] { background: var(--quiet); opacity: .57; }
 .filter-chip .state-dot { width: 7px; height: 7px; }
 .state-filter-popover {
-  --filter-width: min(204px, calc(100vw - 16px));
+  --filter-max: min(204px, calc(100vw - 16px));
+  --filter-end: clamp(8px, calc(100vw - var(--filter-anchor)), calc(100vw - var(--filter-max) - 8px));
   position: fixed;
-  inset: var(--filter-top) clamp(8px, calc(100vw - var(--filter-anchor)), calc(100vw - var(--filter-width) - 8px)) auto auto;
-  inline-size: var(--filter-width);
+  inset: var(--filter-top) var(--filter-end) auto auto;
+  inline-size: max-content;
+  max-inline-size: var(--filter-max);
   margin: 0;
   padding: 4px;
   max-block-size: calc(100dvh - var(--filter-top) - 8px);
@@ -1160,7 +1163,13 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   border-radius: 10px;
   box-shadow: 0 7px 25px var(--shadow);
 }
-.overlay[data-menu]:popover-open { width: min(250px, calc(100% - 16px)); }
+.overlay[data-menu]:popover-open, .overlay[data-menu][open] > .sheet {
+  width: max-content;
+  max-width: min(var(--menu-max-width, 28rem), calc(100% - 16px));
+}
+.overlay[data-menu][data-position][open] > .sheet {
+  max-width: min(var(--menu-max-width, 28rem), 100%);
+}
 .overlay:popover-open > .sheet {
   width: 100%;
   max-height: var(--menu-max-height, calc(100dvh - 16px));
@@ -1171,9 +1180,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay:popover-open::backdrop { background: transparent; }
 .overlay[data-menu]:popover-open > .sheet { padding: 4px; }
 .overlay[data-menu]:popover-open .sheet-head { display: none; }
-#overlay:has(#navigation-actions:not([hidden])) { --main-nav-width: 248px; }
-#overlay[open]:has(#navigation-actions:not([hidden])) > .sheet { width: min(100%, var(--main-nav-width)); }
-#overlay:popover-open:has(#navigation-actions:not([hidden])) { width: min(var(--main-nav-width), 100% - 16px); }
+#overlay:has(#navigation-actions:not([hidden])) { --menu-max-width: 248px; }
 .sheet-head:has(#navigation-actions:not([hidden])) .sheet-title-group { flex: none; white-space: nowrap; }
 #overlay:popover-open .sheet-head:has(#navigation-actions:not([hidden])) { display: flex; margin: 0; padding-inline-start: 7px; }
 #overlay:popover-open .sheet-head:has(#navigation-actions:not([hidden])) h2 { font-size: 14px; }
