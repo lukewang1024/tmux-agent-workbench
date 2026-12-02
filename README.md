@@ -76,7 +76,7 @@ can also run the [Workbench CLI](#commands) on its host.
 | Conversation and message actions | Use the Agent's native CLI. There is no Sidebar transcript or composer. | Codex history, attachment and quote replies, queued messages, assignment and report links, Stop, and supported model, speed and permission controls. | Both let you continue the live conversation. Queue inspection and message actions are candidates for tmux popups. Structured history and controls require support from the Agent CLI. |
 | Workspace and task setup | Create a repository-backed task with isolated worktrees; open task-scoped Git and editor tools. | Create tmux sessions and launch Agents; open terminals and workspace previews. | A Web task/worktree setup flow could wrap the existing CLI. |
 | Workspace links and previews | Open paths with the editor or Git tools, or extract and open links from the terminal. | Inline file, Markdown, image, diagram and supported web previews. | Both can reach the artifact. Rendered previews depend on the browser; tmux can hand off to a suitable viewer. |
-| Tasks | Choose Tasks in the Sidebar header for status filters, pins and task details. Open the Kanban popup from the Sidebar or status bar. | Tasks shows a filterable list and detail pane, with a Kanban button above the list. Card details include latest updates and links to assignees. | Both read the same machine-local board and pins. Assignment and progress use the CLI. Assignee jumps are available in the PWA. |
+| Tasks | Choose Tasks in the Sidebar header for status filters, sorting, pins and task details. Open the Kanban popup from the Sidebar or status bar. | Tasks uses the shared sidebar with filters, sorting and a Kanban button, plus a task detail pane. Card details include latest updates and links to assignees. | Both read the same machine-local board, pins and sort preference. Assignment and progress use the CLI. Assignee jumps are available in the PWA. |
 | Confirmations | Read requests and record decisions through `direction confirmations` in the terminal. | Browse and answer from the conversation header on supported machines. | Shared persisted requests and answers. A tmux confirmation panel is missing. |
 | Completion notifications | Daemon delivers native desktop, overlay or sound alerts where configured; click-to-focus depends on the client. | In-app completion notices plus opt-in [background notifications](docs/workbench-web.md#get-background-completion-notifications) that open the conversation. | Both surface Done. System alerts depend on the desktop adapter or browser support and per-device authorization. |
 | Multiple machines and device access | One server per attached client; SSH connects to another host. | Paired machines in one view, with browser access and installation on supported devices. | The Sidebar has no multi-host transport. The PWA needs a reachable gateway and a live connector to act on a paired host. |
@@ -801,7 +801,8 @@ See [Workbench Web setup](docs/workbench-web.md).
 
 `tmux-agent-workbench kanban list` reads the shared board for this machine.
 Choose **Tasks** in Workbench Web's main navigation or in the tmux Sidebar
-header. Both show the same pinned tasks and offer status filters. In Web,
+header. Both show the same pinned tasks and use the same sort preference.
+Sort by task number or status priority, and use the status filters to narrow the list. In Web,
 select a task to open its detail pane. In tmux, select it to open a detail
 popup. The Kanban button at the top of either list opens the board. The Kanban
 shortcut between the Workbench menu and **+** still opens it from the tmux
