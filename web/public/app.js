@@ -49,6 +49,11 @@ const appVersion = 'WORKBENCH_CACHE_VERSION';
 const plurals = new Intl.PluralRules(language);
 const percentage = new Intl.NumberFormat(language, { style: 'percent' });
 const kanbanTime = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
+const messageTime = new Intl.DateTimeFormat(language, { timeStyle: 'short' });
+const messageTimeExact = new Intl.DateTimeFormat(language, { year: 'numeric', month: 'short', day: 'numeric',
+  hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
+const durationUnits = [['hour', 3600], ['minute', 60], ['second', 1]].map(([unit, size]) =>
+  [size, new Intl.NumberFormat(language, { style: 'unit', unit, unitDisplay: 'narrow' })]);
 const byId = (id) => document.getElementById(id);
 const app = byId('app');
 const hideTooltip = mountTooltips();
@@ -2365,7 +2370,10 @@ async function readHistory(target, query, older) {
     if (target !== transcript) return;
     const { before } = page;
     const messages = page.messages.map(normalizeHistoryMessage);
-    if (page.stopped?.length) messages.push(...page.stopped.map((id) => ({ id, role: 'stopped' })));
+    const stopped = new Set(page.stopped);
+    const timings = new Map((page.turnTimings || []).map((timing) => [timing.id, timing]));
+    for (const id of stopped) if (!timings.has(id)) timings.set(id, { id });
+    for (const timing of timings.values()) messages.push({ ...timing, role: stopped.has(timing.id) ? 'stopped' : 'completed' });
     if (!older && observeChatTurn(target, page.turn)) paintComposer();
     const previous = target.loaded;
     if (!previous) target.before = before;
@@ -2517,10 +2525,37 @@ function exitMessageSelection() {
   return cleared || selectionEntry;
 }
 
-function messageMenu(event, region, select, reply) {
+function messageClock(time, exact = false) {
+  if (typeof time !== 'string' && !Number.isFinite(time)) return null;
+  const date = new Date(time);
+  if (!Number.isFinite(date.getTime())) return null;
+  const detailed = messageTimeExact.format(date);
+  const formatter = date.toDateString() === new Date().toDateString() ? messageTime : kanbanTime;
+  const clock = make('time', exact ? 'sheet-note message-menu-time' : 'message-time', exact ? detailed : formatter.format(date));
+  clock.dateTime = date.toISOString();
+  if (!exact) clock.dataset.tooltip = detailed;
+  return clock;
+}
+
+function elapsedLabel(durationMs) {
+  if (!Number.isSafeInteger(durationMs) || durationMs < 0) return '';
+  if (durationMs < 1000) return t('turnUnderSecond');
+  let seconds = Math.floor(durationMs / 1000);
+  const units = [];
+  for (const [size, formatter] of durationUnits) {
+    const amount = Math.floor(seconds / size);
+    if (amount) units.push(formatter.format(amount));
+    seconds %= size;
+  }
+  return units.join(' ');
+}
+
+function messageMenu(event, region, select, reply, time) {
   if (transcript?.selected || window.getSelection()?.toString()) return false;
   event.preventDefault();
   const actions = [];
+  const clock = messageClock(time, true);
+  if (clock) actions.push(clock);
   if (reply && canWrite()) {
     const quote = choice(t('replyWithQuote'), '', () => {
       closeSheet();
@@ -2541,18 +2576,18 @@ function messageMenu(event, region, select, reply) {
   return true;
 }
 
-function bindChatPress(region, selectMessage, reply) {
+function bindChatPress(region, selectMessage, reply, time) {
   const openLinkMenu = (event) => !transcript?.selected && linkActions.open(event);
   onHold(region, (event) => {
     if (event.target.closest('.message-fold-toggle')) return false;
     if (openLinkMenu(event)) return true;
     if (!selectMessage) return false;
-    if (reply) return messageMenu(event, region, selectMessage, reply);
+    if (reply || time) return messageMenu(event, region, selectMessage, reply, time);
     selectMessage();
     return true;
   }, (event) => {
     if (event.target.closest('.message-fold-toggle')) return;
-    if (!openLinkMenu(event) && selectMessage) messageMenu(event, region, selectMessage, reply);
+    if (!openLinkMenu(event) && selectMessage) messageMenu(event, region, selectMessage, reply, time);
   });
 }
 
@@ -3342,8 +3377,13 @@ function renderHistory(target, added, older) {
   const machine = machines.find(({ id }) => id === active.node);
   const roster = machine?.agents || [];
   const rows = added.map((row) => {
-    if (row.role === 'stopped') {
-      const notice = make('p', 'turn-stopped', t('turnStopped'));
+    if (row.role === 'stopped' || row.role === 'completed') {
+      const notice = make('p', 'turn-timing');
+      const duration = elapsedLabel(row.durationMs);
+      const clock = messageClock(row.time);
+      if (row.role === 'stopped') notice.append(make('span', '', t('turnStopped')));
+      if (duration) notice.append(make('span', '', t('turnElapsed', { duration })));
+      if (clock) notice.append(clock);
       notice.dataset.historyId = row.id;
       target.elements.set(row.id, notice);
       return notice;
@@ -3380,7 +3420,7 @@ function renderHistory(target, added, older) {
       const quote = historyQuote({ ...row, text: referenceText });
       if (quote) setDraftQuote(quote);
     } : null;
-    bindChatPress(element, startSelection, reply);
+    bindChatPress(element, startSelection, reply, row.time);
     element.addEventListener('click', (event) => {
       if (target.selected && !event.target.closest('input')) {
         event.preventDefault();
@@ -3391,6 +3431,8 @@ function renderHistory(target, added, older) {
     });
     if (workbench) {
       paintWorkbenchMessage(element, workbench, row, pick);
+      const clock = messageClock(row.time);
+      if (clock) element.querySelector('.message-meta')?.append(clock);
       if (workbench.question) {
         const content = messageContent(workbench.question, false);
         content.classList.add('workbench-confirmation-question');
@@ -3407,6 +3449,8 @@ function renderHistory(target, added, older) {
         src: pathWith('/api/history-image', { node: active.node, agent: active.id, thread: active.thread, message: row.id, index }),
       }));
       element.append(pick, messageContent(row.text, human, images, previews.get(row.id), row.quote));
+      const clock = human && messageClock(row.time);
+      if (clock) element.append(clock);
       if (!human) paintMessageTools(element, row.tools, t, language, toolDetails, {
         node: active.node, agent: active.id, thread: active.thread,
       });

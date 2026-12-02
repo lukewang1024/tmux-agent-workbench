@@ -748,6 +748,51 @@ test('Codex history returns durable root interruptions at their rollout position
   assert.equal(older.turn, undefined);
 });
 
+test('turn timings use recorded root completion and survive history paging', async (t) => {
+  const directory = await scratch(t);
+  const id = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const started = 1796126400;
+  const completed = started + 74;
+  const timestamp = '2026-12-02T14:00:05.123Z';
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const filename = join(sessions, 'rollout-fixture-' + id + '.jsonl');
+  const event = (type, values = {}) => ({ type: 'event_msg', timestamp, payload: { type, ...values } });
+  const message = (role, text) => ({ type: 'response_item', timestamp, payload: {
+    type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
+  } });
+  const encode = (...rows) => rows.map((row) => JSON.stringify(row) + '\n').join('');
+  await writeFile(filename, encode(
+    { type: 'session_meta', payload: { id } },
+    message('user', 'First question'),
+    event('task_complete', { turn_id: 'child', root_turn_id: 'parent', duration_ms: 999 }),
+    message('assistant', 'Final answer'),
+    event('task_complete', { turn_id: 'parent', root_turn_id: 'parent', started_at: started, completed_at: completed, duration_ms: 74123 }),
+    message('user', 'Second question'),
+    event('turn_completed', { started_at: started, completed_at: completed, duration_ms: -1 }),
+    message('user', 'Older format'),
+    event('task_complete'),
+    event('turn_aborted', { reason: 'interrupted', duration_ms: 10250 }),
+    event('task_complete', { error: { message: 'Failed' } }),
+    event('turn_aborted', { reason: 'replaced' }),
+  ));
+  const history = new History(directory);
+  const page = await history.page(id);
+  assert.equal(page.messages[0].time, timestamp);
+  assert.deepEqual(page.turnTimings.map(({ time, durationMs }) => ({ time, durationMs })), [
+    { time: completed * 1000, durationMs: 74123 },
+    { time: completed * 1000, durationMs: 74000 },
+    { time: Date.parse(timestamp), durationMs: undefined },
+    { time: Date.parse(timestamp), durationMs: 10250 },
+  ]);
+  assert.ok(page.turnTimings[0].id > page.messages[1].id && page.turnTimings[0].id < page.messages[2].id);
+  assert.deepEqual(page.stopped, [page.turnTimings.at(-1).id]);
+  await appendFile(filename, encode(...Array.from({ length: 36 }, (_, n) => message('user', 'Newer message ' + n))));
+  const latest = await history.page(id);
+  assert.equal(latest.turnTimings, undefined);
+  assert.deepEqual((await history.page(id, latest.before)).turnTimings, page.turnTimings);
+});
+
 test('interrupt sends Escape only for the expected live turn when the rollout can verify it', async () => {
   const node = new LocalNode({ socket: 'unused' });
   const [thread, turnId, newerId] = [5, 6, 7].map((n) => 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);

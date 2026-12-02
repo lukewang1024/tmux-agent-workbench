@@ -313,6 +313,8 @@
     "stopCurrentTurn": "Stop the current turn",
     "stoppingTurn": "Stopping…",
     "turnStopped": "Stopped",
+    "turnElapsed": "Worked for {duration}",
+    "turnUnderSecond": "<1s",
     "stopUnconfirmed": "Could not confirm that the turn stopped.",
     "continueWithPasskey": "Sign in to continue",
     "modelAndThinking": "Model & thinking",

@@ -253,7 +253,21 @@ function turnEvent(row, offset, withCompletedReply) {
   const reply = row.payload?.last_agent_message;
   const completedReply = withCompletedReply && ['task_complete', 'turn_completed'].includes(type)
     && typeof reply === 'string' && { text: reply, time: row.timestamp };
-  return { offset, state, ...(hasThread(id) && { id }), ...(completedReply && { completedReply }) };
+  const timed = state === 'stopped' || (type === 'task_complete' || type === 'turn_completed') && !row.payload.error;
+  const timing = timed && turnTiming(row, offset);
+  return { offset, state, ...(hasThread(id) && { id }), ...(completedReply && { completedReply }), ...(timing && { timing }) };
+}
+
+function turnTiming(row, id) {
+  const { started_at: started, completed_at: completed, duration_ms: recorded } = row.payload;
+  const epochSeconds = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e12;
+  const hasCompletionTime = epochSeconds(completed);
+  const time = hasCompletionTime ? completed * 1_000 : Date.parse(typeof row.timestamp === 'string' ? row.timestamp : '');
+  let durationMs;
+  if (Number.isSafeInteger(recorded) && recorded >= 0) durationMs = recorded;
+  else if (hasCompletionTime && epochSeconds(started) && completed >= started) durationMs = (completed - started) * 1_000;
+  if (!Number.isFinite(time) && durationMs === undefined) return null;
+  return { id, ...(Number.isFinite(time) && { time }), ...(durationMs !== undefined && { durationMs }) };
 }
 
 export class History {
@@ -432,6 +446,7 @@ export class History {
       const first = start ? bytes.indexOf(10) + 1 : 0;
       const records = [];
       const stopped = [];
+      const turnTimings = [];
       let turn;
       const tools = new HistoryTools(end === size && !before);
       while (last >= first) {
@@ -447,8 +462,10 @@ export class History {
         if (pastPage && message) break;
         const event = turnEvent(row, offset, withCompletedReply && !turn);
         if (event && !pastPage) {
-          turn ??= event;
+          const { timing, ...lifecycle } = event;
+          turn ??= lifecycle;
           if (event.state === 'stopped') stopped.push(offset);
+          if (timing) turnTimings.push(timing);
         }
         if (message) records.push(Object.assign(message, { id: offset }));
         last = previous;
@@ -460,6 +477,7 @@ export class History {
       const runningToolNames = tools.runningNames.reverse();
       return { messages: records.reverse(), before: next || null,
         ...(!before && turn && { turn }), ...(stopped.length && { stopped: stopped.reverse() }),
+        ...(turnTimings.length && { turnTimings: turnTimings.reverse() }),
         ...(runningToolNames.length && { runningTools: runningToolNames.length, runningToolNames }) };
     } finally {
       await file.close();

@@ -845,6 +845,63 @@ for (const mobile of [false, true]) {
     });
 }
 
+test('chat shows message times and one elapsed footer per completed or stopped turn',
+  { skip: !playwright, timeout: 30_000 }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const thread = '01944000-1111-7777-aaaa-555555555555';
+    const agent = { id: 'agent-fixture', title: 'Timing fixture', kind: 'codex', state: 'idle', chat: true, thread,
+      pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+    const time = '2026-12-01T12:04:05.123Z';
+    const messages = [
+      { id: 1, role: 'user', text: 'When did this start?', time },
+      { id: 2, role: 'assistant', text: 'Checking now.', time },
+      { id: 3, role: 'assistant', text: 'Here is the result.', time },
+      { id: 5, role: 'workbench', text: 'Confirmed by the executor.', time, workbench: { kind: 'report', title: 'Verifier' } },
+      { id: 7, role: 'user', text: 'An older message without timing' },
+    ];
+    const turnTimings = [{ id: 4, time: Date.parse(time), durationMs: 134120 }, { id: 6, time: Date.parse(time), durationMs: 820 }];
+    for (const mobile of [false, true]) {
+      const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 },
+        isMobile: mobile, hasTouch: mobile, timezoneId: 'UTC', serviceWorkers: 'block' });
+      page.setDefaultTimeout(6500);
+      await page.route('**/api/**', (route) => {
+        switch (new URL(route.request().url()).pathname) {
+          case '/api/session': return route.continue();
+          case '/api/workspace': return route.fulfill({ json: { nodes: [
+            { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] },
+          ] } });
+          case '/api/history': return route.fulfill({ json: { messages, before: null, stopped: [6], turnTimings } });
+          default: return route.fulfill({ json: {} });
+        }
+      });
+      await page.goto(origin + '/agents');
+      await page.locator('#groups .record-copy b').getByText(agent.title, { exact: true }).click();
+      const rows = page.locator('#messages > [data-history-id]');
+      const row = (id) => page.locator('#messages > [data-history-id="' + id + '"]');
+      await row(7).waitFor();
+      assert.deepEqual(await rows.evaluateAll((items) => items.map((item) => item.dataset.historyId)), ['1', '2', '3', '4', '5', '6', '7']);
+      assert.equal(await row(1).locator('time').getAttribute('datetime'), time);
+      assert.equal(await row(5).locator('.message-meta > time').getAttribute('datetime'), time);
+      assert.equal(await row(7).locator('time').count(), 0);
+      assert.match(await row(4).innerText(), /Worked for 2m 14s/);
+      assert.match(await row(6).innerText(), /Stopped\s*Worked for <1s/);
+      assert.equal(await page.locator('#messages .turn-timing').count(), 2);
+      assert.equal(await row(2).locator('time').count(), 0);
+      if (mobile) {
+        await row(2).scrollIntoViewIfNeeded();
+        const { x, y, width, height } = await row(2).boundingBox();
+        const device = await page.context().newCDPSession(page);
+        await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
+        try { await page.locator('#overlay .message-menu-time').waitFor(); }
+        finally { await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); }
+      } else await row(2).click({ button: 'right' });
+      const exact = page.locator('#overlay .message-menu-time');
+      assert.match(await exact.innerText(), /12:04:05\s*PM UTC/);
+      assert.equal(await exact.getAttribute('datetime'), time);
+      await page.close();
+    }
+  });
+
 test('chat activity shows both lists and refresh inserts late history in recorded order',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);

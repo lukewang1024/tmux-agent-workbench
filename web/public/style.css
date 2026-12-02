@@ -508,7 +508,12 @@ a.kanban-task-source { color: var(--accent); }
 .message-content img { max-width: 100%; height: auto; }
 .message-content hr { border: 0; border-top: 1px solid var(--line); }
 .message-meta { display: flex; align-items: flex-start; gap: 5px; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
-.turn-stopped { margin: 0; color: var(--muted); font-size: 12px; }
+.message-time, .turn-timing { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.message.human > .message-time { display: block; margin-block-start: 2px; padding-inline-end: 4px; text-align: end; }
+.message-meta > .message-time { flex: none; margin-inline-start: auto; }
+.message-menu-time { display: block; padding: 5px 8px; white-space: nowrap; }
+.turn-timing { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 5px; margin: -5px 0 12px; }
+.turn-timing > * + *::before { margin-inline-end: 5px; content: '·'; }
 .workbench-message { border-inline-start: 3px solid var(--workbench-notice-line, var(--muted)); padding-inline-start: 7px; }
 .workbench-report { --workbench-notice-line: var(--report-line, var(--state-done)); }
 .workbench-assignment { --workbench-notice-line: var(--assignment-line, var(--state-idle)); }
