@@ -1050,13 +1050,35 @@ function confirmDeleteTask(task, trigger) {
   showSheet(heading, [make('p', 'sheet-copy', t('deleteTaskConfirmation', { task: task.title })), actions], { trigger });
 }
 
+const closeLabels = {
+  agent: ['closeAgent', 'confirmAgentClose'],
+  pane: ['closePane', 'confirmPaneClose'],
+  window: ['closeWindow', 'confirmWindowClose'],
+  session: ['closeSession', 'confirmSessionClose'],
+};
+
 function confirmClose(title, machine, payload) {
   const agent = payload.scope === 'agent';
-  const label = t(agent ? 'closeAgent' : 'closePane');
+  const group = payload.scope === 'window' || payload.scope === 'session';
+  const [action, warning] = closeLabels[payload.scope];
+  const label = t(action);
   const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
   const submit = button(label, 'secondary danger', async () => {
     submit.disabled = true;
+    if (group) {
+      try {
+        await api('/api/close', 'POST', payload);
+        if (form.isConnected) closeSheet();
+        await refresh(true);
+        if (route === 'sessions' && document.activeElement === document.body) focus('list-heading');
+      } catch (error) {
+        submit.disabled = false;
+        toast(error.message);
+        refresh();
+      }
+      return;
+    }
     const currentAgent = agent && route === 'agents' && active?.node === payload.node
       && active.id === payload.agent && active.pane?.key === payload.pane;
     const currentSession = !agent && route === 'sessions' && active?.node === payload.node
@@ -1088,13 +1110,13 @@ function confirmClose(title, machine, payload) {
   });
   form.append(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
-  const copy = make('p', 'sheet-copy', t(agent ? 'confirmAgentClose' : 'confirmPaneClose'));
+  const copy = make('p', 'sheet-copy', t(payload.linked ? 'confirmLinkedWindowClose' : warning));
   showSheet(label, [target, copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
   cancel.focus();
 }
 
 function closeChoice(title, machine, payload, allowed, exited = false) {
-  const row = choice(t(payload.scope === 'agent' ? 'closeAgent' : 'closePane'),
+  const row = choice(t(closeLabels[payload.scope][0]),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
     () => confirmClose(title, machine, payload));
   row.prepend(glyph('close'));
@@ -1145,6 +1167,10 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     const create = choice(t('newTerminal'), '', () => shellSheet(item, trigger));
     create.prepend(glyph('plus'));
     actions.push(create);
+    if (typeof item.canClose === 'boolean') {
+      const payload = { node: machine.id, scope: 'session', session: item.id, pane: item.pane.key };
+      actions.push(closeChoice(title, machine.name, payload, item.canClose));
+    }
   }
   if (!session && item.pane && !item.exited) {
     const terminal = choice(t('openTerminal'), '', () =>
@@ -1700,9 +1726,10 @@ function renderSessionTree(session) {
     const selected = window.panes.some((pane) => selectedPane.get(key) === pane.key);
     const expanded = expandedSessionWindows.get(focusId) ?? (selected || windows.length === 1);
     const group = make('section', 'window-group');
+    const title = window.index + ': ' + directionWindowTitle(t, window.title, window.panes);
     group.append(recordListItem({
       className: 'session-window',
-      title: window.index + ': ' + directionWindowTitle(t, window.title, window.panes),
+      title,
       icon: agentTag(null, 'next'),
       focusId, expanded,
       open() {
@@ -1710,6 +1737,12 @@ function renderSessionTree(session) {
         paintCollection();
         rememberWorkspaceView();
       },
+      menu: canWrite() && typeof window.canClose === 'boolean' ? (row, actions) => itemMenu(row, (anchor, trigger) => {
+        const pane = window.panes[0];
+        const payload = { node: session.node, scope: 'window', session: session.id, window: window.id,
+          pane: pane.key, linked: Boolean(pane.linked) };
+        actionSheet(title, [closeChoice(title, session.host, payload, window.canClose)], anchor, trigger);
+      }, actions) : null,
     }));
     if (!expanded) {
       tree.append(group);

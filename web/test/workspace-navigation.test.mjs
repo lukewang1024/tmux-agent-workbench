@@ -654,6 +654,53 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
   }
 });
 
+test('Session, Window, and Pane close menus confirm and send the scoped target', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6', index: 0, canClose: true, linked: true };
+  const session = { id: '$2', title: 'Close fixture', agentCount: 0, canClose: true, pane,
+    windows: [{ id: '@6', title: 'Shell', index: 0, canClose: true, panes: [pane] }] };
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sessions: [session], sidebar: { sessionRows: ['$2'] } };
+    assert.equal(method, 'close-target');
+    requests.push(input);
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      await page.goto(origin + '/sessions');
+      const tree = page.locator('#groups');
+      const sessionRow = tree.locator('.session-record');
+      await sessionRow.locator('.record-open').click();
+      const menu = page.locator('#overlay');
+      for (const [kind, row, expected] of [
+        ['Window', tree.locator('.session-window'), { session: '$2', window: '@6', linked: true }],
+        ['Session', sessionRow, { session: '$2' }],
+        ['Pane', tree.locator('.session-pane'), {}],
+      ]) {
+        await row.locator('.item-menu').click();
+        const close = menu.getByRole('button', { name: 'Close ' + kind, exact: true });
+        await close.click();
+        if (kind === 'Window') assert.match(await menu.locator('.sheet-copy').innerText(), /stays open in the other Sessions/);
+        const before = requests.length;
+        await menu.getByRole('button', { name: 'Cancel', exact: true }).click();
+        assert.equal(requests.length, before);
+        await row.locator('.item-menu').click();
+        await close.click();
+        const response = page.waitForResponse((res) => res.url().endsWith('/api/close') && res.ok());
+        await close.click();
+        await response;
+        assert.deepEqual(requests.at(-1), { scope: kind.toLowerCase(), node: 'local', pane: pane.key, ...expected });
+      }
+    } finally {
+      await page.close();
+    }
+  }
+});
+
 for (const mobile of [false, true]) {
   test('task confirmations handle replies, retries, and viewer access on ' + (mobile ? 'mobile' : 'desktop'),
     { skip: !playwright, timeout: 30_000 }, async (t) => {

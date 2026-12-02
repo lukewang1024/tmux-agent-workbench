@@ -158,6 +158,7 @@ export class LocalNode {
   agentMoveSupport = null;
   confirmationRead = null;
   confirmationSkipSupport = null;
+  groupCloseSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -296,14 +297,23 @@ export class LocalNode {
     return task;
   }
 
+  supportsGroupClose() {
+    if (this.groupCloseSupport?.until > Date.now()) return this.groupCloseSupport.task;
+    const task = this.coreCommand(['close-group', '--help'], { useTmux: false })
+      .then((help) => /^[ \t]*Usage: .* close-group(?:\s|$)/m.test(help)).catch(() => false);
+    this.groupCloseSupport = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
       this.supportsAgentMove(),
       this.confirmationCounts(),
       this.supportsConfirmationSkip(),
+      this.supportsGroupClose(),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const raw = panes.status === 'fulfilled' ? panes.value : [];
@@ -397,11 +407,16 @@ export class LocalNode {
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
+      const canCloseGroup = groupClose.status === 'fulfilled' && groupClose.value && !session.session_name.startsWith('__workbench_manager_');
+      const windows = [...(sessionWindows.get(id)?.values() || [])].map((window) => canCloseGroup ? {
+        ...window, canClose: window.panes[0].linked || window.panes.every((pane) => pane.canClose),
+      } : window);
       return {
         id, title: session.session_name, state: session.rollup_state, agentCount: session.agent_count,
         ...(movable && directionSessions.has(id) && { moveDirection: directionSessions.get(id) }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
-        windows: [...(sessionWindows.get(id)?.values() || [])],
+        windows,
+        ...(canCloseGroup && pane && { canClose: windows.every((window) => window.canClose) }),
         pane,
       };
     });
@@ -471,14 +486,23 @@ export class LocalNode {
     return current;
   }
 
-  async closeTarget({ scope, pane, agent }) {
-    if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane) || !['agent', 'pane'].includes(scope)
-        || (scope === 'agent' && (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)))) {
+  async closeTarget({ scope, pane, agent, session, window, linked }) {
+    if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane) || !['agent', 'pane', 'window', 'session'].includes(scope)
+        || (scope === 'agent' && (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)))
+        || (['window', 'session'].includes(scope) && (typeof session !== 'string' || !/^\$\d+$/.test(session)))
+        || (scope === 'window' && (typeof window !== 'string' || !/^@\d+$/.test(window) || typeof linked !== 'boolean'))) {
       throw new Failure(400, 'Invalid close request.');
     }
-    const target = await this.pane(pane);
-    const args = ['close-target', '--pane', target.pane, '--key', target.key];
-    if (scope === 'agent') args.push('--agent', agent);
+    let args;
+    if (scope === 'window' || scope === 'session') {
+      if (!await this.supportsGroupClose()) throw new Failure(503, 'Update Workbench on this machine to close Sessions or Windows.');
+      args = ['close-group', '--session', session, '--key', pane];
+      if (scope === 'window') args.push('--window', window, '--linked', String(linked));
+    } else {
+      const target = await this.pane(pane);
+      args = ['close-target', '--pane', target.pane, '--key', target.key];
+      if (scope === 'agent') args.push('--agent', agent);
+    }
     if (this.observeSnapshot) args.push('--observe');
     try {
       await this.coreCommand(args);

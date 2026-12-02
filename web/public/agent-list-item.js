@@ -68,7 +68,7 @@ export function agentListItem(item, options) {
       label: item.sessionRecord ? t('reorderPinnedSession', { session: title }) : t('reorderPinnedAgent', { agent: title }),
       description: t(item.sessionRecord ? 'reorderPinnedSessionKeys' : 'reorderPinnedAgentKeys'),
     },
-    menu: canPin || hasAgent ? mountMenu : null,
+    menu: canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean') ? mountMenu : null,
   });
   row.querySelector('.record-open').dataset.record = key;
   return row;

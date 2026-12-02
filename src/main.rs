@@ -343,6 +343,19 @@ enum Command {
         #[arg(long, value_parser = ["en", "zh"])]
         language: Option<String>,
     },
+    #[command(hide = true)]
+    CloseGroup {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long, requires = "window", action = clap::ArgAction::Set)]
+        linked: Option<bool>,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        observe: bool,
+    },
     Sidebar {
         #[arg(long, requires_all = ["pane", "client"])]
         popup: bool,
@@ -1900,6 +1913,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         &cli.command,
         Command::Snapshot { observe: true, .. }
             | Command::CloseTarget { observe: true, .. }
+            | Command::CloseGroup { observe: true, .. }
             | Command::KanbanPopup { .. }
             | Command::WebKanban { .. }
             | Command::WebTasks
@@ -2469,6 +2483,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 client.as_deref(),
                 confirm,
                 language.as_deref(),
+            )?;
+        }
+        Command::CloseGroup {
+            session,
+            window,
+            linked,
+            key,
+            observe,
+        } => {
+            tmux_agent_workbench::close_target::close_group(
+                &paths,
+                &ServerIdentity::discover()?,
+                &session,
+                window.as_deref(),
+                linked,
+                &key,
+                observe,
             )?;
         }
         Command::Sidebar {

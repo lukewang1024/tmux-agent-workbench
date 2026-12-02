@@ -87,6 +87,13 @@ def main():
                     args.extend(["--agent", identity])
                 return subprocess.run(args, env=env, text=True, capture_output=True, timeout=5)
 
+            def close_group(session, pane, window=None, linked=False, key=None):
+                args = [core, "close-group", "--observe", "--session", session,
+                        "--key", key or pane_key(pane)]
+                if window is not None:
+                    args.extend(["--window", window, "--linked", str(linked).lower()])
+                return subprocess.run(args, env=env, text=True, capture_output=True, timeout=8)
+
             pane = tmux("split-window", "-dPF", "#{pane_id}", "-t", first, "exec /bin/sh -i")
             tmux("send-keys", "-t", pane, "-l",
                  "printf '\\n› Ask Codex to do anything\\n'; " + shlex.quote(agent))
@@ -155,7 +162,30 @@ def main():
                 assert (result.returncode == 0) == allowed, result
                 if not allowed:
                     assert "Only idle or done" in result.stderr, result
+                    blocked_window = tmux("display-message", "-p", "-t", pane, "#{window_id}")
+                    result = close_group(session, pane, blocked_window)
+                    assert result.returncode != 0 and "Only idle or done" in result.stderr, result
+                    assert close_group(session, pane).returncode != 0
                 tmux("kill-pane", "-t", pane)
+            spare, shell = tmux("new-session", "-d", "-s", "spare", "-PF",
+                                "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
+            assert close_group(spare, shell, key="1.2.3.4").returncode != 0
+            window_id, extra = tmux("new-window", "-d", "-t", spare, "-PF",
+                                    "#{window_id} #{pane_id}", "exec /bin/sh -i").split()
+            tmux("link-window", "-s", spare + ":" + window_id, "-t", session + ":")
+            assert close_group(spare, extra, window_id).returncode != 0
+            unlinked = close_group(spare, extra, window_id, linked=True)
+            assert unlinked.returncode == 0, unlinked.stderr
+            assert window_id in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
+            assert window_id not in tmux("list-windows", "-t", spare, "-F", "#{window_id}").splitlines()
+            closed_window = close_group(session, extra, window_id)
+            assert closed_window.returncode == 0, closed_window.stderr
+            assert window_id not in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
+            tmux("link-window", "-s", session + ":" + window, "-t", spare + ":")
+            closed_session = close_group(spare, shell)
+            assert closed_session.returncode == 0, closed_session.stderr
+            assert spare not in tmux("list-sessions", "-F", "#{session_id}").splitlines()
+            assert window in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
             print("PASS read-only inventory and guarded close target exact live tmux panes")
