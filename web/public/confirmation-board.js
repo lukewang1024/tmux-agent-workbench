@@ -168,7 +168,8 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       drafts.delete(id);
       if (keepSettled || item.resolution?.awaitingDelivery?.length) {
         expanded.add(id);
-        current = current.map((entry) => entry.id === id ? item : entry);
+        current = current.map((entry) => entry.id === id
+          ? { ...(entry.node !== undefined && { node: entry.node }), ...item } : entry);
       } else {
         expanded.delete(id);
         current = current.filter((entry) => entry.id !== id);

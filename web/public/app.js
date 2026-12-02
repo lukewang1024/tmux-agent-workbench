@@ -22,7 +22,8 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canCreateDirection, canCreateExecutor, canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
-import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref, taskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
+  taskAssigneeNode, taskHref, taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
@@ -270,8 +271,9 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   ],
   openRecord: openSearchResult,
   machines: scopedMachines,
-  canSearchTasks: () => localAccess && (scope === 'all' || scope === 'local'),
-  readTasks: () => api('/api/kanban/index'),
+  canSearchTasks: () => localAccess,
+  taskScope: () => scope,
+  readTasks: (node) => api(node === 'all' ? '/api/kanban/index' : pathWith('/api/kanban/index', { node })),
   mark: ({ kind, route }) => agentTag(kind, route),
 });
 const appSettings = mountSettings(settingsDialog, {
@@ -760,6 +762,8 @@ function paintHeader() {
 function scopedMachines() {
   return scope === 'all' ? machines : machines.filter(({ id }) => id === scope);
 }
+
+function machineName(node) { return machines.find(({ id }) => id === node)?.name || node; }
 
 function appearance() { return document.documentElement.dataset.theme; }
 
@@ -2612,13 +2616,13 @@ function clearConfirmationContext(keep) {
 }
 
 function confirmationTask(machine, requester, item) {
-  if (!localAccess || machine?.id !== 'local') return null;
+  if (!localAccess || !machine) return null;
   if (Number.isSafeInteger(item.taskId) && item.taskId > 0) return { id: item.taskId };
   // Older requests named their task in the title. Verify the assignment before opening it.
   const id = Number(/^(?:Task\s+)?#([1-9]\d{0,15})(?:\s|$)/i.exec(item.title)?.[1]);
   if (!Number.isSafeInteger(id) || id < 1) return null;
   const direction = confirmationRequester(machine, requester.thread)?.direction;
-  return { id, legacyRequester: { thread: requester.thread, direction } };
+  return { id, legacyRequester: { node: machine.id, thread: requester.thread, direction } };
 }
 
 function confirmationTaskButton(task, returnConfirmationId) {
@@ -2627,13 +2631,14 @@ function confirmationTaskButton(task, returnConfirmationId) {
     const revision = viewRevision;
     let initialTask;
     if (task.legacyRequester) {
-      const { thread, direction } = task.legacyRequester;
+      const { node, thread, direction } = task.legacyRequester;
       control.disabled = true;
       try {
         initialTask = await api('/api/kanban/' + task.id);
-        if (initialTask.executor?.thread !== thread && (!direction || initialTask.owner?.direction !== direction)) {
-          initialTask = null;
-        }
+        const { owner, executor } = initialTask;
+        const isExecutor = executor?.thread === thread && taskAssigneeNode(owner, executor) === node;
+        const isOwner = direction && owner?.direction === direction && taskAssigneeNode(owner) === node;
+        if (!isExecutor && !isOwner) initialTask = null;
       } catch (error) {
         if (revision === viewRevision && control.isConnected) toast(error.status === 404 ? t('confirmationTaskUnavailable') : error.message);
         return;
@@ -2934,10 +2939,11 @@ function taskDetail(task, heading, split = false) {
       return item;
     } : null,
     openRequester(requester, item) {
-      const machine = onlineLocalMachine();
+      const machine = onlineMachine(item.node ?? 'local');
       openConfirmationContext(machine, requester, item, { task: { id: task.id, title: heading.textContent, split } });
     },
     openAssignee: openKanbanAssignee,
+    machineName,
     setTitle: (title) => { heading.textContent = title; },
     formatTime: kanbanTime.format,
     renderText(text) {
@@ -2968,7 +2974,7 @@ function paintTasks(title) {
   workspace.dataset.mobileView = taskSelection ? 'detail' : 'list';
   workspaceLayout.refresh();
   workspaceDetail.show(Boolean(taskSelection), true);
-  taskList.show(taskSelection, canWrite());
+  taskList.show(taskSelection, canWrite(), scope);
   taskList.refresh();
   if (!taskSelection) {
     taskDetails = null;
@@ -3008,17 +3014,18 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
   details.open(initialTask);
 }
 
-function onlineLocalMachine() {
-  return machines.find(({ id, state }) => id === 'local' && state === 'online');
+function onlineMachine(node) {
+  return machines.find(({ id, state }) => id === node && state === 'online');
 }
 
 async function openKanbanAssignee(owner, executor, trigger) {
-  let machine = onlineLocalMachine();
+  const node = taskAssigneeNode(owner, executor);
+  let machine = onlineMachine(node);
   let agent = kanbanAssignee(machine?.agents || [], owner, executor);
   if (!agent) {
     await refresh(true);
     if (trigger && (!trigger.isConnected || (trigger.closest('dialog') && !trigger.closest('dialog[open]')))) return true;
-    machine = onlineLocalMachine();
+    machine = onlineMachine(node);
     agent = kanbanAssignee(machine?.agents || [], owner, executor);
   }
   if (!agent) return false;
@@ -3058,9 +3065,13 @@ function openWorkbenchLink(url, trigger) {
   }
   const direction = url.searchParams.get('direction');
   const thread = url.searchParams.get('executor');
+  const node = url.searchParams.get('node');
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (!uuid.test(direction || '') || (thread && !uuid.test(thread))) return false;
-  openKanbanAssignee({ direction }, thread ? { thread } : null, trigger)
+  const owner = { direction };
+  const executor = thread ? { thread } : null;
+  if (node) (executor || owner).node = node;
+  openKanbanAssignee(owner, executor, trigger)
     .then((opened) => { if (!opened) toast(t('kanbanAssigneeUnavailable')); });
   return true;
 }
@@ -3068,7 +3079,7 @@ function openWorkbenchLink(url, trigger) {
 function kanbanNoticeHeading(task, pick) {
   const meta = make('div', 'message-meta');
   const label = make('span', 'report-source', t('kanbanNotice', { id: task.id }));
-  if (active?.node === 'local') {
+  if (localAccess) {
     const open = make('a', 'task-notice-title report-author-link', task.title);
     open.href = kanbanTaskHref(task.id);
     open.addEventListener('click', (event) => {
@@ -3637,6 +3648,7 @@ const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/ap
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
   workspaceSearch.update();
+  openKanbanBoard?.updateScopeName();
   if (isAgentWorkspace()) {
     if (!restoreWorkspaceView()) paintWorkspace();
   }
@@ -3855,7 +3867,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   restoreBoardLocation(url);
   if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
     const destination = new URL(location.href);
-    for (const key of ['direction', 'executor', 'task']) destination.searchParams.delete(key);
+    for (const key of ['direction', 'executor', 'node', 'task']) destination.searchParams.delete(key);
     history.replaceState(history.state, '', destination);
   }
 }
@@ -4082,13 +4094,19 @@ function showSidebarSort(trigger) {
 function showKanbanBoard(trigger = byId('kanban-trigger')) {
   if (!localAccess || workspace.hidden || kanbanBoardSheet.isOpen) return;
   stateFilters.close();
+  const node = scope;
   openKanbanBoard = kanbanBoard({
     t,
     paged: () => mobile.matches,
     showEmpty: showEmptyKanbanLanes,
-    readPage: ({ state, before }) => api(pathWith('/api/kanban', {
-      ...(state && { state }), ...(before && { before }),
-    })),
+    scopeName: () => node === 'all' ? t('allMachines') : machineName(node),
+    machineName,
+    async readPage({ state, before }) {
+      const page = await api(pathWith('/api/kanban', {
+        ...(node !== 'all' && { node }), ...(state && { state }), ...(before && { before }),
+      }));
+      return { ...page, tasks: page.tasks.filter((task) => taskInMachine(task, node)) };
+    },
     openTask: showKanbanTask,
     openAssignee: openKanbanAssignee,
     previewText(text) {

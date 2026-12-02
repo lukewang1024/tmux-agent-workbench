@@ -244,7 +244,7 @@ button:disabled { opacity: .51; cursor: default; }
 .kanban-footer { justify-content: flex-end; margin-top: 8px; }
 .kanban-footer:has(.sheet-note:empty):has(button[hidden]) { display: none; }
 .kanban-board-empty { flex: 1 1 0; display: grid; place-items: center; }
-.kanban-scope { flex: 1; color: var(--muted); font-size: 13px; }
+.kanban-scope { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 13px; }
 .kanban-toolbar select { min-height: 36px; padding: 0 8px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
 .kanban-columns {
   display: grid; flex: 1 1 0; min-height: 0; grid-auto-flow: column;
@@ -308,6 +308,7 @@ button:disabled { opacity: .51; cursor: default; }
 .kanban-task-source { overflow-wrap: anywhere; }
 a.kanban-task-source { color: var(--accent); }
 .kanban-task-delivery time { display: block; color: var(--muted); font-size: 12px; }
+.kanban-task-delivery[data-pending] { color: color-mix(in srgb, var(--state-working), var(--ink) 52%); font-weight: 600; }
 .kanban-task-section + .kanban-task-section { margin-block-start: 18px; }
 .kanban-task-section h3 { margin: 0 0 7px; font-size: 14px; }
 .kanban-latest-update { border-inline-start: 2px solid var(--accent); padding: 9px 12px; border-radius: 0 6px 6px 0; background: var(--quiet); }

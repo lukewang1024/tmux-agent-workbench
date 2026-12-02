@@ -1116,17 +1116,176 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       await page.locator('#modules').click();
       await page.locator('#machine').click();
       await page.locator('#sheet-body').getByText('Remote machine', { exact: true }).click();
+      const scopedIndex = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === '/api/kanban/index' && url.searchParams.get('node') === 'remote';
+      });
       await trigger.click();
+      await scopedIndex;
       await input.fill('release');
       await resultList.getByText('Release remote agent', { exact: true }).waitFor();
       assert.equal(await resultList.getByText('Release agent', { exact: true }).count(), 0);
       assert.equal(await resultList.getByRole('group', { name: 'Tasks', exact: true }).count(), 0);
-      assert.equal(indexReads, 4);
+      assert.equal(indexReads, 5);
     } finally {
       await page.close();
     }
   }
 });
+
+for (const mobile of [false, true]) {
+  test('shared Tasks use machine scope and resolve assignees and requesters on ' + (mobile ? 'mobile' : 'desktop'), {
+    skip: !playwright, timeout: 50_000,
+  }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const id = (suffix) => '01944000-1111-7777-aaaa-55555555555' + suffix;
+    const direction = id(1), executorThread = id(2);
+    const agent = (number, thread, props = {}) => ({
+      id: 'agent-' + number, title: 'Same Agent', kind: 'codex', chat: true, state: 'idle',
+      direction, thread, confirmationThread: thread, ...props,
+      pane: { key: '1.2.3.' + number, session: '$2', window: '@3', pane: '%' + number },
+    });
+    const localOwner = agent(1, id(3), { expert: true });
+    const localRequester = agent(2, executorThread);
+    const owner = agent(3, id(4), { expert: true });
+    const executor = agent(4, executorThread, { direction: id(5) });
+    const alias = agent(5, id(6), { threadAlias: executorThread });
+    const nodes = [
+      { id: 'local', name: 'Fixture', agents: [localOwner, localRequester] },
+      { id: 'owner-node', name: 'Coordination', agents: [owner] },
+      { id: 'executor-node', name: 'Compute', agents: [executor, alias] },
+    ].map((node) => ({ ...node, state: 'online', snapshotAvailable: true }));
+    const requester = { thread: executorThread, title: 'Same Agent' };
+    const confirmation = (confirmationId, title) => ({
+      id: confirmationId, title, message: 'Please verify the input.', taskId: 21, participants: [requester],
+    });
+    const remoteRequest = { ...confirmation(id(7), 'Remote request'), node: 'executor-node' };
+    const localRequest = confirmation(id(8), 'Legacy request');
+    const crossTask = {
+      id: 21, title: 'Release cross-machine', state: 'blocked', node: 'executor-node',
+      owner: { direction, name: 'Same Agent', node: 'owner-node' },
+      executor: { thread: executorThread, title: 'Same Agent', node: 'executor-node' },
+      delivery: { queuedAt: null },
+    };
+    const oldTask = { id: 22, title: 'Release legacy local', state: 'blocked', owner: { direction, name: 'Same Agent' } };
+    const unassigned = { id: 23, title: 'Release unassigned', state: 'blocked', node: null };
+    const ownerTask = { id: 24, title: 'Release coordination', state: 'blocked', node: 'owner-node' };
+    const tasks = [crossTask, oldTask, unassigned, ownerTask];
+    const writes = [];
+    const reads = [];
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    page.setDefaultTimeout(6500);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error));
+    await page.route('**/api/**', (request) => {
+      const url = new URL(request.request().url());
+      const node = url.searchParams.get('node');
+      if (url.pathname === '/api/session') return request.continue();
+      if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes } });
+      if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks, sort: 'number-desc' } });
+      if (['/api/kanban', '/api/kanban/index'].includes(url.pathname)) {
+        reads.push([url.pathname, node]);
+        const visible = tasks.filter(({ node: taskNode = 'local' }) => !node || taskNode === null || taskNode === node);
+        return request.fulfill({ json: { tasks: visible, next: null } });
+      }
+      if (url.pathname === '/api/kanban/21') return request.fulfill({ json: { ...crossTask, confirmations: [remoteRequest, localRequest] } });
+      if (url.pathname === '/api/kanban/22') return request.fulfill({ json: oldTask });
+      if (url.pathname === '/api/kanban/21/confirmations') {
+        writes.push(request.request().postDataJSON());
+        return request.fulfill({ json: { ...confirmation(id(7), 'Remote request'),
+          resolution: { from: requester, message: 'Approved', via: 'kanban', awaitingDelivery: [] } } });
+      }
+      if (url.pathname === '/api/history') return request.fulfill({ json: { messages: [] } });
+      return request.fulfill({ json: {} });
+    });
+    const taskRows = page.locator('#task-rows');
+    const board = page.locator('#kanban-board-dialog');
+    const detail = page.locator('#task-view');
+    const searchResults = page.locator('#workspace-search-results');
+    const chooseMachine = async (name) => {
+      await page.locator('#modules').click();
+      await page.locator('#machine').click();
+      await page.locator('#sheet-body').getByText(name, { exact: true }).click();
+    };
+    const openAgent = async (node, target, action) => {
+      const history = page.waitForRequest((request) => {
+        const url = new URL(request.url());
+        return url.pathname === '/api/history' && url.searchParams.get('node') === node
+          && url.searchParams.get('agent') === target.id && url.searchParams.get('thread') === target.thread;
+      });
+      await action();
+      await history;
+      await page.locator('#detail-name').getByText(target.title, { exact: true }).waitFor();
+    };
+    try {
+      await page.goto(origin + '/tasks');
+      for (const task of tasks) await taskRows.getByText(task.title, { exact: true }).waitFor();
+      await taskRows.locator('[data-task="21"]').getByText(/Awaiting delivery/).waitFor();
+      await page.locator('#kanban-trigger').click();
+      await board.locator('.kanban-scope').getByText('All machines', { exact: true }).waitFor();
+      await board.getByText(oldTask.title, { exact: true }).waitFor();
+      assert.ok(reads.some(([path, node]) => path === '/api/kanban' && node === null));
+      await page.locator('#kanban-close').click();
+
+      await chooseMachine('Compute');
+      await taskRows.getByText(unassigned.title, { exact: true }).waitFor();
+      assert.equal(await taskRows.getByText(oldTask.title, { exact: true }).count(), 0);
+      assert.equal(await taskRows.getByText(ownerTask.title, { exact: true }).count(), 0);
+      await page.locator('#kanban-trigger').click();
+      await board.locator('.kanban-scope').getByText('Compute', { exact: true }).waitFor();
+      await board.getByText(unassigned.title, { exact: true }).waitFor();
+      const card = board.locator('.kanban-card').filter({ hasText: crossTask.title });
+      await card.getByText('Awaiting delivery', { exact: true }).waitFor();
+      assert.equal(await board.getByText(oldTask.title, { exact: true }).count(), 0);
+      assert.ok(reads.some(([path, node]) => path === '/api/kanban' && node === 'executor-node'));
+      const ownerHref = await card.getByRole('link', { name: 'Open Owner Same Agent · Coordination' }).getAttribute('href');
+      const executorHref = await card.getByRole('link', { name: 'Open Executor Same Agent · Compute' }).getAttribute('href');
+      assert.equal(new URL(ownerHref, origin).searchParams.get('node'), 'owner-node');
+      assert.equal(new URL(executorHref, origin).searchParams.get('node'), 'executor-node');
+      await page.locator('#kanban-close').click();
+
+      await page.locator('#search-trigger').click();
+      await page.locator('#workspace-search input').fill('release');
+      await searchResults.getByText(unassigned.title, { exact: true }).waitFor();
+      assert.equal(await searchResults.getByText(oldTask.title, { exact: true }).count(), 0);
+      assert.ok(reads.some(([path, node]) => path === '/api/kanban/index' && node === 'executor-node'));
+      await searchResults.getByText(crossTask.title, { exact: true }).click();
+      await detail.getByText('Awaiting delivery', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).pathname, '/tasks/21');
+      const executorLink = detail.getByRole('link', { name: 'Open Executor Same Agent · Compute' });
+      await openAgent('executor-node', executor, () => executorLink.click());
+      await openAgent('owner-node', owner, () => page.goto(origin + ownerHref));
+      await openAgent('executor-node', executor, () => page.goto(origin + executorHref));
+
+      await page.goto(origin + '/tasks/22');
+      const legacyLink = detail.getByRole('link', { name: 'Open Owner Same Agent', exact: true });
+      assert.equal(new URL(await legacyLink.getAttribute('href'), origin).searchParams.has('node'), false);
+      await openAgent('local', localOwner, () => legacyLink.click());
+
+      await page.goto(origin + '/tasks/21');
+      const remoteItem = detail.locator('.confirmation-item').filter({ hasText: 'Remote request' });
+      await remoteItem.locator('summary').click();
+      await remoteItem.getByRole('textbox', { name: 'Your answer' }).fill('Approved');
+      await remoteItem.getByRole('button', { name: 'Submit answer' }).click();
+      await remoteItem.getByText('Answered from Kanban').waitFor();
+      assert.deepEqual(writes, [{ id: id(7), message: 'Approved' }]);
+      await openAgent('executor-node', executor, () => remoteItem.getByRole('button', { name: 'Open original message' }).click());
+      await page.locator('.confirmation-context-card').getByText('Remote request', { exact: true }).waitFor();
+      await page.goBack();
+      await detail.locator('.confirmation-item[open]').getByText('Remote request', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).pathname, '/tasks/21');
+      const legacyItem = detail.locator('.confirmation-item').filter({ hasText: 'Legacy request' });
+      await legacyItem.locator('summary').click();
+      await openAgent('local', localRequester, () => legacyItem.getByRole('button', { name: 'Open original message' }).click());
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+}
 
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,

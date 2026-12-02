@@ -1,5 +1,5 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { taskDeliveryPending, taskHref, taskInMachine, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -18,6 +18,7 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
   let sort = defaultSort;
   let selected;
   let editable;
+  let machine = 'all';
   let request;
   let pendingOrder;
   let generation = 0;
@@ -72,7 +73,8 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
       className: 'task-row',
       openClass: 'task-row-open',
       title: task.title,
-      subtitle: '#' + task.id + ' · ' + taskStateLabel(t, task.state),
+      subtitle: ['#' + task.id, taskStateLabel(t, task.state),
+        taskDeliveryPending(task) && t('kanbanNoticePending')].filter(Boolean).join(' · '),
       icon,
       href: taskHref(task.id),
       open: () => openTask(task),
@@ -91,7 +93,9 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
 
   function filterEntries() {
     const counts = new Map(taskStates.map((state) => [state, 0]));
-    for (const task of rows || []) counts.set(task.state, (counts.get(task.state) || 0) + 1);
+    for (const task of rows || []) {
+      if (taskInMachine(task, machine)) counts.set(task.state, (counts.get(task.state) || 0) + 1);
+    }
     return taskStates.map((state) => ({
       state, name: taskStateLabel(t, state), count: counts.get(state),
       color: 'var(--task-' + state + ')', enabled: !excluded.has(state),
@@ -103,7 +107,8 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
     if (!rows || pinOrder.active) return;
     const focused = document.activeElement;
     const focusedRow = focused?.closest('.task-row');
-    const visible = rows.filter(({ state }) => !excluded.has(state));
+    const scoped = rows.filter((task) => taskInMachine(task, machine));
+    const visible = scoped.filter(({ state }) => !excluded.has(state));
     const pins = visible.filter((task) => task.pinned);
     const pinned = pendingOrder ? placePin(pins, pendingOrder, (task) => String(task.id)) : pins;
     const regular = visible.filter((task) => !task.pinned);
@@ -115,7 +120,7 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
       content.push(group);
     }
     content.push(...regular.map((task) => taskRow(task)));
-    if (!content.length) content.push(make('p', 'empty', t(rows.length ? 'taskFilteredEmpty' : 'kanbanEmpty')));
+    if (!content.length) content.push(make('p', 'empty', t(scoped.length ? 'taskFilteredEmpty' : 'kanbanEmpty')));
     root.replaceChildren(...content);
     if (focusedRow) {
       const selector = focused.matches('.pin-grip') ? '.pin-grip'
@@ -155,10 +160,11 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
       if (!excluded.delete(state)) excluded.add(state);
       render();
     },
-    show(id, canEdit) {
-      if (selected === id && editable === canEdit) return;
+    show(id, canEdit, scope) {
+      if (selected === id && editable === canEdit && machine === scope) return;
       selected = id;
       editable = canEdit;
+      machine = scope;
       render();
     },
     reset() {

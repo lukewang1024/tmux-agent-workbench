@@ -1,5 +1,6 @@
 import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 
 const normalize = (text) => text.normalize('NFKC').toLowerCase();
@@ -28,7 +29,7 @@ function searchIndex(machines) {
 const categories = { commands: 'searchCommands', agents: 'agents', sessions: 'sessions', kanban: 'searchTasks' };
 
 export function mountWorkspaceSearch(dialog, trigger, {
-  t, language, canOpen, beforeOpen, commands, machines, canSearchTasks, readTasks, openRecord, mark,
+  t, language, canOpen, beforeOpen, commands, machines, canSearchTasks, taskScope, readTasks, openRecord, mark,
 }) {
   const sheet = mountSheet(dialog);
   const input = dialog.querySelector('input');
@@ -41,6 +42,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
   trigger.setAttribute('aria-keyshortcuts', shortcut.aria);
   let entries = [];
   let tasks = [];
+  let loadedTaskScope;
   let taskRequest;
   let taskError = false;
   let results = [];
@@ -130,13 +132,13 @@ export function mountWorkspaceSearch(dialog, trigger, {
     if (reset) list.scrollTop = 0;
   }
 
-  async function loadTasks() {
+  async function loadTasks(scope) {
     const request = Symbol();
     taskRequest = request;
     try {
-      const { tasks: cards } = await readTasks();
+      const { tasks: cards } = await readTasks(scope);
       if (request !== taskRequest || !sheet.isOpen) return;
-      tasks = cards.map(({ id, title, state }) => ({
+      tasks = cards.filter((card) => taskInMachine(card, scope)).map(({ id, title, state }) => ({
         id, name: title, state, key: 'task-' + id, route: 'kanban', searchable: normalize(title),
       }));
     } catch {
@@ -148,6 +150,16 @@ export function mountWorkspaceSearch(dialog, trigger, {
     render(Boolean(id && tasks.some((task) => String(task.id) === id)));
   }
 
+  function updateTaskScope() {
+    const scope = canSearchTasks() ? taskScope() : null;
+    if (scope === loadedTaskScope) return;
+    loadedTaskScope = scope;
+    tasks = [];
+    taskRequest = undefined;
+    taskError = false;
+    if (scope !== null) loadTasks(scope);
+  }
+
   const placeholder = () => canSearchTasks() ? 'searchAllWithCommands' : 'searchRecordsWithCommands';
 
   function open() {
@@ -156,11 +168,10 @@ export function mountWorkspaceSearch(dialog, trigger, {
     beforeOpen();
     clear();
     entries = searchIndex(machines());
-    const withTasks = canSearchTasks();
     input.placeholder = t(placeholder());
     input.setAttribute('aria-label', input.placeholder);
     sheet.open({ trigger });
-    if (withTasks) loadTasks();
+    updateTaskScope();
     render(true);
   }
 
@@ -210,6 +221,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     results = [];
     options = [];
     tasks = [];
+    loadedTaskScope = undefined;
     taskRequest = undefined;
     taskError = false;
     selected = -1;
@@ -228,6 +240,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     update() {
       if (!sheet.isOpen) return;
       entries = searchIndex(machines());
+      updateTaskScope();
       render();
     },
   };

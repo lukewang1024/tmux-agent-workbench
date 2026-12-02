@@ -9,27 +9,45 @@ export function kanbanTaskHref(id) {
 }
 
 function assigneeHref(owner, executor) {
-  return '/?' + new URLSearchParams({ direction: owner.direction, ...(executor && { executor: executor.thread }) });
+  const node = taskAssigneeNode(owner, executor);
+  return '/?' + new URLSearchParams({
+    direction: owner.direction,
+    ...(executor && { executor: executor.thread }),
+    ...(node !== 'local' && { node }),
+  });
 }
+
+export function taskAssigneeNode(owner, executor) { return (executor || owner)?.node ?? 'local'; }
+
+export function taskInMachine({ node = 'local' }, scope) {
+  return scope === 'all' || node === null || node === scope;
+}
+
+export function taskDeliveryPending(task) { return Boolean(task.delivery && !task.delivery.queuedAt); }
 
 export const taskStates = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
 const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', 'done'];
 
 export function kanbanAssignee(agents, owner, executor) {
   if (!owner?.direction || (executor && !executor.thread)) return null;
-  const matches = agents.filter((agent) => agent.direction === owner.direction && agent.pane?.key
-    && !agent.exited && !agent.stale && (executor
-      ? agent.thread === executor.thread || agent.threadAlias === executor.thread
-      : isDirectionOwner(agent)));
+  const live = agents.filter((agent) => agent.pane?.key && !agent.exited && !agent.stale);
+  let matches = live.filter((agent) => executor ? agent.thread === executor.thread
+    : agent.direction === owner.direction && isDirectionOwner(agent));
+  if (!matches.length && executor && !executor.node && taskAssigneeNode(owner) === 'local') {
+    // Older local tasks can predate the Agent's canonical thread ID.
+    matches = live.filter((agent) => agent.direction === owner.direction && agent.threadAlias === executor.thread);
+  }
   return matches.length === 1 ? matches[0] : null;
 }
 
-function assignee(task, t, openAssignee, executor) {
+function assignee(task, t, openAssignee, machineName, executor) {
   const label = executor ? executor.title : task.owner.name;
+  const node = taskAssigneeNode(task.owner, executor);
+  const display = node === 'local' ? label : label + ' · ' + machineName(node);
   let feedback;
   const action = make('a', 'kanban-assignee report-author-link');
   action.href = assigneeHref(task.owner, executor);
-  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', label));
+  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', display));
   action.addEventListener('click', async (event) => {
     event.stopPropagation();
     if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -48,7 +66,7 @@ function assignee(task, t, openAssignee, executor) {
     }
   });
   action.setAttribute('aria-label', t('openAgentRole', {
-    name: label, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
+    name: display, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
   }));
   return action;
 }
@@ -80,7 +98,7 @@ function taskTime(timestamp, formatTime) {
 }
 
 export function kanbanTaskDetails(id, {
-  t, readTask, updateConfirmation, openRequester, openAssignee, renderText, formatTime, setTitle, href = kanbanTaskHref,
+  t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
@@ -119,12 +137,14 @@ export function kanbanTaskDetails(id, {
       fields.append(field);
     };
 
-    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
-    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, task.executor));
+    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee, machineName) : t('kanbanUnassigned'));
+    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, machineName, task.executor));
     if (task.source && !/^workbench-web:[0-9a-f-]{36}$/i.test(task.source)) addField(t('kanbanSource'), taskSource(task.source));
     if (task.retrospective) addField(t('kanbanRetrospective'), '#' + task.retrospective);
     if (task.delivery) {
-      const delivery = make('span', 'kanban-task-delivery', t(task.delivery.queuedAt ? 'kanbanNoticeQueued' : 'kanbanNoticePending'));
+      const pending = taskDeliveryPending(task);
+      const delivery = make('span', 'kanban-task-delivery', t(pending ? 'kanbanNoticePending' : 'kanbanNoticeQueued'));
+      delivery.toggleAttribute('data-pending', pending);
       const time = taskTime(task.delivery.queuedAt, formatTime);
       if (time) delivery.append(time);
       addField(t('kanbanDelivery'), delivery);
@@ -193,7 +213,7 @@ export function kanbanTaskDetails(id, {
   } };
 }
 
-export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssignee, previewText }) {
+export function kanbanBoard({ t, paged, showEmpty, scopeName, machineName, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
   const filter = make('select');
@@ -219,7 +239,8 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
   footer.append(feedback, more);
   const emptyBoard = make('p', 'kanban-board-empty sheet-note', t('kanbanEmpty'));
   emptyBoard.hidden = true;
-  toolbar.append(make('span', 'kanban-scope', t('kanbanLocal')), filter, refresh);
+  const scopeLabel = make('span', 'kanban-scope', scopeName());
+  toolbar.append(scopeLabel, filter, refresh);
   const navigation = make('nav', 'kanban-lane-navigation');
   navigation.setAttribute('aria-label', t('kanbanStatus'));
   const dots = taskStates.map((state) => {
@@ -257,8 +278,8 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
     card.append(trigger);
     if (task.owner) {
       const links = make('div', 'kanban-owner');
-      links.append(assignee(task, t, openAssignee));
-      if (task.executor) links.append(assignee(task, t, openAssignee, task.executor));
+      links.append(assignee(task, t, openAssignee, machineName));
+      if (task.executor) links.append(assignee(task, t, openAssignee, machineName, task.executor));
       card.append(links);
     }
     const update = task.latestUpdate;
@@ -266,7 +287,8 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
       : task.executionPause === 'executor-unavailable'
         ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
     const text = previewText(update?.text || task.preview || '');
-    if (paused || text || (task.delivery && !task.delivery.queuedAt)) {
+    const pending = taskDeliveryPending(task);
+    if (paused || text || pending) {
       const preview = make('div', 'kanban-card-preview');
       if (paused) preview.append(make('b', 'kanban-preview-label', t(paused)));
       if (text) {
@@ -278,8 +300,10 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
         }
         preview.append(make('p', '', text));
       }
-      if (task.delivery && !task.delivery.queuedAt) {
-        preview.append(make('span', 'kanban-preview-label', t('kanbanNoticePending')));
+      if (pending) {
+        const delivery = make('span', 'kanban-task-delivery', t('kanbanNoticePending'));
+        delivery.dataset.pending = '';
+        preview.append(delivery);
       }
       card.append(preview);
     }
@@ -426,8 +450,12 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
     if (state && state !== current) activate(state);
   }, { passive: true });
   filter.addEventListener('change', reset);
-  return { panel, reset, setShowEmpty(value) {
-    showEmpty = value;
-    if (paged() && !preparing && !boardError) updateVisibleLanes();
-  } };
+  return {
+    panel, reset,
+    updateScopeName() { scopeLabel.textContent = scopeName(); },
+    setShowEmpty(value) {
+      showEmpty = value;
+      if (paged() && !preparing && !boardError) updateVisibleLanes();
+    },
+  };
 }
