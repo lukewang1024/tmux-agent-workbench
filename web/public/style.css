@@ -771,10 +771,12 @@ button { touch-action: manipulation; }
   border-radius: 7px;
   background: var(--paper);
 }
-.navigation-actions { display: flex; align-items: center; gap: 4px; min-width: 0; margin-inline-start: 8px; }
-.sheet-head .navigation-actions .icon { flex: none; min-width: 34px; min-height: 32px; margin: 0; }
-.navigation-actions .icon .glyph { width: 17px; height: 17px; }
-.navigation-actions #update-trigger { color: var(--accent); }
+.sheet-title-group, .navigation-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.navigation-actions { margin-inline-start: 8px; }
+.sheet-head :is(.sheet-title-group, .navigation-actions) .icon { flex: none; min-width: 34px; min-height: 32px; margin: 0; }
+.sheet-head :is(.sheet-title-group, .navigation-actions) .icon .glyph { width: 17px; height: 17px; }
+#update-trigger { color: var(--accent); }
+.sheet-head:has(.navigation-actions[hidden]) #update-trigger { display: none; }
 .machine-trigger { max-width: 135px; min-width: 0; border: 1px solid var(--line); background: var(--paper); font-size: 12px; }
 .machine-trigger b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .machine-trigger .glyph { flex: none; width: 12px; height: 12px; }

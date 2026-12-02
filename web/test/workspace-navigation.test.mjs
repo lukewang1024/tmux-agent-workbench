@@ -1566,11 +1566,18 @@ test('one version notice stays pinned and Main nav offers the update on mobile a
       await navigation.click();
       await upgrade.waitFor();
       assert.equal(await upgrade.locator('use').getAttribute('href'), '#icon-upgrade');
-      const [updateButton, gear] = await Promise.all([upgrade.boundingBox(), settings.boundingBox()]);
+      const [label, updateButton, gear] = await Promise.all([
+        page.getByRole('heading', { name: 'Main nav', exact: true }).boundingBox(),
+        upgrade.boundingBox(), settings.boundingBox(),
+      ]);
+      const labelGap = updateButton.x - (label.x + label.width);
+      assert.ok(labelGap >= 0 && labelGap <= 6);
       assert.ok(updateButton.x + updateButton.width <= gear.x);
       assert.equal(updateButton.y, gear.y);
       assert.equal(await updateBadge.isVisible(), false);
       assert.equal(await navigation.getAttribute('aria-label'), 'Main nav');
+      await page.locator('#machine').click();
+      assert.equal(await upgrade.isVisible(), false);
       await page.keyboard.press('Escape');
       await version('0011223344556677');
       assert.equal(await updateBadge.isVisible(), false);
