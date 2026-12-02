@@ -123,21 +123,40 @@ const TASK_STATES: [Status; 6] = [
     Status::Done,
 ];
 
+#[derive(Clone, Copy)]
+struct TaskFilters {
+    counts: [usize; TASK_STATES.len()],
+    visible: [bool; TASK_STATES.len()],
+}
+
+impl Default for TaskFilters {
+    fn default() -> Self {
+        Self {
+            counts: [0; TASK_STATES.len()],
+            visible: [true; TASK_STATES.len()],
+        }
+    }
+}
+
+#[derive(Default)]
 struct TaskList {
     tasks: Vec<TaskSummary>,
-    visible: [bool; TASK_STATES.len()],
+    filters: TaskFilters,
     load_failed: bool,
     pin_failed: bool,
 }
 
-impl Default for TaskList {
-    fn default() -> Self {
-        Self {
-            tasks: Vec::new(),
-            visible: [true; TASK_STATES.len()],
-            load_failed: false,
-            pin_failed: false,
-        }
+fn task_state_index(state: Status) -> usize {
+    TASK_STATES
+        .iter()
+        .position(|value| *value == state)
+        .unwrap()
+}
+
+fn task_filter_shortcut(key: KeyCode) -> Option<usize> {
+    match key {
+        KeyCode::Char(digit @ '1'..='6') => Some(usize::from(digit as u8 - b'1')),
+        _ => None,
     }
 }
 
@@ -146,6 +165,10 @@ impl TaskList {
         match kanban::task_summaries(paths) {
             Ok(mut tasks) => {
                 tasks.sort_by_key(|task| (!task.pinned, std::cmp::Reverse(task.id)));
+                self.filters.counts.fill(0);
+                for task in &tasks {
+                    self.filters.counts[task_state_index(task.state)] += 1;
+                }
                 self.tasks = tasks;
                 self.load_failed = false;
             }
@@ -185,16 +208,21 @@ impl TaskList {
         }
     }
 
+    fn toggle_filter(
+        &mut self,
+        index: usize,
+        rows: &mut Vec<Row>,
+        navigation: &mut NavigationList<Action>,
+    ) {
+        self.filters.visible[index] = !self.filters.visible[index];
+        self.update_rows(rows, navigation);
+    }
+
     fn update_rows(&self, rows: &mut Vec<Row>, navigation: &mut NavigationList<Action>) {
         *rows = self
             .tasks
             .iter()
-            .filter(|task| {
-                TASK_STATES
-                    .iter()
-                    .zip(self.visible)
-                    .any(|(state, visible)| visible && task.state == *state)
-            })
+            .filter(|task| self.filters.visible[task_state_index(task.state)])
             .cloned()
             .map(Row::Task)
             .collect();
@@ -1001,12 +1029,8 @@ struct SidebarViewport {
 
 impl SidebarViewport {
     fn new(content_height: usize, notice: Option<&str>, focus_cards: usize) -> Self {
-        Self::with_controls(content_height, notice, focus_cards * 2)
-    }
-
-    fn with_controls(content_height: usize, notice: Option<&str>, lines: usize) -> Self {
         // The status bar and pinned cards stay above the scrolling body.
-        let first_row = 2 + lines + usize::from(notice.is_some());
+        let first_row = 2 + focus_cards * 2 + usize::from(notice.is_some());
         let available = content_height.saturating_sub(first_row);
         let row_height = if notice == Some("disconnected") {
             0
@@ -1046,6 +1070,7 @@ enum Action {
     Close,
     Sort,
     Filter(DisplayState),
+    TaskFilters,
     FilterTask(usize),
     PinTask(u64),
     Focus(String),
@@ -1279,51 +1304,113 @@ fn switch_sidebar_view(
     Ok(())
 }
 
-fn view_dropdown(view: SidebarView) -> NavigationList<()> {
-    let mut menu = NavigationList::default();
-    menu.replace_rows(
-        SidebarView::ALL
-            .map(|view| Some(view.label().into()))
-            .into(),
-    );
-    menu.select(
-        SidebarView::ALL
-            .iter()
-            .position(|item| *item == view)
-            .unwrap(),
-    );
-    menu
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropdownKind {
+    Views,
+    TaskFilters,
 }
 
-fn view_dropdown_area(width: u16, content_height: usize) -> Rect {
-    Rect::new(
-        0,
-        1,
-        width.min(16),
-        content_height.saturating_sub(1).min(SidebarView::ALL.len()) as u16,
-    )
+struct HeaderDropdown {
+    kind: DropdownKind,
+    menu: NavigationList<()>,
 }
 
-fn render_view_dropdown(
-    frame: &mut ratatui::Frame,
-    menu: &NavigationList<()>,
-    area: Rect,
-    palette: SidebarPalette,
-) {
-    frame.render_widget(Clear, area);
-    menu.render(frame, |index, selected| {
-        let view = SidebarView::ALL[index];
-        let style = Style::default().bg(palette.raised);
-        icon_title_line_with_palette(
-            view.icon(),
-            view.label(),
-            area.width,
-            style.fg(palette.header_foreground),
-            style.fg(palette.header_foreground),
-            selected,
-            palette,
+impl DropdownKind {
+    fn rows(self) -> usize {
+        match self {
+            Self::Views => SidebarView::ALL.len(),
+            Self::TaskFilters => TASK_STATES.len(),
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Self::Views => Action::View,
+            Self::TaskFilters => Action::TaskFilters,
+        }
+    }
+
+    fn area(self, width: u16, content_height: usize) -> Rect {
+        let (left, menu_width) = match self {
+            Self::Views => (0, width.min(16)),
+            Self::TaskFilters => (width.saturating_sub(22), width.min(22)),
+        };
+        Rect::new(
+            left,
+            1,
+            menu_width,
+            content_height.saturating_sub(1).min(self.rows()) as u16,
         )
-    });
+    }
+
+    fn open(self, selected: usize) -> HeaderDropdown {
+        let mut menu = NavigationList::default();
+        menu.replace_rows(
+            (0..self.rows())
+                .map(|index| Some(index.to_string()))
+                .collect(),
+        );
+        menu.select(selected);
+        HeaderDropdown { kind: self, menu }
+    }
+}
+
+impl HeaderDropdown {
+    fn views(view: SidebarView) -> Self {
+        DropdownKind::Views.open(
+            SidebarView::ALL
+                .iter()
+                .position(|item| *item == view)
+                .unwrap(),
+        )
+    }
+
+    fn render(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        filters: TaskFilters,
+        palette: SidebarPalette,
+    ) {
+        frame.render_widget(Clear, area);
+        let style = Style::default().bg(palette.raised);
+        self.menu.render(frame, |index, selected| {
+            let (icon, label, color) = match self.kind {
+                DropdownKind::Views => {
+                    let view = SidebarView::ALL[index];
+                    (
+                        view.icon(),
+                        view.label().to_owned(),
+                        palette.header_foreground,
+                    )
+                }
+                DropdownKind::TaskFilters => {
+                    let state = TASK_STATES[index];
+                    let label = format!(
+                        "{} {} ({})",
+                        index + 1,
+                        task_state_label(state),
+                        filters.counts[index]
+                    );
+                    let (indicator, color) = if filters.visible[index] {
+                        ("●", task_state_color(state, palette))
+                    } else {
+                        ("○", palette.muted)
+                    };
+                    (indicator, label, color)
+                }
+            };
+            icon_title_line_with_palette(
+                icon,
+                &label,
+                area.width,
+                style.fg(color),
+                style.fg(palette.header_foreground),
+                selected,
+                palette,
+            )
+        });
+    }
 }
 
 fn apply_shared_preference<T: Copy + Eq>(
@@ -1481,7 +1568,7 @@ fn event_loop(
         navigation.selection_visible = true;
         tasks.update_rows(&mut rows, &mut navigation);
     }
-    let mut view_menu: Option<NavigationList<()>> = None;
+    let mut dropdown: Option<HeaderDropdown> = None;
     let mut startup_selection = None;
     if let Some(snapshot) = &snapshot
         && let Some(index) = initial_row(&rows, snapshot, &selection_targets, is_popup)
@@ -1501,7 +1588,8 @@ fn event_loop(
     let mut palette = initial_palette.unwrap_or_default();
     let mut dirty = true;
     let mut initial_selection = snapshot.is_none();
-    let mut last_content_height = usize::MAX;
+    let mut last_size = None;
+    let mut header_layout = HeaderLayout::default();
     let mut runtime_registered = is_popup;
     loop {
         if let Ok((result, now_visible, shared_palette)) = snapshot_rx.try_recv() {
@@ -1544,6 +1632,7 @@ fn event_loop(
                         &mut expanded_pins,
                     );
                     if view_changed {
+                        dropdown = None;
                         navigation = sidebar_navigation(&[]);
                     }
                     if view == SidebarView::Tasks {
@@ -1621,8 +1710,8 @@ fn event_loop(
         let body_height = usize::from(size.height).max(1);
         let footer_height = 2 * usize::from(popup_mode());
         let content_height = body_height.saturating_sub(footer_height);
-        if content_height != last_content_height {
-            last_content_height = content_height;
+        if last_size != Some(size) {
+            last_size = Some(size);
             dirty = true;
         }
         let task_view = view == SidebarView::Tasks;
@@ -1656,19 +1745,13 @@ fn event_loop(
         let shown_entries = visible_focus_cards(content_height, notice, pinned_entries.len());
         pinned_scroll = pinned_scroll.min(pinned_entries.len().saturating_sub(shown_entries));
         let shown_pins = &pinned_entries[pinned_scroll..pinned_scroll + shown_entries];
-        let filter_lines = if task_view {
-            content_height.saturating_sub(3).min(2)
-        } else {
-            0
-        };
-        let viewport = if task_view {
-            SidebarViewport::with_controls(content_height, notice, filter_lines)
-        } else {
-            SidebarViewport::new(content_height, notice, shown_entries)
-        };
-        let menu_area = view_dropdown_area(size.width, content_height);
-        if let Some(menu) = &mut view_menu {
-            menu.set_viewport(menu_area);
+        let viewport = SidebarViewport::new(content_height, notice, shown_entries);
+        let menu_area = dropdown
+            .as_ref()
+            .map(|menu| menu.kind.area(size.width, content_height))
+            .unwrap_or_default();
+        if let Some(dropdown) = &mut dropdown {
+            dropdown.menu.set_viewport(menu_area);
         }
         navigation.set_viewport(Rect::new(
             0,
@@ -1676,37 +1759,29 @@ fn event_loop(
             size.width,
             viewport.row_height as u16,
         ));
-        let status_counts = agent_state_counts(snapshot.as_ref());
         if dirty {
+            let hovered_action = match &navigation.hovered {
+                Some(Hit::Action(action)) => Some(action),
+                _ => None,
+            };
+            let active_dropdown = dropdown.as_ref().map(|menu| menu.kind.action());
+            header_layout = HeaderLayout::new(
+                size.width,
+                view,
+                agent_sort,
+                focus_cards.len(),
+                shown_focus,
+                HeaderFilters {
+                    agent_counts: agent_state_counts(snapshot.as_ref()),
+                    agents: state_filter,
+                    tasks: tasks.filters,
+                },
+                active_dropdown.as_ref().or(hovered_action),
+                palette,
+            );
             terminal.draw(|frame| {
                 let area = frame.area();
-                let hovered_action = match &navigation.hovered {
-                    Some(Hit::Action(action)) => Some(action),
-                    _ => None,
-                };
-                let mut header = vec![render_header_with_palette(
-                    area.width,
-                    view,
-                    agent_sort,
-                    focus_cards.len(),
-                    shown_focus,
-                    status_counts,
-                    state_filter,
-                    if view_menu.is_some() {
-                        Some(&Action::View)
-                    } else {
-                        hovered_action
-                    },
-                    palette,
-                )];
-                if task_view {
-                    header.extend(
-                        task_filter_layouts(area.width, &tasks, hovered_action, palette)
-                            .into_iter()
-                            .take(filter_lines)
-                            .map(HeaderLayout::line),
-                    );
-                }
+                let mut header = vec![header_layout.line()];
                 for card in shown_pins {
                     let action = card.action();
                     let selected = navigation.focused_action() == Some(&action);
@@ -1830,8 +1905,8 @@ fn event_loop(
                         Rect::new(0, area.height - 1, area.width, 1),
                     );
                 }
-                if let Some(menu) = &view_menu {
-                    render_view_dropdown(frame, menu, menu_area, palette);
+                if let Some(menu) = &dropdown {
+                    menu.render(frame, menu_area, tasks.filters, palette);
                 }
             })?;
             if !runtime_registered && snapshot.is_some() {
@@ -1867,9 +1942,9 @@ fn event_loop(
             next_refresh = Instant::now() + refresh_interval(true);
         }
         dirty = true;
-        if let Some(menu) = &mut view_menu {
-            let mut requested = None;
-            let close = match input {
+        if let Some(menu) = &mut dropdown {
+            let kind = menu.kind;
+            let (selected, close) = match input {
                 Event::Key(key)
                     if key.modifiers.contains(event::KeyModifiers::CONTROL)
                         && (key.code == KeyCode::Char('c')
@@ -1878,14 +1953,20 @@ fn event_loop(
                     return Ok(());
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => true,
-                    KeyCode::Enter => {
-                        requested = SidebarView::ALL.get(menu.selected).copied();
-                        true
+                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => (None, true),
+                    KeyCode::Char('f') if kind == DropdownKind::TaskFilters => (None, true),
+                    KeyCode::Enter => (Some(menu.menu.selected), kind == DropdownKind::Views),
+                    KeyCode::Char(' ') if kind == DropdownKind::TaskFilters => {
+                        (Some(menu.menu.selected), false)
+                    }
+                    KeyCode::Char('1'..='6') if kind == DropdownKind::TaskFilters => {
+                        let index = task_filter_shortcut(key.code).unwrap();
+                        menu.menu.select(index);
+                        (Some(index), false)
                     }
                     _ => {
-                        menu.navigate(key.code);
-                        false
+                        menu.menu.navigate(key.code);
+                        (None, false)
                     }
                 },
                 Event::Mouse(mouse) => {
@@ -1894,41 +1975,50 @@ fn event_loop(
                         MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
                     ) && !menu_area.contains((mouse.column, mouse.row).into())
                     {
-                        true
-                    } else if menu.mouse(mouse, &[]).is_some() {
-                        requested = SidebarView::ALL.get(menu.selected).copied();
-                        true
+                        (None, true)
+                    } else if menu.menu.mouse(mouse, &[]).is_some() {
+                        (Some(menu.menu.selected), kind == DropdownKind::Views)
                     } else {
-                        false
+                        (None, false)
                     }
                 }
                 Event::FocusLost => {
                     navigation.blur();
-                    true
+                    (None, true)
                 }
-                _ => false,
+                _ => (None, false),
             };
             if close {
-                view_menu = None;
+                dropdown = None;
             }
-            if let Some(requested) = requested.filter(|requested| *requested != view) {
-                switch_sidebar_view(
-                    paths,
-                    &mut view,
-                    requested,
-                    snapshot.as_ref(),
-                    detailed,
-                    agent_sort,
-                    &teams,
-                    &expanded,
-                    state_filter,
-                    &focused,
-                    &mut rows,
-                    &mut navigation,
-                    &mut tasks,
-                )?;
-                pending_view = Some((view, Instant::now()));
-                let _ = refresh_tx.try_send(true);
+            if let Some(index) = selected {
+                match kind {
+                    DropdownKind::TaskFilters => {
+                        tasks.toggle_filter(index, &mut rows, &mut navigation);
+                    }
+                    DropdownKind::Views => {
+                        let requested = SidebarView::ALL[index];
+                        if requested != view {
+                            switch_sidebar_view(
+                                paths,
+                                &mut view,
+                                requested,
+                                snapshot.as_ref(),
+                                detailed,
+                                agent_sort,
+                                &teams,
+                                &expanded,
+                                state_filter,
+                                &focused,
+                                &mut rows,
+                                &mut navigation,
+                                &mut tasks,
+                            )?;
+                            pending_view = Some((view, Instant::now()));
+                            let _ = refresh_tx.try_send(true);
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -1944,14 +2034,13 @@ fn event_loop(
                 }
                 match key.code {
                     KeyCode::Char('?') => {
-                        if show_help()? {
+                        if show_help(view)? {
                             return Ok(());
                         }
                     }
-                    KeyCode::Char(number @ '1'..='6') if task_view => {
-                        let index = usize::from(number as u8 - b'1');
-                        tasks.visible[index] = !tasks.visible[index];
-                        tasks.update_rows(&mut rows, &mut navigation);
+                    KeyCode::Char('1'..='6') if task_view => {
+                        let index = task_filter_shortcut(key.code).unwrap();
+                        tasks.toggle_filter(index, &mut rows, &mut navigation);
                     }
                     KeyCode::Char(number @ '1'..='9') => {
                         let index = number as usize - '1' as usize;
@@ -2008,9 +2097,12 @@ fn event_loop(
                         }
                     }
                     KeyCode::Tab | KeyCode::BackTab => {
-                        view_menu = Some(view_dropdown(view));
+                        dropdown = Some(HeaderDropdown::views(view));
                     }
-                    KeyCode::Char('K') => {
+                    KeyCode::Char('f') if task_view => {
+                        dropdown = Some(DropdownKind::TaskFilters.open(0));
+                    }
+                    KeyCode::Char('K') if task_view => {
                         if show_kanban(None)? {
                             return Ok(());
                         }
@@ -2228,14 +2320,11 @@ fn event_loop(
                         _ => {}
                     }
                 }
-                let mut actions = action_regions(
+                let mut actions = sidebar_action_regions(
                     Rect::new(0, 0, size.width, size.height),
-                    view,
-                    agent_sort,
+                    &header_layout,
                     popup_mode(),
-                    status_counts,
                     shown_pins,
-                    (shown_focus, focus_cards.len()),
                 );
                 if view == SidebarView::Sessions && size.width >= 8 {
                     for index in navigation.visible_rows() {
@@ -2248,25 +2337,14 @@ fn event_loop(
                         }
                     }
                 }
-                if task_view {
-                    actions.extend(
-                        task_filter_layouts(size.width, &tasks, None, palette)
-                            .iter()
-                            .take(filter_lines)
-                            .enumerate()
-                            .flat_map(|(index, layout)| {
-                                layout.regions(Rect::new(0, index as u16 + 1, size.width, 1))
-                            }),
-                    );
-                    if size.width >= 8 {
-                        for index in navigation.visible_rows() {
-                            if let Some(Row::Task(task)) = rows.get(index) {
-                                let y = viewport.first_row + index - navigation.scroll;
-                                actions.push((
-                                    Rect::new(size.width - 3, y as u16, 3, 1),
-                                    Action::PinTask(task.id),
-                                ));
-                            }
+                if task_view && size.width >= 8 {
+                    for index in navigation.visible_rows() {
+                        if let Some(Row::Task(task)) = rows.get(index) {
+                            let y = viewport.first_row + index - navigation.scroll;
+                            actions.push((
+                                Rect::new(size.width - 3, y as u16, 3, 1),
+                                Action::PinTask(task.id),
+                            ));
                         }
                     }
                 }
@@ -2296,16 +2374,18 @@ fn event_loop(
                 match hit {
                     Hit::Action(Action::Close) => return Ok(()),
                     Hit::Action(Action::View) => {
-                        view_menu = Some(view_dropdown(view));
+                        dropdown = Some(HeaderDropdown::views(view));
                     }
                     Hit::Action(Action::Kanban) => {
                         if show_kanban(None)? {
                             return Ok(());
                         }
                     }
+                    Hit::Action(Action::TaskFilters) => {
+                        dropdown = Some(DropdownKind::TaskFilters.open(0));
+                    }
                     Hit::Action(Action::FilterTask(index)) => {
-                        tasks.visible[index] = !tasks.visible[index];
-                        tasks.update_rows(&mut rows, &mut navigation);
+                        tasks.toggle_filter(index, &mut rows, &mut navigation);
                     }
                     Hit::Action(Action::PinTask(id)) => {
                         tasks.toggle_pin(paths, id, &mut rows, &mut navigation);
@@ -3951,7 +4031,18 @@ impl HeaderSection {
     }
 }
 
+const KANBAN_ICON: &str = "󱂬";
+const FILTER_ICON: &str = "";
+
+#[derive(Default)]
+struct HeaderFilters {
+    agent_counts: [usize; 4],
+    agents: AgentStateFilter,
+    tasks: TaskFilters,
+}
+
 /// One configured part sequence drives rendering, width selection and hit regions.
+#[derive(Default)]
 struct HeaderLayout {
     parts: Vec<HeaderPart>,
 }
@@ -3963,16 +4054,15 @@ impl HeaderLayout {
         sort: AgentSort,
         total: usize,
         shown: usize,
-        counts: [usize; 4],
-        state_filter: AgentStateFilter,
+        filters: HeaderFilters,
         hovered: Option<&Action>,
         palette: SidebarPalette,
     ) -> Self {
         let (label, view_icon) = (view.label(), view.icon());
-        let sort_icon = (view != SidebarView::Tasks).then_some(match sort {
+        let sort_icon = match sort {
             AgentSort::Grouped => "",
             AgentSort::Prioritized => "",
-        });
+        };
         let count = if shown < total {
             format!("{shown}/{total}")
         } else {
@@ -3994,50 +4084,86 @@ impl HeaderLayout {
                 String::new(),
             ]
         };
-        let right_parts = |show_states, board, layout_width| {
+        let right_parts = |status_items, layout_width| {
             header_right_parts(
-                show_states,
+                view,
                 sort_icon,
-                board,
                 layout_width,
-                counts,
-                state_filter,
+                status_items,
+                filters.tasks.visible.contains(&false),
                 hovered,
                 palette,
             )
         };
-        let try_layout = |show_states| {
-            let candidates = ["Kanban", "▦"].map(|board| right_parts(show_states, board, width));
+        let try_layout = |status_items, labels: &[String]| {
+            let right = right_parts(status_items, width);
+            let right_width = header_parts_width(&right);
             let fits = |view_text: &String, pinned_text: &String| {
                 let left = header_left_parts(view_text, pinned_text, hovered, palette);
-                let left_width = header_parts_width(&left);
-                candidates
-                    .iter()
-                    .find(|right| left_width + header_parts_width(right) <= usize::from(width))
-                    .map(|right| (left, right.clone()))
+                (header_parts_width(&left) + right_width <= usize::from(width)).then_some(left)
             };
-            if view == SidebarView::Sessions || width < 32 {
+            let left = if view == SidebarView::Sessions || width < 32 {
                 pinned_candidates.iter().find_map(|pinned_text| {
-                    view_candidates
+                    labels
                         .iter()
                         .find_map(|view_text| fits(view_text, pinned_text))
                 })
             } else {
-                view_candidates.iter().find_map(|view_text| {
+                labels.iter().find_map(|view_text| {
                     pinned_candidates
                         .iter()
                         .find_map(|pinned_text| fits(view_text, pinned_text))
                 })
-            }
+            };
+            left.map(|left| (left, right))
         };
 
-        let (left, right) = [true, false]
-            .into_iter()
-            .filter(|show_states| view == SidebarView::Agents || !show_states)
-            .find_map(try_layout)
+        let inline = match view {
+            SidebarView::Agents => Some(
+                FILTERED_AGENT_STATES
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &state)| {
+                        header_status_count(
+                            Action::Filter(state),
+                            filters.agent_counts[index],
+                            state_color_with_palette(state, palette),
+                            filters.agents.enabled(state),
+                            hovered,
+                            palette,
+                        )
+                    })
+                    .collect(),
+            ),
+            SidebarView::Tasks if width >= 36 => Some(
+                TASK_STATES
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &state)| {
+                        header_status_count(
+                            Action::FilterTask(index),
+                            filters.tasks.counts[index],
+                            task_state_color(state, palette),
+                            filters.tasks.visible[index],
+                            hovered,
+                            palette,
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let inline_labels = if view == SidebarView::Tasks {
+            &view_candidates[..2]
+        } else {
+            &view_candidates[..]
+        };
+        let (left, right) = inline
+            .and_then(|items| try_layout(Some(items), inline_labels))
+            .or_else(|| try_layout(None, &view_candidates))
             .unwrap_or_else(|| {
                 let left = header_left_parts(&view_candidates[3], "", hovered, palette);
-                let right = right_parts(false, "▦", 0);
+                let right = right_parts(None, 0);
                 (left, right)
             });
         let used_width = header_parts_width(&left) + header_parts_width(&right);
@@ -4050,11 +4176,11 @@ impl HeaderLayout {
         Self { parts }
     }
 
-    fn line(self) -> Line<'static> {
+    fn line(&self) -> Line<'static> {
         Line::from(
             self.parts
-                .into_iter()
-                .map(|part| Span::styled(part.text, part.style))
+                .iter()
+                .map(|part| Span::styled(part.text.clone(), part.style))
                 .collect::<Vec<_>>(),
         )
     }
@@ -4253,99 +4379,72 @@ fn header_left_parts(
     parts
 }
 
+fn header_status_count(
+    action: Action,
+    count: usize,
+    color: Color,
+    enabled: bool,
+    hovered: Option<&Action>,
+    palette: SidebarPalette,
+) -> HeaderPart {
+    let (foreground, background) = if hovered == Some(&action) {
+        (palette.header_hover_foreground, palette.hover)
+    } else {
+        (color, palette.selection)
+    };
+    let mut item = header_button(&count.to_string(), action, foreground, background);
+    item.style = item.style.add_modifier(if enabled {
+        Modifier::BOLD
+    } else {
+        Modifier::DIM
+    });
+    item
+}
+
 fn header_right_parts(
-    show_states: bool,
-    sort_icon: Option<&str>,
-    board: &str,
+    view: SidebarView,
+    sort_icon: &str,
     width: u16,
-    counts: [usize; 4],
-    state_filter: AgentStateFilter,
+    status_items: Option<Vec<HeaderPart>>,
+    has_hidden_tasks: bool,
     hovered: Option<&Action>,
     palette: SidebarPalette,
 ) -> Vec<HeaderPart> {
-    let sorting = if hovered == Some(&Action::Sort) {
-        palette.hover
-    } else {
-        palette.raised
-    };
-    let menu = if hovered == Some(&Action::Menu) {
-        palette.hover
-    } else {
-        palette.raised
-    };
-    let sort_foreground = if hovered == Some(&Action::Sort) {
-        palette.header_hover_foreground
-    } else {
-        palette.header_foreground
-    };
-    let menu_foreground = if hovered == Some(&Action::Menu) {
-        palette.header_hover_foreground
-    } else {
-        palette.header_foreground
-    };
-    let mut items = vec![HeaderPart {
-        text: board.to_owned(),
-        style: button_style_with_palette(Action::Kanban, hovered, palette).patch(
-            Style::default().bg(if hovered == Some(&Action::Kanban) {
-                palette.hover
-            } else {
-                palette.raised
-            }),
-        ),
-        action: Some(Action::Kanban),
-    }];
-    if let Some(sort_icon) = sort_icon {
-        items.push(header_button(
-            sort_icon,
-            Action::Sort,
-            sort_foreground,
-            sorting,
-        ));
-    }
-    items.push(header_button("", Action::Menu, menu_foreground, menu));
-    let controls = HeaderSection {
-        items,
-        separator: HeaderSeparator::ThinMuted,
-        spaced: width >= 44,
+    let control = |glyph, action| {
+        let (foreground, background) = if hovered == Some(&action) {
+            (palette.header_hover_foreground, palette.hover)
+        } else {
+            (palette.header_foreground, palette.raised)
+        };
+        header_button(glyph, action, foreground, background)
     };
     let mut sections = Vec::new();
-    if show_states {
-        let states_background = palette.selection;
-        let items = FILTERED_AGENT_STATES
-            .iter()
-            .enumerate()
-            .map(|(index, state)| {
-                let action = Action::Filter(*state);
-                let background = if hovered == Some(&action) {
-                    palette.hover
-                } else {
-                    states_background
-                };
-                let foreground = if hovered == Some(&action) {
-                    palette.header_hover_foreground
-                } else {
-                    state_color_with_palette(*state, palette)
-                };
-                HeaderPart {
-                    text: counts[index].to_string(),
-                    style: Style::default().fg(foreground).bg(background).add_modifier(
-                        if state_filter.enabled(*state) {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::DIM
-                        },
-                    ),
-                    action: Some(action),
-                }
-            })
-            .collect();
+    if let Some(items) = status_items {
         sections.push(HeaderSection {
             items,
             separator: HeaderSeparator::ThinMuted,
             spaced: width >= 36,
         });
     }
-    sections.push(controls);
+    let mut items = Vec::new();
+    if view == SidebarView::Tasks {
+        if sections.is_empty() {
+            let mut filter = control(FILTER_ICON, Action::TaskFilters);
+            if has_hidden_tasks && hovered != Some(&Action::TaskFilters) {
+                filter.style = filter.style.fg(palette.warning);
+            }
+            items.push(filter);
+        }
+        items.push(control(KANBAN_ICON, Action::Kanban));
+    } else {
+        items.push(control(sort_icon, Action::Sort));
+    }
+    items.push(control("", Action::Menu));
+    sections.push(HeaderSection {
+        items,
+        separator: HeaderSeparator::ThinMuted,
+        spaced: width >= 44,
+    });
     let content = join_header_sections(
         &sections,
         HeaderSeparator::PowerlineReverse,
@@ -4364,72 +4463,19 @@ fn header_right_parts(
     )];
     parts.push(header_spacer(1, first_background));
     parts.extend(content);
-    let trailing_background = parts
-        .last()
-        .map(|part| part.background(palette.background))
-        .unwrap_or(palette.background);
-    parts.push(header_button(
-        " ",
-        Action::Menu,
-        menu_foreground,
-        trailing_background,
-    ));
+    parts.push(control(" ", Action::Menu));
     parts
 }
 
-fn task_filter_layouts(
-    width: u16,
-    tasks: &TaskList,
-    hovered: Option<&Action>,
-    palette: SidebarPalette,
-) -> [HeaderLayout; 2] {
-    let labels = [
-        tr("Backlog", "待分派"),
-        tr("To do", "待处理"),
-        tr("Working", "进行中"),
-        tr("Blocked", "已阻塞"),
-        tr("In Review", "待验收"),
-        tr("Done", "已完成"),
-    ];
-    std::array::from_fn(|row| {
-        let first = row * 3;
-        let label_width = labels[first..first + 3]
-            .iter()
-            .map(|label| Span::raw(*label).width())
-            .sum::<usize>();
-        let labels_fit = label_width + 5 <= usize::from(width);
-        let spaced = label_width + 8 <= usize::from(width);
-        let mut parts = Vec::new();
-        for index in first..first + 3 {
-            if index != first {
-                parts.push(header_spacer(1, palette.background));
-            }
-            let action = Action::FilterTask(index);
-            let text = match (labels_fit, spaced) {
-                (true, true) => format!("{} {}", index + 1, labels[index]),
-                (true, false) => format!("{}{}", index + 1, labels[index]),
-                _ => format!("{}●", index + 1),
-            };
-            let style = if hovered == Some(&action) {
-                Style::default()
-                    .fg(palette.header_hover_foreground)
-                    .bg(palette.hover)
-            } else if tasks.visible[index] {
-                Style::default()
-                    .fg(task_state_color(TASK_STATES[index], palette))
-                    .bg(palette.selection)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                muted_style_with_palette(palette).add_modifier(Modifier::CROSSED_OUT)
-            };
-            parts.push(HeaderPart {
-                text,
-                style,
-                action: Some(action),
-            });
-        }
-        HeaderLayout { parts }
-    })
+fn task_state_label(state: Status) -> &'static str {
+    match state {
+        Status::Backlog => tr("Backlog", "待分派"),
+        Status::Todo => tr("To do", "待处理"),
+        Status::InProgress => tr("Working", "进行中"),
+        Status::Blocked => tr("Blocked", "已阻塞"),
+        Status::Review => tr("In Review", "待验收"),
+        Status::Done => tr("Done", "已完成"),
+    }
 }
 
 fn task_state_color(state: Status, palette: SidebarPalette) -> Color {
@@ -4465,6 +4511,7 @@ fn render_header(
     )
 }
 
+#[cfg(test)]
 fn render_header_with_palette(
     width: u16,
     view: SidebarView,
@@ -4482,8 +4529,11 @@ fn render_header_with_palette(
         sort,
         total,
         shown,
-        counts,
-        state_filter,
+        HeaderFilters {
+            agent_counts: counts,
+            agents: state_filter,
+            ..HeaderFilters::default()
+        },
         hovered,
         palette,
     )
@@ -4555,14 +4605,11 @@ fn set_team_expanded(expanded: &mut HashSet<String>, key: &str, open: bool) {
     }
 }
 
-fn action_regions(
+fn sidebar_action_regions(
     area: Rect,
-    view: SidebarView,
-    agent_sort: AgentSort,
+    header: &HeaderLayout,
     is_popup: bool,
-    counts: [usize; 4],
     focus_cards: &[PinnedCard],
-    (shown_focus, total_focus): (usize, usize),
 ) -> Vec<(Rect, Action)> {
     let mut actions = vec![];
     if area.height > 0 {
@@ -4582,22 +4629,35 @@ fn action_regions(
             ));
         }
     }
-    actions.extend(
-        HeaderLayout::new(
-            area.width,
-            view,
-            agent_sort,
-            total_focus,
-            shown_focus,
-            counts,
-            AgentStateFilter::default(),
-            None,
-            SidebarPalette::default(),
-        )
-        .regions(area),
-    );
+    actions.extend(header.regions(area));
     actions.extend(pinned_action_regions(area, focus_cards));
     actions
+}
+
+#[cfg(test)]
+fn action_regions(
+    area: Rect,
+    view: SidebarView,
+    agent_sort: AgentSort,
+    is_popup: bool,
+    counts: [usize; 4],
+    focus_cards: &[PinnedCard],
+    (shown_focus, total_focus): (usize, usize),
+) -> Vec<(Rect, Action)> {
+    let header = HeaderLayout::new(
+        area.width,
+        view,
+        agent_sort,
+        total_focus,
+        shown_focus,
+        HeaderFilters {
+            agent_counts: counts,
+            ..HeaderFilters::default()
+        },
+        None,
+        SidebarPalette::default(),
+    );
+    sidebar_action_regions(area, &header, is_popup, focus_cards)
 }
 
 fn pinned_action_regions(area: Rect, cards: &[PinnedCard]) -> Vec<(Rect, Action)> {
@@ -4616,7 +4676,18 @@ fn pinned_action_regions(area: Rect, cards: &[PinnedCard]) -> Vec<(Rect, Action)
         .collect()
 }
 
-fn show_help() -> Result<bool, Box<dyn std::error::Error>> {
+fn show_help(view: SidebarView) -> Result<bool, Box<dyn std::error::Error>> {
+    let shortcuts: &[_] = match view {
+        SidebarView::Tasks => &[
+            tr("-f · open task status filters", "-f · 打开任务状态筛选"),
+            tr(
+                "-1–6 · toggle task status filters",
+                "-1–6 · 切换任务状态筛选",
+            ),
+            tr("-Shift+K · open Kanban", "-Shift+K · 打开看板"),
+        ],
+        _ => &[tr("-1–9 · open a pinned item", "-1–9 · 打开置顶项")],
+    };
     let items = [
         crate::ui_language::text("-j/k ↑/↓ · move", "-j/k ↑/↓ · 移动"),
         crate::ui_language::text("-▏ · foreground Agent", "-▏ · 前台智能体"),
@@ -4634,13 +4705,7 @@ fn show_help() -> Result<bool, Box<dyn std::error::Error>> {
             "-点击团队箭头 · 收起 / 展开",
         ),
         crate::ui_language::text("-Tab · choose a Sidebar view", "-Tab · 选择侧栏视图"),
-        crate::ui_language::text(
-            "-1–6 · toggle task status filters",
-            "-1–6 · 切换任务状态筛选",
-        ),
-        crate::ui_language::text("-Shift+K · open Kanban", "-Shift+K · 打开看板"),
         crate::ui_language::text("-p · pin / unpin selection", "-p · 置顶 / 取消置顶选中项"),
-        crate::ui_language::text("-1–9 · open a pinned item", "-1–9 · 打开置顶项"),
         crate::ui_language::text(
             "-click blocked/done/working/idle counts · filter Agents",
             "-点击阻塞/完成/进行中/空闲数字 · 筛选智能体",
@@ -4667,7 +4732,10 @@ fn show_help() -> Result<bool, Box<dyn std::error::Error>> {
             "-Escape / Ctrl-C / Ctrl-D · 关闭弹窗",
         ),
     ]
-    .map(|label| (label, "", String::new()));
+    .into_iter()
+    .chain(shortcuts.iter().copied())
+    .map(|label| (label, "", String::new()))
+    .collect::<Vec<_>>();
     show_menu(
         crate::ui_language::text("Shortcuts", "快捷键"),
         None,
@@ -6457,8 +6525,10 @@ mod tests {
                     AgentSort::Prioritized,
                     2,
                     2,
-                    [1, 2, 3, 4],
-                    AgentStateFilter::default(),
+                    HeaderFilters {
+                        agent_counts: [1, 2, 3, 4],
+                        ..HeaderFilters::default()
+                    },
                     None,
                     SidebarPalette::default(),
                 );
@@ -6479,7 +6549,6 @@ mod tests {
                 list.replace_rows(vec![]);
                 for expected in [
                     Action::View,
-                    Action::Kanban,
                     Action::Sort,
                     Action::Menu,
                     Action::Filter(DisplayState::Blocked),
@@ -6505,9 +6574,68 @@ mod tests {
                     list.hit(width - 1, 0, &actions),
                     Some(Hit::Action(Action::Menu))
                 );
+                assert!(!actions.iter().any(|(_, action)| *action == Action::Kanban));
             }
         }
         crate::ui_language::set_language(None);
+    }
+
+    #[test]
+    fn task_header_fits_the_filter_menu_and_the_inline_counts() {
+        let palette = SidebarPalette::default();
+        let filters = TaskFilters {
+            counts: [1, 2, 3, 4, 5, 6],
+            visible: [true, true, true, false, true, true],
+        };
+        for width in [26, 54] {
+            let header = HeaderLayout::new(
+                width,
+                SidebarView::Tasks,
+                AgentSort::Grouped,
+                0,
+                0,
+                HeaderFilters {
+                    tasks: filters,
+                    ..HeaderFilters::default()
+                },
+                None,
+                palette,
+            );
+            let actions = header.regions(Rect::new(0, 0, width, 1));
+            let board = actions
+                .iter()
+                .position(|(_, action)| *action == Action::Kanban)
+                .unwrap();
+            assert_eq!(actions[board + 1].1, Action::Menu);
+            assert!(header.line().to_string().contains(KANBAN_ICON));
+            if width == 26 {
+                assert_eq!(actions[board - 1].1, Action::TaskFilters);
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::FilterTask(_)))
+                );
+            } else {
+                for (index, state) in TASK_STATES.into_iter().enumerate() {
+                    let part = header
+                        .parts
+                        .iter()
+                        .find(|part| part.action == Some(Action::FilterTask(index)))
+                        .unwrap();
+                    assert_eq!(part.text, filters.counts[index].to_string());
+                    assert_eq!(part.style.fg, Some(task_state_color(state, palette)));
+                    assert_eq!(
+                        part.style.add_modifier.contains(Modifier::DIM),
+                        !filters.visible[index]
+                    );
+                }
+                assert!(
+                    !actions
+                        .iter()
+                        .any(|(_, action)| *action == Action::TaskFilters)
+                );
+            }
+        }
     }
 
     #[test]
