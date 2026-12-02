@@ -121,7 +121,7 @@ export function kanbanTaskDetails(id, {
 
     addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
     if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, task.executor));
-    if (task.source) addField(t('kanbanSource'), taskSource(task.source));
+    if (task.source && !/^workbench-web:[0-9a-f-]{36}$/i.test(task.source)) addField(t('kanbanSource'), taskSource(task.source));
     if (task.retrospective) addField(t('kanbanRetrospective'), '#' + task.retrospective);
     if (task.delivery) {
       const delivery = make('span', 'kanban-task-delivery', t(task.delivery.queuedAt ? 'kanbanNoticeQueued' : 'kanbanNoticePending'));

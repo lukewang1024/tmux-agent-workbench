@@ -153,9 +153,8 @@ button:disabled { opacity: .51; cursor: default; }
 .record-state { display: inline-flex; }
 .row-action { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-width: 32px; min-height: 34px; padding: 0 4px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 11px; }
 .row-action .glyph { width: 16px; height: 16px; }
-:is(.group-sort, .group-new-agent) { flex: none; min-block-size: 29px; }
-.group-sort[aria-pressed="true"], .group-new-agent { color: var(--accent); }
-.group-sort[aria-disabled="true"] { cursor: progress; }
+.group-new-agent { flex: none; min-block-size: 29px; }
+.group-new-agent { color: var(--accent); }
 .record-actions .pin-marker { width: 13px; height: 13px; fill: var(--pin); color: var(--accent); }
 .record-actions > .item-menu {
   min-inline-size: 0;
@@ -242,9 +241,9 @@ button:disabled { opacity: .51; cursor: default; }
   --task-review: var(--terminal-ansi-5, #7553a9);
   --task-done: var(--state-idle);
 }
-:is(.kanban-trigger, .task-sort-trigger) { flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
+:is(.kanban-trigger, .workspace-sort-trigger) { flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
 .kanban-trigger { color: var(--accent); }
-.task-sort-trigger[aria-disabled="true"] { cursor: progress; }
+.workspace-sort-trigger[aria-disabled="true"] { cursor: progress; }
 .task-row { --state-color: var(--lane-status, var(--muted)); }
 .task-row-open { text-decoration: none; color: var(--ink); }
 .task-row-pin[aria-pressed="true"] { color: var(--accent); }
@@ -786,7 +785,7 @@ button { touch-action: manipulation; }
 .module-trigger .glyph, .machine-trigger .glyph, .sheet-row > .glyph { width: 16px; height: 16px; color: var(--muted); }
 .module-trigger .glyph { flex: none; }
 .workspace-actions { --toolbar-control-size: 30px; display: flex; justify-content: flex-end; align-items: center; min-width: 0; gap: 5px; }
-.workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger, .task-sort-trigger) {
+.workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger, .workspace-sort-trigger) {
   min-block-size: var(--toolbar-control-size);
   block-size: var(--toolbar-control-size);
   border: 1px solid var(--line);
@@ -1131,7 +1130,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .terminal-bar .picker-button:hover { background: var(--terminal-control); }
   .primary:hover { background: var(--primary-hover); }
   .composer-send:not(:disabled):hover { background: var(--send-hover); }
-  .workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger, .task-sort-trigger):not(:disabled):hover { background: var(--control-hover); }
+  .workspace-actions :is(.new-agent, .notification-trigger, .update-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger, .workspace-sort-trigger):not(:disabled):hover { background: var(--control-hover); }
 }
 .has-item-menu:is(.is-pressed, :has(> .item-menu[aria-expanded="true"])) { background: var(--active); }
 :root[data-motion="full"] .overlay[open]:not([data-position="anchored"]) > .sheet { animation: sheet-in 160ms ease-out; }
@@ -1270,7 +1269,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 }
 :root[data-motion="full"] .connection-progress { animation: sending 950ms linear infinite; }
 
-[data-workbench-access="viewer"] :is(#new-agent, .group-new-agent, .group-sort, #new-shell, #control, #term-form, .keys,
+[data-workbench-access="viewer"] :is(#new-agent, .group-new-agent, #new-shell, #control, #term-form, .keys,
   #chat-form, .composer-controls, #usage-refresh) {
   display: none;
 }

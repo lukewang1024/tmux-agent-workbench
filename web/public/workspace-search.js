@@ -77,7 +77,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     const score = (entry) => entry.route === 'kanban' && exactTask && String(entry.id) === idQuery ? -1
       : entry.searchable === query ? 0 : entry.searchable.startsWith(query) ? 1 : 2;
     const actions = commands.filter(({ available }) => available()).map((command) => {
-      const name = t(command.label);
+      const name = typeof command.label === 'function' ? command.label() : t(command.label);
       return { ...command, name, route: 'commands', searchable: normalize(name) };
     });
     const matching = [...actions, ...entries, ...(query ? tasks : [])].filter((entry) =>

@@ -715,6 +715,21 @@ export class LocalNode {
     }
   }
 
+  async createTask({ title, description, requestId }) {
+    if (typeof title !== 'string' || !title.trim() || [...title.trim()].length > 240 || /\p{Cc}/u.test(title.trim())
+        || typeof description !== 'string' || !description.trim() || [...description.trim()].length > 6000
+        || description.includes('\0') || !hasThread(requestId)) {
+      throw new Failure(400, 'Enter a title up to 240 characters and a description up to 6,000 characters.');
+    }
+    try {
+      const args = ['web-task-create', '--title=' + title.trim(), '--description=' + description.trim(), '--request-id=' + requestId];
+      return JSON.parse(await this.coreCommand(args, { useTmux: false }));
+    } catch (error) {
+      if (/source key already belongs to task/.test(error.stderr || '')) throw new Failure(409, 'This request already created a task.');
+      throw new Failure(502, 'Could not create the task.');
+    }
+  }
+
   async setTaskSort({ sort }) {
     if (!['number-asc', 'number-desc', 'priority'].includes(sort)) throw new Failure(400, 'Invalid task sort.');
     try {
@@ -1371,6 +1386,7 @@ export class LocalNode {
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
+      case 'task-create': return this.createTask(args);
       case 'task-sort': return this.setTaskSort(args);
       case 'task-pin': return this.setTaskPin(args);
       case 'update-task-confirmation': return this.updateTaskConfirmation(args);

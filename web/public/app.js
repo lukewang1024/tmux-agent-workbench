@@ -19,7 +19,7 @@ import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
-import { canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
+import { canCreateDirection, canCreateExecutor, canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref, taskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
@@ -28,6 +28,7 @@ import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKB
 import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
+import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
@@ -104,6 +105,12 @@ const nodeStates = { pending: t('pending'), offline: t('offline'), online: t('on
 const kindNames = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', trae: 'Trae', traex: 'Trae', shell: t('terminal') };
 const providerMarks = { codex: 'chatgpt.svg', claude: 'claude.svg', opencode: 'opencode.svg', trae: 'trae.png' };
 const labels = { agents: t('agents'), kanban: t('tasks'), sessions: t('sessions') };
+const agentSortOptions = {
+  grouped: { label: 'groupBySession', icon: 'grouped-sort' },
+  prioritized: { label: 'prioritized', icon: 'priority-sort' },
+};
+
+const moduleShortcuts = Object.fromEntries(Object.keys(labels).map((name, index) => [name, primaryShortcut(String(index + 1))]));
 const states = ['blocked', 'done', 'working', 'idle'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
@@ -241,6 +248,11 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
     appSettings.close();
   },
   commands: [
+    ...Object.keys(labels).map((name) => ({
+      key: 'go-to-' + name, label: () => t('goToView', { view: labels[name] }), icon: name,
+      available: () => name !== 'kanban' || localAccess,
+      run: () => navigate(name),
+    })),
     {
       key: 'focus-composer', label: 'commandFocusComposer', icon: 'reply',
       available: () => route === 'agents' && canWrite() && !terminalDialog.open
@@ -290,7 +302,7 @@ const taskList = mountTaskList(byId('task-rows'), {
   openTask: (task) => selectTask(String(task.id), task.title),
   onError: toast,
   onFilterChange: paintStateFilters,
-  onSortChange: paintTaskSort,
+  onSortChange: paintSidebarSort,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
   canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanTaskSheet.isOpen
@@ -539,7 +551,6 @@ function writeHistoryView(method, view) {
     url.pathname = previousPath?.task && !view.taskSelection && method === 'replaceState'
       ? kanbanTaskHref(previousPath.task) : taskHref(view.taskSelection);
   } else if (view.route === 'agents' || view.route === 'sessions') {
-    url.searchParams.delete('board');
     const details = view.selected || view.scope !== 'all' || view.agentTerminal || view.sessions?.length || view.pinnedSessions?.length;
     url.pathname = '/' + view.route + (details ? '/' + reference : '');
     if (details) writeWorkspaceView(reference, accessView, view);
@@ -719,15 +730,14 @@ function paintHeader() {
   if (hidden) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !signedIn;
-  byId('new-agent').disabled = !machines.some(canLaunchAgent);
+  byId('new-agent').hidden = !creationOptions().length;
   const machine = machines.find(({ id }) => id === scope);
   const scopeName = machine?.name || t('allMachines');
   byId('scope').textContent = machine?.name || t('allShort');
   byId('machine').dataset.tooltip = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
-  byId('kanban-trigger').hidden = route !== 'kanban';
-  byId('task-sort-trigger').hidden = route !== 'kanban' || !canWrite();
-  if (route === 'kanban') paintTaskSort();
+  byId('kanban-trigger').hidden = !localAccess || workspace.hidden;
+  paintSidebarSort();
   paintStateFilters();
   stateFilters.setVisible((route === 'agents' || route === 'kanban') && !hidden);
 }
@@ -1281,7 +1291,6 @@ function paintCollection() {
   if ((agentDrag || pinOrder.active) && route === 'agents') return;
   const groups = agentGroups;
   const focusKey = document.activeElement?.dataset.listItemFocus;
-  const focusedSort = document.activeElement?.dataset.sortMachine;
   const pinnedScroll = new Map();
   for (const rack of groups.querySelectorAll('.pinned-records')) {
     if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
@@ -1304,26 +1313,6 @@ function paintCollection() {
     const name = make('span', 'group-name', machine.name);
     name.dataset.tooltipOverflow = '';
     heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', count));
-    if (machine.sidebar) {
-      const prioritized = machine.sidebar.sort === 'prioritized';
-      const sort = button('', 'row-action group-sort', async () => {
-        if (sort.getAttribute('aria-disabled') === 'true') return;
-        sort.setAttribute('aria-disabled', 'true');
-        try {
-          await api('/api/sidebar-sort', 'POST', { node: machine.id, sort: prioritized ? 'grouped' : 'prioritized' });
-          await refresh(true);
-        } catch (error) { toast(error.message); }
-        finally { sort.removeAttribute('aria-disabled'); }
-      });
-      const label = t('sortOrder', { machine: machine.name });
-      sort.dataset.sortMachine = machine.id;
-      sort.dataset.tooltip = label + ' · ' + t(prioritized ? 'prioritized' : route === 'agents' ? 'groupBySession' : 'sortByName');
-      sort.setAttribute('aria-label', label + ' · ' + t('prioritized'));
-      sort.setAttribute('aria-pressed', String(prioritized));
-      sort.append(glyph(prioritized ? 'priority-sort' : 'grouped-sort'));
-      if (focusedSort === machine.id) restoreFocusOnFrame(sort);
-      heading.append(sort);
-    }
     if (route === 'agents') {
       const create = button('', 'row-action group-new-agent', () => newAgentSheet(create, machine.id));
       create.disabled = !canLaunchAgent(machine);
@@ -3413,7 +3402,10 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
 function switchModule() {
   stateFilters.close();
   const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
-    const row = choice(label, '', () => { closeSheet(); navigate(name); });
+    const shortcut = moduleShortcuts[name];
+    const row = choice(label, shortcut.label, () => { closeSheet(); navigate(name); });
+    row.setAttribute('aria-label', label);
+    row.setAttribute('aria-keyshortcuts', shortcut.aria);
     row.classList.add('navigation-option');
     row.prepend(glyph(name));
     row.setAttribute('aria-current', String(name === route));
@@ -3450,8 +3442,8 @@ function switchMachine() {
   actionSheet(t('switchMachine'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
 
-function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope) {
-  const form = newAgentForm({ t, machines, preferred, active, setPicker, toolName: (tool) => kindNames[tool] || tool,
+function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : scope, intent) {
+  const form = newAgentForm({ t, machines, preferred, active, intent, setPicker, toolName: (tool) => kindNames[tool] || tool,
     addSubdirection(node, session) {
       showSubdirectionForm({ node: node.id, session: session.id, direction: session.pane.direction }, trigger);
     },
@@ -3470,7 +3462,76 @@ function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : sco
       } });
     },
   });
-  anchoredSheet(trigger, t('newAgent'), form);
+  anchoredSheet(trigger, intent === 'direction' ? t('newDirection') : intent === 'executor' ? executorAction(t) : t('newAgent'), form);
+}
+
+function creationOptions() {
+  if (!signedIn || !canWrite() || workspace.hidden) return [];
+  const online = machines.filter(({ state }) => state === 'online');
+  const options = [];
+  if (online.some(canCreateDirection)) options.push(['direction', 'createDirectionOption', 'grouped-sort']);
+  if (online.some(canCreateExecutor)) options.push(['executor', 'createExecutorOption', 'terminal']);
+  if (localAccess) options.push(['task', 'createTaskOption', 'select']);
+  if (!options.some(([role]) => role !== 'task') && online.some(canLaunchAgent)) {
+    options.unshift(['agent', 'newAgent', 'agents']);
+  }
+  return options;
+}
+
+function showCreateMenu(trigger) {
+  stateFilters.close();
+  const options = creationOptions().map(([role, label, icon]) => {
+    const item = choice(t(label), '', () => {
+      if (role === 'task') showNewTask(trigger);
+      else newAgentSheet(trigger, undefined, role === 'agent' ? undefined : role);
+    });
+    item.prepend(glyph(icon));
+    return item;
+  });
+  if (options.length) actionSheet(t('createItem'), options, mobile.matches ? null : trigger, trigger, { drawer: mobile.matches });
+}
+
+function showNewTask(trigger) {
+  const form = make('form', 'workspace-form');
+  const title = make('input');
+  title.required = true;
+  title.maxLength = 240;
+  title.autocomplete = 'off';
+  const brief = make('textarea');
+  brief.required = true;
+  brief.maxLength = 6000;
+  brief.rows = 5;
+  const field = (key, input) => {
+    const label = make('label', '', t(key));
+    label.append(input);
+    return label;
+  };
+  const notice = make('p', 'sheet-note');
+  notice.setAttribute('role', 'status');
+  const submit = make('button', 'primary', t('createTask'));
+  submit.type = 'submit';
+  form.append(field('taskTitle', title), field('kanbanDescription', brief), notice, submit);
+  let request;
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled || !title.value.trim() || !brief.value.trim()) return;
+    const values = { title: title.value.trim(), description: brief.value.trim() };
+    if (request?.title !== values.title || request?.description !== values.description) {
+      request = { ...values, requestId: crypto.randomUUID() };
+    }
+    submit.disabled = true;
+    notice.textContent = '';
+    try {
+      const task = await api('/api/tasks', 'POST', request);
+      if (!mainSheet.isOpen || !form.isConnected) return;
+      closeSheet();
+      if (route !== 'kanban') navigate('kanban');
+      selectTask(String(task.id), task.title);
+      taskList.refresh(true);
+    } catch (error) { notice.textContent = error.message; }
+    finally { submit.disabled = false; }
+  });
+  anchoredSheet(trigger, t('createTask'), form);
 }
 
 function shellSheet(item = active, trigger = byId('new-shell')) {
@@ -3885,44 +3946,77 @@ window.addEventListener('storage', ({ key, newValue }) => {
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
 function restoreBoardLocation(url) {
-  if (route === 'kanban' && (url.searchParams.get('board') === '1' || /^\/kanban\/?$/.test(url.pathname))) {
+  if (url.searchParams.get('board') === '1' || route === 'kanban' && /^\/kanban\/?$/.test(url.pathname)) {
     showKanbanBoard();
   }
 }
 
-function paintTaskSort() {
-  const trigger = byId('task-sort-trigger');
-  const { label, icon } = taskSortOptions[taskList.sort];
-  const name = t('sortTasks') + ' · ' + t(label);
-  trigger.setAttribute('aria-label', name);
-  trigger.dataset.tooltip = name;
-  trigger.querySelector('use').setAttribute('href', '#icon-' + icon);
+function sortableMachines() {
+  return scopedMachines().filter((node) => node.state === 'online' && node.sidebar);
 }
 
-function showTaskSort(trigger) {
-  if (trigger.getAttribute('aria-disabled') === 'true' || !canWrite() || disconnected) return;
-  stateFilters.close();
-  const options = Object.entries(taskSortOptions).map(([sort, { label, icon }]) => {
-    const option = choice(t(label), '', async () => {
+function paintSidebarSort() {
+  const trigger = byId('workspace-sort-trigger');
+  const isTasks = route === 'kanban';
+  const nodes = isAgentWorkspace() ? sortableMachines() : [];
+  trigger.hidden = !canWrite() || (!isTasks && !nodes.length);
+  if (trigger.hidden) return;
+  const sort = isTasks ? taskSortOptions[taskList.sort] : agentSortOptions[nodes[0]?.sidebar.sort] || agentSortOptions.grouped;
+  const name = isTasks ? t('sortTasks') + ' · ' + t(sort.label)
+    : nodes.length === 1 ? t('sortOrder', { machine: nodes[0].name }) + ' · ' + agentSortLabel(sort)
+      : t('sortSidebar');
+  trigger.setAttribute('aria-label', name);
+  trigger.dataset.tooltip = name;
+  trigger.querySelector('use').setAttribute('href', '#icon-' + sort.icon);
+}
+
+function agentSortLabel(option) {
+  return t(route === 'sessions' && option === agentSortOptions.grouped ? 'sortByName' : option.label);
+}
+
+function showSortChoices(trigger, title, options, selected, label, apply) {
+  const rows = Object.entries(options).map(([sort, option]) => {
+    const row = choice(label(option), '', async () => {
       mainSheet.close();
-      if (sort === taskList.sort) return;
+      if (sort === selected) return;
       trigger.setAttribute('aria-disabled', 'true');
-      try {
-        await api('/api/tasks/sort', 'POST', { sort });
-        await taskList.refresh(true);
-      } catch (error) { toast(error.message); }
+      try { await apply(sort); }
+      catch (error) { toast(error.message); }
       finally { trigger.removeAttribute('aria-disabled'); }
     });
-    option.setAttribute('aria-current', String(sort === taskList.sort));
-    option.prepend(glyph(icon));
-    if (sort === taskList.sort) option.append(glyph('check'));
-    return option;
+    row.setAttribute('aria-current', String(sort === selected));
+    row.prepend(glyph(option.icon));
+    if (sort === selected) row.append(glyph('check'));
+    return row;
   });
-  actionSheet(t('sortTasks'), options, mobile.matches ? null : trigger, trigger, { drawer: mobile.matches });
+  actionSheet(title, rows, mobile.matches ? null : trigger, trigger, { drawer: mobile.matches });
+}
+
+function showSidebarSort(trigger) {
+  if (trigger.getAttribute('aria-disabled') === 'true' || !canWrite() || disconnected) return;
+  stateFilters.close();
+  if (route === 'kanban') {
+    showSortChoices(trigger, t('sortTasks'), taskSortOptions, taskList.sort, ({ label }) => t(label), async (sort) => {
+      await api('/api/tasks/sort', 'POST', { sort });
+      await taskList.refresh(true);
+    });
+    return;
+  }
+  const nodes = sortableMachines();
+  const choose = (node) => showSortChoices(trigger, t('sortOrder', { machine: node.name }), agentSortOptions,
+    node.sidebar.sort, agentSortLabel, async (sort) => {
+      await api('/api/sidebar-sort', 'POST', { node: node.id, sort });
+      await refresh(true);
+    });
+  if (nodes.length === 1) choose(nodes[0]);
+  else if (nodes.length) {
+    const rows = nodes.map((node) => choice(node.name, agentSortLabel(agentSortOptions[node.sidebar.sort] || agentSortOptions.grouped), () => choose(node)));
+    actionSheet(t('sortSidebar'), rows, mobile.matches ? null : trigger, trigger, { drawer: mobile.matches });
+  }
 }
 
 function showKanbanBoard(trigger = byId('kanban-trigger')) {
-  if (route !== 'kanban' || kanbanBoardSheet.isOpen) return;
+  if (!localAccess || workspace.hidden || kanbanBoardSheet.isOpen) return;
   stateFilters.close();
   openKanbanBoard = kanbanBoard({
     t,
@@ -3944,7 +4038,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
   setBoardLocation(true);
   openKanbanBoard.reset();
 }
-byId('task-sort-trigger').addEventListener('click', ({ currentTarget }) => showTaskSort(currentTarget));
+byId('workspace-sort-trigger').addEventListener('click', ({ currentTarget }) => showSidebarSort(currentTarget));
 byId('kanban-trigger').addEventListener('click', ({ currentTarget }) => showKanbanBoard(currentTarget));
 byId('kanban-close').addEventListener('click', () => kanbanBoardSheet.close());
 byId('tasks-back').addEventListener('click', () => {
@@ -3957,7 +4051,7 @@ kanbanBoardDialog.addEventListener('close', () => {
   byId('kanban-content').replaceChildren();
   setBoardLocation(false);
 });
-byId('new-agent').addEventListener('click', (event) => newAgentSheet(event.currentTarget));
+byId('new-agent').addEventListener('click', ({ currentTarget }) => showCreateMenu(currentTarget));
 byId('new-shell').addEventListener('click', () => shellSheet());
 byId('chat-menu').addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
@@ -4005,6 +4099,16 @@ function handleChatEscape(event) {
   if (!exitMessageSelection()) linkPanel.close();
   return true;
 }
+
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.repeat || !signedIn || disconnected || terminalDialog.open
+      || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
+      || workspaceSearch.isOpen || appSettings.isOpen || event.target.closest?.('.terminal-screen')) return;
+  const match = Object.entries(moduleShortcuts).find(([, shortcut]) => shortcut.matches(event));
+  if (!match || (match[0] === 'kanban' && !localAccess)) return;
+  event.preventDefault();
+  navigate(match[0]);
+});
 
 document.addEventListener('keydown', (event) => {
   if (terminalDialog.open || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;

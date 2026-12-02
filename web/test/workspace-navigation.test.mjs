@@ -257,7 +257,7 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   const filter = filterSlot.locator('[data-filter="review"]:visible');
   const board = header.locator('#kanban-trigger');
   const search = header.locator('#search-trigger');
-  assert.ok((await filterSlot.boundingBox()).x < (await board.boundingBox()).x);
+  assert.ok((await filterSlot.boundingBox()).x > (await search.boundingBox()).x);
   assert.ok((await board.boundingBox()).x < (await search.boundingBox()).x);
   await filter.click();
   assert.deepEqual(await taskIds(), ['12', '11']);
@@ -322,7 +322,7 @@ test('Tasks shares the resizable Workspace sidebar and follows Core sort receipt
   const visibleIds = () => sidebar.locator('[data-task]').evaluateAll((rows) => rows.map((row) => Number(row.dataset.task)));
   assert.deepEqual(await visibleIds(), orders['number-desc']);
 
-  const trigger = sidebar.locator('#task-sort-trigger');
+  const trigger = sidebar.locator('#workspace-sort-trigger');
   const choices = page.locator('#sheet-body');
   for (const [label, mode] of [['Task number · Ascending', 'number-asc'], ['Status priority', 'priority'], ['Task number · Descending', 'number-desc']]) {
     await trigger.click();
@@ -341,6 +341,77 @@ test('Tasks shares the resizable Workspace sidebar and follows Core sort receipt
   await sidebar.locator('[data-task="6"]').waitFor();
   assert.equal((await sidebar.boundingBox()).width, width);
   assert.deepEqual(await visibleIds(), orders.priority);
+});
+
+test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a task', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 850 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  const direction = '01944000-1111-7777-aaaa-555555555555';
+  const node = { id: 'local', name: 'Local machine', state: 'online',
+    snapshotAvailable: true, agentSessionCreation: true, directionSubdirectionCreation: true,
+    sidebar: { sort: 'grouped', directionLaunch: true, agentRows: [] },
+    sessions: [{ id: '$2', title: 'Delivery', pane: { key: '1.2.3.4', direction } }], agents: [] };
+  let task;
+  let agentSortWrites = 0;
+  await page.route('**/api/**', (request) => {
+    const { pathname } = new URL(request.request().url());
+    if (pathname === '/api/session') return request.continue();
+    if (pathname === '/api/workspace') return request.fulfill({ json: { nodes: [node] } });
+    if (pathname === '/api/sidebar-sort') {
+      assert.deepEqual(request.request().postDataJSON(), { node: 'local', sort: 'prioritized' });
+      agentSortWrites++;
+      node.sidebar.sort = 'prioritized';
+      return request.fulfill({ json: {} });
+    }
+    if (pathname === '/api/tasks' && request.request().method() === 'POST') {
+      const { title, description, requestId } = request.request().postDataJSON();
+      assert.match(requestId, /^[0-9a-f-]{36}$/);
+      task = { id: 42, title, description, state: 'backlog', history: [] };
+      return request.fulfill({ status: 201, json: { id: task.id, title } });
+    }
+    if (pathname === '/api/tasks' || pathname === '/api/kanban') {
+      return request.fulfill({ json: { tasks: task ? [task] : [] } });
+    }
+    if (pathname === '/api/kanban/42') return request.fulfill({ json: task });
+    return request.fulfill({ json: {} });
+  });
+
+  await page.goto(origin + '/agents');
+  const header = page.locator('#home-bar');
+  const sort = header.locator('#workspace-sort-trigger');
+  await sort.waitFor();
+  assert.deepEqual(await header.locator('#workspace-actions > :not([hidden])').evaluateAll((items) => items.map((item) => item.id)),
+    ['new-agent', 'kanban-trigger', 'notification-trigger', 'search-trigger', 'workspace-sort-trigger', 'state-filter-slot']);
+  await sort.click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'By Priority', exact: true }).click();
+  await page.getByRole('button', { name: /Sort on Local machine.*By Priority/ }).waitFor();
+  assert.equal(agentSortWrites, 1);
+  assert.equal(await page.locator('#groups .group-sort').count(), 0);
+
+  const board = page.locator('#kanban-board-dialog');
+  for (const [key, path] of [['2', 'tasks'], ['3', 'sessions'], ['1', 'agents']]) {
+    await page.keyboard.press('Control+' + key);
+    await page.waitForURL((url) => url.pathname.split('/')[1] === path);
+    await header.locator('#kanban-trigger').click();
+    await board.waitFor();
+    assert.equal(new URL(page.url()).pathname.split('/')[1], path);
+    await board.getByRole('button', { name: 'Close', exact: true }).click();
+    await board.waitFor({ state: 'hidden' });
+  }
+
+  await header.locator('#new-agent').click();
+  const menu = page.locator('#sheet-body');
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Executor', 'Task']);
+  await menu.getByRole('button', { name: 'Task', exact: true }).click();
+  await menu.getByRole('textbox', { name: 'Task title' }).fill('Verify the new toolbar');
+  await menu.getByRole('textbox', { name: 'Task brief' }).fill('Confirm all the creation paths.');
+  await menu.getByRole('button', { name: 'Create task', exact: true }).click();
+  await page.waitForURL('**/tasks/42');
+  await page.locator('#task-view').getByText('Confirm all the creation paths.').waitFor();
+  assert.equal(task.state, 'backlog');
 });
 
 test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',
@@ -1126,7 +1197,7 @@ test('one version notice stays pinned and the toolbar offers the same update on 
       await upgrade.locator('.update-badge').waitFor();
       assert.equal(await trigger.getAttribute('aria-label'), '1 notification');
       const plus = page.locator('#new-agent');
-      const controls = [page.locator('#search-trigger'), upgrade, trigger, plus];
+      const controls = [plus, page.locator('#kanban-trigger'), upgrade, trigger, page.locator('#search-trigger')];
       const bounds = await Promise.all(controls.map((control) => control.boundingBox()));
       assert.ok(bounds.every(({ x, width }, index) => x >= 0 && x + width <= (bounds[index + 1]?.x || (mobile ? 320 : 1440))));
       state = 'done';

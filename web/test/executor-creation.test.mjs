@@ -89,8 +89,7 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
         await page.goto(origin);
         if (hookReview) {
           await page.locator('#new-agent').click();
-          await page.locator('#sheet-body button').filter({ hasText: /^New Direction$/ }).first().click();
-          await page.locator('#picker-options').getByRole('button', { name: 'Add Executor', exact: true }).click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'Executor', exact: true }).click();
           await page.locator('#sheet-body').getByRole('button', { name: /^tmux Session(?: · .+)?$/ }).click();
           await page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }).click();
         } else {
