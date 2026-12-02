@@ -760,6 +760,16 @@ export class LocalNode {
     }
   }
 
+  async deleteTask({ id }) {
+    if (!validTaskId(id)) throw new Failure(400, 'Invalid task.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-delete', id], { useTmux: false }));
+    } catch (error) {
+      if (/(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
+      throw new Failure(502, 'Could not delete the task.');
+    }
+  }
+
   async kanban({ id, state, before }) {
     if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
         || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
@@ -1401,6 +1411,7 @@ export class LocalNode {
       case 'task-sort': return this.setTaskSort(args);
       case 'task-pin': return this.setTaskPin(args);
       case 'task-pin-move': return this.moveTaskPin(args);
+      case 'task-delete': return this.deleteTask(args);
       case 'update-task-confirmation': return this.updateTaskConfirmation(args);
       case 'confirmations': return this.confirmations(args, false);
       case 'resolve-confirmation': return this.confirmations(args, true);

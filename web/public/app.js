@@ -2,6 +2,7 @@ import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_
 import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, executorAction, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
@@ -11,7 +12,8 @@ import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
-import { bindBackButton, button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
@@ -169,6 +171,7 @@ const hiddenStates = new Set();
 const expandedTeams = new Set();
 const expandedSessions = new Set();
 const expandedPinnedSessions = new Set();
+const expandedSessionWindows = new Map();
 const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage);
 const chatActivityTrigger = byId('chat-activity');
@@ -220,7 +223,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
   onTabMenu: linkActions.openTab,
   readFile: (target, path) => api('/api/file-preview', 'POST', { ...target, path }),
 });
-const setDetailBackLabel = bindBackButton(byId('back'), back);
+const workspaceDetail = mountWorkspaceDetail(byId('detail'), { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
@@ -301,6 +304,8 @@ const taskList = mountTaskList(byId('task-rows'), {
   writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
   movePin: (edit) => api('/api/tasks/pin-order', 'POST', edit),
   openTask: (task) => selectTask(String(task.id), task.title),
+  mountMenu: (row, actions, task, togglePin) =>
+    itemMenu(row, (anchor, trigger) => showTaskMenu(task, togglePin, anchor, trigger), actions),
   onError: toast,
   onFilterChange: paintStateFilters,
   onSortChange: paintSidebarSort,
@@ -568,11 +573,12 @@ function stripHistoryReferences() {
   history.replaceState(null, '', url);
 }
 
-function historyView(up, backAgent = currentHistoryView()?.backAgent) {
-  return { route, scope, opened, taskSelection, selected: activeKey || null, up, backAgent,
+function historyView(up, backAgent = currentHistoryView()?.backAgent, detailBack = currentHistoryView()?.detailBack) {
+  return { route, scope, opened, taskSelection, selected: activeKey || null, up, backAgent, detailBack,
     conversation: active && { node: active.node, thread: active.thread },
     ...(route === 'sessions' && {
       pane: selectedPane.get(activeKey), sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
+      sessionWindows: [...expandedSessionWindows],
     }),
   };
 }
@@ -586,8 +592,10 @@ function rememberWorkspaceView() {
 function restoreSessionList(saved, key) {
   expandedSessions.clear();
   expandedPinnedSessions.clear();
+  expandedSessionWindows.clear();
   for (const item of saved.sessions || []) expandedSessions.add(item);
   for (const item of saved.pinnedSessions || []) expandedPinnedSessions.add(item);
+  for (const [window, expanded] of saved.sessionWindows || []) expandedSessionWindows.set(window, expanded);
   if (key && saved.pane) selectedPane.set(key, saved.pane);
 }
 
@@ -636,13 +644,13 @@ function selectWorkspaceLocation(url) {
   else if (machines.length) restoreWorkspaceView();
 }
 
-function save(method, up = false, backAgent = null) {
+function save(method, up = false, backAgent = null, detailBack = false) {
   if (currentHistoryView()?.messageSelection || currentHistoryView()?.linkPreview) {
     clearMessageSelection();
     linkPanel.restore(false);
     method = 'replaceState';
   }
-  writeHistoryView(method, historyView(up, backAgent));
+  writeHistoryView(method, historyView(up, backAgent, detailBack));
   paintDetailBack();
   viewRevision++;
 }
@@ -681,8 +689,14 @@ function back() {
   if (route === 'agents' && linkPanel.isOpen) { linkPanel.close(); return; }
   if (currentHistoryView()?.linkPreview) { history.back(); return; }
   if (currentHistoryView()?.up) { history.back(); return; }
+  closeWorkspaceDetail();
+}
+
+function closeWorkspaceDetail() {
   pendingWorkspaceView = null;
   opened = false;
+  if (route === 'kanban') taskSelection = null;
+  else selection.set(route, null);
   paint();
   save('replaceState');
   focus('list-heading');
@@ -696,7 +710,6 @@ function paint(workspaceOptions) {
   workspace.dataset.module = route;
   workspace.hidden = !isAgentWorkspace() && !taskView;
   byId('login').hidden = route !== 'login';
-  byId('task-view').hidden = !taskView;
   agentGroups.hidden = taskView;
   byId('task-rows').hidden = !taskView;
   if (!taskView && taskDetails) {
@@ -713,7 +726,8 @@ function paint(workspaceOptions) {
       active = null;
       activeKey = '';
       transcript = null;
-      byId('detail').hidden = true;
+      byId('chat').hidden = true;
+      byId('detail-empty').hidden = true;
       byId('list-heading').textContent = labels[route];
       paintMessageSelection();
       paintTasks();
@@ -958,7 +972,7 @@ function onHold(row, activate, mouseMenu, setPressed) {
   row.addEventListener('pointerdown', (event) => {
     stop();
     held = false;
-    if (event.pointerType === 'mouse' || !event.isPrimary || event.target.closest('input')) return;
+    if (event.pointerType === 'mouse' || !event.isPrimary || event.target.closest('input, .row-action')) return;
     start = event;
     setPressed?.(true);
     timer = setTimeout(() => run(event), 480);
@@ -991,8 +1005,43 @@ function itemMenu(container, open, actions = container) {
   trigger.setAttribute('aria-label', trigger.dataset.tooltip);
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
+  const rowFocus = container.querySelector('.record-open')?.dataset.listItemFocus;
+  if (rowFocus) trigger.dataset.listItemFocus = rowFocus + '/menu';
   trigger.append(glyph('more'));
   actions.append(trigger);
+  return trigger;
+}
+
+function showTaskMenu(task, togglePin, anchor, trigger) {
+  const pin = choice(t(task.pinned ? 'unpin' : 'pin'), '', () => {
+    closeSheet();
+    return togglePin();
+  });
+  pin.prepend(glyph('pin'));
+  const remove = choice(t('deleteTask'), '', () => confirmDeleteTask(task, trigger));
+  remove.classList.add('danger');
+  remove.prepend(glyph('close'));
+  actionSheet(task.title, [pin, remove], anchor, trigger);
+}
+
+function confirmDeleteTask(task, trigger) {
+  const heading = t('deleteTask');
+  const actions = make('div', 'confirm-actions');
+  const submit = button(heading, 'secondary danger', async () => {
+    submit.disabled = true;
+    try {
+      await api('/api/tasks/' + task.id, 'DELETE');
+      if (actions.isConnected) closeSheet();
+      if (route === 'kanban' && taskSelection === String(task.id)) closeWorkspaceDetail();
+      await taskList.refresh(true);
+      if (route === 'kanban' && !taskSelection && document.activeElement === document.body) focus('list-heading');
+    } catch (error) {
+      submit.disabled = false;
+      toast(error.message);
+    }
+  });
+  actions.append(button(t('cancel'), 'secondary', closeSheet), submit);
+  showSheet(heading, [make('p', 'sheet-copy', t('deleteTaskConfirmation', { task: task.title })), actions], { trigger });
 }
 
 function confirmClose(title, machine, payload) {
@@ -1234,7 +1283,7 @@ function recordRow(item, machine, pinned, focusKey, { pinnedSection = false, pin
     rememberWorkspaceView();
   };
   const row = agentListItem(item, {
-    t, key, focusKey, pinned, pinnedSection, pinnedMember, reorderable,
+    t, key, focusKey, pinnedSection, pinnedMember, reorderable,
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
@@ -1314,15 +1363,6 @@ function paintCollection() {
     const name = make('span', 'group-name', machine.name);
     name.dataset.tooltipOverflow = '';
     heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', count));
-    if (route === 'agents') {
-      const create = button('', 'row-action group-new-agent', () => newAgentSheet(create, machine.id));
-      create.disabled = !canLaunchAgent(machine);
-      create.dataset.tooltip = t('newAgentOnMachine', { machine: machine.name });
-      create.setAttribute('aria-label', create.dataset.tooltip);
-      create.setAttribute('aria-haspopup', 'dialog');
-      create.append(glyph('plus'));
-      heading.append(create);
-    }
     header.append(heading);
     const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
@@ -1335,7 +1375,7 @@ function paintCollection() {
         const reorderable = canReorder && Boolean(item.pinOrderKey);
         const entries = item.team?.direction ? appendDirectionRows(rack) : rack;
         entries.append(recordRow(item, machine, true, focusKey, { pinnedSection: true, reorderable }));
-        if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) rack.append(renderSessionTree(item));
+        if (item.sessionRecord && expandedPinnedSessions.has(recordKey(item))) rack.append(renderSessionTree(item, focusKey));
         for (const member of pinnedMembers?.get(item.id) || []) {
           const memberRow = recordRow(member, machine, false, focusKey, { pinnedMember: true });
           if (reorderable) memberRow.dataset.pinMember = item.pinOrderKey;
@@ -1364,7 +1404,7 @@ function paintCollection() {
       }
       if (!item.worker) directionRows = item.team?.direction ? appendDirectionRows(group) : undefined;
       (directionRows || group).append(recordRow(item, machine, pinnedSessions.has(item.id), focusKey));
-      if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
+      if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item, focusKey));
     }
     groups.append(group);
     if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
@@ -1382,7 +1422,9 @@ function openRecord(item, { target = route, node = scope, confirmationContext } 
   if (!changesWorkspace && opened && key === activeKey && !confirmationContext) return;
   const backAgent = route === 'agents' && target === 'agents' && key !== activeKey
     && active && (opened || !mobile.matches) ? active.title : null;
-  const goesBack = !opened || changesWorkspace || Boolean(backAgent);
+  const detailBack = (route === 'kanban' ? Boolean(taskSelection) : opened)
+    && (changesWorkspace || key !== activeKey);
+  const goesBack = !opened || changesWorkspace || Boolean(backAgent) || detailBack;
   if (changesWorkspace) {
     closeSheet();
     writeHistoryView('replaceState', { ...currentHistoryView(), ...historyView(Boolean(currentHistoryView()?.up)) });
@@ -1401,7 +1443,7 @@ function openRecord(item, { target = route, node = scope, confirmationContext } 
     paintDetailBack();
     viewRevision++;
     void jumpToConfirmationRequest(confirmationContext);
-  } else save('pushState', goesBack, backAgent);
+  } else save('pushState', goesBack, backAgent, detailBack);
   if (mobile.matches) focus('detail-name');
   acknowledgeOpened(item, selectedPane.get(recordKey(item)) || item.pane?.key);
 }
@@ -1581,12 +1623,10 @@ function showSubdirectionForm(target, trigger) {
 }
 
 function paintDetail() {
-  byId('detail').hidden = false;
-  byId('detail').querySelector('.detail-bar').hidden = !active;
+  workspaceDetail.show(Boolean(active));
   byId('new-shell').hidden = route !== 'sessions' || !opened || !active?.pane;
   byId('toggle-link-panel').hidden = route !== 'agents' || !active;
   const empty = byId('detail-empty');
-  byId('workspace-welcome').hidden = Boolean(active);
   byId('chat').hidden = !(route === 'agents' && supportsChat());
   paintMessageSelection();
   if (!terminalDialog.open && (route !== 'sessions' || !active)) terminalPanel.hidden = true;
@@ -1626,36 +1666,60 @@ function paintDetail() {
   }
 }
 
-function renderSessionTree(session) {
+function renderSessionTree(session, focusKey) {
   const tree = make('div', 'pane-tree');
-  for (const window of session.windows || []) {
+  const windows = session.windows || [];
+  const key = recordKey(session);
+  for (const window of windows) {
+    const focusId = key + '/window/' + window.id;
+    const selected = window.panes.some((pane) => selectedPane.get(key) === pane.key);
+    const expanded = expandedSessionWindows.get(focusId) ?? (selected || windows.length === 1);
     const group = make('section', 'window-group');
-    group.append(make('h4', 'subheading', window.index + ': ' + directionWindowTitle(t, window.title, window.panes)));
+    group.append(recordListItem({
+      className: 'session-window',
+      title: window.index + ': ' + directionWindowTitle(t, window.title, window.panes),
+      icon: agentTag(null, 'next'),
+      focusId, focusKey, expanded,
+      open() {
+        expandedSessionWindows.set(focusId, !expanded);
+        paintCollection();
+        rememberWorkspaceView();
+      },
+    }));
+    if (!expanded) {
+      tree.append(group);
+      continue;
+    }
     for (const pane of window.panes) {
       const title = t('sessionPane', { index: pane.index, pane: pane.pane });
-      const container = make('div', 'pane-actions');
       const open = () => {
         closeSheet();
-        selectedPane.set(recordKey(session), pane.key);
-        if (opened && activeKey === recordKey(session)) {
+        const previous = selectedPane.get(key);
+        if (opened && activeKey === key && previous === pane.key) return;
+        if (opened && currentHistoryView()) rememberWorkspaceView();
+        selectedPane.set(key, pane.key);
+        if (opened && activeKey === key) {
           paintWorkspace();
-          rememberWorkspaceView();
+          save('pushState', true, null, true);
           acknowledgeOpened(session, pane.key);
         } else openRecord(session);
       };
-      const row = button(title, 'pane-row', open);
-      if (opened && activeKey === recordKey(session) && selectedPane.get(activeKey) === pane.key) {
-        row.setAttribute('aria-current', 'true');
-      }
-      row.prepend(glyph('terminal'));
-      container.append(row);
-      itemMenu(container, (anchor, trigger) => {
-        const terminal = choice(t('openTerminal'), '', open);
-        terminal.prepend(glyph('terminal'));
-        const payload = { node: session.node, scope: 'pane', pane: pane.key };
-        actionSheet(title, [terminal, closeChoice(title, session.host, payload, pane.canClose)], anchor, trigger);
-      });
-      group.append(container);
+      group.append(recordListItem({
+        className: 'session-pane',
+        openClass: 'pane-row',
+        title,
+        icon: agentTag(null, 'terminal'),
+        current: opened && activeKey === key && selectedPane.get(key) === pane.key,
+        focusId: key + '/pane/' + pane.key,
+        focusKey,
+        open,
+        menu: (row, actions) => itemMenu(row, (anchor, trigger) => {
+          const terminal = choice(t('openTerminal'), '', open);
+          terminal.prepend(glyph('terminal'));
+          const payload = { node: session.node, scope: 'pane', pane: pane.key };
+          actionSheet(title, [terminal, closeChoice(title, session.host, payload, pane.canClose)], anchor, trigger);
+        }, actions),
+      }));
     }
     tree.append(group);
   }
@@ -1686,9 +1750,11 @@ function paintSessionPanes(empty) {
   })));
   setPicker(picker, t('sessionPanes'), options, pane.key, (key) => {
     if (route !== 'sessions' || activeKey !== session) return;
+    if (selectedPane.get(session) === key) return;
+    rememberWorkspaceView();
     selectedPane.set(session, key);
     paintWorkspace();
-    rememberWorkspaceView();
+    save('pushState', true, null, true);
     acknowledgeOpened(active, key);
   });
   terminalView.open(active.node, pane);
@@ -2442,12 +2508,11 @@ function updateLinkHistory(visible) {
 }
 
 function paintDetailBack() {
-  const selecting = Boolean(transcript?.selected);
-  const backAgent = route === 'agents' && currentHistoryView()?.backAgent;
-  byId('back').toggleAttribute('data-desktop-back', Boolean(backAgent || selecting));
-  setDetailBackLabel(selecting ? t('cancelMessageSelection')
-    : backAgent ? t('backToAgent', { agent: backAgent })
-    : t(route === 'agents' ? 'backToAgents' : 'backToSessions'));
+  const saved = currentHistoryView();
+  const label = transcript?.selected ? t('cancelMessageSelection')
+    : saved?.backAgent ? t('backToAgent', { agent: saved.backAgent })
+      : saved?.detailBack ? t('backToPreviousDetail') : '';
+  workspaceDetail.navigation(label || t('closeDetails'), label ? 'back' : 'close');
 }
 
 function paintMessageSelection() {
@@ -2889,13 +2954,12 @@ function taskDetail(task, heading, split = false) {
 
 function selectTask(id, title) {
   if (route !== 'kanban' || id === taskSelection) return;
-  const fromList = !taskSelection;
-  const canGoBack = fromList || currentHistoryView()?.up;
+  if (!id) { closeWorkspaceDetail(); return; }
+  const detailBack = Boolean(taskSelection);
   taskSelection = id;
   paintTasks(title);
-  save(fromList ? 'pushState' : 'replaceState', Boolean(id && canGoBack));
-  if (id && mobile.matches) focus('task-view-title');
-  if (!id) focus('list-heading');
+  save('pushState', true, null, detailBack);
+  if (mobile.matches) focus('task-view-title');
 }
 
 function paintTasks(title) {
@@ -2903,8 +2967,7 @@ function paintTasks(title) {
   const body = byId('task-view-body');
   workspace.dataset.mobileView = taskSelection ? 'detail' : 'list';
   workspaceLayout.refresh();
-  byId('task-view-header').hidden = !taskSelection;
-  byId('task-view-empty').hidden = Boolean(taskSelection);
+  workspaceDetail.show(Boolean(taskSelection), true);
   taskList.show(taskSelection, canWrite());
   taskList.refresh();
   if (!taskSelection) {
@@ -3826,7 +3889,7 @@ function signedOut() {
   machines = [];
   workspaceSearch.reset();
   for (const state of [selection, selectedPane, hiddenStates, expandedTeams, expandedSessions,
-    expandedPinnedSessions, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests]) state.clear();
+    expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests]) state.clear();
   chatState.forget();
   chatQueue.setTarget(null);
   chatStatusRead = null;
@@ -4042,10 +4105,6 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
 byId('workspace-sort-trigger').addEventListener('click', ({ currentTarget }) => showSidebarSort(currentTarget));
 byId('kanban-trigger').addEventListener('click', ({ currentTarget }) => showKanbanBoard(currentTarget));
 byId('kanban-close').addEventListener('click', () => kanbanBoardSheet.close());
-byId('tasks-back').addEventListener('click', () => {
-  if (currentHistoryView()?.up) history.back();
-  else selectTask();
-});
 kanbanBoardDialog.addEventListener('close', () => {
   if (kanbanBoardDialog.open) return;
   openKanbanBoard = null;

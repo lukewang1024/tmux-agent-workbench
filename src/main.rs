@@ -250,6 +250,10 @@ enum Command {
         #[arg(action = clap::ArgAction::Set)]
         before: bool,
     },
+    #[command(hide = true)]
+    WebTaskDelete {
+        id: u64,
+    },
     /// Manage one direction expert and its subagents in a tmux session.
     Direction {
         #[command(subcommand)]
@@ -2247,6 +2251,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             before,
         } => {
             tmux_agent_workbench::kanban::move_task_pin(&paths, source, target, before)?;
+            println!("{{}}");
+        }
+        Command::WebTaskDelete { id } => {
+            tmux_agent_workbench::kanban::delete_operator_task(&paths, id)?;
             println!("{{}}");
         }
         Command::Direction { command } => {

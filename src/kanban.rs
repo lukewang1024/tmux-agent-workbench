@@ -188,6 +188,8 @@ struct Retrospective {
 struct State {
     tasks: BTreeMap<u64, Task>,
     retrospectives: Vec<Retrospective>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deleted: BTreeMap<u64, Task>,
 }
 
 impl State {
@@ -631,6 +633,25 @@ pub fn create_operator_task(
     Ok(json!({ "id": task.id, "title": task.title }))
 }
 
+pub fn delete_operator_task(paths: &Paths, id: u64) -> Result<(), String> {
+    let path = board_path(paths);
+    let _lock = state_file::lock(
+        &paths
+            .state_dir
+            .join("kanban")
+            .join(format!("task-{id}.lock")),
+    )?;
+    state_file::update(&path, |board: &mut State| {
+        if board.deleted.contains_key(&id) {
+            return Ok(());
+        }
+        let mut task = board.tasks.remove(&id).ok_or("task not found")?;
+        task.record(&Actor::observer(), "deleted", None);
+        board.deleted.insert(id, task);
+        Ok(())
+    })
+}
+
 fn create_task(
     path: &Path,
     actor: &Actor,
@@ -658,10 +679,21 @@ fn create_task(
             }
             return Err(format!("source key already belongs to task {}", prior.id));
         }
+        if let Some(prior) = source.as_ref().and_then(|key| {
+            board
+                .deleted
+                .values()
+                .find(|task| task.source.as_ref() == Some(key))
+        }) {
+            return Err(format!("source key already belongs to task {}", prior.id));
+        }
         let id = board
             .tasks
-            .last_key_value()
-            .map_or(0, |(&id, _)| id)
+            .keys()
+            .next_back()
+            .max(board.deleted.keys().next_back())
+            .copied()
+            .unwrap_or_default()
             .checked_add(1)
             .ok_or("task numbers exhausted")?;
         let mut task = Task {
@@ -903,6 +935,35 @@ fn run_as(
 #[cfg(test)]
 mod task_list_tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_task_keeps_its_number_reserved_and_hides_it_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("config"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            runtime_dir: dir.path().join("run"),
+        };
+        let source = Uuid::new_v4();
+        let first = create_operator_task(&paths, "First", "Details", source).unwrap();
+        let id = first["id"].as_u64().unwrap();
+        set_task_pin(&paths, id, true).unwrap();
+        delete_operator_task(&paths, id).unwrap();
+        delete_operator_task(&paths, id).unwrap();
+        assert!(delete_operator_task(&paths, id + 1).is_err());
+        assert!(task_summaries(&paths).unwrap().1.is_empty());
+        assert_eq!(
+            read_operator(&paths, None, None, None).unwrap()["tasks"],
+            json!([])
+        );
+        assert!(read_operator(&paths, Some(id), None, None).is_err());
+        assert!(create_operator_task(&paths, "First", "Details", source).is_err());
+        let next = create_operator_task(&paths, "Next", "Details", Uuid::new_v4()).unwrap();
+        assert_eq!(next["id"], id + 1);
+        let board = state_file::read::<State>(&board_path(&paths)).unwrap();
+        assert_eq!(board.deleted[&id].history.last().unwrap().kind, "deleted");
+    }
 
     #[test]
     fn persisted_task_sorts_keep_pins_first_with_deterministic_status_priority() {

@@ -27,8 +27,8 @@ const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
-  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
+  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -565,6 +565,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/tasks/pin-order' && method === 'POST') {
       const { source, target, before } = await body(req);
       return json(res, await requestNode(req, session, 'local', 'task-pin-move', { source, target, before }, true));
+    }
+    const task = path.match(/^\/api\/tasks\/([0-9]+)$/);
+    if (task && method === 'DELETE') {
+      return json(res, await requestNode(req, session, 'local', 'task-delete', { id: task[1] }, true));
     }
     const taskPin = path.match(/^\/api\/tasks\/([0-9]+)\/pin$/);
     if (taskPin && method === 'POST') {

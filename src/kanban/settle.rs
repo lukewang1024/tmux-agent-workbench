@@ -340,7 +340,7 @@ mod tests {
             .into_iter()
             .map(|task| (task.id, task))
             .collect(),
-            retrospectives: Vec::new(),
+            ..State::default()
         };
         let path = board_path(&paths);
         state_file::update(&path, |state| {

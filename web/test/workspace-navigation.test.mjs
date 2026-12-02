@@ -244,6 +244,10 @@ test('Tasks header filters independently, shares pin state, and restores a detai
       tasks[0].pinned = request.request().postDataJSON().pinned;
       return request.fulfill({ json: { pinned: tasks[0].pinned } });
     }
+    if (url.pathname === '/api/tasks/13' && request.request().method() === 'DELETE') {
+      tasks.splice(tasks.findIndex(({ id }) => id === 13), 1);
+      return request.fulfill({ json: {} });
+    }
     if (url.pathname === '/api/kanban/13') return request.fulfill({ json: { ...tasks[0], description: 'Validate the result' } });
     return request.fulfill({ json: {} });
   });
@@ -257,18 +261,23 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   assert.equal(new Set(colors).size, 3);
   const review = list.locator('[data-task="13"]');
   const reviewLink = review.getByRole('link');
-  const reviewPin = review.getByRole('button', { name: 'Pin task #13', exact: true });
-  await list.getByRole('button', { name: 'Unpin task #12', exact: true }).focus();
+  const reviewMenu = review.getByRole('button', { name: 'Item actions', exact: true });
+  const actions = page.locator('#sheet-body');
+  await list.locator('[data-task="12"]').getByRole('button', { name: 'Item actions' }).focus();
   await page.keyboard.press('Tab');
   assert.equal(await reviewLink.evaluate((link) => link.matches(':focus-visible')), true);
   assert.equal(await reviewLink.evaluate((link) => getComputedStyle(link).outlineStyle), 'none');
   assert.equal(await review.evaluate((row) => getComputedStyle(row).outlineStyle), 'solid');
   await page.keyboard.press('Tab');
-  assert.equal(await reviewPin.evaluate((pin) => pin.matches(':focus-visible') && getComputedStyle(pin).outlineStyle === 'solid'), true);
+  assert.equal(await reviewMenu.evaluate((menu) => menu.matches(':focus-visible') && getComputedStyle(menu).outlineStyle === 'solid'), true);
   assert.equal(await review.evaluate((row) => getComputedStyle(row).outlineStyle), 'none');
-  await list.getByRole('button', { name: 'Pin task #13', exact: true }).click();
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Pin', exact: true }).click();
   await list.locator('.task-pinned [data-task="13"]').waitFor();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  const rowActions = await review.locator('.record-actions > *').evaluateAll((items) =>
+    items.map((item) => ['pin-grip', 'record-state', 'item-menu'].find((name) => item.classList.contains(name))));
+  assert.deepEqual(rowActions, ['pin-grip', 'record-state', 'item-menu']);
   const reviewGrip = review.getByRole('button', { name: 'Reorder Review the patch' });
   const reviewGripBox = await reviewGrip.boundingBox();
   const completed = list.locator('[data-task="12"]');
@@ -305,9 +314,29 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   await page.reload();
   await page.locator('#task-view').getByText('Validate the result').waitFor();
   await list.locator('.task-pinned [data-task="13"]').waitFor();
-  await list.getByRole('button', { name: 'Unpin task #13', exact: true }).click();
+  const detailAction = page.locator('#detail #back');
+  assert.equal(await detailAction.getAttribute('aria-label'), 'Close details');
+  await list.getByRole('link', { name: /Continue work/ }).click();
+  await page.waitForURL('**/tasks/11');
+  assert.equal(await detailAction.getAttribute('aria-label'), 'Back to previous detail');
+  await detailAction.click();
+  await page.waitForURL('**/tasks/13');
+  await page.locator('#task-view').getByText('Validate the result').waitFor();
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Unpin', exact: true }).click();
   await list.locator('.task-pinned [data-task="13"]').waitFor({ state: 'detached' });
-  assert.equal(await list.locator('[data-task="13"]').count(), 1);
+  assert.equal(await review.count(), 1);
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Delete task', exact: true }).click();
+  await actions.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await review.count(), 1);
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Delete task', exact: true }).click();
+  await Promise.all([page.waitForResponse('**/api/tasks/13'),
+    actions.getByRole('button', { name: 'Delete task', exact: true }).click()]);
+  await review.waitFor({ state: 'detached' });
+  await page.waitForURL('**/tasks');
+  await page.locator('#workspace-welcome').waitFor();
 });
 
 test('Tasks shares the resizable Workspace sidebar and follows Core sort receipts', {
@@ -466,7 +495,10 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
           id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
           agents: [first, second], pinnedAgents: [second], sessions: [{
             id: '$2', title: 'Test session', pane: first.pane,
-            windows: [{ id: first.pane.window, index: 1, title: 'Test window', panes: [first.pane] }],
+            windows: [
+              { id: first.pane.window, index: 1, title: 'Test window', panes: [first.pane] },
+              { id: second.pane.window, index: 2, title: 'Other window', panes: [second.pane] },
+            ],
           }],
         }] } });
         if (url.pathname === '/api/history') return route.fulfill({ json: {
@@ -480,6 +512,10 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     const desktop = await testPage({ width: 1440, height: 900 });
     const group = desktop.locator('#groups');
     const detail = (page, title) => page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
+    const welcome = desktop.locator('#workspace-welcome img');
+    await welcome.waitFor();
+    const welcomePosition = await welcome.boundingBox();
+    assert.equal(await group.locator('.group-header > h3 button').count(), 0);
     await group.getByText(first.title, { exact: true }).click();
     const firstPath = new URL(desktop.url()).pathname;
     assert.match(firstPath, /^\/agents\/[a-f0-9-]{36}$/);
@@ -487,6 +523,7 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     const secondPath = new URL(desktop.url()).pathname;
     assert.notEqual(secondPath, firstPath);
     assert.ok(!secondPath.includes(second.thread));
+    assert.match(await desktop.locator('#back').getAttribute('aria-label'), /First conversation/);
     second = record('resumed', second.title, 7, second.thread);
     await desktop.reload();
     await detail(desktop, second.title);
@@ -500,13 +537,32 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     await desktop.locator('#modules').click();
     await desktop.locator('#sheet-body').getByRole('button', { name: 'Sessions', exact: true }).click();
     assert.equal(new URL(desktop.url()).pathname, '/sessions');
-    await group.getByText('Test session', { exact: true }).click();
+    assert.deepEqual(await welcome.boundingBox(), welcomePosition);
+    const session = group.getByText('Test session', { exact: true });
+    await session.click();
+    assert.equal(await group.locator('.session-window').count(), 2);
+    assert.equal(await group.locator('.pane-row').count(), 0);
+    const window = group.getByRole('button', { name: '1: Test window', exact: true });
+    await window.click();
     await group.locator('.pane-row').waitFor();
+    const firstPane = group.locator('.session-pane .record-copy').first();
+    const horizontal = async (locator) => (await locator.boundingBox()).x;
+    assert.equal(await horizontal(window.locator('.record-copy')) - await horizontal(session), 8);
+    assert.equal(await horizontal(firstPane) - await horizontal(window.locator('.record-copy')), 8);
+    await group.locator('.pane-row').click();
+    assert.equal(await desktop.locator('#back').getAttribute('aria-label'), 'Close details');
     const sessionPath = new URL(desktop.url()).pathname;
     assert.match(sessionPath, /^\/sessions\/[a-f0-9-]{36}$/);
     await desktop.reload();
     await group.locator('.pane-row').waitFor();
     assert.equal(new URL(desktop.url()).pathname, sessionPath);
+    await desktop.locator('#back').click();
+    await welcome.waitFor();
+    assert.equal(await desktop.locator('#back').isVisible(), false);
+    assert.deepEqual(await welcome.boundingBox(), welcomePosition);
+    await desktop.locator('#modules').click();
+    await desktop.locator('#sheet-body').getByRole('button', { name: 'Tasks', exact: true }).click();
+    assert.deepEqual(await welcome.boundingBox(), welcomePosition);
     await desktop.close();
 
     const mobile = await testPage({ width: 390, height: 844 }, true);
@@ -1023,7 +1079,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
         assert.match(await resultList.locator('[aria-selected="true"]').innerText(), /Release checklist/);
         if (mobile) await resultList.getByText(task.title, { exact: true }).tap();
         else await input.press('Enter');
-        await card.getByText(task.title, { exact: true }).waitFor();
+        await page.locator('#task-view-title').getByText(task.title, { exact: true }).waitFor();
         await card.getByText('Ship the changes').waitFor();
         assert.equal(new URL(page.url()).pathname, '/tasks/18');
       }

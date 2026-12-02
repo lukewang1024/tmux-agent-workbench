@@ -125,7 +125,8 @@
              aria-controls="list" aria-label="{{resizeList}}" tabindex="0"></div>
         <section class="screen" id="detail" hidden>
           <header class="toolbar bar detail-bar">
-            <button id="back" type="button" aria-label="{{backToAgents}}"></button>
+            <button class="back-button" id="back" type="button" aria-label="{{closeDetails}}"></button>
+            <div class="detail-heading" id="task-view-heading" hidden><h2 id="task-view-title" tabindex="-1"></h2></div>
             <span class="detail-provider" id="detail-provider" role="img" hidden></span>
             <div class="detail-heading">
               <h2 id="detail-name" tabindex="-1" data-tooltip-overflow></h2>
@@ -267,21 +268,14 @@
             </form>
           </div>
           <div class="detail-empty" id="detail-empty" hidden></div>
+          <section class="screen" id="task-view" aria-labelledby="task-view-title" hidden>
+            <div id="task-view-body" class="scrollable"></div>
+          </section>
           <div class="detail-empty workspace-welcome" id="workspace-welcome" hidden>
             <img src="/icon-192.png?v=WORKBENCH_CACHE_VERSION" width="80" height="80" alt="">
             <h2>Workbench Web</h2>
             <p>{{workbenchBuild}} <code>WORKBENCH_CACHE_VERSION</code></p>
           </div>
-        </section>
-        <section class="screen" id="task-view" aria-labelledby="task-view-title" hidden>
-          <header class="toolbar detail-bar" id="task-view-header" hidden>
-            <button class="row-action back-button" id="tasks-back" type="button" aria-label="{{backToTasks}}">
-              <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>
-            </button>
-            <div class="detail-heading"><h2 id="task-view-title" tabindex="-1"></h2></div>
-          </header>
-          <p class="detail-empty" id="task-view-empty">{{taskSelect}}</p>
-          <div id="task-view-body" class="scrollable"></div>
         </section>
         <div class="panel-separator" data-resize-panel="preview" role="separator" aria-orientation="vertical"
              aria-controls="link-panel" aria-label="{{resizePreview}}" tabindex="0"></div>
