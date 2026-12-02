@@ -535,6 +535,73 @@ fn card_preview(text: &str) -> String {
     format!("{}…", text[..end].trim_end())
 }
 
+pub fn create_operator_task(
+    paths: &Paths,
+    title: &str,
+    description: &str,
+    request_id: Uuid,
+) -> Result<Value, String> {
+    let task = create_task(
+        &board_path(paths),
+        &Actor::observer(),
+        title,
+        description,
+        Some(format!("workbench-web:{request_id}")),
+    )?;
+    Ok(json!({ "id": task.id, "title": task.title }))
+}
+
+fn create_task(
+    path: &Path,
+    actor: &Actor,
+    title: &str,
+    description: &str,
+    source: Option<String>,
+) -> Result<Task, String> {
+    let title = text(title, 240, "a title")?;
+    if title.chars().any(char::is_control) {
+        return Err("use a single-line title".into());
+    }
+    let description = text(description, 6000, "a description")?;
+    let source = source
+        .map(|source| text(&source, 1024, "a source key"))
+        .transpose()?;
+    state_file::update(path, |board: &mut State| {
+        if let Some(prior) = source.as_ref().and_then(|key| {
+            board
+                .tasks
+                .values()
+                .find(|task| task.source.as_ref() == Some(key))
+        }) {
+            if prior.title == title && prior.description == description {
+                return Ok(prior.clone());
+            }
+            return Err(format!("source key already belongs to task {}", prior.id));
+        }
+        let id = board
+            .tasks
+            .last_key_value()
+            .map_or(0, |(&id, _)| id)
+            .checked_add(1)
+            .ok_or("task numbers exhausted")?;
+        let mut task = Task {
+            id,
+            revision: 1,
+            title,
+            description,
+            source,
+            state: Status::Backlog,
+            owner: None,
+            executor: None,
+            delivery: None,
+            history: Vec::new(),
+        };
+        task.record(actor, "created", None);
+        board.tasks.insert(id, task.clone());
+        Ok(task)
+    })
+}
+
 fn run_as(
     paths: &Paths,
     command: Command,
@@ -627,48 +694,7 @@ fn run_as(
             if actor.role != ActorRole::Inbox {
                 return Err("only the Inbox direction owner can create task cards".into());
             }
-            let title = text(&title, 240, "a title")?;
-            if title.chars().any(char::is_control) {
-                return Err("use a single-line title".into());
-            }
-            let description = text(&description, 6000, "a description")?;
-            let source = source
-                .map(|source| text(&source, 1024, "a source key"))
-                .transpose()?;
-            let task = state_file::update(&path, |board: &mut State| {
-                if let Some(prior) = source.as_ref().and_then(|key| {
-                    board
-                        .tasks
-                        .values()
-                        .find(|task| task.source.as_ref() == Some(key))
-                }) {
-                    if prior.title == title && prior.description == description {
-                        return Ok(prior.clone());
-                    }
-                    return Err(format!("source key already belongs to task {}", prior.id));
-                }
-                let id = board
-                    .tasks
-                    .last_key_value()
-                    .map_or(0, |(&id, _)| id)
-                    .checked_add(1)
-                    .ok_or("task numbers exhausted")?;
-                let mut task = Task {
-                    id,
-                    revision: 1,
-                    title,
-                    description,
-                    source,
-                    state: Status::Backlog,
-                    owner: None,
-                    executor: None,
-                    delivery: None,
-                    history: Vec::new(),
-                };
-                task.record(&actor, "created", None);
-                board.tasks.insert(id, task.clone());
-                Ok(task)
-            })?;
+            let task = create_task(&path, &actor, &title, &description, source)?;
             as_json(task)
         }
         Command::Assign {

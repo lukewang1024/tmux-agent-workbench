@@ -215,6 +215,15 @@ enum Command {
     #[command(hide = true)]
     WebTasks,
     #[command(hide = true)]
+    WebTaskCreate {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long)]
+        request_id: uuid::Uuid,
+    },
+    #[command(hide = true)]
     WebTaskSort {
         #[arg(value_enum)]
         sort: tmux_agent_workbench::kanban::TaskSort,
@@ -2182,6 +2191,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::WebTasks => {
             let (sort, tasks) = tmux_agent_workbench::kanban::task_summaries(&paths)?;
             println!("{}", serde_json::json!({ "tasks": tasks, "sort": sort }));
+        }
+        Command::WebTaskCreate {
+            title,
+            description,
+            request_id,
+        } => {
+            println!(
+                "{}",
+                tmux_agent_workbench::kanban::create_operator_task(
+                    &paths,
+                    &title,
+                    &description,
+                    request_id
+                )?
+            );
         }
         Command::WebTaskSort { sort } => {
             tmux_agent_workbench::kanban::set_task_sort(&paths, sort)?;
