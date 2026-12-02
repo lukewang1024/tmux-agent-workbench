@@ -912,6 +912,19 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       assert.match(await exact.innerText(), /12:04:05\s*PM UTC/);
       assert.equal(await exact.getAttribute('datetime'), time);
       if (mobile) {
+        const selection = () => page.evaluate(() => window.getSelection().toString());
+        assert.equal(await selection(), '');
+        const { left, right, centerY } = await exact.evaluate((time) => {
+          const range = document.createRange();
+          range.selectNodeContents(time);
+          const { left, right, top, height } = range.getBoundingClientRect();
+          return { left, right, centerY: top + height / 2 };
+        });
+        await page.mouse.move(left + 1, centerY);
+        await page.mouse.down();
+        await page.mouse.move(right + 1, centerY, { steps: 8 });
+        await page.mouse.up();
+        assert.equal(await selection(), '');
         await page.keyboard.press('ArrowDown');
         const reply = page.locator('#overlay').getByRole('button', { name: 'Reply with quote' });
         assert.equal(await reply.evaluate((button) => document.activeElement === button), true);
