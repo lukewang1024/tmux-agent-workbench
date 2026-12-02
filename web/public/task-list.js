@@ -1,33 +1,49 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountTaskList(root, { t, read, writePin, openTask, onError, onFilterChange }) {
+export const taskSortOptions = {
+  'number-asc': { label: 'taskNumberAscending', icon: 'sort-asc' },
+  'number-desc': { label: 'taskNumberDescending', icon: 'sort-desc' },
+  priority: { label: 'taskStatusPriority', icon: 'priority-sort' },
+};
+
+const defaultSort = 'number-desc';
+
+export function mountTaskList(root, { t, read, writePin, openTask, onError, onFilterChange, onSortChange }) {
   const excluded = new Set();
   const pending = new Set();
   let rows;
+  let sort = defaultSort;
   let selected;
   let editable;
   let request;
   let generation = 0;
   function taskRow(task) {
-    const row = make('div', 'task-row');
+    const row = make('div', 'record-row task-row');
     row.dataset.task = task.id;
     const open = make('a', 'task-row-open');
     open.href = taskHref(task.id);
-    open.setAttribute('aria-current', String(String(task.id) === selected));
-    const dot = make('span', 'state-dot');
-    dot.setAttribute('aria-hidden', 'true');
-    const title = make('div', 'task-row-title');
-    title.append(make('strong', '', task.title),
-      make('small', '', '#' + task.id + ' · ' + taskStateLabel(t, task.state)));
-    open.append(dot, title);
+    if (String(task.id) === selected) open.setAttribute('aria-current', 'true');
+    const icon = make('span', 'agent-tag');
+    icon.append(glyph('select'));
+    const title = make('span', 'record-copy');
+    const state = taskStateLabel(t, task.state);
+    title.append(make('b', '', task.title), make('span', 'agent-meta', '#' + task.id + ' · ' + state));
+    open.append(icon, title);
     open.addEventListener('click', (event) => {
       if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       event.preventDefault();
       openTask(task);
     });
     row.dataset.taskState = task.state;
-    row.append(open);
+    const primary = make('div', 'record-title-group');
+    primary.append(open);
+    const actions = make('div', 'record-actions');
+    const status = make('span', 'record-state');
+    status.setAttribute('aria-hidden', 'true');
+    status.append(make('span', 'state-dot'));
+    actions.append(status);
+    row.append(primary, actions);
     if (editable) {
       const pin = button('', 'row-action task-row-pin', async () => {
         if (pending.has(task.id)) return;
@@ -53,7 +69,7 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
       pin.setAttribute('aria-label', label);
       pin.setAttribute('aria-pressed', String(Boolean(task.pinned)));
       pin.dataset.tooltip = label;
-      row.append(pin);
+      actions.append(pin);
     }
     return row;
   }
@@ -77,7 +93,7 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
     const regular = visible.filter((task) => !task.pinned);
     const content = [];
     if (pinned.length) {
-      const group = make('section', 'task-pinned');
+      const group = make('section', 'pinned-records task-pinned');
       group.append(make('h2', 'subheading', t('pinned')), ...pinned.map(taskRow));
       content.push(group);
     }
@@ -95,9 +111,14 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
     if (!rows && !request) root.replaceChildren(make('p', 'empty', t('kanbanLoading')));
     const operation = read();
     request = operation;
-    operation.then(({ tasks }) => {
+    return operation.then(({ tasks, sort: savedSort }) => {
       if (request !== operation) return;
       if (!Array.isArray(tasks)) throw new Error(t('tasksError'));
+      const nextSort = Object.hasOwn(taskSortOptions, savedSort) ? savedSort : defaultSort;
+      if (sort !== nextSort) {
+        sort = nextSort;
+        onSortChange();
+      }
       if (JSON.stringify(tasks) === JSON.stringify(rows)) return;
       rows = tasks;
       render();
@@ -109,6 +130,7 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
   }
 
   return {
+    get sort() { return sort; },
     filterEntries,
     refresh,
     toggleState(state) {
@@ -125,6 +147,7 @@ export function mountTaskList(root, { t, read, writePin, openTask, onError, onFi
       request = null;
       generation++;
       rows = undefined;
+      sort = defaultSort;
       pending.clear();
       excluded.clear();
       root.replaceChildren();

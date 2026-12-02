@@ -715,6 +715,15 @@ export class LocalNode {
     }
   }
 
+  async setTaskSort({ sort }) {
+    if (!['number-asc', 'number-desc', 'priority'].includes(sort)) throw new Failure(400, 'Invalid task sort.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-sort', sort], { useTmux: false }));
+    } catch {
+      throw new Failure(502, 'Could not change task sort.');
+    }
+  }
+
   async setTaskPin({ id, pinned }) {
     if (!validTaskId(id) || typeof pinned !== 'boolean') throw new Failure(400, 'Invalid task pin.');
     try {
@@ -1362,6 +1371,7 @@ export class LocalNode {
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
+      case 'task-sort': return this.setTaskSort(args);
       case 'task-pin': return this.setTaskPin(args);
       case 'update-task-confirmation': return this.updateTaskConfirmation(args);
       case 'confirmations': return this.confirmations(args, false);

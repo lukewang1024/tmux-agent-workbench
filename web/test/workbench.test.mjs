@@ -1743,10 +1743,15 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   const older = { id: 3, title: 'Old task', state: 'done' };
   const calls = [];
   let pinned = false;
+  let sort = 'number-desc';
   local.coreCommand = async (args, options) => {
     calls.push(args);
     assert.deepEqual(options, args[1] === '--id' ? { optionalTmux: true } : { useTmux: false });
-    if (args[0] === 'web-tasks') return JSON.stringify({ tasks: [{ ...card, pinned }, { ...older, pinned: false }] });
+    if (args[0] === 'web-tasks') return JSON.stringify({ sort, tasks: [{ ...card, pinned }, { ...older, pinned: false }] });
+    if (args[0] === 'web-task-sort') {
+      sort = args[1];
+      return JSON.stringify({ sort });
+    }
     if (args[0] === 'web-task-pin') {
       if (args[1] === '9') throw Object.assign(new Error('Unknown card'), { stderr: 'tmux-agent-workbench: task not found\n' });
       pinned = args[2] === 'true';
@@ -1774,14 +1779,22 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
     method: 'POST', headers: { Cookie: cookie, Origin: requestOrigin, 'Content-Type': 'application/json' },
     body: JSON.stringify({ pinned }),
   });
+  const changeSort = (sort, requestOrigin = origin) => fetch(address + '/api/tasks/sort', {
+    method: 'POST', headers: { Cookie: cookie, Origin: requestOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sort }),
+  });
   assert.equal((await fetch(address + '/api/tasks')).status, 401);
-  assert.deepEqual(await (await read('/api/tasks')).json(), { tasks: [{ ...card, pinned: false }, { ...older, pinned: false }] });
+  assert.deepEqual(await (await read('/api/tasks')).json(), { sort: 'number-desc', tasks: [{ ...card, pinned: false }, { ...older, pinned: false }] });
   assert.equal((await pin(5, true, 'http://example.test')).status, 403);
   assert.equal((await pin(5, 'true')).status, 400);
   assert.equal((await pin(9, true)).status, 404);
   assert.deepEqual(await (await pin(5, true)).json(), { pinned: true });
   assert.deepEqual((await (await read('/api/tasks')).json()).tasks[0], { ...card, pinned: true });
   assert.deepEqual(await (await pin(5, false)).json(), { pinned: false });
+  assert.equal((await changeSort('priority', 'http://example.test')).status, 403);
+  assert.equal((await changeSort('unknown')).status, 400);
+  assert.deepEqual(await (await changeSort('priority')).json(), { sort: 'priority' });
+  assert.equal((await (await read('/api/tasks')).json()).sort, 'priority');
   assert.deepEqual(calls, [
     ['web-kanban', '--state', 'blocked', '--before', '8'],
     ['web-kanban'],
@@ -1793,6 +1806,8 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
     ['web-task-pin', '5', 'true'],
     ['web-tasks'],
     ['web-task-pin', '5', 'false'],
+    ['web-task-sort', 'priority'],
+    ['web-tasks'],
   ]);
 });
 
@@ -1972,7 +1987,8 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
       assert.ok(version);
       assert.ok(html.includes('src="/appearance.js?v=' + version + '"'));
       assert.ok(html.includes('id="connection-overlay"'));
-      assert.ok(html.includes('id="tasks-workspace"'));
+      assert.ok(html.includes('id="task-rows"'));
+      assert.ok(html.includes('id="task-view"'));
       assert.ok(html.includes('id="kanban-board-dialog"'));
       assert.ok(html.includes('href="/style.css?v=' + version + '"'));
       const resetHref = '/reset.css?v=' + version;

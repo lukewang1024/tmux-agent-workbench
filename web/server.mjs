@@ -554,6 +554,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/tasks' && method === 'GET') {
       return json(res, await requestNode(req, session, 'local', 'tasks', {}));
     }
+    if (path === '/api/tasks/sort' && method === 'POST') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, 'local', 'task-sort', { sort: input.sort }, true));
+    }
     const taskPin = path.match(/^\/api\/tasks\/([0-9]+)\/pin$/);
     if (taskPin && method === 'POST') {
       const input = await body(req);

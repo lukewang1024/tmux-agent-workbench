@@ -39,7 +39,7 @@ export function mountWorkspaceLayout(workspace) {
     let layout = 'single';
     let sides = [];
     if (measuredWidth >= twoColumnsAt) {
-      sides = preview.hidden ? ['list'] : measuredWidth < threeColumnsAt ? ['preview'] : ['list', 'preview'];
+      sides = preview.hidden || workspace.dataset.module === 'kanban' ? ['list'] : measuredWidth < threeColumnsAt ? ['preview'] : ['list', 'preview'];
       layout = sides.length === 2 ? 'three' : sides[0];
     }
     if (measuredWidth === width && layout === workspace.dataset.layout) return;

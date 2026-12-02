@@ -48,6 +48,8 @@
     <symbol id="icon-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></symbol>
     <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
     <symbol id="icon-grouped-sort" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="5" rx="1"/><path d="M12 8.5V12m-7 3.5V12h14v3.5"/><rect x="2" y="15.5" width="6" height="5" rx="1"/><rect x="16" y="15.5" width="6" height="5" rx="1"/></symbol>
+    <symbol id="icon-sort-asc" viewBox="0 0 24 24"><path d="M7 19V5m-4 4 4-4 4 4m3-3h6m-6 6h4m-4 6h2"/></symbol>
+    <symbol id="icon-sort-desc" viewBox="0 0 24 24"><path d="M7 5v14m-4-4 4 4 4-4m3-9h2m-2 6h4m-4 6h6"/></symbol>
     <symbol id="icon-priority-sort" viewBox="0 0 24 24"><path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9L12 3Z"/></symbol>
     <symbol id="icon-preview-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14 5v14"/></symbol>
     <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m8 0v4H6V6h4"/></symbol>
@@ -84,6 +86,10 @@
           </button>
           <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
         </div>
+        <button class="row-action task-sort-trigger" id="task-sort-trigger" type="button" hidden
+          aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{sortTasks}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-sort-desc"></use></svg>
+        </button>
         <button class="row-action kanban-trigger" id="kanban-trigger" type="button" hidden
           aria-controls="kanban-board-dialog" aria-haspopup="dialog" aria-expanded="false" aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
@@ -112,6 +118,7 @@
           <h1 class="sr-only" id="list-heading" tabindex="-1">{{agents}}</h1>
           <div class="list-content scrollable">
             <div id="groups"></div>
+            <div id="task-rows" hidden></div>
           </div>
         </section>
         <div class="panel-separator" data-resize-panel="list" role="separator" aria-orientation="vertical"
@@ -266,6 +273,16 @@
             <p>{{workbenchBuild}} <code>WORKBENCH_CACHE_VERSION</code></p>
           </div>
         </section>
+        <section class="screen" id="task-view" aria-labelledby="task-view-title" hidden>
+          <header class="toolbar detail-bar" id="task-view-header" hidden>
+            <button class="row-action back-button" id="tasks-back" type="button" aria-label="{{backToTasks}}">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>
+            </button>
+            <div class="detail-heading"><h2 id="task-view-title" tabindex="-1"></h2></div>
+          </header>
+          <p class="detail-empty" id="task-view-empty">{{taskSelect}}</p>
+          <div id="task-view-body" class="scrollable"></div>
+        </section>
         <div class="panel-separator" data-resize-panel="preview" role="separator" aria-orientation="vertical"
              aria-controls="link-panel" aria-label="{{resizePreview}}" tabindex="0"></div>
         <aside class="link-panel" id="link-panel" aria-label="{{linkPreview}}" hidden>
@@ -290,22 +307,6 @@
           <div class="link-pages" id="link-pages"></div>
         </aside>
       </div>
-      <section id="tasks-workspace" data-mobile-view="list" hidden>
-        <section class="screen" id="tasks-list" aria-labelledby="tasks-heading">
-          <h1 class="sr-only" id="tasks-heading" tabindex="-1">{{tasks}}</h1>
-          <div id="task-rows" class="list-content scrollable"></div>
-        </section>
-        <section class="screen" id="task-view" aria-labelledby="task-view-title">
-          <header class="toolbar detail-bar" id="task-view-header" hidden>
-            <button class="row-action back-button" id="tasks-back" type="button" aria-label="{{backToTasks}}">
-              <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>
-            </button>
-            <div class="detail-heading"><h2 id="task-view-title" tabindex="-1"></h2></div>
-          </header>
-          <p class="detail-empty" id="task-view-empty">{{taskSelect}}</p>
-          <div id="task-view-body" class="scrollable"></div>
-        </section>
-      </section>
       <section class="screen login" id="login">
         <div class="login-inner">
           <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Workbench Web</span>

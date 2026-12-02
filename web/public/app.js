@@ -30,7 +30,7 @@ import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
-import { mountTaskList } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { catalogConfirmationMs, WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
@@ -73,7 +73,9 @@ const moveSources = new WeakMap();
 const pendingAgentMoves = new Set();
 let agentDrag;
 let highlightedDirection;
-mountScrollableContainer(workspace.querySelector('.list-content'), { balanceInline: true });
+const listContent = workspace.querySelector('.list-content');
+const listScroll = new Map();
+mountScrollableContainer(listContent, { balanceInline: true });
 const workspaceLayout = mountWorkspaceLayout(workspace);
 const markdownOptions = { html: false, breaks: true, linkify: true };
 const markdown = window.markdownit(markdownOptions);
@@ -288,6 +290,7 @@ const taskList = mountTaskList(byId('task-rows'), {
   openTask: (task) => selectTask(String(task.id), task.title),
   onError: toast,
   onFilterChange: paintStateFilters,
+  onSortChange: paintTaskSort,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
   canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanTaskSheet.isOpen
@@ -494,7 +497,7 @@ function closeTransientPanels() {
   toolDetails.close();
 }
 
-function isWorkspace() { return route === 'agents' || route === 'sessions'; }
+function isAgentWorkspace() { return route === 'agents' || route === 'sessions'; }
 function recordKey(item) {
   if (!item) return '';
   const identity = item.sessionRecord ? item.pane?.key.split('.').slice(0, 2).join('.') : item.pane?.key;
@@ -642,7 +645,7 @@ function pushChatLayer(layer) {
 function navigate(target, node = scope) {
   if (target === 'kanban' && !localAccess) return;
   if (target === route && node === scope) {
-    if (isWorkspace() && opened) back();
+    if (isAgentWorkspace() && opened) back();
     if (route === 'kanban' && taskSelection) selectTask();
     return;
   }
@@ -657,7 +660,7 @@ function navigate(target, node = scope) {
   opened = false;
   paint();
   save('pushState');
-  focus(route === 'kanban' ? 'tasks-heading' : 'list-heading');
+  focus('list-heading');
 }
 
 function back() {
@@ -674,33 +677,42 @@ function back() {
 }
 
 function paint(workspaceOptions) {
+  const previous = workspace.dataset.module;
+  const taskView = route === 'kanban';
+  if (signedIn && previous && route !== previous && !workspace.hidden) listScroll.set(previous, listContent.scrollTop);
   app.dataset.route = route;
-  workspace.hidden = !isWorkspace();
+  workspace.dataset.module = route;
+  workspace.hidden = !isAgentWorkspace() && !taskView;
   byId('login').hidden = route !== 'login';
-  byId('tasks-workspace').hidden = route !== 'kanban';
-  if (route !== 'kanban' && taskDetails) {
+  byId('task-view').hidden = !taskView;
+  agentGroups.hidden = taskView;
+  byId('task-rows').hidden = !taskView;
+  if (!taskView && taskDetails) {
     taskDetails = null;
     byId('task-view-body').replaceChildren();
   }
-  if (isWorkspace()) paintWorkspace(workspaceOptions);
+  if (isAgentWorkspace()) paintWorkspace(workspaceOptions);
   else {
     paintPalette();
     hideAgentTerminal();
     terminalView.close();
     paintHeader();
-    if (route === 'kanban') {
+    if (taskView) {
       active = null;
       activeKey = '';
       transcript = null;
+      byId('detail').hidden = true;
+      byId('list-heading').textContent = labels[route];
       paintMessageSelection();
       paintTasks();
     }
   }
+  if (route !== previous && !workspace.hidden) listContent.scrollTop = listScroll.get(route) || 0;
 }
 
 function paintHeader() {
   const toolbar = byId('home-bar');
-  const parent = isWorkspace() ? byId('list') : route === 'kanban' ? byId('tasks-list') : app;
+  const parent = workspace.hidden ? app : byId('list');
   if (toolbar.parentElement !== parent) parent.insertBefore(toolbar, parent === app ? byId('app-body') : parent.firstChild);
   const hidden = !signedIn || (opened && mobile.matches);
   toolbar.hidden = hidden;
@@ -714,6 +726,8 @@ function paintHeader() {
   byId('machine').dataset.tooltip = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
   byId('kanban-trigger').hidden = route !== 'kanban';
+  byId('task-sort-trigger').hidden = route !== 'kanban' || !canWrite();
+  if (route === 'kanban') paintTaskSort();
   paintStateFilters();
   stateFilters.setVisible((route === 'agents' || route === 'kanban') && !hidden);
 }
@@ -2891,14 +2905,14 @@ function selectTask(id, title) {
   paintTasks(title);
   save(fromList ? 'pushState' : 'replaceState', Boolean(id && canGoBack));
   if (id && mobile.matches) focus('task-view-title');
-  if (!id) focus('tasks-heading');
+  if (!id) focus('list-heading');
 }
 
 function paintTasks(title) {
-  const page = byId('tasks-workspace');
   const heading = byId('task-view-title');
   const body = byId('task-view-body');
-  page.dataset.mobileView = taskSelection ? 'detail' : 'list';
+  workspace.dataset.mobileView = taskSelection ? 'detail' : 'list';
+  workspaceLayout.refresh();
   byId('task-view-header').hidden = !taskSelection;
   byId('task-view-empty').hidden = Boolean(taskSelection);
   taskList.show(taskSelection, canWrite());
@@ -3498,7 +3512,7 @@ const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/ap
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
   workspaceSearch.update();
-  if (isWorkspace()) {
+  if (isAgentWorkspace()) {
     if (!restoreWorkspaceView()) paintWorkspace();
   }
   else {
@@ -3764,6 +3778,7 @@ function signedOut() {
   notifications.resetAccount();
   pushSettings.reset();
   taskList.reset();
+  listScroll.clear();
   stateFilters.reset();
   taskDetails = null;
   taskSelection = undefined;
@@ -3875,6 +3890,37 @@ function restoreBoardLocation(url) {
   }
 }
 
+function paintTaskSort() {
+  const trigger = byId('task-sort-trigger');
+  const { label, icon } = taskSortOptions[taskList.sort];
+  const name = t('sortTasks') + ' · ' + t(label);
+  trigger.setAttribute('aria-label', name);
+  trigger.dataset.tooltip = name;
+  trigger.querySelector('use').setAttribute('href', '#icon-' + icon);
+}
+
+function showTaskSort(trigger) {
+  if (trigger.getAttribute('aria-disabled') === 'true' || !canWrite() || disconnected) return;
+  stateFilters.close();
+  const options = Object.entries(taskSortOptions).map(([sort, { label, icon }]) => {
+    const option = choice(t(label), '', async () => {
+      mainSheet.close();
+      if (sort === taskList.sort) return;
+      trigger.setAttribute('aria-disabled', 'true');
+      try {
+        await api('/api/tasks/sort', 'POST', { sort });
+        await taskList.refresh(true);
+      } catch (error) { toast(error.message); }
+      finally { trigger.removeAttribute('aria-disabled'); }
+    });
+    option.setAttribute('aria-current', String(sort === taskList.sort));
+    option.prepend(glyph(icon));
+    if (sort === taskList.sort) option.append(glyph('check'));
+    return option;
+  });
+  actionSheet(t('sortTasks'), options, mobile.matches ? null : trigger, trigger, { drawer: mobile.matches });
+}
+
 function showKanbanBoard(trigger = byId('kanban-trigger')) {
   if (route !== 'kanban' || kanbanBoardSheet.isOpen) return;
   stateFilters.close();
@@ -3898,6 +3944,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
   setBoardLocation(true);
   openKanbanBoard.reset();
 }
+byId('task-sort-trigger').addEventListener('click', ({ currentTarget }) => showTaskSort(currentTarget));
 byId('kanban-trigger').addEventListener('click', ({ currentTarget }) => showKanbanBoard(currentTarget));
 byId('kanban-close').addEventListener('click', () => kanbanBoardSheet.close());
 byId('tasks-back').addEventListener('click', () => {
@@ -4266,7 +4313,7 @@ window.addEventListener('popstate', (event) => {
   if (saved.confirmationContext) void jumpToConfirmationRequest(saved.confirmationContext);
 });
 mobile.addEventListener('change', () => {
-  if (isWorkspace()) paintWorkspace();
+  if (isAgentWorkspace()) paintWorkspace();
   else if (route === 'kanban') {
     paintTasks();
     openKanbanBoard?.reset();

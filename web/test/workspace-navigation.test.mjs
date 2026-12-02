@@ -243,7 +243,7 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   });
 
   await page.goto(origin + '/tasks');
-  const list = page.locator('#tasks-list');
+  const list = page.locator('#workspace #list');
   await list.locator('.task-pinned [data-task="12"]').waitFor();
   const taskIds = () => list.locator('[data-task]').evaluateAll((rows) => rows.map((row) => row.dataset.task));
   assert.deepEqual(await taskIds(), ['12', '13', '11']);
@@ -275,6 +275,72 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   await list.getByRole('button', { name: 'Unpin task #13', exact: true }).click();
   await list.locator('.task-pinned [data-task="13"]').waitFor({ state: 'detached' });
   assert.equal(await list.locator('[data-task="13"]').count(), 1);
+});
+
+test('Tasks shares the resizable Workspace sidebar and follows Core sort receipts', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 850 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5500);
+  const cards = ['blocked', 'review', 'done', 'in-progress', 'todo', 'backlog', 'review']
+    .map((state, index) => ({ id: index + 1, state, title: 'Task ' + (index + 1), pinned: index === 5 }));
+  const orders = {
+    'number-asc': [6, 1, 2, 3, 4, 5, 7],
+    'number-desc': [6, 7, 5, 4, 3, 2, 1],
+    priority: [6, 1, 7, 2, 3, 4, 5],
+  };
+  let sort = 'number-desc';
+  const changes = [];
+  await page.route('**/api/**', (request) => {
+    const url = new URL(request.request().url());
+    if (url.pathname === '/api/session') return request.continue();
+    if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
+    if (url.pathname === '/api/tasks') {
+      return request.fulfill({ json: { sort, tasks: orders[sort].map((id) => cards[id - 1]) } });
+    }
+    if (url.pathname === '/api/tasks/sort') {
+      sort = request.request().postDataJSON().sort;
+      changes.push(sort);
+      return request.fulfill({ json: { sort } });
+    }
+    return request.fulfill({ json: {} });
+  });
+
+  await page.goto(origin + '/agents');
+  const sidebar = page.locator('#workspace #list');
+  await sidebar.waitFor();
+  await sidebar.evaluate((element) => { element.dataset.testSidebar = 'shared'; });
+  const separator = page.locator('[data-resize-panel="list"]');
+  await separator.press('ArrowRight');
+  const width = (await sidebar.boundingBox()).width;
+  await page.locator('#modules').click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'Tasks', exact: true }).click();
+  assert.equal(await sidebar.getAttribute('data-test-sidebar'), 'shared');
+  assert.equal((await sidebar.boundingBox()).width, width);
+  await sidebar.locator('[data-task="6"]').waitFor();
+  const visibleIds = () => sidebar.locator('[data-task]').evaluateAll((rows) => rows.map((row) => Number(row.dataset.task)));
+  assert.deepEqual(await visibleIds(), orders['number-desc']);
+
+  const trigger = sidebar.locator('#task-sort-trigger');
+  const choices = page.locator('#sheet-body');
+  for (const [label, mode] of [['Task number · Ascending', 'number-asc'], ['Status priority', 'priority'], ['Task number · Descending', 'number-desc']]) {
+    await trigger.click();
+    const selected = choices.locator('[aria-current="true"]');
+    assert.equal(await selected.count(), 1);
+    await choices.getByRole('button', { name: label, exact: true }).click();
+    await trigger.and(page.getByRole('button', { name: 'Sort tasks · ' + label, exact: true })).waitFor();
+    assert.deepEqual(await visibleIds(), orders[mode]);
+  }
+  assert.deepEqual(changes, ['number-asc', 'priority', 'number-desc']);
+
+  sort = 'priority';
+  await trigger.and(page.getByRole('button', { name: 'Sort tasks · Status priority', exact: true })).waitFor();
+  assert.deepEqual(await visibleIds(), orders.priority);
+  await page.reload();
+  await sidebar.locator('[data-task="6"]').waitFor();
+  assert.equal((await sidebar.boundingBox()).width, width);
+  assert.deepEqual(await visibleIds(), orders.priority);
 });
 
 test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',

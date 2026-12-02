@@ -793,3 +793,68 @@ fn run_as(
         }
     }
 }
+
+#[cfg(test)]
+mod task_list_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_task_sorts_keep_pins_first_with_deterministic_status_priority() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("run"),
+        };
+        state_file::update(&board_path(&paths), |board: &mut State| {
+            for (index, state) in [
+                Status::Blocked,
+                Status::Review,
+                Status::Done,
+                Status::InProgress,
+                Status::Todo,
+                Status::Backlog,
+                Status::Review,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = (index + 1) as u64;
+                board.tasks.insert(
+                    id,
+                    Task {
+                        id,
+                        revision: 1,
+                        title: format!("Task {id}"),
+                        description: String::new(),
+                        source: None,
+                        state,
+                        owner: None,
+                        executor: None,
+                        delivery: None,
+                        history: Vec::new(),
+                    },
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        set_task_pin(&paths, 6, true).unwrap();
+
+        let read = || {
+            let (sort, tasks) = task_summaries(&paths).unwrap();
+            let ids = tasks.into_iter().map(|task| task.id).collect::<Vec<_>>();
+            (sort, ids)
+        };
+        assert_eq!(read(), (TaskSort::NumberDesc, vec![6, 7, 5, 4, 3, 2, 1]));
+        for (sort, ids) in [
+            (TaskSort::NumberAsc, vec![6, 1, 2, 3, 4, 5, 7]),
+            (TaskSort::Priority, vec![6, 1, 7, 2, 3, 4, 5]),
+            (TaskSort::NumberDesc, vec![6, 7, 5, 4, 3, 2, 1]),
+        ] {
+            set_task_sort(&paths, sort).unwrap();
+            assert_eq!(read(), (sort, ids));
+        }
+    }
+}
