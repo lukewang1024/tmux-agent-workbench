@@ -287,6 +287,12 @@ fn validate_actor(actor: &Actor) -> Result<(), String> {
     {
         return Err("this role is not available from a paired machine".into());
     }
+    if actor.node.is_some()
+        && matches!(actor.role, ActorRole::Owner | ActorRole::Worker)
+        && (actor.direction.is_none() || actor.thread.is_none())
+    {
+        return Err("the remote actor needs a verified direction and thread".into());
+    }
     Ok(())
 }
 

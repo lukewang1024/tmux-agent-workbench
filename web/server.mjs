@@ -339,7 +339,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (entry) entry.node = filter ?? 'local';
     const result = await local.request('kanban', { ...query, ...(filter && { node: filter }) });
     kanbanFilter(session, filter ?? null);
-    return result;
+    const grant = access(session);
+    if (!tasks || grant.role === 'owner') return result;
+    return { ...result, tasks: result.tasks.filter((card) =>
+      [...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) };
   }
 
   function canReadTaskNode(grant, id) {
@@ -377,7 +380,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const items = replies.flatMap((reply) => reply.status === 'fulfilled' ? reply.value : []);
     const localAccess = canRead(access(session), 'local');
     if (items.length) {
-      return { ...card, confirmations: [...(localAccess ? confirmations ?? [] : []), ...items], confirmationSkip: true };
+      const linked = [...(localAccess ? confirmations ?? [] : []), ...items]
+        .sort((left, right) => Number(right.createdAt ?? 0) - Number(left.createdAt ?? 0));
+      return { ...card, confirmations: linked, confirmationSkip: true };
     }
     return localAccess ? { ...card, confirmations, confirmationSkip } : card;
   }
