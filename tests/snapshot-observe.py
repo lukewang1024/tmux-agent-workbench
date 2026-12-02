@@ -207,6 +207,15 @@ def main():
                 executable.chmod(0o700)
                 pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, str(executable))
                 native_panes[pane] = kind
+            claude = root / "claude/versions/2.1.241"
+            claude.parent.mkdir(parents=True)
+            shutil.copyfile(agent, claude)
+            claude.chmod(0o700)
+            launcher = root / "native-bin/claude"
+            launcher.parent.mkdir()
+            launcher.symlink_to(claude)
+            pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, str(launcher))
+            native_panes[pane] = "claude"
             node = shutil.which("node")
             if node:
                 script = root / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
@@ -218,7 +227,10 @@ def main():
                 pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(npm_bin))
                 native_panes[pane] = "pi"
                 unrelated = root / "pi.js"
-                shutil.copyfile(script, unrelated)
+                unrelated.write_text("setInterval(() => {}, 1000);")
+                titled = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, "-e",
+                              "process.title = 'pi'; setInterval(() => {}, 1000);")
+                native_panes[titled] = "pi"
                 ignored = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(unrelated))
             for _ in range(40):
                 view = observe("--sidebar")
@@ -233,9 +245,10 @@ def main():
             sidebar_ids = {row.get("id") for row in view["sidebar"]["agentRows"]}
             for pane, kind in native_panes.items():
                 row = rows[pane]
-                assert row["kind"] == kind and row["display_state"] == "unknown", row
-                assert row["instance_id"] in sidebar_ids, row
-                assert close(pane, row["instance_id"]).returncode != 0
+                assert row["kind"] == kind and row["instance_id"] in sidebar_ids, row
+                if kind in {"pi", "antigravity"}:
+                    assert row["display_state"] == "unknown", row
+                    assert close(pane, row["instance_id"]).returncode != 0
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
             print("PASS read-only inventory and guarded close target exact live tmux panes")

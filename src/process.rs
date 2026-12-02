@@ -517,20 +517,28 @@ fn process_candidate_precedes(candidate: (usize, u64, u32), current: (usize, u64
 
 fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<AgentKind> {
     let name = process.name();
-    let exe_name = process.exe().and_then(Path::file_name).unwrap_or(name);
+    let executable = process.exe();
+    let exe_name = executable.and_then(Path::file_name).unwrap_or(name);
+    let args = process.cmd();
     identify_token(exe_name, aliases).or_else(|| {
+        // The native Claude installer points the launcher at a versioned binary.
+        if args.first().and_then(|arg| Path::new(arg).file_name()) == Some(OsStr::new("claude"))
+            && executable.is_some_and(is_versioned_claude)
+        {
+            return aliases.get("claude").copied();
+        }
         let runtime = exe_name.to_string_lossy().to_ascii_lowercase();
         let runtime = runtime.strip_suffix(".exe").unwrap_or(&runtime);
         if !matches!(runtime, "node" | "bun" | "deno") {
             return None;
         }
-        let args = process.cmd();
-        if args
-            .get(1)
-            .is_some_and(|script| is_pi_script(Path::new(script)))
-            && let Some(kind) = aliases.get("pi")
+        // Pi can replace Node's argv with its own title after startup.
+        if (name == "pi" && args.first().is_some_and(|arg| arg == "pi"))
+            || args
+                .get(1)
+                .is_some_and(|script| is_pi_script(Path::new(script)))
         {
-            return Some(*kind);
+            return aliases.get("pi").copied();
         }
         args.iter().find_map(|arg| {
             let kind = identify_token(
@@ -540,6 +548,16 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
             (!kind.observation_only()).then_some(kind)
         })
     })
+}
+
+fn is_versioned_claude(executable: &Path) -> bool {
+    executable
+        .parent()
+        .is_some_and(|dir| dir.ends_with("claude/versions"))
+        && executable
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|version| semver::Version::parse(version).is_ok())
 }
 
 fn is_pi_script(script: &Path) -> bool {
