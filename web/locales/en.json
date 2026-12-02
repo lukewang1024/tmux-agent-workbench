@@ -66,6 +66,8 @@
     "confirmationNoPending": "Nothing needs confirmation.",
     "confirmationDeliveryPending": "Awaiting delivery",
     "confirmationPending": "Awaiting answer",
+    "confirmationSkip": "Skip",
+    "confirmationSkipped": "Skipped",
     "confirmationAnswered": "Answered",
     "confirmationAnsweredFromKanban": "Answered from Kanban",
     "confirmationAnsweredFrom": "Answered from {agent}",

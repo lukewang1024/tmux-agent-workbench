@@ -29,6 +29,8 @@ pub struct Confirmation {
     task_id: Option<u64>,
     participants: Vec<Participant>,
     pub(crate) resolution: Option<Resolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) skipped_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,15 +55,35 @@ enum AnswerSource<'a> {
     Task(u64),
 }
 
+impl AnswerSource<'_> {
+    fn participant<'a>(&self, item: Option<&'a Confirmation>) -> Result<&'a Participant, String> {
+        match self {
+            Self::Conversation(thread) => item
+                .and_then(|item| {
+                    item.participants
+                        .iter()
+                        .find(|agent| agent.thread == *thread)
+                })
+                .ok_or_else(|| "confirmation was not found for this agent".into()),
+            Self::Task(task) => item
+                .filter(|item| item.task_id == Some(*task))
+                .and_then(|item| item.participants.first())
+                .ok_or_else(|| "confirmation was not found for this task".into()),
+        }
+    }
+}
+
 impl Confirmation {
     fn visible_to(&self, thread: &str) -> bool {
         self.participants.iter().any(|agent| agent.thread == thread)
     }
 
     fn needs_attention(&self) -> bool {
-        self.resolution
-            .as_ref()
-            .is_none_or(|result| !result.awaiting_delivery.is_empty())
+        self.skipped_at.is_none()
+            && self
+                .resolution
+                .as_ref()
+                .is_none_or(|result| !result.awaiting_delivery.is_empty())
     }
 }
 
@@ -129,6 +151,7 @@ impl Board {
         self.update(|board| {
             if let Some(existing) = board.values().find(|item| {
                 item.resolution.is_none()
+                    && item.skipped_at.is_none()
                     && item.title == title
                     && item.message == message
                     && item.task_id == task_id
@@ -144,6 +167,7 @@ impl Board {
                 task_id,
                 participants,
                 resolution: None,
+                skipped_at: None,
             };
             board.insert(item.id, item.clone());
             Ok(item)
@@ -227,6 +251,33 @@ impl Board {
         self.settle(AnswerSource::Conversation(thread), id, None, false)
     }
 
+    pub fn skip(&self, thread: &str, id: Uuid) -> Result<Confirmation, String> {
+        self.skip_item(AnswerSource::Conversation(thread), id)
+    }
+
+    pub fn skip_from_task(
+        &self,
+        paths: &Paths,
+        task: u64,
+        id: Uuid,
+    ) -> Result<Confirmation, String> {
+        kanban::require_confirmation_task(paths, task)?;
+        self.skip_item(AnswerSource::Task(task), id)
+    }
+
+    fn skip_item(&self, source: AnswerSource<'_>, id: Uuid) -> Result<Confirmation, String> {
+        source.participant(self.load()?.get(&id))?;
+        let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
+        self.update(|board| {
+            let item = board.get_mut(&id).ok_or("confirmation was not found")?;
+            if item.resolution.is_some() {
+                return Err("this confirmation has already been answered".into());
+            }
+            item.skipped_at.get_or_insert_with(now_ms);
+            Ok(item.clone())
+        })
+    }
+
     pub fn answer_from_task(
         &self,
         paths: &Paths,
@@ -247,30 +298,16 @@ impl Board {
         actor_has_answer: bool,
     ) -> Result<Confirmation, String> {
         let item = self.load()?.remove(&id);
-        let (actor, via) = match source {
-            AnswerSource::Conversation(thread) => (
-                item.as_ref()
-                    .and_then(|item| {
-                        item.participants
-                            .iter()
-                            .find(|agent| agent.thread == thread)
-                    })
-                    .ok_or("confirmation was not found for this agent")?,
-                None,
-            ),
-            AnswerSource::Task(task) => (
-                item.as_ref()
-                    .filter(|item| item.task_id == Some(task))
-                    .and_then(|item| item.participants.first())
-                    .ok_or("confirmation was not found for this task")?,
-                Some(AnswerSurface::Kanban),
-            ),
-        };
+        let actor = source.participant(item.as_ref())?;
+        let via = matches!(source, AnswerSource::Task(_)).then_some(AnswerSurface::Kanban);
         let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
         let item = self.update(|board| {
             let item = board
                 .get_mut(&id)
                 .ok_or("confirmation was not found for this agent")?;
+            if item.skipped_at.is_some() {
+                return Err("this confirmation has already been skipped".into());
+            }
             match (&item.resolution, message) {
                 (None, Some(message)) => {
                     item.resolution = Some(Resolution {

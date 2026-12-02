@@ -67,6 +67,7 @@ fn detail(task: &Task, confirmations: &[Confirmation]) -> Text<'static> {
         ]);
         for item in confirmations {
             let status = match &item.resolution {
+                None if item.skipped_at.is_some() => tr("Skipped", "已跳过"),
                 None => tr("Pending", "待确认"),
                 Some(result) if result.awaiting_delivery.is_empty() => tr("Answered", "已答复"),
                 Some(_) => tr("Answer awaiting delivery", "答复待送达"),

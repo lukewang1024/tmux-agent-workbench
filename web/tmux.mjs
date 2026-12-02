@@ -53,6 +53,14 @@ function validConfirmationAnswer(message) {
     && Buffer.byteLength(message.trim()) <= 6000 && !message.includes('\0');
 }
 
+function confirmationAction({ message, retry, skip }) {
+  if (retry === undefined && skip === undefined && validConfirmationAnswer(message)) return 'resolve';
+  if (message !== undefined) return null;
+  if (retry === true && skip === undefined) return 'retry';
+  if (skip === true && retry === undefined) return 'skip';
+  return null;
+}
+
 function newSessionName(value) {
   const name = typeof value === 'string' ? value.trim() : '';
   if (!name || [...name].length > 64 || /^-|[.:;\p{Cc}\p{Zl}\p{Zp}]|#[{\[]/u.test(name)
@@ -132,6 +140,7 @@ export class LocalNode {
   subdirectionSupport = null;
   agentMoveSupport = null;
   confirmationRead = null;
+  confirmationSkipSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -240,13 +249,22 @@ export class LocalNode {
     return receipt.task;
   }
 
+  supportsConfirmationSkip() {
+    if (this.confirmationSkipSupport?.until > Date.now()) return this.confirmationSkipSupport.task;
+    const task = this.coreCommand(['web-confirmations', 'skip', '--help'], { useTmux: false })
+      .then((help) => /^[ \t]*Usage: .* web-confirmations skip(?:\s|$)/m.test(help)).catch(() => false);
+    this.confirmationSkipSupport = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
       this.supportsAgentMove(),
       this.confirmationCounts(),
+      this.supportsConfirmationSkip(),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const raw = panes.status === 'fulfilled' ? panes.value : [];
@@ -386,6 +404,7 @@ export class LocalNode {
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, chatSpeed: true, chatQueue: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
+      ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
     if (sidebar) {
       const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
@@ -697,20 +716,22 @@ export class LocalNode {
     if (state) args.push('--state', state);
     if (before) args.push('--before', before);
     try {
-      return JSON.parse(await this.coreCommand(args, id ? { optionalTmux: true } : { useTmux: false }));
+      const result = JSON.parse(await this.coreCommand(args, id ? { optionalTmux: true } : { useTmux: false }));
+      if (id && result.confirmations?.length && await this.supportsConfirmationSkip()) result.confirmationSkip = true;
+      return result;
     } catch (error) {
       if (id && /(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
       throw new Failure(502, 'Could not read the task board.');
     }
   }
 
-  async updateTaskConfirmation({ task, id, message, retry }) {
-    if (!validTaskId(task) || !hasThread(id)
-        || (retry === true ? message !== undefined : retry !== undefined || !validConfirmationAnswer(message))) {
+  async updateTaskConfirmation({ task, id, message, retry, skip }) {
+    const action = confirmationAction({ message, retry, skip });
+    if (!validTaskId(task) || !hasThread(id) || !action) {
       throw new Failure(400, 'Invalid confirmation request.');
     }
-    const args = ['web-confirmations', retry ? 'task-retry' : 'task-resolve', '--task', task, '--id', id];
-    if (!retry) args.push('--message=' + message.trim());
+    const args = ['web-confirmations', 'task-' + action, '--task', task, '--id', id];
+    if (action === 'resolve') args.push('--message=' + message.trim());
     try {
       return JSON.parse(await this.coreCommand(args));
     } catch (error) {
@@ -718,6 +739,7 @@ export class LocalNode {
       if (reason === 'task not found') throw new Failure(404, 'Task not found.');
       if (reason === 'confirmation was not found for this task') throw new Failure(404, 'This confirmation is unavailable.');
       if (reason === 'this confirmation has already been answered') throw new Failure(409, 'This confirmation has already been answered.');
+      if (reason === 'this confirmation has already been skipped') throw new Failure(409, 'This confirmation has already been skipped.');
       if (reason === 'this confirmation has no answer to send') throw new Failure(409, 'This confirmation has no answer to send.');
       throw new Failure(502, 'Could not read or update confirmations.');
     } finally {
@@ -725,14 +747,14 @@ export class LocalNode {
     }
   }
 
-  async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry }, update) {
+  async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry, skip }, update) {
+    const action = update ? confirmationAction({ message, retry, skip }) : 'list';
     if (!hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
-        || (update && (!hasThread(id) || (retry !== true && !validConfirmationAnswer(message))))) {
+        || (update && (!hasThread(id) || !action))) {
       throw new Failure(400, 'Invalid confirmation request.');
     }
     const entry = await this.chatAgent(agent, thread, pane);
     if (!hasThread(entry.confirmationThread)) throw new Failure(409, 'Confirmations are unavailable for this Agent.');
-    const action = update ? retry === true ? 'retry' : 'resolve' : 'list';
     const args = ['web-confirmations', action, '--thread', entry.confirmationThread];
     if (update) {
       args.push('--id', id);
@@ -746,6 +768,7 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (reason === 'this confirmation has already been answered') throw new Failure(409, 'This confirmation has already been answered.');
+      if (reason === 'this confirmation has already been skipped') throw new Failure(409, 'This confirmation has already been skipped.');
       if (reason === 'confirmation was not found for this agent') throw new Failure(404, 'This confirmation is unavailable.');
       throw new Failure(502, 'Could not read or update confirmations.');
     } finally {

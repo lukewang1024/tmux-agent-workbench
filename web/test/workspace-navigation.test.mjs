@@ -301,7 +301,7 @@ for (const mobile of [false, true]) {
             { id: 'local', name: 'Fixture', state: 'online', agents: [] },
           ] } });
           if (pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task], next: null } });
-          if (pathname === '/api/kanban/10') return route.fulfill({ json: { ...task, confirmations: [item] } });
+          if (pathname === '/api/kanban/10') return route.fulfill({ json: { ...task, confirmations: [item], confirmationSkip: true } });
           if (pathname === '/api/kanban/11') return route.fulfill({ json: { ...task, id: 11, title: 'Unrelated', confirmations: [] } });
           if (pathname === '/api/kanban/12') return route.fulfill({ json: { ...task, id: 12, title: 'Legacy task' } });
           if (pathname === '/api/kanban/10/confirmations') {
@@ -311,8 +311,9 @@ for (const mobile of [false, true]) {
               fail = false;
               return route.fulfill({ status: 502, json: { error: 'Could not read or update confirmations.' } });
             }
-            item = { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban',
-              awaitingDelivery: input.retry ? [] : [requester] } };
+            item = input.skip ? { ...confirmation, skippedAt: 10 }
+              : { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban',
+                awaitingDelivery: input.retry ? [] : [requester] } };
             return route.fulfill({ json: item });
           }
           return route.fulfill({ json: {} });
@@ -361,6 +362,17 @@ for (const mobile of [false, true]) {
       await row.getByText('Proceed', { exact: true }).waitFor();
       assert.equal(await dialog.locator('#kanban-task-body').evaluate((body) => body.scrollWidth <= body.clientWidth), true);
 
+      item = confirmation;
+      await page.reload();
+      await summary.getByText('Awaiting answer').waitFor();
+      await summary.click();
+      await row.getByRole('button', { name: 'Skip', exact: true }).click();
+      await summary.getByText('Skipped', { exact: true }).waitFor();
+      assert.deepEqual(writes.at(-1), { id, skip: true });
+      await page.reload();
+      await summary.getByText('Skipped', { exact: true }).waitFor();
+      assert.equal(await row.getByRole('button', { name: 'Submit answer' }).count(), 0);
+
       await page.close();
       const viewer = await openPage(true);
       const viewerRow = taskSection(viewer).locator('.confirmation-item');
@@ -371,13 +383,14 @@ for (const mobile of [false, true]) {
       await viewerSummary.click();
       assert.equal(await viewerRow.getByRole('textbox', { name: 'Your answer' }).count(), 0);
       assert.equal(await viewerRow.getByRole('button', { name: 'Submit answer' }).count(), 0);
+      assert.equal(await viewerRow.getByRole('button', { name: 'Skip', exact: true }).count(), 0);
       item = { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban', awaitingDelivery: [requester] } };
       await viewer.reload();
       await viewerSummary.getByText('Awaiting delivery').waitFor();
       await viewerSummary.click();
       await viewerRow.getByText('Proceed', { exact: true }).waitFor();
       assert.equal(await viewerRow.getByRole('button', { name: 'Retry delivery' }).count(), 0);
-      assert.equal(writes.length, 3);
+      assert.equal(writes.length, 4);
       assert.deepEqual(errors, []);
       await viewer.close();
     });

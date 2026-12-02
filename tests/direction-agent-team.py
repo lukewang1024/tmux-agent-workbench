@@ -753,6 +753,21 @@ def main():
                 assert receipt in success(actor(expert, 'confirmations', 'list', '--resolved'))['items']
                 assert receipt in card_confirmations(expert)
                 assert [row[2] for row in queue_records() if second['id'] in row[4]] == [root_thread]
+                obsolete = success(actor(owner, 'confirmations', 'request', '--task', task_id,
+                                           '--title', 'Old approval', '--message', 'Please choose.'))
+                old_id = obsolete['id']
+                failure(actor(sibling, 'confirmations', 'skip', '--id', old_id), 'not found for this agent')
+                skipped = success(web_task('task-skip', '--task', task_id, '--id', old_id))
+                assert skipped['skippedAt'] and skipped['resolution'] is None
+                assert skipped == success(actor(expert, 'confirmations', 'skip', '--id', old_id))
+                assert skipped in card_confirmations(expert) and skipped in card_confirmations(owner)
+                assert not success(actor(expert, 'confirmations', 'list'))['items']
+                assert skipped in success(actor(expert, 'confirmations', 'list', '--resolved'))['items']
+                assert root_thread not in json.loads(run([core, 'web-confirmations', 'counts']).stdout)
+                failure(actor(expert, 'confirmations', 'resolve', '--id', old_id, '--message', 'Too late'),
+                        'already been skipped')
+                failure(web_task('task-skip', '--task', task_id, '--id', second['id']), 'already been answered')
+                assert not any(old_id in row[4] for row in queue_records())
                 print('PASS Kanban and conversation share linked decisions, enforce ownership, and retain answers')
 
                 failure(change(expert, 'update', task, '--state', 'in-progress'), 'outside your ownership')

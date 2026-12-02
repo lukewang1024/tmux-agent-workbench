@@ -1797,10 +1797,14 @@ test('Kanban confirmations validate writes and keep core results readable on the
   local.coreCommand = async (args) => {
     if (args[0] === 'web-kanban') return JSON.stringify(args[2] === '5' ? { ...card, confirmations: [item] }
       : { id: 6, state: 'todo', title: 'Unrelated task', confirmations: [] });
+    if (args[1] === 'skip' && args[2] === '--help') return 'Usage: tmux-agent-workbench web-confirmations skip --thread <THREAD> --id <ID>';
     commands.push(args);
     if (args[3] === '9') reject('task not found');
     if (args[3] !== '5' || args[5] !== id) reject('confirmation was not found for this task');
-    if (args[1] === 'task-retry') {
+    if (args[1] === 'task-skip') {
+      if (item.resolution) reject('this confirmation has already been answered');
+      item = { ...item, skippedAt: 10 };
+    } else if (args[1] === 'task-retry') {
       if (!item.resolution) reject('this confirmation has no answer to send');
       item = { ...item, resolution: { ...item.resolution, awaitingDelivery: [] } };
     } else {
@@ -1824,13 +1828,14 @@ test('Kanban confirmations validate writes and keep core results readable on the
   assert.deepEqual((await (await get(6, owner)).json()).confirmations, []);
   assert.equal((await post(5, answer, { Cookie: viewer })).status, 403);
   assert.equal((await post(5, { id, retry: true }, { Cookie: viewer })).status, 403);
+  assert.equal((await post(5, { id, skip: true }, { Cookie: viewer })).status, 403);
   assert.equal((await post(5, answer, { Cookie: remote })).status, 403);
   assert.equal((await post(5, answer, { Origin: 'https://other.example' })).status, 403);
   assert.equal((await post(5, answer, { 'Content-Type': 'text/plain' })).status, 415);
   for (const invalid of [
     { ...answer, node: 'remote' }, { ...answer, task: 6 }, { ...answer, retry: true },
     { ...answer, id: 'invalid' }, { id, message: ' ' }, { id, message: '🦦'.repeat(1501) },
-    { id, message: 'a\0b' }, { id, retry: false }, { id },
+    { id, message: 'a\0b' }, { id, retry: false }, { id }, { ...answer, skip: true }, { id, retry: true, skip: true },
   ]) assert.equal((await post(5, invalid)).status, 400, JSON.stringify(invalid));
   assert.equal((await post(0, answer)).status, 400);
   assert.deepEqual(commands, []);
@@ -1858,6 +1863,13 @@ test('Kanban confirmations validate writes and keep core results readable on the
     ['web-confirmations', 'task-resolve', '--task', '5', '--id', id, '--message=Different answer'],
     ['web-confirmations', 'task-retry', '--task', '5', '--id', id],
   ]);
+  await expectError(5, { id, skip: true }, 409, 'This confirmation has already been answered.');
+  item = { id, title: item.title, message: item.message, participants: [requester] };
+  const skipped = await post(5, { id, skip: true });
+  assert.equal(skipped.status, 200);
+  assert.deepEqual(await skipped.json(), { ...item, skippedAt: 10 });
+  assert.deepEqual(commands.at(-1), ['web-confirmations', 'task-skip', '--task', '5', '--id', id]);
+  assert.equal((await (await get(5, owner)).json()).confirmationSkip, true);
 });
 
 test('gateway serves matching languages for the app shell, manifest, assistant title, and errors', async (t) => {

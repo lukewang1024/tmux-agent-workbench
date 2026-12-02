@@ -66,6 +66,8 @@
     "confirmationNoPending": "当前没有待确认事项。",
     "confirmationDeliveryPending": "待送达",
     "confirmationPending": "待答复",
+    "confirmationSkip": "跳过",
+    "confirmationSkipped": "已跳过",
     "confirmationAnswered": "已答复",
     "confirmationAnsweredFromKanban": "通过任务看板回复",
     "confirmationAnsweredFrom": "在「{agent}」处回复",

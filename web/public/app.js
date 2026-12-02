@@ -130,6 +130,7 @@ let logoutPending = Boolean(sessionMarker(logoutKey));
 let logoutRequest = false;
 let browserSignInRequested = false;
 let disconnected = false;
+let reconnectWorkspace = false;
 let checkedSession = false;
 let authGeneration = 0;
 let sessionRequests = new AbortController();
@@ -300,6 +301,7 @@ function sessionMarker(key, value) {
 
 function nextAuthGeneration() {
   authGeneration++;
+  reconnectWorkspace = false;
   sessionRequests.abort();
   sessionRequests = new AbortController();
 }
@@ -322,10 +324,10 @@ async function api(path, method = 'GET', payload = null) {
   const ensureCurrent = () => {
     if (!logout && generation !== authGeneration) throw new DOMException('', 'AbortError');
   };
-  const failed = () => {
+  const failed = (error) => {
     ensureCurrent();
     if (!logout) checkConnection();
-    throw new Error(connectionError);
+    throw new Error(error.name === 'TimeoutError' ? t('requestFailed') : connectionError, { cause: error });
   };
   const response = await fetch(path, {
     method,
@@ -339,12 +341,15 @@ async function api(path, method = 'GET', payload = null) {
     if (signedIn && !logout) requirePasskey();
     throw Object.assign(new Error(t('passkeyRequired')), { status: 401 });
   }
-  const data = await response.json().catch(failed);
+  const data = await response.json().catch(() => {
+    ensureCurrent();
+    throw Object.assign(new Error(t('requestFailed')), { status: response.status });
+  });
   ensureCurrent();
   if (!response.ok) {
-    const error = new Error(data.error || t('requestFailed'));
+    const error = new Error(data?.error || t('requestFailed'));
     error.status = response.status;
-    error.code = data.code;
+    error.code = data?.code;
     throw error;
   }
   return data;
@@ -377,10 +382,12 @@ function setDisconnected(value) {
   if (route === 'agents' && supportsChat()) paintComposer();
 }
 
-function connectionChanged(session) {
-  const restored = disconnected;
-  setDisconnected(!session);
+function connectionChanged({ reachable, session }) {
+  if (disconnected && reachable && signedIn) reconnectWorkspace = true;
+  setDisconnected(!reachable);
   if (!session) return;
+  const restored = reconnectWorkspace;
+  reconnectWorkspace = false;
   const direct = session.loopback === true;
   const firstCheck = !checkedSession;
   checkedSession = true;
@@ -2489,6 +2496,7 @@ function confirmationRequester(machine, thread) {
 function createConfirmationBoard(target) {
   return confirmationBoard({
     t,
+    canSkip: () => machines.some(({ id, confirmationSkip }) => id === target.node && confirmationSkip),
     read(before) {
       return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }));
     },

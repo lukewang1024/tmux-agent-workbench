@@ -116,6 +116,11 @@ enum ConfirmationCommand {
         #[arg(long)]
         id: uuid::Uuid,
     },
+    /// Close a pending confirmation without sending an answer.
+    Skip {
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -143,6 +148,12 @@ enum WebConfirmationCommand {
         #[arg(long)]
         id: uuid::Uuid,
     },
+    Skip {
+        #[arg(long)]
+        thread: uuid::Uuid,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
     TaskResolve {
         #[arg(long)]
         task: u64,
@@ -152,6 +163,12 @@ enum WebConfirmationCommand {
         message: String,
     },
     TaskRetry {
+        #[arg(long)]
+        task: u64,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    TaskSkip {
         #[arg(long)]
         task: u64,
         #[arg(long)]
@@ -2235,6 +2252,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         ConfirmationCommand::Retry { id } => {
                             serde_json::to_value(board.retry(&actor()?, id)?)?
                         }
+                        ConfirmationCommand::Skip { id } => {
+                            serde_json::to_value(board.skip(&actor()?, id)?)?
+                        }
                     }
                 }
             };
@@ -2294,11 +2314,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 WebConfirmationCommand::Retry { thread, id } => {
                     serde_json::to_value(board.retry(&thread.to_string(), id)?)?
                 }
+                WebConfirmationCommand::Skip { thread, id } => {
+                    serde_json::to_value(board.skip(&thread.to_string(), id)?)?
+                }
                 WebConfirmationCommand::TaskResolve { task, id, message } => serde_json::to_value(
                     board.answer_from_task(&paths, task, id, Some(&message))?,
                 )?,
                 WebConfirmationCommand::TaskRetry { task, id } => {
                     serde_json::to_value(board.answer_from_task(&paths, task, id, None)?)?
+                }
+                WebConfirmationCommand::TaskSkip { task, id } => {
+                    serde_json::to_value(board.skip_from_task(&paths, task, id)?)?
                 }
             };
             println!("{value}");

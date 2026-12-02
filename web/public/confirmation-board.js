@@ -1,6 +1,6 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function confirmationBoard({ t, read, items: initialItems, update, openAgent }) {
+export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip }) {
   const panel = make('div', 'confirmation-board');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
@@ -9,7 +9,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
   const drafts = new Map();
   const expanded = new Set();
   let current = initialItems;
-  const keepAnswered = initialItems !== undefined;
+  const keepSettled = initialItems !== undefined;
   let next;
   let revision = 0;
   let busy = false;
@@ -25,9 +25,10 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
   function itemRow(item) {
     const [requester] = item.participants;
     const response = item.resolution;
+    const skipped = item.skippedAt != null;
     const waiting = response?.awaitingDelivery?.length > 0;
     const entry = make('details', 'confirmation-item');
-    entry.dataset.state = response ? 'answered' : 'pending';
+    entry.dataset.state = skipped ? 'skipped' : response ? 'answered' : 'pending';
     entry.open = expanded.has(item.id);
     entry.addEventListener('toggle', () => {
       if (!entry.isConnected) return;
@@ -39,7 +40,8 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     labels.append(make('b', '', item.title), make('small', '', requester.title));
     summary.append(labels);
     if (waiting) summary.append(make('span', 'confirmation-awaiting', t('confirmationDeliveryPending')));
-    else if (keepAnswered) summary.append(make('span', 'confirmation-status', t(response ? 'confirmationAnswered' : 'confirmationPending')));
+    else if (keepSettled) summary.append(make('span', 'confirmation-status',
+      t(skipped ? 'confirmationSkipped' : response ? 'confirmationAnswered' : 'confirmationPending')));
     const body = make('div', 'confirmation-body');
     body.append(make('p', 'confirmation-message', item.message));
     const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester));
@@ -57,7 +59,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         retry.disabled = busy;
         body.append(retry);
       }
-    } else if (update) {
+    } else if (!skipped && update) {
       const form = make('form', 'confirmation-form');
       const input = make('textarea', 'scrollable');
       input.rows = 3;
@@ -74,7 +76,14 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         event.preventDefault();
         if (input.value.trim()) submit(item.id, { message: input.value.trim() });
       });
-      form.append(label, send);
+      const actions = make('div', 'confirmation-actions');
+      actions.append(send);
+      if (canSkip?.()) {
+        const skip = button(t('confirmationSkip'), 'plain confirmation-skip', () => submit(item.id, { skip: true }));
+        skip.disabled = busy;
+        actions.append(skip);
+      }
+      form.append(label, actions);
       body.append(form);
     }
     entry.append(summary, body);
@@ -143,14 +152,14 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     report();
     const row = list.children[current.findIndex((entry) => entry.id === id)];
     const hadFocus = row?.contains(document.activeElement);
-    for (const control of list.querySelectorAll('button.secondary, button.primary, .confirmation-more')) {
+    for (const control of list.querySelectorAll('button.secondary, button.primary, .confirmation-more, .confirmation-skip')) {
       control.disabled = true;
     }
     let failed = false;
     try {
       const item = await update(id, fields);
       drafts.delete(id);
-      if (keepAnswered || item.resolution?.awaitingDelivery?.length) {
+      if (keepSettled || item.resolution?.awaitingDelivery?.length) {
         expanded.add(id);
         current = current.map((entry) => entry.id === id ? item : entry);
       } else {
@@ -162,7 +171,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       report(error);
     } finally {
       const active = document.activeElement;
-      const restoreFocus = keepAnswered && hadFocus && (row.contains(active) || active === document.body)
+      const restoreFocus = keepSettled && hadFocus && (row.contains(active) || active === document.body)
         && panel.closest('dialog[open]');
       busy = false;
       paint();

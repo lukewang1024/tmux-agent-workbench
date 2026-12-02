@@ -348,6 +348,8 @@ a.kanban-task-source { color: var(--accent); }
 .confirmation-body > button, .confirmation-form button { justify-self: start; min-height: 35px; }
 .confirmation-body > .plain { min-height: 28px; display: inline-flex; align-items: center; gap: 3px; padding-inline: 0; }
 .confirmation-body .glyph { width: 12px; height: 12px; }
+.confirmation-actions { display: flex; align-items: center; gap: 10px; }
+.confirmation-skip { color: var(--muted); }
 .confirmation-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .confirmation-answer { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }
 .confirmation-form label { display: grid; gap: 4px; font-size: 12px; }

@@ -144,7 +144,7 @@ export function kanbanTaskDetails(id, {
       heading.id = 'kanban-task-confirmations-heading';
       section.setAttribute('aria-labelledby', heading.id);
       const confirmations = confirmationBoard({ t, items: task.confirmations,
-        update: updateConfirmation, openAgent: openRequester });
+        update: updateConfirmation, openAgent: openRequester, canSkip: () => task.confirmationSkip === true });
       section.append(heading, confirmations.panel);
       main.append(section);
     }

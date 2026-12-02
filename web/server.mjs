@@ -576,7 +576,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const taskConfirmation = path.match(/^\/api\/kanban\/([0-9]+)\/confirmations$/);
     if (taskConfirmation && method === 'POST') {
       const input = await body(req);
-      if (Object.keys(input).some((key) => !['id', 'message', 'retry'].includes(key))) {
+      if (Object.keys(input).some((key) => !['id', 'message', 'retry', 'skip'].includes(key))) {
         throw new Failure(400, 'Invalid confirmation request.');
       }
       return json(res, await requestNode(req, session, 'local', 'update-task-confirmation',
