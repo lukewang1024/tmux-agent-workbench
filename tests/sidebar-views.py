@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
     env = dict(os.environ, TERM='xterm-256color', TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket,
                TMUX_AGENT_WORKBENCH_LANGUAGE=language, WORKBENCH_FIXTURE_SECONDS='120',
                PATH=str(repo / 'bin') + os.pathsep + os.environ['PATH'])
-    for key in ('TMUX', 'TMUX_PANE', 'WORKBENCH_SOURCE_PANE', 'WORKBENCH_POPUP'):
+    for key in ('TMUX', 'TMUX_PANE', 'WORKBENCH_SOURCE_PANE', 'WORKBENCH_POPUP', 'NO_COLOR'):
         env.pop(key, None)
     for key in ('XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'XDG_DATA_HOME'):
         env[key] = root + '/' + key
@@ -346,6 +346,72 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
                     if popup.poll() is None:
                         popup.kill()
             print('PASS Tasks: dropdown, empty states, filters, pins, details, Kanban and popup handoff', flush=True)
+
+        if language == 'en' and sidebar_columns in ('26', '54'):
+            drain(.7)
+            for card, state in enumerate(('blocked', 'todo', 'backlog'), 7):
+                cards[card] = dict(id=card, revision=1, title=f'Card {card}',
+                                   description=f'Description for card {card}', state=state, history=[])
+            (kanban / 'tasks.json').write_text(json.dumps(dict(tasks=cards, retrospectives=[])))
+
+            def web(*args):
+                return json.loads(subprocess.check_output([core, *args], env=env, text=True))
+
+            def task_order():
+                return [int(row.split('Card ', 1)[1].split()[0]) for row in task_rows()]
+
+            def styled_header():
+                return tmux('capture-pane', '-p', '-e', '-t', sidebar).splitlines()[0]
+
+            def click_sort_option(label):
+                row, line = next((i, text) for i, text in enumerate(screen(), 1) if label in text)
+                click(column_of(line, label), row)
+
+            web('web-task-pin', '8', 'true')
+            web('web-task-pin', '9', 'true')
+            descending = [9, 8, 7, 6, 5, 4, 3, 2, 1]
+            ascending = [8, 9, 1, 2, 3, 4, 5, 6, 7]
+            priority = [8, 9, 7, 4, 5, 6, 3, 2, 1]
+            wait(lambda: task_order() == descending, 'default is number descending with pins first')
+            assert web('web-tasks')['sort'] == 'number-desc'
+
+            tmux('select-pane', '-t', sidebar)
+            os.write(master, b'\x1b[<35;1;2M')
+            drain(.2)
+            header = screen()[0]
+            sort_column = column_of(header, '↓')
+            before_hover = styled_header()
+            os.write(master, f'\x1b[<35;{sort_column};1M'.encode())
+            wait(lambda: screen()[0] == header and styled_header() != before_hover,
+                 'mouse hover highlights the top sort control')
+            click(sort_column, 1)
+            wait(lambda: any('Number descending ✓' in row for row in screen()),
+                 'mouse opens the sort menu with the current option marked')
+            click_sort_option('Number ascending')
+            wait(lambda: task_order() == ascending and '↑' in screen()[0],
+                 'mouse chooses number ascending and closes the menu')
+            assert web('web-tasks')['sort'] == 'number-asc'
+
+            tmux('send-keys', '-t', sidebar, 'o', 'End', 'Enter')
+            wait(lambda: task_order() == priority and '' in screen()[0],
+                 'keyboard chooses status priority with descending ID ties')
+            assert web('web-tasks')['sort'] == 'priority'
+
+            click(column_of(screen()[0], ''), 1)
+            wait(lambda: any('Status priority ✓' in row for row in screen()), 'sort menu follows local selection')
+            click_sort_option('Number descending')
+            wait(lambda: task_order() == descending and '↓' in screen()[0],
+                 'mouse restores number descending')
+            assert web('web-tasks')['sort'] == 'number-desc'
+
+            tmux('send-keys', '-t', sidebar, '4')
+            wait(lambda: task_order() == [9, 8, 6, 5, 3, 2, 1], 'Blocked filter is active')
+            assert web('web-task-sort', 'priority') == {'sort': 'priority'}
+            wait(lambda: task_order() == [8, 9, 5, 6, 3, 2, 1] and '' in screen()[0],
+                 'CLI sort refreshes the visible Sidebar with the existing filter')
+            tmux('send-keys', '-t', sidebar, '4')
+            wait(lambda: task_order() == priority, 'restored filter preserves the shared priority sort')
+            print(f'PASS {sidebar_columns}-column Tasks ordering, sort menu, pins and Web CLI sync', flush=True)
     finally:
         os.close(master)
         os.close(slave)
