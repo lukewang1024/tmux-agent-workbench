@@ -114,6 +114,17 @@ test('Codex composer recognizes a clipped dim placeholder without treating nativ
   assert.equal(read('\x1b[1;7m› 1. Yes, proceed (y)'), null);
 });
 
+test('themed Codex prompts recognize the empty composer without accepting approval or reset styles', () => {
+  const read = (text) => codexComposer({ text, cursor: 0, x: 2, cols: 253 });
+  for (const color of ['\x1b[38;2;243;178;83m', '\x1b[38;5;214m', '\x1b[93m']) {
+    const themed = codexPlaceholder.replace('›', color + '›');
+    assert.equal(read(themed), '');
+    assert.equal(read(themed.replace('\x1b[2m', '')), 'Ask Codex to do anything');
+    assert.equal(read(themed.replace(color, color + '\x1b[22m')), null);
+    assert.equal(read(themed.replace('›', '\x1b[7m›')), null);
+  }
+});
+
 test('current Codex settings follow authenticated thread events without projecting file paths or instructions', async (t) => {
   const directory = await scratch(t);
   const id = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
@@ -1125,7 +1136,8 @@ test('a working Codex thread accepts a follow-up in the same Pane', async (t) =>
   const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
   let state = 'working';
   const node = new LocalNode({ socket });
-  node.codexScreen = async () => ({ text: codexPlaceholder, cursor: 0 });
+  const themed = codexPlaceholder.replace('›', '\x1b[38;2;243;178;83m›');
+  node.codexScreen = async () => ({ text: themed, cursor: 0, x: 2, cols: 253 });
   node.history = new History(await scratch(t));
   node.snapshot = async () => ({
     sessions: [],
