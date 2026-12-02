@@ -215,8 +215,11 @@ const setDetailBackLabel = bindBackButton(byId('back'), back);
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
-  states, names: stateNames,
   onToggle(state) {
+    if (route === 'kanban') {
+      taskList.toggleState(state);
+      return;
+    }
     if (hiddenStates.has(state)) hiddenStates.delete(state);
     else hiddenStates.add(state);
     paintStateFilters();
@@ -278,12 +281,13 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onUpdate() { if (imageContext()) paintComposer(); },
   onError: toast,
 });
-const taskList = mountTaskList(byId('task-rows'), byId('task-filter-slot'), {
+const taskList = mountTaskList(byId('task-rows'), {
   t,
   read: () => api('/api/tasks'),
   writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
   openTask: (task) => selectTask(String(task.id), task.title),
   onError: toast,
+  onFilterChange: paintStateFilters,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
   canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanTaskSheet.isOpen
@@ -385,7 +389,6 @@ function setDisconnected(value) {
     notifications.hide();
     workspaceSearch.close();
     stateFilters.close();
-    taskList.closeFilters();
     linkPanel.closeTabPicker();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
     if (mainSheet.isOpen && !overlay.open) mainSheet.close();
@@ -487,7 +490,6 @@ function closeTransientPanels() {
   closeSheet();
   notifications.hide();
   stateFilters.close();
-  taskList.closeFilters();
   linkPanel.closeTabPicker();
   toolDetails.close();
 }
@@ -679,7 +681,6 @@ function paint(workspaceOptions) {
   if (route !== 'kanban' && taskDetails) {
     taskDetails = null;
     byId('task-view-body').replaceChildren();
-    taskList.closeFilters();
   }
   if (isWorkspace()) paintWorkspace(workspaceOptions);
   else {
@@ -712,8 +713,9 @@ function paintHeader() {
   byId('scope').textContent = machine?.name || t('allShort');
   byId('machine').dataset.tooltip = scopeName;
   byId('machine').setAttribute('aria-label', t('switchMachine') + ' · ' + scopeName);
-  stateFilters.setVisible(route === 'agents' && !hidden);
+  byId('kanban-trigger').hidden = route !== 'kanban';
   paintStateFilters();
+  stateFilters.setVisible((route === 'agents' || route === 'kanban') && !hidden);
 }
 
 function scopedMachines() {
@@ -901,12 +903,16 @@ function paintWorkspace({ revealDirection = false } = {}) {
 }
 
 function paintStateFilters() {
+  if (route === 'kanban') {
+    stateFilters.render(t('taskStatus'), taskList.filterEntries());
+    return;
+  }
   if (route !== 'agents') return;
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
-  stateFilters.render(states.map((state) => {
+  stateFilters.render(t('agentStates'), states.map((state) => {
     const count = nodes.reduce((sum, machine) => sum + (machine.sidebar?.stats?.find((item) => item.state === state)?.count
       ?? machine.agents?.filter((agent) => agent.state === state).length ?? 0), 0);
-    return { state, count, color: stateToken(state, nodes[0]), enabled: !hiddenStates.has(state) };
+    return { state, name: stateNames[state], count, color: stateToken(state, nodes[0]), enabled: !hiddenStates.has(state) };
   }));
 }
 
@@ -3392,7 +3398,6 @@ function setPicker(trigger, label, options, value, update, { selectFirst = true 
 
 function switchModule() {
   stateFilters.close();
-  taskList.closeFilters();
   const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
     const row = choice(label, '', () => { closeSheet(); navigate(name); });
     row.classList.add('navigation-option');
@@ -3408,7 +3413,7 @@ function switchModule() {
 }
 
 function switchMachine() {
-  taskList.closeFilters();
+  stateFilters.close();
   const all = { id: 'all', name: t('allMachines') };
   const rows = [all, ...machines].map((item) => {
     const row = choice(item.name, nodeStates[item.state] || t('machineCount', { count: machines.length }), () => {
@@ -3759,6 +3764,7 @@ function signedOut() {
   notifications.resetAccount();
   pushSettings.reset();
   taskList.reset();
+  stateFilters.reset();
   taskDetails = null;
   taskSelection = undefined;
   window.getSelection()?.removeAllRanges();
@@ -3777,7 +3783,6 @@ function signedOut() {
   direction.querySelector('span').textContent = '';
   delete chatSpeed.dataset.speed;
   paintMessageSelection();
-  stateFilters.render(states.map((state) => ({ state, count: 0, color: stateToken(state), enabled: true })));
   for (const id of ['outgoing-messages', 'messages', 'groups', 'usage-windows', 'key-list', 'usage-note',
     'detail-name', 'detail-context', 'detail-empty', 'terminal-pane', 'agent-terminal-target',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
@@ -3872,7 +3877,7 @@ function restoreBoardLocation(url) {
 
 function showKanbanBoard(trigger = byId('kanban-trigger')) {
   if (route !== 'kanban' || kanbanBoardSheet.isOpen) return;
-  taskList.closeFilters();
+  stateFilters.close();
   openKanbanBoard = kanbanBoard({
     t,
     paged: () => mobile.matches,

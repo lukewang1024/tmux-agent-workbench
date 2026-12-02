@@ -246,9 +246,8 @@ button:disabled { opacity: .51; cursor: default; }
   display: grid; min-width: 0; min-height: 0;
   grid-template-columns: clamp(304px, 25vw, 480px) minmax(0, 1fr);
 }
-#tasks-list { background: var(--sidebar); border-inline-end: 1px solid var(--line); }
-.task-list-tools { flex: none; min-height: 42px; padding-inline: 8px; justify-content: space-between; }
-.kanban-trigger { flex: none; min-inline-size: var(--toolbar-control-size); margin-inline-start: auto; padding: 0; color: var(--accent); }
+#tasks-list { container-type: inline-size; background: var(--sidebar); border-inline-end: 1px solid var(--line); }
+.kanban-trigger { flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; color: var(--accent); }
 .task-pinned { margin-block: 3px 6px; padding-block-start: 2px; border-radius: 7px; background: var(--quiet); }
 .task-row { position: relative; display: flex; align-items: center; gap: 4px; min-height: 46px; border-radius: 7px; padding-inline-end: 4px; }
 .task-row-open { display: flex; flex: 1; min-width: 0; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 7px; text-decoration: none; color: var(--ink); }

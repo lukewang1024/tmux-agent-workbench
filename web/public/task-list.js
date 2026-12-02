@@ -1,8 +1,7 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
-import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, onError }) {
+export function mountTaskList(root, { t, read, writePin, openTask, onError, onFilterChange }) {
   const excluded = new Set();
   const pending = new Set();
   let rows;
@@ -10,15 +9,6 @@ export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, o
   let editable;
   let request;
   let generation = 0;
-  const stateFilter = mountStateFilters(filterSlot, {
-    states: taskStates,
-    names: Object.fromEntries(taskStates.map((state) => [state, taskStateLabel(t, state)])),
-    onToggle(state) {
-      if (!excluded.delete(state)) excluded.add(state);
-      render();
-    },
-  });
-
   function taskRow(task) {
     const row = make('div', 'task-row');
     row.dataset.task = task.id;
@@ -68,12 +58,17 @@ export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, o
     return row;
   }
 
-  function render() {
+  function filterEntries() {
     const counts = new Map(taskStates.map((state) => [state, 0]));
     for (const task of rows || []) counts.set(task.state, (counts.get(task.state) || 0) + 1);
-    stateFilter.render(taskStates.map((state) => ({
-      state, count: counts.get(state), color: 'var(--task-' + state + ')', enabled: !excluded.has(state),
-    })));
+    return taskStates.map((state) => ({
+      state, name: taskStateLabel(t, state), count: counts.get(state),
+      color: 'var(--task-' + state + ')', enabled: !excluded.has(state),
+    }));
+  }
+
+  function render() {
+    onFilterChange();
     if (!rows) return;
     const focused = document.activeElement;
     const focusedRow = focused?.closest('.task-row');
@@ -114,10 +109,13 @@ export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, o
   }
 
   return {
-    closeFilters: stateFilter.close,
+    filterEntries,
     refresh,
+    toggleState(state) {
+      if (!excluded.delete(state)) excluded.add(state);
+      render();
+    },
     show(id, canEdit) {
-      stateFilter.setVisible(true);
       if (selected === id && editable === canEdit) return;
       selected = id;
       editable = canEdit;
@@ -130,7 +128,6 @@ export function mountTaskList(root, filterSlot, { t, read, writePin, openTask, o
       pending.clear();
       excluded.clear();
       root.replaceChildren();
-      stateFilter.close();
     },
   };
 }

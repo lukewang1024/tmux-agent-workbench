@@ -84,6 +84,10 @@
           </button>
           <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
         </div>
+        <button class="row-action kanban-trigger" id="kanban-trigger" type="button" hidden
+          aria-controls="kanban-board-dialog" aria-haspopup="dialog" aria-expanded="false" aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
+        </button>
         <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
@@ -289,20 +293,6 @@
       <section id="tasks-workspace" data-mobile-view="list" hidden>
         <section class="screen" id="tasks-list" aria-labelledby="tasks-heading">
           <h1 class="sr-only" id="tasks-heading" tabindex="-1">{{tasks}}</h1>
-          <div class="task-list-tools workspace-actions">
-            <div class="state-filter-slot" id="task-filter-slot" data-compact hidden>
-              <div class="state-filters" role="group" aria-label="{{taskStatus}}"></div>
-              <button class="row-action state-filter-trigger" id="task-filter-trigger" type="button" popovertarget="task-filter-popover"
-                aria-controls="task-filter-popover" aria-expanded="false" aria-label="{{taskStatus}}" data-tooltip="{{taskStatus}}">
-                <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
-              </button>
-              <div class="state-filter-popover" id="task-filter-popover" popover="auto" role="group" aria-label="{{taskStatus}}"></div>
-            </div>
-            <button class="row-action kanban-trigger" id="kanban-trigger" type="button" aria-haspopup="dialog" aria-expanded="false"
-              aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
-              <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
-            </button>
-          </div>
           <div id="task-rows" class="list-content scrollable"></div>
         </section>
         <section class="screen" id="task-view" aria-labelledby="task-view-title">
