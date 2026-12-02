@@ -11,7 +11,7 @@ import { completionSummary } from './completion-summary.mjs';
 import { History, hasThread, sameProcess } from './history.mjs';
 import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
-import { Failure, secret, workbenchState } from './state.mjs';
+import { Failure, nodeName, secret, workbenchState } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
 import { codexCommands, codexComposer, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
@@ -59,6 +59,23 @@ function confirmationAction({ message, retry, skip }) {
   if (retry === true && skip === undefined) return 'retry';
   if (skip === true && retry === undefined) return 'skip';
   return null;
+}
+
+export function taskConfirmationAction(input) {
+  const action = confirmationAction(input);
+  if (!validTaskId(input.task) || !hasThread(input.id) || !action) {
+    throw new Failure(400, 'Invalid confirmation request.');
+  }
+  return action;
+}
+
+function taskConfirmationFailure(reason) {
+  if (reason === 'task not found') return new Failure(404, 'Task not found.');
+  if (reason === 'confirmation was not found for this task') return new Failure(404, 'This confirmation is unavailable.');
+  if (reason === 'this confirmation has already been answered') return new Failure(409, 'This confirmation has already been answered.');
+  if (reason === 'this confirmation has already been skipped') return new Failure(409, 'This confirmation has already been skipped.');
+  if (reason === 'this confirmation has no answer to send') return new Failure(409, 'This confirmation has no answer to send.');
+  return new Failure(502, 'Could not read or update confirmations.');
 }
 
 function newSessionName(value) {
@@ -196,7 +213,10 @@ export class LocalNode {
       }));
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
       throw new Failure(reason ? 400 : 502, reason || 'Could not complete the shared task operation.');
+    } finally {
+      if (input.mode === 'answer-confirmation') this.confirmationRead = null;
     }
   }
 
@@ -789,7 +809,7 @@ export class LocalNode {
     }
   }
 
-  async kanban({ id, state, before }) {
+  async kanban({ id, state, before, node }) {
     if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
         || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
       throw new Failure(400, 'Invalid task board request.');
@@ -797,6 +817,7 @@ export class LocalNode {
     const args = id ? ['web-kanban', '--id', id] : ['web-kanban'];
     if (state) args.push('--state', state);
     if (before) args.push('--before', before);
+    if (node != null) args.push('--node=' + (node === 'local' ? node : nodeName(node)));
     try {
       const result = JSON.parse(await this.coreCommand(args, id ? { optionalTmux: true } : { useTmux: false }));
       if (id && result.confirmations?.length && await this.supportsConfirmationSkip()) result.confirmationSkip = true;
@@ -807,23 +828,15 @@ export class LocalNode {
     }
   }
 
-  async updateTaskConfirmation({ task, id, message, retry, skip }) {
-    const action = confirmationAction({ message, retry, skip });
-    if (!validTaskId(task) || !hasThread(id) || !action) {
-      throw new Failure(400, 'Invalid confirmation request.');
-    }
+  async updateTaskConfirmation(input) {
+    const action = taskConfirmationAction(input);
+    const { task, id, message } = input;
     const args = ['web-confirmations', 'task-' + action, '--task', task, '--id', id];
     if (action === 'resolve') args.push('--message=' + message.trim());
     try {
       return JSON.parse(await this.coreCommand(args));
     } catch (error) {
-      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
-      if (reason === 'task not found') throw new Failure(404, 'Task not found.');
-      if (reason === 'confirmation was not found for this task') throw new Failure(404, 'This confirmation is unavailable.');
-      if (reason === 'this confirmation has already been answered') throw new Failure(409, 'This confirmation has already been answered.');
-      if (reason === 'this confirmation has already been skipped') throw new Failure(409, 'This confirmation has already been skipped.');
-      if (reason === 'this confirmation has no answer to send') throw new Failure(409, 'This confirmation has no answer to send.');
-      throw new Failure(502, 'Could not read or update confirmations.');
+      throw taskConfirmationFailure(error.stderr?.trim().replace(/^tmux-agent-workbench: /, ''));
     } finally {
       this.confirmationRead = null;
     }

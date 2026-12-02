@@ -164,7 +164,7 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
           let result;
           if (packet.method === 'kanban-call') {
             if (!sharedTasks) throw new Failure(400, 'Shared tasks are disabled on this node.');
-            requirePeerTaskCall(packet.args);
+            requirePeerTaskCall(packet.args, config.id);
             result = await local.kanbanCall(packet.args);
           } else {
             result = await local.request(packet.method, packet.args);

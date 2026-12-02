@@ -5,16 +5,19 @@ import { Failure, nodeName, writeJson } from './state.mjs';
 
 export const taskRequestLimit = 16 * 1024;
 const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
-const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations']);
+const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations', 'answer-confirmation']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function isObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function requirePeerTaskCall(input) {
+export function requirePeerTaskCall(input, node) {
   if (!isObject(input) || !peerModes.has(input.mode)) {
     throw new Failure(400, 'Unsupported peer task operation.');
+  }
+  if (input.mode === 'queue' && input.notice?.node !== node) {
+    throw new Failure(403, 'The delivery is addressed to another node.');
   }
 }
 
@@ -188,8 +191,8 @@ export class SharedTasks {
         return { executors: executors.map((entry) => ({ ...entry, node })) };
       }
       if (command.command === 'assign') {
-        const { direction, name } = await this.#call(target, { mode: 'owner', direction: command.direction });
-        call.owner = { direction, name, ...(target && { node: target }) };
+        const { direction, name, session } = await this.#call(target, { mode: 'owner', direction: command.direction });
+        call.owner = { direction, name, ...(session && { session }), ...(target && { node: target }) };
       }
       if (command.command === 'delegate') {
         const { thread, title, direction } = await this.#call(target, {
@@ -235,7 +238,7 @@ export class SharedTasks {
           if (this.#stopped) break;
           try {
             const result = await this.#call(targetNode(notice.node), { mode: 'queue', notice });
-            if (result === undefined) continue;
+            if (result?.queued !== true) continue;
             await this.local.kanbanCall({ mode: 'ack', task: notice.task, key: notice.key });
           } catch {
             // Core retains the notice until the target queues it and the gateway acknowledges it.

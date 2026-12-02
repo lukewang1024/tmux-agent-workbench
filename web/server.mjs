@@ -21,6 +21,7 @@ import { readReaderSource } from './reader-source.mjs';
 import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
 import { Failure, hash, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
+import { taskConfirmationAction } from './tmux.mjs';
 import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 
@@ -117,6 +118,11 @@ function security(res) {
 function json(res, result, status = 200) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(result));
+}
+
+function taskNodes(task) {
+  const assignments = [task.owner, task.executor].filter(Boolean);
+  return new Set(assignments.length ? assignments.map(({ node }) => node ?? 'local') : ['local']);
 }
 
 async function body(req, limit = 64 * 1024) {
@@ -315,6 +321,98 @@ export async function startServer({ local, localName, store, listen, origin, cer
       throw new Failure(401, 'Node authentication failed.');
     }
     return record;
+  }
+
+  function kanbanFilter(session, requested) {
+    if (!tasks) {
+      grantNode(session, 'local');
+      return undefined;
+    }
+    if (requested === null && access(session).role === 'owner') return undefined;
+    const id = grantNode(session, requested ?? 'local');
+    if (id !== 'local' && !store.isPaired(id)) throw new Failure(403, 'This passkey does not allow that operation.');
+    return id;
+  }
+
+  async function readKanban(req, session, query, filter) {
+    const entry = auditEvents.get(req);
+    if (entry) entry.node = filter ?? 'local';
+    const result = await local.request('kanban', { ...query, ...(filter && { node: filter }) });
+    kanbanFilter(session, filter ?? null);
+    return result;
+  }
+
+  function canReadTaskNode(grant, id) {
+    return canRead(grant, id) && (id === 'local' || store.isPaired(id));
+  }
+
+  async function readSharedTask(session, id) {
+    const card = await local.request('kanban', { id });
+    const grant = access(session);
+    if (grant.role !== 'owner' && ![...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) {
+      throw new Failure(403, 'This passkey does not allow that operation.');
+    }
+    return card;
+  }
+
+  function remoteTaskNodes(session, card) {
+    const grant = access(session);
+    return [...taskNodes(card)].filter((id) => id !== 'local' && canReadTaskNode(grant, id));
+  }
+
+  async function linkedConfirmations(req, session, nodes, task) {
+    return Promise.allSettled(nodes.map(async (id) => {
+      const result = await requestNode(req, session, id, 'kanban-call', { mode: 'confirmations', task });
+      const items = result?.items;
+      if (!Array.isArray(items)) throw new Failure(502, 'Could not read or update confirmations.');
+      return items.filter((item) => item?.taskId === task && hasThread(item.id))
+        .map((item) => ({ ...item, node: id }));
+    }));
+  }
+
+  async function taskDetail(req, session, id) {
+    if (!tasks) return requestNode(req, session, 'local', 'kanban', { id });
+    const { confirmations, confirmationSkip, ...card } = await readSharedTask(session, id);
+    const replies = await linkedConfirmations(req, session, remoteTaskNodes(session, card), Number(id));
+    const items = replies.flatMap((reply) => reply.status === 'fulfilled' ? reply.value : []);
+    const localAccess = canRead(access(session), 'local');
+    if (items.length) {
+      return { ...card, confirmations: [...(localAccess ? confirmations ?? [] : []), ...items], confirmationSkip: true };
+    }
+    return localAccess ? { ...card, confirmations, confirmationSkip } : card;
+  }
+
+  async function answerTaskConfirmation(req, session, input) {
+    const updateLocal = () => requestNode(req, session, 'local', 'update-task-confirmation', input, true);
+    if (!tasks) return updateLocal();
+    if (access(session).role === 'viewer') throw new Failure(403, 'This passkey does not allow that operation.');
+    const action = taskConfirmationAction(input);
+    const { task, id: confirmation } = input;
+    const matchesId = ({ id }) => id?.toLowerCase() === confirmation.toLowerCase();
+    const card = await readSharedTask(session, task);
+    const localAccess = canRead(access(session), 'local');
+    const remoteNodes = remoteTaskNodes(session, card);
+    if (localAccess && (!remoteNodes.length || card.confirmations?.some(matchesId))) {
+      return updateLocal();
+    }
+    const replies = await linkedConfirmations(req, session, remoteNodes, Number(task));
+    const matches = replies.flatMap((reply) => reply.status === 'fulfilled' ? reply.value : []).filter(matchesId);
+    access(session);
+    if (matches.length > 1) throw new Failure(409, 'This confirmation is linked on multiple assigned nodes.');
+    if (matches.length === 1) {
+      const id = matches[0].node;
+      const current = await readSharedTask(session, task);
+      if (!remoteTaskNodes(session, current).includes(id)) throw new Failure(404, 'This confirmation is unavailable.');
+      const updated = await requestNode(req, session, id, 'kanban-call', {
+        mode: 'answer-confirmation', task: Number(task), id: confirmation,
+        ...(action === 'resolve' && { message: input.message.trim() }),
+        ...(action === 'skip' && { skip: true }),
+      }, true);
+      return { ...updated, node: id };
+    }
+    const unavailable = replies.find((reply) => reply.status === 'rejected');
+    if (unavailable) throw unavailable.reason;
+    throw new Failure(404, 'This confirmation is unavailable.');
   }
 
   async function catalogPins(machine, catalog, savedOrder) {
@@ -604,17 +702,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
         { id: taskPin[1], pinned: input.pinned }, true));
     }
     if (path === '/api/kanban' && method === 'GET') {
-      return json(res, await requestNode(req, session, 'local', 'kanban', {
+      const filter = kanbanFilter(session, request.searchParams.get('node'));
+      return json(res, await readKanban(req, session, {
         state: request.searchParams.get('state'), before: request.searchParams.get('before'),
-      }));
+      }, filter));
     }
     if (path === '/api/kanban/index' && method === 'GET') {
-      const tasks = [];
+      const filter = kanbanFilter(session, request.searchParams.get('node'));
+      const cards = [];
       let before;
       for (;;) {
-        const page = await requestNode(req, session, 'local', 'kanban', { before });
-        for (const { id, title, state } of page.tasks) tasks.push({ id, title, state });
-        if (page.next == null) return json(res, { tasks });
+        const page = await readKanban(req, session, { before }, filter);
+        for (const { id, title, state } of page.tasks) cards.push({ id, title, state });
+        if (page.next == null) return json(res, { tasks: cards });
         if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) {
           throw new Failure(502, 'Could not read the task board.');
         }
@@ -623,7 +723,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {
-      return json(res, await requestNode(req, session, 'local', 'kanban', { id: kanbanTask[1] }));
+      return json(res, await taskDetail(req, session, kanbanTask[1]));
     }
     const taskConfirmation = path.match(/^\/api\/kanban\/([0-9]+)\/confirmations$/);
     if (taskConfirmation && method === 'POST') {
@@ -631,8 +731,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (Object.keys(input).some((key) => !['id', 'message', 'retry', 'skip'].includes(key))) {
         throw new Failure(400, 'Invalid confirmation request.');
       }
-      return json(res, await requestNode(req, session, 'local', 'update-task-confirmation',
-        { task: taskConfirmation[1], ...input }, true));
+      return json(res, await answerTaskConfirmation(req, session, { task: taskConfirmation[1], ...input }));
     }
     if (path === '/api/history' && method === 'GET') {
       const id = request.searchParams.get('node') || 'local';

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { Auth } from '../auth.mjs';
 import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { requirePeerTaskCall, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
@@ -169,6 +170,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
   let connection;
   try {
     for (const mode of ['run', 'confirm', 'pending', 'ack']) assert.throws(() => requirePeerTaskCall({ mode }), /Unsupported/);
+    assert.throws(() => requirePeerTaskCall({ mode: 'queue', notice: { node: 'spoofed' } }, 'other'), /another node/);
     const confirm = { mode: 'confirm', actor, task: 1 };
     assert.equal((await post(confirm, { origin: '' })).status, 403);
     assert.equal((await post(confirm, { 'x-workbench-protocol': 'wrong' })).status, 401);
@@ -221,4 +223,127 @@ test('gateway and connector bind paired identity, discover targets and deliver o
   }
   await assert.rejects(stat(connectorPath), { code: 'ENOENT' });
   assert.equal(JSON.parse(await readFile(connectorMarker)), 'connector');
+});
+
+test('Web task APIs scope queues by node and route linked confirmations to their assigned node', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'peer'));
+  store.enroll(store.issue('node', 'unassigned'));
+  const origin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'owner' },
+    { id: 'local', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'peer', grant: { role: 'operator', nodes: ['peer'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['peer'] } },
+    { id: 'unassigned', grant: { role: 'operator', nodes: ['unassigned'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const localItem = { id: '01944000-1111-7777-aaaa-555555555555', taskId: 10, title: 'Local confirmation' };
+  const remoteItem = { id: '01944000-1111-7777-aaaa-444444444444', taskId: 10, title: 'Peer confirmation' };
+  const unrelated = { id: '01944000-1111-7777-aaaa-333333333333', taskId: 11, title: 'Unrelated confirmation' };
+  const task = { id: 10, title: 'Mixed task', state: 'blocked', owner: { direction: 'first' },
+    executor: { node: 'peer', thread: 'executor' }, confirmations: [localItem] };
+  const remoteTask = { id: 9, title: 'Peer task', state: 'todo', owner: { node: 'peer', direction: 'second' } };
+  const local = new LocalNode({ socket: '/fixture/tmux.sock' });
+  const localArgs = [];
+  local.coreCommand = async (args) => {
+    switch (args[0]) {
+      case 'web-kanban-bridge-info': return JSON.stringify({ socket: join(path, 'gw.sock'), marker: join(path, 'gw.json') });
+      case 'web-kanban-call': return JSON.stringify({ deliveries: [] });
+      case 'web-kanban':
+        localArgs.push(args);
+        if (args.includes('--id')) return JSON.stringify(args[2] === '10' ? task : remoteTask);
+        return JSON.stringify(args.includes('--before')
+          ? { tasks: [remoteTask], next: null } : { tasks: [task], next: 10 });
+      case 'web-confirmations':
+        if (args[1] === 'skip' && args[2] === '--help') return 'Usage: tmux-agent-workbench web-confirmations skip --thread <THREAD>';
+        localArgs.push(args);
+        if (args[5] === localItem.id) return JSON.stringify({ ...localItem, updated: 'local' });
+        throw Object.assign(new Error(), { stderr: 'confirmation was not found for this task\n' });
+      default: throw new Error('Unexpected Core call ' + args[0]);
+    }
+  };
+  const peerArgs = [];
+  const peer = new LocalNode({ socket: '/fixture/other-tmux.sock' });
+  peer.coreCommand = async (args, options) => {
+    if (args[0] === 'web-kanban-bridge-info') return JSON.stringify({ socket: join(path, 'peer.sock'), marker: join(path, 'peer.json') });
+    assert.deepEqual(args, ['web-kanban-call']);
+    const input = JSON.parse(options.input);
+    if (input.mode === 'confirmations') {
+      assert.deepEqual(input, { mode: 'confirmations', task: 10 });
+      return JSON.stringify({ items: [{ ...remoteItem, node: 'spoofed' }, unrelated] });
+    }
+    assert.equal(input.mode, 'answer-confirmation');
+    assert.equal(input.task, 10);
+    assert.equal(input.id.toLowerCase(), remoteItem.id);
+    peerArgs.push(input);
+    if (input.message === 'Stale answer') {
+      throw Object.assign(new Error(), { stderr: 'this confirmation has already been answered\n' });
+    }
+    return JSON.stringify({ ...remoteItem, updated: input.message ? 'resolve' : input.skip ? 'skip' : 'retry' });
+  };
+  const server = await startServer({ local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin });
+  config.gateway = 'http://127.0.0.1:' + server.address.port;
+  const get = (path, principal = 'owner') => fetch(config.gateway + '/api/kanban' + path, {
+    headers: { Cookie: cookies.get(principal) },
+  });
+  const post = (id, fields, principal = 'owner') => fetch(config.gateway + '/api/kanban/' + id + '/confirmations', {
+    method: 'POST', headers: { Cookie: cookies.get(principal), Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(fields),
+  });
+  const controller = new AbortController();
+  const connection = runConnector(config, peer, controller.signal, { sharedTasks: true });
+  try {
+    await eventually(async () => {
+      const data = await (await get('/10')).json();
+      return data.confirmations?.length === 2;
+    });
+    assert.equal((await get('?node=peer', 'local')).status, 403);
+    assert.equal((await get('?node=unknown')).status, 403);
+    assert.equal((await get('/index?node=peer', 'unassigned')).status, 403);
+    assert.equal((await get('', 'peer')).status, 403);
+    assert.equal((await get('?node=peer&state=blocked&before=20', 'peer')).status, 200);
+    assert.deepEqual(localArgs.at(-1), ['web-kanban', '--state', 'blocked', '--before', '20', '--node=peer']);
+    assert.equal((await get('', 'local')).status, 200);
+    assert.deepEqual(localArgs.at(-1), ['web-kanban', '--node=local']);
+    assert.equal((await get('')).status, 200);
+    assert.deepEqual(localArgs.at(-1), ['web-kanban']);
+    assert.deepEqual(await (await get('/index?node=peer', 'viewer')).json(), {
+      tasks: [task, remoteTask].map(({ id, title, state }) => ({ id, title, state })),
+    });
+    assert.deepEqual(localArgs.slice(-2), [
+      ['web-kanban', '--node=peer'], ['web-kanban', '--before', '10', '--node=peer'],
+    ]);
+    const tagged = { ...remoteItem, node: 'peer' };
+    assert.deepEqual((await (await get('/10')).json()).confirmations, [localItem, tagged]);
+    assert.deepEqual((await (await get('/10', 'local')).json()).confirmations, [localItem]);
+    assert.deepEqual((await (await get('/10', 'peer')).json()).confirmations, [tagged]);
+    assert.equal((await get('/10', 'unassigned')).status, 403);
+    assert.equal((await get('/9', 'local')).status, 403);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'viewer')).status, 403);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'local')).status, 404);
+    assert.equal((await post(10, { id: unrelated.id, skip: true }, 'peer')).status, 404);
+    assert.equal((await post(10, { id: remoteItem.id, node: 'peer', skip: true })).status, 400);
+    assert.deepEqual(peerArgs, []);
+    assert.deepEqual(await (await post(10, { id: localItem.id, message: 'Local answer' })).json(),
+      { ...localItem, updated: 'local' });
+    assert.deepEqual(await (await post(10, { id: remoteItem.id.toUpperCase(), message: 'Peer answer' }, 'peer')).json(),
+      { ...tagged, updated: 'resolve' });
+    assert.deepEqual(await (await post(10, { id: remoteItem.id, retry: true }, 'peer')).json(),
+      { ...tagged, updated: 'retry' });
+    assert.deepEqual(await (await post(10, { id: remoteItem.id, skip: true })).json(),
+      { ...tagged, updated: 'skip' });
+    assert.equal((await post(10, { id: remoteItem.id, message: 'Stale answer' }, 'peer')).status, 409);
+    assert.equal(peerArgs[0].message, 'Peer answer');
+    controller.abort();
+    await connection;
+    assert.deepEqual((await (await get('/10')).json()).confirmations, [localItem]);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true })).status, 503);
+    assert.equal((await get('?node=peer', 'peer')).status, 200);
+  } finally {
+    controller.abort();
+    try { await connection; } finally { await server.close(); }
+  }
 });
