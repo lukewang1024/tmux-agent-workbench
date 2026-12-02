@@ -412,6 +412,49 @@ pub fn read_operator(
     run_as(paths, command, Actor::observer(), server.as_ref())
 }
 
+#[derive(Serialize)]
+pub struct TaskSummary {
+    pub(crate) id: u64,
+    pub(crate) title: String,
+    pub(crate) state: Status,
+    pub(crate) pinned: bool,
+}
+
+fn pins_path(paths: &Paths) -> PathBuf {
+    paths.state_dir.join("kanban").join("pins.json")
+}
+
+pub fn task_summaries(paths: &Paths) -> Result<Vec<TaskSummary>, String> {
+    let board = state_file::read::<State>(&board_path(paths))?;
+    let pins = state_file::read::<BTreeSet<u64>>(&pins_path(paths))?;
+    Ok(board
+        .tasks
+        .into_values()
+        .rev()
+        .map(|task| TaskSummary {
+            id: task.id,
+            title: task.title,
+            state: task.state,
+            pinned: pins.contains(&task.id),
+        })
+        .collect())
+}
+
+pub fn set_task_pin(paths: &Paths, id: u64, pinned: bool) -> Result<(), String> {
+    let board = state_file::read::<State>(&board_path(paths))?;
+    if !board.tasks.contains_key(&id) {
+        return Err("task not found".into());
+    }
+    state_file::update(&pins_path(paths), |pins: &mut BTreeSet<u64>| {
+        if pinned {
+            pins.insert(id);
+        } else {
+            pins.remove(&id);
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn require_confirmation_task(paths: &Paths, id: u64) -> Result<(), String> {
     state_file::read::<State>(&board_path(paths))?
         .tasks

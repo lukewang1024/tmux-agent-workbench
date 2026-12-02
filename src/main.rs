@@ -212,6 +212,14 @@ enum Command {
         #[arg(long)]
         before: Option<u64>,
     },
+    #[command(hide = true)]
+    WebTasks,
+    #[command(hide = true)]
+    WebTaskPin {
+        id: u64,
+        #[arg(action = clap::ArgAction::Set)]
+        pinned: bool,
+    },
     /// Manage one direction expert and its subagents in a tmux session.
     Direction {
         #[command(subcommand)]
@@ -1854,6 +1862,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             | Command::CloseTarget { observe: true, .. }
             | Command::KanbanPopup
             | Command::WebKanban { .. }
+            | Command::WebTasks
     ) {
         Paths::discover_read_only()?
     } else {
@@ -2164,6 +2173,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 tmux_agent_workbench::kanban::read_operator(&paths, id, state, before)?
             );
+        }
+        Command::WebTasks => {
+            let tasks = tmux_agent_workbench::kanban::task_summaries(&paths)?;
+            println!("{}", serde_json::json!({ "tasks": tasks }));
+        }
+        Command::WebTaskPin { id, pinned } => {
+            tmux_agent_workbench::kanban::set_task_pin(&paths, id, pinned)?;
+            println!("{}", serde_json::json!({ "pinned": pinned }));
         }
         Command::Direction { command } => {
             use tmux_agent_workbench::direction;
