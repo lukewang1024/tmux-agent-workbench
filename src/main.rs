@@ -215,6 +215,11 @@ enum Command {
     #[command(hide = true)]
     WebTasks,
     #[command(hide = true)]
+    WebTaskSort {
+        #[arg(value_enum)]
+        sort: tmux_agent_workbench::kanban::TaskSort,
+    },
+    #[command(hide = true)]
     WebTaskPin {
         id: u64,
         #[arg(action = clap::ArgAction::Set)]
@@ -2175,8 +2180,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::WebTasks => {
-            let tasks = tmux_agent_workbench::kanban::task_summaries(&paths)?;
-            println!("{}", serde_json::json!({ "tasks": tasks }));
+            let (sort, tasks) = tmux_agent_workbench::kanban::task_summaries(&paths)?;
+            println!("{}", serde_json::json!({ "tasks": tasks, "sort": sort }));
+        }
+        Command::WebTaskSort { sort } => {
+            tmux_agent_workbench::kanban::set_task_sort(&paths, sort)?;
+            println!("{}", serde_json::json!({ "sort": sort }));
         }
         Command::WebTaskPin { id, pinned } => {
             tmux_agent_workbench::kanban::set_task_pin(&paths, id, pinned)?;

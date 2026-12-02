@@ -413,6 +413,28 @@ pub fn read_operator(
     run_as(paths, command, Actor::observer(), server.as_ref())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskSort {
+    NumberAsc,
+    #[default]
+    NumberDesc,
+    Priority,
+}
+
+impl Status {
+    fn task_priority(self) -> u8 {
+        match self {
+            Self::Blocked => 0,
+            Self::Review => 1,
+            Self::Done => 2,
+            Self::InProgress => 3,
+            Self::Todo => 4,
+            Self::Backlog => 5,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TaskSummary {
     pub(crate) id: u64,
@@ -425,20 +447,40 @@ fn pins_path(paths: &Paths) -> PathBuf {
     paths.state_dir.join("kanban").join("pins.json")
 }
 
-pub fn task_summaries(paths: &Paths) -> Result<Vec<TaskSummary>, String> {
+fn task_sort_path(paths: &Paths) -> PathBuf {
+    paths.state_dir.join("kanban").join("sort.json")
+}
+
+pub fn set_task_sort(paths: &Paths, sort: TaskSort) -> Result<(), String> {
+    state_file::update(&task_sort_path(paths), |saved: &mut TaskSort| {
+        *saved = sort;
+        Ok(())
+    })
+}
+
+pub fn task_summaries(paths: &Paths) -> Result<(TaskSort, Vec<TaskSummary>), String> {
     let board = state_file::read::<State>(&board_path(paths))?;
     let pins = state_file::read::<BTreeSet<u64>>(&pins_path(paths))?;
-    Ok(board
+    let sort = state_file::read::<TaskSort>(&task_sort_path(paths))?;
+    let mut tasks: Vec<_> = board
         .tasks
         .into_values()
-        .rev()
         .map(|task| TaskSummary {
             id: task.id,
             title: task.title,
             state: task.state,
             pinned: pins.contains(&task.id),
         })
-        .collect())
+        .collect();
+    use std::cmp::Reverse;
+    match sort {
+        TaskSort::NumberAsc => tasks.sort_by_key(|task| (!task.pinned, task.id)),
+        TaskSort::NumberDesc => tasks.sort_by_key(|task| (!task.pinned, Reverse(task.id))),
+        TaskSort::Priority => {
+            tasks.sort_by_key(|task| (!task.pinned, task.state.task_priority(), Reverse(task.id)))
+        }
+    }
+    Ok((sort, tasks))
 }
 
 pub fn set_task_pin(paths: &Paths, id: u64, pinned: bool) -> Result<(), String> {
