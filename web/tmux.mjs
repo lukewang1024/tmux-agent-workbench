@@ -170,15 +170,34 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args, { useTmux = true, optionalTmux = false } = {}) {
+  async coreCommand(args, { useTmux = true, optionalTmux = false, input } = {}) {
     const socket = useTmux && await this.socketPath().catch((error) => {
       if (!optionalTmux) throw error;
     });
-    const { stdout } = await run(this.core, args, {
+    const command = run(this.core, args, {
       env: socket ? { ...this.env, TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket } : this.env,
       timeout: 8000, maxBuffer: 4 * 1024 * 1024,
     });
+    const stdin = command.child.stdin;
+    stdin.on('error', () => {});
+    stdin.end(input);
+    const { stdout } = await command;
     return stdout;
+  }
+
+  async kanbanBridgeInfo() {
+    return JSON.parse(await this.coreCommand(['web-kanban-bridge-info'], { optionalTmux: true }));
+  }
+
+  async kanbanCall(input) {
+    try {
+      return JSON.parse(await this.coreCommand(['web-kanban-call'], {
+        optionalTmux: true, input: JSON.stringify(input) + '\n',
+      }));
+    } catch (error) {
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      throw new Failure(reason ? 400 : 502, reason || 'Could not complete the shared task operation.');
+    }
   }
 
   snapshot(fresh = false, hidden = []) {

@@ -16,6 +16,7 @@ const reads = new Set(['history-image', 'history-tool-result', 'passkeys']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';
+  if (path === '/node/tasks' && method === 'POST') return 'node.tasks';
   if (method === 'POST' && /^\/api\/auth\/(?:register\/(?:options|finish)|login\/(?:options|finish)|browser\/start)$/.test(path)) {
     return path.slice(5).replaceAll('/', '.');
   }

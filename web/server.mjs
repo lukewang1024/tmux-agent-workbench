@@ -18,7 +18,8 @@ import { githubMarkdownURL } from './public/link-policy.js';
 import { placePin } from './public/pin-order.js';
 import { workspacePathPattern } from './public/workspace-route.js';
 import { readReaderSource } from './reader-source.mjs';
-import { Failure, hash, nodeName, parseOrigin } from './state.mjs';
+import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
+import { Failure, hash, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
@@ -196,7 +197,8 @@ function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
   return requestOrigin.length === 1 && requestOrigin[0] === origin.protocol + '//' + authority;
 }
 
-export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme, pushRequest, loopbackAuth = true, trustedProxy = false }) {
+export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme,
+  pushRequest, loopbackAuth = true, trustedProxy = false, sharedTasks = false }) {
   const url = parseOrigin(origin);
   const isLoopbackOrigin = loopbackHosts.includes(url.hostname);
   if (trustedProxy && (isLoopbackOrigin || url.protocol !== 'https:')) {
@@ -268,6 +270,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
+  const tasks = sharedTasks ? new SharedTasks(local, node, () => remote.keys()) : null;
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -301,6 +304,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
       throw new Failure(503, 'The node is offline or has not been paired.');
     }
     return peer;
+  }
+
+  function authenticateNode(req) {
+    const { 'x-workbench-node': ids, authorization, 'x-workbench-protocol': versions } = req.headersDistinct;
+    const id = ids?.length === 1 && ids[0];
+    const token = authorization?.length === 1 && authorization[0].match(/^Bearer (.+)$/)?.[1];
+    const record = store.isPaired(id) && store.enrolled(id);
+    if (!record || !sameSecret(record.digest, token) || versions?.length !== 1 || versions[0] !== nodeProtocol) {
+      throw new Failure(401, 'Node authentication failed.');
+    }
+    return record;
   }
 
   async function catalogPins(machine, catalog, savedOrder) {
@@ -406,6 +420,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (req.headers.origin) throw new Failure(403, 'Node pairing requires the connector.');
       limitAuth(client);
       return json(res, store.enroll((await body(req)).invite), 201);
+    }
+    if (path === '/node/tasks') {
+      if (!tasks || method !== 'POST') throw new Failure(404, 'Page not found.');
+      if (req.headersDistinct.origin) throw new Failure(403, 'Shared task requests require the connector.');
+      limits.consume('node.tasks.client', client, 120);
+      const record = authenticateNode(req);
+      limits.consume('node.tasks.node', record.id, 120);
+      limits.consume('node.tasks.total', '*', 600);
+      const input = await body(req, taskRequestLimit);
+      if (authenticateNode(req).digest !== record.digest) throw new Failure(401, 'Node authentication failed.');
+      entry.actor = 'connector';
+      entry.node = record.id;
+      return json(res, { result: await tasks.run(input, record.id) });
     }
     const passkeyOnly = path === '/api/logout' || path === '/api/passkeys'
       || path.startsWith('/api/passkeys/') || path.startsWith('/api/auth/');
@@ -843,14 +870,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     try {
       log.client = clientAddress(req, url, trustedProxy);
       limits.consume('upgrade.client', log.client, 90);
-      if (relay && !req.headers.origin) {
-        const id = nodeName(req.headers['x-workbench-node']);
+      if (relay && !req.headersDistinct.origin) {
+        const record = authenticateNode(req);
+        const id = record.id;
         log.node = id;
-        const record = store.enrolled(id);
-        const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
-        if (!record || !sameSecret(record.digest, token) || req.headers['x-workbench-protocol'] !== nodeProtocol) {
-          throw new Failure(401, 'Node authentication failed.');
-        }
         log.actor = 'connector';
         peers.handleUpgrade(req, socket, head, (ws) => {
           const current = () => store.enrolled(id)?.digest === record.digest;
@@ -863,6 +886,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
           remote.set(id, peer);
           peer.heartbeat = true;
           ws.on('pong', () => { peer.heartbeat = true; });
+          tasks?.schedule();
           audit.record({ ...log, status: 101 });
         });
         return;
@@ -901,6 +925,22 @@ export async function startServer({ local, localName, store, listen, origin, cer
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
+  let bridge;
+  if (tasks) {
+    try {
+      bridge = await startTaskBridge(local, 'gateway', (input) => tasks.run(input));
+      tasks.start();
+    } catch (error) {
+      tasks.stop();
+      clearInterval(tick);
+      for (const peer of remote.values()) peer.socket.terminate();
+      peers.close();
+      browser.close();
+      local.close();
+      await new Promise((resolve) => server.close(resolve));
+      throw error;
+    }
+  }
   push.start(completionCatalogs, () => {
     const recipients = new Map();
     if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
@@ -916,6 +956,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
   return {
     address: server.address(),
     async close() {
+      tasks?.stop();
+      if (bridge) await bridge.close();
       push.close();
       clearInterval(tick);
       for (const client of browserSockets) client.socket.terminate();

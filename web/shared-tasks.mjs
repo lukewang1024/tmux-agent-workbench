@@ -1,0 +1,252 @@
+import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
+import { dirname, isAbsolute } from 'node:path';
+import { Failure, nodeName, writeJson } from './state.mjs';
+
+export const taskRequestLimit = 16 * 1024;
+const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
+const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations']);
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+
+function isObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function requirePeerTaskCall(input) {
+  if (!isObject(input) || !peerModes.has(input.mode)) {
+    throw new Failure(400, 'Unsupported peer task operation.');
+  }
+}
+
+export function taskBridgeRequest(input, node) {
+  if (!isObject(input) || !['run', 'confirm'].includes(input.mode) || !isObject(input.actor)) {
+    throw new Failure(400, 'Invalid shared task request.');
+  }
+  const { role, direction, thread, title } = input.actor;
+  if (!roles.has(role) || typeof title !== 'string'
+      || [direction, thread].some((value) => value != null && typeof value !== 'string')) {
+    throw new Failure(400, 'Invalid shared task actor.');
+  }
+  const actor = { role, direction, thread, title, ...(node && { node }) };
+  if (input.mode === 'confirm') return { mode: 'confirm', actor, task: input.task };
+  if (!isObject(input.command) || typeof input.command.command !== 'string') {
+    throw new Failure(400, 'Invalid shared task command.');
+  }
+  return { mode: 'run', actor, command: input.command };
+}
+
+async function privateDirectory(path) {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+    throw new Failure(400, 'Shared task bridge directories must be private and owned by the Workbench user.');
+  }
+}
+
+function listen(server, path) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+}
+
+async function listenBridge(server, path) {
+  try {
+    await listen(server, path);
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error;
+    const previous = await lstat(path);
+    if (!previous.isSocket() || previous.uid !== process.getuid()) throw error;
+    const occupied = await new Promise((resolve, reject) => {
+      const probe = createConnection(path);
+      probe.setTimeout(1000, () => { probe.destroy(); resolve(true); });
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', (cause) => {
+        if (cause.code === 'ECONNREFUSED') resolve(false);
+        else reject(cause);
+      });
+    });
+    const current = await lstat(path);
+    if (occupied || current.dev !== previous.dev || current.ino !== previous.ino) throw error;
+    await unlink(path);
+    await listen(server, path);
+  }
+}
+
+function sendReply(client, response) {
+  client.end(JSON.stringify(response) + '\n');
+}
+
+export async function startTaskBridge(local, mode, dispatch) {
+  const { socket, marker } = await local.kanbanBridgeInfo();
+  if ([socket, marker].some((value) => typeof value !== 'string' || !isAbsolute(value) || value.includes('\0'))
+      || marker === socket) {
+    throw new Failure(502, 'Core returned invalid shared task bridge paths.');
+  }
+  for (const path of new Set([dirname(socket), dirname(marker)])) await privateDirectory(path);
+
+  const clients = new Set();
+  const server = createServer({ allowHalfOpen: true }, (client) => {
+    clients.add(client);
+    client.on('error', () => {});
+    client.once('close', () => clients.delete(client));
+    client.setTimeout(10_000, () => client.destroy());
+    const chunks = [];
+    let size = 0;
+    let received = false;
+
+    function receive(chunk) {
+      const newline = chunk.indexOf(10);
+      const line = newline === -1 ? chunk : chunk.subarray(0, newline);
+      size += line.length;
+      if (size <= taskRequestLimit && newline === -1) {
+        chunks.push(line);
+        return;
+      }
+      received = true;
+      client.removeListener('data', receive);
+      if (size > taskRequestLimit) return sendReply(client, { error: 'Shared task request is too large.' });
+
+      chunks.push(line);
+      let input;
+      try {
+        input = JSON.parse(utf8.decode(Buffer.concat(chunks, size)));
+      } catch {
+        return sendReply(client, { error: 'Invalid shared task JSON.' });
+      }
+      client.setTimeout(0);
+      Promise.resolve().then(() => dispatch(input)).then(
+        (result) => sendReply(client, { result }),
+        (error) => sendReply(client, { error: error instanceof Failure ? error.message : 'Could not complete the shared task operation.' }),
+      );
+    }
+
+    client.on('data', receive);
+    client.once('end', () => {
+      if (!received) sendReply(client, { error: 'Expected a shared task JSON line.' });
+    });
+  });
+  server.maxConnections = 64;
+
+  const close = async () => {
+    for (const client of clients) client.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  };
+  await listenBridge(server, socket);
+  try {
+    await chmod(socket, 0o600);
+    writeJson(marker, mode);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return { close };
+}
+
+function targetNode(value) {
+  if (value === 'local' || value == null) return undefined;
+  return nodeName(value);
+}
+
+export class SharedTasks {
+  #busy = false;
+  #scheduled = false;
+  #timer;
+  #stopped = false;
+
+  constructor(local, lookup, online) {
+    this.local = local;
+    this.lookup = lookup;
+    this.online = online;
+  }
+
+  #call(node, input) {
+    return node === undefined
+      ? this.local.kanbanCall(input)
+      : this.lookup(node).request('kanban-call', input);
+  }
+
+  async run(input, source) {
+    const call = taskBridgeRequest(input, source);
+    if (call.mode === 'run') {
+      const { actor, command } = call;
+      const target = targetNode(command.node ?? actor.node);
+      const node = target ?? 'local';
+      if (command.command === 'directions') {
+        const nodes = [undefined, ...this.online()];
+        const results = await Promise.allSettled(nodes.map(async (id) => {
+          const { directions } = await this.#call(id, { mode: 'directions' });
+          return directions.map((entry) => ({ ...entry, node: id ?? 'local' }));
+        }));
+        return { directions: results.flatMap((result) => result.status === 'fulfilled' ? result.value : []) };
+      }
+      if (command.command === 'executors') {
+        const { executors } = await this.#call(target, { mode: 'executors' });
+        return { executors: executors.map((entry) => ({ ...entry, node })) };
+      }
+      if (command.command === 'assign') {
+        const { direction, name } = await this.#call(target, { mode: 'owner', direction: command.direction });
+        call.owner = { direction, name, ...(target && { node: target }) };
+      }
+      if (command.command === 'delegate') {
+        const { thread, title, direction } = await this.#call(target, {
+          mode: 'executor', pane: command.pane, ...(target === actor.node && actor.direction && { direction: actor.direction }),
+        });
+        call.executor = { thread, title, direction, ...(target && { node: target }) };
+      }
+    }
+    const result = await this.local.kanbanCall(call);
+    this.schedule();
+    return result;
+  }
+
+  start() {
+    this.#timer = setInterval(() => this.schedule(), 5000);
+    this.schedule();
+  }
+
+  stop() {
+    this.#stopped = true;
+    clearInterval(this.#timer);
+  }
+
+  schedule() {
+    if (this.#stopped || this.#scheduled) return;
+    this.#scheduled = true;
+    if (!this.#busy) void this.#pump();
+  }
+
+  async #pump() {
+    this.#busy = true;
+    this.#scheduled = false;
+    try {
+      const { deliveries } = await this.local.kanbanCall({ mode: 'pending' });
+      const byNode = new Map();
+      for (const notice of deliveries) {
+        const batch = byNode.get(notice.node) ?? [];
+        batch.push(notice);
+        byNode.set(notice.node, batch);
+      }
+      await Promise.all([...byNode.values()].map(async (batch) => {
+        for (const notice of batch) {
+          if (this.#stopped) break;
+          try {
+            const result = await this.#call(targetNode(notice.node), { mode: 'queue', notice });
+            if (result === undefined) continue;
+            await this.local.kanbanCall({ mode: 'ack', task: notice.task, key: notice.key });
+          } catch {
+            // Core retains the notice until the target queues it and the gateway acknowledges it.
+          }
+        }
+      }));
+    } catch {
+      // A later tick or reconnect retries from the durable outbox.
+    } finally {
+      this.#busy = false;
+      if (this.#scheduled && !this.#stopped) void this.#pump();
+    }
+  }
+}
