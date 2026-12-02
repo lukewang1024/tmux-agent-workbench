@@ -479,7 +479,7 @@
     "groupBySession": "By Session",
     "sortByName": "By Name",
     "prioritized": "By Priority",
-    "sortOrder": "Sort on {machine}",
+    "sortMachineFailed": "Could not sort {machine}. {error}",
     "teamWorkers": "{executors}, {blocked} blocked, {done} done",
     "agentExited": "Exited",
     "noAgents": "No agents yet.",

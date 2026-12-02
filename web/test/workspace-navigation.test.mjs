@@ -416,16 +416,21 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
     snapshotAvailable: true, agentSessionCreation: true, directionSubdirectionCreation: true,
     sidebar: { sort: 'grouped', directionLaunch: true, agentRows: [] },
     sessions: [{ id: '$2', title: 'Delivery', pane: { key: '1.2.3.4', direction } }], agents: [] };
+  const remote = { id: 'peer', name: 'Remote machine', state: 'online', snapshotAvailable: true,
+    sidebar: { sort: 'grouped', agentRows: [] }, sessions: [], agents: [] };
+  const nodes = [node, remote, { id: 'offline', name: 'Offline machine', state: 'offline' }];
   let task;
-  let agentSortWrites = 0;
+  const agentSortWrites = [];
   await page.route('**/api/**', (request) => {
     const { pathname } = new URL(request.request().url());
     if (pathname === '/api/session') return request.continue();
-    if (pathname === '/api/workspace') return request.fulfill({ json: { nodes: [node] } });
+    if (pathname === '/api/workspace') return request.fulfill({ json: { nodes } });
     if (pathname === '/api/sidebar-sort') {
-      assert.deepEqual(request.request().postDataJSON(), { node: 'local', sort: 'prioritized' });
-      agentSortWrites++;
-      node.sidebar.sort = 'prioritized';
+      const { node, sort } = request.request().postDataJSON();
+      assert.ok(['local', 'peer'].includes(node));
+      assert.equal(sort, 'prioritized');
+      agentSortWrites.push(node);
+      nodes.find(({ id }) => id === node).sidebar.sort = sort;
       return request.fulfill({ json: {} });
     }
     if (pathname === '/api/tasks' && request.request().method() === 'POST') {
@@ -448,9 +453,10 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   assert.deepEqual(await header.locator('#workspace-actions > :not([hidden])').evaluateAll((items) => items.map((item) => item.id)),
     ['state-filter-slot', 'workspace-sort-trigger', 'search-trigger', 'notification-trigger', 'kanban-trigger', 'new-agent']);
   await sort.click();
+  assert.deepEqual(await page.locator('#sheet-body .choice').allTextContents(), ['By Session', 'By Priority']);
   await page.locator('#sheet-body').getByRole('button', { name: 'By Priority', exact: true }).click();
-  await page.getByRole('button', { name: /Sort on Local machine.*By Priority/ }).waitFor();
-  assert.equal(agentSortWrites, 1);
+  await page.getByRole('button', { name: 'Sort · By Priority', exact: true }).waitFor();
+  assert.deepEqual(agentSortWrites.sort(), ['local', 'peer']);
   assert.equal(await page.locator('#groups .group-sort').count(), 0);
 
   const board = page.locator('#kanban-board-dialog');

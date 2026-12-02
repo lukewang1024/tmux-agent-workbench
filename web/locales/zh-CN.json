@@ -467,7 +467,7 @@
     "groupBySession": "按会话分组",
     "sortByName": "按名称",
     "prioritized": "按优先级",
-    "sortOrder": "{machine} 的排序方式",
+    "sortMachineFailed": "无法更新 {machine} 的排序。{error}",
     "teamWorkers": "{executors}，{blocked} 个等待中，{done} 个已完成",
     "agentExited": "已退出",
     "noAgents": "暂无智能体。",

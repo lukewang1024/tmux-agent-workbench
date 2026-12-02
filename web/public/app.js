@@ -4033,19 +4033,23 @@ function sortableMachines() {
   return scopedMachines().filter((node) => node.state === 'online' && node.sidebar);
 }
 
+function commonSidebarSort(nodes) {
+  const sort = nodes[0]?.sidebar.sort;
+  return Object.hasOwn(agentSortOptions, sort) && nodes.every((node) => node.sidebar.sort === sort) ? sort : null;
+}
+
 function paintSidebarSort() {
   const trigger = byId('workspace-sort-trigger');
   const isTasks = route === 'kanban';
   const nodes = isAgentWorkspace() ? sortableMachines() : [];
   trigger.hidden = !canWrite() || (!isTasks && !nodes.length);
   if (trigger.hidden) return;
-  const sort = isTasks ? taskSortOptions[taskList.sort] : agentSortOptions[nodes[0]?.sidebar.sort] || agentSortOptions.grouped;
+  const sort = isTasks ? taskSortOptions[taskList.sort] : agentSortOptions[commonSidebarSort(nodes)];
   const name = isTasks ? t('sortTasks') + ' · ' + t(sort.label)
-    : nodes.length === 1 ? t('sortOrder', { machine: nodes[0].name }) + ' · ' + agentSortLabel(sort)
-      : t('sortSidebar');
+    : sort ? t('sortSidebar') + ' · ' + agentSortLabel(sort) : t('sortSidebar');
   trigger.setAttribute('aria-label', name);
   trigger.dataset.tooltip = name;
-  trigger.querySelector('use').setAttribute('href', '#icon-' + sort.icon);
+  trigger.querySelector('use').setAttribute('href', '#icon-' + (sort || agentSortOptions.grouped).icon);
 }
 
 function agentSortLabel(option) {
@@ -4081,16 +4085,16 @@ function showSidebarSort(trigger) {
     return;
   }
   const nodes = sortableMachines();
-  const choose = (node) => showSortChoices(trigger, t('sortOrder', { machine: node.name }), agentSortOptions,
-    node.sidebar.sort, agentSortLabel, async (sort) => {
-      await api('/api/sidebar-sort', 'POST', { node: node.id, sort });
-      await refresh(true);
-    });
-  if (nodes.length === 1) choose(nodes[0]);
-  else if (nodes.length) {
-    const rows = nodes.map((node) => choice(node.name, agentSortLabel(agentSortOptions[node.sidebar.sort] || agentSortOptions.grouped), () => choose(node)));
-    actionSheet(t('sortSidebar'), rows, mobile.matches ? null : trigger, trigger, { drawer: mobile.matches });
-  }
+  if (!nodes.length) return;
+  showSortChoices(trigger, t('sortSidebar'), agentSortOptions, commonSidebarSort(nodes), agentSortLabel, async (sort) => {
+    const changed = nodes.filter((node) => node.sidebar.sort !== sort);
+    const results = await Promise.allSettled(changed.map(({ id }) => api('/api/sidebar-sort', 'POST', { node: id, sort })));
+    await refresh(true);
+    const failed = results.findIndex(({ status }) => status === 'rejected');
+    if (failed !== -1) {
+      throw new Error(t('sortMachineFailed', { machine: changed[failed].name, error: results[failed].reason.message }));
+    }
+  });
 }
 
 function showKanbanBoard(trigger = byId('kanban-trigger')) {
