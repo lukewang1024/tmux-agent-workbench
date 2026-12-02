@@ -936,6 +936,65 @@ test('chat shows message times and one elapsed footer per completed or stopped t
     }
   });
 
+test('mobile chat reconnects its focused composer after a suspended IME or keyboard dismissal',
+  { skip: !playwright, timeout: 30_000 }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const thread = '01944000-1111-7777-aaaa-555555555555';
+    const agent = { id: 'composer-fixture', title: 'Composer fixture', kind: 'codex', state: 'idle', chat: true, thread,
+      pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+    const page = await browser.newPage({ viewport: { width: 390, height: 850 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.route('**/api/**', (route) => {
+      switch (new URL(route.request().url()).pathname) {
+        case '/api/session': return route.continue();
+        case '/api/workspace': return route.fulfill({ json: { nodes: [
+          { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] },
+        ] } });
+        case '/api/history': return route.fulfill({ json: { messages: [], before: null } });
+        default: return route.fulfill({ json: {} });
+      }
+    });
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .record-copy b').getByText(agent.title, { exact: true }).tap();
+    const input = page.locator('#chat-input');
+    await input.fill('Keep this draft');
+    await input.evaluate((field) => {
+      field.addEventListener('blur', () => { field.dataset.blurs = String(Number(field.dataset.blurs || 0) + 1); });
+      field.dispatchEvent(new CompositionEvent('compositionstart'));
+    });
+    await input.tap();
+    assert.equal(await input.getAttribute('data-blurs'), null, 'an active composition can keep its focus');
+
+    await input.evaluate((field) => {
+      // The browser can restore the page before ending the old IME session.
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      field.setSelectionRange(0, 4, 'forward');
+      field.addEventListener('mousedown', (event) => event.preventDefault(), { once: true });
+    });
+    await input.tap();
+    assert.deepEqual(await input.evaluate((field) => [document.activeElement === field, field.dataset.blurs,
+      field.value, field.selectionStart, field.selectionEnd]), [true, '1', 'Keep this draft', 0, 4]);
+
+    await input.evaluate((field) => {
+      const viewport = window.visualViewport;
+      for (const height of [window.innerHeight - 270, window.innerHeight]) {
+        Object.defineProperty(viewport, 'height', { configurable: true, value: height });
+        viewport.dispatchEvent(new Event('resize'));
+      }
+      delete viewport.height;
+      field.setSelectionRange(field.value.length, field.value.length);
+    });
+    await input.tap();
+    assert.equal(await input.getAttribute('data-blurs'), '2', 'dismissed keyboard can be reopened on the next tap');
+    await page.keyboard.insertText(' now');
+    const draft = await input.inputValue();
+    assert.match(draft, /now/);
+    await page.reload();
+    await input.waitFor();
+    assert.equal(await input.inputValue(), draft);
+    await page.close();
+  });
+
 test('chat activity shows both lists and refresh inserts late history in recorded order',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);

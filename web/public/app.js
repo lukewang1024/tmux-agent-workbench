@@ -318,10 +318,10 @@ const taskList = mountTaskList(byId('task-rows'), {
   onSortChange: paintSidebarSort,
 });
 const invalidateComposerFocus = bindComposerFocus(chatInput, {
-  canEdit: () => route === 'agents' && !disconnected && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanTaskSheet.isOpen
+  canEdit: () => route === 'agents' && canWrite() && supportsChat() && !disconnected && !terminalDialog.open
+    && !mainSheet.isOpen && !pickerSheet.isOpen && !kanbanBoardSheet.isOpen && !kanbanTaskSheet.isOpen
     && !workspaceSearch.isOpen && !appSettings.isOpen,
-  isComposing: () => composingPrompt,
-  dialogs: [overlay, pickerDialog, kanbanTaskDialog, settingsDialog, searchDialog],
+  dialogs: [overlay, pickerDialog, kanbanBoardDialog, kanbanTaskDialog, settingsDialog, searchDialog, terminalDialog],
 });
 
 function t(key, values = {}) {
@@ -546,7 +546,10 @@ function promoteChats(nodes) {
   }
 }
 
-function focus(id) { byId(id).focus({ preventScroll: true }); }
+function focus(id) {
+  if (id === 'chat-input' && mobile.matches) invalidateComposerFocus();
+  byId(id).focus({ preventScroll: true });
+}
 
 function currentHistoryView() {
   return historyViews.get(history.state?.workbench);
@@ -1831,6 +1834,7 @@ function imageContext() {
 function paintComposer() {
   const key = conversationKey();
   if (chatInput.dataset.thread !== key) {
+    if (document.activeElement === chatInput) invalidateComposerFocus();
     chatInput.dataset.thread = key;
     chatInput.value = chatState.draft(key);
   }
@@ -4520,6 +4524,7 @@ chatInput.addEventListener('input', (event) => {
 chatInput.addEventListener('focus', updateSuggestions);
 chatInput.addEventListener('blur', () => {
   composingPrompt = false;
+  nativeComposerLineBreak = false;
   hideSuggestions();
 });
 chatInput.addEventListener('compositionstart', () => { composingPrompt = true; hideSuggestions(); });
@@ -4748,6 +4753,7 @@ function fitViewport() {
   const height = viewport?.height || 0;
   // Focus can leave the editor before the keyboard restores the visual viewport.
   const reduced = mobile.matches && height > 0 && viewport.scale < 1.05 && window.innerHeight - height > 1;
+  if (!reduced && app.hasAttribute('data-ime') && document.activeElement === chatInput) invalidateComposerFocus();
   app.toggleAttribute('data-ime', reduced);
   if (reduced) app.style.setProperty('--ime-height', height + 'px');
   else app.style.removeProperty('--ime-height');
