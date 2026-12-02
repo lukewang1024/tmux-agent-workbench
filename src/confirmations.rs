@@ -27,10 +27,16 @@ pub struct Confirmation {
     created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) shared_task: bool,
     participants: Vec<Participant>,
     pub(crate) resolution: Option<Resolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skipped_at: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,7 +58,7 @@ enum AnswerSurface {
 
 enum AnswerSource<'a> {
     Conversation(&'a str),
-    Task(u64),
+    Task { id: u64, shared: bool },
 }
 
 impl AnswerSource<'_> {
@@ -65,8 +71,8 @@ impl AnswerSource<'_> {
                         .find(|agent| agent.thread == *thread)
                 })
                 .ok_or_else(|| "confirmation was not found for this agent".into()),
-            Self::Task(task) => item
-                .filter(|item| item.task_id == Some(*task))
+            Self::Task { id, shared } => item
+                .filter(|item| item.task_id == Some(*id) && item.shared_task == *shared)
                 .and_then(|item| item.participants.first())
                 .ok_or_else(|| "confirmation was not found for this task".into()),
         }
@@ -145,9 +151,12 @@ impl Board {
         }
         let message = clean_message(message)?;
         let participants = direction::confirmation_participants(paths, server)?;
-        if let Some(id) = task_id {
-            kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?;
-        }
+        let shared_task = match task_id {
+            Some(id) => {
+                kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?
+            }
+            None => false,
+        };
         self.update(|board| {
             if let Some(existing) = board.values().find(|item| {
                 item.resolution.is_none()
@@ -155,6 +164,7 @@ impl Board {
                     && item.title == title
                     && item.message == message
                     && item.task_id == task_id
+                    && item.shared_task == shared_task
                     && item.participants[0].thread == participants[0].thread
             }) {
                 return Ok(existing.clone());
@@ -165,6 +175,7 @@ impl Board {
                 message: message.into(),
                 created_at: now_ms(),
                 task_id,
+                shared_task,
                 participants,
                 resolution: None,
                 skipped_at: None,
@@ -262,7 +273,13 @@ impl Board {
         id: Uuid,
     ) -> Result<Confirmation, String> {
         kanban::require_confirmation_task(paths, task)?;
-        self.skip_item(AnswerSource::Task(task), id)
+        self.skip_item(
+            AnswerSource::Task {
+                id: task,
+                shared: false,
+            },
+            id,
+        )
     }
 
     fn skip_item(&self, source: AnswerSource<'_>, id: Uuid) -> Result<Confirmation, String> {
@@ -287,7 +304,34 @@ impl Board {
     ) -> Result<Confirmation, String> {
         kanban::require_confirmation_task(paths, task)?;
         let message = message.map(clean_message).transpose()?;
-        self.settle(AnswerSource::Task(task), id, message, false)
+        self.settle(
+            AnswerSource::Task {
+                id: task,
+                shared: false,
+            },
+            id,
+            message,
+            false,
+        )
+    }
+
+    pub(crate) fn answer_shared_task(
+        &self,
+        task: u64,
+        id: Uuid,
+        message: Option<&str>,
+        skip: bool,
+    ) -> Result<Confirmation, String> {
+        let source = AnswerSource::Task {
+            id: task,
+            shared: true,
+        };
+        if skip {
+            self.skip_item(source, id)
+        } else {
+            let message = message.map(clean_message).transpose()?;
+            self.settle(source, id, message, false)
+        }
     }
 
     fn settle(
@@ -299,7 +343,7 @@ impl Board {
     ) -> Result<Confirmation, String> {
         let item = self.load()?.remove(&id);
         let actor = source.participant(item.as_ref())?;
-        let via = matches!(source, AnswerSource::Task(_)).then_some(AnswerSurface::Kanban);
+        let via = matches!(source, AnswerSource::Task { .. }).then_some(AnswerSurface::Kanban);
         let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
         let item = self.update(|board| {
             let item = board

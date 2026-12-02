@@ -797,9 +797,11 @@ connect multiple machines. The Web module uses Passkeys and can be installed
 on Android from localhost over an SSH tunnel or from an HTTPS reverse proxy.
 See [Workbench Web setup](docs/workbench-web.md).
 
-### Local task Kanban
+### Workbench task Kanban
 
-`tmux-agent-workbench kanban list` reads the shared board for this machine.
+`tmux-agent-workbench kanban list` reads the local board on a standalone
+installation or the gateway board when the CLI is running on a shared Tasks
+connector.
 Choose **Tasks** in Workbench Web's main navigation or in the tmux Sidebar
 header. Both show the same pinned tasks and use the same sort preference.
 Sort by task number or status priority, and use the status filters to narrow the list. In Web,
@@ -832,6 +834,27 @@ filters a column.
 Commands emit JSON. Only the Inbox owner can create and assign cards. Only
 current task owners can write progress, and only the direction owner can
 close a card. Each state-changing command checks the revision it was given.
+
+#### Shared Tasks across paired machines
+
+Use `--shared-tasks` when starting `tmux-agent-workbench web serve` on the machine
+that owns the board. Use the same flag with `tmux-agent-workbench web node run`
+on each upgraded, paired connector. The gateway stores the existing board and
+keeps task numbers and URLs. Run Inbox and Retrospective on this gateway.
+
+- Inbox can discover paired directions with `kanban directions` and assign a
+  card with `kanban assign ID --revision REV --direction UUID --node MACHINE`.
+- An owner can find independent Executors with `kanban executors --node MACHINE`
+  and delegate with `kanban delegate ID --revision REV --pane %123 --node MACHINE`.
+  The machine name comes from Workbench pairing. The pane is resolved on that
+  machine and the saved assignment uses the Executor's verified thread.
+- Owners and Executors use the same `kanban show` and `kanban update` commands
+  on their machines. On a shared connector, those commands require the live
+  gateway. A task-linked confirmation requested by either assignee can be
+  opened and answered from the shared card while its machine is online.
+- Existing cards and their history remain available on the gateway during a
+  disconnect. A committed assignment remains pending until its destination
+  accepts delivery. The gateway retries when the connector comes back.
 
 ### Client-aware SSH from Termux
 

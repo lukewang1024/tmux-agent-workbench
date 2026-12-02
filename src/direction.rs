@@ -1063,6 +1063,7 @@ pub(crate) fn kanban_actor(
         direction: Uuid::parse_str(&identity.direction).ok(),
         thread: caller.codex_thread,
         title: caller.title,
+        node: None,
     })
 }
 
@@ -1093,6 +1094,7 @@ pub(crate) fn kanban_directions(
                 direction,
                 name,
                 session: session.into(),
+                node: None,
             });
         }
     }
@@ -1106,6 +1108,17 @@ pub(crate) fn kanban_executor(
     direction: Uuid,
     target: &str,
 ) -> Result<crate::kanban::Executor, String> {
+    let mut executor = verified_kanban_executor(paths, server, Some(direction), target)?;
+    executor.direction = None;
+    Ok(executor)
+}
+
+pub(crate) fn verified_kanban_executor(
+    paths: &Paths,
+    server: &ServerIdentity,
+    direction: Option<Uuid>,
+    target: &str,
+) -> Result<crate::kanban::Executor, String> {
     use crate::kanban::Executor;
     let at = crate::task_placement::target(server, target)?;
     let tmux_command = Tmux::new(server.clone());
@@ -1116,7 +1129,8 @@ pub(crate) fn kanban_executor(
             !role.dead
                 && role.pane == at.pane_id
                 && role.window == at.window_id
-                && Uuid::parse_str(&role.direction).ok() == Some(direction)
+                && Uuid::parse_str(&role.direction)
+                    .is_ok_and(|actual| direction.is_none_or(|expected| actual == expected))
                 && !role.is_team_pane()
                 && !role.is_expert()
                 && role.window != owner.window_id
@@ -1143,7 +1157,30 @@ pub(crate) fn kanban_executor(
     Ok(Executor {
         thread,
         title: agent.label.clone(),
+        direction: Uuid::parse_str(&role.direction).ok(),
+        node: None,
     })
+}
+
+pub(crate) fn kanban_executors(
+    paths: &Paths,
+    server: &ServerIdentity,
+) -> Result<Vec<Value>, String> {
+    let snapshot = snapshot(paths, server)?;
+    let mut executors = Vec::new();
+    for agent in snapshot
+        .agents
+        .iter()
+        .filter(|agent| live(agent) && interactive(agent) && agent.kind == AgentKind::Codex)
+    {
+        let pane = &agent.target.pane_id;
+        if let Ok(executor) = verified_kanban_executor(paths, server, None, pane) {
+            executors.push(json!({
+                "pane": pane, "thread": executor.thread, "title": executor.title, "direction": executor.direction,
+            }));
+        }
+    }
+    Ok(executors)
 }
 
 pub(crate) fn kanban_owner_thread(

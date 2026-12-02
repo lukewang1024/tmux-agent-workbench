@@ -196,7 +196,7 @@ enum SidebarPinOrderCommand {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Read and update the single-machine Workbench task board.
+    /// Read and update the Workbench task board.
     Kanban {
         #[command(subcommand)]
         command: tmux_agent_workbench::kanban::Command,
@@ -214,13 +214,19 @@ enum Command {
     },
     #[command(hide = true)]
     WebKanban {
-        #[arg(long, conflicts_with_all = ["state", "before"])]
+        #[arg(long, conflicts_with_all = ["state", "before", "node"])]
         id: Option<u64>,
         #[arg(long)]
         state: Option<tmux_agent_workbench::kanban::Status>,
         #[arg(long)]
         before: Option<u64>,
+        #[arg(long)]
+        node: Option<String>,
     },
+    #[command(hide = true)]
+    WebKanbanBridgeInfo,
+    #[command(hide = true)]
+    WebKanbanCall,
     #[command(hide = true)]
     WebTasks,
     #[command(hide = true)]
@@ -2212,10 +2218,30 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             task,
             language.as_deref(),
         )?,
-        Command::WebKanban { id, state, before } => {
+        Command::WebKanban {
+            id,
+            state,
+            before,
+            node,
+        } => {
             println!(
                 "{}",
-                tmux_agent_workbench::kanban::read_operator(&paths, id, state, before)?
+                tmux_agent_workbench::kanban::read_operator(&paths, id, state, before, node)?
+            );
+        }
+        Command::WebKanbanBridgeInfo => {
+            println!("{}", tmux_agent_workbench::kanban::bridge_info(&paths));
+        }
+        Command::WebKanbanCall => {
+            use std::io::Read;
+            let mut input = String::new();
+            std::io::stdin().take(65_537).read_to_string(&mut input)?;
+            if input.len() > 65_536 {
+                return Err("shared Tasks request is too large".into());
+            }
+            println!(
+                "{}",
+                tmux_agent_workbench::kanban::run_bridge(&paths, &input)?
             );
         }
         Command::WebTasks => {
