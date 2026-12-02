@@ -568,6 +568,7 @@ test('original confirmation messages load older context and Back restores the sa
     createdAt: Date.parse('2026-01-01T12:00:03Z') };
   const task = { id: 10, title: 'Review scope', state: 'blocked', confirmations: [confirmation] };
   let showReceipt = true;
+  let showAnnouncement = true;
   const message = (id, role, text, time, extras) => ({ id, role, text, time: '2026-01-01T12:' + time + 'Z', ...extras });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(6500);
@@ -580,10 +581,10 @@ test('original confirmation messages load older context and Back restores the sa
     if (url.pathname === '/api/history') return route.fulfill({ json: url.searchParams.has('before')
       ? { before: null, messages: [
         message(3, 'user', 'The original scope question', '00:00'),
-        message(4, 'assistant', 'Request submitted near the scope question', '00:02',
+        message(4, 'assistant', 'I will review the draft and packaging artifacts.', '00:02',
           { tools: [{ id: 5, name: 'exec', state: 'finished', confirmationRequestAt: confirmation.createdAt,
             ...(showReceipt ? { confirmationRequests: [id] } : { invocation: confirmation.title + '\n' + confirmation.message }) }] }),
-        message(6, 'assistant', 'Waiting for the decision', '00:04'),
+        message(6, 'assistant', showAnnouncement ? 'Please choose an option in confirmation ' + id + '.' : 'Waiting for the decision', '00:04'),
       ] } : { before: 100, messages: [message(100, 'assistant', 'Later discussion\n\n'.repeat(45), '30:00')] } });
     if (url.pathname === '/api/confirmations') return route.fulfill({ json: { items: [confirmation] } });
     if (url.pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task] } });
@@ -592,15 +593,20 @@ test('original confirmation messages load older context and Back restores the sa
   });
   const activity = page.locator('.chat-activity-panel');
   const kanban = page.locator('#kanban-task-dialog');
-  const openAndReturn = async (panel, useBrowserBack) => {
+  const openAndReturn = async (panel, useBrowserBack, sourceId) => {
     const summary = panel.locator('.confirmation-item summary');
     await summary.getByText(confirmation.title).click();
     const draft = panel.getByRole('textbox', { name: 'Your answer' });
     await draft.fill('Draft answer to keep');
     await panel.getByRole('button', { name: 'Open original message', exact: true }).click();
     await panel.waitFor({ state: 'hidden' });
-    const original = page.locator('[data-history-id="4"]');
-    await original.locator('.message-tools[open]').waitFor();
+    const original = page.locator('[data-history-id="' + sourceId + '"]');
+    const request = original.locator('.confirmation-context-card');
+    await request.getByRole('heading', { name: confirmation.title }).waitFor();
+    assert.equal(await request.getByText(confirmation.message, { exact: true }).isVisible(), true);
+    assert.equal(await request.evaluate((element) => document.activeElement === element), true);
+    if (!showAnnouncement) assert.equal(await original.locator('.message-tools[open]').count(), 1);
+    assert.equal(await page.locator('.confirmation-context-card').count(), 1);
     assert.equal(await page.locator('#messages').getByText('The original scope question').count(), 1);
     assert.equal(await original.evaluate((element) => {
       const area = document.querySelector('#history').getBoundingClientRect();
@@ -610,6 +616,7 @@ test('original confirmation messages load older context and Back restores the sa
     if (useBrowserBack) await page.goBack();
     else await page.getByRole('button', { name: 'Back to Confirmations', exact: true }).click();
     await panel.waitFor();
+    assert.equal(await page.locator('.confirmation-context-card').count(), 0);
     assert.equal(await panel.locator('.confirmation-item').getAttribute('open'), '');
     assert.equal(await draft.inputValue(), 'Draft answer to keep');
   };
@@ -617,10 +624,11 @@ test('original confirmation messages load older context and Back restores the sa
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-activity').click();
-    await openAndReturn(activity, false);
+    await openAndReturn(activity, false, 6);
     showReceipt = false;
+    showAnnouncement = false;
     await page.goto(origin + '/kanban/10');
-    await openAndReturn(kanban, true);
+    await openAndReturn(kanban, true, 4);
     assert.equal(new URL(page.url()).pathname, '/kanban/10');
   } finally {
     await page.close();

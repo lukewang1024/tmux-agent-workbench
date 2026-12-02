@@ -77,6 +77,7 @@
     "confirmationRetry": "Retry delivery",
     "confirmationMore": "Load more",
     "confirmationOpenAgent": "Open original message",
+    "confirmationOriginalRequest": "Confirmation request",
     "confirmationContextUnavailable": "The original confirmation request is unavailable in this conversation.",
     "confirmationContextApproximate": "Showing the conversation near the time of the confirmation request.",
     "confirmationAgentUnavailable": "The requesting Agent is no longer open.",

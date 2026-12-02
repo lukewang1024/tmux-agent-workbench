@@ -164,6 +164,7 @@ const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
 let kanbanTaskView;
+let visibleConfirmationContext;
 const chatQueue = mountChatQueue({
   t,
   read: (target) => api(pathWith('/api/chat-queue', target)),
@@ -503,6 +504,7 @@ function currentHistoryView() {
 }
 
 function writeHistoryView(method, view) {
+  clearConfirmationContext(view.confirmationContext);
   const url = new URL(location.href);
   const previousPath = parseWorkspacePath(url.pathname);
   const current = history.state?.workbench;
@@ -2504,6 +2506,29 @@ function confirmationRequester(machine, thread) {
   return machine?.agents?.find((item) => item.confirmationThread === thread && !item.exited && !item.stale);
 }
 
+function clearConfirmationContext(keep) {
+  if (visibleConfirmationContext && visibleConfirmationContext.context !== keep) {
+    visibleConfirmationContext.card.remove();
+    visibleConfirmationContext = undefined;
+  }
+}
+
+function showConfirmationRequest(context, message) {
+  clearConfirmationContext();
+  const card = make('aside', 'confirmation-context-card workbench-message');
+  card.tabIndex = -1;
+  const title = make('h3', 'confirmation-context-title', context.title);
+  title.id = 'confirmation-context-title';
+  card.setAttribute('aria-labelledby', title.id);
+  const label = make('div', 'message-meta');
+  label.append(glyph('select'), make('span', '', t('confirmationOriginalRequest')));
+  card.append(label, title, make('p', 'confirmation-message', context.message));
+  if (message) message.prepend(card);
+  else byId('history').insertBefore(card, byId('messages'));
+  visibleConfirmationContext = { context, card };
+  return card;
+}
+
 function openConfirmationContext(machine, requester, item, origin) {
   const agent = confirmationRequester(machine, requester.thread);
   if (!agent?.thread || !supportsChat(agent)) { toast(t('confirmationAgentUnavailable')); return; }
@@ -2529,11 +2554,19 @@ async function jumpToConfirmationRequest(context) {
     if (!target.loaded) await loadHistory();
     while (current()) {
       const rows = [...target.rows.values()];
+      let announcement;
+      let announcementDelay = Infinity;
       let receiptAnchor;
       let receiptDistance = Infinity;
       let commandAnchor;
       let commandDistance = Infinity;
       for (const row of rows) {
+        const delay = created === null ? Infinity : Date.parse(row.time) - created;
+        if (row.role === 'assistant' && delay >= 0 && delay <= 120_000 && delay < announcementDelay
+            && row.text.includes(context.id)) {
+          announcement = row;
+          announcementDelay = delay;
+        }
         for (const tool of row.tools || []) {
           const distance = created === null ? 0 : Math.abs(tool.confirmationRequestAt - created);
           if (tool.confirmationRequests?.includes(context.id) && distance <= 120_000 && distance < receiptDistance) {
@@ -2548,8 +2581,8 @@ async function jumpToConfirmationRequest(context) {
       }
       const near = rows.filter(({ role, time }) => (role === 'user' || role === 'assistant') && Number.isFinite(Date.parse(time)));
       const crossed = created !== null && near.some(({ time }) => Date.parse(time) <= created - 120_000);
-      if (receiptDistance <= 15_000 || !target.before || crossed || created === null) {
-        let anchor = receiptAnchor || commandAnchor;
+      if (announcement || receiptDistance <= 15_000 || !target.before || crossed || created === null) {
+        let anchor = announcement || receiptAnchor || commandAnchor;
         const exact = Boolean(anchor);
         if (!anchor && created !== null) {
           const distance = (row) => Math.abs(Date.parse(row.time) - created);
@@ -2557,21 +2590,22 @@ async function jumpToConfirmationRequest(context) {
           if (anchor && distance(anchor) > 300_000) anchor = undefined;
         }
         const element = anchor && target.elements.get(anchor.id);
-        if (!element) { toast(t('confirmationContextUnavailable')); return; }
-        const tools = exact && element.querySelector('.message-tools');
+        const tools = exact && !announcement && element?.querySelector('.message-tools');
         if (tools) tools.open = true;
-        scroller.scrollTop += element.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop - 8;
+        const card = showConfirmationRequest(context, element);
+        scroller.scrollTop += card.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop - 8;
         chatScroll.positionChanged();
-        scroller.focus({ preventScroll: true });
-        if (document.documentElement.dataset.motion !== 'reduce') {
-          element.animate([{ backgroundColor: 'var(--active)' }, { backgroundColor: 'transparent' }], 900);
-        }
-        if (!exact) toast(t('confirmationContextApproximate'));
+        card.focus({ preventScroll: true });
+        if (!element) toast(t('confirmationContextUnavailable'));
+        else if (!exact) toast(t('confirmationContextApproximate'));
         return;
       }
       if (!await loadHistory(true)) break;
     }
-    if (current()) toast(t('confirmationContextUnavailable'));
+    if (current()) {
+      showConfirmationRequest(context).focus();
+      toast(t('confirmationContextUnavailable'));
+    }
   } finally {
     target.jumping = false;
     if (target === transcript) paintMessageNavigation();
@@ -3623,6 +3657,7 @@ function signedOut() {
     control.removeAttribute('aria-label');
   }
   historyViews.clear();
+  clearConfirmationContext();
   clearWorkspaceViews();
   stripHistoryReferences();
   viewRevision++;
@@ -4015,6 +4050,7 @@ window.addEventListener('hashchange', () => {
 window.addEventListener('popstate', (event) => {
   const url = new URL(location.href);
   const saved = historyViews.get(event.state?.workbench);
+  clearConfirmationContext(saved?.confirmationContext);
   if (!saved?.agentTerminal) hideAgentTerminal();
   if (!signedIn) {
     if (event.state?.workbench) stripHistoryReferences();

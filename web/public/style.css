@@ -509,6 +509,12 @@ a.kanban-task-source { color: var(--accent); }
 .workbench-assignment { --workbench-notice-line: var(--assignment-line, var(--state-idle)); }
 .workbench-task { --workbench-notice-line: var(--accent); }
 .workbench-confirmation { --workbench-notice-line: var(--terminal-ansi-5); }
+.confirmation-context-card {
+  --workbench-notice-line: var(--state-working);
+  margin-block-end: 8px; padding: 7px 9px; border-radius: 5px; background: var(--notice);
+}
+#history > .confirmation-context-card { flex: none; width: min(100%, 710px); margin-inline: auto; }
+.confirmation-context-title { margin-block-end: 3px; color: var(--ink); font-size: 13px; }
 :is(.workbench-inbox, .workbench-directionNotice, .workbench-workspaceNotice, .workbench-terminalNotice, .workbench-handoff) {
   --workbench-notice-line: var(--terminal-ansi-6);
 }
