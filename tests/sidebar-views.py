@@ -76,12 +76,8 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         return 1 + sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
                        for ch in before)
 
-    def assert_no_board():
+    def assert_board_icon_hidden():
         assert board_icon not in screen()[0], screen()
-        drain(.1)
-        tmux('send-keys', '-t', sidebar, 'K')
-        output = drain(.3)
-        assert 'Kanban' not in '\n'.join(screen_rows(output, 160, 24)), output[-1500:]
 
     def click_view(index):
         click(2, 1)
@@ -150,13 +146,20 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
              and 'Priority task' in screen()[1], 'initial Agent view and its pinned task')
         assert not any('b-shell' in line for line in screen()), screen()
         client_name = tmux('list-clients', '-F', '#{client_name}').splitlines()[0]
-        assert_no_board()
+        assert_board_icon_hidden()
+        if language == 'en' and sidebar_columns == '26':
+            drain(.1)
+            tmux('send-keys', '-t', sidebar, 'K')
+            expect_output('Kanban', 'Backlog (0)')
+            tmux('display-popup', '-C', '-c', client_name)
+            tmux('select-pane', '-t', main)
+            drain(.5)
         click_view(2)
         wait(lambda: showing_view(sessions, '') and showing_pin_count(0)
              and any('b-shell' in line for line in screen()), 'switch to Session view')
         assert not any('Priority task' in line for line in screen()), screen()
         assert ('Sessions' not in screen()[0] if language == 'zh' else '会话' not in screen()[0]), screen()
-        assert_no_board()
+        assert_board_icon_hidden()
         # The pin icon on the session row works with an ordinary touch/click.
         session_row = next(i for i, line in enumerate(screen()) if 'b-shell' in line)
         sidebar_width = int(tmux('display-message', '-p', '-t', sidebar, '#{pane_width}'))
