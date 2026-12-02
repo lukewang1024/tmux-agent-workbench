@@ -831,6 +831,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const input = await body(req);
       return json(res, await requestNode(req, session, input.node, 'create', { split: input.split, session: input.session, anchor: input.anchor }, true), 201);
     }
+    if (path === '/api/sessions' && method === 'POST') {
+      const { node: id, name } = await body(req);
+      return json(res, await requestNode(req, session, id, 'create-session', { name }, true), 201);
+    }
     const operation = {
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',

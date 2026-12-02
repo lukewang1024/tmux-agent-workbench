@@ -21,7 +21,7 @@ import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
-import { canCreateDirection, canCreateExecutor, canLaunchAgent, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
+import { canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
   taskAssigneeNode, taskHref, taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
@@ -3595,26 +3595,41 @@ function newAgentSheet(trigger, preferred = scope === 'all' ? active?.node : sco
   anchoredSheet(trigger, intent === 'direction' ? t('newDirection') : intent === 'executor' ? executorAction(t) : t('newAgent'), form);
 }
 
+const terminalCreation = {
+  session: ['session', 'createTerminalSession', 'sessions'],
+  window: ['createWindowOption', 'createTerminalWindow', 'terminal'],
+  pane: ['createPaneOption', 'createTerminalPane', 'terminal'],
+};
+
+function terminalTargets(kind) {
+  return machines.filter((node) => node.state === 'online' && (kind === 'session'
+    ? node.terminalSessionCreation : node.sessions?.some((session) => session.pane)));
+}
+
 function creationOptions() {
   if (!signedIn || !canWrite() || workspace.hidden) return [];
-  const online = machines.filter(({ state }) => state === 'online');
-  const options = [];
-  if (online.some(canCreateDirection)) options.push(['direction', 'createDirectionOption', 'grouped-sort']);
-  if (online.some(canCreateExecutor)) options.push(['executor', 'agentRoleExecutor', 'terminal']);
-  if (localAccess) options.push(['task', 'createTaskOption', 'select']);
-  if (!options.some(([role]) => role !== 'task') && online.some(canLaunchAgent)) {
-    options.unshift(['agent', 'newAgent', 'agents']);
+  if (route === 'kanban') return localAccess ? [['task', 'createTaskOption', 'select', true]] : [];
+  if (route === 'sessions') {
+    const choices = Object.entries(terminalCreation).map(([kind, [label, , icon]]) =>
+      [kind, label, icon, terminalTargets(kind).length > 0]);
+    return choices.some(([, , , enabled]) => enabled) ? choices : [];
   }
-  return options;
+  const online = machines.filter(({ state }) => state === 'online');
+  return [
+    ['direction', 'createDirectionOption', 'grouped-sort', online.some(canCreateDirection)],
+    ['executor', 'agentRoleExecutor', 'terminal', online.some(canCreateExecutor)],
+  ].filter(([, , , enabled]) => enabled);
 }
 
 function showCreateMenu(trigger) {
   stateFilters.close();
-  const options = creationOptions().map(([role, label, icon]) => {
+  const options = creationOptions().map(([role, label, icon, enabled]) => {
     const item = choice(t(label), '', () => {
       if (role === 'task') showNewTask(trigger);
-      else newAgentSheet(trigger, undefined, role === 'agent' ? undefined : role);
+      else if (route === 'sessions') showTerminalCreation(role, trigger);
+      else newAgentSheet(trigger, undefined, role);
     });
+    item.disabled = !enabled;
     item.prepend(glyph(icon));
     return item;
   });
@@ -3664,6 +3679,106 @@ function showNewTask(trigger) {
   anchoredSheet(trigger, t('createTask'), form);
 }
 
+function showTerminalCreation(kind, trigger) {
+  const nodes = terminalTargets(kind);
+  if (!nodes.length) return;
+  const form = make('form', 'workspace-form');
+  const machine = make('button', 'picker-button');
+  const session = make('button', 'picker-button');
+  const window = make('button', 'picker-button');
+  const name = make('input');
+  name.required = kind === 'session';
+  name.maxLength = 128;
+  name.autocomplete = 'off';
+  const notice = make('p', 'sheet-note');
+  notice.setAttribute('role', 'status');
+  const title = t(terminalCreation[kind][1]);
+  const submit = make('button', 'primary', title);
+  submit.type = 'submit';
+  const field = (label, input) => {
+    const element = make('label', '', t(label));
+    element.append(input);
+    return element;
+  };
+  form.append(field('machine', machine));
+  if (kind === 'session') form.append(field('sessionName', name));
+  else form.append(field('tmuxSession', session));
+  if (kind === 'pane') form.append(field('createWindowOption', window));
+  form.append(notice, submit);
+
+  const sessions = () => nodes.find(({ id }) => id === machine.value)?.sessions?.filter(({ pane }) => pane) || [];
+  const target = () => sessions().find(({ id }) => id === session.value);
+  const update = () => {
+    const ready = kind === 'session' ? name.value.trim() : kind === 'pane' ? window.value : session.value;
+    submit.disabled = !machine.value || !ready;
+  };
+  const windows = () => {
+    if (kind === 'pane') {
+      const current = target();
+      const activeWindow = selectedPane.get(activeKey);
+      const preferred = current?.windows?.find((entry) => entry.panes.some(({ key }) => key === activeWindow))?.id;
+      setPicker(window, t('createWindowOption'), (current?.windows || []).filter(({ panes }) => panes.length)
+        .map(({ id, index, title, panes }) => ({ value: id, label: index + ': ' + directionWindowTitle(t, title, panes) })),
+        preferred || current?.pane.window, update);
+    }
+    update();
+  };
+  const locations = () => {
+    if (kind !== 'session') {
+      setPicker(session, t('tmuxSession'), sessions().map(({ id, title }) => ({ value: id, label: title })),
+        active?.node === machine.value ? active.id : undefined, windows);
+    }
+    windows();
+  };
+  setPicker(machine, t('machine'), nodes.map(({ id, name }) => ({ value: id, label: name })),
+    scope === 'all' ? active?.node : scope, locations);
+  locations();
+  name.addEventListener('input', update);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const destination = target();
+    const selected = destination?.windows?.find(({ id }) => id === window.value);
+    const anchor = kind === 'pane' ? selected?.panes[0] : destination?.pane;
+    if (kind !== 'session' && !anchor) return;
+    const payload = kind === 'session' ? { node: machine.value, name: name.value.trim() }
+      : { node: machine.value, session: destination.id, anchor: anchor.key, split: kind === 'pane' };
+    const enabled = [machine, session, window, name, submit].filter((field) => !field.disabled);
+    for (const field of enabled) field.disabled = true;
+    notice.textContent = '';
+    try {
+      await createShell(kind === 'session' ? 'session' : 'pane', payload, form, (error) => { notice.textContent = error.message; });
+    } finally {
+      for (const field of enabled) field.disabled = false;
+      update();
+    }
+  });
+  anchoredSheet(trigger, title, form);
+}
+
+function createShell(kind, payload, form, failed) {
+  const revision = viewRevision;
+  return changeWorkspace(kind, payload, { failed, confirmed(pane) {
+    if (revision !== viewRevision || (form && !form.isConnected)) return;
+    if (form) closeSheet();
+    paintWorkspaceCatalog();
+    const machine = machines.find(({ id }) => id === payload.node);
+    const session = machine?.sessions?.find(({ id }) => id === (payload.session || pane.session));
+    if (!session) return;
+    const item = withMachine({ ...session, sessionRecord: true }, machine);
+    const key = recordKey(item);
+    const alreadyOpen = opened && key === activeKey && route === 'sessions';
+    if (alreadyOpen) rememberWorkspaceView();
+    expandedSessions.add(key);
+    expandedSessionWindows.set(key + '/window/' + pane.window, true);
+    selectedPane.set(key, pane.key);
+    if (alreadyOpen) {
+      paintWorkspace();
+      save('pushState', true, null, true);
+    } else openRecord(item, { node: scope === 'all' ? scope : machine.id });
+  } });
+}
+
 function shellSheet(item = active, trigger = byId('new-shell')) {
   if (route !== 'sessions' || !item?.pane) return;
   const key = recordKey(item);
@@ -3685,20 +3800,14 @@ function shellSheet(item = active, trigger = byId('new-shell')) {
     if (submit.disabled) return;
     submit.disabled = true;
     closeSheet();
-    const revision = viewRevision;
-    expandedSessions.add(key);
-    await changeWorkspace('pane', {
+    await createShell('pane', {
       node: item.node, session: item.id, anchor: anchor.key, split: placement.value === 'split',
-    }, { confirmed(pane) {
-      if (revision !== viewRevision) return;
-      selectedPane.set(key, pane.key);
-      openRecord(item);
-    } });
+    });
   });
   anchoredSheet(trigger, t('newTerminal'), form);
 }
 
-const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/api/agents', pane: '/api/panes' };
+const workspaceOperations = { pin: '/api/pins', close: '/api/close', agent: '/api/agents', pane: '/api/panes', session: '/api/sessions' };
 
 function paintWorkspaceCatalog() {
   machines = workspaceChanges.view();
@@ -3713,7 +3822,7 @@ function paintWorkspaceCatalog() {
   }
 }
 
-async function changeWorkspace(kind, payload, { detail, confirmed } = {}) {
+async function changeWorkspace(kind, payload, { detail, confirmed, failed } = {}) {
   const edit = workspaceChanges.begin(kind, payload, detail);
   paintWorkspaceCatalog();
   let receipt;
@@ -3722,7 +3831,8 @@ async function changeWorkspace(kind, payload, { detail, confirmed } = {}) {
   } catch (error) {
     if (workspaceChanges.rollback(edit)) {
       paintWorkspaceCatalog();
-      toast(error.message);
+      if (failed) failed(error);
+      else toast(error.message);
       refresh();
     }
     return false;

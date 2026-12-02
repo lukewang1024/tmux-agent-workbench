@@ -70,11 +70,26 @@ function addPane(session, pane) {
   return { ...session, windows, pane: session.pane || pane };
 }
 
+function addSession(machine, name, pane) {
+  if (machine.sessions?.some((session) => session.id === pane.session)) {
+    return { ...machine, sessions: machine.sessions.map((session) =>
+      session.id === pane.session ? addPane(session, pane) : session) };
+  }
+  const session = addPane({ id: pane.session, title: name, agentCount: 0 }, pane);
+  const sidebar = machine.sidebar?.sessionRows ? {
+    ...machine.sidebar, sessionRows: [...machine.sidebar.sessionRows, session.id],
+  } : machine.sidebar;
+  return { ...machine, sessions: [...(machine.sessions || []), session], sidebar };
+}
+
 function observed(machine, { kind, payload, receipt }) {
   if (!machine?.snapshotAvailable) return false;
   if (kind === 'pin') return pinned(machine, payload) === payload.pinned;
   if (kind === 'agent') return hasAgent(machine, receipt.pane.key);
-  if (kind === 'pane') return machine.sessions?.some((session) => session.id === payload.session && hasPane(session, receipt.key));
+  if (kind === 'pane' || kind === 'session') {
+    const id = kind === 'pane' ? payload.session : receipt.session;
+    return machine.sessions?.some((session) => session.id === id && hasPane(session, receipt.key));
+  }
   if (payload.scope === 'pane') return !machine.sessions?.some((session) => hasPane(session, payload.pane));
   const matches = closesAgent(payload);
   return !machine.agents?.some(matches) && !machine.pinnedAgents?.some(matches);
@@ -138,6 +153,7 @@ export class WorkspaceChanges {
         }
         if (kind === 'pane') machine = { ...machine, sessions: (machine.sessions || []).map((session) =>
           session.id === payload.session ? addPane(session, receipt) : session) };
+        if (kind === 'session' && receipt) machine = addSession(machine, payload.name, receipt);
       }
       return machine;
     });

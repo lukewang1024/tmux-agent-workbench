@@ -1449,6 +1449,15 @@ test('Sidebar pins share tmux options and session shells target the selected ses
     const catalog = await node.catalog();
     assert.deepEqual(catalog.sessions[0].windows.flatMap(({ panes }) => panes.map(({ pane }) => pane)), [anchor, shell.pane, split.pane]);
     assert.equal(catalog.terminals.filter(({ kind }) => kind === 'shell').length, 2);
+    await assert.rejects(node.request('create-session', { name: '#{session_name}' }), { status: 400 });
+    const named = await node.request('create-session', { name: 'Shell Session' });
+    assert.notEqual(named.session, session);
+    assert.equal(tmux('display-message', '-p', '-t', named.pane, '#{session_name} #{window_name}'), 'Shell Session Shell');
+    await assert.rejects(node.request('create-session', { name: 'Shell Session' }), { status: 409 });
+    tmux('link-window', '-s', session + ':' + shell.window, '-t', named.session + ':');
+    const linked = await node.create(true, named.session, shell.key);
+    assert.equal(linked.session, named.session);
+    assert.equal(linked.window, shell.window);
   } finally {
     node.close();
     tmux('kill-server');

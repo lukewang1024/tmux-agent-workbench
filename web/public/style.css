@@ -1171,7 +1171,10 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay:popover-open::backdrop { background: transparent; }
 .overlay[data-menu]:popover-open > .sheet { padding: 4px; }
 .overlay[data-menu]:popover-open .sheet-head { display: none; }
-#overlay:popover-open:has(#navigation-actions:not([hidden])) { width: min(300px, 100% - 16px); }
+#overlay:has(#navigation-actions:not([hidden])) { --main-nav-width: 248px; }
+#overlay[open]:has(#navigation-actions:not([hidden])) > .sheet { width: min(100%, var(--main-nav-width)); }
+#overlay:popover-open:has(#navigation-actions:not([hidden])) { width: min(var(--main-nav-width), 100% - 16px); }
+.sheet-head:has(#navigation-actions:not([hidden])) .sheet-title-group { flex: none; white-space: nowrap; }
 #overlay:popover-open .sheet-head:has(#navigation-actions:not([hidden])) { display: flex; margin: 0; padding-inline-start: 7px; }
 #overlay:popover-open .sheet-head:has(#navigation-actions:not([hidden])) h2 { font-size: 14px; }
 .overlay:popover-open .sheet-row { min-height: 35px; border: 0; border-radius: 6px; }

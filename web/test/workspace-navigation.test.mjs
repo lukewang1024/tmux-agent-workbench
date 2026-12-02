@@ -413,7 +413,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   page.setDefaultTimeout(6500);
   const direction = '01944000-1111-7777-aaaa-555555555555';
   const node = { id: 'local', name: 'Local machine', state: 'online',
-    snapshotAvailable: true, agentSessionCreation: true, directionSubdirectionCreation: true,
+    snapshotAvailable: true, agentSessionCreation: true, terminalSessionCreation: true, directionSubdirectionCreation: true,
     sidebar: { sort: 'grouped', directionLaunch: true, agentRows: [] },
     sessions: [{ id: '$2', title: 'Delivery', pane: { key: '1.2.3.4', direction } }], agents: [] };
   const remote = { id: 'peer', name: 'Remote machine', state: 'online', snapshotAvailable: true,
@@ -472,7 +472,17 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
 
   await header.locator('#new-agent').click();
   const menu = page.locator('#sheet-body');
-  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Executor', 'Task']);
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Executor']);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+3');
+  await page.waitForURL('**/sessions');
+  await header.locator('#new-agent').click();
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Session', 'Window', 'Pane']);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+2');
+  await page.waitForURL('**/tasks');
+  await header.locator('#new-agent').click();
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Task']);
   await menu.getByRole('button', { name: 'Task', exact: true }).click();
   await menu.getByRole('textbox', { name: 'Task title' }).fill('Verify the new toolbar');
   await menu.getByRole('textbox', { name: 'Task brief' }).fill('Confirm all the creation paths.');
@@ -1594,6 +1604,7 @@ test('Main nav keeps its update badge until the app is current on mobile and des
     let state = 'working';
     await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [{ ...agent, state }],
+      agentSessionCreation: true, sidebar: { directionLaunch: true },
     }] } }));
     try {
       await page.goto(origin + '/agents');
@@ -1625,6 +1636,7 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       assert.equal(await upgrade.isVisible(), false);
       await navigation.click();
       await upgrade.waitFor();
+      assert.ok((await page.locator('#overlay > .sheet').boundingBox()).width <= 250);
       assert.equal(await upgrade.locator('use').getAttribute('href'), '#icon-upgrade');
       const [label, updateButton, gear] = await Promise.all([
         page.getByRole('heading', { name: 'Main nav', exact: true }).boundingBox(),

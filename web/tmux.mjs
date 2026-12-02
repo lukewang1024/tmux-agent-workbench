@@ -460,7 +460,7 @@ export class LocalNode {
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
-      imagePrompts: true, agentSessionCreation: true, chatSpeed: true, chatQueue: true,
+      imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
       ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
@@ -479,10 +479,10 @@ export class LocalNode {
     return pane;
   }
 
-  async verify(target) {
+  async verify(target, location = target.pane) {
     let current;
     try {
-      current = paneFrom((await this.tmux(['display-message', '-p', '-t', target.pane, paneFormat])).trimEnd());
+      current = paneFrom((await this.tmux(['display-message', '-p', '-t', location, paneFormat])).trimEnd());
     } catch {
       throw new Failure(404, 'Pane closed or no longer accessible.');
     }
@@ -1282,14 +1282,29 @@ export class LocalNode {
     }
   }
 
-  async create(split, session, anchor) {
+  async createSession(name) {
+    return this.create(false, undefined, undefined, newSessionName(name));
+  }
+
+  async create(split, session, anchor, name) {
     let output;
-    if (session) {
+    let splitWindow;
+    if (name !== undefined) {
+      try {
+        output = await this.tmux(['new-session', '-d', '-s', name, '-n', 'Shell',
+          '-c', homedir(), '-P', '-F', '#{pane_id}']);
+      } catch (error) {
+        if (/^duplicate session:/m.test(error.stderr || '')) throw new Failure(409, 'A tmux Session with that name already exists.');
+        throw new Failure(502, 'Could not create the tmux Session.');
+      }
+    } else if (session) {
       const pane = (await this.panes()).find((item) => item.session === session && item.key === anchor);
       if (!pane || typeof split !== 'boolean') throw new Failure(409, 'The target changed. Refresh the list and try again.');
-      const live = await this.verify(pane);
+      const location = session + ':' + pane.window + '.' + pane.pane;
+      const live = await this.verify(pane, location);
       if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
-      const placement = split ? ['split-window', '-t', pane.pane] : ['new-window', '-t', session + ':', '-n', 'Shell'];
+      const placement = split ? ['split-window', '-t', location] : ['new-window', '-t', session + ':', '-n', 'Shell'];
+      if (split) splitWindow = pane.window;
       output = await this.tmux([...placement, '-d', '-P', '-F', '#{pane_id}', '-c', '#{pane_current_path}']);
     } else if (split) {
       const target = await this.pane(split);
@@ -1308,14 +1323,15 @@ export class LocalNode {
     if (!/^%\d+$/.test(id)) throw new Failure(502, 'tmux did not return a Pane ID.');
     try {
       await this.tmux(['set-option', '-p', '-t', id, '@workbench-web-pane', split ? 'split' : 'window']);
-      const pane = paneFrom((await this.tmux(['display-message', '-p', '-t', id, paneFormat])).trimEnd());
+      const location = splitWindow ? session + ':' + splitWindow + '.' + id : id;
+      const pane = paneFrom((await this.tmux(['display-message', '-p', '-t', location, paneFormat])).trimEnd());
       if (!pane) throw new Failure(502, 'The new Pane exited before it could be opened.');
       return pane;
     } catch (error) {
       // This ID was returned by the just-completed create operation.
       await this.tmux(['kill-pane', '-t', id]).catch(() => {});
       throw error;
-    }
+    } finally { this.recentSnapshot = null; }
   }
 
   append(watch, chunk) {
@@ -1488,6 +1504,7 @@ export class LocalNode {
       case 'change-chat-permission': return this.changePermission(args);
       case 'slash-command': return this.slashCommand(args);
       case 'create': return this.create(args.split, args.session, args.anchor);
+      case 'create-session': return this.createSession(args.name);
       case 'open': return this.watchOpen(args.pane);
       case 'read': return this.watchRead(args.watch, args.after);
       case 'input': {
