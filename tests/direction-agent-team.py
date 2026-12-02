@@ -588,15 +588,25 @@ def main():
                 assert tmux('display-message', '-p', '-t', owner, '#{pane_pid}') == owner_pid
                 assert not any(member['pane'] == owner and member.get('completed')
                                for member in success(actor(expert, 'status'))['members'])
-                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == {'queued': True}
+                staged = {'staged': True, 'delivery': 'after-turn'}
+                hook(owner, child_thread, 'UserPromptSubmit')
+                hook(sibling, sibling_thread, 'UserPromptSubmit')
+                assert success(actor(owner, 'report', '--message', 'fixture intermediate update')) == staged
+                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == staged
                 member_report = "中文汇报\n\n保留 '内容' 和正文末尾的换行\n"
                 assert success(actor(sibling, 'report', '--message', member_report,
-                                     env={'TMUX_PANE': expert})) == {'queued': True}
+                                     env={'TMUX_PANE': expert})) == staged
+                assert not any(' · Subagent report · ' in row[4] for row in queue_records())
                 failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
                 failure(actor(ordinary[0], 'report', '--message', 'forbidden', env={'TMUX_PANE': sibling}),
                         'not in a managed direction')
                 failure(human('report', '--message', 'forbidden'), 'run from a Workbench agent pane')
+                hook(owner, child_thread, 'Stop')
+                hook(sibling, sibling_thread, 'Stop')
+                wait(lambda: len([row for row in queue_records() if ' · Subagent report · ' in row[4]]) >= 2,
+                     'completed executors did not deliver their reports')
                 records = queue_records()
+                assert not any('fixture intermediate update' in row[4] for row in records)
                 rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
                 retry = ['queue', '--thread', child_thread, '--message',
                          f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']

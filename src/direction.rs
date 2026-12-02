@@ -16,6 +16,9 @@ use crate::server::ServerIdentity;
 use crate::status_menu::shell_quote;
 use crate::tmux::Tmux;
 
+mod reports;
+pub use reports::stage_report;
+
 pub const SESSION_OPTION: &str = "@workbench_direction";
 pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
 pub(crate) const TITLE_OPTION: &str = "@workbench_direction_title";
@@ -30,7 +33,7 @@ const WINDOW_TITLE: &str = "Owner";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
 const EXPERT_PROMPT: &str = "Read AGENTS.md and adopt the direction expert role. Wait for user guidance or a Workbench message before taking action.";
-const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Send one closing report per assignment with outcomes, verification, and any blockers using tmux-agent-workbench direction report --message '...'. Send an interim report for other blockers or when the user asks for an update. Request human decisions with tmux-agent-workbench direction confirmations request --title '...' --message '...'. If the user settles a listed item in chat, record it with tmux-agent-workbench direction confirmations resolve --id ID --message '...'.";
+const SUBAGENT_PROMPT: &str = "You are a Workbench direction subagent. Keep work scoped to assignments from the user and this direction’s expert. Write one closing report per assignment with outcomes, verification, and remaining blockers using tmux-agent-workbench direction report --message '...'. Workbench delivers your latest report when your turn finishes. Keep progress in your own conversation or task card. Request human decisions with tmux-agent-workbench direction confirmations request --title '...' --message '...'. If the user settles a listed item in chat, record it with tmux-agent-workbench direction confirmations resolve --id ID --message '...'.";
 const SUBDIRECTION_PROMPT: &str = "Read AGENTS.md and adopt the subdirection owner role. Wait for user guidance or an assignment from the direction owner.";
 const ASSIGNED_SUBDIRECTION_PROMPT: &str =
     "Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.";
@@ -129,6 +132,7 @@ pub struct Identity {
 struct VerifiedCaller {
     identity: Identity,
     title: String,
+    instance: String,
     codex_thread: Option<Uuid>,
     panes: Vec<PaneRole>,
     snapshot: Snapshot,
@@ -1022,6 +1026,7 @@ fn verified_caller(
     Ok(VerifiedCaller {
         identity,
         title: title.clone(),
+        instance: caller.instance_id.clone(),
         codex_thread: (caller.kind == AgentKind::Codex)
             .then_some(caller.hook_session_id.as_deref())
             .flatten()
@@ -1364,13 +1369,13 @@ pub fn complete(
 pub fn send(
     paths: &Paths,
     server: &ServerIdentity,
-    target: Option<&str>,
+    target: &str,
     message: &str,
     title: Option<&str>,
 ) -> Result<bool, String> {
     validate_message(message)?;
     let title = title.map(member_title).transpose()?;
-    let _lock = target.is_some().then(|| lock(paths, server)).transpose()?;
+    let _lock = lock(paths, server)?;
     let caller = require_caller(paths, server)?;
     let identity = &caller.identity;
     let members = || {
@@ -1379,8 +1384,8 @@ pub fn send(
             .iter()
             .filter(|pane| !pane.dead && pane.direction == identity.direction)
     };
-    let destination = match (target, identity.role) {
-        (Some(target), Role::DirectionOwner) => {
+    let destination = match identity.role {
+        Role::DirectionOwner => {
             let pane = members()
                 .find(|pane| pane.pane == target && pane.pane != identity.pane)
                 .ok_or("choose a different member of this direction")?;
@@ -1389,9 +1394,6 @@ pub fn send(
             }
             pane
         }
-        (None, Role::Subagent | Role::SubdirectionOwner) => members()
-            .find(|pane| pane.is_expert())
-            .ok_or("the direction owner is unavailable")?,
         _ => {
             return Err(
                 "only the direction owner can assign, and members report to the owner".into(),
@@ -1422,11 +1424,7 @@ pub fn send(
         .as_deref()
         .filter(|thread| Uuid::parse_str(thread).is_ok())
         .ok_or("the recipient has no verified Codex thread yet")?;
-    let body = if target.is_some() {
-        assignment(&identity.pane, message)
-    } else {
-        report(&identity.pane, &caller.title, message)
-    };
+    let body = assignment(&identity.pane, message);
     queue(thread, &body)?;
     let title_applied = if let Some(title) = title {
         match crate::task_title::set_direction_title(
@@ -1447,8 +1445,7 @@ pub fn send(
     } else {
         false
     };
-    if target.is_some()
-        && destination.completed()
+    if destination.completed()
         && let Err(error) = tmux(
             &Tmux::new(server.clone()),
             &[
@@ -1540,6 +1537,7 @@ fn repair_legacy_exit_policy(tmux_command: &Tmux, owner: &PaneRole) -> Result<()
 pub(crate) struct Maintenance {
     exit_checks: HashMap<String, Option<Instant>>,
     attempts: HashMap<String, Instant>,
+    reports: reports::Delivery,
 }
 
 impl Maintenance {
@@ -1551,6 +1549,9 @@ impl Maintenance {
         roles: &[PaneRole],
         closed: &HashSet<String>,
     ) {
+        if let Err(error) = self.reports.update(paths, server, snapshot, roles, closed) {
+            eprintln!("tmux-agent-workbench: direction report delivery: {error}");
+        }
         let tmux_command = Tmux::new(server.clone());
         let mut directions = HashMap::new();
         for pane in roles

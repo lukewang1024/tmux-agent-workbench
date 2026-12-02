@@ -2352,7 +2352,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     message,
                 } => {
                     let title_applied =
-                        direction::send(&paths, &server, Some(&pane), &message, title.as_deref())?;
+                        direction::send(&paths, &server, &pane, &message, title.as_deref())?;
                     let mut result = serde_json::json!({ "queued": true });
                     if title.is_some() {
                         result["titleApplied"] = serde_json::json!(title_applied);
@@ -2360,8 +2360,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     result
                 }
                 DirectionCommand::Report { message } => {
-                    direction::send(&paths, &server, None, &message, None)?;
-                    serde_json::json!({ "queued": true })
+                    direction::stage_report(&paths, &server, &message)?;
+                    serde_json::json!({ "staged": true, "delivery": "after-turn" })
                 }
                 DirectionCommand::Confirmations { command } => {
                     use tmux_agent_workbench::confirmations::Board;

@@ -426,8 +426,9 @@ Experts and subagents can see the current roster with
 with `direction spawn --title '<task title>' --message '…'` or give an existing
 subagent a new title and assignment with
 `direction assign --pane %123 --title '<task title>' --message '…'`.
-A subagent can send a progress report with `direction report --message '…'`.
-Message delivery uses the live recipient's Codex thread.
+A subagent can leave a closing report with `direction report --message '…'`.
+Workbench keeps the latest draft per executor and delivers it to the live
+Owner's Codex thread when that executor's turn finishes.
 
 For a decision a user needs to make, use
 `tmux-agent-workbench direction confirmations request --title 'Decision' --message 'Context and question'`.

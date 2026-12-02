@@ -7,13 +7,14 @@ direction windows are assigned by the direction owner.
 
 Send one closing report per assignment with outcomes, verification, and any
 blockers using `tmux-agent-workbench direction report --message '...'`.
+Workbench sends your latest report when the turn ends. Record intermediate
+progress in your own conversation or task card.
 When you need a human decision, run
 `tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
 The direction owner sees the same item. When the user settles an item in
 chat, use `tmux-agent-workbench direction confirmations list` to find its ID,
 then run `tmux-agent-workbench direction confirmations resolve --id ID --message 'answer'`.
 Workbench records and forwards the answer. Handle each confirmation ID once.
-Send an interim report for other blockers or when the user asks for an update.
 Route requests involving another subdirection through
 the direction owner.
 
