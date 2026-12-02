@@ -164,6 +164,7 @@ const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
 let kanbanTaskView;
+let kanbanConfirmationReturn;
 let visibleConfirmationContext;
 const chatQueue = mountChatQueue({
   t,
@@ -206,7 +207,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
   readFile: (target, path) => api('/api/file-preview', 'POST', { ...target, path }),
 });
 const setDetailBackLabel = bindBackButton(byId('back'), back);
-const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent });
+const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   states, names: stateNames,
@@ -2513,6 +2514,45 @@ function clearConfirmationContext(keep) {
   }
 }
 
+function confirmationTask(machine, requester, item) {
+  if (!localAccess || machine?.id !== 'local') return null;
+  if (Number.isSafeInteger(item.taskId) && item.taskId > 0) return { id: item.taskId };
+  // Older requests named their task in the title. Verify the assignment before opening it.
+  const id = Number(/^(?:Task\s+)?#([1-9]\d{0,15})(?:\s|$)/i.exec(item.title)?.[1]);
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  const direction = confirmationRequester(machine, requester.thread)?.direction;
+  return { id, legacyRequester: { thread: requester.thread, direction } };
+}
+
+function confirmationTaskButton(task, returnConfirmationId) {
+  if (!task) return null;
+  const control = button(t('kanbanOpenTask', { id: task.id }), 'plain confirmation-task-link', async () => {
+    const revision = viewRevision;
+    let initialTask;
+    if (task.legacyRequester) {
+      const { thread, direction } = task.legacyRequester;
+      control.disabled = true;
+      try {
+        initialTask = await api('/api/kanban/' + task.id);
+        if (initialTask.executor?.thread !== thread && (!direction || initialTask.owner?.direction !== direction)) {
+          initialTask = null;
+        }
+      } catch (error) {
+        if (revision === viewRevision && control.isConnected) toast(error.status === 404 ? t('confirmationTaskUnavailable') : error.message);
+        return;
+      } finally { control.disabled = false; }
+      if (revision !== viewRevision || !control.getClientRects().length) return;
+      if (!initialTask) { toast(t('confirmationTaskUnavailable')); return; }
+    }
+    if (returnConfirmationId) mainSheet.close();
+    showKanbanTask({ id: task.id, title: initialTask?.title || t('kanbanNotice', { id: task.id }) },
+      returnConfirmationId ? null : control, { initialTask, returnConfirmationId, reuse: !returnConfirmationId });
+  });
+  control.prepend(glyph('kanban'));
+  control.setAttribute('aria-haspopup', 'dialog');
+  return control;
+}
+
 function showConfirmationRequest(context, message) {
   clearConfirmationContext();
   const card = make('aside', 'confirmation-context-card workbench-message');
@@ -2523,6 +2563,8 @@ function showConfirmationRequest(context, message) {
   const label = make('div', 'message-meta');
   label.append(glyph('select'), make('span', '', t('confirmationOriginalRequest')));
   card.append(label, title, make('p', 'confirmation-message', context.message));
+  const task = confirmationTaskButton(context.task);
+  if (task) card.append(task);
   if (message) message.prepend(card);
   else byId('history').insertBefore(card, byId('messages'));
   visibleConfirmationContext = { context, card };
@@ -2538,7 +2580,8 @@ function openConfirmationContext(machine, requester, item, origin) {
     confirmationReturn: { ...origin, id: item.id } });
   openRecord(withMachine(agent, machine), {
     target: 'agents', node: scope === 'all' ? scope : machine.id,
-    confirmationContext: { id: item.id, title: item.title, message: item.message, createdAt: item.createdAt },
+    confirmationContext: { id: item.id, title: item.title, message: item.message, createdAt: item.createdAt,
+      task: confirmationTask(machine, requester, item) },
   });
 }
 
@@ -2616,6 +2659,10 @@ function createConfirmationBoard(target) {
   return confirmationBoard({
     t,
     canSkip: () => machines.some(({ id, confirmationSkip }) => id === target.node && confirmationSkip),
+    taskAction(requester, item) {
+      const machine = machines.find(({ id }) => id === target.node);
+      return confirmationTaskButton(confirmationTask(machine, requester, item), item.id);
+    },
     read(before) {
       return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }));
     },
@@ -2770,13 +2817,14 @@ function setKanbanTaskLocation(id) {
   if (url.href !== location.href) history.replaceState(history.state, '', url);
 }
 
-function showKanbanTask(task, trigger, confirmationId) {
+function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse } = {}) {
   if (!localAccess) { toast(t('kanbanTaskError')); return; }
+  kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
   const taskBody = byId('kanban-task-body');
-  if (confirmationId && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
-    kanbanTaskSheet.open({ drawer: mobile.matches });
+  if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
+    kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
     setKanbanTaskLocation(task.id);
-    kanbanTaskView.focusConfirmation(confirmationId);
+    if (confirmationId) kanbanTaskView.focusConfirmation(confirmationId);
     return;
   }
   const heading = byId('kanban-task-heading');
@@ -2813,7 +2861,7 @@ function showKanbanTask(task, trigger, confirmationId) {
   kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
   setKanbanTaskLocation(task.id);
   if (confirmationId) details.focusConfirmation(confirmationId);
-  details.open();
+  details.open(initialTask);
 }
 
 function onlineLocalMachine() {
@@ -3612,6 +3660,7 @@ function signedOut() {
   settingsEditor = openChatActivity = null;
   confirmationBoards.clear();
   kanbanTaskView = null;
+  kanbanConfirmationReturn = null;
   workspaceChanges.clear();
   machines = [];
   workspaceSearch.reset();
@@ -3762,7 +3811,13 @@ byId('chat-menu').addEventListener('click', (event) => {
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
-kanbanTaskDialog.addEventListener('close', () => { if (!kanbanTaskDialog.open) setKanbanTaskLocation(null); });
+kanbanTaskDialog.addEventListener('close', () => {
+  if (kanbanTaskDialog.open) return;
+  setKanbanTaskLocation(null);
+  const origin = kanbanConfirmationReturn;
+  kanbanConfirmationReturn = null;
+  if (origin?.revision === viewRevision) showChatActivity(origin.id);
+});
 byId('previous-message').addEventListener('click', jumpToPreviousMessage);
 byId('chat-to-bottom').addEventListener('click', ({ currentTarget }) => {
   if (document.activeElement === currentTarget) byId('history').focus({ preventScroll: true });
@@ -4092,7 +4147,7 @@ window.addEventListener('popstate', (event) => {
   linkPanel.restore(route === 'agents' && Boolean(saved.linkPreview), sameChat);
   if (route === 'agents') restoreAgentTerminal(saved.agentTerminal);
   if (saved.confirmationReturn?.activity) showChatActivity(saved.confirmationReturn.id);
-  else if (saved.confirmationReturn?.task) showKanbanTask(saved.confirmationReturn.task, null, saved.confirmationReturn.id);
+  else if (saved.confirmationReturn?.task) showKanbanTask(saved.confirmationReturn.task, null, { confirmationId: saved.confirmationReturn.id });
   else if (kanbanTaskId(url)) openWorkbenchLink(url);
   if (saved.confirmationContext) void jumpToConfirmationRequest(saved.confirmationContext);
 });
@@ -4146,7 +4201,6 @@ chatForm.addEventListener('pointerdown', (event) => {
 function watchAppUpdates() {
   const worker = navigator.serviceWorker;
   if (!worker) return;
-  let reportedVersion;
   function checkVersion() { worker.controller?.postMessage('workbench-version'); }
   worker.addEventListener('message', (event) => {
     if (event.source !== worker.controller) return;
@@ -4159,11 +4213,8 @@ function watchAppUpdates() {
       refresh(true);
       return;
     }
-    if (type !== 'workbench-version' || typeof version !== 'string' || version === reportedVersion) return;
-    reportedVersion = version;
-    if (version === appVersion) notifications.remove('app-update');
-    else notifications.publish({ key: 'app-update', title: t('updateReady'), icon: 'download', public: true,
-      actionLabel: t('reloadApp'), action: () => location.reload() });
+    if (type !== 'workbench-version' || typeof version !== 'string') return;
+    notifications.setAppUpdate(version === appVersion ? null : version);
   });
   worker.addEventListener('controllerchange', checkVersion);
   return worker.register('/sw.js', { updateViaCache: 'none' }).then((registration) => {

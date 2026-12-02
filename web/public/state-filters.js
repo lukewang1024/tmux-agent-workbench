@@ -21,8 +21,11 @@ export function mountStateFilters(root, { states, names, onToggle }) {
   function fit() {
     if (root.hidden || !toolbar.clientWidth) { close(); return; }
     const gap = parseFloat(getComputedStyle(toolbar).columnGap) || 0;
-    const occupied = fixedControls.reduce((width, control) => width + control.offsetWidth, 0);
-    const compact = toolbar.clientWidth < strip.offsetWidth + occupied + fixedControls.length * gap;
+    const occupied = fixedControls.reduce((total, control) => {
+      const width = control.offsetWidth;
+      return total + (width ? width + gap : 0);
+    }, 0);
+    const compact = toolbar.clientWidth < strip.offsetWidth + occupied;
     const focus = document.activeElement;
     const changed = compact !== root.hasAttribute('data-compact');
     root.toggleAttribute('data-compact', compact);
@@ -66,6 +69,7 @@ export function mountStateFilters(root, { states, names, onToggle }) {
   const observer = new ResizeObserver(fit);
   observer.observe(toolbar);
   observer.observe(strip);
+  for (const control of fixedControls) observer.observe(control);
   return {
     close,
     setVisible(visible) {

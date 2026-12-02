@@ -563,10 +563,12 @@ test('original confirmation messages load older context and Back restores the sa
   const thread = '01944000-1111-7777-aaaa-555555555556';
   const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' };
   const agent = { id: 'requester', title: 'Build requester', kind: 'codex', state: 'idle', pane, chat: true,
-    thread, confirmationThread: thread, confirmationCount: 1 };
+    thread, confirmationThread: thread, confirmationCount: 1, direction: 'scope' };
   const confirmation = { id, title: 'Approve scope', message: 'Use the wider scope?', participants: [{ title: agent.title, thread }],
-    createdAt: Date.parse('2026-01-01T12:00:03Z') };
-  const task = { id: 10, title: 'Review scope', state: 'blocked', confirmations: [confirmation] };
+    createdAt: Date.parse('2026-01-01T12:00:03Z'), taskId: 10 };
+  const task = { id: 10, title: 'Review scope', state: 'blocked', confirmations: [confirmation],
+    owner: { direction: agent.direction, name: 'Scope' } };
+  let listedConfirmation = confirmation;
   let showReceipt = true;
   let showAnnouncement = true;
   const message = (id, role, text, time, extras) => ({ id, role, text, time: '2026-01-01T12:' + time + 'Z', ...extras });
@@ -586,7 +588,7 @@ test('original confirmation messages load older context and Back restores the sa
             ...(showReceipt ? { confirmationRequests: [id] } : { invocation: confirmation.title + '\n' + confirmation.message }) }] }),
         message(6, 'assistant', showAnnouncement ? 'Please choose an option in confirmation ' + id + '.' : 'Waiting for the decision', '00:04'),
       ] } : { before: 100, messages: [message(100, 'assistant', 'Later discussion\n\n'.repeat(45), '30:00')] } });
-    if (url.pathname === '/api/confirmations') return route.fulfill({ json: { items: [confirmation] } });
+    if (url.pathname === '/api/confirmations') return route.fulfill({ json: { items: [listedConfirmation] } });
     if (url.pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task] } });
     if (url.pathname === '/api/kanban/10') return route.fulfill({ json: task });
     return route.fulfill({ json: {} });
@@ -595,7 +597,8 @@ test('original confirmation messages load older context and Back restores the sa
   const kanban = page.locator('#kanban-task-dialog');
   const openAndReturn = async (panel, useBrowserBack, sourceId) => {
     const summary = panel.locator('.confirmation-item summary');
-    await summary.getByText(confirmation.title).click();
+    await summary.getByText(confirmation.title).waitFor();
+    if (await panel.locator('.confirmation-item').getAttribute('open') === null) await summary.click();
     const draft = panel.getByRole('textbox', { name: 'Your answer' });
     await draft.fill('Draft answer to keep');
     await panel.getByRole('button', { name: 'Open original message', exact: true }).click();
@@ -605,6 +608,10 @@ test('original confirmation messages load older context and Back restores the sa
     await request.getByRole('heading', { name: confirmation.title }).waitFor();
     assert.equal(await request.getByText(confirmation.message, { exact: true }).isVisible(), true);
     assert.equal(await request.evaluate((element) => document.activeElement === element), true);
+    await request.getByRole('button', { name: 'Open task #10', exact: true }).click();
+    await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await kanban.locator('#kanban-task-close').click();
+    await kanban.waitFor({ state: 'hidden' });
     if (!showAnnouncement) assert.equal(await original.locator('.message-tools[open]').count(), 1);
     assert.equal(await page.locator('.confirmation-context-card').count(), 1);
     assert.equal(await page.locator('#messages').getByText('The original scope question').count(), 1);
@@ -624,7 +631,25 @@ test('original confirmation messages load older context and Back restores the sa
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-activity').click();
+    await activity.locator('.confirmation-item summary').getByText(confirmation.title).click();
+    const draft = activity.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Preserved across the task modal');
+    await activity.getByRole('button', { name: 'Open task #10', exact: true }).click();
+    await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await kanban.locator('#kanban-task-close').click();
+    await draft.waitFor();
+    assert.equal(await draft.inputValue(), 'Preserved across the task modal');
     await openAndReturn(activity, false, 6);
+    listedConfirmation = { ...confirmation, taskId: undefined, title: '#10 Approve scope' };
+    await page.reload();
+    await page.locator('#chat-activity').click();
+    await activity.locator('.confirmation-item summary').getByText(listedConfirmation.title).click();
+    await activity.getByRole('button', { name: 'Open task #10', exact: true }).click();
+    await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await kanban.locator('#kanban-task-close').click();
+    await activity.getByRole('button', { name: 'Open original message', exact: true }).waitFor();
+    assert.equal(await page.locator('#kanban-task-dialog').isVisible(), false);
+
     showReceipt = false;
     showAnnouncement = false;
     await page.goto(origin + '/kanban/10');
@@ -916,6 +941,75 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.equal(await second.locator('[data-collapsed]').count(), 1);
   } finally {
     await page.close();
+  }
+});
+
+test('one version notice stays pinned and the toolbar offers the same update on mobile and desktop', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'verify', title: 'Verify upgrade', kind: 'codex', state: 'working',
+    pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.addInitScript(() => {
+      const workers = new EventTarget();
+      const controller = { postMessage() {} };
+      workers.controller = controller;
+      workers.register = async () => ({ update: async () => {} });
+      Object.defineProperty(navigator, 'serviceWorker', { value: workers });
+      window.reportFixtureVersion = (version) => workers.dispatchEvent(Object.assign(new Event('message'), {
+        source: controller, data: { type: 'workbench-version', version },
+      }));
+    });
+    let state = 'working';
+    await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [{ ...agent, state }],
+    }] } }));
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
+      const upgrade = page.getByRole('button', { name: 'Update Workbench', exact: true });
+      const trigger = page.locator('#notification-trigger');
+      const center = page.locator('#notification-center');
+      const list = center.locator('#notification-list');
+      assert.equal(await upgrade.isVisible(), false);
+      const version = (hash) => page.evaluate((value) => window.reportFixtureVersion(value), hash);
+      await version('0011223344556677');
+      await version('0011223344556677');
+      await upgrade.locator('.update-badge').waitFor();
+      assert.equal(await trigger.getAttribute('aria-label'), '1 notification');
+      const plus = page.locator('#new-agent');
+      const controls = [page.locator('#search-trigger'), upgrade, trigger, plus];
+      const bounds = await Promise.all(controls.map((control) => control.boundingBox()));
+      assert.ok(bounds.every(({ x, width }, index) => x >= 0 && x + width <= (bounds[index + 1]?.x || (mobile ? 320 : 1440))));
+      state = 'done';
+      await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '2');
+      await trigger.click();
+      const rows = list.locator('.notification-row');
+      assert.match(await rows.first().innerText(), /New version ready/);
+      assert.match(await rows.nth(1).innerText(), /Verify upgrade/);
+      await version('1122334455667788');
+      assert.equal(await list.locator('[data-app-update]').count(), 1);
+      await center.locator('#notification-clear').click();
+      assert.equal(await rows.count(), 1);
+      assert.match(await rows.first().innerText(), /New version ready/);
+      const current = await page.locator('script[type="module"][src^="/app.js"]').evaluate((script) => new URL(script.src).searchParams.get('v'));
+      await version(current);
+      await upgrade.waitFor({ state: 'hidden' });
+      assert.equal(await rows.count(), 0);
+      await trigger.click();
+      await version('aabbccddeeff1122');
+      const reloaded = page.waitForEvent('framenavigated', { predicate: (frame) => frame === page.mainFrame() });
+      await upgrade.click();
+      await reloaded;
+      await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
+      assert.equal(await upgrade.isVisible(), false);
+    } finally {
+      await page.close();
+    }
   }
 });
 

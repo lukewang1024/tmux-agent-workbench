@@ -171,19 +171,19 @@ export function kanbanTaskDetails(id, {
     if (confirmationId) confirmations?.focus(confirmationId);
   }
 
-  async function open() {
+  async function open(initialTask) {
     const loading = make('p', 'sheet-note', t('kanbanLoading'));
     loading.setAttribute('role', 'status');
     panel.replaceChildren(loading);
     try {
-      const task = await readTask(id);
+      const task = initialTask || await readTask(id);
       if (!panel.isConnected) return;
       setTitle(task.title);
       render(task);
     } catch {
       const error = make('p', 'sheet-note', t('kanbanTaskError'));
       error.setAttribute('role', 'status');
-      panel.replaceChildren(error, button(t('refresh'), 'secondary', open));
+      panel.replaceChildren(error, button(t('refresh'), 'secondary', () => open()));
     }
   }
   return { panel, open, focusConfirmation(id) {

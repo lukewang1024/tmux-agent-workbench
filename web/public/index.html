@@ -88,6 +88,11 @@
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
         </button>
+        <button class="row-action update-trigger" id="update-trigger" type="button"
+          aria-label="{{updateWorkbench}}" data-tooltip="{{updateWorkbench}}" hidden>
+          <svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg>
+          <span class="update-badge" aria-hidden="true"></span>
+        </button>
         <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>

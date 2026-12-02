@@ -1,6 +1,6 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip }) {
+export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction }) {
   const panel = make('div', 'confirmation-board');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
@@ -48,7 +48,11 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     body.append(make('p', 'confirmation-message', item.message));
     const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester, item));
     agent.prepend(glyph('next'));
-    body.append(agent);
+    const links = make('div', 'confirmation-links');
+    links.append(agent);
+    const task = taskAction?.(requester, item);
+    if (task) links.append(task);
+    body.append(links);
     if (response) {
       const answer = make('div', 'confirmation-answer');
       const attribution = response.via === 'kanban' ? t('confirmationAnsweredFromKanban')
