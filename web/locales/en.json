@@ -1,7 +1,7 @@
 {
   "messages": {
     "description": "Agent sessions, machines, and tmux panes",
-    "mainNavigation": "Main navigation",
+    "mainNavigation": "Main nav",
     "searchWorkspace": "Search Workbench",
     "searchAllWithCommands": "Search Agents, Sessions, tasks, or commands",
     "searchClear": "Clear",

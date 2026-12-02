@@ -3493,6 +3493,7 @@ function switchModule() {
   showSheet(t('mainNavigation'), rows, {
     anchor: mobile.matches ? null : trigger, trigger, navigation: true, menu: true, position: 'start',
   });
+  notifications.readAppUpdate();
 }
 
 function switchMachine() {

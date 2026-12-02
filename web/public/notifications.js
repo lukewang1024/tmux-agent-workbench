@@ -4,6 +4,7 @@ const completionKey = (node, id, pane) => JSON.stringify([node, id, pane]);
 const toastDuration = 7000;
 const feedbackLimit = 20;
 const updateKey = 'app-update';
+const seenUpdateKey = 'workbench.seenAppUpdate';
 const canClear = (item) => item.key !== updateKey && !item.required;
 
 export class CompletionTracker {
@@ -44,6 +45,8 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   const byId = (id) => root.querySelector('#' + id);
   const trigger = byId('notification-trigger');
   const updateTrigger = byId('update-trigger');
+  const navigationTrigger = byId('modules');
+  const updateBadge = byId('navigation-update-badge');
   const badge = byId('notification-count');
   const popover = byId('notification-center');
   const list = byId('notification-list');
@@ -59,6 +62,8 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   let current;
   let timeout;
   let sequence = 0;
+  let seenUpdateVersion;
+  try { seenUpdateVersion = sessionStorage.getItem(seenUpdateKey); } catch {}
 
   const centerOpen = () => popover.matches(':popover-open');
 
@@ -93,6 +98,14 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     item.action();
   }
 
+  function renderUpdate() {
+    const update = items.get(updateKey);
+    const unread = Boolean(update && update.version !== seenUpdateVersion);
+    updateTrigger.hidden = !update;
+    updateBadge.hidden = !unread;
+    navigationTrigger.setAttribute('aria-label', unread ? t('mainNavigation') + ' · ' + t('updateReady') : t('mainNavigation'));
+  }
+
   function render() {
     const update = items.get(updateKey);
     const notices = [...items.values()].filter((item) => item !== update).reverse();
@@ -105,7 +118,7 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     badge.hidden = !notices.length;
     badge.textContent = notices.length <= 99 ? String(notices.length) : '99+';
     trigger.setAttribute('aria-label', notices.length ? t('unreadNotifications', { count: notices.length }) : t('notifications'));
-    updateTrigger.hidden = !update;
+    renderUpdate();
     clear.disabled = !notices.some(canClear);
     list.replaceChildren(...notices.map((item) => {
       const row = item.action ? button('', 'notification-row', () => activate(item)) : make('div', 'notification-row');
@@ -167,9 +180,16 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       if (!version) {
         if (drop(updateKey)) render();
       } else if (items.get(updateKey)?.version !== version) {
-        publish({ key: updateKey, version, title: t('updateReady'), icon: 'download', public: true,
+        publish({ key: updateKey, version, title: t('updateReady'), icon: 'upgrade', public: true,
           actionLabel: t('reloadApp'), action: reloadApp });
       }
+    },
+    readAppUpdate() {
+      const version = items.get(updateKey)?.version;
+      if (!version || seenUpdateVersion === version) return;
+      seenUpdateVersion = version;
+      try { sessionStorage.setItem(seenUpdateKey, version); } catch {}
+      renderUpdate();
     },
     feedback(title) {
       if (!title || current?.title === title || pending.some((notice) => notice.title === title)) return;

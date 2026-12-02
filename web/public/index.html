@@ -70,12 +70,14 @@
     <symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="10" r="4"/><path d="m11.2 12.6 6.3 6.4h2.5v-2.6l-1.6-1.6h-2v-2"/></symbol>
     <symbol id="icon-settings" viewBox="0 0 24 24"><path d="m10 3-.6 2.5-1.7 1-2.5-.7-2 3.4 1.8 1.8v2l-1.8 1.8 2 3.4 2.5-.7 1.7 1L10 21h4l.6-2.5 1.7-1 2.5.7 2-3.4L19 13v-2l1.8-1.8-2-3.4-2.5.7-1.7-1L14 3z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
+    <symbol id="icon-upgrade" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16V8m-4 4 4-4 4 4"/></symbol>
     <symbol id="icon-logout" viewBox="0 0 24 24"><path d="M11 4H5v16h6m2-8h8m-4-4 4 4-4 4"/></symbol>
   </svg>
   <main class="app" id="app" data-route="login">
     <header class="toolbar home-bar" id="home-bar" hidden>
       <button class="module-trigger" id="modules" type="button" aria-haspopup="dialog" aria-label="{{mainNavigation}}" data-tooltip-overflow="b">
-        <span class="brand-mark" aria-hidden="true"></span><b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+        <span class="brand-mark" aria-hidden="true"><span id="navigation-update-badge" hidden></span></span>
+        <b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
         <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
@@ -97,11 +99,6 @@
         <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>
-        </button>
-        <button class="row-action update-trigger" id="update-trigger" type="button"
-          aria-label="{{updateWorkbench}}" data-tooltip="{{updateWorkbench}}" hidden>
-          <svg class="glyph" aria-hidden="true"><use href="#icon-download"></use></svg>
-          <span class="update-badge" aria-hidden="true"></span>
         </button>
         <button class="row-action kanban-trigger" id="kanban-trigger" type="button" hidden
           aria-controls="kanban-board-dialog" aria-haspopup="dialog" aria-expanded="false" aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
@@ -412,6 +409,10 @@
             <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
               <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
               <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
+            </button>
+            <button class="plain icon" id="update-trigger" type="button" aria-label="{{updateWorkbench}}"
+                    data-tooltip="{{updateWorkbench}}" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-upgrade"></use></svg>
             </button>
             <button class="plain icon" type="button" id="settings-trigger" aria-label="{{settings}}" data-tooltip="{{settings}}"
                     aria-haspopup="dialog" aria-controls="settings-dialog">

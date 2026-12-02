@@ -1443,7 +1443,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
   }
 });
 
-test('one version notice stays pinned and the toolbar offers the same update on mobile and desktop', {
+test('one version notice stays pinned and Main nav offers the update on mobile and desktop', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -1471,19 +1471,41 @@ test('one version notice stays pinned and the toolbar offers the same update on 
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
       const upgrade = page.getByRole('button', { name: 'Update Workbench', exact: true });
+      const navigation = page.locator('#modules');
+      const updateBadge = navigation.locator('#navigation-update-badge');
+      const brand = navigation.locator('.brand-mark');
+      const settings = page.getByRole('button', { name: 'Settings', exact: true });
       const trigger = page.locator('#notification-trigger');
       const center = page.locator('#notification-center');
       const list = center.locator('#notification-list');
+      await navigation.click();
+      await page.getByRole('heading', { name: 'Main nav', exact: true }).waitFor();
       assert.equal(await upgrade.isVisible(), false);
+      await page.keyboard.press('Escape');
       const version = (hash) => page.evaluate((value) => window.reportFixtureVersion(value), hash);
       await version('0011223344556677');
       await version('0011223344556677');
-      await upgrade.locator('.update-badge').waitFor();
+      await updateBadge.waitFor();
+      const [dot, mark] = await Promise.all([updateBadge.boundingBox(), brand.boundingBox()]);
+      assert.ok(dot.x < mark.x && dot.y < mark.y);
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
       assert.equal(await trigger.getAttribute('aria-label'), '1 notification');
       const plus = page.locator('#new-agent');
-      const controls = [page.locator('#search-trigger'), trigger, upgrade, page.locator('#kanban-trigger'), plus];
+      const controls = [page.locator('#search-trigger'), trigger, page.locator('#kanban-trigger'), plus];
       const bounds = await Promise.all(controls.map((control) => control.boundingBox()));
       assert.ok(bounds.every(({ x, width }, index) => x >= 0 && x + width <= (bounds[index + 1]?.x || (mobile ? 320 : 1440))));
+      assert.equal(await upgrade.isVisible(), false);
+      await navigation.click();
+      await upgrade.waitFor();
+      assert.equal(await upgrade.locator('use').getAttribute('href'), '#icon-upgrade');
+      const [updateButton, gear] = await Promise.all([upgrade.boundingBox(), settings.boundingBox()]);
+      assert.ok(updateButton.x + updateButton.width <= gear.x);
+      assert.equal(updateButton.y, gear.y);
+      assert.equal(await updateBadge.isVisible(), false);
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav');
+      await page.keyboard.press('Escape');
+      await version('0011223344556677');
+      assert.equal(await updateBadge.isVisible(), false);
       state = 'done';
       await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '2');
       await trigger.click();
@@ -1491,21 +1513,24 @@ test('one version notice stays pinned and the toolbar offers the same update on 
       assert.match(await rows.first().innerText(), /New version ready/);
       assert.match(await rows.nth(1).innerText(), /Verify upgrade/);
       await version('1122334455667788');
+      await updateBadge.waitFor();
       assert.equal(await list.locator('[data-app-update]').count(), 1);
       await center.locator('#notification-clear').click();
       assert.equal(await rows.count(), 1);
       assert.match(await rows.first().innerText(), /New version ready/);
       const current = await page.locator('script[type="module"][src^="/app.js"]').evaluate((script) => new URL(script.src).searchParams.get('v'));
       await version(current);
-      await upgrade.waitFor({ state: 'hidden' });
+      await updateBadge.waitFor({ state: 'hidden' });
       assert.equal(await rows.count(), 0);
       await trigger.click();
       await version('aabbccddeeff1122');
+      await navigation.click();
       const reloaded = page.waitForEvent('framenavigated', { predicate: (frame) => frame === page.mainFrame() });
       await upgrade.click();
       await reloaded;
       await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
-      assert.equal(await upgrade.isVisible(), false);
+      await version('aabbccddeeff1122');
+      assert.equal(await updateBadge.isVisible(), false);
     } finally {
       await page.close();
     }
