@@ -1,6 +1,5 @@
 import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 
 const normalize = (text) => text.normalize('NFKC').toLowerCase();
@@ -138,7 +137,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
     try {
       const { tasks: cards } = await readTasks(scope);
       if (request !== taskRequest || !sheet.isOpen) return;
-      tasks = cards.filter((card) => taskInMachine(card, scope)).map(({ id, title, state }) => ({
+      tasks = cards.map(({ id, title, state }) => ({
         id, name: title, state, key: 'task-' + id, route: 'kanban', searchable: normalize(title),
       }));
     } catch {

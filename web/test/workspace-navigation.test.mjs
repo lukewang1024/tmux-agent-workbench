@@ -1051,7 +1051,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
       if (pathname === '/api/kanban/index') {
         indexReads++;
-        return route.fulfill({ json: { tasks: [task] } });
+        return route.fulfill({ json: { tasks: new URL(route.request().url()).searchParams.has('node') ? [] : [task] } });
       }
       if (pathname === '/api/kanban') return route.fulfill({ json: { tasks: [], next: null } });
       if (pathname === '/api/kanban/18') return route.fulfill({ json: { ...task, description: 'Ship the changes' } });
@@ -1189,7 +1189,9 @@ for (const mobile of [false, true]) {
       if (['/api/kanban', '/api/kanban/index'].includes(url.pathname)) {
         reads.push([url.pathname, node]);
         const visible = tasks.filter(({ node: taskNode = 'local' }) => !node || taskNode === null || taskNode === node);
-        return request.fulfill({ json: { tasks: visible, next: null } });
+        const results = url.pathname === '/api/kanban/index'
+          ? visible.map(({ id, title, state }) => ({ id, title, state })) : visible;
+        return request.fulfill({ json: { tasks: results, next: null } });
       }
       if (url.pathname === '/api/kanban/21') return request.fulfill({ json: { ...crossTask, confirmations: [remoteRequest, localRequest] } });
       if (url.pathname === '/api/kanban/22') return request.fulfill({ json: oldTask });
