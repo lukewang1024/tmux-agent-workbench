@@ -3470,7 +3470,7 @@ function creationOptions() {
   const online = machines.filter(({ state }) => state === 'online');
   const options = [];
   if (online.some(canCreateDirection)) options.push(['direction', 'createDirectionOption', 'grouped-sort']);
-  if (online.some(canCreateExecutor)) options.push(['executor', 'createExecutorOption', 'terminal']);
+  if (online.some(canCreateExecutor)) options.push(['executor', 'agentRoleExecutor', 'terminal']);
   if (localAccess) options.push(['task', 'createTaskOption', 'select']);
   if (!options.some(([role]) => role !== 'task') && online.some(canLaunchAgent)) {
     options.unshift(['agent', 'newAgent', 'agents']);
