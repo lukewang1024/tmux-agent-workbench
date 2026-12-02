@@ -114,7 +114,7 @@ def check(height, target, section='agent'):
             # to the top without giving the sidebar focus, as mouse scrolling does.
             drain(1.3)
             if section == 'session':
-                tmux('send-keys', '-t', sidebar, 'Tab')
+                tmux('send-keys', '-t', sidebar, 'Tab', 'End', 'Enter')
                 wait_for(lambda: 'Sessions' in screen()[0], 'session view did not open')
             tmux('send-keys', '-t', sidebar, '-N', '40', 'Up')
             wait_for(lambda: any('a-target' in line for line in screen()), 'scroll did not finish')

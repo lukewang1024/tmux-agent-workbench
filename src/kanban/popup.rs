@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::OsString;
 use std::io::stdout;
 
 use crossterm::event::{
@@ -18,8 +19,82 @@ use crate::{
     paths::Paths,
     server::ServerIdentity,
     state_file,
+    tmux::Tmux,
     ui_language::text as tr,
 };
+
+// A Sidebar launch can select a card using the existing kanban-popup command.
+const POPUP_TASK_ID: &str = "WORKBENCH_KANBAN_TASK_ID";
+
+pub(crate) fn sidebar_popup_args(
+    server: &ServerIdentity,
+    pane: &str,
+    client: &str,
+    task: Option<u64>,
+) -> Result<Vec<OsString>, Box<dyn Error>> {
+    let columns = Tmux::new(server.clone())
+        .client_format(client, "#{client_width}")?
+        .ok_or("Kanban client disappeared")?
+        .parse::<u16>()?;
+    let width = if columns >= 157 { "150" } else { "96%" };
+    let title = if task.is_some() {
+        tr("Task details", "任务详情")
+    } else {
+        "Kanban"
+    };
+    let mut args = Vec::from(server.tmux_args().map(|arg| arg.as_os_str().to_owned()));
+    args.extend(
+        [
+            "display-popup",
+            "-EE",
+            "-c",
+            client,
+            "-t",
+            pane,
+            "-w",
+            width,
+            "-h",
+            "94%",
+            "-T",
+            title,
+            "-e",
+            "WORKBENCH_POPUP=1",
+        ]
+        .map(OsString::from),
+    );
+    args.extend([
+        OsString::from("-e"),
+        OsString::from(format!(
+            "{POPUP_TASK_ID}={}",
+            task.map(|id| id.to_string()).unwrap_or_default()
+        )),
+        OsString::from("-e"),
+        OsString::from(format!(
+            "TMUX_AGENT_WORKBENCH_LANGUAGE={}",
+            crate::ui_language::name()
+        )),
+    ]);
+    let mut socket = OsString::from("TMUX_AGENT_WORKBENCH_TMUX_SOCKET=");
+    socket.push(&server.socket_path);
+    args.extend([OsString::from("-e"), socket]);
+    for variable in [
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(variable) {
+            let mut entry = OsString::from(format!("{variable}="));
+            entry.push(value);
+            args.extend([OsString::from("-e"), entry]);
+        }
+    }
+    args.extend([
+        std::env::current_exe()?.into_os_string(),
+        OsString::from("kanban-popup"),
+    ]);
+    Ok(args)
+}
 
 const STATUSES: [Status; 6] = [
     Status::Backlog,
@@ -194,6 +269,11 @@ impl Lanes {
 }
 
 pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
+    let direct_task = std::env::var(POPUP_TASK_ID)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse::<u64>())
+        .transpose()?;
     let path = board_path(paths);
     let mut board: State = state_file::read(&path)?;
     let confirmations = ServerIdentity::discover()
@@ -203,10 +283,11 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     terminal.hide_cursor()?;
     let mut lanes = Lanes::new();
-    let mut opened = None;
+    let mut opened = direct_task;
     let mut opened_confirmations = (None, Vec::new());
     let mut scroll = 0u16;
     let mut body = Rect::default();
+    let mut exit_area = Rect::default();
     loop {
         if opened_confirmations.0 != opened {
             let items = match (opened, &confirmations) {
@@ -232,21 +313,22 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
             ])
             .areas(frame.area());
             body = content;
-            let (heading, hint) = if let Some(task) = opened.and_then(|id| board.tasks.get(&id)) {
-                let details = Paragraph::new(detail(task, &opened_confirmations.1))
-                    .wrap(Wrap { trim: false });
-                max_scroll = details
-                    .line_count(content.width)
-                    .saturating_sub(usize::from(content.height))
-                    .min(usize::from(u16::MAX)) as u16;
-                scroll = scroll.min(max_scroll);
-                frame.render_widget(details.scroll((scroll, 0)), content);
+            let (heading, hint) = if let Some(id) = opened {
+                if let Some(task) = board.tasks.get(&id) {
+                    let details = Paragraph::new(detail(task, &opened_confirmations.1))
+                        .wrap(Wrap { trim: false });
+                    max_scroll = details
+                        .line_count(content.width)
+                        .saturating_sub(usize::from(content.height))
+                        .min(usize::from(u16::MAX)) as u16;
+                    scroll = scroll.min(max_scroll);
+                    frame.render_widget(details.scroll((scroll, 0)), content);
+                } else {
+                    frame.render_widget(Line::from(tr("Task unavailable", "任务不可用")), content);
+                }
                 (
                     tr("Task details", "任务详情").to_owned(),
-                    tr(
-                        "↑↓ Scroll  R Refresh  Esc Back",
-                        "↑↓ 滚动  R 刷新  Esc 返回",
-                    ),
+                    tr("↑↓ Scroll  R Refresh", "↑↓ 滚动  R 刷新"),
                 )
             } else {
                 let visible = lanes.render(frame, content, &tasks);
@@ -259,18 +341,34 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                 (
                     title,
                     tr(
-                        "←→ Lane  ↑↓ Task  Enter Open  R Refresh  Esc Close",
-                        "←→ 切列  ↑↓ 选卡  Enter 打开  R 刷新  Esc 关闭",
+                        "←→ Lane  ↑↓ Task  Enter Open  R Refresh",
+                        "←→ 切列  ↑↓ 选卡  Enter 打开  R 刷新",
                     ),
                 )
             };
             frame.render_widget(Line::from(heading).bold(), header);
-            frame.render_widget(Line::from(hint).dim(), footer);
+            let exit = if opened.is_some() && direct_task.is_none() {
+                tr("Esc Back", "Esc 返回")
+            } else {
+                tr("Esc Close", "Esc 关闭")
+            };
+            let exit = Line::from(exit).bold();
+            let exit_width = (exit.width() as u16).min(footer.width);
+            let hint_width = footer.width - exit_width;
+            exit_area = Rect::new(footer.x + hint_width, footer.y, exit_width, footer.height);
+            frame.render_widget(
+                Line::from(hint).dim(),
+                Rect {
+                    width: hint_width.saturating_sub(1),
+                    ..footer
+                },
+            );
+            frame.render_widget(exit, exit_area);
         })?;
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Char('q') => break,
-                KeyCode::Esc if opened.is_some() => opened = None,
+                KeyCode::Esc if opened.is_some() && direct_task.is_none() => opened = None,
                 KeyCode::Esc => break,
                 KeyCode::Down if opened.is_some() => {
                     scroll = scroll.saturating_add(1).min(max_scroll)
@@ -301,6 +399,16 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                 _ => {}
             },
             Event::Mouse(mouse) => {
+                let point = Position::new(mouse.column, mouse.row);
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && exit_area.contains(point)
+                {
+                    if opened.is_some() && direct_task.is_none() {
+                        opened = None;
+                        continue;
+                    }
+                    break;
+                }
                 if opened.is_some() {
                     match mouse.kind {
                         MouseEventKind::ScrollDown => {
@@ -331,7 +439,6 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                     }
                     _ => {}
                 }
-                let point = Position::new(mouse.column, mouse.row);
                 let Some(lane) = lanes.cards.iter().position(|area| area.contains(point)) else {
                     continue;
                 };

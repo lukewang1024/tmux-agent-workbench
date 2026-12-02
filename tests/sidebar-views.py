@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise independent Agent and Session pins through an attached tmux client."""
+"""Exercise all Sidebar views through an attached tmux client."""
 from contextlib import ExitStack
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -16,21 +17,24 @@ import time
 import unicodedata
 
 from daemon_fixture import running_daemon
+from terminal_screen import screen_rows
 
 core = str(Path(sys.argv[1]).resolve())
-fixture = str(Path(__file__).resolve().parents[1] / 'target/debug/examples/codex')
+repo = Path(__file__).resolve().parents[1]
+fixture = str(repo / 'target/debug/examples/codex')
 language = sys.argv[2] if len(sys.argv) > 2 else 'en'
 # Keep the pinned count visible alongside the four Agent-state filters.
 # Narrow header fallbacks and touch geometry are covered by sidebar-mouse.py.
 sidebar_columns = os.environ.get('WORKBENCH_TEST_SIDEBAR_WIDTH', '54')
-agents, sessions, pinned_sessions, unpin = (
-    ('智能体', '会话', '置顶的会话', '取消置顶会话') if language == 'zh' else
-    ('Agents', 'Sessions', 'Pinned sessions', 'Unpin session'))
+agents, tasks, sessions, pinned_sessions, unpin = (
+    ('智能体', '任务', '会话', '置顶的会话', '取消置顶会话') if language == 'zh' else
+    ('Agents', 'Tasks', 'Sessions', 'Pinned sessions', 'Unpin session'))
 
 with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack() as processes:
     socket = root + '/tmux.sock'
     env = dict(os.environ, TERM='xterm-256color', TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket,
-               TMUX_AGENT_WORKBENCH_LANGUAGE=language, WORKBENCH_FIXTURE_SECONDS='120')
+               TMUX_AGENT_WORKBENCH_LANGUAGE=language, WORKBENCH_FIXTURE_SECONDS='120',
+               PATH=str(repo / 'bin') + os.pathsep + os.environ['PATH'])
     for key in ('TMUX', 'TMUX_PANE', 'WORKBENCH_SOURCE_PANE', 'WORKBENCH_POPUP'):
         env.pop(key, None)
     for key in ('XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'XDG_DATA_HOME'):
@@ -63,12 +67,36 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         header = screen()[0]
         return f' {count}' in header or f'{count}' in header
 
+    def click(column, row):
+        os.write(master, f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode())
+
+    def click_view(index):
+        click(2, 1)
+        options = (agents, tasks, sessions)
+        wait(lambda: all(label in screen()[i + 1] for i, label in enumerate(options)),
+             'dropdown renders its three options')
+        click(3, index + 2)
+
+    def expect_output(*labels):
+        output = b''
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            output += drain()
+            rows = screen_rows(output, 160, 24)
+            if all(any(label in row for row in rows) for label in labels):
+                return rows
+        raise AssertionError((labels, rows))
+
     def wait(predicate, label):
         deadline = time.monotonic() + 12
         while not predicate():
             if time.monotonic() >= deadline:
-                path = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/sidebar.log'
-                raise AssertionError((label, screen(), path.read_text() if path.exists() else ''))
+                state = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench'
+                panes = tmux('list-panes', '-a', '-F', '#{session_name}:#{pane_id}')
+                sidebar_rows = screen() if f'z-source:{sidebar}' in panes.splitlines() else []
+                logs = {name: (state / name).read_text() for name in ('sidebar.log', 'popup-actions.log')
+                        if (state / name).exists()}
+                raise AssertionError((label, sidebar_rows, panes, logs))
             drain()
 
     def return_to_source():
@@ -109,8 +137,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
              and 'Priority task' in screen()[1], 'initial Agent view and its pinned task')
         assert not any('b-shell' in line for line in screen()), screen()
         client_name = tmux('list-clients', '-F', '#{client_name}').splitlines()[0]
-        # The first Powerline label is a real touch/click target.
-        os.write(master, b'\x1b[<0;2;1M\x1b[<0;2;1m')
+        click_view(2)
         wait(lambda: showing_view(sessions, '') and showing_pin_count(0)
              and any('b-shell' in line for line in screen()), 'switch to Session view')
         assert not any('Priority task' in line for line in screen()), screen()
@@ -167,10 +194,10 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         tmux('send-keys', '-t', sidebar, 'Home', 'Down', 'p')
         wait(lambda: tmux('show-option', '-qv', '-t', b_id, '@workbench_session_focus') == '1', 'repin')
         wait(lambda: 'b-shell' in screen()[1], 'repin shown')
-        tmux('send-keys', '-t', sidebar, 'Tab')
+        tmux('send-keys', '-t', sidebar, 'Tab', 'Home', 'Enter')
         wait(lambda: showing_view(agents, '󰚩') and 'Priority task' in screen()[1], 'return to Agent view')
         assert not any('b-shell' in line for line in screen()), screen()
-        tmux('send-keys', '-t', sidebar, 'Tab')
+        tmux('send-keys', '-t', sidebar, 'Tab', 'End', 'Enter')
         wait(lambda: showing_view(sessions, '') and 'b-shell' in screen()[1], 'session pin persists across views')
         # A new sidebar process restores the remembered view and session pin.
         tmux('kill-pane', '-t', sidebar)
@@ -179,6 +206,78 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-views-') as root, ExitStack(
         tmux('set-option', '-p', '-t', sidebar, '@pane_role', 'sidebar')
         wait(lambda: showing_view(sessions, '') and 'b-shell' in screen()[1], 'view and pin survive reopen')
         print(f'PASS {language}: independent Agent and Session views, pinning, navigation, menus and persistence', flush=True)
+
+        if language == 'en' and sidebar_columns == '26':
+            click_view(1)
+            wait(lambda: 'No tasks yet' in screen(), 'empty Kanban state')
+            kanban = Path(env['XDG_STATE_HOME']) / 'tmux-agent-workbench/kanban'
+            kanban.mkdir(exist_ok=True, parents=True)
+            states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done']
+            cards = {i: dict(id=i, revision=1, title=f'Card {i}',
+                             description=f'Description for card {i}', state=state, history=[])
+                     for i, state in enumerate(states, 1)}
+            (kanban / 'tasks.json').write_text(json.dumps(dict(tasks=cards, retrospectives=[])))
+
+            def task_rows():
+                return [line for line in screen() if 'Card ' in line]
+
+            wait(lambda: len(task_rows()) == 6, 'Tasks refresh after board changes')
+            # The Tasks dropdown can dismiss without changing the view.
+            click(2, 1)
+            wait(lambda: sessions in screen()[3], 'Tasks dropdown opens')
+            tmux('select-pane', '-t', sidebar)
+            tmux('send-keys', '-t', sidebar, 'Escape')
+            wait(lambda: tasks in screen()[0] and sessions not in screen()[3], 'Escape closes dropdown')
+            click(2, 3)
+            wait(lambda: len(task_rows()) == 5 and not any('Card 4' in row for row in task_rows()),
+                 'mouse toggles the Blocked filter')
+            tmux('send-keys', '-t', sidebar, '1', '2', '3', '5', '6')
+            wait(lambda: 'No tasks match filters' in screen(), 'filtered empty state')
+            tmux('send-keys', '-t', sidebar, '1', '2', '3', '4', '5', '6')
+            wait(lambda: len(task_rows()) == 6, 'keyboard restores all six statuses')
+            row_one = next(i for i, line in enumerate(screen(), 1) if 'Card 1' in line)
+            click(25, row_one)
+            wait(lambda: 'Card 1' in task_rows()[0] and json.loads((kanban / 'pins.json').read_text()) == [1],
+                 'mouse pins a task and moves it to the top')
+            tmux('send-keys', '-t', sidebar, 'Home', 'p')
+            wait(lambda: 'Card 6' in task_rows()[0] and json.loads((kanban / 'pins.json').read_text()) == [],
+                 'keyboard unpins a task')
+
+            drain(.2)
+            tmux('send-keys', '-t', sidebar, 'Home', 'Enter')
+            expect_output('Task details', 'Description for card 6')
+            os.write(master, b'\x1b')
+            drain(.5)
+            row_one = next(i for i, line in enumerate(screen(), 1) if 'Card 1' in line)
+            click(8, row_one)
+            detail_rows = expect_output('Task details', 'Description for card 1', 'Esc Close')
+            close_row, close_column = next((i, row.index('Esc Close'))
+                                           for i, row in enumerate(detail_rows) if 'Esc Close' in row)
+            click(close_column + 1, close_row + 1)
+            drain(.5)
+            click(screen()[0].index('Kanban') + 2, 1)
+            expect_output('Kanban', 'Backlog (1)', 'Done (1)')
+            os.write(master, b'\x1b')
+            drain(.5)
+
+            # The responsive Sidebar and card details both occupy a tmux popup.
+            # The handoff must close the Sidebar before opening the card.
+            with subprocess.Popen([core, 'sidebar', '--popup', '--pane', main, '--client', client_name],
+                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as popup:
+                try:
+                    expect_output('Tasks', 'Card 6', '× close')
+                    os.write(master, b'\t')
+                    expect_output('Agents', 'Sessions')
+                    os.write(master, b'\t')
+                    drain(.2)
+                    os.write(master, b'\x1b[H\r')
+                    expect_output('Task details', 'Description for card 6')
+                    os.write(master, b'\x1b')
+                    assert popup.wait(timeout=5) == 0, popup.stderr.read()
+                finally:
+                    if popup.poll() is None:
+                        popup.kill()
+            print('PASS Tasks: dropdown, empty states, filters, pins, details, Kanban and popup handoff', flush=True)
     finally:
         os.close(master)
         os.close(slave)
