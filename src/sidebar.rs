@@ -4517,9 +4517,7 @@ fn header_right_parts(
         items.push(filter);
     }
     items.push(control(sort_icon, Action::Sort));
-    if view == SidebarView::Tasks {
-        items.push(control(KANBAN_ICON, Action::Kanban));
-    }
+    items.push(control(KANBAN_ICON, Action::Kanban));
     items.push(control("", Action::Menu));
     sections.push(HeaderSection {
         items,
@@ -6632,6 +6630,7 @@ mod tests {
                 for expected in [
                     Action::View,
                     Action::Sort,
+                    Action::Kanban,
                     Action::Menu,
                     Action::Filter(DisplayState::Blocked),
                     Action::Filter(DisplayState::Done),
@@ -6656,7 +6655,6 @@ mod tests {
                     list.hit(width - 1, 0, &actions),
                     Some(Hit::Action(Action::Menu))
                 );
-                assert!(!actions.iter().any(|(_, action)| *action == Action::Kanban));
             }
         }
         crate::ui_language::set_language(None);
@@ -6921,7 +6919,11 @@ mod tests {
         assert_eq!(header.spans.last().unwrap().style.bg, Some(palette.raised));
         assert!(header.to_string().contains("1  0  0  0"));
         assert!(header.to_string().contains("0  "));
-        assert!(header.to_string().contains("  "));
+        assert!(
+            header
+                .to_string()
+                .contains(&format!("  {KANBAN_ICON}  "))
+        );
     }
 
     #[test]
