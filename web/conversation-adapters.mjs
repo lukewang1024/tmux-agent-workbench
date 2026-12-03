@@ -1,4 +1,5 @@
 import { Failure } from './state.mjs';
+import { activeOpenCodeSessions, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
 // A terminal composer is recognized by its cursor and surrounding controls, not by
@@ -357,7 +358,10 @@ const adapters = new Map([
   ['claude', terminal(claude, { history: 'claude', imagePrompt: { prefix: imagePrefix, borders: [] }, permissions: claudePermissions,
     controls: claudeControls, operations: { changeSettings: 'changeTerminalSettings', changeSpeed: 'changeTerminalSpeed' } })],
   ['trae', traeAdapter], ['traex', traeAdapter],
-  ['opencode', terminal(opencode, { cursorProbe: 'Right' })],
+  ['opencode', terminal(opencode, { cursorProbe: 'Right', features: { model: true, permission: true },
+    session: { discover: async (agent, _env, context) => (await activeOpenCodeSessions([agent], context)).get(agent.instance_id),
+      page: readOpenCodeHistory, image: readOpenCodeImage },
+    controls: { observe: (node, entry, _summary, screen) => openCodeSettings(node.agentHistories.get(entry), screen) } })],
   ['pi', terminal(pi, { session: piHistoryAdapter, features: { model: true, permission: true, images: true },
     controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
       observe: (node, entry, summary) => node.piConversationSettings(entry, summary) },

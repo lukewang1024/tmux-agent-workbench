@@ -435,7 +435,7 @@ export class LocalNode {
           activeTraeRollouts(traeCandidates).catch(() => new Map()),
           claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
           Promise.all(sessionCandidates.map(async ([agent, session]) => {
-            const source = await session.discover(agent, this.env).catch(() => null);
+            const source = await session.discover(agent, this.env, { socket: this.socket }).catch(() => null);
             return [agent.instance_id, source];
           })).then((sessions) => new Map(sessions)),
         ]);
@@ -1259,7 +1259,7 @@ export class LocalNode {
       this.agentScreen(entry.pane).catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
-    const observation = await adapter.controls?.observe?.(this, entry, summary);
+    const observation = await adapter.controls?.observe?.(this, entry, summary, screen);
     const status = observation || (screen && adapter.controls?.read(screen));
     const permission = (screen && adapter.permissions?.read(screen)) || status?.permission;
     const catalog = observation?.models || (adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
@@ -1268,13 +1268,13 @@ export class LocalNode {
     const current = terminalModel(models, status?.model, adapter.controls);
     const effort = current?.effortLabelKey === 'thinkingLevel' ? status?.effort : status?.variant ?? status?.effort;
     const model = profile?.fixedModel || current?.id || status?.model;
-    const speedModes = adapter.controls?.speeds?.(status, current, profile);
+    const speedModes = observation?.speedModes ?? adapter.controls?.speeds?.(status, current, profile);
     return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
       ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
         effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
-      ...(model && (observation?.modelWritable === false || profile?.fixedModel || !adapter.operations.changeSettings
+      ...((observation?.modelWritable === false || profile?.fixedModel || !adapter.operations.changeSettings
         || (adapter.controls?.observe && !observation)) && { modelWritable: false }),
-      ...(permission && !adapter.operations.changePermission && { permissionWritable: false }),
+      ...((observation?.permissionWritable === false || !adapter.operations.changePermission) && { permissionWritable: false }),
       ...(speedModes && { speedModes }),
       ...(!summary && models && { models }),
       ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
