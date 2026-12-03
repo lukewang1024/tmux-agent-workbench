@@ -1866,6 +1866,53 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
+test('the Web terminal leaves cursor position replies to tmux and still sends keyboard input', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5500);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 80, rows: 24 };
+  const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const input = [];
+  const typed = Promise.withResolvers();
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.onMessage((message) => {
+      const packet = JSON.parse(message);
+      if (packet.type === 'input') {
+        input.push(packet.data);
+        if (packet.data === 'x') typed.resolve();
+      }
+      if (packet.type === 'take') {
+        socket.send(JSON.stringify({ writable: true }));
+        socket.send(JSON.stringify({ data: Buffer.from('\x1b[').toString('base64') }));
+        socket.send(JSON.stringify({ data: Buffer.from('6nProbe rendered').toString('base64') }));
+      }
+    });
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+  });
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [], agents: [agent],
+    }] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-provider-terminal').click();
+    await page.getByRole('button', { name: 'Enable input' }).click();
+    await page.locator('#term-screen').getByText('Probe rendered', { exact: true }).waitFor();
+    await page.locator('#term-screen .xterm-helper-textarea').press('x');
+    await typed.promise;
+    assert.deepEqual(input, ['x']);
+  } finally { await page.close(); }
+});
+
 test('the composer explains the paused-goal decision and preserves a draft when returning from Terminal', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {

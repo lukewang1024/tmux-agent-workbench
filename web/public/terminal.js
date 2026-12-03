@@ -75,6 +75,9 @@ export class TerminalView {
     const current = { key, node, pane, xterm, fit, writable: false, ready: false, ctrl: false, alt: false };
     this.#current = current;
     xterm.loadAddon(fit);
+    // tmux answers CSI 6 n itself, but also includes the query in control-mode output.
+    // A second reply from xterm would be sent to the pane as keyboard input.
+    xterm.parser.registerCsiHandler({ final: 'n' }, (params) => params.length === 1 && params[0] === 6);
     xterm.open(this.#screen);
     xterm.onData((data) => this.#sendKeys(data));
     xterm.attachCustomKeyEventHandler((event) => !(event.ctrlKey && event.shiftKey && /^c$/i.test(event.key)));
