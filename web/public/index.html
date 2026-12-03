@@ -194,14 +194,14 @@
                 <div class="suggestions scrollable" id="chat-suggestions" role="listbox" aria-label="{{chatSuggestions}}" hidden></div>
                 <div class="composer-label" id="composer-label">
                   <span class="composer-state">
-                    <span class="dot" aria-hidden="true"></span><span id="chat-status" role="status"></span>
-                    <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                  </span>
-                  <span class="composer-controls">
                     <button type="button" class="row-action" id="chat-provider-terminal"
                         aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
                     </button>
+                    <span class="dot" aria-hidden="true"></span><span id="chat-status" role="status"></span>
+                    <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  </span>
+                  <span class="composer-controls">
                     <span id="chat-next-turn" hidden>{{nextTurn}}</span>
                     <button type="button" class="picker-button composer-speed" id="chat-speed" aria-label="{{chatSpeed}}"
                         aria-keyshortcuts="Shift+Enter" hidden>
@@ -234,7 +234,7 @@
                     <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
                     </button>
-                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter">
+                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter" disabled>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
                     </button>
                   </div>

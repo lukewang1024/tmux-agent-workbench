@@ -1928,6 +1928,71 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   } finally { await page.close(); }
 });
 
+test('the Codex composer waits for native input and opens Terminal from the left', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'codex-starting', kind: 'codex', title: 'Starting Codex', pane, state: 'idle', chat: true };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(7000);
+    let ready = false;
+    const firstRead = Promise.withResolvers();
+    const writes = [];
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      assert.equal(new URL(socket.url()).searchParams.get('pane'), pane.key);
+      socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+    });
+    await page.route('**/api/**', async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+      }] } });
+      if (pathname === '/api/chat-settings') {
+        await route.fulfill({ json: { inputReady: ready } });
+        firstRead.resolve();
+        return;
+      }
+      if (pathname === '/api/prompt') {
+        writes.push(route.request().postDataJSON().text);
+        return route.fulfill({ json: { submittedAt: Date.now() } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const chatPath = new URL(page.url()).pathname;
+      const opener = page.locator('#composer-label').getByRole('button', { name: 'Open terminal', exact: true });
+      const dialog = page.locator('#agent-terminal[open]');
+      const input = page.locator('#chat-input');
+      const send = page.locator('#send');
+      await opener.waitFor();
+      assert.ok((await opener.boundingBox()).x < (await page.locator('#chat-status').boundingBox()).x);
+      assert.ok((await opener.boundingBox()).y < (await input.boundingBox()).y);
+      await input.fill('Saved while initializing');
+      await firstRead.promise;
+      assert.equal(await send.isDisabled(), true);
+      await input.press('Enter');
+      assert.deepEqual(writes, []);
+      await opener.click();
+      await dialog.waitFor();
+      ready = true;
+      await page.locator('#agent-terminal-back').click();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.equal(new URL(page.url()).pathname, chatPath);
+      assert.equal(await opener.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await input.inputValue(), 'Saved while initializing');
+      await send.click();
+      await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+      assert.deepEqual(writes, ['Saved while initializing']);
+    } finally { await page.close(); }
+  }
+});
+
 test('the composer explains the paused-goal decision and preserves a draft when returning from Terminal', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {

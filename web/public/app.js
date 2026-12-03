@@ -1878,8 +1878,12 @@ function imageContext() {
     ? conversationKey() : '';
 }
 
-function activeInputBlock() {
-  if (chatStatusRead?.record === activeKey && chatStatusRead.key === conversationKey()) return chatStatusRead.inputBlock;
+function activeChatStatus() {
+  if (chatStatusRead?.record === activeKey && chatStatusRead.key === conversationKey()) return chatStatusRead;
+}
+
+function checksComposerReadiness() {
+  return machines.some((node) => node.id === active?.node && node.chatInputReadiness);
 }
 
 function paintComposer() {
@@ -1891,9 +1895,10 @@ function paintComposer() {
   }
   paintDraftQuote(key);
   const terminal = terminalConversation();
-  const inputBlock = activeInputBlock();
+  const { inputBlock, inputReady } = activeChatStatus() || {};
   const writableStates = terminal ? ['idle', 'done', 'unknown'] : active.thread ? ['idle', 'done', 'working'] : ['idle'];
-  const ready = !inputBlock && writableStates.includes(active.state) && !active.pane.inMode;
+  const ready = !inputBlock && (!checksComposerReadiness() || inputReady === true)
+    && writableStates.includes(active.state) && !active.pane.inMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
@@ -1918,7 +1923,7 @@ function paintComposer() {
       : active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
-  byId('chat-provider-terminal').hidden = !terminal;
+  byId('chat-provider-terminal').hidden = !canWrite() || (!terminal && active.kind !== 'codex') || !active.pane.key;
   byId('chat-provider-terminal').disabled = disconnected;
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
@@ -2002,25 +2007,27 @@ async function changeChatSpeed(action) {
 }
 
 function refreshChatStatus(force = false) {
+  const checkReadiness = checksComposerReadiness();
   if (!signedIn || disconnected || document.hidden || route !== 'agents' || !active?.chat
-      || terminalConversation() || (!opened && mobile.matches)) return;
+      || (terminalConversation() && !checkReadiness) || (!opened && mobile.matches)) return;
   const key = conversationKey();
   const record = activeKey;
-  const same = chatStatusRead?.key === key && chatStatusRead.record === record;
-  if (!force && same && (chatStatusRead.loading || chatStatusRead.until > Date.now())) return;
-  const observed = { key, record, loading: true, inputBlock: same ? chatStatusRead.inputBlock : null };
+  const previous = activeChatStatus();
+  if (!force && previous && (previous.loading || previous.until > Date.now())) return;
+  const observed = { ...previous, key, record, loading: true };
   chatStatusRead = observed;
   const current = () => chatStatusRead === observed && activeKey === record && conversationKey() === key && route === 'agents';
   api(pathWith('/api/chat-settings', { ...chatQuery(chatTarget()), summary: '1' }))
     .then((settings) => {
       if (!current()) return;
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
-      chatState.observeSettings(key, settings);
+      if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
+      if (!terminalConversation()) chatState.observeSettings(key, settings);
     })
     .catch(() => {})
     .finally(() => {
       observed.loading = false;
-      observed.until = Date.now() + 5_000;
+      observed.until = Date.now() + (checkReadiness && observed.inputReady !== true ? 1_000 : 5_000);
       if (current()) paintComposer();
     });
 }
@@ -2183,7 +2190,7 @@ async function showChatSettings() {
 }
 
 function settingsReady() {
-  return !activeInputBlock() && ['idle', 'done'].includes(active?.state) && !active.pane.inMode && !submitting;
+  return !activeChatStatus()?.inputBlock && ['idle', 'done'].includes(active?.state) && !active.pane.inMode && !submitting;
 }
 
 function chatTarget(item = active) {
@@ -4552,7 +4559,8 @@ function hideAgentTerminal() {
     terminalInvoker.focus({ preventScroll: true });
   } else if (active) focus('detail-name');
   terminalInvoker = null;
-  if (activeInputBlock()) refreshChatStatus(true);
+  const settings = activeChatStatus();
+  if (settings?.inputBlock || (checksComposerReadiness() && settings?.inputReady !== true)) refreshChatStatus(true);
 }
 
 function restoreAgentTerminal(terminal) {
@@ -4591,7 +4599,7 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
 }
 function openActiveTerminal(event) {
   openPaneTerminal(active?.node, active?.pane, {
-    takeInput: active?.state === 'blocked' || Boolean(activeInputBlock()) || event.currentTarget.id === 'chat-draft-terminal',
+    takeInput: active?.state === 'blocked' || Boolean(activeChatStatus()?.inputBlock) || event.currentTarget.id === 'chat-draft-terminal',
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }

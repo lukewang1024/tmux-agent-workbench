@@ -67,6 +67,10 @@ test('a terminal prompt uses the verified recipient, preserves a lookalike draft
   assert.deepEqual(messages, ['line one\nline two']);
   assert.deepEqual(keys, []);
   assert.equal((await node.settings({ agent: record.id, pane: pane.key }).catch((error) => error.status)), 409);
+  const summary = () => node.settings({ agent: record.id, pane: pane.key, summary: true });
+  assert.deepEqual(await summary(), { inputReady: true });
+  view = screen(['Claude Code', 'Choose the text style that looks best'], 1, 0);
+  assert.deepEqual(await summary(), { inputReady: false });
 
   view = claude('❯ Try "help"');
   node.tmux = async (args) => {

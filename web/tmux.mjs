@@ -483,6 +483,7 @@ export class LocalNode {
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
+      chatInputReadiness: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
       ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
@@ -1123,7 +1124,11 @@ export class LocalNode {
   }
 
   async settings({ agent, thread, pane, summary }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+    const entry = await this.chatAgent(agent, thread, pane, true, Boolean(summary));
+    if (entry.conversation === 'terminal') {
+      const screen = await this.agentScreen(entry.pane).catch(() => null);
+      return { inputReady: Boolean(screen && conversationAdapter(entry.kind)?.read(screen) != null) };
+    }
     const [models, screen, recorded] = await Promise.all([
       summary ? this.models().catch(() => []) : this.models(),
       this.codexScreen(entry.pane).catch(() => null),
@@ -1135,8 +1140,9 @@ export class LocalNode {
     const speed = footer?.speed ?? (model === recorded?.model ? recorded?.speed : null);
     const label = models.find((candidate) => candidate.id === model)?.label || model;
     const permission = recorded?.permission || await codexLaunchPermission(this.agentProcesses.get(entry)?.pid);
-    return { model, effort, label, speed, permission,
-      ...(screen && { inputBlock: codexInputBlock(screen) }), ...(summary ? {} : { models }) };
+    const inputBlock = screen ? codexInputBlock(screen) : undefined;
+    return { model, effort, label, speed, permission, inputBlock,
+      ...(summary ? { inputReady: Boolean(screen && !inputBlock && codexComposer(screen) !== null) } : { models }) };
   }
 
   async changeSettings({ agent, thread, pane, model, effort }) {
