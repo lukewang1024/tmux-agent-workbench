@@ -1581,23 +1581,43 @@ async function acknowledgeOpened(item, pane) {
   } catch (error) { if (signedIn && !disconnected) toast(error.message); }
 }
 
-function directionChats() {
+function conversationSwitcher() {
   if (!active || (route === 'sessions' && !opened)) return null;
   const machine = machines.find(({ id }) => id === active.node);
   const pane = route === 'sessions' ? sessionPane(active, selectedPane.get(activeKey)) : active.pane;
-  if (!pane) return null;
-  const direction = route === 'agents' ? active.direction : pane.direction;
+  if (!machine || !pane) return null;
+  const direction = (route === 'agents' && active.direction) || pane.direction;
   const chats = directionConversations(machine, pane.session, direction);
-  if (!chats?.members.some((item) => item.pane.key === pane.key)) return null;
-  return { ...chats, name: chats.name || active.session, pane: pane.key, machine, session: pane.session, direction };
+  if (chats?.members.some((item) => item.pane.key === pane.key)) {
+    return { ...chats, name: chats.name || active.session, pane: pane.key, machine, session: pane.session, direction };
+  }
+  if (direction || route !== 'agents') return null;
+  const session = machine.sessions?.find(({ id }) => id === pane.session);
+  if (!sessionPane(session, pane.key)) return null;
+  const agents = new Map((machine.agents || [])
+    .filter((agent) => agent.pane?.session === session.id && !agent.stale && !agent.exited)
+    .map((agent) => [agent.pane.key, agent]));
+  const members = session.windows.filter((window) => window.panes.length).map((window) => {
+    const target = window.panes.find((item) => item.key === pane.key)
+      || window.panes.find((item) => agents.get(item.key)?.chat)
+      || window.panes.find((item) => agents.has(item.key)) || window.panes[0];
+    const agent = agents.get(target.key);
+    return { pane: target, agent, title: sessionWindowTitle(window), chat: Boolean(agent?.chat) };
+  });
+  return { members, name: session.title, pane: pane.key, machine, session: session.id };
 }
 
 function canAddSubdirection(chats) {
-  return canWrite() && chats?.machine.state === 'online' && chats.machine.directionSubdirectionCreation === true;
+  return canWrite() && Boolean(chats?.direction) && chats.machine.state === 'online'
+    && chats.machine.directionSubdirectionCreation === true;
 }
 
-function paintDirectionContext() {
-  const chats = directionChats();
+function switcherLabel(chats) {
+  return chats.direction ? t('switchDirectionChat', { direction: chats.name }) : t('switchSessionWindow', { session: chats.name });
+}
+
+function paintConversationContext() {
+  const chats = conversationSwitcher();
   const trigger = byId('detail-direction');
   const show = (chats?.members.length || 0) > 1 || canAddSubdirection(chats);
   trigger.hidden = !show;
@@ -1606,13 +1626,13 @@ function paintDirectionContext() {
     .filter(Boolean).join(show ? ' ' : ' / ');
   if (show) {
     trigger.querySelector('span').textContent = chats.name;
-    trigger.setAttribute('aria-label', t('switchDirectionChat', { direction: chats.name }));
+    trigger.setAttribute('aria-label', switcherLabel(chats));
   }
 }
 
-function showDirectionChats() {
+function showConversationSwitcher() {
   const trigger = byId('detail-direction');
-  const chats = directionChats();
+  const chats = conversationSwitcher();
   const canAdd = canAddSubdirection(chats);
   if (trigger.disabled || (!canAdd && (chats?.members.length || 0) < 2)) return;
   const from = activeKey;
@@ -1624,14 +1644,14 @@ function showDirectionChats() {
       agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
       item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && t('done'),
       item.agent?.blockedReason === 'hook_review' && t('blockedHookReview'),
-      !item.chat && t('openTerminal'), current && t('currentConversation'),
+      !item.chat && t('openTerminal'), current && t(chats.direction ? 'currentConversation' : 'currentWindow'),
     ].filter(Boolean).join(' · ');
     const row = choice(agentRoleTitle(t, item.title, item.role), detail, () => {
       closeSheet();
-      const latest = directionChats();
+      const latest = conversationSwitcher();
       if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
       const target = latest.members.find((entry) => entry.pane.key === key);
-      if (!target) { toast(t('directionChatUnavailable')); return; }
+      if (!target) { toast(t(chats.direction ? 'directionChatUnavailable' : 'noSessionPane')); return; }
       openDirectionMember(latest.machine, target);
     });
     row.classList.add('direction-chat-row');
@@ -1645,7 +1665,7 @@ function showDirectionChats() {
     add.prepend(glyph('plus'));
     rows.push(add);
   }
-  actionSheet(t('switchDirectionChat', { direction: chats.name }), rows, trigger, trigger);
+  actionSheet(switcherLabel(chats), rows, trigger, trigger);
 }
 
 function openDirectionMember(machine, member) {
@@ -1718,9 +1738,14 @@ function paintDetail() {
     provider.setAttribute('aria-label', provider.dataset.tooltip);
     provider.replaceChildren(agentTag(kind));
   }
-  paintDirectionContext();
+  paintConversationContext();
   if (route === 'sessions') { paintSessionPanes(empty); return; }
-  if (!terminalDialog.open) terminalView.close();
+  if (terminalDialog.open) {
+    const terminal = currentHistoryView()?.agentTerminal;
+    const machine = machines.find(({ id }) => id === terminal?.node);
+    const session = machine?.sessions?.find((item) => sessionPane(item, terminal.pane));
+    if (session) paintAgentTerminalPicker(machine.id, sessionPane(session, terminal.pane));
+  } else terminalView.close();
   empty.hidden = supportsChat();
   if (!supportsChat()) { empty.textContent = t('noReadableHistory'); return; }
   if (!opened && mobile.matches) return;
@@ -1749,7 +1774,7 @@ function renderSessionTree(session) {
     const selected = window.panes.some((pane) => selectedPane.get(key) === pane.key);
     const expanded = expandedSessionWindows.get(focusId) ?? (selected || windows.length === 1);
     const group = make('section', 'window-group');
-    const title = window.index + ': ' + directionWindowTitle(t, window.title, window.panes);
+    const title = sessionWindowTitle(window);
     group.append(recordListItem({
       className: 'session-window',
       title,
@@ -1807,11 +1832,29 @@ function renderSessionTree(session) {
 }
 
 function sessionPane(session, key) {
-  return (session.windows || []).flatMap(({ panes }) => panes).find((pane) => pane.key === key);
+  for (const window of session?.windows || []) {
+    const pane = window.panes.find((item) => item.key === key);
+    if (pane) return pane;
+  }
+}
+
+function sessionWindowTitle(window) {
+  const title = window.title || window.panes[0]?.windowName || window.panes[0]?.pane;
+  return Number.isInteger(window.index) ? window.index + ': ' + directionWindowTitle(t, title, window.panes) : title;
+}
+
+function setTerminalPanePicker(session, pane, update, hideSingle = false) {
+  const picker = byId('terminal-pane');
+  const options = (session?.windows || []).flatMap((window) => {
+    const title = sessionWindowTitle(window);
+    return window.panes.map((item) => ({ value: item.key, label: window.panes.length > 1
+      ? title + ' · ' + t('sessionPane', { index: item.index, pane: item.pane }) : title }));
+  });
+  picker.hidden = hideSingle && options.length < 2;
+  setPicker(picker, t('sessionPanes'), options, pane.key, update, { selectFirst: false });
 }
 
 function paintSessionPanes(empty) {
-  const windows = opened ? active.windows || [] : [];
   const selected = selectedPane.get(activeKey);
   const pane = opened ? sessionPane(active, selected) : null;
   empty.hidden = Boolean(pane);
@@ -1821,13 +1864,8 @@ function paintSessionPanes(empty) {
     empty.textContent = t('selectSession');
     return;
   }
-  const picker = byId('terminal-pane');
   const session = activeKey;
-  const options = windows.flatMap((window) => window.panes.map((item) => ({
-    value: item.key, label: t('sessionPane', { index: item.index, pane: item.pane }),
-    group: window.index + ': ' + directionWindowTitle(t, window.title, window.panes),
-  })));
-  setPicker(picker, t('sessionPanes'), options, pane.key, (key) => {
+  setTerminalPanePicker(active, pane, (key) => {
     if (route !== 'sessions' || activeKey !== session) return;
     if (selectedPane.get(session) === key) return;
     rememberWorkspaceView();
@@ -4469,11 +4507,32 @@ document.addEventListener('keydown', (event) => {
 });
 chatForm.addEventListener('submit', (event) => { event.preventDefault(); send(); });
 byId('cancel-quote').addEventListener('click', () => setDraftQuote(null));
-byId('detail-direction').addEventListener('click', showDirectionChats);
+byId('detail-direction').addEventListener('click', showConversationSwitcher);
 byId('stop-agent').addEventListener('click', stopAgent);
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
+function paintAgentTerminalPicker(node, pane) {
+  const findSession = () => machines.find(({ id }) => id === node)?.sessions?.find(({ id }) => id === pane.session);
+  setTerminalPanePicker(findSession(), pane, (key) => {
+    const current = currentHistoryView();
+    if (current?.agentTerminal?.node !== node || current.agentTerminal.pane !== pane.key) return;
+    const next = sessionPane(findSession(), key);
+    if (disconnected || !next) {
+      paintAgentTerminalPicker(node, pane);
+      status('agent-terminal-error', t('noSessionPane'));
+      return;
+    }
+    const title = directionWindowTitle(t, next.windowName || next.pane, [next]);
+    writeHistoryView('replaceState', { ...current, agentTerminal: { node, pane: key, title } });
+    terminalDialog.dataset.target = node + '/' + key;
+    byId('agent-terminal-target').textContent = title;
+    status('agent-terminal-error');
+    paintAgentTerminalPicker(node, next);
+    terminalView.open(node, next);
+  }, true);
+}
+
 function showAgentTerminal(node, pane, title, trigger) {
   const target = node + '/' + pane.key;
   if (terminalDialog.open && terminalDialog.dataset.target === target) return;
@@ -4482,7 +4541,7 @@ function showAgentTerminal(node, pane, title, trigger) {
   terminalDialog.dataset.target = target;
   status('agent-terminal-error');
   byId('agent-terminal-target').textContent = title;
-  byId('terminal-pane').hidden = true;
+  paintAgentTerminalPicker(node, pane);
   terminalDialog.append(terminalPanel);
   terminalPanel.hidden = false;
   terminalDialog.showModal();
@@ -4491,6 +4550,7 @@ function showAgentTerminal(node, pane, title, trigger) {
 
 function hideAgentTerminal() {
   if (!terminalDialog.open) return;
+  if (terminalDialog.contains(pickerDialog)) pickerSheet.close();
   terminalView.close();
   terminalDialog.close();
   delete terminalDialog.dataset.target;

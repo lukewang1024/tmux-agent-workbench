@@ -1968,6 +1968,86 @@ test('terminal-backed conversations send text from Web without requesting Codex 
   } finally { await page.close(); }
 });
 
+test('ordinary Sessions switch sibling windows from chat and from the terminal', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = (id, windowIndex, windowName, index = 0) => ({
+    key: '1.2.' + id + '.4', pane: '%' + id, session: '$2', window: '@' + windowIndex,
+    windowIndex, windowName, index, cols: 80, rows: 24,
+  });
+  const claude = { id: 'claude', title: 'Claude conversation', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane: pane(3, 1, 'Claude Code') };
+  const opencode = { ...claude, id: 'opencode', title: 'OpenCode conversation', kind: 'opencode', pane: pane(5, 2, 'OpenCode', 1) };
+  const shell = pane(6, 3, 'Build shell');
+  const windows = [
+    { id: '@1', index: 1, title: 'Claude Code', panes: [claude.pane] },
+    { id: '@2', index: 2, title: 'OpenCode', panes: [pane(4, 2, 'OpenCode'), opencode.pane] },
+    { id: '@3', index: 3, title: 'Build shell', panes: [shell] },
+  ];
+  const session = { id: '$2', title: 'Agent-Showcase', pane: claude.pane, windows };
+  const local = { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, directionSubdirectionCreation: true,
+    agents: [claude, opencode], sessions: [session] };
+  const remote = { ...local, id: 'remote', name: 'Remote', agents: [], sessions: [{ ...session, windows: [{
+    id: '@4', index: 4, title: 'Remote window', panes: [pane(7, 4, 'Remote window')],
+  }] }] };
+  for (const isMobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', isMobile, hasTouch: isMobile,
+      viewport: isMobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+    page.setDefaultTimeout(5500);
+    const watches = [];
+    const control = [];
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error));
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      const url = new URL(socket.url());
+      watches.push([url.searchParams.get('node'), url.searchParams.get('pane')]);
+      socket.onMessage((message) => control.push(JSON.parse(message).type));
+      socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+    });
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [local, remote] } });
+      return route.fulfill({ json: {} });
+    });
+    const click = (element) => isMobile ? element.tap() : element.click();
+    try {
+      await page.goto(origin + '/agents');
+      await click(page.locator('#groups').getByText(claude.title, { exact: true }));
+      const switcher = page.getByRole('button', { name: 'Switch window in Agent-Showcase' });
+      await click(switcher);
+      const choices = page.locator('#overlay .direction-chat-row');
+      assert.equal(await choices.count(), 3);
+      assert.match(await choices.and(page.locator('[aria-current="true"]')).innerText(), /1: Claude Code.*Current window/s);
+      await click(choices.getByText('2: OpenCode', { exact: true }));
+      await page.locator('#detail-name').getByText(opencode.title, { exact: true }).waitFor();
+      const chatUrl = page.url();
+      await click(switcher);
+      await click(choices.getByText('3: Build shell', { exact: true }));
+      const terminal = page.locator('#agent-terminal[open]');
+      await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
+      const picker = terminal.locator('#terminal-pane');
+      assert.match(await picker.innerText(), /3: Build shell/);
+      await click(picker);
+      const options = terminal.locator('#picker-options');
+      assert.equal(await options.locator('button').count(), 4);
+      await click(options.getByRole('button', { name: '2: OpenCode · Pane 1 · %5', exact: true }));
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
+      await page.locator('#term-state').getByText('Viewing', { exact: true }).waitFor();
+      assert.deepEqual(watches, [['local', shell.key], ['local', opencode.pane.key]]);
+      assert.equal(control.includes('take'), false);
+      await click(terminal.locator('#agent-terminal-back'));
+      await terminal.waitFor({ state: 'hidden' });
+      assert.equal(page.url(), chatUrl);
+      assert.equal(await page.locator('#detail-name').innerText(), opencode.title);
+      await page.goForward();
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  }
+});
+
 test('Agent provider icons share one list and detail rendering path', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
