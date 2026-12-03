@@ -53,6 +53,23 @@ pub(crate) fn is_web_process(args: &[OsString]) -> bool {
         && (script.ends_with(NPM_ENTRY) || official_entry(script).is_some())
 }
 
+pub(crate) fn is_workbench_process(args: &[OsString]) -> bool {
+    let Some(script) = args.get(1).map(Path::new) else {
+        return false;
+    };
+    if !script.is_absolute() || !script.ends_with("dsh-live/terminal.mjs") {
+        return false;
+    }
+    let Ok(paths) = crate::paths::Paths::discover_read_only() else {
+        return false;
+    };
+    let helper = paths.state_dir.join("dsh-live/terminal.mjs");
+    script == helper
+        && args
+            .get(2)
+            .is_some_and(|launcher| official_entry(Path::new(launcher)).is_some())
+}
+
 pub(crate) const WEB_ARGS: &[&str] = &[
     "--profile",
     "web",

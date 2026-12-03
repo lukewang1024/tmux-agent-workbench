@@ -532,7 +532,9 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
         }
         let runtime = exe_name.to_string_lossy().to_ascii_lowercase();
         let runtime = runtime.strip_suffix(".exe").unwrap_or(&runtime);
-        if runtime == "node" && crate::dsh::is_web_process(args) {
+        if runtime == "node"
+            && (crate::dsh::is_web_process(args) || crate::dsh::is_workbench_process(args))
+        {
             return Some(AgentKind::Dsh);
         }
         if !matches!(runtime, "node" | "bun" | "deno") {

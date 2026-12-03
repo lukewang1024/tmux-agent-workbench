@@ -1,4 +1,5 @@
 import { Failure } from './state.mjs';
+import { dshWorkbenchSession } from './dsh-workbench-session.mjs';
 import { antigravitySession, geminiSession } from './google-agent-sessions.mjs';
 import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
@@ -361,9 +362,14 @@ const adapters = new Map([
     controls: { observe: (node, entry, _summary, screen) => openCodeSettings(node.agentHistories.get(entry), screen) } })],
   ['pi', terminal(pi, { session: piHistoryAdapter, features: { model: true, permission: true, images: true },
     controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
-      observe: (node, entry, summary) => node.piConversationSettings(entry, summary) },
-    send: (node, entry, prompt) => node.deliverPiPrompt(entry, prompt),
-    operations: { changeSettings: 'changePiSettings' } })], ['antigravity', antigravitySession], ['gemini', geminiSession],
+      observe: (node, entry, summary) => node.localConversationSettings(entry, summary, { id: 'cli', mode: 'default', labelKey: 'launchCliDefaultPermission' }) },
+    send: (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt),
+    operations: { changeSettings: 'changeLocalSessionSettings' } })],
+  ['dsh', terminal(() => null, { session: dshWorkbenchSession, features: { model: true },
+    controls: { observe: (node, entry, summary) => node.localConversationSettings(entry, summary) },
+    send: (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt),
+    operations: { changeSettings: 'changeLocalSessionSettings' } })],
+  ['antigravity', antigravitySession], ['gemini', geminiSession],
 ]);
 
 export function conversationAdapter(kind) { return adapters.get(kind); }

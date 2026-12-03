@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { piControl } from './pi-session.mjs';
+import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
@@ -453,8 +453,11 @@ export class LocalNode {
       }
     }
     for (const agent of agents) {
-      const features = conversationAdapter(agent.kind)?.session?.features?.(this.agentHistories.get(agent));
+      const session = conversationAdapter(agent.kind)?.session;
+      const source = this.agentHistories.get(agent);
+      const features = session?.features?.(source);
       if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
+      if (session?.required && !source) agent.chat = false;
     }
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
@@ -1280,41 +1283,40 @@ export class LocalNode {
       ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
   }
 
-  async piConversationSettings(entry, summary) {
+  async localConversationSettings(entry, summary, permission) {
     const source = this.agentHistories.get(entry);
-    const permission = { id: 'cli', mode: 'default', labelKey: 'launchCliDefaultPermission' };
-    const observed = await piControl(source, 'status').catch(() => null);
+    const observed = await sessionControl(source, 'status').catch(() => null);
     if (!observed) return null;
-    const models = summary ? undefined : (await piControl(source, 'models').catch(() => null))?.models;
+    const models = summary ? undefined : (await sessionControl(source, 'models').catch(() => null))?.models;
     return { ...observed, ...(models && { models }), permission };
   }
 
-  async changePiSettings(entry, { model, effort }) {
+  async changeLocalSessionSettings(entry, { model, effort }) {
     const source = this.agentHistories.get(entry);
-    const profiles = await piControl(source, 'models');
+    const profiles = await sessionControl(source, 'models');
     const option = profiles.models.find(({ id }) => id === model);
     if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
-      throw new Failure(400, 'Select a model and thinking level supported by Pi.');
+      throw new Failure(400, 'Select a model and thinking level supported by this Agent.');
     }
-    const status = await piControl(source, 'settings', { model, effort });
-    if (status.model !== model || (effort && status.effort !== effort)) throw new Failure(409, 'Pi did not apply the selected model.');
+    const status = await sessionControl(source, 'settings', { model, effort });
+    if (status.model !== model || (effort && status.effort !== effort)) throw new Failure(409, 'The Agent did not apply the selected model.');
     return { model, effort: effort ?? null };
   }
 
-  async deliverPiPrompt(entry, prompt) {
+  async deliverLocalSessionPrompt(entry, prompt) {
     const source = this.agentHistories.get(entry);
     if (!source?.socket) return this.deliverTerminalPrompt(entry, prompt);
     const check = async () => {
-      if ((await this.verify(entry.pane)).inMode || !(await piControl(source, 'status')).inputReady) {
-        throw new Failure(409, 'Finish the draft in the Pi terminal or wait for the active turn.', 'agent_terminal_draft');
+      if ((await this.verify(entry.pane)).inMode || !(await sessionControl(source, 'status')).inputReady) {
+        throw new Failure(409, 'Finish the draft in the Agent terminal or wait for the active turn.', 'agent_terminal_draft');
       }
     };
     const { text, images } = prompt;
     const settingsApplied = await this.applyPromptSettings(entry, prompt, check);
     await check();
-    const after = await conversationAdapter(entry.kind).session.endOffset(source);
+    const after = await conversationAdapter(entry.kind).session.endOffset?.(source);
     const submittedAt = Date.now();
-    await piControl(source, 'send', { text, images: images.map(({ bytes, mime }) => ({ mime, content: bytes.toString('base64') })) });
+    await sessionControl(source, 'send', { text, images: images.map(({ bytes, mime }) => ({ mime, content: bytes.toString('base64') })) });
     this.recentSnapshot = null;
     return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
   }

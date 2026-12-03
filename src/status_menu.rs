@@ -93,7 +93,7 @@ impl Tool {
     }
 
     fn supports_direction(self) -> bool {
-        self != Self::Dsh
+        self != Self::Dsh || executable("node")
     }
 
     fn team(self) -> bool {
@@ -376,6 +376,30 @@ fn gemini_has_system_defaults() -> bool {
         .exists()
 }
 
+fn install_terminal_helper(
+    directory: &std::path::Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    let helper = directory.join(filename);
+    let _lock = crate::state_file::lock(&directory.join("install.lock"))?;
+    if std::fs::read(&helper).ok().as_deref() != Some(bytes) {
+        let staging = directory.join(format!(".session-{}.mjs", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)?;
+        if let Err(error) = std::io::Write::write_all(&mut file, bytes)
+            .and_then(|()| std::fs::rename(&staging, &helper))
+        {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error.into());
+        }
+    }
+    Ok(helper)
+}
+
 impl LaunchSettings {
     fn from_options(options: &MenuOptions) -> Self {
         Self {
@@ -464,7 +488,7 @@ impl LaunchSettings {
 
     pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
         if !self.tool.supports_direction() {
-            return Err("DeepSeek Harness launches as a standalone Web session".into());
+            return Err("DeepSeek Harness requires Node.js for managed sessions".into());
         }
         if self.preset != Preset::Single
             || self.panes
@@ -480,6 +504,12 @@ impl LaunchSettings {
         }
         let options = self.options(&MenuOptions::default());
         let configured = configured_model_args(&options)?;
+        if self.tool == Tool::Dsh {
+            if !configured.is_empty() {
+                return Err("Choose the DeepSeek Harness model after the session starts".into());
+            }
+            return Ok(vec!["dsh".into(), prompt.into()]);
+        }
         let mut args = vec![self.tool.executable().into()];
         let resume = uuid::Uuid::parse_str(thread).is_ok();
         if self.tool == Tool::Codex {
@@ -547,22 +577,7 @@ impl LaunchSettings {
             _ => return Ok(()),
         };
         let directory = paths.state_dir.join(subdirectory);
-        let helper = directory.join(filename);
-        let _lock = crate::state_file::lock(&directory.join("install.lock"))?;
-        if std::fs::read(&helper).ok().as_deref() != Some(bytes) {
-            let staging = directory.join(format!(".session-{}.mjs", uuid::Uuid::new_v4()));
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staging)?;
-            if let Err(error) = std::io::Write::write_all(&mut file, bytes)
-                .and_then(|()| std::fs::rename(&staging, &helper))
-            {
-                let _ = std::fs::remove_file(&staging);
-                return Err(error.into());
-            }
-        }
+        let helper = install_terminal_helper(&directory, filename, bytes)?;
         let name = helper
             .to_str()
             .ok_or("session helper path is not valid UTF-8")?;
@@ -617,12 +632,35 @@ impl LaunchSettings {
         paths: &Paths,
         argv: &mut Vec<String>,
     ) -> Result<()> {
-        Self::bind_terminal_session(self.tool, paths, argv)
+        if self.tool != Tool::Dsh {
+            return Self::bind_terminal_session(self.tool, paths, argv);
+        }
+        let launcher =
+            crate::dsh::launcher().ok_or("The @deepseek-ai/dsh npm launcher is unavailable")?;
+        let directory = paths.state_dir.join("dsh-live");
+        install_terminal_helper(
+            &directory,
+            "dsh-acp.mjs",
+            include_bytes!("../web/dsh-acp.mjs"),
+        )?;
+        let helper = install_terminal_helper(
+            &directory,
+            "terminal.mjs",
+            include_bytes!("../web/dsh-workbench-terminal.mjs"),
+        )?;
+        let helper = helper
+            .to_str()
+            .ok_or("DeepSeek Harness helper path is not valid UTF-8")?;
+        let launcher = launcher
+            .to_str()
+            .ok_or("DeepSeek Harness CLI path is not valid UTF-8")?;
+        argv.splice(..1, ["node".into(), helper.into(), launcher.into()]);
+        Ok(())
     }
 
     pub(crate) fn direction_available(&self) -> Result<()> {
         if !self.tool.supports_direction() {
-            return Err("DeepSeek Harness launches as a standalone Web session".into());
+            return Err("DeepSeek Harness requires Node.js for managed sessions".into());
         }
         if self.tool.available() {
             Ok(())
