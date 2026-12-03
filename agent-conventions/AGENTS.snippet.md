@@ -151,6 +151,18 @@ when updating progress or recording a result. Run `kanban --help` for the
 commands for Inbox intake, direction dispatch, execution, and retrospective.
 Use the task card for progress and delivery evidence.
 
+Users can bring work directly to Inbox, an Owner, or an Executor. Look for a
+matching card before registering work with a distinct deliverable or acceptance
+check. Update the original card for follow-ups. Keep discussion and status
+questions in the conversation. Inbox creates and assigns new cards. An Owner
+who receives a new request sends Inbox its context and acceptance criteria.
+An Executor who receives a new request sends that context to the Owner for
+intake. The user can continue in the original conversation.
+
+Give each Executor one active task at a time. The Owner can coordinate several
+tasks in parallel using separate Executors. Before reusing an Executor for new
+work, close its current assignment or explicitly reassign that task.
+
 ## Tools, commands, and task cleanup
 
 Task windows begin with their agent. There is no inspection layout and no

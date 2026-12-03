@@ -819,6 +819,12 @@ cards, and a Window Subagent sees its assignments. Use `kanban show ID` to
 read the task, history, and current revision. `kanban list --state review`
 filters a column.
 
+Users can bring requests to Inbox, an Owner, or an Executor. An Owner
+reuses the matching card or sends a new deliverable to Inbox for intake.
+Executors update their assigned card and bring separate requests to the Owner.
+Each Executor has one active task at a time. Owners use separate Executors
+when tasks need to run in parallel.
+
 1. Inbox runs `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`
    followed by `kanban assign ID --revision REV --direction UUID`.
    Get the UUID from `kanban directions`. Use `direction create --name NAME`

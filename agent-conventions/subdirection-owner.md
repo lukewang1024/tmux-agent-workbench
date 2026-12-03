@@ -22,6 +22,12 @@ When the subdirection is complete, run `agent-team direction complete` and
 leave the window open so the user can review and decide when to close it.
 Review each pane worker's result before stopping its pane.
 
+Work on one task at a time. When the user gives you a follow-up for your
+current task, update its card. If the request has a separate deliverable or
+acceptance check, send the request and original context to the direction Owner
+for intake and stay focused on the current task. The Owner can reserve the new
+task for you after the current assignment closes, or assign another Executor.
+
 If you receive a Workbench Task, open it with
 `tmux-agent-workbench kanban show ID`. Use its current revision with
 `kanban update` to record progress, blockers and results. Submit finished

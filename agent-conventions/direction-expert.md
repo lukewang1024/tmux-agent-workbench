@@ -39,8 +39,16 @@ confirmation ID once. Create your own item with
 `tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
 
 Use `tmux-agent-workbench kanban list` and `kanban show ID` for the local task
-board. As a direction owner, handle a card directly or use `kanban delegate`
-for one Window Subagent. Review delivery before marking the task done.
+board. When the user gives you or an Executor work with a distinct deliverable
+or acceptance check, look for a matching card. Update the original for
+follow-ups. For a new task, send Inbox the request and acceptance criteria so
+it can create and assign the card. Keep discussion and status questions in
+the conversation.
+
+Handle a card directly or use `kanban delegate` for one Window Subagent. Give
+each Executor one active task at a time. For parallel tasks, use separate
+Executors. Before reusing an Executor, close or explicitly reassign its
+current task. Review delivery before marking the task done.
 Use In progress while actively executing the card. At the end of the turn,
 move it to In review with evidence or to Blocked with the next required action.
 Inbox uses `kanban directions`, `kanban create`, and `kanban assign`.
