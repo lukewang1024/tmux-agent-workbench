@@ -42,7 +42,7 @@ region = "bottom_lines"
 visible = "working"
 matcher = { any = { items = [
   { contains = { value = "esc to interrupt" } },
-  { line_regex = { value = "^\\s*[✶✢✳✻✽·].+" } }
+  { line_regex = { value = "^\\s*[✶✢✳✻✽·].+", exclude = "^\\s*[✶✢✳✻✽·]\\s+\\S+\\s+for\\s+(?:\\d+(?:\\.\\d+)?[hms]\\s*)+(?:·\\s+done\\s+.+)?$" } }
 ] } }
 
 [[rules]]

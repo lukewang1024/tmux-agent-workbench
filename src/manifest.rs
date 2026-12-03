@@ -87,12 +87,26 @@ pub enum Visibility {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Matcher {
-    Contains { value: String },
-    Regex { value: String },
-    LineRegex { value: String },
-    All { items: Vec<Matcher> },
-    Any { items: Vec<Matcher> },
-    Not { item: Box<Matcher> },
+    Contains {
+        value: String,
+    },
+    Regex {
+        value: String,
+    },
+    LineRegex {
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude: Option<String>,
+    },
+    All {
+        items: Vec<Matcher>,
+    },
+    Any {
+        items: Vec<Matcher>,
+    },
+    Not {
+        item: Box<Matcher>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,12 +376,13 @@ fn validate_matcher(rule: &str, matcher: &Matcher) -> Result<(), ManifestError> 
             rule: rule.into(),
             message: "contains value cannot be empty".into(),
         }),
-        Matcher::Regex { value } | Matcher::LineRegex { value } => Regex::new(value)
-            .map(|_| ())
-            .map_err(|error| ManifestError::Rule {
-                rule: rule.into(),
-                message: error.to_string(),
-            }),
+        Matcher::Regex { value } => validate_regex(rule, value),
+        Matcher::LineRegex { value, exclude } => {
+            validate_regex(rule, value)?;
+            exclude
+                .as_deref()
+                .map_or(Ok(()), |value| validate_regex(rule, value))
+        }
         Matcher::All { items } | Matcher::Any { items } if items.is_empty() => {
             Err(ManifestError::Rule {
                 rule: rule.into(),
@@ -382,12 +397,31 @@ fn validate_matcher(rule: &str, matcher: &Matcher) -> Result<(), ManifestError> 
     }
 }
 
+fn validate_regex(rule: &str, value: &str) -> Result<(), ManifestError> {
+    Regex::new(value)
+        .map(|_| ())
+        .map_err(|error| ManifestError::Rule {
+            rule: rule.into(),
+            message: error.to_string(),
+        })
+}
+
 fn matcher_matches(matcher: &Matcher, input: &str) -> bool {
     match matcher {
         Matcher::Contains { value } => input.contains(value),
         Matcher::Regex { value } => Regex::new(value).is_ok_and(|regex| regex.is_match(input)),
-        Matcher::LineRegex { value } => {
-            Regex::new(value).is_ok_and(|regex| input.lines().any(|line| regex.is_match(line)))
+        Matcher::LineRegex { value, exclude } => {
+            let exclude = exclude
+                .as_deref()
+                .and_then(|pattern| Regex::new(pattern).ok());
+            Regex::new(value).is_ok_and(|regex| {
+                input.lines().any(|line| {
+                    regex.is_match(line)
+                        && exclude
+                            .as_ref()
+                            .is_none_or(|pattern| !pattern.is_match(line))
+                })
+            })
         }
         Matcher::All { items } => items.iter().all(|item| matcher_matches(item, input)),
         Matcher::Any { items } => items.iter().any(|item| matcher_matches(item, input)),
@@ -986,6 +1020,17 @@ matcher = { contains = { value = "approval required" } }"#;
 
         let current = "old response\n----\napproval required";
         assert_eq!(manifest.classify(current, "").state, BaseState::Blocked);
+    }
+
+    #[test]
+    fn claude_completion_footer_does_not_look_like_a_spinner() {
+        let manifest = Manifest::parse(include_str!("../manifests/claude.toml")).unwrap();
+        let complete = "✻ Cogitated for 1m 29s · done 5:25 PM\n\n──────────────\n❯ \n──────────────\n  [DeepSeek-V4.1-Flash]";
+        assert_eq!(manifest.classify(complete, "").state, BaseState::Idle);
+        let working = format!(
+            "✻ Cogitated for 1m 29s · done 5:25 PM\n✢ Generating new TUI\n──────────────\n❯"
+        );
+        assert_eq!(manifest.classify(&working, "").state, BaseState::Working);
     }
 
     #[test]
