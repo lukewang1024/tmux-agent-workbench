@@ -15,7 +15,7 @@ import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, secret, workbenchState } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
-import { codexCommands, codexComposer, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
+import { codexCommands, codexComposer, codexInputBlock, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
 
 const run = promisify(execFile);
@@ -1085,6 +1085,9 @@ export class LocalNode {
 
   async requireEmptyCodexComposer(pane, command = false) {
     const screen = await this.codexScreen(pane);
+    if (codexInputBlock(screen) === 'goal_resume') {
+      throw new Failure(409, 'Choose whether to resume the paused goal in the Codex terminal before sending.', 'codex_goal_resume_required');
+    }
     const draft = codexComposer(screen);
     if (draft === '') return screen;
     if (draft === null) {
@@ -1118,7 +1121,8 @@ export class LocalNode {
     const speed = footer?.speed ?? (model === recorded?.model ? recorded?.speed : null);
     const label = models.find((candidate) => candidate.id === model)?.label || model;
     const permission = recorded?.permission || await codexLaunchPermission(this.agentProcesses.get(entry)?.pid);
-    return { model, effort, label, speed, permission, ...(summary ? {} : { models }) };
+    return { model, effort, label, speed, permission,
+      ...(screen && { inputBlock: codexInputBlock(screen) }), ...(summary ? {} : { models }) };
   }
 
   async changeSettings({ agent, thread, pane, model, effort }) {

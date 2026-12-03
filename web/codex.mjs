@@ -139,6 +139,17 @@ export function codexFullAccessConfirmation(screen) {
     && /enter select\s*·\s*esc back\s*$/m.test(text);
 }
 
+export function codexInputBlock({ text, cursor }) {
+  const rows = text.split('\n').map(plain);
+  if (!/^\s*enter select\s*·\s*esc back\s*$/.test(rows[cursor] || '')) return null;
+  const menu = rows.slice(Math.max(0, cursor - 9), cursor).join('\n');
+  // The centered popup can share lines with the transcript behind it.
+  if (/Resume paused goal\?\s*$/m.test(menu)
+      && /(?:^|\s)1\. Resume goal(?:\s|$)/m.test(menu)
+      && /(?:^|\s)2\. Leave paused(?:\s|$)/m.test(menu)) return 'goal_resume';
+  return null;
+}
+
 export function codexComposer({ text, cursor, x, cols }) {
   const rows = text.split('\n').slice(0, cursor + 1);
   const start = rows.findLastIndex((line) => composerPrompt.test(line));

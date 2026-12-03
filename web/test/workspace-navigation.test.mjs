@@ -1866,6 +1866,51 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
+test('the composer explains the paused-goal decision and preserves a draft when returning from Terminal', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+  page.setDefaultTimeout(7000);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'codex-goal', kind: 'codex', title: 'Goal fixture', pane, state: 'idle', chat: true };
+  let pending = true;
+  const writes = [];
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputBlock: pending ? 'goal_resume' : null } });
+    if (path === '/api/prompt') {
+      writes.push(route.request().postDataJSON().text);
+      return route.fulfill({ json: { submittedAt: Date.now() } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
+    await page.locator('#chat-status').getByText('Blocked', { exact: true }).waitFor();
+    await page.locator('#chat-blocked-message').getByText(/resume a paused goal/).waitFor();
+    const input = page.locator('#chat-input');
+    const send = page.locator('#send');
+    await input.fill('Keep the draft');
+    assert.equal(await send.isDisabled(), true);
+    assert.deepEqual(writes, []);
+    await page.locator('#chat-open-terminal').tap();
+    await page.locator('#agent-terminal[open]').waitFor();
+    pending = false;
+    await page.locator('#agent-terminal-back').tap();
+    await page.locator('#chat-status').getByText('Idle', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Keep the draft');
+    await send.tap();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+    assert.deepEqual(writes, ['Keep the draft']);
+  } finally { await page.close(); }
+});
+
 test('terminal-backed conversations send text from Web without requesting Codex controls', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

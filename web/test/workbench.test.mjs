@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
-import { codexComposer, codexFullAccessConfirmation, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
@@ -123,6 +123,27 @@ test('themed Codex prompts recognize the empty composer without accepting approv
     assert.equal(read(themed.replace(color, color + '\x1b[22m')), null);
     assert.equal(read(themed.replace('›', '\x1b[7m›')), null);
   }
+});
+
+test('a centered goal-resume picker blocks input even when the composer is visible behind it', async () => {
+  const menu = [
+    'Earlier transcript          Resume paused goal?',
+    '',
+    'Earlier transcript        › 1. Resume goal   Mark it active and continue when idle',
+    'Earlier transcript          2. Leave paused  Keep it paused; use /goal resume later',
+    '',
+    '                        \x1b[1menter\x1b[0m select · \x1b[1mesc\x1b[0m back',
+    '', codexPlaceholder,
+  ].join('\n');
+  const screen = { text: menu, cursor: 5, x: 78, cols: 113 };
+  assert.equal(codexInputBlock(screen), 'goal_resume');
+  assert.equal(codexInputBlock({ ...screen, cursor: 7 }), null);
+  assert.equal(codexInputBlock({ ...screen, text: menu.replace('2. Leave paused', '2. Cancel') }), null);
+  const node = new LocalNode({});
+  node.codexScreen = async () => screen;
+  await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_goal_resume_required' });
+  node.codexScreen = async () => ({ ...screen, cursor: 7, x: 2 });
+  await node.requireEmptyCodexComposer({ pane: '%1' });
 });
 
 test('current Codex settings follow authenticated thread events without projecting file paths or instructions', async (t) => {

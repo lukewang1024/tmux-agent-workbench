@@ -1844,6 +1844,10 @@ function imageContext() {
     ? conversationKey() : '';
 }
 
+function activeInputBlock() {
+  if (chatStatusRead?.record === activeKey && chatStatusRead.key === conversationKey()) return chatStatusRead.inputBlock;
+}
+
 function paintComposer() {
   const key = conversationKey();
   if (chatInput.dataset.thread !== key) {
@@ -1853,12 +1857,13 @@ function paintComposer() {
   }
   paintDraftQuote(key);
   const terminal = terminalConversation();
+  const inputBlock = activeInputBlock();
   const writableStates = terminal ? ['idle', 'done', 'unknown'] : active.thread ? ['idle', 'done', 'working'] : ['idle'];
-  const ready = writableStates.includes(active.state) && !active.pane.inMode;
+  const ready = !inputBlock && writableStates.includes(active.state) && !active.pane.inMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
-  const state = request?.finished && active.state === 'working' ? 'idle' : active.state;
+  const state = inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
   const working = state === 'working';
   const sendButton = byId('send');
   const changingSpeed = speedRequests.has(key);
@@ -1869,11 +1874,14 @@ function paintComposer() {
   const label = pendingStop ? t('stoppingTurn') : stateNames[state] || stateNames.unknown;
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
-  const blocked = active.state === 'blocked';
-  byId('chat-blocked').hidden = !blocked;
+  const blocked = state === 'blocked';
+  const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
+  const alreadyExplained = inputBlock === 'goal_resume' && failed?.errorCode === 'codex_goal_resume_required';
+  byId('chat-blocked').hidden = !blocked || alreadyExplained;
   if (blocked) {
     const message = byId('chat-blocked-message');
-    const text = t(active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
+    const text = t(inputBlock === 'goal_resume' ? 'agentGoalResume'
+      : active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-provider-terminal').hidden = !terminal;
@@ -1893,7 +1901,7 @@ function paintComposer() {
   stop.classList.toggle('secondary-stop', !sendButton.hidden);
   const settings = byId('chat-settings');
   settings.hidden = terminal || !active.chat;
-  settings.disabled = disconnected;
+  settings.disabled = Boolean(inputBlock) || disconnected;
   const { pending: queued, model, permission } = chatState.settings(key);
   chatSpeed.hidden = terminal || !active.chat || !machines.find(({ id }) => id === active.node)?.chatSpeed;
   chatSpeed.disabled = !ready || submitting || changingSpeed || disconnected;
@@ -1911,7 +1919,7 @@ function paintComposer() {
   settings.setAttribute('aria-label', t('modelAndThinking') + ' · ' + settings.dataset.tooltip.replace('\n', ' · '));
   const permissions = byId('chat-permission');
   permissions.hidden = terminal || !active.chat;
-  permissions.disabled = disconnected;
+  permissions.disabled = Boolean(inputBlock) || disconnected;
   permissions.classList.toggle('next-setting', Boolean(queued?.permission));
   const permissionText = permission ? activePermissionLabel(permission) : t(reading ? 'permission' : 'permissionStatusUnavailable');
   const shortPermission = permissionShortLabels[permission?.mode];
@@ -1966,11 +1974,15 @@ function refreshChatStatus(force = false) {
   const record = activeKey;
   const same = chatStatusRead?.key === key && chatStatusRead.record === record;
   if (!force && same && (chatStatusRead.loading || chatStatusRead.until > Date.now())) return;
-  const observed = { key, record, loading: true };
+  const observed = { key, record, loading: true, inputBlock: same ? chatStatusRead.inputBlock : null };
   chatStatusRead = observed;
   const current = () => chatStatusRead === observed && activeKey === record && conversationKey() === key && route === 'agents';
   api(pathWith('/api/chat-settings', { ...chatQuery(chatTarget()), summary: '1' }))
-    .then((settings) => { if (current()) chatState.observeSettings(key, settings); })
+    .then((settings) => {
+      if (!current()) return;
+      if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
+      chatState.observeSettings(key, settings);
+    })
     .catch(() => {})
     .finally(() => {
       observed.loading = false;
@@ -2137,7 +2149,7 @@ async function showChatSettings() {
 }
 
 function settingsReady() {
-  return ['idle', 'done'].includes(active?.state) && !active.pane.inMode && !submitting;
+  return !activeInputBlock() && ['idle', 'done'].includes(active?.state) && !active.pane.inMode && !submitting;
 }
 
 function chatTarget(item = active) {
@@ -3322,7 +3334,7 @@ function paintOutgoing() {
   const failed = entries.findLast((entry) => entry.state === 'failed');
   status('chat-error', failed?.error);
   byId('chat-delivery-error').hidden = !failed;
-  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable', 'agent_terminal_draft', 'agent_composer_unavailable'].includes(failed?.errorCode);
+  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable', 'codex_goal_resume_required', 'agent_terminal_draft', 'agent_composer_unavailable'].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -3523,6 +3535,7 @@ async function send(text = chatInput.value, retry = null) {
   } catch (error) {
     if (!chatState.failed(entry, error.message, error.code)) return;
     if (current()) {
+      if (error.code === 'codex_goal_resume_required') refreshChatStatus(true);
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();
@@ -4488,6 +4501,7 @@ function hideAgentTerminal() {
     terminalInvoker.focus({ preventScroll: true });
   } else if (active) focus('detail-name');
   terminalInvoker = null;
+  if (activeInputBlock()) refreshChatStatus(true);
 }
 
 function restoreAgentTerminal(terminal) {
@@ -4526,7 +4540,7 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
 }
 function openActiveTerminal(event) {
   openPaneTerminal(active?.node, active?.pane, {
-    takeInput: active?.state === 'blocked' || event.currentTarget.id === 'chat-draft-terminal',
+    takeInput: active?.state === 'blocked' || Boolean(activeInputBlock()) || event.currentTarget.id === 'chat-draft-terminal',
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }
