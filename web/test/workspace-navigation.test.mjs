@@ -2000,16 +2000,24 @@ test('the composer explains the paused-goal decision and preserves a draft when 
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
   page.setDefaultTimeout(7000);
   const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
-  const agent = { id: 'codex-goal', kind: 'codex', title: 'Goal fixture', pane, state: 'idle', chat: true };
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const agent = { id: 'codex-goal', kind: 'codex', title: 'Goal fixture', pane, state: 'idle', chat: true, thread,
+    chatFeatures: { goal: true } };
+  let goal = { status: 'paused', objective: 'Check the current conversation' };
   let pending = true;
   const writes = [];
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/session') return route.continue();
     if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
-      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
     }] } });
-    if (path === '/api/chat-settings') return route.fulfill({ json: { inputBlock: pending ? 'goal_resume' : null } });
+    if (path === '/api/chat-goal') {
+      assert.equal(new URL(route.request().url()).searchParams.get('thread'), thread);
+      return route.fulfill({ json: { thread, goal } });
+    }
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputBlock: pending ? 'goal_resume' : null, inputReady: !pending } });
     if (path === '/api/prompt') {
       writes.push(route.request().postDataJSON().text);
       return route.fulfill({ json: { submittedAt: Date.now() } });
@@ -2021,6 +2029,9 @@ test('the composer explains the paused-goal decision and preserves a draft when 
     await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
     await page.locator('#chat-status').getByText('Blocked', { exact: true }).waitFor();
     await page.locator('#chat-blocked-message').getByText(/resume a paused goal/).waitFor();
+    await page.locator('#chat-goal-status').getByText('Goal · Paused', { exact: true }).waitFor();
+    assert.equal(await page.locator('#chat-goal-objective').textContent(), goal.objective);
+    assert.ok((await page.locator('#chat-goal').boundingBox()).y < (await page.locator('#chat-input').boundingBox()).y);
     const input = page.locator('#chat-input');
     const send = page.locator('#send');
     await input.fill('Keep the draft');
@@ -2029,12 +2040,16 @@ test('the composer explains the paused-goal decision and preserves a draft when 
     await page.locator('#chat-open-terminal').tap();
     await page.locator('#agent-terminal[open]').waitFor();
     pending = false;
+    goal = { ...goal, status: 'active' };
     await page.locator('#agent-terminal-back').tap();
     await page.locator('#chat-status').getByText('Idle', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Keep the draft');
     await send.tap();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
     assert.deepEqual(writes, ['Keep the draft']);
+    await page.locator('#chat-goal-status').getByText('Goal · Active', { exact: true }).waitFor();
+    goal = null;
+    await page.locator('#chat-goal').waitFor({ state: 'hidden' });
   } finally { await page.close(); }
 });
 

@@ -2,6 +2,8 @@
 // a prompt glyph alone. Unknown screens stay in the terminal control path.
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const border = /^\s*─{8,}\s*$/u;
+const traeBorders = [/^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u];
+const imagePrefix = /^❯\s*/u;
 
 function frame({ rows, cursor }, top = border, bottom = top) {
   const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
@@ -20,12 +22,23 @@ function claude(screen) {
   return /^Try ["“].+["”]$/u.test(text) ? 'placeholder' : 'draft';
 }
 
+// Some Trae builds render their built-in suggestions without dim styling.
+const traePlaceholders = new Set([
+  'Explain this codebase', 'Summarize recent commits', 'Implement {feature}', 'Find and fix a bug in @filename',
+  'Write tests for @filename', 'Improve documentation in @filename', 'Run /review on my current changes',
+  'Use /skills to list available skills', 'Check recently modified functions for compatibility',
+  'How many files have been modified?', 'Will this algorithm scale well?',
+]);
+
 function trae(screen) {
-  const box = frame(screen, /^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u) || frame(screen);
+  const shaded = frame(screen, ...traeBorders);
+  const box = shaded || frame(screen);
   if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])
       || !/^\s*[^\n]+ · Context \d+% left(?: ·|$)/m.test(box.footer)) return null;
   if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
-  if (!box.lines[0].slice(1).trim()) return 'empty';
+  const text = box.lines[0].slice(1).trim();
+  if (!text) return 'empty';
+  if (!shaded && traePlaceholders.has(text)) return 'placeholder';
   const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[2m/u;
   return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
 }
@@ -63,17 +76,70 @@ function opencode({ raw, rows, cursor, x }) {
   return 'placeholder';
 }
 
-const composers = { claude, trae, opencode, pi, antigravity };
-const terminal = (read, cursorProbe) => Object.freeze({
-  mode: 'terminal', cursorProbe,
-  read({ text, cursor, x }) {
-    const raw = text.split('\n');
-    if (!Number.isInteger(cursor) || !Number.isInteger(x) || raw[cursor] === undefined) return null;
-    return read({ raw, rows: raw.map(stripStyle), cursor, x });
+function imageDraft(screen, prompt) {
+  const raw = screen.text.split('\n');
+  const view = { rows: raw.map(stripStyle), cursor: screen.cursor };
+  const box = frame(view, ...prompt.borders) || frame(view);
+  if (!box || !prompt.prefix.test(box.lines[0])) return null;
+  const value = box.lines.join(' ').replace(prompt.prefix, '').trim();
+  if (!/^(?:\[Image #\d+\] *)+$/u.test(value)) return null;
+  return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
+}
+
+function terminal(read, { cursorProbe = 'End', history, imagePrompt, permissions, operations = {}, features = {} } = {}) {
+  return Object.freeze({
+    mode: 'terminal', history, cursorProbe, permissions,
+    features: Object.freeze({ ...(imagePrompt && { images: true }), ...(permissions && { permission: true }), ...features }),
+    operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
+    read({ text, cursor, x }) {
+      const raw = text.split('\n');
+      if (!Number.isInteger(cursor) || !Number.isInteger(x) || raw[cursor] === undefined) return null;
+      return read({ raw, rows: raw.map(stripStyle), cursor, x });
+    },
+    ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
+    send: (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
+    settings: (node, entry, args) => node.readTerminalSettings(entry, args),
+  });
+}
+
+const claudePermissionOptions = Object.freeze([
+  { id: 'manual', mode: 'manual', labelKey: 'permission_manual', marker: 'manual mode on' },
+  { id: 'acceptEdits', mode: 'acceptEdits', labelKey: 'permission_acceptEdits', marker: 'accept edits on' },
+  { id: 'plan', mode: 'plan', labelKey: 'permission_plan', marker: 'plan mode on' },
+  { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort', marker: 'auto mode on' },
+  { id: 'bypassPermissions', mode: 'bypassPermissions', labelKey: 'permission_yolo', marker: 'bypass permissions on' },
+]);
+const claudePermissions = Object.freeze({
+  key: 'BTab',
+  read(screen) {
+    const view = { rows: screen.text.split('\n').map(stripStyle), cursor: screen.cursor };
+    const footer = frame(view)?.footer;
+    if (!footer) return null;
+    return claudePermissionOptions.find(({ marker }) => footer.includes(marker)) || null;
+  },
+  options(current) {
+    return claudePermissionOptions.filter(({ id }, index) => index < 3 || id === current?.id);
   },
 });
-const adapters = new Map(Object.entries(composers).map(([id, read]) => [id, terminal(read, id === 'opencode' ? 'Right' : 'End')]));
-adapters.set('traex', adapters.get('trae'));
-adapters.set('codex', Object.freeze({ mode: 'codex' }));
+const traeAdapter = terminal(trae, { history: 'trae', imagePrompt: { prefix: imagePrefix, borders: traeBorders } });
+const codex = Object.freeze({
+  mode: 'native', history: 'codex', hookThread: true,
+  features: Object.freeze({ images: true, model: true, permission: true, speed: true,
+    commands: true, skills: true, queue: true, goal: true, interrupt: true, sendWhileWorking: true }),
+  operations: Object.freeze({
+    changeSettings: 'changeCodexSettings', changePermission: 'changeCodexPermission', changeSpeed: 'changeCodexSpeed',
+    capabilities: 'codexCapabilities', slashCommand: 'codexSlashCommand', chatQueue: 'readCodexChatQueue', goal: 'readCodexChatGoal',
+    interrupt: 'interruptConversation', completionSummary: 'codexCompletionSummary', previewFile: 'readConversationFile',
+  }),
+  send: (node, entry, prompt) => node.deliverCodexPrompt(entry, prompt),
+  settings: (node, entry, args) => node.readCodexSettings(entry, args),
+});
+const adapters = new Map([
+  ['codex', codex],
+  ['claude', terminal(claude, { history: 'claude', imagePrompt: { prefix: imagePrefix, borders: [] }, permissions: claudePermissions })],
+  ['trae', traeAdapter], ['traex', traeAdapter],
+  ['opencode', terminal(opencode, { cursorProbe: 'Right' })],
+  ['pi', terminal(pi)], ['antigravity', terminal(antigravity)],
+]);
 
 export function conversationAdapter(kind) { return adapters.get(kind); }

@@ -7,7 +7,7 @@ import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
-import { ChatState, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
+import { ChatState, chatFeatures, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
@@ -221,6 +221,7 @@ const speedRequests = new Set();
 const chatSpeed = byId('chat-speed');
 const syncSpeedControl = bindChatSpeed(chatSpeed, changeChatSpeed);
 let chatStatusRead = null;
+let chatGoalRead = null;
 let displayedDraftQuote;
 const suggestionCache = new Map();
 let suggestionIndex = 0;
@@ -552,6 +553,7 @@ function recordKey(item) {
 }
 function supportsChat(item = active) { return Boolean(item?.chat ?? item?.structured); }
 const terminalConversation = (item = active) => item?.conversation === 'terminal';
+const activeFeatures = (item = active) => chatFeatures(item, machines.find(({ id }) => id === item?.node));
 
 function conversationKey(item = active) {
   return item?.thread ? item.node + '/thread/' + item.thread : recordKey(item);
@@ -1874,8 +1876,7 @@ function paintSessionPanes(empty) {
 }
 
 function imageContext() {
-  return route === 'agents' && active?.chat && !terminalConversation() && machines.some((node) => node.id === active.node && node.imagePrompts)
-    ? conversationKey() : '';
+  return route === 'agents' && activeFeatures().images ? conversationKey() : '';
 }
 
 function activeChatStatus() {
@@ -1894,9 +1895,9 @@ function paintComposer() {
     chatInput.value = chatState.draft(key);
   }
   paintDraftQuote(key);
-  const terminal = terminalConversation();
+  const features = activeFeatures();
   const { inputBlock, inputReady } = activeChatStatus() || {};
-  const writableStates = terminal ? ['idle', 'done', 'unknown'] : active.thread ? ['idle', 'done', 'working'] : ['idle'];
+  const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
   const ready = !inputBlock && (!checksComposerReadiness() || inputReady === true)
     && writableStates.includes(active.state) && !active.pane.inMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
@@ -1923,7 +1924,7 @@ function paintComposer() {
       : active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
-  byId('chat-provider-terminal').hidden = !canWrite() || (!terminal && active.kind !== 'codex') || !active.pane.key;
+  byId('chat-provider-terminal').hidden = !canWrite() || !supportsChat() || !active.pane.key;
   byId('chat-provider-terminal').disabled = disconnected;
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
@@ -1931,7 +1932,7 @@ function paintComposer() {
   if (ready || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
-  stop.hidden = terminal || (!working && !pendingStop) || !active.chat || active.pane.inMode;
+  stop.hidden = !features.interrupt || (!working && !pendingStop) || active.pane.inMode;
   stop.disabled = pendingStop || submitting || disconnected;
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
@@ -1939,10 +1940,10 @@ function paintComposer() {
   sendButton.hidden = !stop.hidden && !chatInput.value.trim() && !chatState.draftImages(key).length;
   stop.classList.toggle('secondary-stop', !sendButton.hidden);
   const settings = byId('chat-settings');
-  settings.hidden = terminal || !active.chat;
+  settings.hidden = !features.model;
   settings.disabled = Boolean(inputBlock) || disconnected;
   const { pending: queued, model, permission } = chatState.settings(key);
-  chatSpeed.hidden = terminal || !active.chat || !machines.find(({ id }) => id === active.node)?.chatSpeed;
+  chatSpeed.hidden = !features.speed;
   chatSpeed.disabled = !ready || submitting || changingSpeed || disconnected;
   chatSpeed.dataset.speed = model?.speed || '';
   chatSpeed.toggleAttribute('data-accelerated', ['fast', 'ultrafast'].includes(model?.speed));
@@ -1957,7 +1958,7 @@ function paintComposer() {
   settings.dataset.tooltip = [modelText, queued?.model && t('queuedSetting', { value: modelStatusLabel(queued) })].filter(Boolean).join('\n');
   settings.setAttribute('aria-label', t('modelAndThinking') + ' · ' + settings.dataset.tooltip.replace('\n', ' · '));
   const permissions = byId('chat-permission');
-  permissions.hidden = terminal || !active.chat;
+  permissions.hidden = !features.permission;
   permissions.disabled = Boolean(inputBlock) || disconnected;
   permissions.classList.toggle('next-setting', Boolean(queued?.permission));
   const permissionText = permission ? activePermissionLabel(permission) : t(reading ? 'permission' : 'permissionStatusUnavailable');
@@ -1965,13 +1966,14 @@ function paintComposer() {
   byId('chat-permission-label').textContent = shortPermission ? t(shortPermission) : permissionText;
   permissions.dataset.tooltip = [
     permissionText,
-    queued?.permission && t('queuedSetting', { value: permissionProfileLabel(queued.permission) }),
+    queued?.permission && t('queuedSetting', { value: permissionProfileLabel(queued.permission, queued.permissionLabelKey) }),
   ].filter(Boolean).join('\n');
   permissions.setAttribute('aria-label', t('permission') + ' · ' + permissions.dataset.tooltip.replace('\n', ' · '));
-  byId('chat-next-turn').hidden = terminal || (!queued?.model && !queued?.permission);
+  byId('chat-next-turn').hidden = !(features.model && queued?.model || features.permission && queued?.permission);
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(pendingStop ? 'working' : state, { id: active.node }));
   composerLabel.toggleAttribute('data-working', working && !pendingStop);
+  refreshChatGoal();
   if (mainSheet.isOpen && settingsEditor?.form.isConnected) settingsEditor.update();
   resizeComposer();
 }
@@ -2006,10 +2008,46 @@ async function changeChatSpeed(action) {
   }
 }
 
+const goalLabels = {
+  active: 'goalActive', paused: 'goalPaused', blocked: 'goalBlocked', usageLimited: 'goalUsageLimited',
+  budgetLimited: 'goalBudgetLimited', complete: 'goalComplete',
+};
+
+function refreshChatGoal(force = false) {
+  const row = byId('chat-goal');
+  const key = conversationKey();
+  if (!active?.thread || !activeFeatures().goal || (!opened && mobile.matches)) {
+    row.hidden = true;
+    return;
+  }
+  const same = chatGoalRead?.key === key;
+  if (!same) row.hidden = true;
+  if (!signedIn || disconnected || document.hidden || (same && (chatGoalRead.loading || !force && chatGoalRead.until > Date.now()))) return;
+  const observed = { key, loading: true };
+  chatGoalRead = observed;
+  const target = chatTarget();
+  api(pathWith('/api/chat-goal', chatQuery(target))).then(({ thread, goal }) => {
+    if (chatGoalRead !== observed || route !== 'agents' || conversationKey() !== key || active?.thread !== thread) return;
+    row.hidden = !goal || !Object.hasOwn(goalLabels, goal.status);
+    if (row.hidden) return;
+    row.dataset.status = goal.status;
+    const status = byId('chat-goal-status');
+    const label = t('goal') + ' · ' + t(goalLabels[goal.status]);
+    if (status.textContent !== label) status.textContent = label;
+    const objective = byId('chat-goal-objective');
+    if (objective.textContent !== goal.objective) objective.textContent = goal.objective;
+  }).catch(() => {}).finally(() => {
+    observed.loading = false;
+    observed.until = Date.now() + 4_000;
+  });
+}
+
 function refreshChatStatus(force = false) {
   const checkReadiness = checksComposerReadiness();
   if (!signedIn || disconnected || document.hidden || route !== 'agents' || !active?.chat
-      || (terminalConversation() && !checkReadiness) || (!opened && mobile.matches)) return;
+      || (!opened && mobile.matches)) return;
+  const features = activeFeatures();
+  if (!checkReadiness && !features.model && !features.permission && !features.speed) return;
   const key = conversationKey();
   const record = activeKey;
   const previous = activeChatStatus();
@@ -2022,7 +2060,7 @@ function refreshChatStatus(force = false) {
       if (!current()) return;
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
-      if (!terminalConversation()) chatState.observeSettings(key, settings);
+      if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
     .catch(() => {})
     .finally(() => {
@@ -2203,7 +2241,7 @@ function chatQuery(target, kind) {
 }
 
 function suggestionToken() {
-  if (composingPrompt || disconnected || route !== 'agents' || !active?.chat || terminalConversation()
+  if (composingPrompt || disconnected || route !== 'agents' || !active?.chat
       || chatState.draftQuote(conversationKey())
       || chatInput.selectionStart !== chatInput.selectionEnd) return null;
   const end = chatInput.selectionStart;
@@ -2213,7 +2251,8 @@ function suggestionToken() {
   const before = chatInput.value.slice(0, end);
   const command = /^\/([a-z0-9-]*)$/i.exec(before);
   const skill = /(?:^|\s)\$([a-z][a-z0-9._:/-]*)?$/i.exec(before);
-  if (!command && !skill) return null;
+  const features = activeFeatures();
+  if (!(command && features.commands || skill && features.skills)) return null;
   const prefix = (command || skill)[1] || '';
   return { kind: command ? 'commands' : 'skills', prefix, start: end - prefix.length - 1, end };
 }
@@ -2319,6 +2358,7 @@ async function runSlash(text) {
     byId('command-result').hidden = false;
     refresh(true);
     if (/^\/(?:model|reasoning|permissions|fast|ultrafast)\b/i.test(command)) refreshChatStatus(true);
+    if (/^\/goal\b/i.test(command)) refreshChatGoal(true);
   } catch (error) { if (generation === authGeneration && conversationKey() === key) toast(error.message); }
   finally {
     if (generation === authGeneration) {
@@ -2339,18 +2379,20 @@ const permissionModeLabels = {
 };
 const permissionShortLabels = { approveForMe: 'permission_autoShort', askForApproval: 'permission_askShort' };
 
-function permissionProfileLabel(id) {
+function permissionProfileLabel(id, labelKey) {
+  if (labelKey) return t(labelKey);
   return Object.hasOwn(permissionLabels, id) ? t(permissionLabels[id]) : id;
 }
 
-function activePermissionLabel({ id, mode }) {
+function activePermissionLabel({ id, mode, labelKey }) {
+  if (labelKey) return t(labelKey);
   if (Object.hasOwn(permissionModeLabels, mode)) return t(permissionModeLabels[mode]);
   return id ? permissionProfileLabel(id) : t('permissionStatusUnavailable');
 }
 
 async function showPermissionSettings() {
   const control = byId('chat-permission');
-  if (!active?.chat || control.disabled) return;
+  if (control.hidden || control.disabled) return;
   const key = conversationKey();
   const target = chatTarget();
   const loading = make('p', 'sheet-note', t('loadingPermissions'));
@@ -2358,7 +2400,7 @@ async function showPermissionSettings() {
   try {
     const { profiles } = await api(pathWith('/api/chat-capabilities', chatQuery(target, 'permissions')));
     if (!mainSheet.isOpen || !loading.isConnected || conversationKey() !== key) return;
-    const options = profiles.map(({ id }) => ({ value: id, label: permissionProfileLabel(id) }));
+    const options = profiles.map(({ id, labelKey }) => ({ value: id, label: permissionProfileLabel(id, labelKey) }));
     if (!options.length) { loading.textContent = t('noPermissions'); return; }
     const form = make('form', 'workspace-form');
     const picker = make('button', 'picker-button');
@@ -2394,7 +2436,7 @@ async function showPermissionSettings() {
       if (submit.disabled) return;
       const permission = picker.value;
       if (!settingsReady()) {
-        chatState.queueSettings(key, { permission });
+        chatState.queueSettings(key, { permission, permissionLabelKey: profiles.find(({ id }) => id === permission)?.labelKey });
         closeSheet();
         paintComposer();
         return;
@@ -2708,7 +2750,7 @@ function chatActivityContext() {
   const available = route === 'agents' && active?.pane?.key && (opened || !mobile.matches) && !transcript?.selected;
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
-  const queue = Boolean(machine?.chatQueue && supportsChat() && !terminalConversation() && active.thread);
+  const queue = Boolean(available && activeFeatures().queue && active.thread);
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
   const target = confirmations || queue || blocked.length ? chatTarget() : null;
@@ -3543,12 +3585,13 @@ async function send(text = chatInput.value, retry = null) {
   const quote = retry ? retry.quote : chatState.draftQuote(key);
   if (!text.trim() && !images.length) return;
   if (images.length && !imageContext()) { toast(t('imageAttachmentUnavailable')); return; }
-  if (!retry && !quote && !images.length && active.chat && !terminalConversation()
+  const features = activeFeatures();
+  if (!retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text);
   hideSuggestions();
   const item = active;
   const generation = authGeneration;
-  const requestedSettings = terminalConversation(item) ? undefined : chatState.settings(key).pending;
+  const requestedSettings = (features.model || features.permission) ? chatState.settings(key).pending : undefined;
   const previous = retry || chatState.failedDelivery(key, text, images, quote);
   if (previous && item.thread) await loadHistory();
   if (generation !== authGeneration || byId('send').disabled || conversationKey() !== key || route !== 'agents') return;
@@ -4205,6 +4248,9 @@ function signedOut() {
   chatState.forget();
   chatQueue.setTarget(null);
   chatStatusRead = null;
+  chatGoalRead = null;
+  byId('chat-goal').hidden = true;
+  byId('chat-goal-status').textContent = byId('chat-goal-objective').textContent = '';
   invalidateComposerFocus();
   hideSuggestions();
   closeImageViewers();

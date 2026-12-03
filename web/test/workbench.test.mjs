@@ -815,7 +815,7 @@ test('interrupt sends Escape only for the expected live turn when the rollout ca
   const target = { pane: '%7' };
   let turn = { id: newerId, state: 'running' };
   const sent = [];
-  node.chatAgent = async () => ({ pane: target, thread, state: 'working' });
+  node.chatAgent = async () => ({ kind: 'codex', pane: target, thread, state: 'working' });
   node.history = { page: async () => ({ turn }) };
   node.verify = async () => target;
   node.tmux = async (args) => sent.push(args);
@@ -840,8 +840,9 @@ test('chat queue reads the exact live thread in order and drops consumed entries
   const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc08';
   const pane = '1.2.7.4';
   node.env.WORKBENCH_WEB_CODEX_SOCKET = path;
-  node.catalog = async () => ({ agents: [{ id: 'owner', thread, pane: { key: pane }, chat: true }] });
+  node.catalog = async () => ({ agents: [{ id: 'owner', kind: 'codex', thread, pane: { key: pane }, chat: true }] });
   const methods = [];
+  let goal = { threadId: thread, status: 'active', objective: 'Validate the chat controls', tokenBudget: 900 };
   let data = [
     { id: 'one', input: [{ type: 'text', text: 'First question' }] },
     { id: 'two', input: [{ type: 'text', text: 'Second question' }, { type: 'localImage', path: '/private/image' }] },
@@ -852,6 +853,10 @@ test('chat queue reads the exact live thread in order and drops consumed entries
     if (request.method === 'initialize') {
       assert.equal(request.params.capabilities.experimentalApi, true);
       socket.send(JSON.stringify({ id: request.id, result: {} }));
+    }
+    if (request.method === 'thread/goal/get') {
+      assert.equal(request.params.threadId, thread);
+      socket.send(JSON.stringify({ id: request.id, result: { goal } }));
     }
     if (request.method === 'thread/queue/list') {
       assert.equal(request.params.threadId, thread);
@@ -873,6 +878,11 @@ test('chat queue reads the exact live thread in order and drops consumed entries
     assert.deepEqual(methods, ['initialize', 'initialized', 'thread/queue/list', 'thread/queue/list']);
     data = [];
     assert.deepEqual(await node.chatQueue(request), { thread, items: [] });
+    assert.deepEqual(await node.chatGoal(request), { thread, goal: { status: 'active', objective: goal.objective } });
+    goal = { ...goal, threadId: 'foreign-thread' };
+    await assert.rejects(node.chatGoal(request), { status: 503 });
+    goal = null;
+    assert.deepEqual(await node.chatGoal(request), { thread, goal: null });
     node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
     await assert.rejects(node.chatQueue(request), { status: 503 });
   } finally {
@@ -1368,7 +1378,7 @@ test('a Codex draft blocks queued settings and delivery until the user resolves 
   const node = new LocalNode({});
   const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
   const requestId = 'c5a27de3-936f-446e-9de1-797eaa1cfc99';
-  const entry = { id: 'agent', thread, state: 'idle', pane: { pane: '%1', key: '1.2.3.4' } };
+  const entry = { id: 'agent', kind: 'codex', thread, state: 'idle', pane: { pane: '%1', key: '1.2.3.4' } };
   const text = '继续处理这条消息';
   const settings = { permission: 'mode:ask' };
   const events = [];
@@ -1411,7 +1421,7 @@ test('a Codex draft blocks queued settings and delivery until the user resolves 
 
 test('working Codex exposes its slash menu without Escape and accepts commands or native queueing', async () => {
   const node = new LocalNode({});
-  const entry = { id: 'fixture', thread: null, state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  const entry = { id: 'fixture', kind: 'codex', thread: null, state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
   const url = 'https://example.com/goal';
   const goal = '/goal ' + url + ' 检查桥接';
   let draft = '';
@@ -1452,7 +1462,7 @@ test('working Codex exposes its slash menu without Escape and accepts commands o
 
 test('speed gestures submit only supported native commands and await the observed tier', async () => {
   const node = new LocalNode({});
-  const entry = { id: 'fixture', state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  const entry = { id: 'fixture', kind: 'codex', state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
   const model = { id: 'fixture-model', label: 'Fixture Model' };
   const commands = [];
   let draft = '';

@@ -11,7 +11,7 @@ import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, sameProcess } from './history.mjs';
 import { loadLaunchCatalog } from './launch-adapters.mjs';
 import { conversationAdapter } from './conversation-adapters.mjs';
-import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
+import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, secret, workbenchState } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
@@ -165,6 +165,7 @@ export class LocalNode {
   agentRollouts = new WeakMap();
   promptReceipts = new Map();
   queueReads = new Map();
+  goalReads = new Map();
   commandLists = new Map();
   subdirectionSupport = null;
   agentMoveSupport = null;
@@ -369,14 +370,14 @@ export class LocalNode {
       const target = location || byPane.get(agent.target.pane_id);
       if (!target) continue;
       const adapter = conversationAdapter(agent.kind);
-      const runningCodex = !agent.exited && !agent.stale && adapter?.mode === 'codex';
-      const thread = runningCodex && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
+      const hookThread = !agent.exited && !agent.stale && adapter?.hookThread;
+      const thread = hookThread && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
-      if (runningCodex && observedProcess) threadCandidates.push(agent);
+      if (hookThread && observedProcess) threadCandidates.push(agent);
       const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
-      if (terminalChat && (agent.kind === 'trae' || agent.kind === 'traex')) traeCandidates.push(agent);
-      if (terminalChat && agent.kind === 'claude') claudeCandidates.push(agent);
+      if (terminalChat && adapter.history === 'trae') traeCandidates.push(agent);
+      if (terminalChat && adapter.history === 'claude') claudeCandidates.push(agent);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
@@ -389,10 +390,11 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
-        ...(runningCodex && needsHookReview(agent) && { blockedReason: 'hook_review' }),
+        ...(hookThread && needsHookReview(agent) && { blockedReason: 'hook_review' }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
-        structured: Boolean(thread), chat: terminalChat || (runningCodex && (Boolean(thread) || observedProcess)),
+        structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
+        ...(adapter && { chatFeatures: adapter.features }),
         ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
       };
       const memberKind = directionMemberKind(record);
@@ -793,16 +795,22 @@ export class LocalNode {
     }
   }
 
-  async completionSummary({ agent, thread, pane, event, completedAt }) {
+  async completionSummary(args) {
+    const { agent, thread, pane, event, completedAt } = args;
     if (!hasThread(thread) || !Number.isSafeInteger(completedAt) || typeof event !== 'string') return;
     const entry = await this.chatAgent(agent, thread, pane);
     if (entry.thread !== thread || entry.completion !== event || entry.completionAt !== completedAt) return;
+    const method = conversationAdapter(entry.kind)?.operations?.completionSummary;
+    if (method) return this[method](entry, args);
+  }
+
+  async codexCompletionSummary({ thread }, { completedAt }) {
     return completionSummary(await this.history.page(thread, undefined, { withCompletedReply: true }), completedAt);
   }
 
-  async chatAgent(agentId, thread, paneKey, fresh = true, allowTerminal = false) {
+  async chatAgent(agentId, thread, paneKey, fresh = true) {
     const entry = (await this.catalog(fresh)).agents.find((item) => item.id === agentId && item.chat);
-    if (!entry || (!allowTerminal && entry.conversation === 'terminal') || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
+    if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     const process = this.agentProcesses.get(entry);
@@ -810,17 +818,46 @@ export class LocalNode {
     return entry;
   }
 
-  async chatQueue({ agent, thread, pane }) {
-    const entry = await this.chatAgent(agent, thread, pane, false);
+  async chatOperation(operation, args, fresh = true) {
+    const entry = await this.chatAgent(args.agent, args.thread, args.pane, fresh);
+    const adapter = conversationAdapter(entry.kind);
+    const method = adapter?.operations?.[operation];
+    if (!method) throw new Failure(409, 'This operation is unavailable for the active Agent.');
+    return this[method](entry, args, adapter);
+  }
+
+  chatQueue(args) { return this.chatOperation('chatQueue', args, false); }
+  chatGoal(args) { return this.chatOperation('goal', args, false); }
+  interrupt(args) { return this.chatOperation('interrupt', args); }
+  changeSettings(args) { return this.chatOperation('changeSettings', args); }
+  changeSpeed(args) { return this.chatOperation('changeSpeed', args); }
+  changePermission(args) { return this.chatOperation('changePermission', args); }
+  capabilities(args) { return this.chatOperation('capabilities', args); }
+  slashCommand(args) { return this.chatOperation('slashCommand', args); }
+  previewFile(args) { return this.chatOperation('previewFile', args); }
+
+  async readCodexChatQueue(entry, { thread }) {
     if (!hasThread(thread) || entry.thread !== thread) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     let task = this.queueReads.get(thread);
     if (!task) {
-      task = readCodexQueue(codexQueueSocket(this.env), thread).finally(() => this.queueReads.delete(thread));
+      task = readCodexQueue(codexControlSocket(this.env), thread).finally(() => this.queueReads.delete(thread));
       this.queueReads.set(thread, task);
     }
     return { thread, items: await task };
+  }
+
+  async readCodexChatGoal(entry, { thread }) {
+    if (!hasThread(thread) || entry.thread !== thread) {
+      throw new Failure(409, 'The active thread changed. Reopen the agent.');
+    }
+    let request = this.goalReads.get(thread);
+    if (!request) {
+      request = readCodexGoal(codexControlSocket(this.env), thread).finally(() => this.goalReads.delete(thread));
+      this.goalReads.set(thread, request);
+    }
+    return { thread, goal: await request };
   }
 
   async tasks() {
@@ -982,22 +1019,29 @@ export class LocalNode {
   }
 
   async deliverPrompt(agentId, thread, text, paneKey, settings, images) {
-    const entry = await this.chatAgent(agentId, thread, paneKey, true, true);
-    if (entry.conversation === 'terminal') {
-      if (images.length || settings?.model || settings?.permission) {
-        throw new Failure(400, 'Use the Agent terminal to send attachments or change its settings.');
-      }
-      return this.deliverTerminalPrompt(entry, text);
+    const entry = await this.chatAgent(agentId, thread, paneKey);
+    const adapter = conversationAdapter(entry.kind);
+    if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');
+    const { features } = adapter;
+    if (images.length && !features.images || settings?.model && !features.model || settings?.permission && !features.permission) {
+      throw new Failure(400, 'Use the Agent terminal for this attachment or setting.');
     }
+    return adapter.send(this, entry, { text, settings, images, target: { agent: agentId, pane: paneKey, thread } });
+  }
+
+  async applyPromptSettings(entry, { settings, target }, check) {
+    if (!(settings?.model || settings?.permission) || !closeStates.includes(entry.state)) return false;
+    await check();
+    if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort });
+    if (settings.permission) await this.changePermission({ ...target, permission: settings.permission });
+    return true;
+  }
+
+  async deliverCodexPrompt(entry, { text, settings, images, target }) {
+    const { agent, pane, thread } = target;
     const canSend = (entry) => !entry.pane.inMode && (entry.thread ? promptStates.includes(entry.state) : entry.state === 'idle');
     if (!canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
-    const settingsApplied = settings && closeStates.includes(entry.state) && (settings.model || settings.permission);
-    if (settingsApplied) {
-      await this.requireEmptyCodexComposer(entry.pane);
-      const target = { agent: agentId, pane: paneKey, thread };
-      if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort });
-      if (settings.permission) await this.changePermission({ ...target, permission: settings.permission });
-    }
+    const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => this.requireEmptyCodexComposer(entry.pane));
     let after;
     let submittedAt;
     const paths = await stagePromptImages(images);
@@ -1006,7 +1050,7 @@ export class LocalNode {
       bracketed: true,
       submit: true,
       check: async () => {
-        const latest = await this.chatAgent(agentId, thread, paneKey);
+        const latest = await this.chatAgent(agent, thread, pane);
         if (!canSend(latest)) throw new Failure(409, 'The agent can no longer accept this message.');
         if (latest.thread) after = await this.history.endOffset(latest.thread).catch(() => undefined);
         else submittedAt = Date.now();
@@ -1018,7 +1062,7 @@ export class LocalNode {
     return response;
   }
 
-  async deliverTerminalPrompt(entry, text) {
+  async deliverTerminalPrompt(entry, { text, images, settings, target }) {
     const canSend = (candidate) => candidate.conversation === 'terminal' && !candidate.pane.inMode
       && ['idle', 'done', 'unknown'].includes(candidate.state);
     const unavailable = () => new Failure(409, 'Check the Agent terminal before trying again.', 'agent_composer_unavailable');
@@ -1033,15 +1077,17 @@ export class LocalNode {
       return { screen, composer };
     };
     const normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-    const needsBracketedPaste = /[\t\n]/.test(normalized);
+    const needsBracketedPaste = images.length || /[\t\n]/.test(normalized);
     const input = Buffer.from(normalized);
     let after;
     let submittedAt;
-    await this.paste(entry.pane, input, {
-      bracketed: true, submit: true,
-      check: async () => {
-        const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key, true, true);
-        if (!canSend(current) || current.kind !== entry.kind) throw unavailable();
+    const check = async (attached = 0) => {
+      const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
+      if (!canSend(current) || current.kind !== entry.kind) throw unavailable();
+      if (attached) {
+        const screen = await this.agentScreen(current.pane);
+        if (!screen.bracketed || adapter.imageCount(screen) !== attached) throw draft();
+      } else {
         const before = await read();
         if (needsBracketedPaste && !before.screen.bracketed) throw unavailable();
         if (before.composer === 'placeholder') {
@@ -1052,21 +1098,42 @@ export class LocalNode {
           const probe = await read();
           if (probe.screen.x !== before.screen.x || probe.screen.cursor !== before.screen.cursor) throw draft();
         }
+      }
+      return current;
+    };
+    const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => check());
+    if (images.length) {
+      const paths = await stagePromptImages(images);
+      for (const [index, path] of paths.entries()) {
+        await this.paste(entry.pane, Buffer.from(path), { bracketed: true, check: () => check(index) });
+        const until = Date.now() + 1_800;
+        let attached = false;
+        do {
+          attached = adapter.imageCount(await this.agentScreen(entry.pane)) === index + 1;
+          if (!attached) await delay(80);
+        } while (!attached && Date.now() < until);
+        if (!attached) throw new Failure(409, 'The Agent did not attach the image. Check its terminal before trying again.',
+          'agent_composer_unavailable');
+      }
+    }
+    await this.paste(entry.pane, input, {
+      bracketed: true, submit: true,
+      check: async () => {
+        const current = await check(images.length);
         const filename = this.agentRollouts.get(current)?.filename;
         if (filename) after = await this.history.endOffset(current.thread, filename).catch(() => undefined);
         submittedAt = Date.now();
       },
     });
     this.recentSnapshot = null;
-    return { submittedAt, ...(after !== undefined && { after }) };
+    return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
   }
 
-  async interrupt({ agent, thread, pane, turnId }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async interruptConversation(entry, { turnId }) {
     if (entry.state !== 'working' || entry.pane.inMode) throw new Failure(409, 'The Agent is not running a turn.');
     // The last recorded turn guards a delayed request and identifies the input it targeted.
     // The rollout's actual end event arrives separately.
-    const turn = entry.thread && (await this.history.page(entry.thread).catch(() => null))?.turn;
+    const turn = entry.thread && (await this.history.page(entry.thread, undefined, this.agentRollouts.get(entry)).catch(() => null))?.turn;
     if (hasThread(turnId) && turn?.id && (turn.id !== turnId || turn.state !== 'running')) {
       throw new Failure(409, 'The active turn changed. Try again if it is still running.');
     }
@@ -1126,12 +1193,65 @@ export class LocalNode {
     return false;
   }
 
-  async settings({ agent, thread, pane, summary }) {
-    const entry = await this.chatAgent(agent, thread, pane, true, Boolean(summary));
-    if (entry.conversation === 'terminal') {
-      const screen = await this.agentScreen(entry.pane).catch(() => null);
-      return { inputReady: Boolean(screen && conversationAdapter(entry.kind)?.read(screen) != null) };
+  async settings(args) {
+    const entry = await this.chatAgent(args.agent, args.thread, args.pane);
+    const adapter = conversationAdapter(entry.kind);
+    if (!adapter) throw new Failure(409, 'This Agent does not provide chat settings.');
+    return adapter.settings(this, entry, args);
+  }
+
+  async readTerminalSettings(entry) {
+    const adapter = conversationAdapter(entry.kind);
+    const screen = await this.agentScreen(entry.pane).catch(() => null);
+    const permission = screen && adapter.permissions?.read(screen);
+    return { inputReady: Boolean(screen && adapter.read(screen) != null),
+      ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
+  }
+
+  async terminalCapabilities(entry, { kind }, adapter) {
+    if (kind !== 'permissions') return { suggestions: [] };
+    const screen = await this.agentScreen(entry.pane).catch(() => null);
+    const current = screen && adapter.permissions.read(screen);
+    return { profiles: adapter.permissions.options(current).map(({ id, mode, labelKey }) => ({ id, mode, labelKey })) };
+  }
+
+  async changeTerminalPermission(entry, { permission }, adapter) {
+    const unavailable = () => new Failure(409, 'Could not confirm the permission mode in the Agent terminal.');
+    const read = async () => {
+      const screen = await this.agentScreen(entry.pane);
+      const composer = adapter.read(screen);
+      if (composer === 'draft') throw new Failure(409, 'Finish the draft in the Agent terminal before changing permissions.',
+        'agent_terminal_draft');
+      if (composer !== 'empty') throw unavailable();
+      const mode = adapter.permissions.read(screen);
+      if (!mode) throw unavailable();
+      return mode;
+    };
+    if (!closeStates.includes(entry.state) || entry.pane.inMode) throw unavailable();
+    let current = await read();
+    if (!adapter.permissions.options(current).some(({ id }) => id === permission)) {
+      throw new Failure(400, 'Select a permission mode supported by the Agent.');
     }
+    const seen = new Set();
+    while (current.id !== permission && !seen.has(current.id)) {
+      const latest = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
+      if (latest.kind !== entry.kind || !closeStates.includes(latest.state) || (await read()).id !== current.id) throw unavailable();
+      seen.add(current.id);
+      await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.permissions.key]);
+      const until = Date.now() + 850;
+      let next;
+      do {
+        await delay(70);
+        next = await read();
+      } while (next.id === current.id && Date.now() < until);
+      current = next;
+    }
+    if (current.id !== permission) throw unavailable();
+    this.recentSnapshot = null;
+    return { permission };
+  }
+
+  async readCodexSettings(entry, { summary }) {
     const [models, screen, recorded] = await Promise.all([
       summary ? this.models().catch(() => []) : this.models(),
       this.codexScreen(entry.pane).catch(() => null),
@@ -1148,8 +1268,7 @@ export class LocalNode {
       ...(summary ? { inputReady: Boolean(screen && !inputBlock && codexComposer(screen) !== null) } : { models }) };
   }
 
-  async changeSettings({ agent, thread, pane, model, effort }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async changeCodexSettings(entry, { model, effort }) {
     const models = await this.models();
     const option = models.find((item) => item.id === model);
     if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
@@ -1171,9 +1290,8 @@ export class LocalNode {
     return wanted;
   }
 
-  async changeSpeed({ agent, thread, pane, action }) {
+  async changeCodexSpeed(entry, { action }) {
     if (!['toggle', 'ultrafast'].includes(action)) throw new Failure(400, 'Invalid Codex speed action.');
-    const entry = await this.chatAgent(agent, thread, pane);
     const [models, before] = await Promise.all([this.models(), this.codexScreen(entry.pane)]);
     const current = codexSettings(before.text, before.cursor, models);
     if (!current.model || !current.speed) throw new Failure(409, 'Could not read the current Codex speed.');
@@ -1237,8 +1355,7 @@ export class LocalNode {
     return cwd;
   }
 
-  async previewFile({ agent, thread, pane, path }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async readConversationFile(entry, { path }) {
     const cwd = await this.codexDirectory(entry);
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
@@ -1249,8 +1366,7 @@ export class LocalNode {
     return readWorkspaceFile(path, cwd, isAbsolute(repository) ? repository : cwd, roots);
   }
 
-  async capabilities({ agent, thread, pane, kind }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async codexCapabilities(entry, { kind }) {
     if (kind === 'commands') return { suggestions: await this.commands(entry) };
     const cwd = await this.codexDirectory(entry);
     if (kind === 'permissions') {
@@ -1302,8 +1418,7 @@ export class LocalNode {
     return list;
   }
 
-  async changePermission({ agent, thread, pane, permission }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async changeCodexPermission(entry, { agent, thread, pane, permission }) {
     if (permission === 'mode:yolo' && entry.thread) {
       // A queued selection can outlive a change made in the terminal or at launch.
       const current = await this.history.latestSettings(entry.thread).catch(() => null);
@@ -1334,11 +1449,10 @@ export class LocalNode {
     return { permission };
   }
 
-  async slashCommand({ agent, thread, pane, text }) {
+  async codexSlashCommand(entry, { text }) {
     if (typeof text !== 'string' || !/^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text) || text.length > 2048) {
       throw new Failure(400, 'Enter a single Codex slash command.');
     }
-    const entry = await this.chatAgent(agent, thread, pane);
     const before = await this.codexScreen(entry.pane);
     await this.submitCodexCommand(entry, text, { allowWorking: true });
     await delay(450);
@@ -1593,6 +1707,7 @@ export class LocalNode {
       case 'move-agent': return this.moveAgent(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
+      case 'chat-goal': return this.chatGoal(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
       case 'task-create': return this.createTask(args);

@@ -627,6 +627,12 @@ a.kanban-task-source { color: var(--accent); }
 .composer-send .glyph { width: 18px; height: 18px; stroke-width: 2; }
 .composer-send:focus-visible { outline-color: var(--focus); }
 .composer-send:disabled { background: var(--quiet); color: var(--muted); opacity: 1; }
+.composer-goal:not([hidden]) { display: flex; align-items: baseline; gap: 7px; min-width: 0; margin: 0 0 5px 3px; color: var(--muted); font-size: 11px; }
+#chat-goal-status { flex: none; color: var(--goal-status, var(--muted)); }
+#chat-goal-objective { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-goal[data-status="active"] { --goal-status: var(--state-working); }
+.composer-goal[data-status="complete"] { --goal-status: var(--state-done); }
+.composer-goal:is([data-status="blocked"], [data-status="usageLimited"], [data-status="budgetLimited"]) { --goal-status: var(--state-blocked); }
 .composer-label, .composer-state, .composer-controls { display: flex; align-items: center; gap: 5px; }
 .composer-label { flex: none; flex-wrap: wrap; margin: 0 0 4px 3px; color: var(--muted); font-size: 11px; }
 .composer-controls { margin-inline-start: auto; min-width: 0; max-width: 100%; }

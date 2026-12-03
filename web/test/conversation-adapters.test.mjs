@@ -24,6 +24,7 @@ test('terminal adapters use the active cursor and reject drafts and startup over
     ['claude', claude('❯ Draft text', 6), 'draft'],
     ['claude', screen([line, '❯ No, exit', '  Yes, I trust this folder', ' Enter to confirm'], 1, 1), null],
     ['trae', trae, 'empty'],
+    ['trae', screen([line, '❯ Write tests for @filename', line, '  GPT · Context 100% left · /work'], 1, 2), 'placeholder'],
     ['trae', screen([line, '❯ \x1b[2mImplement {feature}\x1b[0m', line, '  GPT · Context 100% left · /work'], 1, 2), 'placeholder'],
     ['trae', traeShaded(), 'placeholder'],
     ['trae', traeShaded(''), 'empty'],
@@ -41,6 +42,39 @@ test('terminal adapters use the active cursor and reject drafts and startup over
   ]) {
     assert.equal(conversationAdapter(kind).read(state), expected, kind);
   }
+});
+
+test('terminal image drafts match native attachments without treating surrounding text as empty', () => {
+  const adapter = conversationAdapter('claude');
+  assert.equal(adapter.features.images, true);
+  assert.equal(adapter.imageCount(claude('❯ [Image #2] [Image #3]', 23)), 2);
+  assert.equal(adapter.imageCount(claude('❯ Draft text [Image #2]', 23)), null);
+  assert.equal(adapter.imageCount(claude('❯ /private/image.jpg', 20)), null);
+});
+
+test('terminal permission controls verify the provider mode and leave drafts untouched', async () => {
+  const node = new LocalNode({});
+  const pane = { key: '1.2.3.4', pane: '%3' };
+  const entry = { id: 'fixture', kind: 'claude', pane, thread: null, state: 'idle', chat: true, conversation: 'terminal' };
+  const request = { agent: entry.id, pane: pane.key };
+  const modes = ['manual mode on', 'accept edits on', 'plan mode on'];
+  let mode = 0;
+  let draft = '';
+  const keys = [];
+  node.catalog = async () => ({ agents: [entry] });
+  node.agentScreen = async () => screen([line, '❯' + draft, line, '  ' + modes[mode]], 1, draft ? 6 : 2);
+  node.tmux = async (args) => {
+    keys.push(args.at(-1));
+    mode = (mode + 1) % modes.length;
+  };
+  const read = () => node.settings({ ...request, summary: true });
+  assert.equal((await read()).permission.id, 'manual');
+  assert.deepEqual(await node.changePermission({ ...request, permission: 'plan' }), { permission: 'plan' });
+  assert.equal((await read()).permission.id, 'plan');
+  assert.deepEqual(keys, ['BTab', 'BTab']);
+  draft = ' user draft';
+  await assert.rejects(node.changePermission({ ...request, permission: 'manual' }), { code: 'agent_terminal_draft' });
+  assert.deepEqual(keys, ['BTab', 'BTab']);
 });
 
 test('a terminal prompt uses the verified recipient, preserves a lookalike draft, and reuses the receipt', async () => {
@@ -66,7 +100,8 @@ test('a terminal prompt uses the verified recipient, preserves a lookalike draft
   assert.equal((await send('line one\r\nline two', id)).submittedAt, first.submittedAt);
   assert.deepEqual(messages, ['line one\nline two']);
   assert.deepEqual(keys, []);
-  assert.equal((await node.settings({ agent: record.id, pane: pane.key }).catch((error) => error.status)), 409);
+  assert.deepEqual(await node.settings({ agent: record.id, pane: pane.key }), { inputReady: true });
+  await assert.rejects(node.changeSpeed({ agent: record.id, pane: pane.key }), { status: 409 });
   const summary = () => node.settings({ agent: record.id, pane: pane.key, summary: true });
   assert.deepEqual(await summary(), { inputReady: true });
   view = screen(['Claude Code', 'Choose the text style that looks best'], 1, 0);

@@ -6,6 +6,16 @@ const deliveryPrefix = 'workbench-chat-v1/delivery/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
 const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix));
 
+// Older connectors advertised only machine-wide Codex controls. The explicit
+// conversation contract takes precedence, including an empty capability list.
+export function chatFeatures(agent, machine) {
+  if (!(agent?.chat ?? agent?.structured)) return {};
+  if (agent.chatFeatures) return agent.chatFeatures;
+  if (agent.conversation === 'terminal') return {};
+  return { model: true, permission: true, commands: true, skills: true, interrupt: true, sendWhileWorking: true,
+    images: Boolean(machine?.imagePrompts), speed: Boolean(machine?.chatSpeed), queue: Boolean(machine?.chatQueue) };
+}
+
 function normalizeText(text) {
   return text.replace(/\r\n?/g, '\n').trim();
 }
@@ -237,7 +247,10 @@ export class ChatState {
       delete pending.effort;
       delete pending.label;
     }
-    if (permission) delete pending.permission;
+    if (permission) {
+      delete pending.permission;
+      delete pending.permissionLabelKey;
+    }
     this.#setPending(key, pending);
   }
 
