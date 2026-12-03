@@ -2068,9 +2068,10 @@ test('conversation settings follow provider capabilities and use the same contro
   const status = { inputReady: true, model: 'example', label: 'Example', effort: 'standard',
     permission: profiles[0], speedModes: ['standard', 'fast'], speed: 'standard' };
   const writes = [];
+  let catalogReads = 0;
   await page.route('**/api/**', (route) => {
     const request = route.request();
-    const { pathname } = new URL(request.url());
+    const { pathname, searchParams } = new URL(request.url());
     if (pathname === '/api/session') return route.continue();
     if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
@@ -2083,7 +2084,12 @@ test('conversation settings follow provider capabilities and use the same contro
       if (pathname === '/api/chat-speed') { status.speed = 'fast'; return route.fulfill({ json: { model: 'example', speed: 'fast' } }); }
       return route.fulfill({ json: {} });
     }
-    if (pathname === '/api/chat-settings') return route.fulfill({ json: { ...status, models } });
+    if (pathname === '/api/chat-settings') {
+      if (searchParams.has('summary')) return route.fulfill({ json: status });
+      if (++catalogReads === 1) return route.fulfill({ json: { ...status, models: [] } });
+      if (catalogReads === 2) return route.fulfill({ status: 502, json: { error: 'Model probe timed out.' } });
+      return route.fulfill({ json: { ...status, models } });
+    }
     if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
     return route.fulfill({ json: {} });
   });
@@ -2092,6 +2098,10 @@ test('conversation settings follow provider capabilities and use the same contro
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-settings').click();
     const form = page.locator('#sheet-body');
+    await form.getByText('Model options are unavailable in this conversation.').waitFor();
+    await form.getByRole('button', { name: 'Retry', exact: true }).click();
+    await form.getByText('Model probe timed out.').waitFor();
+    await form.getByRole('button', { name: 'Retry', exact: true }).click();
     await form.getByRole('button', { name: 'Context mode · standard' }).click();
     await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
     await form.getByRole('button', { name: 'Apply', exact: true }).click();

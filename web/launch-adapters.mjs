@@ -67,7 +67,7 @@ export async function readClaudeConversationModels(env) {
   }));
 }
 
-function traeModels(env, executable = 'traex') {
+function queryTraeModels(env, executable) {
   return queryModels(executable, ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.hooks=false'],
     env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
       clientInfo: { name: 'tmux-agent-workbench', version: '1.0.0' },
@@ -87,6 +87,11 @@ function traeModels(env, executable = 'traex') {
           ? item.supportedReasoningEfforts.map((effort) => effort?.reasoningEffort || effort) : [],
       }));
     });
+}
+
+async function traeModels(env, executable = 'traex') {
+  const models = await queryTraeModels(env, executable);
+  return models.length ? models : queryTraeModels(env, executable);
 }
 
 export async function readTraeConversationModels(env, executable) {
@@ -181,8 +186,25 @@ function projectModels(provider, models) {
   return [...result.values()];
 }
 
+export function modelCatalogCache() {
+  const catalogs = new Map();
+  return (key, load) => {
+    const cached = catalogs.get(key);
+    if (cached?.until > Date.now()) return cached.task;
+    const task = Promise.resolve().then(load).then((models) => Array.isArray(models) ? models : [], () => []);
+    const entry = { task, until: Infinity };
+    if (catalogs.size >= 30 && !cached) catalogs.delete(catalogs.keys().next().value);
+    catalogs.set(key, entry);
+    task.then((models) => {
+      if (models.length) entry.until = Date.now() + 60_000;
+      else if (catalogs.get(key) === entry) catalogs.delete(key);
+    });
+    return task;
+  };
+}
+
 export function loadLaunchCatalog(env, readCodex) {
-  const recent = new Map();
+  const catalog = modelCatalogCache();
   return async (options, target) => {
     const providers = await Promise.all((options.providers || []).map(async (provider) => {
       const adapter = adapters[provider.id] || {};
@@ -192,13 +214,8 @@ export function loadLaunchCatalog(env, readCodex) {
       if (!adapter.load || (target !== 'agent' && !managed)) return {
         ...capabilities, models: [],
       };
-      let cached = recent.get(provider.id);
-      if (!cached || cached.until <= Date.now()) {
-        const task = Promise.resolve().then(() => adapter.load(env, readCodex)).catch(() => []);
-        cached = { task, until: Date.now() + 60_000 };
-        recent.set(provider.id, cached);
-      }
-      return { ...capabilities, models: projectModels(provider, await cached.task) };
+      const models = await catalog(provider.id, () => adapter.load(env, readCodex));
+      return { ...capabilities, models: projectModels(provider, models) };
     }));
     return { ...options, providers, models: providers.find(({ id }) => id === 'codex')?.models || [] };
   };

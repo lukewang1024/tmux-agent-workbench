@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
-import { loadLaunchCatalog, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { loadLaunchCatalog, modelCatalogCache, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
@@ -169,7 +169,7 @@ export class LocalNode {
   recentThreads = new WeakMap();
   recentModels = null;
   agentProcesses = new WeakMap();
-  terminalCatalogs = new Map();
+  terminalCatalog = modelCatalogCache();
   terminalControls = new Set();
   agentRollouts = new WeakMap();
   promptReceipts = new Map();
@@ -1259,7 +1259,7 @@ export class LocalNode {
       if (value && isAbsolute(value)) env[key] = value;
       else if (key !== 'HOME') delete env[key];
     }
-    return this.cachedTerminalModels(['trae', executable, env.HOME, env.TRAE_HOME, env.TRAECLI_HOME],
+    return this.terminalCatalog(JSON.stringify(['trae', executable, env.HOME, env.TRAE_HOME, env.TRAECLI_HOME]),
       () => readTraeConversationModels(env, executable || undefined));
   }
 
@@ -1287,16 +1287,7 @@ export class LocalNode {
     if (profile.home && isAbsolute(profile.home)) env.HOME = profile.home;
     if (profile.directory && isAbsolute(profile.directory)) env.CLAUDE_CONFIG_DIR = profile.directory;
     else delete env.CLAUDE_CONFIG_DIR;
-    return this.cachedTerminalModels(['claude', env.HOME, env.CLAUDE_CONFIG_DIR], () => readClaudeConversationModels(env));
-  }
-
-  async cachedTerminalModels(source, load) {
-    const key = JSON.stringify(source);
-    if (this.terminalCatalogs.get(key)?.until > Date.now()) return this.terminalCatalogs.get(key).task;
-    const task = load().catch(() => []);
-    if (this.terminalCatalogs.size >= 30) this.terminalCatalogs.delete(this.terminalCatalogs.keys().next().value);
-    this.terminalCatalogs.set(key, { task, until: Date.now() + 60_000 });
-    return task;
+    return this.terminalCatalog(JSON.stringify(['claude', env.HOME, env.CLAUDE_CONFIG_DIR]), () => readClaudeConversationModels(env));
   }
 
   async operateTerminalMenu(entry, adapter, action) {

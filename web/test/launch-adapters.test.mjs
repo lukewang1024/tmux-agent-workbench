@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import test from 'node:test';
-import { loadLaunchCatalog } from '../launch-adapters.mjs';
+import { loadLaunchCatalog, modelCatalogCache } from '../launch-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const providers = [
@@ -82,4 +82,44 @@ test('the connector rejects an explicit effort without the matching model before
     ['--profile={"tool":"codex","model":"gpt-b","effort":"max"}']);
   assert.deepEqual(await node.launchProfile({ tool: 'claude', model: 'custom' }, 'agent'),
     ['--profile={"tool":"claude","model":"custom"}']);
+});
+
+test('model catalogs share an in-flight probe and allow a fresh attempt after failure', async () => {
+  const catalog = modelCatalogCache();
+  const { promise, resolve } = Promise.withResolvers();
+  const first = catalog('provider', () => promise);
+  const retry = () => [{ id: 'available' }];
+  assert.equal(catalog('provider', retry), first);
+  resolve([]);
+  assert.deepEqual(await first, []);
+  const recovered = catalog('provider', retry);
+  assert.deepEqual(await recovered, [{ id: 'available' }]);
+  assert.equal(catalog('provider', () => []), recovered);
+});
+
+test('Trae retries app-server model discovery and recovers after repeated empty responses', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-trae-catalog-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const binary = join(directory, 'traex');
+  const attempts = join(directory, 'attempts');
+  await writeFile(binary, `#!/bin/sh
+IFS= read -r request
+printf '%s\\n' '{"id":1,"result":{}}'
+IFS= read -r request
+IFS= read -r request
+printf 'probe\\n' >> "$TEST_TRAE_ATTEMPTS"
+if [ "$(wc -l < "$TEST_TRAE_ATTEMPTS")" -lt 4 ]; then
+  printf '%s\\n' '{"id":2,"result":{"data":[]}}'
+else
+  printf '%s\\n' '{"id":2,"result":{"data":[{"id":"trae-model"}]}}'
+fi
+`);
+  await chmod(binary, 0o700);
+  const load = loadLaunchCatalog({ ...process.env, PATH: directory + delimiter + process.env.PATH, TEST_TRAE_ATTEMPTS: attempts });
+  const options = { providers: [providers.find(({ id }) => id === 'traex')] };
+  assert.deepEqual((await load(options, 'managed')).providers[0].models, []);
+  const expected = [{ id: 'trae-model', label: 'trae-model', efforts: [] }];
+  assert.deepEqual((await load(options, 'managed')).providers[0].models, expected);
+  assert.deepEqual((await load(options, 'managed')).providers[0].models, expected);
+  assert.equal((await readFile(attempts, 'utf8')).trim().split('\n').length, 4);
 });

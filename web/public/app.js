@@ -2138,15 +2138,35 @@ async function showChatSettings() {
   const { node, id: agent, thread, pane: { key: pane } } = active;
   const target = { node, agent, pane, thread };
   const wait = make('p', 'sheet-note', t('loadingModelOptions'));
-  anchoredSheet(control, t('modelAndThinking'), wait);
-  try {
-    const status = await api(pathWith('/api/chat-settings', { node, agent, pane, ...(thread ? { thread } : {}) }));
-    if (!mainSheet.isOpen || !wait.isConnected || key !== conversationKey()) return;
+  wait.setAttribute('role', 'status');
+  const retry = button(t('retryModelOptions'), 'secondary', load);
+  retry.hidden = true;
+  const loading = make('div');
+  loading.append(wait, retry);
+  anchoredSheet(control, t('modelAndThinking'), loading);
+  await load();
+
+  async function load() {
+    retry.hidden = true;
+    wait.textContent = t('loadingModelOptions');
+    const isCurrent = () => mainSheet.isOpen && wait.isConnected && key === conversationKey();
+    let status;
+    try {
+      status = await api(pathWith('/api/chat-settings', chatQuery(target)));
+    } catch (error) {
+      if (isCurrent()) {
+        wait.textContent = error.message;
+        retry.hidden = false;
+      }
+      return;
+    }
+    if (!isCurrent()) return;
     const { models, model, effort } = status;
     chatState.observeSettings(key, status);
     paintComposer();
     if (!Array.isArray(models) || !models.length) {
       wait.textContent = t('modelOptionsUnavailable');
+      retry.hidden = false;
       return;
     }
     const form = make('form', 'workspace-form');
@@ -2219,8 +2239,6 @@ async function showChatSettings() {
     settingsEditor = { form, update };
     update();
     modelPicker.focus();
-  } catch (error) {
-    if (wait.isConnected) wait.textContent = error.message;
   }
 }
 
