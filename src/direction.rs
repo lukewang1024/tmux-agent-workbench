@@ -323,34 +323,33 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
     .collect())
 }
 
-fn codex_command(
+fn direction_command(
     thread: &str,
     prompt: &str,
-    profile: Option<&LaunchSettings>,
+    profile: &LaunchSettings,
 ) -> Result<String, String> {
-    if Uuid::parse_str(thread).is_ok() {
-        if profile.is_some_and(|profile| !profile.allows_yolo()) {
-            return Ok(format!(
-                "exec codex resume --include-non-interactive {}",
-                shell_quote(thread)
-            ));
-        }
-        return Ok(format!(
-            "exec codex --yolo resume --include-non-interactive {}",
-            shell_quote(thread)
-        ));
-    }
-    let defaults = LaunchSettings::managed_default();
-    let options = profile
-        .unwrap_or(&defaults)
-        .direction_args()
+    profile
+        .direction_available()
         .map_err(|error| error.to_string())?;
-    let args = options
+    let argv = profile
+        .direction_argv(thread, prompt)
+        .map_err(|error| error.to_string())?;
+    let command = argv
         .iter()
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    Ok(format!("exec codex {args} {}", shell_quote(prompt)))
+    Ok(format!("exec {command}"))
+}
+
+fn owner_profile(paths: &Paths, direction: &str) -> Result<LaunchSettings, String> {
+    let file = paths
+        .state_dir
+        .join("directions")
+        .join(direction)
+        .join("launch-profile.json");
+    let profile: Option<LaunchSettings> = crate::state_file::read(&file)?;
+    Ok(profile.unwrap_or_else(LaunchSettings::managed_default))
 }
 
 fn launch(
@@ -361,12 +360,11 @@ fn launch(
     thread: &str,
 ) -> Result<(), String> {
     let directory = instruction_directory(paths, direction)?;
-    let profile: Option<LaunchSettings> =
-        crate::state_file::read(&directory.join("launch-profile.json"))?;
+    let profile = owner_profile(paths, direction)?;
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let command = codex_command(thread, EXPERT_PROMPT, profile.as_ref())?;
+    let command = direction_command(thread, EXPERT_PROMPT, &profile)?;
     respawn(tmux_command, pane, directory, &command)
 }
 
@@ -437,10 +435,10 @@ fn mark_and_launch(
 }
 
 pub(crate) fn available() -> Result<(), String> {
-    if crate::menu_context::executable("codex") {
+    if crate::status_menu::direction_launch_available() {
         Ok(())
     } else {
-        Err("Codex is required to start a direction expert".into())
+        Err("No supported coding CLI is installed on this host".into())
     }
 }
 
@@ -577,7 +575,6 @@ fn ensure_expert(
                 )?;
             }
             if expert.dead {
-                available()?;
                 launch(
                     tmux_command,
                     paths,
@@ -591,10 +588,18 @@ fn ensure_expert(
         [] => {}
         _ => return Err("the direction has multiple expert panes".into()),
     }
-    available()?;
     let direction = Uuid::parse_str(token)
         .unwrap_or_else(|_| Uuid::new_v4())
         .to_string();
+    if Uuid::parse_str(token).is_err() {
+        let directory = instruction_directory(paths, &direction)?;
+        let profile = LaunchSettings::installed_direction_default();
+        direction_command("", EXPERT_PROMPT, &profile)?;
+        crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
+            *stored = Some(profile);
+            Ok(())
+        })?;
+    }
     let first_window = format!("{session}:{}", first.index);
     let pane = tmux(
         tmux_command,
@@ -635,12 +640,9 @@ pub fn create(
     if name.contains(';') {
         return Err("direction names cannot contain semicolons".into());
     }
-    if let Some(profile) = profile {
-        profile
-            .direction_args()
-            .map_err(|error| error.to_string())?;
-    }
-    available()?;
+    let defaults = LaunchSettings::installed_direction_default();
+    let profile = profile.unwrap_or(&defaults);
+    direction_command("", EXPERT_PROMPT, profile)?;
     let _lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let direction = Uuid::new_v4().to_string();
@@ -666,16 +668,11 @@ pub fn create(
         return Err("invalid new direction identity".into());
     }
     let launched = (|| {
-        if let Some(profile) = profile {
-            profile
-                .direction_args()
-                .map_err(|error| error.to_string())?;
-            let directory = instruction_directory(paths, &direction)?;
-            crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
-                *stored = Some(profile.clone());
-                Ok(())
-            })?;
-        }
+        let directory = instruction_directory(paths, &direction)?;
+        crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
+            *stored = Some(profile.clone());
+            Ok(())
+        })?;
         mark_and_launch(&tmux_command, paths, session, pane, &direction)
     })();
     if let Err(error) = launched {
@@ -745,7 +742,6 @@ pub fn spawn(
         return Err("only the direction owner can create a window in this direction".into());
     }
     let session = &caller.session;
-    available()?;
     let tmux_command = Tmux::new(server.clone());
     let expert = owner_target(server, session)?;
     let (_, token) = session_info(&tmux_command, session)?;
@@ -782,7 +778,6 @@ pub fn add_subdirection(
     let tmux_command = Tmux::new(server.clone());
     let session = exact_session(&tmux_command, session)?;
     verify_direction(&tmux_command, &session, direction)?;
-    available()?;
     let brief =
         message.map(|message| format!("[Workbench direction · User assignment]\n{message}"));
     start_member(
@@ -819,7 +814,8 @@ fn start_member(
             |brief| format!("{SUBAGENT_PROMPT} Carry out the assignment below.\n\n{brief}"),
         )
     };
-    let launch = codex_command("", &prompt, profile)?;
+    let defaults = LaunchSettings::installed_direction_default();
+    let launch = direction_command("", &prompt, profile.unwrap_or(&defaults))?;
     let directory = paths
         .state_dir
         .join("directions")
@@ -848,7 +844,7 @@ fn start_member(
     )?;
     if title.is_some() {
         let result = (|| {
-            // Mark the window before Codex can publish a competing thread title.
+            // Mark the window before the Agent can publish a competing thread title.
             verify_direction(tmux_command, session, direction)?;
             tmux(
                 tmux_command,
@@ -933,6 +929,10 @@ fn launch_environment() -> Vec<String> {
         "PATH",
         "HOME",
         "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "TRAE_HOME",
+        "TRAECLI_HOME",
+        "PI_CODING_AGENT_DIR",
         "XDG_CONFIG_HOME",
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
@@ -1616,13 +1616,20 @@ impl Maintenance {
                     .agents
                     .iter()
                     .find(|agent| {
-                        agent.kind == AgentKind::Codex
-                            && agent.target.pane_id == pane.pane
+                        agent.target.pane_id == pane.pane
                             && !agent.stale
                             && !agent.exited
+                            && agent.hook_session_id.as_deref().is_some_and(|thread| {
+                                thread != pane.thread && Uuid::parse_str(thread).is_ok()
+                            })
+                    })
+                    .filter(|agent| {
+                        owner_profile(paths, &pane.direction)
+                            .ok()
+                            .and_then(|profile| profile.direction_thread_kind())
+                            == Some(agent.kind)
                     })
                     .and_then(|agent| agent.hook_session_id.as_deref())
-                    .filter(|thread| *thread != pane.thread && Uuid::parse_str(thread).is_ok())
                 {
                     let path = paths
                         .state_dir

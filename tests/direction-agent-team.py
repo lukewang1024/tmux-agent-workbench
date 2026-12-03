@@ -95,6 +95,8 @@ def main():
         codex = root / 'codex'
         codex.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "codex.js"))} "$@"\n')
         codex.chmod(0o700)
+        for tool in ('claude', 'claude-trae'):
+            (root / tool).symlink_to(codex)
         (root / 'codex.js').write_text(MOCK)
         (root / 'runtime.js').write_text(RUNTIME)
         config = root / 'config/tmux-agent-workbench'
@@ -438,6 +440,39 @@ def main():
                 tmux('set-option', '-g', 'status-left', f'#[range=user|{status_range}] {icon} #[range=]')
                 tmux('set-option', '-g', 'status-right', '')
                 new_direction = create_from_status_plus('unmanaged', '快捷新建', managed=False)
+                # Both managed commands forward the selected CLI, model and role to the new pane.
+                state = root / 'state/tmux-agent-workbench'
+                profiles = {path: path.read_bytes() if path.exists() else None
+                            for path in (state / 'last-direction-launch.json', state / 'last-executor-launch.json')}
+                profile = json.dumps({'tool': 'claude', 'model': 'sonnet', 'effort': 'high'})
+                created = success(result(run([core, 'direction', 'create', '--name',
+                                              'claude-direction-fixture', '--profile=' + profile])))['pane']
+                assert ready(created)['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
+                assert 'direction expert' in ready(created)['argv'][-1]
+                session_id, direction_id = tmux('display-message', '-p', '-t', created,
+                                               '#{session_id}|#{@workbench_direction}').split('|')
+                member = success(result(run([core, 'direction', 'add-subdirection',
+                                             '--session', session_id, '--direction', direction_id,
+                                             '--name', 'Claude member',
+                                             '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
+                                             '--message=fixture initial goal'])))['pane']
+                assert ready(member)['argv'][:3] == ['--model', 'DeepSeek-V4.1-Flash', '--']
+                assert 'fixture initial goal' in ready(member)['argv'][-1]
+                assert tmux('display-message', '-p', '-t', member,
+                            '#{@workbench_direction_subdirection_owner}') == direction_id
+                old_pid = ready(created)['pid']
+                os.kill(old_pid, signal.SIGKILL)
+                relaunched = success(result(run([core, 'direction', 'ensure', '--session', session_id])))['pane']
+                restored = wait(lambda: (entry := ready(relaunched))['pid'] != old_pid and entry,
+                                'alternate direction launcher was not restored')
+                assert relaunched == created and restored['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
+                tmux('kill-session', '-t', session_id)
+                for path, previous in profiles.items():
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(previous)
+                print('PASS both direction roles launch and restore the selected CLI and model')
                 assert uuid.UUID(new_direction)
                 expert = success(result(run([core, 'direction', 'create', '--name', 'integration'])))['pane']
                 assert tmux('show-options', '-pqv', '-t', expert, 'remain-on-exit') == 'on'

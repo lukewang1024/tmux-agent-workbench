@@ -15,7 +15,8 @@ function compatibleProviders(options, target) {
 }
 
 function preserveProfile(settings, provider, target) {
-  const model = settings?.model || '';
+  const savedModel = settings?.model || '';
+  const model = provider.customModel === false && !provider.models.some(({ id }) => id === savedModel) ? '' : savedModel;
   const effort = model && effortOptions(provider, model).includes(settings?.effort) ? settings.effort : '';
   return {
     tool: provider.id, preset: 'single', ...(model && { model }), ...(effort && { effort }),
@@ -166,8 +167,8 @@ export function launchFields({ t, target, load, update, setPicker }) {
     };
     const setProviderFields = (settings) => {
       const provider = currentProvider();
-      const modelOptions = [cliDefault, ...provider.models.map(({ id, label }) => option(id, label)),
-        option(customModel, t('customLaunchModel'))];
+      const modelOptions = [cliDefault, ...provider.models.map(({ id, label }) => option(id, label))];
+      if (provider.customModel !== false) modelOptions.push(option(customModel, t('customLaunchModel')));
       const initial = settings?.model || '';
       modelText.value = initial && !provider.models.some(({ id }) => id === initial) ? initial : '';
       setPicker(model, t('model'), modelOptions, modelText.value ? customModel : initial, () => {

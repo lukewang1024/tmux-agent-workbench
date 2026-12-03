@@ -1640,10 +1640,13 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   };
   const lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: false };
   const lastAgent = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'xhigh', no_fast: true };
-  const expectedExecutor = { ...lastAgent, yolo: false };
+  const expectedExecutor = { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' };
   const providers = [
-    { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true },
-    { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], scenes: [], team: false },
+    { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true },
+    { id: 'claude', name: 'Claude Code', managed: true,
+      models: [{ id: 'sonnet', label: 'Sonnet', efforts: ['low', 'high'] }] },
+    { id: 'antigravity', name: 'Antigravity', managed: true,
+      models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
   ];
   const writes = [];
   const createdPane = { ...pane, key: '1.2.5.6', session: '$3', window: '@5', pane: '%6', directionExpert: true };
@@ -1727,7 +1730,11 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
     const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
     assert.equal(await submit.isDisabled(), true);
-    await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await pick(/^CLI · /, 'Claude Code');
+    await pick(/^Model · /, 'Sonnet');
+    assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
+    await pick(/^Reasoning effort · /, 'high');
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
     const response = page.waitForResponse('**/api/subdirections');
     await submit.click();
     await response;

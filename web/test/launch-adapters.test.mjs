@@ -7,12 +7,13 @@ import { loadLaunchCatalog } from '../launch-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const providers = [
-  { id: 'codex', name: 'Codex', efforts: ['none', 'minimal', 'low', 'xhigh', 'max', 'ultra'] },
-  { id: 'claude', name: 'Claude Code', efforts: ['low', 'high', 'max'] },
-  { id: 'opencode', name: 'OpenCode', efforts: [] },
-  { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'] },
-  { id: 'pi', name: 'Pi', efforts: ['off', 'low', 'high'] },
-  { id: 'traex', name: 'Trae', efforts: ['low', 'high'] },
+  { id: 'codex', name: 'Codex', efforts: ['none', 'minimal', 'low', 'xhigh', 'max', 'ultra'], managed: true },
+  { id: 'claude', name: 'Claude Code', efforts: ['low', 'high', 'max'], managed: true },
+  { id: 'claude-trae', name: 'Claude Code (Trae)', efforts: [], managed: true },
+  { id: 'opencode', name: 'OpenCode', efforts: [], managed: true },
+  { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], managed: true },
+  { id: 'pi', name: 'Pi', efforts: ['off', 'low', 'high'], managed: true },
+  { id: 'traex', name: 'Trae', efforts: ['low', 'high'], managed: true },
 ];
 const codex = [
   { id: 'gpt-a', label: 'GPT A', efforts: ['low', 'ultra', 'ultra', 'unknown'] },
@@ -35,15 +36,20 @@ test('launch adapters publish model-specific options without leaking backend met
   } } });
   await Promise.all([
     executable('claude', "IFS= read -r request\nprintf '%s\\n' '" + response + "'\n"),
+    executable('claude-trae', "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"DeepSeek-V4.1-Flash\"}]'\n"),
+    executable('traex', "IFS= read -r request\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\nIFS= read -r request\nIFS= read -r request\nprintf '%s\\n' '{\"id\":2,\"result\":{\"data\":[{\"model\":\"trae-model\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"high\"}]}]}}'\n"),
     executable('opencode', "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
-    executable('agy', "printf '%s\\n' 'Model ID   Name' 'gemini4-low   Gemini 4 (Low)' 'Not eligible'\n"),
+    executable('agy', "printf '%s\\n' 'Model ID   Name' 'gemini4-low\tGemini 4 (Low)' 'Not eligible'\n"),
     executable('pi', "printf '%s\\n' 'provider model context max-out thinking images' 'provider-a model-a 200K 32K yes no'\n"),
   ]);
   let codexReads = 0;
   const load = loadLaunchCatalog({ ...process.env, PATH: directory }, async () => { codexReads++; return codex; });
   const managed = await load({ providers }, 'managed');
-  assert.equal(managed.providers.filter(({ managed }) => managed).length, 1);
-  assert.deepEqual(managed.providers[1].models, []);
+  assert.equal(managed.providers.filter(({ managed }) => managed).length, providers.length);
+  assert.ok(managed.providers.every(({ models }) => models.length));
+  assert.equal(managed.providers.find(({ id }) => id === 'claude-trae').customModel, false);
+  const legacy = await load({ providers: [{ ...providers[1], managed: false }] }, 'managed');
+  assert.deepEqual(legacy.providers[0].models, []);
   const standalone = await load({ providers }, 'agent');
   assert.equal(codexReads, 1);
   assert.equal(JSON.stringify(standalone).includes('private@example.invalid'), false);
@@ -55,7 +61,8 @@ test('launch adapters publish model-specific options without leaking backend met
   assert.deepEqual(model('opencode', 'opencode/model').efforts, []);
   assert.deepEqual(model('antigravity', 'gemini4-low').efforts, []);
   assert.deepEqual(model('pi', 'provider-a/model-a').efforts, []);
-  assert.deepEqual(standalone.providers.at(-1).models, []);
+  assert.deepEqual(model('claude-trae', 'DeepSeek-V4.1-Flash').efforts, []);
+  assert.deepEqual(model('traex', 'trae-model').efforts, ['high']);
 });
 
 test('the connector rejects an explicit effort without the matching model before launching', async () => {

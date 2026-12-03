@@ -34,6 +34,7 @@ pub enum View {
     KillSession,
     Panes,
     Launch,
+    DirectionTool,
     Configure,
     LaunchEffort,
     AgentTarget,
@@ -48,6 +49,7 @@ pub enum Tool {
     #[default]
     Codex,
     Claude,
+    ClaudeTrae,
     Traex,
     Opencode,
     Antigravity,
@@ -58,6 +60,7 @@ impl Tool {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::ClaudeTrae => "claude-trae",
             Self::Traex => "traex",
             Self::Opencode => "opencode",
             Self::Antigravity => "antigravity",
@@ -73,12 +76,8 @@ impl Tool {
         }
     }
 
-    fn managed(self) -> bool {
-        self == Self::Codex
-    }
-
     fn team(self) -> bool {
-        !matches!(self, Self::Antigravity | Self::Pi)
+        !matches!(self, Self::Antigravity | Self::Pi | Self::ClaudeTrae)
     }
 
     fn efforts(self) -> &'static [&'static str] {
@@ -87,6 +86,7 @@ impl Tool {
                 "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
             ],
             Self::Claude => &["low", "medium", "high", "xhigh", "max"],
+            Self::ClaudeTrae => &[],
             Self::Antigravity => &["low", "medium", "high"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Opencode => &[],
@@ -97,6 +97,7 @@ impl Tool {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::ClaudeTrae => "Claude Code (Trae)",
             Self::Traex => "Trae",
             Self::Opencode => "OpenCode",
             Self::Antigravity => "Antigravity",
@@ -321,7 +322,8 @@ impl LaunchSettings {
         Self {
             tool: options.tool,
             preset: options.preset,
-            scene: (options.tool == Tool::Traex).then_some(options.scene),
+            scene: (options.tool == Tool::Traex && options.launch_target == LaunchTarget::Agent)
+                .then_some(options.scene),
             recommendation: if options.tool == Tool::Codex {
                 options.recommendation.clone()
             } else {
@@ -366,7 +368,7 @@ impl LaunchSettings {
                 if target == LaunchTarget::Agent {
                     launch_argv(&settings.options(&MenuOptions::default()))?;
                 } else {
-                    settings.direction_args()?;
+                    settings.direction_argv("", "")?;
                 }
                 Ok(Some(settings))
             }
@@ -401,33 +403,93 @@ impl LaunchSettings {
         result
     }
 
-    pub(crate) fn direction_args(&self) -> Result<Vec<String>> {
-        if !self.tool.managed()
-            || self.preset != Preset::Single
+    pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
+        if self.preset != Preset::Single
             || self.panes
             || self.recommendation.is_some()
             || self.scene.is_some()
         {
-            return Err("Managed directions require a single Codex session".into());
+            return Err("Managed directions require a single Agent profile".into());
+        }
+        if self.tool != Tool::Codex && (self.yolo || self.no_fast) {
+            return Err(
+                "The selected CLI does not support Codex permission or speed settings".into(),
+            );
         }
         let options = self.options(&MenuOptions::default());
-        let mut args = configured_model_args(&options)?;
-        if self.yolo {
-            args.push("--yolo".into());
+        let configured = configured_model_args(&options)?;
+        let mut args = vec![self.tool.executable().into()];
+        let resume = uuid::Uuid::parse_str(thread).is_ok();
+        if self.tool == Tool::Codex {
+            if self.yolo && resume {
+                args.push("--yolo".into());
+            }
+            if resume {
+                args.extend([
+                    "resume".into(),
+                    "--include-non-interactive".into(),
+                    thread.into(),
+                ]);
+            } else {
+                args.extend(configured);
+                if self.yolo {
+                    args.push("--yolo".into());
+                }
+                if self.no_fast {
+                    args.extend(["-c".into(), "service_tier=\"default\"".into()]);
+                }
+                args.push(prompt.into());
+            }
+            return Ok(args);
         }
-        if self.no_fast {
-            args.extend(["-c".into(), "service_tier=\"default\"".into()]);
+        if self.tool == Tool::Traex && resume {
+            args.extend(["resume".into(), thread.into()]);
+            args.extend(configured);
+        } else {
+            args.extend(configured);
+            match self.tool {
+                Tool::Claude | Tool::ClaudeTrae if resume => {
+                    args.extend(["--resume".into(), thread.into()])
+                }
+                Tool::Opencode => args.push(format!("--prompt={prompt}")),
+                Tool::Antigravity => args.push(format!("--prompt-interactive={prompt}")),
+                _ => args.extend(["--".into(), prompt.into()]),
+            }
         }
         Ok(args)
     }
 
-    pub(crate) fn allows_yolo(&self) -> bool {
-        self.yolo
+    pub(crate) fn direction_available(&self) -> Result<()> {
+        if executable(self.tool.executable()) {
+            Ok(())
+        } else {
+            Err(format!("{} is not installed or is not on PATH", self.tool.label()).into())
+        }
+    }
+
+    pub(crate) fn direction_thread_kind(&self) -> Option<AgentKind> {
+        match self.tool {
+            Tool::Codex => Some(AgentKind::Codex),
+            Tool::Claude | Tool::ClaudeTrae => Some(AgentKind::Claude),
+            Tool::Traex => Some(AgentKind::Trae),
+            _ => None,
+        }
     }
 
     pub(crate) fn managed_default() -> Self {
         Self {
             yolo: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn installed_direction_default() -> Self {
+        let tool = launch_tools()
+            .find(|tool| executable(tool.executable()))
+            .unwrap_or_default();
+        Self {
+            tool,
+            yolo: tool == Tool::Codex,
             ..Self::default()
         }
     }
@@ -1650,42 +1712,12 @@ fn actions(
             actions.push(quick_create(
                 (|| LaunchSettings::load(&Paths::discover()?))(),
             ));
-            let mut installed_agent = false;
-            for (tool, key) in [
-                (Tool::Codex, 'x'),
-                (Tool::Claude, 'c'),
-                (Tool::Traex, 't'),
-                (Tool::Opencode, 'o'),
-                (Tool::Antigravity, 'g'),
-                (Tool::Pi, 'i'),
-            ] {
-                if executable(tool.executable()) {
-                    installed_agent = true;
-                    actions.push(nav(
-                        tool.name(),
-                        tool.label(),
-                        key,
-                        kind,
-                        MenuOptions {
-                            tool,
-                            preset: Preset::Single,
-                            panes: false,
-                            scene: Scene::Daily,
-                            recommendation: None,
-                            model: None,
-                            effort: None,
-                            launch_error: None,
-                            ..options.at(View::Configure)
-                        },
-                    ));
-                }
-            }
-            if !installed_agent {
-                actions.push(Action::note(tr(
-                    "No coding agents found on PATH",
-                    "PATH 中未找到编程智能体",
-                )));
-            }
+            append_provider_choices(&mut actions, kind, options);
+        }
+        View::DirectionTool => {
+            title = tr("Choose CLI", "选择命令行工具").into();
+            back = View::Configure;
+            append_provider_choices(&mut actions, kind, options);
         }
         View::LaunchEffort => {
             title = tr("Reasoning effort", "推理档位").into();
@@ -1715,7 +1747,15 @@ fn actions(
                 LaunchTarget::Executor => tr("Add Executor", "添加执行者").into(),
             };
             back = if managed { View::Create } else { View::Launch };
-            if !managed {
+            if managed {
+                actions.push(nav(
+                    "launch-cli",
+                    &format!("CLI · {}", options.tool.label()),
+                    'c',
+                    kind,
+                    options.at(View::DirectionTool),
+                ));
+            } else {
                 actions.push(Action::note(&context.cwd));
             }
             if options.tool == Tool::Codex && !managed {
@@ -1816,7 +1856,7 @@ fn actions(
                         ..options.at(View::Configure)
                     },
                 ));
-            } else if options.tool == Tool::Traex {
+            } else if options.tool == Tool::Traex && !managed {
                 actions.push(Action::note(tr("Scene", "场景")));
                 for &(scene, key) in Scene::choices(options.tool) {
                     actions.push(nav(
@@ -3025,7 +3065,7 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
             Tool::Codex => vec!["--approve-for-me".into()],
             Tool::Claude | Tool::Traex => vec!["--permission-mode".into(), "auto".into()],
             Tool::Opencode => vec!["--auto".into()],
-            Tool::Antigravity | Tool::Pi => unreachable!(),
+            Tool::Antigravity | Tool::Pi | Tool::ClaudeTrae => unreachable!(),
         });
     }
     args.extend(configured);
@@ -3040,7 +3080,6 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         );
     }
     Ok(launch_tools()
-        .into_iter()
         .find(|tool| executable(tool.executable()))
         .map(|tool| MenuOptions {
             tool,
@@ -3048,27 +3087,74 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         }))
 }
 
-fn launch_tools() -> [Tool; 6] {
-    [
-        Tool::Codex,
-        Tool::Claude,
-        Tool::Traex,
-        Tool::Opencode,
-        Tool::Antigravity,
-        Tool::Pi,
-    ]
+const TOOL_CHOICES: [(Tool, char); 7] = [
+    (Tool::Codex, 'x'),
+    (Tool::Claude, 'c'),
+    (Tool::ClaudeTrae, 'b'),
+    (Tool::Traex, 't'),
+    (Tool::Opencode, 'o'),
+    (Tool::Antigravity, 'g'),
+    (Tool::Pi, 'i'),
+];
+
+fn launch_tools() -> impl Iterator<Item = Tool> {
+    TOOL_CHOICES.into_iter().map(|(tool, _)| tool)
+}
+
+fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, options: &MenuOptions) {
+    for (tool, key) in TOOL_CHOICES {
+        if executable(tool.executable()) {
+            let managed = options.launch_target != LaunchTarget::Agent;
+            let label = if managed {
+                choice_label(tool.label(), options.tool == tool)
+            } else {
+                tool.label().into()
+            };
+            let next = if managed && options.tool == tool {
+                options.at(View::Configure)
+            } else {
+                MenuOptions {
+                    tool,
+                    yolo: if managed {
+                        tool == Tool::Codex
+                    } else {
+                        options.yolo
+                    },
+                    no_fast: !managed && options.no_fast,
+                    preset: Preset::Single,
+                    panes: false,
+                    scene: Scene::Daily,
+                    recommendation: None,
+                    model: None,
+                    effort: None,
+                    launch_error: None,
+                    ..options.at(View::Configure)
+                }
+            };
+            actions.push(nav(tool.name(), &label, key, kind, next));
+        }
+    }
+    if !launch_tools().any(|tool| executable(tool.executable())) {
+        actions.push(Action::note(tr(
+            "No coding agents found on PATH",
+            "PATH 中未找到编程智能体",
+        )));
+    }
+}
+
+pub(crate) fn direction_launch_available() -> bool {
+    launch_tools().any(|tool| executable(tool.executable()))
 }
 
 pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
     let providers: Vec<_> = launch_tools()
-        .into_iter()
         .filter(|tool| executable(tool.executable()))
         .map(|tool| {
             serde_json::json!({
                 "id": tool,
                 "name": tool.label(),
                 "efforts": tool.efforts(),
-                "managed": tool.managed(),
+                "managed": true,
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
             })
@@ -3553,7 +3639,14 @@ fn execute_action(
             };
             let paths = Paths::discover()?;
             let settings = LaunchSettings::load_for(&paths, target)?
-                .unwrap_or_else(LaunchSettings::managed_default);
+                .filter(|saved| saved.direction_available().is_ok())
+                .or_else(|| {
+                    let mut saved = LaunchSettings::load(&paths).ok().flatten()?;
+                    saved.scene = None;
+                    (saved.direction_available().is_ok() && saved.direction_argv("", "").is_ok())
+                        .then_some(saved)
+                })
+                .unwrap_or_else(LaunchSettings::installed_direction_default);
             let next = settings.options(&MenuOptions {
                 launch_target: target,
                 view: View::Configure,
@@ -3574,7 +3667,7 @@ fn execute_action(
         }
         ActionCommand::Launch(settings) => {
             if options.launch_target != LaunchTarget::Agent {
-                settings.direction_args()?;
+                settings.direction_argv("", "")?;
                 let executor = if options.launch_target == LaunchTarget::Executor {
                     Some((
                         context.session.clone(),
@@ -3976,7 +4069,19 @@ mod tests {
             launch_argv(&agy).unwrap(),
             ["agy", "--model", "gemini-3-pro", "--effort", "high"]
         );
-        assert!(LaunchSettings::from_options(&agy).direction_args().is_err());
+        assert_eq!(
+            LaunchSettings::from_options(&agy)
+                .direction_argv("", "first message")
+                .unwrap(),
+            [
+                "agy",
+                "--model",
+                "gemini-3-pro",
+                "--effort",
+                "high",
+                "--prompt-interactive=first message"
+            ]
+        );
         assert!(
             launch_argv(&MenuOptions {
                 effort: Some("xhigh".into()),
@@ -4004,13 +4109,15 @@ mod tests {
             ..LaunchSettings::managed_default()
         };
         assert_eq!(
-            managed.direction_args().unwrap(),
+            managed.direction_argv("", "first message").unwrap(),
             [
+                "codex",
                 "--model",
                 "gpt-6.2-sol",
                 "-c",
                 "model_reasoning_effort=\"xhigh\"",
-                "--yolo"
+                "--yolo",
+                "first message",
             ]
         );
         assert!(
@@ -4018,7 +4125,7 @@ mod tests {
                 yolo: false,
                 ..managed
             }
-            .direction_args()
+            .direction_argv("", "")
             .unwrap()
             .contains(&"--yolo".into())
         );
@@ -4046,7 +4153,7 @@ mod tests {
                         Tool::Codex => unreachable!(),
                         Tool::Claude | Tool::Traex => &["--permission-mode", "auto"],
                         Tool::Opencode => &["--auto"],
-                        Tool::Antigravity | Tool::Pi => &[],
+                        Tool::Antigravity | Tool::Pi | Tool::ClaudeTrae => &[],
                     };
                     assert_eq!(&args[args.len() - flags.len()..], flags);
                 }

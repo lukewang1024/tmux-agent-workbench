@@ -10,14 +10,11 @@ const command = async (tool, args, env) => (await run(tool, args, {
   cwd: homedir(), env, encoding: 'utf8', timeout: 3500, maxBuffer: 256 * 1024,
 })).stdout;
 
-function claudeModels(env) {
-  // Claude's read-only Agent SDK initialization, without a prompt or a session on disk.
+function queryModels(tool, args, env, initialize, read) {
   return new Promise((resolve) => {
-    const child = spawn('claude', ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--verbose', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', 'user'],
-    { cwd: homedir(), env, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(tool, args, { cwd: homedir(), env, stdio: ['pipe', 'pipe', 'ignore'] });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    const timer = setTimeout(() => finish([]), 3500);
+    const timer = setTimeout(() => finish([]), 4500);
     let finished = false;
 
     function finish(models) {
@@ -30,22 +27,56 @@ function claudeModels(env) {
       resolve(models);
     }
 
+    const send = (message) => child.stdin.write(JSON.stringify(message) + '\n');
     child.on('error', () => finish([]));
     child.on('close', () => finish([]));
     child.stdin.on('error', () => finish([]));
     lines.on('line', (line) => {
       let message;
       try { message = JSON.parse(line); } catch { return; }
-      if (message?.type !== 'control_response' || message.response?.request_id !== 'models') return;
-      const models = message.response.response?.models;
-      finish((Array.isArray(models) ? models : []).filter((item) => typeof item?.value === 'string' && item.value !== 'default').map((item) => ({
-        id: item.value, label: item.displayName, efforts: item.supportedEffortLevels,
-      })));
+      const models = read(message, send);
+      if (models) finish(models);
     });
-    child.stdin.write(JSON.stringify({
-      type: 'control_request', request_id: 'models', request: { subtype: 'initialize' },
-    }) + '\n');
+    send(initialize);
   });
+}
+
+function claudeModels(env) {
+  // Read-only SDK initialization, without sending a prompt or creating a session on disk.
+  return queryModels('claude', ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
+    '--verbose', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', 'user'],
+  env, { type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }, (message) => {
+    if (message?.type !== 'control_response' || message.response?.request_id !== 'models') return;
+    const models = message.response.response?.models;
+    return (Array.isArray(models) ? models : []).filter((item) => typeof item?.value === 'string' && item.value !== 'default').map((item) => ({
+      id: item.value, label: item.displayName, efforts: item.supportedEffortLevels,
+    }));
+  });
+}
+
+function traeModels(env) {
+  return queryModels('traex', ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.hooks=false'],
+    env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+      clientInfo: { name: 'tmux-agent-workbench', version: '1.0.0' },
+    } }, (message, send) => {
+      if (message?.id === 1) {
+        if (message.error) return [];
+        send({ jsonrpc: '2.0', method: 'initialized' });
+        send({ jsonrpc: '2.0', id: 2, method: 'model/list', params: { limit: 200 } });
+      }
+      if (message?.id !== 2) return;
+      const models = message.result?.data;
+      return (Array.isArray(models) ? models : []).filter((item) => item && !item.hidden).map((item) => ({
+        id: item.model || item.id, label: item.displayName,
+        efforts: Array.isArray(item.supportedReasoningEfforts)
+          ? item.supportedReasoningEfforts.map((effort) => effort?.reasoningEffort || effort) : [],
+      }));
+    });
+}
+
+async function claudeTraeModels(env) {
+  const output = JSON.parse(await command('claude-trae', ['--workbench-models'], env));
+  return Array.isArray(output) ? output : [];
 }
 
 async function opencodeModels(env) {
@@ -58,7 +89,7 @@ async function antigravityModels(env) {
   // Each row is an installed CLI model ID, including variants whose IDs carry an effort.
   const output = await command('agy', ['models'], env);
   return plain(output).split('\n').flatMap((line) => {
-    const [, id, label] = /^\s*([a-z0-9][a-z0-9._:-]*)\s{2,}(\S.*)$/i.exec(line) || [];
+    const [, id, label] = /^\s*([a-z0-9][a-z0-9._:-]*)(?:\t+| {2,})(\S.*)$/i.exec(line) || [];
     return id && id.toLowerCase() !== 'id' && id.toLowerCase() !== 'slug' ? [{ id, label }] : [];
   });
 }
@@ -75,10 +106,11 @@ async function piModels(env) {
 const adapters = {
   codex: { managed: true, controls: ['permission', 'speed'], load: (_, readCodex) => readCodex() },
   claude: { load: claudeModels },
+  'claude-trae': { load: claudeTraeModels, customModel: false },
   opencode: { load: opencodeModels },
   antigravity: { load: antigravityModels },
   pi: { load: piModels },
-  traex: {},
+  traex: { load: traeModels },
 };
 
 function projectModels(provider, models) {
@@ -102,7 +134,8 @@ export function loadLaunchCatalog(env, readCodex) {
     const providers = await Promise.all((options.providers || []).map(async (provider) => {
       const adapter = adapters[provider.id] || {};
       const managed = provider.managed ?? Boolean(adapter.managed);
-      const capabilities = { ...provider, managed, controls: adapter.controls || [] };
+      const capabilities = { ...provider, managed, controls: adapter.controls || [],
+        ...(adapter.customModel === false && { customModel: false }) };
       if (!adapter.load || (target !== 'agent' && !managed)) return {
         ...capabilities, models: [],
       };

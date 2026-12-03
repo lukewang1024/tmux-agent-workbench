@@ -612,7 +612,8 @@ export class LocalNode {
     const args = launchProfileArgs(profile);
     if (profile?.effort != null) {
       const { providers } = await this.launchOptions({ target });
-      const model = providers.find(({ id }) => id === profile.tool)?.models.find(({ id }) => id === profile.model);
+      const provider = providers.find(({ id, managed }) => id === profile.tool && (target === 'agent' || managed !== false));
+      const model = provider?.models.find(({ id }) => id === profile.model);
       if (!model?.efforts.includes(profile.effort)) {
         throw new Failure(400, 'Choose a reasoning effort supported by the selected model.');
       }
