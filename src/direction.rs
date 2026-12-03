@@ -324,6 +324,7 @@ fn panes(tmux_command: &Tmux, session: &str) -> Result<Vec<PaneRole>, String> {
 }
 
 fn direction_command(
+    paths: &Paths,
     thread: &str,
     prompt: &str,
     profile: &LaunchSettings,
@@ -331,8 +332,11 @@ fn direction_command(
     profile
         .direction_available()
         .map_err(|error| error.to_string())?;
-    let argv = profile
+    let mut argv = profile
         .direction_argv(thread, prompt)
+        .map_err(|error| error.to_string())?;
+    profile
+        .bind_direction_session(paths, &mut argv)
         .map_err(|error| error.to_string())?;
     let command = argv
         .iter()
@@ -364,7 +368,7 @@ fn launch(
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let command = direction_command(thread, EXPERT_PROMPT, &profile)?;
+    let command = direction_command(paths, thread, EXPERT_PROMPT, &profile)?;
     respawn(tmux_command, pane, directory, &command)
 }
 
@@ -594,7 +598,7 @@ fn ensure_expert(
     if Uuid::parse_str(token).is_err() {
         let directory = instruction_directory(paths, &direction)?;
         let profile = LaunchSettings::installed_direction_default();
-        direction_command("", EXPERT_PROMPT, &profile)?;
+        direction_command(paths, "", EXPERT_PROMPT, &profile)?;
         crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
             *stored = Some(profile);
             Ok(())
@@ -642,7 +646,7 @@ pub fn create(
     }
     let defaults = LaunchSettings::installed_direction_default();
     let profile = profile.unwrap_or(&defaults);
-    direction_command("", EXPERT_PROMPT, profile)?;
+    direction_command(paths, "", EXPERT_PROMPT, profile)?;
     let _lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let direction = Uuid::new_v4().to_string();
@@ -815,7 +819,7 @@ fn start_member(
         )
     };
     let defaults = LaunchSettings::installed_direction_default();
-    let launch = direction_command("", &prompt, profile.unwrap_or(&defaults))?;
+    let launch = direction_command(paths, "", &prompt, profile.unwrap_or(&defaults))?;
     let directory = paths
         .state_dir
         .join("directions")

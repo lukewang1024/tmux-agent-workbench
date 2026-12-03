@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { piControl } from './pi-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
@@ -173,7 +174,7 @@ export class LocalNode {
   agentProcesses = new WeakMap();
   terminalCatalog = modelCatalogCache();
   terminalControls = new Set();
-  agentRollouts = new WeakMap();
+  agentHistories = new WeakMap();
   promptReceipts = new Map();
   queueReads = new Map();
   conversationGoals = new Map();
@@ -375,6 +376,7 @@ export class LocalNode {
     const threadCandidates = [];
     const traeCandidates = [];
     const claudeCandidates = [];
+    const sessionCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
       const location = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id);
@@ -389,6 +391,7 @@ export class LocalNode {
       const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
       if (terminalChat && adapter.history === 'trae') traeCandidates.push(agent);
       if (terminalChat && adapter.history === 'claude') claudeCandidates.push(agent);
+      if (terminalChat && adapter.session?.discover) sessionCandidates.push([agent, adapter.session]);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
@@ -424,26 +427,34 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (threadCandidates.length || traeCandidates.length || claudeCandidates.length) {
+    if (threadCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
         task = Promise.all([
           this.history.activeThreads(threadCandidates).catch(() => new Map()),
           activeTraeRollouts(traeCandidates).catch(() => new Map()),
           claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
+          Promise.all(sessionCandidates.map(async ([agent, session]) => {
+            const source = await session.discover(agent, this.env).catch(() => null);
+            return [agent.instance_id, source];
+          })).then((sessions) => new Map(sessions)),
         ]);
         this.recentThreads.set(data, task);
       }
-      const [threads, rollouts, claude] = await task;
+      const [threads, rollouts, claude, sessions] = await task;
       for (const agent of agents) {
-        const rollout = rollouts.get(agent.id) || claude.get(agent.id);
+        const rollout = rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
         const thread = threads.get(agent.id) || rollout?.id;
         if (!thread) continue;
-        if (rollout) this.agentRollouts.set(agent, rollout);
+        if (rollout) this.agentHistories.set(agent, rollout);
         if (agent.thread && agent.thread !== thread) agent.threadAlias = agent.thread;
         agent.thread = thread;
         agent.structured = true;
       }
+    }
+    for (const agent of agents) {
+      const features = conversationAdapter(agent.kind)?.session?.features?.(this.agentHistories.get(agent));
+      if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
     }
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
@@ -799,7 +810,9 @@ export class LocalNode {
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
     if (!entry.thread) return { messages: [], before: null };
     try {
-      const source = this.agentRollouts.get(entry);
+      const source = this.agentHistories.get(entry);
+      const history = conversationAdapter(entry.kind)?.session;
+      if (source && history?.page) return await history.page(source, before);
       if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
       return await this.history.page(entry.thread, before, source);
     } catch (error) {
@@ -1047,7 +1060,7 @@ export class LocalNode {
     const entry = await this.chatAgent(agentId, thread, paneKey);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');
-    const { features } = adapter;
+    const features = entry.chatFeatures || adapter.features;
     if (images.length && !features.images || settings?.model && !features.model || settings?.permission && !features.permission) {
       throw new Failure(400, 'Use the Agent terminal for this attachment or setting.');
     }
@@ -1148,8 +1161,9 @@ export class LocalNode {
         bracketed: true, submit: true,
         check: async () => {
           const current = await check(images.length);
-          const source = this.agentRollouts.get(current);
-          if (source?.filename) after = await this.history.endOffset(current.thread, source.filename).catch(() => undefined);
+          const source = this.agentHistories.get(current);
+          if (source && adapter.session) after = await adapter.session.endOffset?.(source).catch(() => undefined);
+          else if (source?.filename) after = await this.history.endOffset(current.thread, source.filename).catch(() => undefined);
           submittedAt = Date.now();
           if (retainImages && source?.format === 'trae') {
             forgetImages = await this.history.rememberImagePrompt(current.thread, source.filename, after, normalized, images, submittedAt);
@@ -1170,7 +1184,7 @@ export class LocalNode {
     if (entry.state !== 'working' || entry.pane.inMode) throw new Failure(409, 'The Agent is not running a turn.');
     // The last recorded turn guards a delayed request and identifies the input it targeted.
     // The rollout's actual end event arrives separately.
-    const turn = entry.thread && (await this.history.page(entry.thread, undefined, this.agentRollouts.get(entry)).catch(() => null))?.turn;
+    const turn = entry.thread && (await this.history.page(entry.thread, undefined, this.agentHistories.get(entry)).catch(() => null))?.turn;
     if (hasThread(turnId) && turn?.id && (turn.id !== turnId || turn.state !== 'running')) {
       throw new Failure(409, 'The active turn changed. Try again if it is still running.');
     }
@@ -1245,22 +1259,64 @@ export class LocalNode {
       this.agentScreen(entry.pane).catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
-    const status = screen && adapter.controls?.read(screen);
-    const permission = screen && adapter.permissions?.read(screen);
-    const catalog = adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
-      ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null;
+    const observation = await adapter.controls?.observe?.(this, entry, summary);
+    const status = observation || (screen && adapter.controls?.read(screen));
+    const permission = (screen && adapter.permissions?.read(screen)) || status?.permission;
+    const catalog = observation?.models || (adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
+      ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null);
     const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
     const current = terminalModel(models, status?.model, adapter.controls);
     const effort = current?.effortLabelKey === 'thinkingLevel' ? status?.effort : status?.variant ?? status?.effort;
     const model = profile?.fixedModel || current?.id || status?.model;
     const speedModes = adapter.controls?.speeds?.(status, current, profile);
-    return { inputReady: Boolean(screen && adapter.read(screen) != null),
-      ...(model && { model, label: profile?.fixedModel || current?.label || status?.model,
+    return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
+      ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
         effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
-      ...(profile?.fixedModel && { modelWritable: false }),
+      ...(model && (observation?.modelWritable === false || profile?.fixedModel || !adapter.operations.changeSettings
+        || (adapter.controls?.observe && !observation)) && { modelWritable: false }),
+      ...(permission && !adapter.operations.changePermission && { permissionWritable: false }),
       ...(speedModes && { speedModes }),
       ...(!summary && models && { models }),
       ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
+  }
+
+  async piConversationSettings(entry, summary) {
+    const source = this.agentHistories.get(entry);
+    const permission = { id: 'cli', mode: 'default', labelKey: 'launchCliDefaultPermission' };
+    const observed = await piControl(source, 'status').catch(() => null);
+    if (!observed) return null;
+    const models = summary ? undefined : (await piControl(source, 'models').catch(() => null))?.models;
+    return { ...observed, ...(models && { models }), permission };
+  }
+
+  async changePiSettings(entry, { model, effort }) {
+    const source = this.agentHistories.get(entry);
+    const profiles = await piControl(source, 'models');
+    const option = profiles.models.find(({ id }) => id === model);
+    if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
+      throw new Failure(400, 'Select a model and thinking level supported by Pi.');
+    }
+    const status = await piControl(source, 'settings', { model, effort });
+    if (status.model !== model || (effort && status.effort !== effort)) throw new Failure(409, 'Pi did not apply the selected model.');
+    return { model, effort: effort ?? null };
+  }
+
+  async deliverPiPrompt(entry, prompt) {
+    const source = this.agentHistories.get(entry);
+    if (!source?.socket) return this.deliverTerminalPrompt(entry, prompt);
+    const check = async () => {
+      if ((await this.verify(entry.pane)).inMode || !(await piControl(source, 'status')).inputReady) {
+        throw new Failure(409, 'Finish the draft in the Pi terminal or wait for the active turn.', 'agent_terminal_draft');
+      }
+    };
+    const { text, images } = prompt;
+    const settingsApplied = await this.applyPromptSettings(entry, prompt, check);
+    await check();
+    const after = await conversationAdapter(entry.kind).session.endOffset(source);
+    const submittedAt = Date.now();
+    await piControl(source, 'send', { text, images: images.map(({ bytes, mime }) => ({ mime, content: bytes.toString('base64') })) });
+    this.recentSnapshot = null;
+    return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
   }
 
   async traeConversationModels(entry, { refreshLoad = false } = {}) {
@@ -1988,7 +2044,9 @@ export class LocalNode {
   async transcriptImage({ agent, thread, message, index }) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
-    const source = this.agentRollouts.get(entry);
+    const source = this.agentHistories.get(entry);
+    const history = conversationAdapter(entry.kind)?.session;
+    if (source && history?.image) return history.image(source, Number(message), Number(index));
     if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
     return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format);
   }
@@ -1996,6 +2054,6 @@ export class LocalNode {
   async transcriptToolResult({ agent, thread, call, result }) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
-    return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentRollouts.get(entry)?.filename);
+    return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentHistories.get(entry)?.filename);
   }
 }

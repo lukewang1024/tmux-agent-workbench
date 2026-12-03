@@ -1963,7 +1963,7 @@ function paintComposer() {
   settings.setAttribute('aria-label', t('modelAndThinking') + ' · ' + settings.dataset.tooltip.replace('\n', ' · '));
   const permissions = byId('chat-permission');
   permissions.hidden = !features.permission;
-  permissions.disabled = Boolean(inputBlock) || disconnected;
+  permissions.disabled = Boolean(inputBlock) || activeChatStatus()?.permissionWritable === false || disconnected;
   permissions.classList.toggle('next-setting', Boolean(queued?.permission));
   const permissionText = permission ? activePermissionLabel(permission) : t(reading ? 'permission' : 'permissionStatusUnavailable');
   const shortPermission = permissionShortLabels[permission?.mode];
@@ -2048,6 +2048,7 @@ function refreshChatStatus(force = false) {
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
       if (Object.hasOwn(settings, 'goal')) observed.goal = settings.goal;
       if (typeof settings.modelWritable === 'boolean') observed.modelWritable = settings.modelWritable;
+      if (typeof settings.permissionWritable === 'boolean') observed.permissionWritable = settings.permissionWritable;
       if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);

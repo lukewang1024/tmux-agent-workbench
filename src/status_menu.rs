@@ -481,6 +481,47 @@ impl LaunchSettings {
         Ok(args)
     }
 
+    pub(crate) fn bind_terminal_session(
+        tool: Tool,
+        paths: &Paths,
+        argv: &mut Vec<String>,
+    ) -> Result<()> {
+        if !matches!(tool, Tool::Pi | Tool::PiTrae) {
+            return Ok(());
+        }
+        let directory = paths.state_dir.join("pi-live");
+        let extension = directory.join("session.mjs");
+        let bytes = include_bytes!("../web/pi-workbench-extension.mjs");
+        let _lock = crate::state_file::lock(&directory.join("install.lock"))?;
+        if std::fs::read(&extension).ok().as_deref() != Some(bytes.as_slice()) {
+            let staging = directory.join(format!(".session-{}.mjs", uuid::Uuid::new_v4()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staging)?;
+            if let Err(error) = std::io::Write::write_all(&mut file, bytes)
+                .and_then(|()| std::fs::rename(&staging, &extension))
+            {
+                let _ = std::fs::remove_file(&staging);
+                return Err(error.into());
+            }
+        }
+        let name = extension
+            .to_str()
+            .ok_or("Pi extension path is not valid UTF-8")?;
+        argv.splice(1..1, ["--extension".into(), name.into()]);
+        Ok(())
+    }
+
+    pub(crate) fn bind_direction_session(
+        &self,
+        paths: &Paths,
+        argv: &mut Vec<String>,
+    ) -> Result<()> {
+        Self::bind_terminal_session(self.tool, paths, argv)
+    }
+
     pub(crate) fn direction_available(&self) -> Result<()> {
         if executable(self.tool.executable()) {
             Ok(())
@@ -3228,7 +3269,9 @@ pub fn launch_web_agent(
     if !executable(options.tool.executable()) || !options.preset.available(options.tool) {
         return Err("The selected Agent launcher is unavailable".into());
     }
-    let pane = start_agent(&context, &options, &launch_argv(&options)?, true)?;
+    let mut argv = launch_argv(&options)?;
+    LaunchSettings::bind_terminal_session(options.tool, paths, &mut argv)?;
+    let pane = start_agent(&context, &options, &argv, true)?;
     if let Some(settings) = settings {
         if let Err(error) = settings.save(paths) {
             eprintln!("Agent started; could not save Quick Agent: {error}");
@@ -3720,7 +3763,9 @@ fn execute_action(
                 .show();
             }
             let options = settings.options(options);
-            start_agent(&context, &options, &launch_argv(&options)?, false)?;
+            let mut argv = launch_argv(&options)?;
+            LaunchSettings::bind_terminal_session(options.tool, &Paths::discover()?, &mut argv)?;
+            start_agent(&context, &options, &argv, false)?;
             if let Err(error) = (|| settings.save(&Paths::discover()?))() {
                 // The new window already exists. Do not reopen Launch and
                 // encourage an accidental duplicate when only saving failed.

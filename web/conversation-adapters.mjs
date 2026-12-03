@@ -1,4 +1,5 @@
 import { Failure } from './state.mjs';
+import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
 // A terminal composer is recognized by its cursor and surrounding controls, not by
 // a prompt glyph alone. Unknown screens stay in the terminal control path.
@@ -90,9 +91,10 @@ function imageDraft(screen, prompt) {
   return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
 }
 
-function terminal(read, { cursorProbe = 'End', history, imagePrompt, permissions, controls, operations = {}, features = {} } = {}) {
+function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, permissions, controls,
+  send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
   return Object.freeze({
-    mode: 'terminal', history, cursorProbe, permissions, controls,
+    mode: 'terminal', history, session, cursorProbe, permissions, controls,
     features: Object.freeze({ ...(imagePrompt && { images: true }), ...(permissions && { permission: true }),
       ...(controls?.changeModel && { model: true }), ...(controls?.changeSpeed && { speed: true }), ...features }),
     operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
@@ -102,7 +104,7 @@ function terminal(read, { cursorProbe = 'End', history, imagePrompt, permissions
       return read({ raw, rows: raw.map(stripStyle), cursor, x });
     },
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
-    send: (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
+    send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
   });
 }
@@ -356,7 +358,11 @@ const adapters = new Map([
     controls: claudeControls, operations: { changeSettings: 'changeTerminalSettings', changeSpeed: 'changeTerminalSpeed' } })],
   ['trae', traeAdapter], ['traex', traeAdapter],
   ['opencode', terminal(opencode, { cursorProbe: 'Right' })],
-  ['pi', terminal(pi)], ['antigravity', terminal(antigravity)],
+  ['pi', terminal(pi, { session: piHistoryAdapter, features: { model: true, permission: true, images: true },
+    controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
+      observe: (node, entry, summary) => node.piConversationSettings(entry, summary) },
+    send: (node, entry, prompt) => node.deliverPiPrompt(entry, prompt),
+    operations: { changeSettings: 'changePiSettings' } })], ['antigravity', terminal(antigravity)],
 ]);
 
 export function conversationAdapter(kind) { return adapters.get(kind); }
