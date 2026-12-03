@@ -191,6 +191,7 @@
     "attachImages": "添加图片",
     "loadExternalImage": "加载来自 {host} 的图片",
     "attachedImage": "附件图片",
+    "attachedImageUnavailable": "图片不可用",
     "openImage": "查看大图",
     "closeImage": "关闭图片查看器",
     "removeImage": "移除图片",

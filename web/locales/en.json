@@ -191,6 +191,7 @@
     "attachImages": "Attach images",
     "loadExternalImage": "Load image from {host}",
     "attachedImage": "Attached image",
+    "attachedImageUnavailable": "Image unavailable",
     "openImage": "View image",
     "closeImage": "Close image viewer",
     "removeImage": "Remove image",

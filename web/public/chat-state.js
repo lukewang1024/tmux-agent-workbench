@@ -48,13 +48,22 @@ function matchingDelivery(entries, message) {
 export function normalizeHistoryMessage(message) {
   const { role, images } = message;
   if (role !== 'user') return message;
-  // Codex prefixes the caption with one numbered placeholder per pasted image.
   let { text } = message;
-  for (let index = 1; Number.isSafeInteger(images) && index <= images; index++) {
-    const label = '[Image #' + index + ']';
-    if (index === images && text === label) return { ...message, text: '' };
-    if (!text.startsWith(label + ' ')) return message;
-    text = text.slice(label.length + 1);
+  if (Array.isArray(message.imagePlaceholderIds)) {
+    for (const [index, id] of message.imagePlaceholderIds.entries()) {
+      const label = `[Image #${id}]`;
+      if (!text.startsWith(label)) return message;
+      text = text.slice(label.length);
+      if (index + 1 < message.imagePlaceholderIds.length) text = text.replace(/^ /, '');
+    }
+  } else {
+    // Older connectors report the native Codex-style prefix with spaces.
+    for (let index = 1; Number.isSafeInteger(images) && index <= images; index++) {
+      const label = '[Image #' + index + ']';
+      if (index === images && text === label) return { ...message, text: '' };
+      if (!text.startsWith(label + ' ')) return message;
+      text = text.slice(label.length + 1);
+    }
   }
   const reply = parseQuotedPrompt(text);
   if (reply && reply.quote.id < message.id && (reply.text.trim() || images)) return { ...message, ...reply };
@@ -370,6 +379,15 @@ export class ChatState {
       if (message.role !== 'user' || queue.matched.has(message.id)) continue;
       const index = matchingDelivery(queue.entries, message);
       if (index < 0) continue;
+      if (message.imageFallback) {
+        if (queue.entries[index].state !== 'sent') continue;
+        // The sending browser may still have the attachment from an older
+        // connector. Keep that receipt so reload can restore the preview.
+        onMatch?.(message, queue.entries[index]);
+        queue.matched.add(message.id);
+        result.changed = true;
+        continue;
+      }
       const [entry] = queue.entries.splice(index, 1);
       onMatch?.(message, entry);
       this.#persist(deliveryPrefix + entry.id, null);

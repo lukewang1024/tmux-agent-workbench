@@ -329,6 +329,31 @@ test('a restored image delivery matches the saved Codex caption and leaves one h
   assert.equal(normalizeHistoryMessage({ role: 'assistant', images: 1, text }).text, text);
 });
 
+test('image metadata preserves literal captions and restores a detached attachment from its exact delivery', () => {
+  const normalize = (text, imagePlaceholderIds) => normalizeHistoryMessage({ role: 'user', images: 2, text, imagePlaceholderIds }).text;
+  assert.equal(normalize('[Image #4][Image #8]Hi', [4, 8]), 'Hi');
+  assert.equal(normalize('[Image #4] [Image #8][Image #1] literal', [4, 8]), '[Image #1] literal');
+  assert.equal(normalize('[Image #1] literal', []), '[Image #1] literal');
+  assert.equal(normalize('[Image #4] incomplete', [4, 8]), '[Image #4] incomplete');
+  assert.equal(normalizeHistoryMessage({ role: 'user', text: '[Image #1]Hi' }).text, '[Image #1]Hi');
+
+  const storage = { getItem(key) { return this[key]; }, setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; } };
+  const chat = new ChatState(() => storage);
+  const images = [{ content: 'original image' }];
+  const { entry } = chat.beginDelivery('thread', { text: 'Hi', images, after: 12 });
+  chat.sent(entry, { after: 12 });
+  const row = normalizeHistoryMessage({ role: 'user', id: 12, images: 1, imageFallback: true, text: '[Image #1] Hi' });
+  const messages = [{ ...row, id: 11 }, row];
+  for (const state of [chat, new ChatState(() => storage)]) {
+    state.restore('Unconfirmed');
+    const receipts = [];
+    state.reconcile('thread', messages, (message, item) => receipts.push([message.id, item.images]));
+    assert.deepEqual(receipts, [[12, images]]);
+    assert.deepEqual(state.visibleDeliveries('thread', row), []);
+  }
+});
+
 test('quoted replies keep their original message and question across draft, retry and rollout history', () => {
   const storage = {
     getItem(key) { return this[key]; },
@@ -1207,6 +1232,60 @@ test('Claude history follows the live session and renders its replies without ex
 
   agent.process.started_at_ticks++;
   assert.equal((await node.catalog(true)).agents[0].thread, null);
+});
+
+test('history serves saved originals only for their verified Trae prompt and reads Claude paste IDs', async (t) => {
+  const directory = await scratch(t);
+  const thread = 'e5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const filename = join(directory, `rollout-test-${thread}.jsonl`);
+  const claude = join(directory, 'claude.jsonl');
+  const archived = join(directory, 'attachments');
+  const reader = () => new History(directory, archived);
+  const bytes = Buffer.from('iVBORw0KGgo=', 'base64');
+  const mime = 'image/png';
+  const content = bytes.toString('base64');
+  const requestTime = Date.now();
+  const timestamp = new Date(requestTime).toISOString();
+  const line = (row) => JSON.stringify(row) + '\n';
+  const meta = line({ type: 'session_meta', payload: { id: thread } });
+  const before = line({ type: 'turn_context', payload: {} });
+  const user = (image_url, text = '[Image #1] Hi') => line({ type: 'response_item', timestamp, payload: {
+    type: 'message', role: 'user', content: [{ type: 'input_image', image_url }, { type: 'input_text', text }],
+  } });
+  await writeFile(filename, meta);
+  await reader().rememberImagePrompt(thread, filename, Buffer.byteLength(meta), 'Hi', [{ bytes }], requestTime);
+  await appendFile(filename, before + user('native/opaque') + user('native/different-image')
+    + user('data:image/png;base64,' + content));
+  const format = { filename, format: 'trae' };
+  const history = await reader().page(thread, null, format);
+  const [first, later, inline] = history.messages;
+  assert.equal(first.images, 1);
+  assert.equal(first.imageFallback, undefined);
+  assert.equal(later.imageFallback, true);
+  assert.equal(inline.imageFallback, undefined);
+  assert.deepEqual(await reader().image(thread, first.id, 0, filename, 'trae'), { mime, content });
+  assert.deepEqual(await reader().image(thread, inline.id, 0, filename, 'trae'), { mime, content });
+  await assert.rejects(reader().image(thread, later.id, 0, filename, 'trae'), { status: 404 });
+
+  const firstThread = 'f5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const firstFile = join(directory, `rollout-test-${firstThread}.jsonl`);
+  const firstMeta = line({ type: 'session_meta', payload: { id: firstThread } });
+  await reader().rememberFirstImagePrompt('agent/pane', 'Hi', [{ bytes }], requestTime);
+  const generated = line({ type: 'response_item', timestamp, payload: {
+    type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Today is a test day.' }],
+  } });
+  const firstOffset = Buffer.byteLength(firstMeta + generated);
+  await writeFile(firstFile, firstMeta + generated + user('native/first-image'));
+  await reader().bindFirstImagePrompt('agent/other-pane', firstThread, firstFile);
+  await assert.rejects(reader().image(firstThread, firstOffset, 0, firstFile, 'trae'), { status: 404 });
+  await reader().bindFirstImagePrompt('agent/pane', firstThread, firstFile);
+  assert.deepEqual(await reader().image(firstThread, firstOffset, 0, firstFile, 'trae'), { mime, content });
+
+  const claudeRow = (ids, text) => line({ type: 'user', sessionId: thread, timestamp, imagePasteIds: ids,
+    message: { role: 'user', content: [{ type: 'text', text }, { type: 'image', source: { type: 'base64', media_type: mime, data: content } }] } });
+  await writeFile(claude, claudeRow([4], '[Image #4]Hi') + claudeRow(undefined, '[Image #1] literal'));
+  const rows = (await reader().page(thread, null, { filename: claude, format: 'claude' })).messages.map(normalizeHistoryMessage);
+  assert.deepEqual(rows.map(({ text, images }) => [text, images]), [['Hi', 1], ['[Image #1] literal', 1]]);
 });
 
 test('tmux control mode streams a background Pane and sends input to that exact PTY', async (t) => {

@@ -3343,16 +3343,18 @@ function setDraftQuote(quote) {
   chatInput.focus({ preventScroll: true });
 }
 
+function messageImages(images) {
+  const gallery = make('div', 'message-images');
+  gallery.append(...images.map((image) => imagePreview(image, t, () => !transcript?.selected)));
+  return gallery;
+}
+
 function messageContent(text, human, images = [], preview, quote) {
   const body = make('div', human ? 'message-content bubble' : 'message-content');
   renderMarkdownContent(body, fileMarkdown.render(text), t, () => !transcript?.selected);
   for (const block of body.querySelectorAll('pre, table')) block.classList.add('scrollable');
   if (preview) body.prepend(preview);
-  else if (images.length) {
-    const gallery = make('div', 'message-images');
-    gallery.append(...images.map((image) => imagePreview(image, t, () => !transcript?.selected)));
-    body.prepend(gallery);
-  }
+  else if (images.length) body.prepend(messageImages(images));
   if (quote) body.prepend(quoteBlock(quote));
   for (const link of body.querySelectorAll('a')) linkActions.prepare(link);
   addDiagramButtons(body, t, (source, trigger) => {
@@ -3372,7 +3374,8 @@ function reconcileDeliveries(key, messages) {
   const { changed, draftCleared } = chatState.reconcile(key, messages, (message, entry) => {
     if (!entry.images?.length) return;
     const outgoing = byId('outgoing-messages');
-    const preview = outgoing.querySelector('[data-delivery="' + CSS.escape(entry.id) + '"] .message-images');
+    const preview = outgoing.querySelector('[data-delivery="' + CSS.escape(entry.id) + '"] .message-images')
+      || (message.imageFallback && messageImages(entry.images));
     if (!preview) return;
     const durable = transcript?.key === key && transcript.elements.get(message.id);
     if (durable) durable.querySelector('.message-images')?.replaceWith(preview);

@@ -50,6 +50,8 @@ function validTaskId(value) {
   return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
+function promptImageKey(entry) { return entry.id + '/' + entry.pane.key; }
+
 function validConfirmationAnswer(message) {
   return typeof message === 'string' && Boolean(message.trim())
     && Buffer.byteLength(message.trim()) <= 6000 && !message.includes('\0');
@@ -797,7 +799,9 @@ export class LocalNode {
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
     if (!entry.thread) return { messages: [], before: null };
     try {
-      return await this.history.page(entry.thread, before, this.agentRollouts.get(entry));
+      const source = this.agentRollouts.get(entry);
+      if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
+      return await this.history.page(entry.thread, before, source);
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
@@ -1099,6 +1103,7 @@ export class LocalNode {
     };
     const normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
     const needsBracketedPaste = images.length || /[\t\n]/.test(normalized);
+    const retainImages = images.length > 0 && adapter.history === 'trae';
     const input = Buffer.from(normalized);
     let after;
     let submittedAt;
@@ -1137,15 +1142,26 @@ export class LocalNode {
           'agent_composer_unavailable');
       }
     }
-    await this.paste(entry.pane, input, {
-      bracketed: true, submit: true,
-      check: async () => {
-        const current = await check(images.length);
-        const filename = this.agentRollouts.get(current)?.filename;
-        if (filename) after = await this.history.endOffset(current.thread, filename).catch(() => undefined);
-        submittedAt = Date.now();
-      },
-    });
+    let forgetImages;
+    try {
+      await this.paste(entry.pane, input, {
+        bracketed: true, submit: true,
+        check: async () => {
+          const current = await check(images.length);
+          const source = this.agentRollouts.get(current);
+          if (source?.filename) after = await this.history.endOffset(current.thread, source.filename).catch(() => undefined);
+          submittedAt = Date.now();
+          if (retainImages && source?.format === 'trae') {
+            forgetImages = await this.history.rememberImagePrompt(current.thread, source.filename, after, normalized, images, submittedAt);
+          } else if (retainImages && !source) {
+            forgetImages = await this.history.rememberFirstImagePrompt(promptImageKey(current), normalized, images, submittedAt);
+          }
+        },
+      });
+    } catch (error) {
+      await forgetImages?.();
+      throw error;
+    }
     this.recentSnapshot = null;
     return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
   }
@@ -1973,6 +1989,7 @@ export class LocalNode {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
     const source = this.agentRollouts.get(entry);
+    if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
     return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format);
   }
 

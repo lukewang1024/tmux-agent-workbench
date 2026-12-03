@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
-import { open, readFile, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { link, mkdir, open, readFile, readdir, readlink, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
 import { execResult, HistoryTools } from './history-tools.mjs';
-import { Failure } from './state.mjs';
+import { Failure, hash, secret, workbenchState } from './state.mjs';
 
 const maxRead = 4 * 1024 * 1024;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -53,13 +53,15 @@ async function rolloutRecord(file, offset, size) {
   return block[0] === 10 && end > 0 ? decode(block.subarray(1, end)) : null;
 }
 
-async function rolloutMetadata(file) {
+async function rolloutHeader(file) {
   const head = Buffer.alloc(64 * 1024);
   const { bytesRead } = await file.read(head, 0, head.length, 0);
   const newline = head.subarray(0, bytesRead).indexOf(10);
   const meta = newline < 0 ? null : decode(head.subarray(0, newline));
-  return meta?.type === 'session_meta' ? meta.payload : null;
+  return meta?.type === 'session_meta' ? { metadata: meta.payload, offset: newline + 1 } : null;
 }
+
+async function rolloutMetadata(file) { return (await rolloutHeader(file))?.metadata; }
 
 async function rolloutId(file) { return (await rolloutMetadata(file))?.id; }
 
@@ -187,11 +189,14 @@ function claudeRecord(row, id) {
     }
     return [];
   });
-  return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content } };
+  const pasted = Array.isArray(row.imagePasteIds) ? row.imagePasteIds : [];
+  const imagePlaceholderIds = pasted.every((index) => Number.isSafeInteger(index) && index > 0)
+    && pasted.length === content.filter(({ type }) => type === 'input_image').length ? pasted : [];
+  return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content, imagePlaceholderIds } };
 }
 
-export function activeTraeRollouts(agents) {
-  return liveRollouts(agents, async (pid) => {
+export async function activeTraeRollouts(agents) {
+  const rollouts = await liveRollouts(agents, async (pid) => {
     const get = await processEnvironment(pid);
     const cli = get('TRAECLI_HOME');
     const base = get('TRAE_HOME');
@@ -201,6 +206,8 @@ export function activeTraeRollouts(agents) {
     // Launchers may set TRAECLI_HOME to either the CLI directory or the profile root.
     return Promise.all(['sessions', 'cli/sessions'].map((name) => realpath(join(root, name)).catch(() => null)));
   }, true);
+  for (const rollout of rollouts.values()) rollout.format = 'trae';
+  return rollouts;
 }
 
 export function stripGoalContext(text) {
@@ -342,17 +349,22 @@ export function workbenchHistoryMessages(messages) {
   });
 }
 
-function imageItems(content) {
-  if (content?.role !== 'user' || !Array.isArray(content.content)) return [];
-  return content.content.filter((part) => part?.type === 'input_image' && typeof part.image_url === 'string'
-    && part.image_url.length <= Math.ceil(maxHistoryImage / 3) * 4 + 64 && imageData.test(part.image_url));
+function inlineImage(url) {
+  return url.length <= Math.ceil(maxHistoryImage / 3) * 4 + 64 && imageData.test(url);
 }
 
-function visibleMessage(row) {
+function imageItems(content, format) {
+  if (content?.role !== 'user' || !Array.isArray(content.content)) return [];
+  return content.content.filter((part) => part?.type === 'input_image' && typeof part.image_url === 'string'
+    && (inlineImage(part.image_url) || format === 'trae' && part.image_url.length > 0 && part.image_url.length <= 4096
+      && !/^data:/i.test(part.image_url)));
+}
+
+function visibleMessage(row, format) {
   const content = row?.payload;
   if (row?.type !== 'response_item' || content?.type !== 'message'
       || !['user', 'assistant'].includes(content.role)) return null;
-  const images = imageItems(content).length;
+  const images = imageItems(content, format).length;
   const text = (Array.isArray(content.content) ? content.content : [])
     .filter((part) => ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
@@ -360,7 +372,44 @@ function visibleMessage(row) {
     .filter((part) => !images || !/^(?:<image(?: name=.+)?>|<\/image>)$/.test(part))
     .join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
   return text.trim() || images ? { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
-    phase: content.phase, ...(images && { images }) } : null;
+    phase: content.phase, ...(images && { images }), ...(images && format === 'claude' && { imagePlaceholderIds: content.imagePlaceholderIds }) } : null;
+}
+
+function archivedCaption(text, count) {
+  for (let index = 1; index <= count; index++) {
+    const label = `[Image #${index}]`;
+    if (!text.startsWith(label)) return null;
+    text = text.slice(label.length).replace(/^ /, '');
+  }
+  return text.trim();
+}
+
+function promptImageReceipt(text, images, time) {
+  return { time, caption: hash(text.trim()), images: images.map(({ bytes }) => bytes.toString('base64')) };
+}
+
+async function saveImageReceipt(path, receipt) {
+  const temporary = path + '.' + secret();
+  try {
+    await writeFile(temporary, JSON.stringify(receipt), { mode: 0o600, flag: 'wx' });
+    await link(temporary, path);
+  } finally { await unlink(temporary).catch(() => {}); }
+  return () => unlink(path).catch(() => {});
+}
+
+async function isFirstPrompt(file, start, offset) {
+  const length = offset - start + 1;
+  if (length < 1 || length > maxRead) return false;
+  const bytes = Buffer.alloc(length);
+  const { bytesRead } = await file.read(bytes, 0, length, start - 1);
+  if (bytesRead !== length || bytes[0] !== 10 || bytes.at(-1) !== 10) return false;
+  // Trae also writes generated context as role:user. Its user_message event
+  // distinguishes a submitted prompt from that context.
+  return !bytes.toString('utf8').split('\n').some((line) => {
+    const row = decode(line);
+    return row?.type === 'event_msg' && row.payload?.type === 'user_message'
+      || row?.type === 'response_item' && imageItems(row.payload, 'trae').length > 0;
+  });
 }
 
 function turnEvent(row, offset, withCompletedReply) {
@@ -398,8 +447,69 @@ export class History {
   #settings = new Map();
   #claudeFiles = new Map();
 
-  constructor(codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+  constructor(codexHome = process.env.CODEX_HOME || join(homedir(), '.codex'), attachmentRoot = join(workbenchState, 'history-images')) {
     this.root = codexHome;
+    this.attachmentRoot = attachmentRoot;
+  }
+
+  async rememberImagePrompt(id, filename, offset, text, images, time) {
+    return this.#writePromptImages(id, filename, offset, promptImageReceipt(text, images, time));
+  }
+
+  async #writePromptImages(id, filename, offset, receipt) {
+    if (!hasThread(id) || !Number.isSafeInteger(offset) || offset < 1) return;
+    const { ino, dev } = await stat(filename);
+    const directory = join(this.attachmentRoot, id);
+    const target = join(directory, offset + '.json');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const stored = { ...receipt, ino, dev };
+    return saveImageReceipt(target, stored);
+  }
+
+  async rememberFirstImagePrompt(key, text, images, time) {
+    const directory = join(this.attachmentRoot, 'first');
+    const path = join(directory, hash(key) + '.json');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const old = await stat(path).catch(() => null);
+    if (old && time - old.mtimeMs > 120_000) await unlink(path).catch(() => {});
+    return saveImageReceipt(path, promptImageReceipt(text, images, time));
+  }
+
+  async bindFirstImagePrompt(key, id, filename) {
+    const path = join(this.attachmentRoot, 'first', hash(key) + '.json');
+    const receipt = decode(await readFile(path).catch(() => Buffer.alloc(0)));
+    if (!receipt) return;
+    const file = await open(filename, 'r');
+    try {
+      const header = await rolloutHeader(file);
+      if (header?.metadata?.id !== id) return;
+      try {
+        await this.#writePromptImages(id, filename, header.offset, receipt);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      await unlink(path).catch(() => {});
+    } finally { await file.close(); }
+  }
+
+  async #promptImages(file, id, message, count, offsets, identity) {
+    const start = offsets.find((before) => before <= message.id);
+    if (!start) return null;
+    const caption = archivedCaption(message.text, count);
+    const time = Date.parse(message.time);
+    if (caption === null || !Number.isFinite(time)) return null;
+    const stored = decode(await readFile(join(this.attachmentRoot, id, start + '.json')).catch(() => Buffer.alloc(0)));
+    if (!Array.isArray(stored?.images) || stored.images.length !== count || stored.ino !== identity.ino || stored.dev !== identity.dev
+        || stored.caption !== hash(caption) || !Number.isFinite(stored.time) || time < stored.time - 1000 || time - stored.time > 120_000
+        || !await isFirstPrompt(file, start, message.id)) return null;
+    return stored.images;
+  }
+
+  async #promptImageOffsets(id) {
+    if (!hasThread(id)) return [];
+    const entries = await readdir(join(this.attachmentRoot, id)).catch(() => []);
+    return entries.filter((name) => /^[1-9]\d*\.json$/.test(name)).map((name) => Number(name.slice(0, -5)))
+      .filter(Number.isSafeInteger).sort((a, b) => b - a);
   }
 
   remember(id, filename) {
@@ -510,6 +620,7 @@ export class History {
     }
   }
 
+
   async latestSettings(id) {
     return (await this.#latestContext(id))?.settings ?? null;
   }
@@ -581,7 +692,8 @@ export class History {
         throw new Failure(409, filename ? 'Agent history does not match the running thread.' : 'Codex history does not match the running thread.');
       }
 
-      const size = (await file.stat()).size;
+      const identity = await file.stat();
+      const { size } = identity;
       const end = Number.isSafeInteger(before) && before > 0 ? Math.min(before, size) : size;
       const start = Math.max(0, end - maxRead);
       const block = Buffer.alloc(end - start);
@@ -593,6 +705,7 @@ export class History {
       const records = [];
       const stopped = [];
       const turnTimings = [];
+      const detached = [];
       let turn;
       const tools = new HistoryTools(end === size && !before);
       while (last >= first) {
@@ -601,7 +714,7 @@ export class History {
         if (lineStart < first) break;
         const entry = decode(bytes.subarray(lineStart, last));
         const row = format === 'claude' ? claudeRecord(entry, id) : entry;
-        const message = visibleMessage(row);
+        const message = visibleMessage(row, format);
         const offset = start + lineStart;
         const pastPage = records.length === 35;
         if (pastPage && message?.role === 'assistant') break;
@@ -614,10 +727,19 @@ export class History {
           if (event.state === 'stopped') stopped.push(offset);
           if (timing) turnTimings.push(timing);
         }
-        if (message) records.push(Object.assign(message, { id: offset }));
+        if (message) {
+          records.push(Object.assign(message, { id: offset }));
+          if (format === 'trae' && message.images && imageItems(row.payload, format).some((part) => !inlineImage(part.image_url))) detached.push(message);
+        }
         last = previous;
       }
       if (records.length < 35) tools.finish();
+      if (detached.length) {
+        const offsets = await this.#promptImageOffsets(id);
+        for (const message of detached) {
+          if (!await this.#promptImages(file, id, message, message.images, offsets, identity)) message.imageFallback = true;
+        }
+      }
       // Advance even if a block contained only tool data or part of a large record.
       const blockBoundary = first && start + first < end ? start + first : start;
       const next = records.length === 35 ? records.at(-1).id : blockBoundary;
@@ -638,12 +760,16 @@ export class History {
     try {
       const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
       if (!matches) throw unavailable();
-      const entry = await rolloutRecord(file, message, (await file.stat()).size);
+      const identity = await file.stat();
+      const entry = await rolloutRecord(file, message, identity.size);
       const row = format === 'claude' ? claudeRecord(entry, id) : entry;
       if (row?.type !== 'response_item' || row.payload?.type !== 'message') throw unavailable();
-      const data = imageItems(row.payload)[index]?.image_url;
+      const images = imageItems(row.payload, format);
+      const data = images[index]?.image_url;
       if (!data) throw unavailable();
-      const content = data.replace(imageData, '');
+      const content = inlineImage(data) ? data.replace(imageData, '') : (await this.#promptImages(file, id,
+        { ...visibleMessage(row, format), id: message }, images.length, await this.#promptImageOffsets(id), identity))?.[index];
+      if (typeof content !== 'string') throw unavailable();
       const bytes = Buffer.from(content, 'base64');
       const mime = imageType(bytes);
       if (!mime || bytes.length > maxHistoryImage || bytes.toString('base64') !== content) throw unavailable();
