@@ -8,6 +8,12 @@ const screen = (rows, cursor, x) => ({ text: rows.join('\n'), cursor, x, bracket
 const claude = (input = '❯', x = 2) => screen([line, input, line, '  [Sonnet] | claude'], 1, x);
 const pi = screen([line, '\x1b[7m\x1b[39m \x1b[0m', line, '/work', '0.0%/272k   (openai) gpt-5.5 • medium'], 1, 0);
 const trae = screen([line, '❯', '', line, '  GPT · Context 100% left · /work'], 2, 2);
+const traeShaded = (input = '\x1b[2mImprove documentation in @filename', x = 2) => screen([
+  '▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄',
+  '\x1b[1m\x1b[38;2;166;227;161m\x1b[48;2;65;69;76m❯\x1b[0m\x1b[48;2;65;69;76m ' + input + '\x1b[0m',
+  '▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀',
+  '  GPT-5.6-Sol · Context 100% left · /work',
+], 1, x);
 const agy = screen([line, '>', line, '? for shortcuts     Gemini 4 Hydrogen · high'], 1, 2);
 const open = screen(['    ┃', '    ┃  Ask anything… "Fix broken tests"', '    ┃', '    ┃  Build · GPT', '    ╹▀▀▀▀'], 1, 7);
 
@@ -19,6 +25,11 @@ test('terminal adapters use the active cursor and reject drafts and startup over
     ['claude', screen([line, '❯ No, exit', '  Yes, I trust this folder', ' Enter to confirm'], 1, 1), null],
     ['trae', trae, 'empty'],
     ['trae', screen([line, '❯ \x1b[2mImplement {feature}\x1b[0m', line, '  GPT · Context 100% left · /work'], 1, 2), 'placeholder'],
+    ['trae', traeShaded(), 'placeholder'],
+    ['trae', traeShaded(''), 'empty'],
+    ['trae', traeShaded('Improve documentation in @filename'), 'draft'],
+    ['trae', traeShaded('\x1b[2mImprove documentation in @filename', 4), 'draft'],
+    ['trae', { ...traeShaded(), text: traeShaded().text.replace('Context 100% left', 'Select an option') }, null],
     ['trae', screen(['TRAE CLI', 'Press enter to continue'], 1, 22), null],
     ['pi', pi, 'empty'],
     ['antigravity', agy, 'empty'],

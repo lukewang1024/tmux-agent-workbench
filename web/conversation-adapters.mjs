@@ -3,9 +3,9 @@
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const border = /^\s*─{8,}\s*$/u;
 
-function frame({ rows, cursor }) {
-  const before = rows.findLastIndex((line, index) => index < cursor && border.test(line));
-  const after = rows.findIndex((line, index) => index > cursor && border.test(line));
+function frame({ rows, cursor }, top = border, bottom = top) {
+  const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
+  const after = rows.findIndex((line, index) => index > cursor && bottom.test(line));
   if (before < 0 || after < 0 || cursor - before > 6 || after - cursor > 6) return null;
   return { before, after, lines: rows.slice(before + 1, after), footer: rows.slice(after + 1).join('\n') };
 }
@@ -21,12 +21,13 @@ function claude(screen) {
 }
 
 function trae(screen) {
-  const box = frame(screen);
+  const box = frame(screen, /^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u) || frame(screen);
   if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])
       || !/^\s*[^\n]+ · Context \d+% left(?: ·|$)/m.test(box.footer)) return null;
   if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
   if (!box.lines[0].slice(1).trim()) return 'empty';
-  return /❯ \x1b\[2m/u.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
+  const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[2m/u;
+  return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
 }
 
 function antigravity(screen) {
