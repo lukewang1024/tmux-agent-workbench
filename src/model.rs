@@ -62,13 +62,17 @@ pub enum AgentKind {
     Pi,
     Antigravity,
     Gemini,
+    Dsh,
 }
 
 impl AgentKind {
     // Process discovery alone cannot establish whether a provider is ready for
     // Workbench's managed commands.
     pub(crate) fn observation_only(self) -> bool {
-        matches!(self, Self::Pi | Self::Antigravity | Self::Gemini)
+        matches!(
+            self,
+            Self::Pi | Self::Antigravity | Self::Gemini | Self::Dsh
+        )
     }
 
     pub(crate) fn display_name(self) -> &'static str {
@@ -80,6 +84,7 @@ impl AgentKind {
             Self::Pi => "Pi",
             Self::Antigravity => "Antigravity",
             Self::Gemini => "Gemini CLI",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 }

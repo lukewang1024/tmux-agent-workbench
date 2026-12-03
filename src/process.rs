@@ -75,7 +75,9 @@ fn interactive_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
                     matches!(arg.as_ref(), "-p" | "--print") || arg.starts_with("--print=")
                 }
                 AgentKind::Opencode => matches!(arg.as_ref(), "run" | "serve" | "web"),
-                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini => false,
+                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini | AgentKind::Dsh => {
+                    false
+                }
             }
         })
 }
@@ -530,6 +532,9 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
         }
         let runtime = exe_name.to_string_lossy().to_ascii_lowercase();
         let runtime = runtime.strip_suffix(".exe").unwrap_or(&runtime);
+        if runtime == "node" && crate::dsh::is_web_process(args) {
+            return Some(AgentKind::Dsh);
+        }
         if !matches!(runtime, "node" | "bun" | "deno") {
             return None;
         }
@@ -585,7 +590,12 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
         .strip_suffix(".exe")
         .or_else(|| value.strip_suffix(".js"))
         .unwrap_or(&value);
-    aliases.get(stem).copied()
+    // DSH recognition requires its package entry and Web profile, regardless
+    // of any manifest alias configured for the unrelated dsh executable.
+    aliases
+        .get(stem)
+        .copied()
+        .filter(|kind| *kind != AgentKind::Dsh)
 }
 
 #[cfg(test)]

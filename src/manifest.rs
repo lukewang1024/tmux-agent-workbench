@@ -26,7 +26,7 @@ pub enum ManifestError {
         source: std::io::Error,
     },
     #[error(
-        "unknown manifest filename {0}; expected codex.toml, claude.toml, trae.toml, opencode.toml, pi.toml, antigravity.toml, or gemini.toml"
+        "unknown manifest filename {0}; expected codex.toml, claude.toml, trae.toml, opencode.toml, pi.toml, antigravity.toml, gemini.toml, or dsh.toml"
     )]
     UnknownAgent(String),
 }
@@ -263,6 +263,10 @@ impl ManifestSet {
             (
                 AgentKind::Gemini,
                 Manifest::parse(include_str!("../manifests/gemini.toml"))?,
+            ),
+            (
+                AgentKind::Dsh,
+                Manifest::parse(include_str!("../manifests/dsh.toml"))?,
             ),
         ]);
         if !overrides_dir.exists() {
@@ -599,6 +603,7 @@ fn kind_for_stem(stem: &str) -> Option<AgentKind> {
         "pi" => Some(AgentKind::Pi),
         "antigravity" => Some(AgentKind::Antigravity),
         "gemini" => Some(AgentKind::Gemini),
+        "dsh" => Some(AgentKind::Dsh),
         _ => None,
     }
 }

@@ -4834,6 +4834,7 @@ pub(crate) fn agent_kind_name(kind: crate::model::AgentKind) -> &'static str {
         crate::model::AgentKind::Pi => "pi",
         crate::model::AgentKind::Antigravity => "antigravity",
         crate::model::AgentKind::Gemini => "gemini",
+        crate::model::AgentKind::Dsh => "dsh",
     }
 }
 
