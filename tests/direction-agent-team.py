@@ -332,7 +332,10 @@ def main():
                                 return direction
                         return None
 
-                    return wait(new_direction, 'ordinary status + did not create a direction')
+                    created = wait(new_direction, 'ordinary status + did not create a direction')
+                    wait(lambda: created in tmux('list-clients', '-F', '#{@workbench_direction}').splitlines(),
+                         'native create callback did not switch the attached fixture client')
+                    return created
 
                 launch_config(b'u')
                 prompt('执行者名称')
@@ -345,7 +348,10 @@ def main():
                     return next((row.split('\t', 1)[0] for row in rows.splitlines()
                                  if row.split('\t', 1)[1] == name), None)
 
-                return wait(new_pane, 'menu did not create the named window')
+                created = wait(new_pane, 'menu did not create the named window')
+                wait(lambda: created in tmux('list-clients', '-F', '#{pane_id}').splitlines(),
+                     'native executor callback did not switch the attached fixture client')
+                return created
 
         def assert_shell_exits(owner):
             window = tmux('display-message', '-pt', owner, '#{window_id}')
