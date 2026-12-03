@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
-import { loadLaunchCatalog, modelCatalogCache } from '../launch-adapters.mjs';
+import { loadLaunchCatalog, modelCatalogCache, readTraeConversationModels } from '../launch-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const providers = [
@@ -35,10 +35,17 @@ test('launch adapters publish model-specific options without leaking backend met
       { value: 'fable[1m]', displayName: 'Fable', supportedEffortLevels: ['low', 'max', 'ultra'] },
       { value: 'sonnet', displayName: 'Sonnet', supportedEffortLevels: ['low', 'high'] }],
   } } });
+  const traeResponse = JSON.stringify({ id: 2, result: { data: [
+    { model: 'trae-model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      businessMetadata: { load: { load_percent: 156, queue_size: 44 }, backend: 'private' } },
+    { model: 'trae-zero', businessMetadata: { load: { load_percent: 0 } } },
+    { model: 'trae-unavailable', businessMetadata: { load: null } },
+    { model: 'trae-invalid', businessMetadata: { load: { load_percent: -42 } } },
+  ] } });
   await Promise.all([
     executable('claude', "IFS= read -r request\nprintf '%s\\n' '" + response + "'\n"),
     executable('claude-trae', "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"DeepSeek-V4.1-Flash\"}]'\n"),
-    executable('traex', "IFS= read -r request\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\nIFS= read -r request\nIFS= read -r request\nprintf '%s\\n' '{\"id\":2,\"result\":{\"data\":[{\"model\":\"trae-model\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"high\"}]}]}}'\n"),
+    executable('traex', "IFS= read -r request\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\nIFS= read -r request\nIFS= read -r request\nprintf '%s\\n' '" + traeResponse + "'\n"),
     executable('opencode', 'test "$*" = models || exit 1\n'
       + "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
     executable('agy', "printf '%s\\n' 'Model ID   Name' 'gemini4-low\tGemini 4 (Low)' 'Not eligible'\n"),
@@ -70,6 +77,12 @@ test('launch adapters publish model-specific options without leaking backend met
   assert.deepEqual(model('pi', 'provider-a/model-a').efforts, []);
   assert.deepEqual(model('claude-trae', 'DeepSeek-V4.1-Flash').efforts, []);
   assert.deepEqual(model('traex', 'trae-model').efforts, ['high']);
+  const loads = [{ id: 'trae-model', loadPercent: 156 }, { id: 'trae-zero', loadPercent: 0 },
+    { id: 'trae-unavailable', loadPercent: undefined }, { id: 'trae-invalid', loadPercent: undefined }];
+  const projectLoads = (models) => models.map(({ id, loadPercent }) => ({ id, loadPercent }));
+  assert.deepEqual(projectLoads(standalone.providers.find(({ id }) => id === 'traex').models), loads);
+  assert.deepEqual(projectLoads(await readTraeConversationModels({ ...process.env, PATH: directory })), loads);
+  assert.equal(JSON.stringify(standalone).includes('queue_size'), false);
 });
 
 test('the connector rejects an explicit effort without the matching model before launching', async () => {
@@ -95,6 +108,9 @@ test('model catalogs share an in-flight probe and allow a fresh attempt after fa
   const recovered = catalog('provider', retry);
   assert.deepEqual(await recovered, [{ id: 'available' }]);
   assert.equal(catalog('provider', () => []), recovered);
+  const refreshed = catalog('provider', () => [{ id: 'fresh' }], 0);
+  assert.equal(catalog('provider', retry, 0), refreshed);
+  assert.deepEqual(await refreshed, [{ id: 'fresh' }]);
 });
 
 test('Trae retries app-server model discovery and recovers after repeated empty responses', async (t) => {

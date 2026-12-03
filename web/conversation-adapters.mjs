@@ -205,7 +205,7 @@ const traePermissions = Object.freeze({
 });
 
 const traeControls = Object.freeze({
-  models: (node, entry) => node.traeConversationModels(entry),
+  models: (node, entry, options) => node.traeConversationModels(entry, options),
   read: traeStatus,
   async changeModel(menu, { id, label, effortLabelKey }, effort) {
     const picker = await menu.open('/model', traeModelMenu);

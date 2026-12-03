@@ -1778,7 +1778,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
   const anchor = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5', windowName: 'Shell', index: 0 };
   const created = { ...anchor, key: '1.2.8.17', pane: '%8', window: '@9', windowName: 'Claude Code' };
   const models = [
-    { id: 'sonnet', label: 'Sonnet', efforts: ['low', 'medium', 'high'] },
+    { id: 'sonnet', label: 'Sonnet', efforts: ['low', 'medium', 'high'], loadPercent: 156 },
     { id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] },
   ];
   let launched;
@@ -1822,7 +1822,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
     await select(editor, 'Model · CLI default', 'Opus');
     await select(editor, 'Reasoning effort · CLI default', 'max');
-    await select(editor, 'Model · Opus', 'Sonnet');
+    await select(editor, 'Model · Opus', 'Sonnet Load 156%');
     await editor.getByRole('button', { name: 'Reasoning effort · CLI default' }).click();
     assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'low', 'medium', 'high']);
     await page.locator('#picker-options').getByRole('button', { name: 'high', exact: true }).click();
@@ -2062,7 +2062,8 @@ test('conversation settings follow provider capabilities and use the same contro
     conversation: 'terminal', chatFeatures: { model: true, permission: true, speed: true },
     pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
   const models = [{ id: 'example', label: 'Example', efforts: ['standard', 'max'],
-    defaultEffort: 'standard', effortLabelKey: 'modelMode' }];
+    defaultEffort: 'standard', effortLabelKey: 'modelMode', loadPercent: 156 },
+  { id: 'another', label: 'Another', efforts: [], loadPercent: 0 }, { id: 'fallback', label: 'Fallback', efforts: [] }];
   const profiles = [{ id: 'default', mode: 'default', labelKey: 'permission_providerDefault' },
     { id: 'plan', mode: 'plan', labelKey: 'permission_plan' }];
   const status = { inputReady: true, model: 'example', label: 'Example', effort: 'standard',
@@ -2102,6 +2103,11 @@ test('conversation settings follow provider capabilities and use the same contro
     await form.getByRole('button', { name: 'Retry', exact: true }).click();
     await form.getByText('Model probe timed out.').waitFor();
     await form.getByRole('button', { name: 'Retry', exact: true }).click();
+    await form.getByRole('button', { name: 'Model · example', exact: true }).click();
+    const picker = page.locator('#picker-options');
+    await picker.getByRole('button', { name: 'another Load 0%', exact: true }).waitFor();
+    await picker.getByRole('button', { name: 'fallback', exact: true }).waitFor();
+    await picker.getByRole('button', { name: 'example Load 156%', exact: true }).click();
     await form.getByRole('button', { name: 'Context mode · standard' }).click();
     await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
     await form.getByRole('button', { name: 'Apply', exact: true }).click();

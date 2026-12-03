@@ -1,4 +1,5 @@
 import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
 const codexControls = ['permission', 'speed'];
@@ -167,7 +168,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     };
     const setProviderFields = (settings) => {
       const provider = currentProvider();
-      const modelOptions = [cliDefault, ...provider.models.map(({ id, label }) => option(id, label))];
+      const modelOptions = [cliDefault, ...provider.models.map((item) => modelPickerOption(item, t))];
       if (provider.customModel !== false) modelOptions.push(option(customModel, t('customLaunchModel')));
       const initial = settings?.model || '';
       modelText.value = initial && !provider.models.some(({ id }) => id === initial) ? initial : '';

@@ -325,6 +325,7 @@
     "modelStatusUnavailable": "Model unavailable",
     "model": "Model",
     "modelMode": "Context mode",
+    "modelLoad": "Load {percent}%",
     "modelOptionsUnavailable": "Model options are unavailable in this conversation.",
     "permission_providerFullAccessScope": "Full access lets this agent act outside the workspace and use the network without requesting approval.",
     "permission_providerDefault": "Provider default",

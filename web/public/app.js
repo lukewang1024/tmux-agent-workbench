@@ -26,7 +26,7 @@ import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBE
 import { canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
   taskAssigneeNode, taskHref, taskInMachine } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
-import { mountPicker } from './picker.js?v=WORKBENCH_CACHE_VERSION';
+import { modelPickerOption, mountPicker } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
@@ -2198,7 +2198,7 @@ async function showChatSettings() {
       setPicker(effortPicker, label, options, effortValue);
       effortLabel.hidden = !options.length;
     };
-    const modelOptions = models.map(({ id, label }) => ({ value: id, label: (label || id).toLowerCase() }));
+    const modelOptions = models.map((model) => modelPickerOption(model, t, { lowercase: true }));
     setPicker(modelPicker, t('model'), modelOptions, queued?.model || model, updateEfforts);
     updateEfforts(modelPicker.value, queued?.effort ?? effort);
     form.append(modelLabel, effortLabel, availability, error, submit);

@@ -1,6 +1,12 @@
 import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+export function modelPickerOption({ id, label, loadPercent }, t, { lowercase = false } = {}) {
+  const name = label || id;
+  return { value: id, label: lowercase ? name.toLowerCase() : name,
+    detail: Number.isSafeInteger(loadPercent) && loadPercent >= 0 ? t('modelLoad', { percent: loadPercent }) : '' };
+}
+
 export function mountPicker(dialog, { root, choice }) {
   const sheet = mountSheet(dialog);
   const title = dialog.querySelector('#picker-title');
@@ -27,7 +33,7 @@ export function mountPicker(dialog, { root, choice }) {
       for (const option of options) {
         if (option.group && option.group !== group) list.append(make('h3', 'subheading', option.group));
         group = option.group;
-        const row = choice(option.label, '', () => {
+        const row = choice(option.label, option.detail || '', () => {
           sheet.close();
           if (option.value === trigger.value) return;
           setPicker(trigger, label, options, option.value, update, { selectFirst, placeholder });

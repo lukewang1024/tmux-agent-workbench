@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const modelId = /^(?!-)[a-z0-9._/+:@-]{1,128}$/i;
+export const modelLoadMaxAge = 15_000;
 const plain = (text) => text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '');
 const command = async (tool, args, env) => (await run(tool, args, {
   cwd: homedir(), env, encoding: 'utf8', timeout: 3500, maxBuffer: 256 * 1024,
@@ -79,13 +80,17 @@ function queryTraeModels(env, executable) {
       }
       if (message?.id !== 2) return;
       const models = message.result?.data;
-      return (Array.isArray(models) ? models : []).filter((item) => item && !item.hidden).map((item) => ({
-        id: item.model || item.id, label: item.displayName, defaultEffort: item.defaultReasoningEffort,
-        maxMode: Number.isSafeInteger(item.maxContextWindow) && item.maxContextWindow > item.contextWindow
-          && item.defaultReasoningEffort !== 'none',
-        efforts: Array.isArray(item.supportedReasoningEfforts)
-          ? item.supportedReasoningEfforts.map((effort) => effort?.reasoningEffort || effort) : [],
-      }));
+      return (Array.isArray(models) ? models : []).filter((item) => item && !item.hidden).map((item) => {
+        const loadPercent = item.businessMetadata?.load?.load_percent;
+        return {
+          id: item.model || item.id, label: item.displayName, defaultEffort: item.defaultReasoningEffort,
+          maxMode: Number.isSafeInteger(item.maxContextWindow) && item.maxContextWindow > item.contextWindow
+            && item.defaultReasoningEffort !== 'none',
+          efforts: Array.isArray(item.supportedReasoningEfforts)
+            ? item.supportedReasoningEfforts.map((effort) => effort?.reasoningEffort || effort) : [],
+          ...(Number.isSafeInteger(loadPercent) && loadPercent >= 0 && { loadPercent }),
+        };
+      });
     });
 }
 
@@ -96,7 +101,7 @@ async function traeModels(env, executable = 'traex') {
 
 export async function readTraeConversationModels(env, executable) {
   const models = new Map();
-  for (const { id, label, efforts, defaultEffort, maxMode } of await traeModels(env, executable)) {
+  for (const { id, label, efforts, defaultEffort, maxMode, loadPercent } of await traeModels(env, executable)) {
     if (typeof id !== 'string' || !modelId.test(id)) continue;
     // The interactive picker uses Standard/Max for context variants. Its
     // reasoning menu is separate on versions that advertise reasoning levels.
@@ -104,7 +109,7 @@ export async function readTraeConversationModels(env, executable) {
     models.set(id, { id, label: typeof label === 'string' ? label.slice(0, 100) : id,
       efforts: levels.length ? levels : ['standard', ...(maxMode ? ['max'] : [])],
       defaultEffort: levels.includes(defaultEffort) ? defaultEffort : levels[0] || 'standard',
-      effortLabelKey: levels.length ? 'thinkingLevel' : 'modelMode' });
+      effortLabelKey: levels.length ? 'thinkingLevel' : 'modelMode', ...(loadPercent !== undefined && { loadPercent }) });
   }
   return [...models.values()];
 }
@@ -168,7 +173,7 @@ const adapters = {
   antigravity: { load: antigravityModels },
   gemini: { load: geminiModels },
   pi: { load: piModels },
-  traex: { load: (env) => traeModels(env) },
+  traex: { load: (env) => traeModels(env), modelMaxAge: modelLoadMaxAge },
 };
 
 function projectModels(provider, models) {
@@ -180,7 +185,9 @@ function projectModels(provider, models) {
     const label = typeof model.label === 'string' ? model.label.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 100) : '';
     const efforts = (Array.isArray(model.efforts) ? model.efforts : [])
       .filter((effort) => provider.efforts?.includes(effort));
-    result.set(id, { id, label: label || id, efforts: [...new Set(efforts)] });
+    const { loadPercent } = model;
+    result.set(id, { id, label: label || id, efforts: [...new Set(efforts)],
+      ...(Number.isSafeInteger(loadPercent) && loadPercent >= 0 && { loadPercent }) });
     if (result.size >= 500) break;
   }
   return [...result.values()];
@@ -188,15 +195,15 @@ function projectModels(provider, models) {
 
 export function modelCatalogCache() {
   const catalogs = new Map();
-  return (key, load) => {
+  return (key, load, maxAge = 60_000) => {
     const cached = catalogs.get(key);
-    if (cached?.until > Date.now()) return cached.task;
+    if (cached && Date.now() - cached.loadedAt < maxAge) return cached.task;
     const task = Promise.resolve().then(load).then((models) => Array.isArray(models) ? models : [], () => []);
-    const entry = { task, until: Infinity };
+    const entry = { task, loadedAt: Infinity };
     if (catalogs.size >= 30 && !cached) catalogs.delete(catalogs.keys().next().value);
     catalogs.set(key, entry);
     task.then((models) => {
-      if (models.length) entry.until = Date.now() + 60_000;
+      if (models.length) entry.loadedAt = Date.now();
       else if (catalogs.get(key) === entry) catalogs.delete(key);
     });
     return task;
@@ -214,7 +221,7 @@ export function loadLaunchCatalog(env, readCodex) {
       if (!adapter.load || (target !== 'agent' && !managed)) return {
         ...capabilities, models: [],
       };
-      const models = await catalog(provider.id, () => adapter.load(env, readCodex));
+      const models = await catalog(provider.id, () => adapter.load(env, readCodex), adapter.modelMaxAge);
       return { ...capabilities, models: projectModels(provider, models) };
     }));
     return { ...options, providers, models: providers.find(({ id }) => id === 'codex')?.models || [] };

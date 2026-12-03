@@ -322,6 +322,7 @@
     "modelStatusUnavailable": "模型状态暂不可用",
     "model": "模型",
     "modelMode": "上下文模式",
+    "modelLoad": "负载 {percent}%",
     "modelOptionsUnavailable": "此会话暂时无法读取模型选项。",
     "permission_providerFullAccessScope": "完全访问允许此代理在工作区之外执行操作，并在无需审批的情况下使用网络。",
     "permission_providerDefault": "服务商默认",

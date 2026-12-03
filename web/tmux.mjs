@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
-import { loadLaunchCatalog, modelCatalogCache, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
@@ -1232,7 +1232,7 @@ export class LocalNode {
     const status = screen && adapter.controls?.read(screen);
     const permission = screen && adapter.permissions?.read(screen);
     const catalog = adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
-      ? adapter.controls.models(this, entry) : null;
+      ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null;
     const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
     const current = terminalModel(models, status?.model, adapter.controls);
     const effort = current?.effortLabelKey === 'thinkingLevel' ? status?.effort : status?.variant ?? status?.effort;
@@ -1247,7 +1247,7 @@ export class LocalNode {
       ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
   }
 
-  async traeConversationModels(entry) {
+  async traeConversationModels(entry, { refreshLoad = false } = {}) {
     const pid = this.agentProcesses.get(entry)?.pid;
     const get = await processEnvironment(pid, this.env);
     const executable = process.platform === 'linux' && pid
@@ -1260,7 +1260,7 @@ export class LocalNode {
       else if (key !== 'HOME') delete env[key];
     }
     return this.terminalCatalog(JSON.stringify(['trae', executable, env.HOME, env.TRAE_HOME, env.TRAECLI_HOME]),
-      () => readTraeConversationModels(env, executable || undefined));
+      () => readTraeConversationModels(env, executable || undefined), refreshLoad ? modelLoadMaxAge : undefined);
   }
 
   async claudeConversationProfile(entry) {
