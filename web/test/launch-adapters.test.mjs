@@ -39,7 +39,8 @@ test('launch adapters publish model-specific options without leaking backend met
     executable('claude', "IFS= read -r request\nprintf '%s\\n' '" + response + "'\n"),
     executable('claude-trae', "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"DeepSeek-V4.1-Flash\"}]'\n"),
     executable('traex', "IFS= read -r request\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\nIFS= read -r request\nIFS= read -r request\nprintf '%s\\n' '{\"id\":2,\"result\":{\"data\":[{\"model\":\"trae-model\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"high\"}]}]}}'\n"),
-    executable('opencode', "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
+    executable('opencode', 'test "$*" = models || exit 1\n'
+      + "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
     executable('agy', "printf '%s\\n' 'Model ID   Name' 'gemini4-low\tGemini 4 (Low)' 'Not eligible'\n"),
     executable('gemini', "IFS= read -r request\n"
       + "printf '%s\\n' '{\"id\":1,\"result\":{\"protocolVersion\":1}}'\n"

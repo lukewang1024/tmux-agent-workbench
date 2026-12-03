@@ -82,7 +82,8 @@ async function claudeTraeModels(env) {
 }
 
 async function opencodeModels(env) {
-  const output = await command('opencode', ['models', '--pure'], env);
+  const output = await command('opencode', ['models', '--pure'], env)
+    .catch(() => command('opencode', ['models'], env));
   return plain(output).split('\n').map((line) => line.trim())
     .filter((id) => id.includes('/')).map((id) => ({ id }));
 }
