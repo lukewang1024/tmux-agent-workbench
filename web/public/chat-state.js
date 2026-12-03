@@ -336,6 +336,19 @@ export class ChatState {
     return true;
   }
 
+  discardFailed(entry) {
+    if (entry.state !== 'failed') return null;
+    const queue = this.#deliveries.get(entry.key);
+    const index = queue?.entries.indexOf(entry) ?? -1;
+    if (index < 0) return null;
+    queue.entries.splice(index, 1);
+    if (!queue.entries.length) this.#deliveries.delete(entry.key);
+    this.#persist(deliveryPrefix + entry.id, null);
+    const draftCleared = this.#drafts.get(entry.key)?.retry === entry.id;
+    if (draftCleared) this.clearDraft(entry.key);
+    return { draftCleared };
+  }
+
   reconcile(key, messages, onMatch) {
     const queue = this.#deliveries.get(key);
     const result = { changed: false, draftCleared: false };

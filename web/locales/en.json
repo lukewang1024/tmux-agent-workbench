@@ -215,6 +215,7 @@
     "messageSending": "Sending",
     "messageSendFailed": "Message failed to send",
     "retrySend": "Retry",
+    "deleteFailedMessage": "Delete",
     "sendUnconfirmed": "Delivery was interrupted. Retry if the message did not arrive.",
     "connecting": "Connecting",
     "paneOutput": "Pane output",

@@ -215,6 +215,7 @@
     "messageSending": "发送中",
     "messageSendFailed": "消息发送失败",
     "retrySend": "重发",
+    "deleteFailedMessage": "删除",
     "sendUnconfirmed": "发送结果未确认。如未收到，可以重发。",
     "connecting": "连接中",
     "paneOutput": "Pane 输出",

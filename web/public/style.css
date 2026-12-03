@@ -545,10 +545,14 @@ a.kanban-task-source { color: var(--accent); }
 .message.human { margin-left: 26px; }
 .outgoing-row { position: relative; inline-size: fit-content; max-inline-size: 100%; margin-inline-start: auto; }
 .delivery-slot { position: absolute; inset-inline-end: 100%; inset-block-end: 0; display: grid; justify-items: center; inline-size: 24px; }
-.delivery-pending, .delivery-failed { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-block-end: 5px; border-radius: 50%; }
+.delivery-pending { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-block-end: 5px; border-radius: 50%; }
 :is(.delivery-pending, .operation-pending)::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--muted); border-inline-end-color: transparent; border-radius: 50%; }
-.delivery-failed { width: 22px; min-height: 25px; border: 0; padding: 0; border-radius: 7px; color: var(--danger); background: var(--danger-wash); }
-.delivery-failed .glyph { width: 13px; height: 13px; stroke-width: 2.2; }
+[data-delivery-state="failed"] .delivery-slot { position: static; display: flex; justify-content: flex-end; gap: 4px; inline-size: auto; }
+.delivery-slot .plain { min-height: 28px; font-size: 12px; }
+.delivery-slot .delivery-delete { color: var(--danger); }
+@media (pointer: coarse) {
+  .delivery-slot .plain { min-height: 44px; }
+}
 #messages[data-outgoing] > .empty { display: none; }
 :root[data-motion="full"] :is(.delivery-pending, .operation-pending)::before { animation: sending 800ms linear infinite; }
 @keyframes sending { to { transform: rotate(1turn); } }

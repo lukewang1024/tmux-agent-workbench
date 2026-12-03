@@ -1911,7 +1911,7 @@ test('the composer explains the paused-goal decision and preserves a draft when 
   } finally { await page.close(); }
 });
 
-test('terminal-backed conversations send text from Web without requesting Codex controls', {
+test('terminal-backed conversations retry or delete failed prompts without requesting Codex controls', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -1930,7 +1930,7 @@ test('terminal-backed conversations send text from Web without requesting Codex 
     }] } });
     if (pathname === '/api/prompt') {
       writes.push(route.request().postDataJSON());
-      return writes.length === 1 ? route.fulfill({ status: 409, json: {
+      return writes.length === 1 || writes.at(-1).text.startsWith('Discard') ? route.fulfill({ status: 409, json: {
         error: 'Finish the draft in the Agent terminal before sending this message.', code: 'agent_terminal_draft',
       } }) : route.fulfill({ json: { submittedAt: Date.now() } });
     }
@@ -1957,11 +1957,30 @@ test('terminal-backed conversations send text from Web without requesting Codex 
     });
     assert.deepEqual(measured, [true, true, true]);
     assert.equal(await input.inputValue(), 'Send from Workbench');
-    await page.locator('#send').click();
+    const failed = page.locator('#outgoing-messages [data-delivery-state="failed"]');
+    await failed.getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Send from Workbench').waitFor();
     assert.equal(writes[0].requestId, writes[1].requestId);
     assert.deepEqual(writes[1], { node: 'local', agent: agent.id, pane: pane.key, thread: null,
       text: 'Send from Workbench', requestId: writes[0].requestId });
+    for (const edited of [false, true]) {
+      const text = 'Discard ' + (edited ? 'with edits' : 'with restored draft');
+      await input.fill(text);
+      await page.locator('#send').click();
+      const remove = failed.getByRole('button', { name: 'Delete', exact: true });
+      await remove.waitFor();
+      assert.equal(await input.inputValue(), text);
+      if (edited) await input.fill('Keep this independent draft');
+      await remove.click();
+      await failed.waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#chat-delivery-error').isVisible(), false);
+      assert.equal(await input.inputValue(), edited ? 'Keep this independent draft' : '');
+    }
+    assert.equal(writes.length, 4);
+    await page.reload();
+    await page.locator('#detail-name').getByText(agent.title, { exact: true }).waitFor();
+    assert.equal(await failed.count(), 0);
+    assert.equal(await input.inputValue(), 'Keep this independent draft');
     assert.deepEqual(unexpected, []);
     await page.locator('#chat-provider-terminal').click();
     await page.locator('#agent-terminal[open][data-target="local/1.2.3.4"]').waitFor();

@@ -1908,7 +1908,7 @@ function paintComposer() {
   sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
     || submitting || changingSpeed || disconnected || composerImages.pending(key);
   composerImages.paint(imageContext());
-  for (const retry of byId('outgoing-messages').querySelectorAll('.delivery-failed')) retry.disabled = sendButton.disabled;
+  for (const retry of byId('outgoing-messages').querySelectorAll('.delivery-retry')) retry.disabled = sendButton.disabled;
   const label = pendingStop ? t('stoppingTurn') : stateNames[state] || stateNames.unknown;
   const display = byId('chat-status');
   if (display.textContent !== label) display.textContent = label;
@@ -3330,11 +3330,22 @@ function outgoingMessage(entry) {
   article.setAttribute('aria-label', t('you'));
   article.dataset.delivery = entry.id;
   const row = make('div', 'outgoing-row');
-  row.append(make('span', 'delivery-slot'), messageContent(entry.text, true, entry.images, undefined, entry.quote));
+  row.append(messageContent(entry.text, true, entry.images, undefined, entry.quote), make('div', 'delivery-slot'));
   bindChatPress(row);
   row.addEventListener('click', followChatLink);
   article.append(row);
   return article;
+}
+
+function discardFailedDelivery(entry, event) {
+  const key = conversationKey();
+  if (entry.key !== key || route !== 'agents') return;
+  const result = chatState.discardFailed(entry);
+  if (!result) return;
+  if (result.draftCleared && chatInput.dataset.thread === key) chatInput.value = '';
+  paintComposer();
+  paintOutgoing();
+  if (event.detail === 0) focus('chat-input');
 }
 
 function paintDelivery(article, entry) {
@@ -3342,23 +3353,20 @@ function paintDelivery(article, entry) {
   if (article.dataset.deliveryState !== entry.state) {
     article.dataset.deliveryState = entry.state;
     slot.replaceChildren();
-    if (entry.state !== 'sent') {
-      const failed = entry.state === 'failed';
-      const indicator = failed ? button('', 'delivery-failed', () => send(entry.text, entry))
-        : make('span', 'delivery-pending');
-      if (failed) {
-        indicator.prepend(glyph('close'));
-        indicator.dataset.tooltip = entry.error || t('messageSendFailed');
-        indicator.setAttribute('aria-label', t('retrySend'));
-      } else {
-        indicator.setAttribute('role', 'img');
-        indicator.setAttribute('aria-label', t('messageSending'));
-        indicator.dataset.tooltip = t('messageSending');
-      }
+    if (entry.state === 'failed') {
+      const retry = button(t('retrySend'), 'plain delivery-retry', () => send(entry.text, entry));
+      retry.dataset.tooltip = entry.error || t('messageSendFailed');
+      const discard = button(t('deleteFailedMessage'), 'plain delivery-delete', (event) => discardFailedDelivery(entry, event));
+      slot.append(retry, discard);
+    } else if (entry.state === 'sending') {
+      const indicator = make('span', 'delivery-pending');
+      indicator.setAttribute('role', 'img');
+      indicator.setAttribute('aria-label', t('messageSending'));
+      indicator.dataset.tooltip = t('messageSending');
       slot.append(indicator);
     }
   }
-  const retry = slot.querySelector('button');
+  const retry = slot.querySelector('.delivery-retry');
   if (retry) retry.disabled = byId('send').disabled;
 }
 
