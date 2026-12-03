@@ -341,32 +341,37 @@ const antigravityApprovalModes = Object.freeze({
   plan: { id: 'plan', mode: 'plan', labelKey: 'permission_plan' },
 });
 
-export async function readAntigravitySidecar(agent, env = process.env) {
+async function readGoogleSidecar(agent, format, env) {
   const { process: identity, target } = agent;
   const pane = target?.pane_id;
-  if (googleSessionFormat(agent.kind) !== 'antigravity' || !activeAgent(agent) || !/^%\d+$/.test(pane || '')) return null;
+  if (!format || googleSessionFormat(agent.kind) !== format || !activeAgent(agent) || !/^%\d+$/.test(pane || '')) return null;
   try {
     const state = validHome(env.XDG_STATE_HOME) ? join(env.XDG_STATE_HOME, 'tmux-agent-workbench') : workbenchState;
     const root = await realpath(state);
-    const directory = join(root, 'agy-live');
+    const directory = join(root, format === 'antigravity' ? 'agy-live' : 'gemini-live');
     const filename = await canonicalFile(root, join(directory, identity.pid + '.json'));
     if (!filename) return null;
     const payload = json(await readBounded(filename, maxMetadata));
-    if (payload?.product !== 'antigravity' || payload.pid !== identity.pid || payload.pane !== pane
+    if (payload?.product !== format || payload.pid !== identity.pid || payload.pane !== pane
         || payload.started_at_ticks !== identity.started_at_ticks || !await sameProcess(identity)) return null;
-
-    const { id, permission: mode, ...model } = readAntigravityStatus(payload);
-    const permission = antigravityApprovalModes[mode ?? (payload.cycle_mode == null ? 'default' : '')];
-    const transcriptPath = validHome(payload.transcript_path);
-    const busy = payload.tool_confirmation_pending === true
-      || ['working', 'tool_use', 'reviewing', 'authenticating', 'initializing'].includes(payload.agent_state);
-    return { id, transcriptPath, status: {
-      ...model, ...(permission && { permission }), ...(busy && { inputReady: false }),
-      modelWritable: false, permissionWritable: false,
-    } };
+    return payload;
   } catch {
     return null;
   }
+}
+
+export async function readAntigravitySidecar(agent, env = process.env) {
+  const payload = await readGoogleSidecar(agent, 'antigravity', env);
+  if (!payload) return null;
+  const { id, permission: mode, ...model } = readAntigravityStatus(payload);
+  const permission = antigravityApprovalModes[mode ?? (payload.cycle_mode == null ? 'default' : '')];
+  const transcriptPath = validHome(payload.transcript_path);
+  const busy = payload.tool_confirmation_pending === true
+    || ['working', 'tool_use', 'reviewing', 'authenticating', 'initializing'].includes(payload.agent_state);
+  return { id, transcriptPath, status: {
+    ...model, ...(permission && { permission }), ...(busy && { inputReady: false }),
+    modelWritable: false, permissionWritable: false,
+  } };
 }
 
 const geminiFilename = /^session-[\w-]+\.jsonl?$/;
@@ -413,18 +418,18 @@ async function discoverGoogleSession(agent, env = process.env) {
   const identity = agent.process;
   const format = googleSessionFormat(agent.kind);
   if (!format || !activeAgent(agent)) return null;
-  const live = format === 'antigravity' ? await readAntigravitySidecar(agent, env) : null;
-  const id = live ? live.id : agent.hook_session_id;
-  const path = live ? live.transcriptPath : agent.hook_transcript_path;
+  const payload = await readGoogleSidecar(agent, format, env);
+  const id = payload ? payload.conversation_id : agent.hook_session_id;
+  const path = payload ? validHome(payload.transcript_path) : agent.hook_transcript_path;
   if (!hasThread(id)) return null;
   try {
-    if (!live && !await sameProcess(identity)) return null;
+    if (!payload && !await sameProcess(identity)) return null;
     const get = await processEnvironment(identity.pid, env);
     const geminiHome = validHome(get('GEMINI_CLI_HOME'));
     const home = validHome(get('HOME')) || homedir();
     const filename = format === 'gemini'
       ? await geminiTranscript(await realpath(join(geminiHome || home, '.gemini', 'tmp')), id, path)
-      : await antigravityTranscript(home, id, path, Boolean(live));
+      : await antigravityTranscript(home, id, path, Boolean(payload));
     return filename && await sameProcess(identity) ? { id, filename, format } : null;
   } catch {
     // The native process or its transcript can disappear during observation.

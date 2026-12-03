@@ -366,6 +366,16 @@ fn agy_has_custom_statusline() -> bool {
     }
 }
 
+fn gemini_has_system_defaults() -> bool {
+    std::env::var_os("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").is_some()
+        || std::path::Path::new(if cfg!(target_os = "macos") {
+            "/Library/Application Support/GeminiCli/system-defaults.json"
+        } else {
+            "/etc/gemini-cli/system-defaults.json"
+        })
+        .exists()
+}
+
 impl LaunchSettings {
     fn from_options(options: &MenuOptions) -> Self {
         Self {
@@ -527,7 +537,12 @@ impl LaunchSettings {
             Tool::Antigravity if executable("node") && !agy_has_custom_statusline() => (
                 "agy-live",
                 "status.mjs",
-                include_bytes!("../web/agy-workbench-status.mjs"),
+                include_bytes!("../web/terminal-session-recorder.mjs"),
+            ),
+            Tool::Gemini if executable("node") && !gemini_has_system_defaults() => (
+                "gemini-live",
+                "status.mjs",
+                include_bytes!("../web/terminal-session-recorder.mjs"),
             ),
             _ => return Ok(()),
         };
@@ -559,11 +574,37 @@ impl LaunchSettings {
                 let settings = serde_json::json!({
                     "statusLine": {
                         "type": "command",
-                        "command": format!("exec node {}", shell_quote(name)),
+                        "command": format!("exec node {} antigravity", shell_quote(name)),
                         "stack_with_default": true,
                     }
                 });
                 argv.splice(1..1, ["--settings".into(), settings.to_string()]);
+            }
+            Tool::Gemini => {
+                let settings = serde_json::json!({
+                    "hooks": { "SessionStart": [{ "hooks": [{
+                        "name": "workbench-session",
+                        "type": "command",
+                        "command": format!("exec node {} gemini", shell_quote(name)),
+                        "timeout": 3000
+                    }] }] }
+                });
+                let defaults = directory.join("defaults.json");
+                if crate::state_file::read::<serde_json::Value>(&defaults).ok()
+                    != Some(settings.clone())
+                {
+                    crate::state_file::update(&defaults, |value| {
+                        *value = settings;
+                        Ok(())
+                    })?;
+                }
+                argv.splice(
+                    0..0,
+                    [
+                        "env".into(),
+                        format!("GEMINI_CLI_SYSTEM_DEFAULTS_PATH={}", defaults.display()),
+                    ],
+                );
             }
             _ => unreachable!(),
         }
