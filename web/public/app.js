@@ -124,6 +124,7 @@ const agentProviders = {
   trae: { name: 'Trae', mark: 'trae.png' },
   pi: { name: 'Pi', mark: 'pi.svg', observationOnly: true },
   antigravity: { name: 'Antigravity', mark: 'antigravity.svg', observationOnly: true },
+  gemini: { name: 'Gemini CLI', observationOnly: true },
 };
 
 function agentProvider(kind) {
@@ -1238,7 +1239,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
 function agentTag(kind, fallback = 'terminal') {
   const icon = make('span', 'agent-tag');
   const provider = agentProvider(kind);
-  if (provider) {
+  if (provider?.mark) {
     const mark = make('img', 'provider-mark');
     mark.alt = '';
     mark.draggable = false;

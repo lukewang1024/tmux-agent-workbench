@@ -32,7 +32,7 @@ fn roots(kind: AgentKind, cwd: &str) -> Vec<PathBuf> {
                     roots.push(dir.join(subdir));
                 }
             }
-            AgentKind::Pi | AgentKind::Antigravity => {}
+            AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini => {}
         }
         if dir.join(".git").exists() {
             break;
@@ -66,7 +66,7 @@ fn roots(kind: AgentKind, cwd: &str) -> Vec<PathBuf> {
                 home.join(".agents/skills"),
             ]);
         }
-        AgentKind::Pi | AgentKind::Antigravity => {}
+        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini => {}
     }
     roots
 }
@@ -82,7 +82,7 @@ fn discover(kind: AgentKind, roots: &[PathBuf]) -> Vec<(&'static str, char, Stri
                 AgentKind::Codex | AgentKind::Trae => format!("${name}"),
                 AgentKind::Claude => format!("/{name}"),
                 AgentKind::Opencode => format!("Use the {name} skill."),
-                AgentKind::Pi | AgentKind::Antigravity => return None,
+                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini => return None,
             };
             Some((name, key, input))
         })

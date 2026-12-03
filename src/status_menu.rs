@@ -53,6 +53,7 @@ pub enum Tool {
     Traex,
     Opencode,
     Antigravity,
+    Gemini,
     Pi,
 }
 impl Tool {
@@ -64,6 +65,7 @@ impl Tool {
             Self::Traex => "traex",
             Self::Opencode => "opencode",
             Self::Antigravity => "antigravity",
+            Self::Gemini => "gemini",
             Self::Pi => "pi",
         }
     }
@@ -77,7 +79,10 @@ impl Tool {
     }
 
     fn team(self) -> bool {
-        !matches!(self, Self::Antigravity | Self::Pi | Self::ClaudeTrae)
+        !matches!(
+            self,
+            Self::Antigravity | Self::Gemini | Self::Pi | Self::ClaudeTrae
+        )
     }
 
     fn efforts(self) -> &'static [&'static str] {
@@ -89,7 +94,7 @@ impl Tool {
             Self::ClaudeTrae => &[],
             Self::Antigravity => &["low", "medium", "high"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            Self::Opencode => &[],
+            Self::Opencode | Self::Gemini => &[],
         }
     }
 
@@ -101,6 +106,7 @@ impl Tool {
             Self::Traex => "Trae",
             Self::Opencode => "OpenCode",
             Self::Antigravity => "Antigravity",
+            Self::Gemini => "Gemini CLI",
             Self::Pi => "Pi",
         }
     }
@@ -452,7 +458,9 @@ impl LaunchSettings {
                     args.extend(["--resume".into(), thread.into()])
                 }
                 Tool::Opencode => args.push(format!("--prompt={prompt}")),
-                Tool::Antigravity => args.push(format!("--prompt-interactive={prompt}")),
+                Tool::Antigravity | Tool::Gemini => {
+                    args.push(format!("--prompt-interactive={prompt}"))
+                }
                 _ => args.extend(["--".into(), prompt.into()]),
             }
         }
@@ -2499,7 +2507,7 @@ fn catalog(kind: AgentKind) -> &'static [(&'static str, char, bool, bool)] {
             ("/details", 'd', false, true),
             ("/thinking", 't', false, true),
         ],
-        AgentKind::Pi | AgentKind::Antigravity => &[],
+        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini => &[],
     }
 }
 
@@ -3065,7 +3073,7 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
             Tool::Codex => vec!["--approve-for-me".into()],
             Tool::Claude | Tool::Traex => vec!["--permission-mode".into(), "auto".into()],
             Tool::Opencode => vec!["--auto".into()],
-            Tool::Antigravity | Tool::Pi | Tool::ClaudeTrae => unreachable!(),
+            Tool::Antigravity | Tool::Gemini | Tool::Pi | Tool::ClaudeTrae => unreachable!(),
         });
     }
     args.extend(configured);
@@ -3087,13 +3095,14 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         }))
 }
 
-const TOOL_CHOICES: [(Tool, char); 7] = [
+const TOOL_CHOICES: [(Tool, char); 8] = [
     (Tool::Codex, 'x'),
     (Tool::Claude, 'c'),
     (Tool::ClaudeTrae, 'b'),
     (Tool::Traex, 't'),
     (Tool::Opencode, 'o'),
     (Tool::Antigravity, 'g'),
+    (Tool::Gemini, 'j'),
     (Tool::Pi, 'i'),
 ];
 
@@ -4153,7 +4162,7 @@ mod tests {
                         Tool::Codex => unreachable!(),
                         Tool::Claude | Tool::Traex => &["--permission-mode", "auto"],
                         Tool::Opencode => &["--auto"],
-                        Tool::Antigravity | Tool::Pi | Tool::ClaudeTrae => &[],
+                        Tool::Antigravity | Tool::Gemini | Tool::Pi | Tool::ClaudeTrae => &[],
                     };
                     assert_eq!(&args[args.len() - flags.len()..], flags);
                 }

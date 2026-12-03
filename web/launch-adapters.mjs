@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
-import { homedir } from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
@@ -10,9 +12,9 @@ const command = async (tool, args, env) => (await run(tool, args, {
   cwd: homedir(), env, encoding: 'utf8', timeout: 3500, maxBuffer: 256 * 1024,
 })).stdout;
 
-function queryModels(tool, args, env, initialize, read) {
+function queryModels(tool, args, env, initialize, read, cwd = homedir()) {
   return new Promise((resolve) => {
-    const child = spawn(tool, args, { cwd: homedir(), env, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(tool, args, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     const timer = setTimeout(() => finish([]), 4500);
     let finished = false;
@@ -94,6 +96,27 @@ async function antigravityModels(env) {
   });
 }
 
+async function geminiModels(env) {
+  const cwd = await mkdtemp(join(tmpdir(), 'workbench-gemini-models-'));
+  try {
+    return await queryModels('gemini', ['--acp'], env, {
+      jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+        protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'tmux-agent-workbench', version: '1.0.0' },
+      },
+    }, (message, send) => {
+      if (message?.id === 1) {
+        if (message.error) return [];
+        send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
+      }
+      if (message?.id !== 2) return;
+      const models = message.result?.models?.availableModels;
+      return (Array.isArray(models) ? models : []).map((model) => ({ id: model?.modelId, label: model?.name }));
+    }, cwd);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
 async function piModels(env) {
   const output = await command('pi', ['--list-models'], env);
   return plain(output).split('\n').flatMap((line) => {
@@ -109,6 +132,7 @@ const adapters = {
   'claude-trae': { load: claudeTraeModels, customModel: false },
   opencode: { load: opencodeModels },
   antigravity: { load: antigravityModels },
+  gemini: { load: geminiModels },
   pi: { load: piModels },
   traex: { load: traeModels },
 };
