@@ -24,7 +24,7 @@ function preserveProfile(settings, provider, target) {
   };
 }
 
-export function launchFields({ t, target, load, update, setPicker, edit }) {
+export function launchFields({ t, target, load, update, setPicker }) {
   const element = make('fieldset', 'launch-fields');
   element.hidden = true;
   const title = t('launchConfiguration');
@@ -39,11 +39,13 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
   choose.dataset.tooltip = editLabel;
   choose.append(glyph('edit'));
   const reset = make('button', 'plain', t('useLastLaunchConfiguration'));
+  const editor = make('div', 'workspace-form launch-profile-editor');
+  editor.hidden = true;
   choose.type = reset.type = 'button';
-  choose.setAttribute('aria-haspopup', 'dialog');
+  choose.setAttribute('aria-expanded', 'false');
   heading.append(choose);
   reset.classList.add('launch-profile-reset');
-  element.append(heading, status, reset);
+  element.append(heading, status, reset, editor);
   let nodeId;
   let generation = 0;
   let ready = true;
@@ -57,7 +59,7 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
 
   function paint() {
     choose.hidden = !ready;
-    reset.hidden = !last || !customized;
+    reset.hidden = !last || !customized || !editor.hidden;
     if (!profile) return;
     const provider = findProvider(profile.tool);
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
@@ -68,10 +70,18 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
     status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary));
   }
 
+  function closeEditor() {
+    editor.hidden = true;
+    editor.onkeydown = null;
+    editor.replaceChildren();
+    choose.setAttribute('aria-expanded', 'false');
+  }
+
   async function machine(node) {
     if (node?.id === nodeId) return;
     nodeId = node?.id;
     const expected = ++generation;
+    closeEditor();
     element.hidden = !node?.sidebar?.launchProfiles;
     ready = element.hidden;
     last = lastMode = profile = null;
@@ -110,7 +120,14 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
   };
 
   choose.onclick = () => {
-    const form = make('form', 'workspace-form');
+    const done = () => {
+      closeEditor();
+      paint();
+      update();
+      choose.focus({ preventScroll: true });
+    };
+    if (!editor.hidden) { done(); return; }
+
     const cli = make('button', 'picker-button');
     const model = make('button', 'picker-button');
     const modelText = make('input');
@@ -129,8 +146,11 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
     const permissionField = label('permission', permission);
     const speedField = label('chatSpeed', speed);
     const cliDefault = option('', t('launchCliDefault'));
-    const submit = make('button', 'primary', t('applyLaunchConfiguration'));
-    submit.type = 'submit';
+    const submit = make('button', 'secondary', t('applyLaunchConfiguration'));
+    const cancel = make('button', 'plain', t('cancel'));
+    submit.type = cancel.type = 'button';
+    const actions = make('div', 'launch-profile-actions');
+    actions.append(cancel, submit);
     const selectedModel = () => model.value === customModel ? modelText.value.trim() : model.value;
     const currentProvider = () => findProvider(cli.value);
     const updateEffort = (wanted = '') => {
@@ -168,15 +188,33 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
       () => setProviderFields());
     setProviderFields(profile);
     modelText.addEventListener('input', () => updateEffort());
-    form.append(label('launchCLI', cli), label('model', model), custom, label('launchReasoning', effort),
-      permissionField, speedField, submit);
-    edit(choose, form, () => {
+    submit.onclick = () => {
+      if (!modelText.reportValidity()) return;
       profile = preserveProfile({ model: selectedModel(), effort: effort.value,
         yolo: permission.value === 'yolo', no_fast: speed.value === 'off' }, currentProvider(), target);
       customized = true;
-      paint();
+      done();
+    };
+    cancel.onclick = done;
+    modelText.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      submit.click();
     });
+    editor.onkeydown = (event) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      done();
+    };
+    editor.replaceChildren(label('launchCLI', cli), label('model', model), custom, label('launchReasoning', effort),
+      permissionField, speedField, actions);
+    editor.hidden = false;
+    choose.setAttribute('aria-expanded', 'true');
+    paint();
+    update();
+    cli.focus();
   };
 
-  return { element, machine, get ready() { return ready; }, profile: () => profile || undefined };
+  return { element, machine, get ready() { return ready && editor.hidden; }, profile: () => profile || undefined };
 }

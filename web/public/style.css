@@ -728,6 +728,9 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .launch-profile-edit .glyph { width: 14px; height: 14px; }
 .launch-fields .sheet-note { overflow-wrap: anywhere; }
 .launch-profile-reset { justify-self: start; font-size: 13px; }
+.launch-profile-editor { margin-top: 3px; padding-top: 8px; border-top: 1px solid var(--outline); }
+.launch-profile-editor[hidden] { display: none; }
+.launch-profile-actions { display: flex; justify-content: flex-end; gap: 8px; }
 @media (pointer: coarse) {
   .launch-profile-edit { min-width: 44px; }
 }

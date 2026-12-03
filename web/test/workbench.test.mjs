@@ -1340,13 +1340,16 @@ test('a Codex draft blocks queued settings and delivery until the user resolves 
 test('working Codex exposes its slash menu without Escape and accepts commands or native queueing', async () => {
   const node = new LocalNode({});
   const entry = { id: 'fixture', thread: null, state: 'working', pane: { pane: '%1', key: '1.2.3.4' } };
+  const url = 'https://example.com/goal';
+  const goal = '/goal ' + url + ' 检查桥接';
   let draft = '';
   let notice = '';
   const keys = [];
   node.chatAgent = async () => entry;
   node.verify = async (pane) => pane;
   node.codexScreen = async () => {
-    const input = draft ? codexPrompt + draft : codexPlaceholder;
+    const input = draft ? codexPrompt + draft.replace(url, '\x1b]8;;' + url + '\x1b\\' + url + '\x1b]8;;\x1b\\')
+      : codexPlaceholder;
     const lines = draft === '/' ? [' › /fast  Toggle Fast mode', input] : notice ? [notice, input] : [input];
     return { text: lines.join('\n'), cursor: lines.length - 1 };
   };
@@ -1359,6 +1362,7 @@ test('working Codex exposes its slash menu without Escape and accepts commands o
     if (args.includes('Enter')) {
       if (draft === '/compact') notice = "'/compact' is disabled while a task is in progress.";
       if (draft === '/fast') { draft = ''; notice = 'Fast mode enabled'; }
+      if (draft === goal) { draft = ''; notice = 'Goal set'; }
     }
     if (args.includes('Tab')) draft = '';
   };
@@ -1368,6 +1372,7 @@ test('working Codex exposes its slash menu without Escape and accepts commands o
   assert.ok(!keys.includes('Escape'));
   const target = { agent: entry.id, pane: entry.pane.key };
   assert.deepEqual(await node.slashCommand({ ...target, text: '/fast' }), { output: 'Fast mode enabled' });
+  assert.deepEqual(await node.slashCommand({ ...target, text: goal }), { output: 'Goal set' });
   assert.deepEqual(await node.slashCommand({ ...target, text: '/compact' }), { queued: true });
   assert.equal(draft, '');
   assert.ok(keys.includes('Tab'));
