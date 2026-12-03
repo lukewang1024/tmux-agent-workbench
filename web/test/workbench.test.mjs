@@ -878,11 +878,15 @@ test('chat queue reads the exact live thread in order and drops consumed entries
     assert.deepEqual(methods, ['initialize', 'initialized', 'thread/queue/list', 'thread/queue/list']);
     data = [];
     assert.deepEqual(await node.chatQueue(request), { thread, items: [] });
-    assert.deepEqual(await node.chatGoal(request), { thread, goal: { status: 'active', objective: goal.objective } });
+    node.readCodexSettings = async () => ({ inputReady: true });
+    const settings = () => node.settings({ ...request, summary: true });
+    assert.deepEqual(await settings(), { inputReady: true, goal: { status: 'active', objective: goal.objective } });
     goal = { ...goal, threadId: 'foreign-thread' };
-    await assert.rejects(node.chatGoal(request), { status: 503 });
+    node.conversationGoals.clear();
+    assert.deepEqual(await settings(), { inputReady: true });
     goal = null;
-    assert.deepEqual(await node.chatGoal(request), { thread, goal: null });
+    node.conversationGoals.clear();
+    assert.deepEqual(await settings(), { inputReady: true, goal: null });
     node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
     await assert.rejects(node.chatQueue(request), { status: 503 });
   } finally {

@@ -221,7 +221,6 @@ const speedRequests = new Set();
 const chatSpeed = byId('chat-speed');
 const syncSpeedControl = bindChatSpeed(chatSpeed, changeChatSpeed);
 let chatStatusRead = null;
-let chatGoalRead = null;
 let displayedDraftQuote;
 const suggestionCache = new Map();
 let suggestionIndex = 0;
@@ -1973,7 +1972,7 @@ function paintComposer() {
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(pendingStop ? 'working' : state, { id: active.node }));
   composerLabel.toggleAttribute('data-working', working && !pendingStop);
-  refreshChatGoal();
+  paintChatGoal(activeChatStatus()?.goal);
   if (mainSheet.isOpen && settingsEditor?.form.isConnected) settingsEditor.update();
   resizeComposer();
 }
@@ -2013,33 +2012,16 @@ const goalLabels = {
   budgetLimited: 'goalBudgetLimited', complete: 'goalComplete',
 };
 
-function refreshChatGoal(force = false) {
+function paintChatGoal(goal) {
   const row = byId('chat-goal');
-  const key = conversationKey();
-  if (!active?.thread || !activeFeatures().goal || (!opened && mobile.matches)) {
-    row.hidden = true;
-    return;
-  }
-  const same = chatGoalRead?.key === key;
-  if (!same) row.hidden = true;
-  if (!signedIn || disconnected || document.hidden || (same && (chatGoalRead.loading || !force && chatGoalRead.until > Date.now()))) return;
-  const observed = { key, loading: true };
-  chatGoalRead = observed;
-  const target = chatTarget();
-  api(pathWith('/api/chat-goal', chatQuery(target))).then(({ thread, goal }) => {
-    if (chatGoalRead !== observed || route !== 'agents' || conversationKey() !== key || active?.thread !== thread) return;
-    row.hidden = !goal || !Object.hasOwn(goalLabels, goal.status);
-    if (row.hidden) return;
-    row.dataset.status = goal.status;
-    const status = byId('chat-goal-status');
-    const label = t('goal') + ' · ' + t(goalLabels[goal.status]);
-    if (status.textContent !== label) status.textContent = label;
-    const objective = byId('chat-goal-objective');
-    if (objective.textContent !== goal.objective) objective.textContent = goal.objective;
-  }).catch(() => {}).finally(() => {
-    observed.loading = false;
-    observed.until = Date.now() + 4_000;
-  });
+  row.hidden = !activeFeatures().goal || !goal || !Object.hasOwn(goalLabels, goal.status);
+  if (row.hidden) return;
+  row.dataset.status = goal.status;
+  const status = byId('chat-goal-status');
+  const label = t('goal') + ' · ' + t(goalLabels[goal.status]);
+  if (status.textContent !== label) status.textContent = label;
+  const objective = byId('chat-goal-objective');
+  if (objective.textContent !== goal.objective) objective.textContent = goal.objective;
 }
 
 function refreshChatStatus(force = false) {
@@ -2047,7 +2029,7 @@ function refreshChatStatus(force = false) {
   if (!signedIn || disconnected || document.hidden || route !== 'agents' || !active?.chat
       || (!opened && mobile.matches)) return;
   const features = activeFeatures();
-  if (!checkReadiness && !features.model && !features.permission && !features.speed) return;
+  if (!checkReadiness && !features.model && !features.permission && !features.speed && !features.goal) return;
   const key = conversationKey();
   const record = activeKey;
   const previous = activeChatStatus();
@@ -2059,6 +2041,7 @@ function refreshChatStatus(force = false) {
     .then((settings) => {
       if (!current()) return;
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
+      if (Object.hasOwn(settings, 'goal')) observed.goal = settings.goal;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
@@ -2357,8 +2340,7 @@ async function runSlash(text) {
     byId('command-result-text').textContent = output || t(queued ? 'commandQueued' : 'commandSent');
     byId('command-result').hidden = false;
     refresh(true);
-    if (/^\/(?:model|reasoning|permissions|fast|ultrafast)\b/i.test(command)) refreshChatStatus(true);
-    if (/^\/goal\b/i.test(command)) refreshChatGoal(true);
+    if (/^\/(?:model|reasoning|permissions|fast|ultrafast|goal)\b/i.test(command)) refreshChatStatus(true);
   } catch (error) { if (generation === authGeneration && conversationKey() === key) toast(error.message); }
   finally {
     if (generation === authGeneration) {
@@ -4248,7 +4230,6 @@ function signedOut() {
   chatState.forget();
   chatQueue.setTarget(null);
   chatStatusRead = null;
-  chatGoalRead = null;
   byId('chat-goal').hidden = true;
   byId('chat-goal-status').textContent = byId('chat-goal-objective').textContent = '';
   invalidateComposerFocus();

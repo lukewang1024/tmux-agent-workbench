@@ -773,10 +773,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const timeline = workbenchHistoryMessages(messages).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { ...page, messages: timeline });
     }
-    if (path === '/api/chat-goal' && method === 'GET') {
-      const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
-      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', 'chat-goal', { agent, thread, pane }));
-    }
     if (path === '/api/chat-queue' && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
       if (!agent || !hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid queue target.');

@@ -2012,12 +2012,11 @@ test('the composer explains the paused-goal decision and preserves a draft when 
     if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
     }] } });
-    if (path === '/api/chat-goal') {
-      assert.equal(new URL(route.request().url()).searchParams.get('thread'), thread);
-      return route.fulfill({ json: { thread, goal } });
-    }
     if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
-    if (path === '/api/chat-settings') return route.fulfill({ json: { inputBlock: pending ? 'goal_resume' : null, inputReady: !pending } });
+    if (path === '/api/chat-settings') {
+      assert.equal(new URL(route.request().url()).searchParams.get('thread'), thread);
+      return route.fulfill({ json: { inputBlock: pending ? 'goal_resume' : null, inputReady: !pending, goal } });
+    }
     if (path === '/api/prompt') {
       writes.push(route.request().postDataJSON().text);
       return route.fulfill({ json: { submittedAt: Date.now() } });

@@ -165,7 +165,7 @@ export class LocalNode {
   agentRollouts = new WeakMap();
   promptReceipts = new Map();
   queueReads = new Map();
-  goalReads = new Map();
+  conversationGoals = new Map();
   commandLists = new Map();
   subdirectionSupport = null;
   agentMoveSupport = null;
@@ -827,7 +827,6 @@ export class LocalNode {
   }
 
   chatQueue(args) { return this.chatOperation('chatQueue', args, false); }
-  chatGoal(args) { return this.chatOperation('goal', args, false); }
   interrupt(args) { return this.chatOperation('interrupt', args); }
   changeSettings(args) { return this.chatOperation('changeSettings', args); }
   changeSpeed(args) { return this.chatOperation('changeSpeed', args); }
@@ -848,16 +847,29 @@ export class LocalNode {
     return { thread, items: await task };
   }
 
-  async readCodexChatGoal(entry, { thread }) {
-    if (!hasThread(thread) || entry.thread !== thread) {
-      throw new Failure(409, 'The active thread changed. Reopen the agent.');
+  async readCodexChatGoal({ thread }) {
+    return readCodexGoal(codexControlSocket(this.env), thread);
+  }
+
+  async observeConversationGoal(entry, adapter) {
+    const method = adapter.operations.goal;
+    if (!method || !hasThread(entry.thread)) return undefined;
+    const key = entry.kind + '/' + entry.thread;
+    let observed = this.conversationGoals.get(key);
+    if (!observed) {
+      observed = {};
+      if (this.conversationGoals.size >= 100) this.conversationGoals.delete(this.conversationGoals.keys().next().value);
+      this.conversationGoals.set(key, observed);
     }
-    let request = this.goalReads.get(thread);
-    if (!request) {
-      request = readCodexGoal(codexControlSocket(this.env), thread).finally(() => this.goalReads.delete(thread));
-      this.goalReads.set(thread, request);
+    if (!observed.request && !(observed.until > Date.now())) {
+      observed.request = this[method](entry).then((goal) => { observed.goal = goal; }).catch(() => {}).finally(() => {
+        observed.request = null;
+        observed.until = Date.now() + 3000;
+      });
     }
-    return { thread, goal: await request };
+    // A slow or unavailable goal source must not delay input readiness.
+    if (observed.goal === undefined && observed.request) await Promise.race([observed.request, delay(200)]);
+    return observed.goal;
   }
 
   async tasks() {
@@ -1197,7 +1209,9 @@ export class LocalNode {
     const entry = await this.chatAgent(args.agent, args.thread, args.pane);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent does not provide chat settings.');
-    return adapter.settings(this, entry, args);
+    const [settings, goal] = await Promise.all([adapter.settings(this, entry, args),
+      args.summary ? this.observeConversationGoal(entry, adapter) : undefined]);
+    return goal === undefined ? settings : { ...settings, goal };
   }
 
   async readTerminalSettings(entry) {
@@ -1707,7 +1721,6 @@ export class LocalNode {
       case 'move-agent': return this.moveAgent(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
-      case 'chat-goal': return this.chatGoal(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
       case 'task-create': return this.createTask(args);
