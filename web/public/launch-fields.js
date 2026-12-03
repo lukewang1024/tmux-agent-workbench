@@ -1,7 +1,28 @@
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
-const defaultProfile = { tool: 'codex', preset: 'single', yolo: true, no_fast: false };
+const codexControls = ['permission', 'speed'];
+const managedTarget = (target) => target !== 'agent';
+const option = (value, label = value) => ({ value, label });
+const effortOptions = (provider, model) => provider.models.find(({ id }) => id === model)?.efforts || [];
+
+function compatibleProviders(options, target) {
+  return (options.providers || []).filter((provider) => !managedTarget(target) || (provider.managed ?? provider.id === 'codex'))
+    .map((provider) => ({ ...provider,
+      models: provider.models || (provider.id === 'codex' ? options.models : null) || [],
+      controls: provider.controls || (provider.id === 'codex' ? codexControls : []),
+    }));
+}
+
+function preserveProfile(settings, provider, target) {
+  const model = settings?.model || '';
+  const effort = model && effortOptions(provider, model).includes(settings?.effort) ? settings.effort : '';
+  return {
+    tool: provider.id, preset: 'single', ...(model && { model }), ...(effort && { effort }),
+    ...(provider.controls.includes('permission') && { yolo: settings ? settings.yolo === true : managedTarget(target) }),
+    ...(provider.controls.includes('speed') && { no_fast: settings?.no_fast ?? false }),
+  };
+}
 
 export function launchFields({ t, target, load, update, setPicker, edit }) {
   const element = make('fieldset', 'launch-fields');
@@ -19,20 +40,24 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
   let nodeId;
   let generation = 0;
   let ready = true;
-  let provider;
-  let models;
+  let providers = [];
   let last;
+  let lastMode;
   let profile;
   let customized = false;
+
+  const findProvider = (id) => providers.find((item) => item.id === id);
 
   function paint() {
     actions.hidden = !ready;
     reset.hidden = !last || !customized;
-    if (!provider) return;
-    const mode = customized ? 'customLaunchConfiguration' : last ? 'lastLaunchConfiguration' : 'defaultLaunchConfiguration';
+    if (!profile) return;
+    const provider = findProvider(profile.tool);
+    const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
+    const permission = provider.controls.includes('permission')
+      && (profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'));
     const summary = [provider.name, profile.model || t('launchCliDefault'), profile.effort,
-      profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'),
-      profile.no_fast && t('launchForceOff')].filter(Boolean).join(' · ');
+      permission, profile.no_fast && t('launchForceOff')].filter(Boolean).join(' · ');
     status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary));
   }
 
@@ -42,21 +67,25 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
     const expected = ++generation;
     element.hidden = !node?.sidebar?.launchProfiles;
     ready = element.hidden;
-    provider = last = profile = null;
+    last = lastMode = profile = null;
     customized = false;
     status.textContent = ready ? '' : t('loadingAgentLaunchOptions');
     paint();
     update();
     if (ready) return;
     try {
-      const options = await load(node);
+      const data = await load(node, target);
       if (generation !== expected) return;
-      provider = options.providers.find(({ id }) => id === 'codex');
-      if (!provider) throw new Error(t('noAgentLauncher'));
-      models = options.models || [];
-      const saved = options[target === 'direction' ? 'lastDirection' : 'lastExecutor'];
-      last = saved?.tool === 'codex' && saved.preset === 'single' ? saved : null;
-      profile = last || defaultProfile;
+      providers = compatibleProviders(data, target);
+      if (!providers.length) throw new Error(t('noAgentLauncher'));
+      const roleProfile = target === 'direction' ? data.lastDirection : target === 'executor' ? data.lastExecutor : null;
+      const saved = [roleProfile, data.lastAgent].find((item) => item?.preset === 'single' && !item.recommendation
+        && findProvider(item.tool));
+      if (saved) {
+        last = preserveProfile(saved, findProvider(saved.tool), target);
+        lastMode = saved === roleProfile ? 'lastLaunchConfiguration' : 'lastQuickLaunchConfiguration';
+      }
+      profile = last || preserveProfile(null, providers[0], target);
       ready = true;
       paint();
     } catch (error) {
@@ -72,8 +101,10 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
     paint();
     choose.focus({ preventScroll: true });
   };
+
   choose.onclick = () => {
     const form = make('form', 'workspace-form');
+    const cli = make('button', 'picker-button');
     const model = make('button', 'picker-button');
     const modelText = make('input');
     modelText.autocomplete = 'off';
@@ -83,45 +114,58 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
     const permission = make('button', 'picker-button');
     const speed = make('button', 'picker-button');
     const label = (key, control) => {
-      const label = make('label', '', t(key));
-      label.append(control);
-      return label;
+      const field = make('label', '', t(key));
+      field.append(control);
+      return field;
     };
     const custom = label('customLaunchModel', modelText);
-    const options = (values) => values.map(([value, name]) => ({ value, label: name }));
-    const cliDefault = { value: '', label: t('launchCliDefault') };
-    const modelOptions = [cliDefault, ...models.map(({ id }) => ({ value: id, label: id })),
-      { value: customModel, label: t('customLaunchModel') }];
-    const initialModel = profile.model || '';
-    if (initialModel && !modelOptions.some(({ value }) => value === initialModel)) modelText.value = initialModel;
+    const permissionField = label('permission', permission);
+    const speedField = label('chatSpeed', speed);
+    const cliDefault = option('', t('launchCliDefault'));
     const submit = make('button', 'primary', t('applyLaunchConfiguration'));
     submit.type = 'submit';
     const selectedModel = () => model.value === customModel ? modelText.value.trim() : model.value;
-    const updateEffort = (wanted = effort.value) => {
-      const levels = models.find(({ id }) => id === selectedModel())?.efforts || provider.efforts;
-      setPicker(effort, t('launchReasoning'), [cliDefault, ...levels.map((value) => ({ value, label: value }))], wanted);
+    const currentProvider = () => findProvider(cli.value);
+    const updateEffort = (wanted = '') => {
+      const levels = effortOptions(currentProvider(), selectedModel());
+      const hint = t(selectedModel() ? 'launchEffortUnavailable' : 'launchEffortSelectModel');
+      setPicker(effort, t('launchReasoning'), levels.length ? [cliDefault, ...levels.map((value) => option(value))]
+        : [option('', hint)], wanted);
+      effort.disabled = !levels.length;
     };
-    const updateModel = () => {
+    const updateCustom = () => {
       custom.hidden = model.value !== customModel;
       modelText.required = !custom.hidden;
     };
-    setPicker(model, t('model'), modelOptions, modelText.value ? customModel : initialModel, () => {
-      updateModel();
-      updateEffort();
-      if (!custom.hidden) modelText.focus();
-    });
-    updateModel();
-    updateEffort(profile.effort);
+    const setProviderFields = (settings) => {
+      const provider = currentProvider();
+      const modelOptions = [cliDefault, ...provider.models.map(({ id, label }) => option(id, label)),
+        option(customModel, t('customLaunchModel'))];
+      const initial = settings?.model || '';
+      modelText.value = initial && !provider.models.some(({ id }) => id === initial) ? initial : '';
+      setPicker(model, t('model'), modelOptions, modelText.value ? customModel : initial, () => {
+        updateCustom();
+        updateEffort();
+        if (!custom.hidden) modelText.focus();
+      });
+      updateCustom();
+      updateEffort(settings?.effort);
+      permissionField.hidden = !provider.controls.includes('permission');
+      speedField.hidden = !provider.controls.includes('speed');
+      setPicker(permission, t('permission'), [option('default', t('launchCliDefault')), option('yolo', 'YOLO')],
+        (settings?.yolo ?? managedTarget(target)) ? 'yolo' : 'default');
+      setPicker(speed, t('chatSpeed'), [option('default', t('launchCliDefault')), option('off', t('launchForceOff'))],
+        settings?.no_fast ? 'off' : 'default');
+    };
+    setPicker(cli, t('launchCLI'), providers.map(({ id, name }) => option(id, name)), profile.tool,
+      () => setProviderFields());
+    setProviderFields(profile);
     modelText.addEventListener('input', () => updateEffort());
-    setPicker(permission, t('permission'), options([['default', t('launchCliDefault')], ['yolo', 'YOLO']]),
-      profile.yolo ? 'yolo' : 'default');
-    setPicker(speed, t('chatSpeed'), options([['default', t('launchCliDefault')], ['off', t('launchForceOff')]]),
-      profile.no_fast ? 'off' : 'default');
-    form.append(label('model', model), custom, label('launchReasoning', effort), label('permission', permission),
-      label('chatSpeed', speed), submit);
+    form.append(label('launchCLI', cli), label('model', model), custom, label('launchReasoning', effort),
+      permissionField, speedField, submit);
     edit(choose, form, () => {
-      profile = { tool: 'codex', preset: 'single', ...(selectedModel() && { model: selectedModel() }),
-        ...(effort.value && { effort: effort.value }), yolo: permission.value === 'yolo', no_fast: speed.value === 'off' };
+      profile = preserveProfile({ model: selectedModel(), effort: effort.value,
+        yolo: permission.value === 'yolo', no_fast: speed.value === 'off' }, currentProvider(), target);
       customized = true;
       paint();
     });

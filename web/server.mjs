@@ -668,7 +668,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, {});
     }
     if (path === '/api/agent-launch-options' && method === 'GET') {
-      return json(res, await requestNode(req, session, request.searchParams.get('node'), 'launch-options', {}));
+      const target = request.searchParams.get('target');
+      return json(res, await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
+        { target: target === 'agent' ? 'agent' : 'managed' }));
     }
     if (path === '/api/workspace' && method === 'GET') {
       const result = await workspace(request.searchParams.getAll('hide').slice(0, 4), access(session));

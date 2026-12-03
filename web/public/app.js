@@ -16,6 +16,7 @@ import { blockedDirectionExecutors, directionConversations } from './direction-c
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
+import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
@@ -3579,8 +3580,8 @@ function switchMachine() {
   actionSheet(t('switchMachine'), rows, mobile.matches ? null : trigger, trigger, { position: 'start' });
 }
 
-function loadLaunchOptions(node) {
-  return api(pathWith('/api/agent-launch-options', { node: node.id }));
+function loadLaunchOptions(node, target) {
+  return api(pathWith('/api/agent-launch-options', { node: node.id, target }));
 }
 
 function editLaunchProfile(trigger, form, apply) {
@@ -3733,6 +3734,7 @@ function showTerminalCreation(kind, trigger) {
   const machine = make('button', 'picker-button');
   const session = make('button', 'picker-button');
   const window = make('button', 'picker-button');
+  const launchType = make('button', 'picker-button');
   const name = make('input');
   name.required = kind === 'session';
   name.maxLength = 128;
@@ -3747,17 +3749,32 @@ function showTerminalCreation(kind, trigger) {
     element.append(input);
     return element;
   };
+  const launchTypeField = field('windowLaunchType', launchType);
+  const fields = launchFields({ t, target: 'agent', load: loadLaunchOptions, update, setPicker, edit: editLaunchProfile });
   form.append(field('machine', machine));
   if (kind === 'session') form.append(field('sessionName', name));
   else form.append(field('tmuxSession', session));
   if (kind === 'pane') form.append(field('createWindowOption', window));
+  if (kind !== 'pane') form.append(launchTypeField, fields.element);
   form.append(notice, submit);
 
-  const sessions = () => nodes.find(({ id }) => id === machine.value)?.sessions?.filter(({ pane }) => pane) || [];
+  const selectedNode = () => nodes.find(({ id }) => id === machine.value);
+  const standalone = () => launchType.value === 'agent';
+  const sessions = () => (selectedNode()?.sessions || []).filter(({ pane }) => pane && (!standalone() || !pane.direction));
   const target = () => sessions().find(({ id }) => id === session.value);
-  const update = () => {
+  function update() {
     const ready = kind === 'session' ? name.value.trim() : kind === 'pane' ? window.value : session.value;
-    submit.disabled = !machine.value || !ready;
+    submit.disabled = !machine.value || !ready || !fields.ready;
+  }
+  const configureLaunch = () => {
+    const node = selectedNode();
+    const mayOpenAgent = kind === 'session' ? node?.agentSessionCreation
+      : kind === 'window' && (node?.sessions || []).some(({ pane }) => pane && !pane.direction);
+    const available = mayOpenAgent && node?.sidebar?.launchProfiles;
+    launchTypeField.hidden = !available;
+    setPicker(launchType, t('windowLaunchType'), [
+      { value: 'shell', label: t('terminal') }, ...(available ? [{ value: 'agent', label: t('agent') }] : []),
+    ], launchType.value, refreshLocations);
   };
   const windows = () => {
     if (kind === 'pane') {
@@ -3770,12 +3787,17 @@ function showTerminalCreation(kind, trigger) {
     }
     update();
   };
-  const locations = () => {
+  function refreshLocations() {
+    fields.machine(standalone() ? selectedNode() : null);
     if (kind !== 'session') {
       setPicker(session, t('tmuxSession'), sessions().map(({ id, title }) => ({ value: id, label: title })),
-        active?.node === machine.value ? active.id : undefined, windows);
+        session.value || (active?.node === machine.value ? active.id : undefined), windows);
     }
     windows();
+  }
+  const locations = () => {
+    configureLaunch();
+    refreshLocations();
   };
   setPicker(machine, t('machine'), nodes.map(({ id, name }) => ({ value: id, label: name })),
     scope === 'all' ? active?.node : scope, locations);
@@ -3790,11 +3812,12 @@ function showTerminalCreation(kind, trigger) {
     if (kind !== 'session' && !anchor) return;
     const payload = kind === 'session' ? { node: machine.value, name: name.value.trim() }
       : { node: machine.value, session: destination.id, anchor: anchor.key, split: kind === 'pane' };
-    const enabled = [machine, session, window, name, submit].filter((field) => !field.disabled);
+    const profile = standalone() ? fields.profile() : undefined;
+    const enabled = [machine, session, window, name, launchType, fields.element, submit].filter((field) => !field.disabled);
     for (const field of enabled) field.disabled = true;
     notice.textContent = '';
     try {
-      await createShell(kind, payload, form);
+      await createShell(kind, payload, form, profile);
     } catch (error) {
       notice.textContent = error.message;
     } finally {
@@ -3805,14 +3828,22 @@ function showTerminalCreation(kind, trigger) {
   anchoredSheet(trigger, title, form);
 }
 
-function createShell(kind, payload, form) {
+function createShell(kind, payload, form, profile) {
   return createWithProgress(form, {
-    label: t(terminalCreation[kind][1]) + '…',
-    create: () => api(kind === 'session' ? '/api/sessions' : '/api/panes', 'POST', payload),
+    label: profile ? t('startingCodingAgent') : t(terminalCreation[kind][1]) + '…',
+    async create() {
+      if (!profile) return api(kind === 'session' ? '/api/sessions' : '/api/panes', 'POST', payload);
+      const { node, name, session, anchor: pane } = payload;
+      const destination = kind === 'session' ? { newSession: name } : { session, pane };
+      const receipt = await api('/api/agents', 'POST', { node, ...destination, profile });
+      return receipt.pane || receipt;
+    },
     locate(pane) {
       const machine = onlineMachine(payload.node);
-      const session = machine?.sessions?.find(({ id }) => id === (payload.session || pane.session));
-      const livePane = session && sessionPane(session, pane.key);
+      const session = machine?.sessions?.find(({ id, title }) => pane.session || payload.session
+        ? id === (payload.session || pane.session) : title === payload.name);
+      const livePane = session && (pane.key ? sessionPane(session, pane.key)
+        : session.windows?.flatMap((window) => window.panes).find(({ pane: id }) => id === pane.paneId));
       if (livePane) return { machine, session, pane: livePane };
     },
     open({ machine, session, pane }) {

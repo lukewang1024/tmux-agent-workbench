@@ -1639,7 +1639,8 @@ test('Direction and Executor use shared launch pickers with independent saved co
     sessions: [managed], agents: [],
   };
   const lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: false };
-  const lastExecutor = { ...lastDirection, effort: 'xhigh', no_fast: true };
+  const lastAgent = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'xhigh', no_fast: true };
+  const expectedExecutor = { ...lastAgent, yolo: false };
   const providers = [
     { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true },
     { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], scenes: [], team: false },
@@ -1648,7 +1649,8 @@ test('Direction and Executor use shared launch pickers with independent saved co
   const createdPane = { ...pane, key: '1.2.5.6', session: '$3', window: '@5', pane: '%6', directionExpert: true };
   const title = 'A new direction';
   let publish = false;
-  const options = { providers, lastDirection, lastExecutor, models: [{ id: 'gpt-6.2-sol', efforts: ['high', 'xhigh'] }] };
+  const options = { providers, lastDirection, lastAgent, models: [{ id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', efforts: ['high', 'xhigh', 'ultra'] },
+    { id: 'gpt-6-luna', label: 'gpt-6-luna', efforts: ['low', 'max'] }] };
   const installRoutes = (page) => page.route('**/api/**', (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/session') return route.continue();
@@ -1687,12 +1689,15 @@ test('Direction and Executor use shared launch pickers with independent saved co
     assert.equal(await editor.locator('select, datalist').count(), 0);
     await pick(/^Model · /, 'Custom model');
     await editor.getByRole('textbox', { name: 'Custom model' }).fill('my-codex-model');
-    await pick(/^Reasoning effort · /, 'xhigh');
+    assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · CLI default for this model' }).isDisabled(), true);
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
-    await sheet.getByText(/Custom · Codex · my-codex-model · xhigh · YOLO/).waitFor();
+    await sheet.getByText(/Custom · Codex · my-codex-model · YOLO/).waitFor();
     await sheet.getByRole('button', { name: 'Use last configuration' }).click();
     await choose.click();
-    await pick(/^Reasoning effort · /, 'xhigh');
+    await pick(/^Model · /, 'gpt-6-luna');
+    await editor.getByRole('button', { name: 'Reasoning effort · CLI default' }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'low', 'max']);
+    await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
     await page.keyboard.press('Escape');
     await editor.waitFor({ state: 'hidden' });
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
@@ -1712,12 +1717,12 @@ test('Direction and Executor use shared launch pickers with independent saved co
     await sheet.getByRole('button', { name: /^tmux Session/ }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-    await sheet.getByText(/Last used · Codex · gpt-6.2-sol · xhigh · YOLO · Fast off/).waitFor();
+    await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Fast off/).waitFor();
     await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
     const response = page.waitForResponse('**/api/subdirections');
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await response;
-    assert.deepEqual(writes[1], { node: 'local', session: '$2', direction, name: 'A new executor', profile: lastExecutor });
+    assert.deepEqual(writes[1], { node: 'local', session: '$2', direction, name: 'A new executor', profile: expectedExecutor });
   } finally {
     await page.close();
   }
@@ -1740,10 +1745,77 @@ test('Direction and Executor use shared launch pickers with independent saved co
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
       const picker = touch.locator('#picker-dialog[open][data-presentation="' + expected + '"]');
       await picker.getByRole('button', { name: 'CLI default', exact: true }).tap();
+      assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
       await form.getByRole('button', { name: 'Use this configuration' }).tap();
       await parent.getByText(/Custom · Codex · CLI default/).waitFor();
     } finally { await touch.close(); }
   }
+});
+
+test('a standalone CLI in a new Session window uses its own model and effort catalog', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const anchor = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5', windowName: 'Shell', index: 0 };
+  const created = { ...anchor, key: '1.2.8.17', pane: '%8', window: '@9', windowName: 'Claude Code' };
+  const models = [
+    { id: 'sonnet', label: 'Sonnet', efforts: ['low', 'medium', 'high'] },
+    { id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] },
+  ];
+  let launched;
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sidebar: { launchProfiles: true },
+      sessions: [{ id: anchor.session, title: 'Launch tools', pane: anchor, agentCount: 0,
+        windows: (launched ? [anchor, created] : [anchor]).map((pane, index) => ({ id: pane.window, title: pane.windowName, panes: [pane], index })) }],
+      agents: [],
+    }] } });
+    if (url.pathname === '/api/agent-launch-options') {
+      assert.equal(url.searchParams.get('target'), 'agent');
+      return route.fulfill({ json: { providers: [
+        { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
+        { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
+      ] } });
+    }
+    if (url.pathname === '/api/agents') {
+      launched = route.request().postDataJSON();
+      return route.fulfill({ status: 201, json: { pane: created } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  const select = async (scope, control, option) => {
+    await scope.getByRole('button', { name: control }).click();
+    await page.locator('#picker-options').getByRole('button', { name: option, exact: true }).click();
+  };
+  try {
+    await page.goto(origin + '/sessions');
+    await page.locator('#new-agent').click();
+    const form = page.locator('#sheet-body');
+    await form.getByRole('button', { name: 'Window', exact: true }).click();
+    await select(form, 'Open in window · Terminal', 'Agent');
+    await form.getByText(/Defaults · Codex · CLI default/).waitFor();
+    await form.getByRole('button', { name: 'Choose configuration…' }).click();
+    const editor = page.locator('#launch-profile-dialog');
+    await select(editor, 'CLI · Codex', 'Claude Code');
+    assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
+    assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
+    await select(editor, 'Model · CLI default', 'Opus');
+    await select(editor, 'Reasoning effort · CLI default', 'max');
+    await select(editor, 'Model · Opus', 'Sonnet');
+    await editor.getByRole('button', { name: 'Reasoning effort · CLI default' }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'low', 'medium', 'high']);
+    await page.locator('#picker-options').getByRole('button', { name: 'high', exact: true }).click();
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await form.getByRole('button', { name: 'Create Window', exact: true }).click();
+    await page.locator('#term').waitFor();
+    assert.equal(await page.locator('#terminal-pane').evaluate((button) => button.value), created.key);
+    assert.deepEqual(launched, { node: 'local', session: anchor.session, pane: anchor.key,
+      profile: { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' } });
+  } finally { await page.close(); }
 });
 
 test('a created Terminal opens the authoritative pane once its Session appears', {

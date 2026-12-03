@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, hasThread, sameProcess } from './history.mjs';
+import { loadLaunchCatalog } from './launch-adapters.mjs';
 import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, secret, workbenchState } from './state.mjs';
@@ -178,6 +179,7 @@ export class LocalNode {
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.env = { ...process.env };
+    this.launchCatalog = loadLaunchCatalog(this.env, () => this.models());
     delete this.env.TMUX;
     delete this.env.TMUX_PANE;
   }
@@ -589,14 +591,25 @@ export class LocalNode {
     return {};
   }
 
-  async launchOptions() {
+  async launchOptions({ target }) {
     const options = JSON.parse(await this.coreCommand(['web-launch-profiles'], { useTmux: false }));
-    const models = options.providers.some(({ id }) => id === 'codex') ? await this.models().catch(() => []) : [];
-    return { ...options, models };
+    return this.launchCatalog(options, target);
+  }
+
+  async launchProfile(profile, target) {
+    const args = launchProfileArgs(profile);
+    if (profile?.effort != null) {
+      const { providers } = await this.launchOptions({ target });
+      const model = providers.find(({ id }) => id === profile.tool)?.models.find(({ id }) => id === profile.model);
+      if (!model?.efforts.includes(profile.effort)) {
+        throw new Failure(400, 'Choose a reasoning effort supported by the selected model.');
+      }
+    }
+    return args;
   }
 
   async launch({ session, pane, newSession, role, profile }) {
-    const options = launchProfileArgs(profile);
+    const options = await this.launchProfile(profile, role === undefined ? 'agent' : 'managed');
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);
@@ -635,7 +648,6 @@ export class LocalNode {
   }
 
   async addSubdirection({ session, direction, name, message, profile }) {
-    const options = launchProfileArgs(profile);
     if (typeof session !== 'string' || !/^\$\d+$/.test(session) || !hasThread(direction)) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
@@ -653,6 +665,7 @@ export class LocalNode {
       const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
         .then((value) => value.trim(), () => '');
       if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      const options = await this.launchProfile(profile, 'managed');
       const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name, ...options];
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
@@ -743,7 +756,8 @@ export class LocalNode {
     }
     if (!/^%\d+$/.test(result.pane || '')) return { pane: null };
     const created = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && item.session === live.session);
-    if (!created || created.key.split('.').slice(0, 2).join('.') !== live.key.split('.').slice(0, 2).join('.')) {
+    if (!created) return { pane: null, paneId: result.pane };
+    if (created.key.split('.').slice(0, 2).join('.') !== live.key.split('.').slice(0, 2).join('.')) {
       return { pane: null };
     }
     return { pane: created };
@@ -1494,7 +1508,7 @@ export class LocalNode {
       case 'acknowledge-done': return this.acknowledgeDone(args);
       case 'close-target': return this.closeTarget(args);
       case 'sidebar-sort': return this.setSort(args.sort);
-      case 'launch-options': return this.launchOptions();
+      case 'launch-options': return this.launchOptions(args);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);

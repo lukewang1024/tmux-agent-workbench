@@ -73,6 +73,10 @@ impl Tool {
         }
     }
 
+    fn managed(self) -> bool {
+        self == Self::Codex
+    }
+
     fn team(self) -> bool {
         !matches!(self, Self::Antigravity | Self::Pi)
     }
@@ -398,7 +402,7 @@ impl LaunchSettings {
     }
 
     pub(crate) fn direction_args(&self) -> Result<Vec<String>> {
-        if self.tool != Tool::Codex
+        if !self.tool.managed()
             || self.preset != Preset::Single
             || self.panes
             || self.recommendation.is_some()
@@ -2924,10 +2928,11 @@ fn summary_lines(config: &serde_json::Value, team: bool) -> Result<Vec<String>> 
 }
 
 fn parse_launch_model(input: &str) -> std::result::Result<String, String> {
-    if input.is_empty()
+    let model = input.strip_suffix("[1m]").unwrap_or(input);
+    if model.is_empty()
         || input.len() > 128
         || input.starts_with('-')
-        || !input
+        || !model
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".-_/+:@".contains(&byte))
     {
@@ -3063,6 +3068,7 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
                 "id": tool,
                 "name": tool.label(),
                 "efforts": tool.efforts(),
+                "managed": tool.managed(),
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
             })
