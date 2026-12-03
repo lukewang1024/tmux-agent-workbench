@@ -6,17 +6,18 @@ export function mountPicker(dialog, { root, choice }) {
   const title = dialog.querySelector('#picker-title');
   const list = dialog.querySelector('#picker-options');
 
-  function setPicker(trigger, label, options, value, update, { selectFirst = true } = {}) {
+  function setPicker(trigger, label, options, value, update, { selectFirst = true, placeholder = label } = {}) {
     const selected = options.find((option) => option.value === value) ?? (selectFirst ? options[0] : undefined);
+    const text = selected?.label ?? placeholder;
     trigger.type = 'button';
     trigger.value = selected?.value || '';
     trigger.disabled = !options.length;
     trigger.setAttribute('aria-haspopup', 'dialog');
     trigger.setAttribute('aria-controls', dialog.id);
-    trigger.setAttribute('aria-label', selected ? label + ' · ' + selected.label : label);
+    trigger.setAttribute('aria-label', text === label ? label : label + ' · ' + text);
     trigger.dataset.tooltipOverflow = '.picker-value';
-    if (trigger.textContent !== (selected?.label || label)) {
-      trigger.replaceChildren(make('span', 'picker-value', selected?.label || label), glyph('down'));
+    if (trigger.textContent !== text) {
+      trigger.replaceChildren(make('span', 'picker-value', text), glyph('down'));
     }
     trigger.onclick = () => {
       if (sheet.isOpen) return;
@@ -29,7 +30,7 @@ export function mountPicker(dialog, { root, choice }) {
         const row = choice(option.label, '', () => {
           sheet.close();
           if (option.value === trigger.value) return;
-          setPicker(trigger, label, options, option.value, update, { selectFirst });
+          setPicker(trigger, label, options, option.value, update, { selectFirst, placeholder });
           update?.(option.value);
         });
         row.setAttribute('aria-current', String(option.value === trigger.value));

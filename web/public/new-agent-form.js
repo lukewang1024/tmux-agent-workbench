@@ -32,7 +32,7 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, launch
   let busy = false;
 
   const fields = launchFields({ t, target: 'direction', load: loadOptions, update, setPicker, edit });
-  form.append(label('machine', machine), direction ? label('sessionName', name) : label('tmuxSession', session),
+  form.append(label('machine', machine), direction ? label('sessionName', name) : label('executorTargetDirection', session),
     fields.element, summary, submit);
 
   function label(key, field) {
@@ -52,8 +52,8 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, launch
     fields.machine(direction ? node : null);
     if (!direction) {
       const preferredSession = active?.node === node?.id ? active.pane?.session : undefined;
-      setPicker(session, t('tmuxSession'), managedSessions(node).map(({ id, title }) => ({ value: id, label: title })),
-        preferredSession, update, { selectFirst: !node?.directionSubdirectionCreation });
+      setPicker(session, t('executorTargetDirection'), managedSessions(node).map(({ id, title }) => ({ value: id, label: title })),
+        preferredSession, update, { selectFirst: false, placeholder: t('chooseManagedDirection') });
     }
     update();
   }

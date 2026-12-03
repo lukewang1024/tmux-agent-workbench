@@ -94,10 +94,17 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
         if (hookReview) {
           await page.locator('#new-agent').click();
           await page.locator('#sheet-body').getByRole('button', { name: 'Executor', exact: true }).click();
-          await page.locator('#sheet-body').getByRole('button', { name: /^tmux Session(?: · .+)?$/ }).click();
+          const target = page.locator('#sheet-body').getByRole('button', { name: 'To direction · Select a direction' });
+          assert.equal(await target.textContent(), 'Select a direction');
+          assert.equal(await page.locator('#sheet-body').getByRole('button', { name: 'Add Executor', exact: true }).isDisabled(), true);
+          await target.click();
           await page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }).click();
         } else {
           await page.locator('#groups').getByText(owner.title, { exact: true }).click();
+          await page.locator('#new-agent').click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'Executor', exact: true }).click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'To direction · ' + owner.title }).waitFor();
+          await page.keyboard.press('Escape');
           await page.locator('#detail-direction').click();
         }
         const sheet = page.locator('#sheet-body');

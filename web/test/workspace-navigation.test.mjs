@@ -1714,7 +1714,7 @@ test('Direction and Executor use shared launch pickers with independent saved co
 
     await page.locator('#new-agent').click();
     await sheet.getByRole('button', { name: 'Executor', exact: true }).click();
-    await sheet.getByRole('button', { name: /^tmux Session/ }).click();
+    await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Fast off/).waitFor();
