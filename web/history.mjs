@@ -141,7 +141,7 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
   return rollouts;
 }
 
-async function processEnvironment(pid, defaults = process.env) {
+export async function processEnvironment(pid, defaults = process.env) {
   const environment = process.platform === 'linux'
     ? await readFile('/proc/' + pid + '/environ', 'utf8').catch(() => null) : null;
   if (environment === null) return (name) => defaults[name];

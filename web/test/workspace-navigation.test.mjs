@@ -2052,6 +2052,63 @@ test('the composer explains the paused-goal decision and preserves a draft when 
   } finally { await page.close(); }
 });
 
+test('conversation settings follow provider capabilities and use the same controls', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const agent = { id: 'fixture', kind: 'fixture-cli', title: 'Provider settings', state: 'idle', chat: true,
+    conversation: 'terminal', chatFeatures: { model: true, permission: true, speed: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const models = [{ id: 'example', label: 'Example', efforts: ['standard', 'max'],
+    defaultEffort: 'standard', effortLabelKey: 'modelMode' }];
+  const profiles = [{ id: 'default', mode: 'default', labelKey: 'permission_providerDefault' },
+    { id: 'plan', mode: 'plan', labelKey: 'permission_plan' }];
+  const status = { inputReady: true, model: 'example', label: 'Example', effort: 'standard',
+    permission: profiles[0], speedModes: ['standard', 'fast'], speed: 'standard' };
+  const writes = [];
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (request.method() === 'POST') {
+      const body = request.postDataJSON();
+      writes.push([pathname, body.effort || body.permission || body.action]);
+      if (pathname === '/api/chat-settings') { status.effort = body.effort; return route.fulfill({ json: { model: body.model, effort: body.effort } }); }
+      if (pathname === '/api/chat-permission') status.permission = profiles[1];
+      if (pathname === '/api/chat-speed') { status.speed = 'fast'; return route.fulfill({ json: { model: 'example', speed: 'fast' } }); }
+      return route.fulfill({ json: {} });
+    }
+    if (pathname === '/api/chat-settings') return route.fulfill({ json: { ...status, models } });
+    if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-settings').click();
+    const form = page.locator('#sheet-body');
+    await form.getByRole('button', { name: 'Context mode · standard' }).click();
+    await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
+    await form.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#chat-settings-label').getByText('example · max', { exact: true }).waitFor();
+    await page.locator('#chat-permission').click();
+    await form.getByRole('button', { name: 'Permissions · Provider default' }).click();
+    await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
+    await form.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#chat-permission-label').getByText('Plan', { exact: true }).waitFor();
+    const speed = page.locator('#chat-speed');
+    assert.equal(await speed.getAttribute('aria-keyshortcuts'), null);
+    await speed.press('Shift+Enter');
+    await page.locator('#chat-settings-label').getByText('example · max · fast', { exact: true }).waitFor();
+    assert.deepEqual(writes, [['/api/chat-settings', 'max'], ['/api/chat-permission', 'plan'], ['/api/chat-speed', 'toggle']]);
+  } finally { await page.close(); }
+});
+
 test('terminal-backed conversations retry or delete failed prompts without requesting Codex controls', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

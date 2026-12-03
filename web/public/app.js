@@ -1940,15 +1940,20 @@ function paintComposer() {
   stop.classList.toggle('secondary-stop', !sendButton.hidden);
   const settings = byId('chat-settings');
   settings.hidden = !features.model;
-  settings.disabled = Boolean(inputBlock) || disconnected;
+  settings.disabled = Boolean(inputBlock) || activeChatStatus()?.modelWritable === false || disconnected;
   const { pending: queued, model, permission } = chatState.settings(key);
-  chatSpeed.hidden = !features.speed;
+  const supportedSpeeds = activeChatStatus()?.speedModes;
+  const hasUltrafast = !supportedSpeeds || supportedSpeeds.includes('ultrafast');
+  chatSpeed.hidden = !features.speed || supportedSpeeds?.length === 0;
   chatSpeed.disabled = !ready || submitting || changingSpeed || disconnected;
+  chatSpeed.toggleAttribute('data-ultrafast', hasUltrafast);
+  if (hasUltrafast) chatSpeed.setAttribute('aria-keyshortcuts', 'Shift+Enter');
+  else chatSpeed.removeAttribute('aria-keyshortcuts');
   chatSpeed.dataset.speed = model?.speed || '';
   chatSpeed.toggleAttribute('data-accelerated', ['fast', 'ultrafast'].includes(model?.speed));
   const speedLabel = [t('chatSpeed'), model?.speed && t('speed_' + model.speed)].filter(Boolean).join(' · ');
   chatSpeed.setAttribute('aria-label', speedLabel);
-  chatSpeed.dataset.tooltip = speedLabel + '\n' + t('chatSpeedHint');
+  chatSpeed.dataset.tooltip = speedLabel + '\n' + t(hasUltrafast ? 'chatSpeedHint' : 'chatSpeedBasicHint');
   syncSpeedControl(key);
   const reading = chatStatusRead?.key !== key || chatStatusRead.loading;
   const modelText = model ? modelStatusLabel(model) : t(reading ? 'loadingModelStatus' : 'modelStatusUnavailable');
@@ -2042,6 +2047,8 @@ function refreshChatStatus(force = false) {
       if (!current()) return;
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
       if (Object.hasOwn(settings, 'goal')) observed.goal = settings.goal;
+      if (typeof settings.modelWritable === 'boolean') observed.modelWritable = settings.modelWritable;
+      if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
@@ -2138,6 +2145,10 @@ async function showChatSettings() {
     const { models, model, effort } = status;
     chatState.observeSettings(key, status);
     paintComposer();
+    if (!Array.isArray(models) || !models.length) {
+      wait.textContent = t('modelOptionsUnavailable');
+      return;
+    }
     const form = make('form', 'workspace-form');
     const modelPicker = make('button', 'picker-button');
     const effortPicker = make('button', 'picker-button');
@@ -2159,9 +2170,12 @@ async function showChatSettings() {
 
     const updateEfforts = (value, preferred) => {
       const selected = models.find(({ id }) => id === value);
+      if (!selected) return;
       const options = selected.efforts.map((level) => ({ value: level, label: t('effort_' + level) }));
       const effortValue = selected.efforts.includes(preferred) ? preferred : selected.defaultEffort;
-      setPicker(effortPicker, t('thinkingLevel'), options, effortValue);
+      const label = t(selected.effortLabelKey || 'thinkingLevel');
+      effortLabel.firstChild.textContent = label;
+      setPicker(effortPicker, label, options, effortValue);
       effortLabel.hidden = !options.length;
     };
     const modelOptions = models.map(({ id, label }) => ({ value: id, label: (label || id).toLowerCase() }));
@@ -2396,10 +2410,11 @@ async function showPermissionSettings() {
     let applying = false;
     const update = () => {
       const yolo = picker.value === 'mode:yolo';
+      const profile = profiles.find(({ id }) => id === picker.value);
       const blocked = active?.state === 'blocked';
       const queued = !settingsReady();
       description.textContent = [
-        yolo ? t('yoloScope') : profiles.find(({ id }) => id === picker.value)?.description,
+        yolo ? t('yoloScope') : profile?.descriptionKey ? t(profile.descriptionKey) : profile?.description,
         queued && t(blocked ? 'permissionAfterBlock' : 'settingsNextTurn'),
       ].filter(Boolean).join(' ');
       description.hidden = !description.textContent;

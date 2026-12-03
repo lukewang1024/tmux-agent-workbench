@@ -1,9 +1,13 @@
+import { Failure } from './state.mjs';
+
 // A terminal composer is recognized by its cursor and surrounding controls, not by
 // a prompt glyph alone. Unknown screens stay in the terminal control path.
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const border = /^\s*─{8,}\s*$/u;
 const traeBorders = [/^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u];
 const imagePrefix = /^❯\s*/u;
+const screenRows = ({ text }) => text.split('\n').map(stripStyle);
+const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
 
 function frame({ rows, cursor }, top = border, bottom = top) {
   const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
@@ -86,10 +90,11 @@ function imageDraft(screen, prompt) {
   return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
 }
 
-function terminal(read, { cursorProbe = 'End', history, imagePrompt, permissions, operations = {}, features = {} } = {}) {
+function terminal(read, { cursorProbe = 'End', history, imagePrompt, permissions, controls, operations = {}, features = {} } = {}) {
   return Object.freeze({
-    mode: 'terminal', history, cursorProbe, permissions,
-    features: Object.freeze({ ...(imagePrompt && { images: true }), ...(permissions && { permission: true }), ...features }),
+    mode: 'terminal', history, cursorProbe, permissions, controls,
+    features: Object.freeze({ ...(imagePrompt && { images: true }), ...(permissions && { permission: true }),
+      ...(controls?.changeModel && { model: true }), ...(controls?.changeSpeed && { speed: true }), ...features }),
     operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
     read({ text, cursor, x }) {
       const raw = text.split('\n');
@@ -101,6 +106,121 @@ function terminal(read, { cursorProbe = 'End', history, imagePrompt, permissions
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
   });
 }
+
+// Native controls are acted on only after the visible composer and the CLI's
+// own slash suggestion agree. Some CLIs send unknown slash strings as chat.
+export function terminalCommandDraft({ text, cursor, x }, command) {
+  const line = screenRows({ text })[cursor];
+  return Boolean(line && imagePrefix.test(line) && line.replace(imagePrefix, '').trimEnd() === command && x === command.length + 2);
+}
+
+export function terminalSlash(screen, command) {
+  if (!terminalCommandDraft(screen, command)) return false;
+  const { text, cursor } = screen;
+  const rows = screenRows({ text });
+  const suggestion = (line) => {
+    const value = line.trim().replace(/^[›❯>]\s*/u, '');
+    return value.startsWith(command + '  ') && value.length > command.length + 2;
+  };
+  return rows.slice(cursor + 1, cursor + 15).some(suggestion)
+    || rows.slice(Math.max(0, cursor - 8), cursor).some((line) => /^\s*[›❯>]\s*/u.test(line) && suggestion(line));
+}
+
+function traeMenu(screen, heading) {
+  const rows = screenRows(screen);
+  const start = rows.findLastIndex((line) => line.trim() === heading);
+  if (start < 0 || !rows.slice(start + 1).some((line) => /^\s*Press enter to confirm or esc to go back/i.test(line))) return;
+  return rows.slice(start + 1, rows.findIndex((line, index) => index > start
+    && /^\s*Press enter to confirm or esc to go back/i.test(line)));
+}
+
+function numberedOptions(rows) {
+  return rows.flatMap((line) => {
+    const match = /^\s*(❯\s*)?(\d+)\.\s+(\S.*?)(?=\s{2,}|$)/u.exec(line);
+    if (!match) return [];
+    return [{ label: match[3].replace(/\s+(?:\(current\)|✔)$/i, ''), selected: Boolean(match[1]) }];
+  });
+}
+
+function traeModelMenu(screen) {
+  const rows = traeMenu(screen, 'Select Model and Effort');
+  if (!rows) return;
+  const variants = rows.flatMap((line) => {
+    const match = /^\s*(❯\s*)?([^\s].*?)\s+\/\s+(\S+)(?:\s+\(current\))?\s{2,}/u.exec(line);
+    return match ? [{ model: match[2], label: match[3].toLowerCase(), selected: Boolean(match[1]) }] : [];
+  });
+  return { models: numberedOptions(rows), variants };
+}
+
+const traePermissionOptions = Object.freeze([
+  { id: 'default', mode: 'default', labelKey: 'permission_providerDefault', name: 'Default' },
+  { id: 'plan', mode: 'plan', labelKey: 'permission_plan', name: 'Plan' },
+  { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort', name: 'Auto' },
+  { id: 'full-access', mode: 'fullAccess', labelKey: 'fullAccessPermission', name: 'Full Access',
+    descriptionKey: 'permission_providerFullAccessScope' },
+]);
+
+function traeStatus(screen) {
+  const rows = screenRows(screen);
+  const view = { rows, cursor: screen.cursor };
+  const box = frame(view, ...traeBorders) || frame(view);
+  const footer = box?.footer.match(/^\s*(\S.*?)\s+·\s+Context \d+% left\b(.*)$/m);
+  if (!footer) return {};
+  const model = footer[1].replace(/ \(MAX\)$/i, '');
+  const variant = model === footer[1] ? 'standard' : 'max';
+  const change = rows.slice(0, box.before).findLast((line) => /^\s*[◆•]\s+Model changed to /.test(line));
+  const last = change?.trim().split(/\s+/).at(-1);
+  const effort = change && last && effortText.test(last) && change.includes('Model changed to ' + model + ' ') ? last.toLowerCase() : null;
+  const mode = /\b(Plan|Auto|Full Access) mode\b/i.exec(footer[2])?.[1] || 'Default';
+  const permission = traePermissionOptions.find(({ name }) => name.toLowerCase() === mode.toLowerCase());
+  return { model, variant, effort, permission };
+}
+
+const traePermissions = Object.freeze({
+  read: (screen) => traeStatus(screen).permission,
+  options: () => traePermissionOptions,
+  async change(menu, option) {
+    const read = (screen) => {
+      const rows = traeMenu(screen, 'Update Model Permissions');
+      return rows && numberedOptions(rows);
+    };
+    await menu.open('/permissions', read);
+    await menu.choose(read, ({ label }) => label === option.name);
+    const applied = (screen) => traeStatus(screen).permission?.id === option.id;
+    if (option.id === 'full-access') {
+      const confirmation = (screen) => {
+        const rows = traeMenu(screen, 'Enable full access?');
+        const options = rows && numberedOptions(rows);
+        return options?.some(({ label }) => label === 'Yes, continue anyway')
+          && options.some(({ label }) => label === 'Cancel') ? options : null;
+      };
+      const requiresConfirmation = await menu.wait((screen) => confirmation(screen) ? 'confirmation' : applied(screen) ? 'applied' : null);
+      if (requiresConfirmation === 'confirmation') {
+        await menu.follow(confirmation);
+        await menu.choose(confirmation, ({ label }) => label === 'Yes, continue anyway');
+      }
+    }
+    await menu.wait(applied);
+  },
+});
+
+const traeControls = Object.freeze({
+  models: (node, entry) => node.traeConversationModels(entry),
+  read: traeStatus,
+  async changeModel(menu, { id, label, effortLabelKey }, effort) {
+    const picker = await menu.open('/model', traeModelMenu);
+    if (picker.variants.length) throw new Failure(409, 'The Agent is already choosing a model mode.');
+    const matches = (name) => [id, label].some((value) => value.toLowerCase() === name.toLowerCase());
+    await menu.type(id);
+    await menu.choose((screen) => traeModelMenu(screen)?.models, ({ label }) => matches(label));
+    await menu.choose((screen) => traeModelMenu(screen)?.variants, (option) => matches(option.model) && option.label === effort);
+    return menu.wait((screen) => {
+      const status = traeStatus(screen);
+      return status.model && matches(status.model)
+        && (effortLabelKey === 'modelMode' ? status.variant : status.effort) === effort;
+    });
+  },
+});
 
 const claudePermissionOptions = Object.freeze([
   { id: 'manual', mode: 'manual', labelKey: 'permission_manual', marker: 'manual mode on' },
@@ -121,7 +241,103 @@ const claudePermissions = Object.freeze({
     return claudePermissionOptions.filter(({ id }, index) => index < 3 || id === current?.id);
   },
 });
-const traeAdapter = terminal(trae, { history: 'trae', imagePrompt: { prefix: imagePrefix, borders: traeBorders } });
+
+function claudeModelMenu(screen) {
+  const rows = screenRows(screen);
+  const start = rows.findLastIndex((line) => line.trim() === 'Select model');
+  if (start < 0 || !rows.slice(start + 1).some((line) => /s to use this session only.*Esc to cancel/.test(line))) return;
+  const options = rows.slice(start + 1);
+  const effort = options.find((line) => /←\/→ to adjust/.test(line))
+    ?.match(/\b(low|medium|high|xhigh|max) effort\b/i)?.[1]?.toLowerCase();
+  return { models: numberedOptions(options), effort };
+}
+
+function claudeStatus(screen) {
+  const rendered = screenRows(screen);
+  const rows = rendered.slice(0, screen.cursor);
+  const announcement = rows.findLast((line) => /^\s*⎿\s*(?:Set model to|Kept model as)\b/.test(line));
+  const header = rows.findLast((line) => /^\s*▝\S+\s{2,}.+? · /.test(line));
+  const source = announcement?.replace(/^\s*⎿\s*(?:Set model to|Kept model as)\s+/, '')
+    || header?.trim().replace(/^▝\S+\s{2,}/, '').split(' · ', 1)[0];
+  const model = source?.split(/\s+(?:for this session only|with (?:low|medium|high|xhigh|max) effort)\b/)[0]
+    .replace(/ \(default\)$/i, '').trim();
+  const changedEffort = rows.findLast((line) => /^\s*⎿\s*Set effort level to (?:low|medium|high|xhigh|max)\b/.test(line));
+  const effort = changedEffort && rows.lastIndexOf(changedEffort) > rows.lastIndexOf(announcement)
+    ? changedEffort.match(/\bSet effort level to (\w+)\b/)?.[1]
+    : source?.match(/\bwith (low|medium|high|xhigh|max) effort\b/i)?.[1]?.toLowerCase()
+      || rows.findLast((line) => / · \/effort\s*$/.test(line))?.match(/\b(low|medium|high|xhigh|max) · \/effort/i)?.[1]?.toLowerCase();
+  const fastNotices = rows.filter((line) => /^\s*⎿\s*Fast mode (?:ON|OFF|unavailable:)/i.test(line));
+  const lastFast = fastNotices.at(-1);
+  const indicator = rendered.slice(Math.max(0, screen.cursor - 2), screen.cursor + 4)
+    .some((line) => /^\s*(?:↯\s*❯|❯\s*↯|↯(?:\s+Fast mode)?\s*(?:·|$))/u.test(line));
+  return { model, effort, fastNotices, fastUnavailable: Boolean(lastFast?.match(/Fast mode unavailable:/i)),
+    speed: indicator || /Fast mode ON\b/.test(lastFast || '') ? 'fast' : 'standard' };
+}
+
+function matchesClaudeModel(option, current) {
+  const normalize = (value) => value?.toLowerCase().replace(/^claude[- ]/, '').replace(/[.\s]+/g, '-');
+  return [option.id, option.label, option.resolved].some((value) => value && normalize(value) === normalize(current));
+}
+
+const claudeControls = Object.freeze({
+  profile: (node, entry) => node.claudeConversationProfile(entry),
+  models: (node, entry) => node.claudeConversationModels(entry),
+  read: claudeStatus,
+  matchesModel: matchesClaudeModel,
+  speeds(status, option, profile) {
+    return !profile?.gateway && status?.model && !status.fastUnavailable && option?.fast ? ['standard', 'fast'] : [];
+  },
+  async changeSpeed(menu, option, before) {
+    const wanted = before.speed === 'fast' ? 'standard' : 'fast';
+    await menu.command('/fast', wanted === 'fast' ? 'on' : 'off', (screen) => {
+      const status = claudeStatus(screen);
+      return matchesClaudeModel(option, status.model) && status.speed === before.speed && !status.fastUnavailable;
+    });
+    const status = await menu.wait((screen) => {
+      const observed = claudeStatus(screen);
+      if (!observed.fastNotices.length || observed.fastNotices.join('\n') === before.fastNotices.join('\n')) return;
+      return observed;
+    });
+    return !status.fastUnavailable && status.speed === wanted && matchesClaudeModel(option, status.model)
+      ? { model: option.id, speed: wanted } : { unconfirmed: true };
+  },
+  async changeModel(menu, option, effort) {
+    const readOptions = (screen) => claudeModelMenu(screen)?.models;
+    const match = ({ label }) => label === option.label;
+    await menu.open('/model', claudeModelMenu);
+    await menu.choose(readOptions, match, null);
+    const selected = (screen) => {
+      const view = claudeModelMenu(screen);
+      return view?.models.some((item) => item.selected && match(item)) ? view : null;
+    };
+    if (effort) {
+      const levels = option.efforts;
+      const first = await menu.wait(selected);
+      let current = levels.indexOf(first.effort);
+      const wanted = levels.indexOf(effort);
+      if (current < 0 || wanted < 0) throw new Failure(409, 'The Agent did not expose a usable thinking level.');
+      while (current !== wanted) {
+        const next = current + Math.sign(wanted - current);
+        await menu.press(current < wanted ? 'Right' : 'Left', (screen) => selected(screen)?.effort === levels[current]);
+        await menu.wait((screen) => selected(screen)?.effort === levels[next]);
+        current = next;
+      }
+    }
+    // "s" applies the selection to this session. Enter would make it the
+    // launch default for other conversations that use the same Claude profile.
+    await menu.press('s', (screen) => {
+      const view = selected(screen);
+      return Boolean(view && (!effort || view.effort === effort));
+    });
+    return menu.wait((screen) => {
+      if (claudeModelMenu(screen)) return false;
+      const status = claudeStatus(screen);
+      return status.model && matchesClaudeModel(option, status.model) && (!effort || status.effort === effort);
+    });
+  },
+});
+const traeAdapter = terminal(trae, { history: 'trae', imagePrompt: { prefix: imagePrefix, borders: traeBorders },
+  permissions: traePermissions, controls: traeControls, operations: { changeSettings: 'changeTerminalSettings' } });
 const codex = Object.freeze({
   mode: 'native', history: 'codex', hookThread: true,
   features: Object.freeze({ images: true, model: true, permission: true, speed: true,
@@ -136,7 +352,8 @@ const codex = Object.freeze({
 });
 const adapters = new Map([
   ['codex', codex],
-  ['claude', terminal(claude, { history: 'claude', imagePrompt: { prefix: imagePrefix, borders: [] }, permissions: claudePermissions })],
+  ['claude', terminal(claude, { history: 'claude', imagePrompt: { prefix: imagePrefix, borders: [] }, permissions: claudePermissions,
+    controls: claudeControls, operations: { changeSettings: 'changeTerminalSettings', changeSpeed: 'changeTerminalSpeed' } })],
   ['trae', traeAdapter], ['traex', traeAdapter],
   ['opencode', terminal(opencode, { cursorProbe: 'Right' })],
   ['pi', terminal(pi)], ['antigravity', terminal(antigravity)],

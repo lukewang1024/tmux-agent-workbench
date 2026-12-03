@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { conversationAdapter } from '../conversation-adapters.mjs';
+import { conversationAdapter, terminalSlash } from '../conversation-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const line = '──────────────────────────';
@@ -52,6 +52,33 @@ test('terminal image drafts match native attachments without treating surroundin
   assert.equal(adapter.imageCount(claude('❯ /private/image.jpg', 20)), null);
 });
 
+test('native settings require the provider to suggest the exact command at the live composer', () => {
+  const above = screen(['  ❯ /model  Switch model', line, '❯ /model', line], 2, 8);
+  const below = screen([line, '❯ /model', line, '  /model  Choose model'], 1, 8);
+  assert.equal(terminalSlash(above, '/model'), true);
+  assert.equal(terminalSlash(below, '/model'), true);
+  assert.equal(terminalSlash(screen([line, '❯ /model', line, '  /model-info  Choose model'], 1, 8), '/model'), false);
+  assert.equal(terminalSlash({ ...above, x: 2 }, '/model'), false);
+  assert.equal(terminalSlash({ ...above, cursor: 0 }, '/model'), false);
+});
+
+test('native status keeps Trae context mode separate from thinking level and reports Claude Fast availability', () => {
+  const trae = conversationAdapter('trae');
+  const current = trae.controls.read(screen(['◆ Model changed to Example medium', line, '❯', line,
+    '  Example (MAX) · Context 100% left · /work    Auto mode'], 2, 2));
+  assert.deepEqual({ model: current.model, variant: current.variant, effort: current.effort, permission: current.permission.id },
+    { model: 'Example', variant: 'max', effort: 'medium', permission: 'auto' });
+  const claude = conversationAdapter('claude');
+  const fast = claude.controls.read(screen(['▝▜██████▀  Opus 5.5 with high effort · API Usage Billing',
+    '  ⎿  Fast mode ON', line, '❯', line], 3, 2));
+  assert.equal(fast.speed, 'fast');
+  assert.deepEqual(claude.controls.speeds(fast, { fast: true }, {}), ['standard', 'fast']);
+  assert.deepEqual(claude.controls.speeds(fast, { fast: true }, { gateway: true }), []);
+  const unavailable = claude.controls.read(screen(['▝▜██████▀  Opus 5.5 · API Usage Billing',
+    '  ⎿  Fast mode unavailable: account does not support it', line, '❯', line], 3, 2));
+  assert.deepEqual(claude.controls.speeds(unavailable, { fast: true }, {}), []);
+});
+
 test('terminal permission controls verify the provider mode and leave drafts untouched', async () => {
   const node = new LocalNode({});
   const pane = { key: '1.2.3.4', pane: '%3' };
@@ -77,11 +104,42 @@ test('terminal permission controls verify the provider mode and leave drafts unt
   assert.deepEqual(keys, ['BTab', 'BTab']);
 });
 
+test('Claude speed toggles only the supported tier and waits for the native confirmation', async () => {
+  const node = new LocalNode({});
+  const pane = { key: '1.2.3.4', pane: '%3' };
+  const entry = { id: 'fixture', kind: 'claude', pane, thread: null, state: 'idle', chat: true, conversation: 'terminal' };
+  const request = { agent: entry.id, pane: pane.key };
+  let draft = '';
+  const output = [];
+  const commands = [];
+  node.catalog = async () => ({ agents: [entry] });
+  node.claudeConversationProfile = async () => ({ gateway: false });
+  node.claudeConversationModels = async () => [{ id: 'opus', label: 'Opus', resolved: 'claude-opus-5-5', fast: true }];
+  node.agentScreen = async () => {
+    const start = ['▝▜██████▀  Opus 5.5 · API Usage Billing', ...output];
+    if (draft === '/fast') start.push('  ❯ /fast  Toggle fast mode (Opus)');
+    return screen([...start, line, '❯ ' + draft, line, '  ⏸ manual mode on'], start.length + 1, 2 + draft.length);
+  };
+  node.tmux = async (args) => {
+    if (args.at(-2) === '-l') draft += args.at(-1);
+    if (args.at(-1) === 'Enter') {
+      commands.push(draft);
+      output.push('  ⎿  Fast mode ' + (draft.endsWith('on') ? 'ON' : 'OFF'));
+      draft = '';
+    }
+  };
+  await assert.rejects(node.changeSpeed({ ...request, action: 'ultrafast' }), { status: 400 });
+  assert.deepEqual(await node.changeSpeed({ ...request, action: 'toggle' }), { model: 'opus', speed: 'fast' });
+  assert.deepEqual(await node.changeSpeed({ ...request, action: 'toggle' }), { model: 'opus', speed: 'standard' });
+  assert.deepEqual(commands, ['/fast on', '/fast off']);
+});
+
 test('a terminal prompt uses the verified recipient, preserves a lookalike draft, and reuses the receipt', async () => {
   const node = new LocalNode({});
   const pane = { key: '1.2.3.4', pane: '%3' };
   const record = { id: 'agent', kind: 'claude', chat: true, conversation: 'terminal', state: 'idle', pane, thread: null };
   node.catalog = async () => ({ agents: [record] });
+  node.claudeConversationModels = async () => [];
   const messages = [];
   const keys = [];
   let view = claude();
@@ -100,12 +158,12 @@ test('a terminal prompt uses the verified recipient, preserves a lookalike draft
   assert.equal((await send('line one\r\nline two', id)).submittedAt, first.submittedAt);
   assert.deepEqual(messages, ['line one\nline two']);
   assert.deepEqual(keys, []);
-  assert.deepEqual(await node.settings({ agent: record.id, pane: pane.key }), { inputReady: true });
-  await assert.rejects(node.changeSpeed({ agent: record.id, pane: pane.key }), { status: 409 });
+  assert.deepEqual(await node.settings({ agent: record.id, pane: pane.key }), { inputReady: true, speedModes: [], models: [] });
+  await assert.rejects(node.changeSpeed({ agent: record.id, pane: pane.key, action: 'toggle' }), { status: 409 });
   const summary = () => node.settings({ agent: record.id, pane: pane.key, summary: true });
-  assert.deepEqual(await summary(), { inputReady: true });
+  assert.deepEqual(await summary(), { inputReady: true, speedModes: [] });
   view = screen(['Claude Code', 'Choose the text style that looks best'], 1, 0);
-  assert.deepEqual(await summary(), { inputReady: false });
+  assert.deepEqual(await summary(), { inputReady: false, speedModes: [] });
 
   view = claude('❯ Try "help"');
   node.tmux = async (args) => {

@@ -5,6 +5,7 @@ export function bindChatSpeed(control, change) {
   let press;
   let context;
   const cancel = () => { press = undefined; };
+  const action = (alternate) => alternate && control.hasAttribute('data-ultrafast') ? 'ultrafast' : 'toggle';
 
   control.addEventListener('pointerdown', (event) => {
     if (!event.isPrimary || event.button !== 0 || control.disabled) return;
@@ -25,13 +26,13 @@ export function bindChatSpeed(control, change) {
     const releasedOnControl = control.contains(document.elementFromPoint(event.clientX, event.clientY));
     const inside = releasedOnControl && !moved(event);
     cancel();
-    if (inside && !control.disabled) change(held ? 'ultrafast' : 'toggle');
+    if (inside && !control.disabled) change(action(held));
   });
   control.addEventListener('contextmenu', (event) => event.preventDefault());
   control.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
-    if (!event.repeat && !control.disabled) change(event.key === 'Enter' && event.shiftKey ? 'ultrafast' : 'toggle');
+    if (!event.repeat && !control.disabled) change(action(event.key === 'Enter' && event.shiftKey));
   });
   control.addEventListener('click', (event) => {
     // Pointer gestures and keyboard presses are handled above. Retain

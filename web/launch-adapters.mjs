@@ -43,21 +43,32 @@ function queryModels(tool, args, env, initialize, read, cwd = homedir()) {
   });
 }
 
-function claudeModels(env) {
+function claudeModels(env, project = (models) => models.filter((item) => item.value !== 'default').map((item) => ({
+  id: item.value, label: item.displayName, efforts: item.supportedEffortLevels,
+}))) {
   // Read-only SDK initialization, without sending a prompt or creating a session on disk.
   return queryModels('claude', ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--verbose', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', 'user'],
   env, { type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }, (message) => {
     if (message?.type !== 'control_response' || message.response?.request_id !== 'models') return;
     const models = message.response.response?.models;
-    return (Array.isArray(models) ? models : []).filter((item) => typeof item?.value === 'string' && item.value !== 'default').map((item) => ({
-      id: item.value, label: item.displayName, efforts: item.supportedEffortLevels,
-    }));
+    return project((Array.isArray(models) ? models : []).filter((item) => typeof item?.value === 'string'));
   });
 }
 
-function traeModels(env) {
-  return queryModels('traex', ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.hooks=false'],
+export async function readClaudeConversationModels(env) {
+  return claudeModels(env, (models) => models.flatMap((model) => {
+    if (!modelId.test(model.value) || typeof model.displayName !== 'string') return [];
+    const efforts = [...new Set((Array.isArray(model.supportedEffortLevels) ? model.supportedEffortLevels : [])
+      .filter((effort) => /^(?:low|medium|high|xhigh|max)$/.test(effort)))];
+    const resolved = typeof model.resolvedModel === 'string' && modelId.test(model.resolvedModel) ? model.resolvedModel : null;
+    return [{ id: model.value, label: model.displayName.slice(0, 100), resolved, efforts,
+      defaultEffort: efforts.includes('medium') ? 'medium' : efforts[0] || null, fast: model.supportsFastMode === true }];
+  }));
+}
+
+function traeModels(env, executable = 'traex') {
+  return queryModels(executable, ['app-server', '--listen', 'stdio://', '-c', 'mcp_servers={}', '-c', 'features.hooks=false'],
     env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
       clientInfo: { name: 'tmux-agent-workbench', version: '1.0.0' },
     } }, (message, send) => {
@@ -69,11 +80,28 @@ function traeModels(env) {
       if (message?.id !== 2) return;
       const models = message.result?.data;
       return (Array.isArray(models) ? models : []).filter((item) => item && !item.hidden).map((item) => ({
-        id: item.model || item.id, label: item.displayName,
+        id: item.model || item.id, label: item.displayName, defaultEffort: item.defaultReasoningEffort,
+        maxMode: Number.isSafeInteger(item.maxContextWindow) && item.maxContextWindow > item.contextWindow
+          && item.defaultReasoningEffort !== 'none',
         efforts: Array.isArray(item.supportedReasoningEfforts)
           ? item.supportedReasoningEfforts.map((effort) => effort?.reasoningEffort || effort) : [],
       }));
     });
+}
+
+export async function readTraeConversationModels(env, executable) {
+  const models = new Map();
+  for (const { id, label, efforts, defaultEffort, maxMode } of await traeModels(env, executable)) {
+    if (typeof id !== 'string' || !modelId.test(id)) continue;
+    // The interactive picker uses Standard/Max for context variants. Its
+    // reasoning menu is separate on versions that advertise reasoning levels.
+    const levels = [...new Set(efforts.filter((effort) => /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/.test(effort)))];
+    models.set(id, { id, label: typeof label === 'string' ? label.slice(0, 100) : id,
+      efforts: levels.length ? levels : ['standard', ...(maxMode ? ['max'] : [])],
+      defaultEffort: levels.includes(defaultEffort) ? defaultEffort : levels[0] || 'standard',
+      effortLabelKey: levels.length ? 'thinkingLevel' : 'modelMode' });
+  }
+  return [...models.values()];
 }
 
 async function claudeTraeModels(env) {
@@ -129,13 +157,13 @@ async function piModels(env) {
 // Providers share the launch form, while each adapter selects its own metadata source.
 const adapters = {
   codex: { managed: true, controls: ['permission', 'speed'], load: (_, readCodex) => readCodex() },
-  claude: { load: claudeModels },
+  claude: { load: (env) => claudeModels(env) },
   'claude-trae': { load: claudeTraeModels, customModel: false },
   opencode: { load: opencodeModels },
   antigravity: { load: antigravityModels },
   gemini: { load: geminiModels },
   pi: { load: piModels },
-  traex: { load: traeModels },
+  traex: { load: (env) => traeModels(env) },
 };
 
 function projectModels(provider, models) {

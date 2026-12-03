@@ -1,16 +1,16 @@
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
-import { History, activeTraeRollouts, hasThread, sameProcess } from './history.mjs';
-import { loadLaunchCatalog } from './launch-adapters.mjs';
-import { conversationAdapter } from './conversation-adapters.mjs';
+import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
+import { loadLaunchCatalog, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, secret, workbenchState } from './state.mjs';
@@ -156,12 +156,21 @@ function launchProfileArgs(profile) {
   return ['--profile=' + json];
 }
 
+function terminalModel(models, activeModel, controls) {
+  if (!activeModel || !models) return undefined;
+  const matches = (option) => controls.matchesModel
+    ? controls.matchesModel(option, activeModel) : option.id.toLowerCase() === activeModel.toLowerCase();
+  return models.find((option) => option.id !== 'default' && matches(option)) || models.find(matches);
+}
+
 export class LocalNode {
   watches = new Map();
   recentSnapshot = null;
   recentThreads = new WeakMap();
   recentModels = null;
   agentProcesses = new WeakMap();
+  terminalCatalogs = new Map();
+  terminalControls = new Set();
   agentRollouts = new WeakMap();
   promptReceipts = new Map();
   queueReads = new Map();
@@ -1080,7 +1089,7 @@ export class LocalNode {
     const unavailable = () => new Failure(409, 'Check the Agent terminal before trying again.', 'agent_composer_unavailable');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before sending this message.', 'agent_terminal_draft');
     const adapter = conversationAdapter(entry.kind);
-    if (!adapter || !canSend(entry)) throw unavailable();
+    if (!adapter || !canSend(entry) || this.terminalControls.has(entry.pane.key)) throw unavailable();
     const read = async () => {
       const screen = await this.agentScreen(entry.pane);
       const composer = adapter.read(screen);
@@ -1095,7 +1104,7 @@ export class LocalNode {
     let submittedAt;
     const check = async (attached = 0) => {
       const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
-      if (!canSend(current) || current.kind !== entry.kind) throw unavailable();
+      if (!canSend(current) || current.kind !== entry.kind || this.terminalControls.has(entry.pane.key)) throw unavailable();
       if (attached) {
         const screen = await this.agentScreen(current.pane);
         if (!screen.bracketed || adapter.imageCount(screen) !== attached) throw draft();
@@ -1214,23 +1223,233 @@ export class LocalNode {
     return goal === undefined ? settings : { ...settings, goal };
   }
 
-  async readTerminalSettings(entry) {
+  async readTerminalSettings(entry, { summary }) {
     const adapter = conversationAdapter(entry.kind);
-    const screen = await this.agentScreen(entry.pane).catch(() => null);
+    const [screen, profile] = await Promise.all([
+      this.agentScreen(entry.pane).catch(() => null),
+      adapter.controls?.profile?.(this, entry),
+    ]);
+    const status = screen && adapter.controls?.read(screen);
     const permission = screen && adapter.permissions?.read(screen);
+    const catalog = adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
+      ? adapter.controls.models(this, entry) : null;
+    const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
+    const current = terminalModel(models, status?.model, adapter.controls);
+    const effort = current?.effortLabelKey === 'thinkingLevel' ? status?.effort : status?.variant ?? status?.effort;
+    const model = profile?.fixedModel || current?.id || status?.model;
+    const speedModes = adapter.controls?.speeds?.(status, current, profile);
     return { inputReady: Boolean(screen && adapter.read(screen) != null),
+      ...(model && { model, label: profile?.fixedModel || current?.label || status?.model,
+        effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
+      ...(profile?.fixedModel && { modelWritable: false }),
+      ...(speedModes && { speedModes }),
+      ...(!summary && models && { models }),
       ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
+  }
+
+  async traeConversationModels(entry) {
+    const pid = this.agentProcesses.get(entry)?.pid;
+    const get = await processEnvironment(pid, this.env);
+    const executable = process.platform === 'linux' && pid
+      ? await readlink('/proc/' + pid + '/exe').catch(() => null) : null;
+    if (executable && (!isAbsolute(executable) || !/^trae(?:x|cli)?(?:-[a-z0-9._-]+)?$/i.test(basename(executable)))) return [];
+    const env = { ...this.env };
+    for (const key of ['HOME', 'TRAE_HOME', 'TRAECLI_HOME']) {
+      const value = get(key);
+      if (value && isAbsolute(value)) env[key] = value;
+      else if (key !== 'HOME') delete env[key];
+    }
+    return this.cachedTerminalModels(['trae', executable, env.HOME, env.TRAE_HOME, env.TRAECLI_HOME],
+      () => readTraeConversationModels(env, executable || undefined));
+  }
+
+  async claudeConversationProfile(entry) {
+    const get = await processEnvironment(this.agentProcesses.get(entry)?.pid, this.env);
+    const baseURL = get('ANTHROPIC_BASE_URL');
+    const configuredModel = get('ANTHROPIC_MODEL');
+    let gateway;
+    if (baseURL) {
+      try { gateway = new URL(baseURL).origin !== 'https://api.anthropic.com'; }
+      catch { gateway = true; }
+    }
+    return {
+      directory: get('CLAUDE_CONFIG_DIR'),
+      home: get('HOME'),
+      gateway: Boolean(gateway) || get('CLAUDE_CODE_DISABLE_FAST_MODE') === '1',
+      fixedModel: gateway && /^[a-z0-9._-]{1,128}$/i.test(configuredModel || '') ? configuredModel : null,
+    };
+  }
+
+  async claudeConversationModels(entry) {
+    const profile = await this.claudeConversationProfile(entry);
+    if (profile.fixedModel) return [];
+    const env = { ...this.env };
+    if (profile.home && isAbsolute(profile.home)) env.HOME = profile.home;
+    if (profile.directory && isAbsolute(profile.directory)) env.CLAUDE_CONFIG_DIR = profile.directory;
+    else delete env.CLAUDE_CONFIG_DIR;
+    return this.cachedTerminalModels(['claude', env.HOME, env.CLAUDE_CONFIG_DIR], () => readClaudeConversationModels(env));
+  }
+
+  async cachedTerminalModels(source, load) {
+    const key = JSON.stringify(source);
+    if (this.terminalCatalogs.get(key)?.until > Date.now()) return this.terminalCatalogs.get(key).task;
+    const task = load().catch(() => []);
+    if (this.terminalCatalogs.size >= 30) this.terminalCatalogs.delete(this.terminalCatalogs.keys().next().value);
+    this.terminalCatalogs.set(key, { task, until: Date.now() + 60_000 });
+    return task;
+  }
+
+  async operateTerminalMenu(entry, adapter, action) {
+    const unavailable = () => new Failure(409, 'The Agent terminal did not confirm the requested setting.');
+    const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before changing settings.', 'agent_terminal_draft');
+    const { pane } = entry;
+    if (this.terminalControls.has(pane.key)) throw unavailable();
+    this.terminalControls.add(pane.key);
+    let readMenu;
+    let commandDraft;
+    const screen = () => this.agentScreen(pane);
+    const verify = async () => {
+      const current = await this.chatAgent(entry.id, entry.thread, pane.key);
+      if (current.kind !== entry.kind || !closeStates.includes(current.state) || current.pane.inMode) throw unavailable();
+    };
+    const wait = async (read) => {
+      const until = Date.now() + 2100;
+      do {
+        const value = read(await screen());
+        if (value) return value;
+        await delay(65);
+      } while (Date.now() < until);
+      throw unavailable();
+    };
+    const keys = (...keys) => this.tmux(['send-keys', '-t', pane.pane, ...keys]);
+    const prepare = async (command, expected = () => true) => {
+      await verify();
+      const before = await screen();
+      if (!expected(before)) throw unavailable();
+      const input = adapter.read(before);
+      if (input === 'draft') throw draft();
+      if (!input) throw unavailable();
+      if (input === 'placeholder') {
+        await keys(adapter.cursorProbe);
+        await delay(120);
+        const probe = await screen();
+        if (probe.x !== before.x || probe.cursor !== before.cursor || adapter.read(probe) !== 'placeholder') throw draft();
+      }
+      commandDraft = command;
+      await keys('-l', command);
+      await wait((view) => terminalSlash(view, command));
+      await verify();
+      if (!terminalSlash(await screen(), command)) throw unavailable();
+    };
+    const menu = {
+      open: async (command, read) => {
+        await prepare(command);
+        readMenu = read;
+        await keys('Enter');
+        commandDraft = null;
+        return wait(read);
+      },
+      command: async (command, argument, expected) => {
+        await prepare(command, expected);
+        await keys('-l', ' ' + argument);
+        commandDraft = command + ' ' + argument;
+        await wait((view) => terminalCommandDraft(view, commandDraft));
+        await verify();
+        const view = await screen();
+        if (!terminalCommandDraft(view, commandDraft) || !expected(view)) throw unavailable();
+        await keys('Enter');
+        commandDraft = null;
+      },
+      type: async (text) => {
+        await verify();
+        if (!readMenu?.(await screen())) throw unavailable();
+        await keys('-l', text);
+      },
+      follow: async (read) => {
+        await wait(read);
+        readMenu = read;
+      },
+      press: async (key, expected) => {
+        await verify();
+        if (!expected(await screen())) throw unavailable();
+        await keys(key);
+      },
+      choose: async (read, match, commit = 'Enter') => {
+        const visible = (view) => {
+          if (!readMenu?.(view)) return;
+          const options = read(view);
+          const current = options?.findIndex(({ selected }) => selected);
+          const wanted = options?.findIndex(match);
+          if (current >= 0 && wanted >= 0) return { current, wanted };
+        };
+        const { current, wanted } = await wait(visible);
+        await verify();
+        const latest = visible(await screen());
+        if (latest?.current !== current || latest.wanted !== wanted) throw unavailable();
+        if (current !== wanted) await keys(...Array(Math.abs(wanted - current)).fill(wanted > current ? 'Down' : 'Up'));
+        await wait((view) => {
+          const selection = visible(view);
+          return selection && selection.current === selection.wanted;
+        });
+        await verify();
+        const confirmed = visible(await screen());
+        if (!confirmed || confirmed.current !== confirmed.wanted) throw unavailable();
+        if (commit) await keys(commit);
+      },
+      wait,
+    };
+    try {
+      const result = await action(menu);
+      this.recentSnapshot = null;
+      return result;
+    } finally {
+      try {
+        await verify();
+        const current = await screen();
+        if (readMenu?.(current)) await keys('Escape');
+        else if (commandDraft && terminalCommandDraft(current, commandDraft)) {
+          await keys(...Array(commandDraft.length).fill('BSpace'));
+        }
+      } catch {} finally { this.terminalControls.delete(pane.key); }
+    }
+  }
+
+  async changeTerminalSettings(entry, { model, effort }, adapter) {
+    const option = (await adapter.controls.models(this, entry)).find(({ id }) => id === model);
+    if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
+      throw new Failure(400, 'Select a model and mode supported by the Agent.');
+    }
+    await this.operateTerminalMenu(entry, adapter, (menu) => adapter.controls.changeModel(menu, option, effort));
+    return { model, effort };
+  }
+
+  async changeTerminalSpeed(entry, { action }, adapter) {
+    if (action !== 'toggle') throw new Failure(400, 'Select a speed supported by the Agent.');
+    const profile = await adapter.controls.profile(this, entry);
+    const status = adapter.controls.read(await this.agentScreen(entry.pane));
+    const options = await adapter.controls.models(this, entry);
+    const option = terminalModel(options, status?.model, adapter.controls);
+    if (!adapter.controls.speeds(status, option, profile).includes('fast')) {
+      throw new Failure(409, 'Fast mode is unavailable for this Agent or model.');
+    }
+    return this.operateTerminalMenu(entry, adapter, (menu) => adapter.controls.changeSpeed(menu, option, status));
   }
 
   async terminalCapabilities(entry, { kind }, adapter) {
     if (kind !== 'permissions') return { suggestions: [] };
     const screen = await this.agentScreen(entry.pane).catch(() => null);
     const current = screen && adapter.permissions.read(screen);
-    return { profiles: adapter.permissions.options(current).map(({ id, mode, labelKey }) => ({ id, mode, labelKey })) };
+    return { profiles: adapter.permissions.options(current).map(({ id, mode, labelKey, descriptionKey }) => ({ id, mode, labelKey, descriptionKey })) };
   }
 
   async changeTerminalPermission(entry, { permission }, adapter) {
     const unavailable = () => new Failure(409, 'Could not confirm the permission mode in the Agent terminal.');
+    if (adapter.permissions.change) {
+      const option = adapter.permissions.options().find(({ id }) => id === permission);
+      if (!option) throw new Failure(400, 'Select a permission mode supported by the Agent.');
+      await this.operateTerminalMenu(entry, adapter, (menu) => adapter.permissions.change(menu, option));
+      return { permission };
+    }
     const read = async () => {
       const screen = await this.agentScreen(entry.pane);
       const composer = adapter.read(screen);
