@@ -139,6 +139,10 @@
                     aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
             </button>
+            <button class="row-action" id="chat-provider-terminal" type="button" aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}"
+                    aria-haspopup="dialog" aria-controls="agent-terminal" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
+            </button>
             <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" data-tooltip="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-more"></use></svg>
             </button>
@@ -198,10 +202,6 @@
                 </div>
                 <div class="composer-label" id="composer-label">
                   <span class="composer-state">
-                    <button type="button" class="row-action" id="chat-provider-terminal"
-                        aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}" hidden>
-                      <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
-                    </button>
                     <span class="dot" aria-hidden="true"></span><span id="chat-status" role="status"></span>
                     <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
                   </span>

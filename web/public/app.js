@@ -203,6 +203,7 @@ const expandedSessionWindows = new Map();
 const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage);
 const chatActivityTrigger = byId('chat-activity');
+const chatTerminalButton = byId('chat-provider-terminal');
 const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
@@ -447,6 +448,7 @@ function setDisconnected(value) {
   }
   connectionOverlay.hidden = !value;
   disconnectedSignOut.hidden = !signedIn || directSession;
+  chatTerminalButton.disabled = value;
   paintChatActivity();
   if (route === 'agents' && supportsChat()) paintComposer();
 }
@@ -1923,8 +1925,6 @@ function paintComposer() {
       : active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
-  byId('chat-provider-terminal').hidden = !canWrite() || !supportsChat() || !active.pane.key;
-  byId('chat-provider-terminal').disabled = disconnected;
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
@@ -2745,7 +2745,9 @@ function paintMessageSelection() {
   const activity = chatActivityContext();
   chatQueue.setTarget(activity.queue ? activity.target : null);
   paintChatActivity(activity);
-  byId('chat-menu').hidden = selecting || route !== 'agents' || !active?.pane;
+  const showActions = !selecting && route === 'agents' && Boolean(active?.pane);
+  byId('chat-menu').hidden = !showActions;
+  chatTerminalButton.hidden = !showActions || !canWrite() || !supportsChat() || !active.pane.key;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || transcript?.key !== conversationKey() || !transcript.rows.size;
   paintDetailBack();
@@ -4666,7 +4668,7 @@ function openActiveTerminal(event) {
 terminalBack.addEventListener('click', back);
 terminalDialog.addEventListener('cancel', (event) => { event.preventDefault(); back(); });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
-byId('chat-provider-terminal').addEventListener('click', openActiveTerminal);
+chatTerminalButton.addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 let nativeComposerLineBreak = false;

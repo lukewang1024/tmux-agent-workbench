@@ -1928,7 +1928,7 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   } finally { await page.close(); }
 });
 
-test('the Codex composer waits for native input and opens Terminal from the left', {
+test('the Codex composer waits for native input and the detail header opens Terminal', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -1966,13 +1966,18 @@ test('the Codex composer waits for native input and opens Terminal from the left
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
       const chatPath = new URL(page.url()).pathname;
-      const opener = page.locator('#composer-label').getByRole('button', { name: 'Open terminal', exact: true });
+      const header = page.locator('#detail > header');
+      const opener = header.getByRole('button', { name: 'Open terminal', exact: true });
       const dialog = page.locator('#agent-terminal[open]');
       const input = page.locator('#chat-input');
       const send = page.locator('#send');
       await opener.waitFor();
-      assert.ok((await opener.boundingBox()).x < (await page.locator('#chat-status').boundingBox()).x);
-      assert.ok((await opener.boundingBox()).y < (await input.boundingBox()).y);
+      assert.equal(await opener.evaluate((button) => button.nextElementSibling?.id), 'chat-menu');
+      const terminalPosition = await opener.boundingBox();
+      const menuPosition = await header.locator('#chat-menu').boundingBox();
+      assert.ok(terminalPosition.x + terminalPosition.width <= menuPosition.x);
+      assert.equal(terminalPosition.y, menuPosition.y);
+      assert.equal(await page.locator('#composer-label #chat-provider-terminal').count(), 0);
       await input.fill('Saved while initializing');
       await firstRead.promise;
       assert.equal(await send.isDisabled(), true);
