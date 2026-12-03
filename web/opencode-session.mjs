@@ -15,6 +15,7 @@ const maxImage = 1024 * 1024;
 const pageSize = 35;
 const scanSize = pageSize * 4;
 const maxText = 32_000;
+const ansi = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 // The browser orders and paginates by numeric message ID. Reserve the low bits
 // for the native ID's order among messages with the same creation time.
 const timeStride = 2048;
@@ -171,16 +172,18 @@ async function withSession(agent, socket, expected, read) {
   }
 }
 
+async function discoverOpenCodeSession(agent, socket) {
+  if (agent.kind !== 'opencode' || agent.exited || agent.stale || agent.relay_focus) return null;
+  const resolved = await withSession(agent, socket, null, (_db, { id }, file) => ({ id, ...file })).catch(() => null);
+  if (!resolved) return null;
+  const source = Object.freeze({ id: resolved.id, format: 'opencode' });
+  sources.set(source, { agent, socket, expected: resolved });
+  return source;
+}
+
 export async function activeOpenCodeSessions(agents, { socket } = {}) {
-  const matches = await Promise.all(agents.map(async (agent) => {
-    if (agent.kind !== 'opencode' || agent.exited || agent.stale || agent.relay_focus) return;
-    const resolved = await withSession(agent, socket, null, (_db, { id }, file) => ({ id, ...file })).catch(() => null);
-    if (!resolved) return;
-    const source = Object.freeze({ id: resolved.id, format: 'opencode' });
-    sources.set(source, { agent, socket, expected: resolved });
-    return [agent.instance_id, source];
-  }));
-  return new Map(matches.filter(Boolean));
+  const matches = await Promise.all(agents.map(async (agent) => [agent.instance_id, await discoverOpenCodeSession(agent, socket)]));
+  return new Map(matches.filter(([, source]) => source));
 }
 
 async function readSource(source, read) {
@@ -239,7 +242,13 @@ function messageParts(db, session, row) {
     const image = inlineImage(part);
     if (image) images.push(image);
   }
-  return { text: text.join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '').slice(0, maxText), images };
+  let caption = text.join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+  if (row.role === 'user' && images.length) {
+    // The native TUI saves the visible attachment labels in its text part.
+    const labels = images.map((_, index) => '[Image ' + (index + 1) + ']').join(' ');
+    if (caption === labels || caption.startsWith(labels + ' ')) caption = caption.slice(labels.length + 1);
+  }
+  return { text: caption.slice(0, maxText), images };
 }
 
 function revertedMessage(db, session) {
@@ -261,7 +270,8 @@ export async function readOpenCodeHistory(source, before) {
       if (role !== 'user' && role !== 'assistant') continue;
       const { text, images } = messageParts(db, session, row);
       if (!text.trim() && !images.length) continue;
-      messages.push({ id: row.key, role, text, time: new Date(row.time_created).toISOString(),
+      const time = new Date(row.time_created).toISOString();
+      messages.push({ id: row.key, role, text, time, timestamp: time,
         ...(images.length && { images: images.length }) });
       if (messages.length === pageSize) break;
     }
@@ -286,19 +296,58 @@ export async function readOpenCodeImage(source, message, index) {
   return image;
 }
 
-export async function openCodeSettings(source, screen) {
-  const readonly = { modelWritable: false, permissionWritable: false, speedModes: [] };
-  if (typeof screen?.text !== 'string' || source && !await readSource(source, () => true)) return readonly;
-  const rows = screen.text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').split('\n');
+function composerFrame(screen) {
+  if (typeof screen?.text !== 'string') return null;
+  const raw = screen.text.split('\n');
+  const rows = raw.map((line) => line.replace(ansi, ''));
   const bottom = rows.findLastIndex((line) => /^ *╹▀{8,} *$/u.test(line));
-  if (bottom < 2 || !/^ *┃/u.test(rows[bottom - 2])) return readonly;
-  const footer = /^ *┃  (\S.*?) · (\S.*?)(?: · (\S.*?))?\s*$/u.exec(rows[bottom - 1]);
-  if (!footer) return readonly;
-  const [, agent, label, variant] = footer;
+  const footer = /^( *┃)  (\S.*?) · (\S.*?)(?: · (\S.*?))?\s*$/u.exec(rows[bottom - 1] || '');
+  if (bottom < 2 || !footer || !rows[bottom - 2].startsWith(footer[1])) return null;
+  const [, rail, agent, label, variant] = footer;
+  return { raw, rows, bottom, rail, agent, label, variant };
+}
+
+const readonlySettings = () => ({ modelWritable: false, permissionWritable: false, speedModes: [] });
+
+export function readOpenCodeStatus(screen) {
+  const frame = composerFrame(screen);
+  if (!frame) return readonlySettings();
+  const { agent, label, variant } = frame;
   const auto = agent.endsWith(' auto');
   // The picker and variant change shared profile state. Auto-approve belongs
   // to the whole TUI and survives session switches. Variants are not speeds.
-  return { ...readonly, model: label, label, effort: variant || null,
+  return { ...readonlySettings(), model: label, label, effort: variant || null,
     permission: auto ? { id: 'Auto-approve', mode: 'auto', labelKey: 'permission_autoShort' }
       : { id: 'Configured permissions', mode: 'configured' } };
 }
+
+export async function openCodeSettings(source, screen) {
+  if (source && !await readSource(source, () => true)) return readonlySettings();
+  return readOpenCodeStatus(screen);
+}
+
+export function openCodeImageCount(screen) {
+  const frame = composerFrame(screen);
+  if (!frame || !screen.bracketed || !Number.isInteger(screen.cursor)) return null;
+  const { raw, rows, rail, bottom } = frame;
+  const start = rows.findLastIndex((line, index) => index < bottom - 1 && !line.startsWith(rail)) + 1;
+  if (screen.cursor < start || screen.cursor >= bottom - 1) return null;
+  const draft = rows.slice(start, bottom - 1).map((line) => line.slice(rail.length).trim()).filter(Boolean).join(' ');
+  // Native badges switch their background before the label. Plain text
+  // resembling a label does not confirm that a paste attached a file.
+  const badge = /\x1b\[(?:48[;:][0-9;:]+|4[0-7]|10[0-7])m(?:\x1b\[[0-9;:]*m)*\[Image (\d+)\]/gu;
+  const images = raw.slice(start, bottom - 1).flatMap((line) => [...line.matchAll(badge)].map((match) => Number(match[1])));
+  if (!images.length || images.some((index, offset) => index !== offset + 1)
+      || images.map((index) => '[Image ' + index + ']').join(' ') !== draft) return null;
+  return images.length;
+}
+
+export const openCodeSessionAdapter = Object.freeze({
+  discover(agent, env = {}) {
+    const socket = env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET || /^(.*),\d+,\d+$/.exec(env.TMUX || '')?.[1];
+    return discoverOpenCodeSession(agent, socket);
+  },
+  history: Object.freeze({ page: readOpenCodeHistory, image: readOpenCodeImage }),
+  readStatus: readOpenCodeStatus,
+  imageCount: openCodeImageCount,
+});

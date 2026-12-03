@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
-import { activeOpenCodeSessions, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from '../opencode-session.mjs';
+import { activeOpenCodeSessions, openCodeSessionAdapter, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from '../opencode-session.mjs';
 
 const run = promisify(execFile);
 const sqlite = await import('node:sqlite').catch(() => null);
@@ -90,10 +90,12 @@ test('binds the exact foreground OpenCode session and rejects stale or ambiguous
   message('msg_BB', sibling, time + 1, 'user', [['1', { type: 'text', text: 'Other prompt' }]]);
   const old = (await active()).get(agent.instance_id);
   assert.deepEqual(old, { id: session, format: 'opencode' });
-  assert.equal((await readOpenCodeHistory(old)).messages[0].text, 'Original prompt');
+  const adapterSource = await openCodeSessionAdapter.discover(agent, { TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket });
+  assert.deepEqual(adapterSource, old);
+  assert.equal((await openCodeSessionAdapter.history.page(adapterSource)).messages[0].text, 'Original prompt');
   await assert.rejects(readOpenCodeHistory({ ...old }), { status: 409 });
   assert.equal((await active({ ...agent, process: { ...agent.process, started_at_ticks: 1 } })).size, 0);
-  assert.equal((await activeOpenCodeSessions([agent], { socket: socket + '.different' })).size, 0);
+  assert.equal(await openCodeSessionAdapter.discover(agent, { TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket + '.different' }), null);
 
   await track(child);
   assert.equal((await active()).get(agent.instance_id)?.id, session);
@@ -124,7 +126,7 @@ test('paginates in chronological order and serves validated attachments in nativ
   const text = (line) => ({ type: 'text', text: line });
   message('msg_00B', session, time, 'assistant', [['1', text('Same timestamp, second')]]);
   message('msg_00A', session, time, 'user', [
-    ['70', data('image/png', png)], ['20', text('First caption')], ['60', data('image/png', gif)],
+    ['70', data('image/png', png)], ['20', text('[Image 1] [Image 2] First caption')], ['60', data('image/png', gif)],
     ['30', data('image/gif', gif)], ['50', { ...text('Synthetic text'), synthetic: true }],
     ['40', text('Second caption')], ['80', { type: 'file', mime: 'image/png', url: 'file:///tmp/example.png' }],
   ]);
@@ -144,6 +146,7 @@ test('paginates in chronological order and serves validated attachments in nativ
   assert.ok(all.every((reading, i) => !i || reading.id > all[i - 1].id));
   const [first, second] = all;
   assert.equal(first.text, 'First caption\nSecond caption');
+  assert.equal(first.timestamp, first.time);
   assert.equal(second.text, 'Same timestamp, second');
   assert.equal(first.images, 2);
   assert.deepEqual(await readOpenCodeImage(source, first.id, 0), { mime: 'image/gif', content: gif });
@@ -170,4 +173,20 @@ test('reads the actual composer model, variant and TUI auto-approval without adv
     permission: { id: 'Auto-approve', mode: 'auto', labelKey: 'permission_autoShort' },
   });
   assert.deepEqual(await openCodeSettings(null, { text: 'Build auto · model · fast' }), readonly);
+  assert.deepEqual(openCodeSessionAdapter.readStatus(screen('Build · First Fixture Fixture')).speedModes, []);
+});
+
+test('confirms native OpenCode image badges in the active bracketed composer', () => {
+  const badge = (index) => '\x1b[1m\x1b[38;2;10;10;10m\x1b[48;2;245;167;66m[Image ' + index + ']\x1b[0m';
+  const screen = (draft, cursor = 1) => ({ cursor, x: 25, cols: 100, bracketed: true, text: [
+    '  ┃', '  ┃  ' + draft, '  ┃', '  ┃  Build · Fixture Vision Fixture', '  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀',
+  ].join('\n') });
+  const images = badge(1) + ' ' + badge(2);
+  assert.equal(openCodeSessionAdapter.imageCount(screen(images)), 2);
+  assert.equal(openCodeSessionAdapter.imageCount(screen(badge(1))), 1);
+  assert.equal(openCodeSessionAdapter.imageCount(screen('[Image 1] [Image 2]')), null);
+  assert.equal(openCodeSessionAdapter.imageCount(screen(images + ' Other draft text')), null);
+  assert.equal(openCodeSessionAdapter.imageCount(screen(badge(2))), null);
+  assert.equal(openCodeSessionAdapter.imageCount(screen(images, 4)), null);
+  assert.equal(openCodeSessionAdapter.imageCount({ ...screen(images), bracketed: false }), null);
 });
