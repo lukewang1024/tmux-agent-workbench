@@ -141,12 +141,58 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
   return rollouts;
 }
 
+async function processEnvironment(pid, defaults = process.env) {
+  const environment = process.platform === 'linux'
+    ? await readFile('/proc/' + pid + '/environ', 'utf8').catch(() => null) : null;
+  if (environment === null) return (name) => defaults[name];
+  const variables = environment.split('\0');
+  return (name) => variables.find((entry) => entry.startsWith(name + '='))?.slice(name.length + 1);
+}
+
+async function claudeTranscriptMatches(file, id) {
+  const head = Buffer.alloc(64 * 1024);
+  const { bytesRead } = await file.read(head, 0, head.length, 0);
+  const bytes = head.subarray(0, bytesRead);
+  const end = bytes.lastIndexOf(10);
+  if (end < 0) return false;
+  return bytes.subarray(0, end).toString('utf8').split('\n').some((line) => decode(line)?.sessionId === id);
+}
+
+async function claudeTranscriptPath(root, project, id) {
+  const filename = join(root, project, id + '.jsonl');
+  if (await realpath(filename).catch(() => null) !== filename) return null;
+  return (await stat(filename).catch(() => null))?.isFile() ? filename : null;
+}
+
+function claudeRecord(row, id) {
+  if (row?.sessionId !== id || row.isSidechain || row.isMeta || row.isCompactSummary) return null;
+  if (row.type === 'system' && row.subtype === 'turn_duration') {
+    return { type: 'event_msg', timestamp: row.timestamp, payload: { type: 'turn_completed', duration_ms: row.durationMs } };
+  }
+  const role = row.type;
+  if (!['user', 'assistant'].includes(role) || row.message?.role !== role) return null;
+  const value = row.message.content;
+  const blocks = typeof value === 'string' ? [{ type: 'text', text: value }] : value;
+  if (!Array.isArray(blocks)) return null;
+  const content = blocks.flatMap((part) => {
+    if (part?.type === 'text' && typeof part.text === 'string'
+        && (role !== 'user' || !/^\s*<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name)\b/.test(part.text))) {
+      return [{ type: role === 'user' ? 'input_text' : 'output_text', text: part.text }];
+    }
+    const src = part?.source;
+    if (role === 'user' && part?.type === 'image' && src?.type === 'base64'
+        && /^image\/(?:png|jpeg|gif|webp)$/.test(src.media_type) && typeof src.data === 'string'
+        && src.data.length <= Math.ceil(maxHistoryImage / 3) * 4) {
+      return [{ type: 'input_image', image_url: `data:${src.media_type};base64,${src.data}` }];
+    }
+    return [];
+  });
+  return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content } };
+}
+
 export function activeTraeRollouts(agents) {
   return liveRollouts(agents, async (pid) => {
-    const environment = process.platform === 'linux'
-      ? await readFile('/proc/' + pid + '/environ', 'utf8').catch(() => null) : null;
-    const variables = environment?.split('\0');
-    const get = (key) => variables ? variables.find((entry) => entry.startsWith(key + '='))?.slice(key.length + 1) : process.env[key];
+    const get = await processEnvironment(pid);
     const cli = get('TRAECLI_HOME');
     const base = get('TRAE_HOME');
     const home = get('HOME');
@@ -350,6 +396,7 @@ export class History {
   filenames = new Map();
   #missingHints = new Map();
   #settings = new Map();
+  #claudeFiles = new Map();
 
   constructor(codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')) {
     this.root = codexHome;
@@ -374,6 +421,58 @@ export class History {
       threads.set(agent, id);
     }
     return threads;
+  }
+
+  async activeClaudeTranscripts(agents, env) {
+    const eligible = agents.filter(({ hook_session_id, process }) => hasThread(hook_session_id)
+      && Number.isInteger(process?.pid) && process.pid > 0 && Number.isSafeInteger(process.started_at_ticks));
+    if (!eligible.length) return new Map();
+    const times = await startTimes([...new Set(eligible.map(({ process }) => process.pid))]);
+    const projectListings = new Map();
+    const matches = await Promise.all(eligible.map(async ({ instance_id, hook_session_id: id, process }) => {
+      if (times.get(process.pid) !== process.started_at_ticks) return;
+      const get = await processEnvironment(process.pid, env);
+      const configured = get('CLAUDE_CONFIG_DIR');
+      const home = get('HOME');
+      const config = configured && isAbsolute(configured) ? configured : join(home && isAbsolute(home) ? home : homedir(), '.claude');
+      const root = await realpath(join(config, 'projects')).catch(() => null);
+      if (!root) return;
+      const key = root + '\0' + id;
+      let project = this.#claudeFiles.get(key);
+      let filename = project && await claudeTranscriptPath(root, project, id);
+      if (filename) return [instance_id, { id, filename, format: 'claude' }];
+      const cwd = process.platform === 'linux' ? await readlink('/proc/' + process.pid + '/cwd').catch(() => '') : '';
+      if (cwd) {
+        project = cwd.replace(/[^a-z0-9]/gi, '-');
+        filename = await claudeTranscriptPath(root, project, id);
+      }
+      if (!filename) {
+        let listing = projectListings.get(root);
+        if (!listing) {
+          listing = readdir(root, { withFileTypes: true }).catch(() => []);
+          projectListings.set(root, listing);
+        }
+        const paths = (await listing).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+        for (const name of paths) {
+          const found = await claudeTranscriptPath(root, name, id);
+          if (!found) continue;
+          if (filename) return; // An ambiguous fallback must never expose another project's transcript.
+          filename = found;
+          project = name;
+        }
+      }
+      if (!filename) return;
+      const file = await open(filename, 'r').catch(() => null);
+      if (!file) return;
+      try {
+        if (!await claudeTranscriptMatches(file, id)) return;
+      } catch { return; }
+      finally { await file.close(); }
+      this.#claudeFiles.set(key, project);
+      if (this.#claudeFiles.size > 100) this.#claudeFiles.delete(this.#claudeFiles.keys().next().value);
+      return [instance_id, { id, filename, format: 'claude' }];
+    }));
+    return new Map(matches.filter(Boolean));
   }
 
   async #missingHint(id) {
@@ -467,7 +566,7 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false, filename } = {}) {
+  async page(id, before, { withCompletedReply = false, filename, format } = {}) {
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -477,7 +576,8 @@ export class History {
       throw new Failure(404, filename ? 'Agent history moved. Refresh to reopen it.' : 'Codex history moved. Refresh to reopen it.');
     }
     try {
-      if (await rolloutId(file) !== id) {
+      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      if (!matches) {
         throw new Failure(409, filename ? 'Agent history does not match the running thread.' : 'Codex history does not match the running thread.');
       }
 
@@ -499,7 +599,8 @@ export class History {
         const previous = last > 0 ? bytes.lastIndexOf(10, last - 1) : -1;
         const lineStart = previous + 1;
         if (lineStart < first) break;
-        const row = decode(bytes.subarray(lineStart, last));
+        const entry = decode(bytes.subarray(lineStart, last));
+        const row = format === 'claude' ? claudeRecord(entry, id) : entry;
         const message = visibleMessage(row);
         const offset = start + lineStart;
         const pastPage = records.length === 35;
@@ -530,13 +631,15 @@ export class History {
     }
   }
 
-  async image(id, message, index, filename) {
+  async image(id, message, index, filename, format) {
     const unavailable = () => new Failure(404, 'Image is unavailable.');
     if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
     const file = await open(filename || await this.locate(id), 'r');
     try {
-      if (await rolloutId(file) !== id) throw unavailable();
-      const row = await rolloutRecord(file, message, (await file.stat()).size);
+      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      if (!matches) throw unavailable();
+      const entry = await rolloutRecord(file, message, (await file.stat()).size);
+      const row = format === 'claude' ? claudeRecord(entry, id) : entry;
       if (row?.type !== 'response_item' || row.payload?.type !== 'message') throw unavailable();
       const data = imageItems(row.payload)[index]?.image_url;
       if (!data) throw unavailable();

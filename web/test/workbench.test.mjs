@@ -1123,6 +1123,78 @@ test('Trae history follows its live process and a new prompt keeps that exact tr
   assert.equal((await node.catalog(true)).agents[0].thread, null);
 });
 
+test('Claude history follows the live session and renders its replies without exposing internal messages', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const directory = await scratch(t);
+  const profile = join(directory, 'claude-profile');
+  const projects = join(profile, 'projects');
+  const project = join(projects, 'a-renamed-project');
+  await mkdir(project, { recursive: true });
+  const thread = 'a5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const foreign = 'b5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const filename = join(project, thread + '.jsonl');
+  const timestamp = '2026-12-03T10:19:00.000Z';
+  const text = (value) => ({ type: 'text', text: value });
+  const row = (role, content, extra = {}) => ({ type: role, timestamp, sessionId: thread,
+    isSidechain: false, message: { role, content }, ...extra });
+  const duration = { type: 'system', subtype: 'turn_duration', sessionId: thread, timestamp, durationMs: 3500 };
+  const encode = (rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  const initial = encode([
+    { type: 'last-prompt', sessionId: thread },
+    row('user', 'hi'),
+    row('user', '<local-command-caveat>CLI internals</local-command-caveat>'),
+    row('assistant', [text('Sidechain output')], { isSidechain: true }),
+    row('assistant', [text('Another session')], { sessionId: foreign }),
+    row('assistant', [{ type: 'thinking', thinking: 'private reasoning' }, { type: 'tool_use', name: 'Read' }]),
+    row('user', [{ type: 'tool_result', content: 'tool context' }]),
+    row('assistant', [text('Hello from Claude.')]), duration,
+  ]);
+  await writeFile(filename, initial);
+  const child = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000);"], {
+    cwd: directory, env: { ...process.env, CLAUDE_CONFIG_DIR: profile }, stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const closed = once(child, 'close');
+  t.after(async () => { child.kill(); await closed; });
+  await once(child.stdout, 'data');
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const pane = { pane: '%9', key: '1.2.9.4' };
+  const agent = { instance_id: 'claude', kind: 'claude', display_state: 'idle', hook_session_id: thread,
+    target: { pane_id: pane.pane }, process: { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 } };
+  const node = new LocalNode({ core: '/bin/false' });
+  node.history = new History(join(directory, 'codex'));
+  node.snapshot = async () => ({ agents: [agent], sessions: [] });
+  node.panes = async () => [pane];
+  node.tmux = async () => '';
+  t.after(() => node.close());
+
+  const [entry] = (await node.catalog(true)).agents;
+  assert.equal(entry.thread, thread);
+  assert.equal(entry.conversation, 'terminal');
+  const earlier = await node.transcript(entry.id, null, thread);
+  assert.deepEqual(earlier.messages.map(({ role, text }) => [role, text]), [['user', 'hi'], ['assistant', 'Hello from Claude.']]);
+  assert.equal(earlier.turnTimings[0].durationMs, 3500);
+  await assert.rejects(node.transcript(entry.id, null, foreign), { status: 409 });
+
+  node.agentScreen = async () => ({ text: '────────\n❯\n────────\nClaude Code', cursor: 1, x: 2 });
+  node.paste = async (target, bytes, { check }) => {
+    assert.equal(target, pane);
+    await check();
+    await appendFile(filename, encode([row('user', bytes.toString()), row('assistant', [text('A new answer')])]));
+  };
+  const receipt = await node.sendPrompt(entry.id, thread, 'Another question', pane.key);
+  assert.equal(receipt.after, Buffer.byteLength(initial));
+  await appendFile(filename, JSON.stringify(row('assistant', [text('Unfinished record')])));
+  const history = await node.transcript(entry.id, null, thread);
+  assert.deepEqual(history.messages.slice(-2).map(({ text }) => text), ['Another question', 'A new answer']);
+  assert.equal(history.messages.at(-2).id, receipt.after);
+
+  agent.process.started_at_ticks++;
+  assert.equal((await node.catalog(true)).agents[0].thread, null);
+});
+
 test('tmux control mode streams a background Pane and sends input to that exact PTY', async (t) => {
   const directory = await scratch(t);
   const socket = join(directory, 't');

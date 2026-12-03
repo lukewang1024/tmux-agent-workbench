@@ -362,6 +362,7 @@ export class LocalNode {
     }
     const threadCandidates = [];
     const traeCandidates = [];
+    const claudeCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
       const location = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id);
@@ -375,6 +376,7 @@ export class LocalNode {
       if (runningCodex && observedProcess) threadCandidates.push(agent);
       const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
       if (terminalChat && (agent.kind === 'trae' || agent.kind === 'traex')) traeCandidates.push(agent);
+      if (terminalChat && agent.kind === 'claude') claudeCandidates.push(agent);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
@@ -409,21 +411,22 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (threadCandidates.length || traeCandidates.length) {
+    if (threadCandidates.length || traeCandidates.length || claudeCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
         task = Promise.all([
           this.history.activeThreads(threadCandidates).catch(() => new Map()),
           activeTraeRollouts(traeCandidates).catch(() => new Map()),
+          claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
         ]);
         this.recentThreads.set(data, task);
       }
-      const [threads, rollouts] = await task;
+      const [threads, rollouts, claude] = await task;
       for (const agent of agents) {
-        const rollout = rollouts.get(agent.id);
+        const rollout = rollouts.get(agent.id) || claude.get(agent.id);
         const thread = threads.get(agent.id) || rollout?.id;
         if (!thread) continue;
-        if (rollout) this.agentRollouts.set(agent, rollout.filename);
+        if (rollout) this.agentRollouts.set(agent, rollout);
         if (agent.thread && agent.thread !== thread) agent.threadAlias = agent.thread;
         agent.thread = thread;
         agent.structured = true;
@@ -783,7 +786,7 @@ export class LocalNode {
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
     if (!entry.thread) return { messages: [], before: null };
     try {
-      return await this.history.page(entry.thread, before, { filename: this.agentRollouts.get(entry) });
+      return await this.history.page(entry.thread, before, this.agentRollouts.get(entry));
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
@@ -1049,7 +1052,7 @@ export class LocalNode {
           const probe = await read();
           if (probe.screen.x !== before.screen.x || probe.screen.cursor !== before.screen.cursor) throw draft();
         }
-        const filename = this.agentRollouts.get(current);
+        const filename = this.agentRollouts.get(current)?.filename;
         if (filename) after = await this.history.endOffset(current.thread, filename).catch(() => undefined);
         submittedAt = Date.now();
       },
@@ -1631,12 +1634,13 @@ export class LocalNode {
   async transcriptImage({ agent, thread, message, index }) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
-    return this.history.image(entry.thread, Number(message), Number(index), this.agentRollouts.get(entry));
+    const source = this.agentRollouts.get(entry);
+    return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format);
   }
 
   async transcriptToolResult({ agent, thread, call, result }) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
-    return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentRollouts.get(entry));
+    return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentRollouts.get(entry)?.filename);
   }
 }
