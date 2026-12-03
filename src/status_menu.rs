@@ -57,6 +57,7 @@ pub enum Tool {
     Gemini,
     Pi,
     PiTrae,
+    Dsh,
 }
 impl Tool {
     fn name(self) -> &'static str {
@@ -71,6 +72,7 @@ impl Tool {
             Self::Gemini => "gemini",
             Self::Pi => "pi",
             Self::PiTrae => "pi-trae",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -82,6 +84,18 @@ impl Tool {
         }
     }
 
+    fn available(self) -> bool {
+        if self == Self::Dsh {
+            crate::dsh::launcher().is_some()
+        } else {
+            executable(self.executable())
+        }
+    }
+
+    fn supports_direction(self) -> bool {
+        self != Self::Dsh
+    }
+
     fn team(self) -> bool {
         !matches!(
             self,
@@ -91,6 +105,7 @@ impl Tool {
                 | Self::ClaudeTrae
                 | Self::OpencodeTrae
                 | Self::PiTrae
+                | Self::Dsh
         )
     }
 
@@ -106,7 +121,8 @@ impl Tool {
             | Self::Opencode
             | Self::OpencodeTrae
             | Self::Gemini
-            | Self::PiTrae => &[],
+            | Self::PiTrae
+            | Self::Dsh => &[],
         }
     }
 
@@ -122,6 +138,7 @@ impl Tool {
             Self::Gemini => "Gemini CLI",
             Self::Pi => "Pi",
             Self::PiTrae => "Pi (Trae)",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 }
@@ -424,6 +441,9 @@ impl LaunchSettings {
     }
 
     pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
+        if !self.tool.supports_direction() {
+            return Err("DeepSeek Harness launches as a standalone Web session".into());
+        }
         if self.preset != Preset::Single
             || self.panes
             || self.recommendation.is_some()
@@ -482,7 +502,10 @@ impl LaunchSettings {
     }
 
     pub(crate) fn direction_available(&self) -> Result<()> {
-        if executable(self.tool.executable()) {
+        if !self.tool.supports_direction() {
+            return Err("DeepSeek Harness launches as a standalone Web session".into());
+        }
+        if self.tool.available() {
             Ok(())
         } else {
             Err(format!("{} is not installed or is not on PATH", self.tool.label()).into())
@@ -507,7 +530,7 @@ impl LaunchSettings {
 
     pub(crate) fn installed_direction_default() -> Self {
         let tool = launch_tools()
-            .find(|tool| executable(tool.executable()))
+            .find(|tool| tool.supports_direction() && tool.available())
             .unwrap_or_default();
         Self {
             tool,
@@ -755,8 +778,7 @@ impl Action {
 fn quick_agent(settings: Result<Option<LaunchSettings>>) -> Action {
     let (subtitle, command) = match settings {
         Ok(Some(settings)) => {
-            let available =
-                executable(settings.tool.executable()) && settings.preset.available(settings.tool);
+            let available = settings.tool.available() && settings.preset.available(settings.tool);
             let subtitle = settings.description();
             (
                 subtitle,
@@ -1894,7 +1916,10 @@ fn actions(
                     ));
                 }
             }
-            if !options.preset.is_team() && options.recommendation.is_none() {
+            if options.tool != Tool::Dsh
+                && !options.preset.is_team()
+                && options.recommendation.is_none()
+            {
                 actions.push(Action::new(
                     "launch-model",
                     &format!(
@@ -2020,7 +2045,10 @@ fn actions(
                     ..Action::note(&format!("{}: {error}", tr("Launch failed", "启动失败")))
                 });
             }
-            if executable(options.tool.executable()) && options.preset.available(options.tool) {
+            if options.tool.available()
+                && options.preset.available(options.tool)
+                && (!managed || options.tool.supports_direction())
+            {
                 actions.push(Action::new(
                     "start",
                     tr("▶ Launch", "▶ 启动"),
@@ -2521,7 +2549,7 @@ fn catalog(kind: AgentKind) -> &'static [(&'static str, char, bool, bool)] {
             ("/details", 'd', false, true),
             ("/thinking", 't', false, true),
         ],
-        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini => &[],
+        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini | AgentKind::Dsh => &[],
     }
 }
 
@@ -3029,6 +3057,27 @@ fn configured_model_args(options: &MenuOptions) -> Result<Vec<String>> {
 }
 
 fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
+    if options.tool == Tool::Dsh {
+        if options.preset.is_team()
+            || options.panes
+            || options.model.is_some()
+            || options.effort.is_some()
+            || options.recommendation.is_some()
+            || options.yolo
+            || options.no_fast
+        {
+            return Err("DeepSeek Harness launches with its Web profile settings".into());
+        }
+        let entry =
+            crate::dsh::launcher().ok_or("The @deepseek-ai/dsh npm launcher is unavailable")?;
+        let entry = entry
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "DeepSeek Harness launcher path must be UTF-8")?;
+        let mut args = vec![entry];
+        args.extend(crate::dsh::WEB_ARGS.iter().map(|arg| (*arg).into()));
+        return Ok(args);
+    }
     let configured = configured_model_args(options)?;
     if !options.tool.team() || !executable("agent-team") {
         if options.preset.is_team() || options.recommendation.is_some() {
@@ -3092,7 +3141,8 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
             | Tool::Pi
             | Tool::ClaudeTrae
             | Tool::OpencodeTrae
-            | Tool::PiTrae => unreachable!(),
+            | Tool::PiTrae
+            | Tool::Dsh => unreachable!(),
         });
     }
     args.extend(configured);
@@ -3102,19 +3152,19 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
 fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
     if let Some(saved) = LaunchSettings::load(paths)? {
         return Ok(
-            (executable(saved.tool.executable()) && saved.preset.available(saved.tool))
+            (saved.tool.available() && saved.preset.available(saved.tool))
                 .then(|| saved.options(&MenuOptions::default())),
         );
     }
     Ok(launch_tools()
-        .find(|tool| executable(tool.executable()))
+        .find(|tool| tool.available())
         .map(|tool| MenuOptions {
             tool,
             ..MenuOptions::default()
         }))
 }
 
-const TOOL_CHOICES: [(Tool, char); 10] = [
+const TOOL_CHOICES: [(Tool, char); 11] = [
     (Tool::Codex, 'x'),
     (Tool::Claude, 'c'),
     (Tool::ClaudeTrae, 'b'),
@@ -3125,6 +3175,7 @@ const TOOL_CHOICES: [(Tool, char); 10] = [
     (Tool::Gemini, 'j'),
     (Tool::Pi, 'i'),
     (Tool::PiTrae, 'k'),
+    (Tool::Dsh, 'd'),
 ];
 
 fn launch_tools() -> impl Iterator<Item = Tool> {
@@ -3132,9 +3183,11 @@ fn launch_tools() -> impl Iterator<Item = Tool> {
 }
 
 fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, options: &MenuOptions) {
+    let managed = options.launch_target != LaunchTarget::Agent;
+    let mut found = false;
     for (tool, key) in TOOL_CHOICES {
-        if executable(tool.executable()) {
-            let managed = options.launch_target != LaunchTarget::Agent;
+        if (!managed || tool.supports_direction()) && tool.available() {
+            found = true;
             let label = if managed {
                 choice_label(tool.label(), options.tool == tool)
             } else {
@@ -3164,7 +3217,7 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
             actions.push(nav(tool.name(), &label, key, kind, next));
         }
     }
-    if !launch_tools().any(|tool| executable(tool.executable())) {
+    if !found {
         actions.push(Action::note(tr(
             "No coding agents found on PATH",
             "PATH 中未找到编程智能体",
@@ -3173,21 +3226,25 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
 }
 
 pub(crate) fn direction_launch_available() -> bool {
-    launch_tools().any(|tool| executable(tool.executable()))
+    launch_tools().any(|tool| tool.supports_direction() && tool.available())
 }
 
 pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
     let providers: Vec<_> = launch_tools()
-        .filter(|tool| executable(tool.executable()))
+        .filter(|tool| tool.available())
         .map(|tool| {
-            serde_json::json!({
+            let mut provider = serde_json::json!({
                 "id": tool,
                 "name": tool.label(),
                 "efforts": tool.efforts(),
-                "managed": true,
+                "managed": tool.supports_direction(),
                 "team": Preset::Team.available(tool),
                 "scenes": Scene::choices(tool).iter().map(|(scene, _)| scene).collect::<Vec<_>>(),
-            })
+            });
+            if tool == Tool::Dsh {
+                provider["customModel"] = false.into();
+            }
+            provider
         })
         .collect();
     serde_json::json!({
@@ -3225,7 +3282,7 @@ pub fn launch_web_agent(
         Some(settings) => settings.options(&MenuOptions::default()),
         None => web_launch_options(paths)?.ok_or("no available Agent launcher")?,
     };
-    if !executable(options.tool.executable()) || !options.preset.available(options.tool) {
+    if !options.tool.available() || !options.preset.available(options.tool) {
         return Err("The selected Agent launcher is unavailable".into());
     }
     let pane = start_agent(&context, &options, &launch_argv(&options)?, true)?;
@@ -3305,7 +3362,7 @@ fn start_agent(
         "-n",
         options.tool.name(),
     ];
-    let environment: Vec<_> = if detached {
+    let environment: Vec<_> = if detached || options.tool == Tool::Dsh {
         [
             "PATH",
             "XDG_CONFIG_HOME",
@@ -3322,6 +3379,7 @@ fn start_agent(
             "no_proxy",
         ]
         .into_iter()
+        .chain((options.tool == Tool::Dsh).then_some("DSH_HOME"))
         .filter_map(|key| {
             std::env::var(key)
                 .ok()
@@ -3333,9 +3391,9 @@ fn start_agent(
     };
     if detached {
         window.extend(["-d", "-P", "-F", "#{pane_id}"]);
-        for value in &environment {
-            window.extend(["-e", value]);
-        }
+    }
+    for value in &environment {
+        window.extend(["-e", value]);
     }
     window.push(&command);
     let pane = tmux(&window)?;
@@ -4210,7 +4268,8 @@ mod tests {
                         | Tool::Pi
                         | Tool::ClaudeTrae
                         | Tool::OpencodeTrae
-                        | Tool::PiTrae => &[],
+                        | Tool::PiTrae
+                        | Tool::Dsh => &[],
                     };
                     assert_eq!(&args[args.len() - flags.len()..], flags);
                 }

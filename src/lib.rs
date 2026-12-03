@@ -14,6 +14,7 @@ pub mod daemon;
 pub mod detection;
 pub mod direction;
 pub mod doctor;
+mod dsh;
 pub mod hooks;
 pub mod host_metrics;
 pub mod ipc;
