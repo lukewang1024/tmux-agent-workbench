@@ -22,7 +22,7 @@ const owner = { id: 'owner', title: 'Fixture direction', kind: 'codex', state: '
   session: 'Fixture direction', direction, pane: ownerPane, expert: true };
 const executor = { ...owner, id: 'executor', title: 'Review', expert: false, pane: executorPane };
 
-test('Add Executor waits for a usable conversation and opens the matching Executor or hook review',
+test('Add Subdirection waits for a usable conversation and opens the matching Executor or hook review',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'wb-executor-creation-'));
     let gateway;
@@ -96,7 +96,7 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
           await page.locator('#sheet-body').getByRole('button', { name: 'Subdirection', exact: true }).click();
           const target = page.locator('#sheet-body').getByRole('button', { name: 'To direction · Select a direction' });
           assert.equal(await target.textContent(), 'Select a direction');
-          assert.equal(await page.locator('#sheet-body').getByRole('button', { name: 'Add Executor', exact: true }).isDisabled(), true);
+          assert.equal(await page.locator('#sheet-body').getByRole('button', { name: 'Add Subdirection', exact: true }).isDisabled(), true);
           await target.click();
           await page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }).click();
         } else {
@@ -108,9 +108,10 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
           await page.locator('#detail-direction').click();
         }
         const sheet = page.locator('#sheet-body');
-        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+        await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+        assert.equal(await page.locator('#sheet-title').textContent(), 'Add Subdirection');
         await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Review');
-        const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
+        const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
         const progress = page.locator('.creation-progress:popover-open');
         if (!hookReview) {
           await submit.click();

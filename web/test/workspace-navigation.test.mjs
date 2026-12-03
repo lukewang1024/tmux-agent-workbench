@@ -1625,7 +1625,7 @@ for (const mobile of [false, true]) {
   });
 }
 
-test('Direction and Executor use shared launch pickers with independent saved configurations', {
+test('Direction and Subdirection expand launch fields inline with independent saved configurations', {
   skip: !playwright, timeout: 40_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -1671,7 +1671,7 @@ test('Direction and Executor use shared launch pickers with independent saved co
   page.setDefaultTimeout(6000);
   await installRoutes(page);
   const sheet = page.locator('#sheet-body');
-  const editor = page.locator('#launch-profile-dialog');
+  const editor = sheet.locator('.launch-profile-editor');
   const choose = sheet.getByRole('button', { name: 'Choose configuration…', exact: true });
   const pick = async (name, value) => {
     await editor.getByRole('button', { name }).click();
@@ -1687,12 +1687,14 @@ test('Direction and Executor use shared launch pickers with independent saved co
     assert.equal(await choose.textContent(), '');
     await choose.click();
     await editor.locator('button[aria-label^="Model"]').waitFor();
-    assert.equal(await editor.evaluate((el) => el.matches(':popover-open')), true);
+    assert.equal(await editor.evaluate((el) => el.closest('dialog').id), 'overlay');
+    assert.equal(await choose.getAttribute('aria-expanded'), 'true');
     assert.equal(await editor.locator('select, datalist').count(), 0);
     await pick(/^Model · /, 'Custom model');
     await editor.getByRole('textbox', { name: 'Custom model' }).fill('my-codex-model');
     assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · CLI default for this model' }).isDisabled(), true);
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    assert.equal(await choose.getAttribute('aria-expanded'), 'false');
     await sheet.getByText(/Custom · Codex · my-codex-model · YOLO/).waitFor();
     await sheet.getByRole('button', { name: 'Use last configuration' }).click();
     await choose.click();
@@ -1700,7 +1702,7 @@ test('Direction and Executor use shared launch pickers with independent saved co
     await editor.getByRole('button', { name: 'Reasoning effort · CLI default' }).click();
     assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'low', 'max']);
     await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
-    await page.keyboard.press('Escape');
+    await editor.getByRole('button', { name: 'Reasoning effort · max' }).press('Escape');
     await editor.waitFor({ state: 'hidden' });
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
 
@@ -1718,11 +1720,16 @@ test('Direction and Executor use shared launch pickers with independent saved co
     await sheet.getByRole('button', { name: 'Subdirection', exact: true }).click();
     await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
     await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Fast off/).waitFor();
     await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
+    await choose.click();
+    await editor.getByRole('button', { name: /^Model · / }).waitFor();
+    const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
+    assert.equal(await submit.isDisabled(), true);
+    await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
     const response = page.waitForResponse('**/api/subdirections');
-    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await submit.click();
     await response;
     assert.deepEqual(writes[1], { node: 'local', session: '$2', direction, name: 'A new executor', profile: expectedExecutor });
   } finally {
@@ -1740,11 +1747,12 @@ test('Direction and Executor use shared launch pickers with independent saved co
       const parent = touch.locator('#overlay[open][data-presentation="' + expected + '"]');
       await parent.getByRole('button', { name: 'Direction', exact: true }).tap();
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
-      const form = touch.locator('#launch-profile-dialog[open][data-presentation="' + expected + '"]');
-      await form.getByRole('button', { name: /^Model · / }).tap();
-      const bounds = await form.locator('.sheet').first().boundingBox();
+      const form = parent.locator('.launch-profile-editor');
+      await form.waitFor();
+      const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
+      await form.getByRole('button', { name: /^Model · / }).tap();
       const picker = touch.locator('#picker-dialog[open][data-presentation="' + expected + '"]');
       await picker.getByRole('button', { name: 'CLI default', exact: true }).tap();
       assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
@@ -1801,7 +1809,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     await select(form, 'Open in window · Terminal', 'Agent');
     await form.getByText(/Defaults · Codex · CLI default/).waitFor();
     await form.getByRole('button', { name: 'Choose configuration…' }).click();
-    const editor = page.locator('#launch-profile-dialog');
+    const editor = form.locator('.launch-profile-editor');
     await select(editor, 'CLI · Codex', 'Claude Code');
     assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
     assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);

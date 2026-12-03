@@ -1,4 +1,4 @@
-import { LaunchRole, executorAction } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { LaunchRole } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -13,7 +13,7 @@ export function canCreateExecutor(node) {
   return Boolean((node?.directionSubdirectionCreation || node?.sidebar?.directionLaunch) && managedSessions(node).length);
 }
 
-export function newAgentForm({ t, machines, preferred, active, setPicker, launch, addSubdirection, loadOptions, edit, intent }) {
+export function newAgentForm({ t, machines, preferred, active, setPicker, launch, addSubdirection, loadOptions, intent }) {
   const direction = intent === 'direction';
   const online = machines.filter((node) => node.state === 'online' && (direction ? canCreateDirection(node) : canCreateExecutor(node)));
   const form = make('form', 'workspace-form');
@@ -26,12 +26,12 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, launch
   name.required = direction;
   const summary = make('p', 'sheet-note');
   summary.setAttribute('role', 'status');
-  const title = direction ? t('newDirection') : executorAction(t);
+  const title = t(direction ? 'newDirection' : 'addSubdirection');
   const submit = make('button', 'primary', title);
   submit.type = 'submit';
   let busy = false;
 
-  const fields = launchFields({ t, target: 'direction', load: loadOptions, update, setPicker, edit });
+  const fields = launchFields({ t, target: 'direction', load: loadOptions, update, setPicker });
   form.append(label('machine', machine), direction ? label('directionName', name) : label('executorTargetDirection', session),
     fields.element, summary, submit);
 

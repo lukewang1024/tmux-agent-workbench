@@ -1,5 +1,5 @@
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
-import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, executorAction, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
@@ -73,8 +73,6 @@ const createWithProgress = mountCreationProgress({
 });
 const pickerSheet = mountPicker(pickerDialog, { root: app, choice });
 const setPicker = pickerSheet.set;
-const launchProfileDialog = byId('launch-profile-dialog');
-const launchProfileSheet = mountSheet(launchProfileDialog);
 const kanbanTaskSheet = mountSheet(kanbanTaskDialog);
 const connectionOverlay = byId('connection-overlay');
 const disconnectedSignOut = byId('disconnected-signout');
@@ -442,7 +440,6 @@ function setDisconnected(value) {
     stateFilters.close();
     linkPanel.closeTabPicker();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
-    if (launchProfileSheet.isOpen && !launchProfileDialog.open) launchProfileSheet.close();
     if (mainSheet.isOpen && !overlay.open) mainSheet.close();
     placeConnectionOverlay();
     hideSuggestions();
@@ -505,7 +502,6 @@ function pathWith(path, query) {
 function showSheet(title, contents, { navigation = false, ...options } = {}) {
   workspaceSearch.close();
   pickerSheet.close();
-  launchProfileSheet.close();
   byId('sheet-title').textContent = title;
   byId('close').hidden = navigation;
   byId('navigation-actions').hidden = !navigation;
@@ -535,7 +531,6 @@ function closeSheet() {
     setBoardLocation(false);
   }
   pickerSheet.close();
-  launchProfileSheet.close();
   mainSheet.close();
 }
 
@@ -1661,7 +1656,7 @@ function showConversationSwitcher() {
   });
   if (canAdd) {
     const target = { node: chats.machine.id, session: chats.session, direction: chats.direction };
-    const add = choice(executorAction(t), '', () => showSubdirectionForm(target, trigger));
+    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(target, trigger));
     add.prepend(glyph('plus'));
     rows.push(add);
   }
@@ -1691,7 +1686,7 @@ function showSubdirectionForm(target, trigger) {
   if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
   const form = subdirectionForm({
     t, target: { direction: initial.session.title, machine: initial.machine.name },
-    node: initial.machine, loadOptions: loadLaunchOptions, setPicker, edit: editLaunchProfile,
+    node: initial.machine, loadOptions: loadLaunchOptions, setPicker,
     create: (fields) => createWithProgress(form, {
       label: t('subdirectionStarting', { name: fields.name }),
       create() {
@@ -1712,7 +1707,7 @@ function showSubdirectionForm(target, trigger) {
       return { machine, member };
     }
   }
-  anchoredSheet(trigger, executorAction(t), form);
+  anchoredSheet(trigger, t('addSubdirection'), form);
 }
 
 function paintDetail() {
@@ -3641,22 +3636,10 @@ function loadLaunchOptions(node, target) {
   return api(pathWith('/api/agent-launch-options', { node: node.id, target }));
 }
 
-function editLaunchProfile(trigger, form, apply) {
-  byId('launch-profile-body').replaceChildren(form);
-  overlay.append(launchProfileDialog);
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    apply();
-    launchProfileSheet.close();
-    trigger.focus({ preventScroll: true });
-  });
-  launchProfileSheet.open({ anchor: trigger, trigger, adaptive: true });
-}
-
 function newAgentSheet(trigger, intent) {
   const preferred = scope === 'all' ? active?.node : scope;
   const form = newAgentForm({
-    t, machines, preferred, active, intent, setPicker, loadOptions: loadLaunchOptions, edit: editLaunchProfile,
+    t, machines, preferred, active, intent, setPicker, loadOptions: loadLaunchOptions,
     addSubdirection(node, session) {
       showSubdirectionForm({ node: node.id, session: session.id, direction: session.pane.direction }, trigger);
     },
@@ -3690,7 +3673,7 @@ function newAgentSheet(trigger, intent) {
       },
     }),
   });
-  anchoredSheet(trigger, intent === 'direction' ? t('newDirection') : executorAction(t), form);
+  anchoredSheet(trigger, t(intent === 'direction' ? 'newDirection' : 'addSubdirection'), form);
 }
 
 const terminalCreation = {
@@ -3807,7 +3790,7 @@ function showTerminalCreation(kind, trigger) {
     return element;
   };
   const launchTypeField = field('windowLaunchType', launchType);
-  const fields = launchFields({ t, target: 'agent', load: loadLaunchOptions, update, setPicker, edit: editLaunchProfile });
+  const fields = launchFields({ t, target: 'agent', load: loadLaunchOptions, update, setPicker });
   form.append(field('machine', machine));
   if (kind === 'session') form.append(field('sessionName', name));
   else form.append(field('tmuxSession', session));
@@ -4239,7 +4222,7 @@ function signedOut() {
   for (const id of ['outgoing-messages', 'messages', 'groups', 'usage-windows', 'key-list', 'usage-note',
     'detail-name', 'detail-context', 'detail-empty', 'terminal-pane', 'agent-terminal-target',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
-    'picker-title', 'picker-options', 'launch-profile-body', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
+    'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
   for (const id of ['chat-error', 'agent-terminal-error', 'login-error']) status(id);
   for (const id of ['chat-settings', 'chat-permission', 'chat-speed']) {
     const control = byId(id);
@@ -4444,7 +4427,6 @@ byId('chat-menu').addEventListener('click', (event) => {
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
-byId('launch-profile-close').addEventListener('click', () => launchProfileSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => {
   if (kanbanTaskDialog.open) return;
