@@ -224,11 +224,13 @@ function antigravityScreenStatus(screen) {
 export function readAntigravityStatus(payload) {
   const id = payload?.conversation_id;
   const model = payload?.model?.id;
+  const label = payload?.model?.display_name;
   const effort = payload?.model?.effort;
   const mode = payload?.cycle_mode;
   return {
     ...(hasThread(id) && { id }),
     ...(typeof model === 'string' && model.length && model.length <= 128 && !/\p{Cc}/u.test(model) && { model }),
+    ...(typeof label === 'string' && label.length && label.length <= 128 && !/\p{Cc}/u.test(label) && { label }),
     ...(typeof effort === 'string' && reasoning.test(effort) && { effort }),
     ...(['default', 'accept-edits', 'auto', 'plan'].includes(mode) && { permission: mode }),
   };
@@ -261,7 +263,15 @@ const terminal = {
 
 export const antigravitySession = Object.freeze({
   ...terminal, history: 'antigravity', read: antigravityComposer, readStatus: antigravityScreenStatus,
-  controls: Object.freeze({ read: antigravityScreenStatus }),
+  controls: Object.freeze({
+    read: antigravityScreenStatus,
+    async observe(node, entry) {
+      const live = await readAntigravitySidecar({
+        kind: entry.kind, process: node.agentProcesses.get(entry), target: { pane_id: entry.pane?.pane },
+      }, node.env);
+      return live?.status;
+    },
+  }),
   features: Object.freeze({}), operations: Object.freeze({}),
 });
 
@@ -315,6 +325,50 @@ function geminiMetadataMatches(metadata, id) {
     && metadata.projectHash.length > 0 && (metadata.kind == null || metadata.kind === 'main');
 }
 
+function validProcess(identity) {
+  return Number.isSafeInteger(identity?.pid) && identity.pid > 0
+    && Number.isSafeInteger(identity.started_at_ticks) && identity.started_at_ticks > 0;
+}
+
+function activeAgent(agent) {
+  return !agent.exited && !agent.stale && !agent.relay_focus && validProcess(agent.process);
+}
+
+const antigravityApprovalModes = Object.freeze({
+  default: { id: 'default', mode: 'default', labelKey: 'permission_manual' },
+  'accept-edits': { id: 'accept-edits', mode: 'acceptEdits', labelKey: 'permission_acceptEdits' },
+  auto: { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort' },
+  plan: { id: 'plan', mode: 'plan', labelKey: 'permission_plan' },
+});
+
+export async function readAntigravitySidecar(agent, env = process.env) {
+  const { process: identity, target } = agent;
+  const pane = target?.pane_id;
+  if (googleSessionFormat(agent.kind) !== 'antigravity' || !activeAgent(agent) || !/^%\d+$/.test(pane || '')) return null;
+  try {
+    const state = validHome(env.XDG_STATE_HOME) ? join(env.XDG_STATE_HOME, 'tmux-agent-workbench') : workbenchState;
+    const root = await realpath(state);
+    const directory = join(root, 'agy-live');
+    const filename = await canonicalFile(root, join(directory, identity.pid + '.json'));
+    if (!filename) return null;
+    const payload = json(await readBounded(filename, maxMetadata));
+    if (payload?.product !== 'antigravity' || payload.pid !== identity.pid || payload.pane !== pane
+        || payload.started_at_ticks !== identity.started_at_ticks || !await sameProcess(identity)) return null;
+
+    const { id, permission: mode, ...model } = readAntigravityStatus(payload);
+    const permission = antigravityApprovalModes[mode ?? (payload.cycle_mode == null ? 'default' : '')];
+    const transcriptPath = validHome(payload.transcript_path);
+    const busy = payload.tool_confirmation_pending === true
+      || ['working', 'tool_use', 'reviewing', 'authenticating', 'initializing'].includes(payload.agent_state);
+    return { id, transcriptPath, status: {
+      ...model, ...(permission && { permission }), ...(busy && { inputReady: false }),
+      modelWritable: false, permissionWritable: false,
+    } };
+  } catch {
+    return null;
+  }
+}
+
 const geminiFilename = /^session-[\w-]+\.jsonl?$/;
 
 async function verifyGeminiFile(root, filename, id) {
@@ -353,25 +407,24 @@ async function geminiTranscript(root, id, path) {
   return primary.length === 1 ? primary[0] : null;
 }
 
-// hook_session_id is the Workbench-verified provider lifecycle ID for this
-// process, updated on resume/clear. Startup argv and workspace caches go stale
-// when the interactive user switches conversations.
+// A native statusline or lifecycle hook supplies the current ID across resume
+// and clear. Startup arguments and workspace caches can point to an older turn.
 async function discoverGoogleSession(agent, env = process.env) {
-  const { process: identity, hook_session_id: id, hook_transcript_path: path } = agent;
+  const identity = agent.process;
   const format = googleSessionFormat(agent.kind);
-  if (!format || agent.exited || agent.stale || agent.relay_focus || !hasThread(id)
-      || !Number.isSafeInteger(identity?.pid) || identity.pid <= 0
-      || !Number.isSafeInteger(identity.started_at_ticks) || identity.started_at_ticks <= 0) return null;
+  if (!format || !activeAgent(agent)) return null;
+  const live = format === 'antigravity' ? await readAntigravitySidecar(agent, env) : null;
+  const id = live ? live.id : agent.hook_session_id;
+  const path = live ? live.transcriptPath : agent.hook_transcript_path;
+  if (!hasThread(id)) return null;
   try {
-    if (!await sameProcess(identity)) return null;
+    if (!live && !await sameProcess(identity)) return null;
     const get = await processEnvironment(identity.pid, env);
     const geminiHome = validHome(get('GEMINI_CLI_HOME'));
     const home = validHome(get('HOME')) || homedir();
-    const location = format === 'gemini' ? join(geminiHome || home, '.gemini', 'tmp') : join(home, '.gemini', 'antigravity-cli');
-    const root = await realpath(location);
     const filename = format === 'gemini'
-      ? await geminiTranscript(root, id, path)
-      : await antigravityTranscript(root, id, path);
+      ? await geminiTranscript(await realpath(join(geminiHome || home, '.gemini', 'tmp')), id, path)
+      : await antigravityTranscript(home, id, path, Boolean(live));
     return filename && await sameProcess(identity) ? { id, filename, format } : null;
   } catch {
     // The native process or its transcript can disappear during observation.
@@ -388,10 +441,19 @@ function validHome(value) {
   return typeof value === 'string' && isAbsolute(value) ? value : null;
 }
 
-async function antigravityTranscript(root, id, path) {
-  const filename = join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
-  if (path && await realpath(path).catch(() => null) !== filename) return null;
-  return canonicalFile(root, filename);
+async function antigravityTranscript(home, id, path, live) {
+  const reported = path && await realpath(path).catch(() => null);
+  if (path && !reported) return null;
+  const locations = reported && live ? ['antigravity-cli', 'antigravity'] : ['antigravity-cli'];
+  for (const location of locations) {
+    const root = await realpath(join(home, '.gemini', location)).catch(() => null);
+    if (!root) continue;
+    const filename = join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    if (reported && reported !== filename) continue;
+    const match = await canonicalFile(root, filename);
+    if (match) return match;
+  }
+  return null;
 }
 
 function decodeGemini(text, legacy, id) {

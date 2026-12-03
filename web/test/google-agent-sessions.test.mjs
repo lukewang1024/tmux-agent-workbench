@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import {
   activeGoogleSessions, antigravitySession, geminiSession, googleSessionAdapter, googleSessionFormat,
-  readAntigravityStatus, readGoogleSession, readGoogleSessionImage,
+  readAntigravitySidecar, readAntigravityStatus, readGoogleSession, readGoogleSessionImage,
 } from '../google-agent-sessions.mjs';
 import { workbenchState } from '../state.mjs';
 
@@ -159,6 +159,18 @@ async function fixtureRoot(t) {
   return realpath(temporary);
 }
 
+async function fixtureProcess(t, env) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env, stdio: 'ignore' });
+  await once(child, 'spawn');
+  t.after(async () => {
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+  });
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], { env, encoding: 'utf8' });
+  return { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 };
+}
+
 async function transcript(filename, records, partial = '') {
   await mkdir(dirname(filename), { recursive: true });
   await writeFile(filename, records.map((record) => JSON.stringify(record) + '\n').join('') + partial);
@@ -273,15 +285,7 @@ test('reads Antigravity trajectory messages in step order and skips cleared step
 test('requires live process and exact native session identity even when files share cwd and UUID prefix', async (t) => {
   const profile = await fixtureRoot(t);
   const env = { ...process.env, HOME: profile, GEMINI_CLI_HOME: profile, LC_ALL: 'C', TZ: 'UTC' };
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env, stdio: 'ignore' });
-  await once(child, 'spawn');
-  t.after(async () => {
-    const exited = once(child, 'exit');
-    child.kill();
-    await exited;
-  });
-  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], { env, encoding: 'utf8' });
-  const identity = { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 };
+  const identity = await fixtureProcess(t, env);
   const chats = join(profile, '.gemini', 'tmp', 'same-workspace', 'chats');
   const filename = await transcript(join(chats, 'session-2026-12-03T16-18-e8796a76.jsonl'), [geminiMetadata()]);
   const neighboring = await transcript(join(chats, 'session-2026-12-03T16-19-e8796a76.jsonl'), [geminiMetadata(other)]);
@@ -308,4 +312,59 @@ test('requires live process and exact native session identity even when files sh
   assert.equal((await activeGoogleSessions([{ ...agent, hook_session_id: primary }], env)).size, 0);
   assert.equal((await activeGoogleSessions([{ ...agent, hook_session_id: primary, hook_transcript_path: duplicate }], env))
     .get('one').filename, duplicate);
+});
+
+test('binds AGY status and history to the sidecar process fingerprint and exact pane', async (t) => {
+  const profile = await fixtureRoot(t);
+  const env = { ...process.env, HOME: profile, XDG_STATE_HOME: join(profile, 'state'), LC_ALL: 'C', TZ: 'UTC' };
+  const identity = await fixtureProcess(t, env);
+  const sidecar = join(env.XDG_STATE_HOME, 'tmux-agent-workbench', 'agy-live', identity.pid + '.json');
+  await mkdir(dirname(sidecar), { recursive: true });
+  const filename = await transcript(join(profile, '.gemini', 'antigravity', 'brain', other,
+    '.system_generated', 'logs', 'transcript.jsonl'), [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: time, content: '<USER_REQUEST>Live AGY conversation</USER_REQUEST>' },
+  ]);
+  const agent = { instance_id: 'agy', kind: 'antigravity', process: identity, target: { pane_id: '%27' },
+    hook_session_id: primary };
+  const payload = { ...identity, pane: '%27', product: 'antigravity', conversation_id: other, transcript_path: filename,
+    model: { id: 'gemini-fixture', display_name: 'Gemini Fixture', effort: 'high' },
+    cycle_mode: 'plan', agent_state: 'idle', tool_confirmation_pending: true };
+  const writeSidecar = (fields) => writeFile(sidecar, JSON.stringify({ ...payload, ...fields }));
+  await writeSidecar({});
+  const status = { model: 'gemini-fixture', label: 'Gemini Fixture', effort: 'high',
+    permission: { id: 'plan', mode: 'plan', labelKey: 'permission_plan' }, inputReady: false,
+    modelWritable: false, permissionWritable: false };
+  assert.deepEqual(await readAntigravitySidecar(agent, env), { id: other, transcriptPath: filename, status });
+  const entry = { kind: 'antigravity', pane: { pane: '%27' } };
+  const node = { env, agentProcesses: new WeakMap([[entry, identity]]) };
+  assert.deepEqual(await antigravitySession.controls.observe(node, entry), status);
+  const source = await antigravitySession.session.discover(agent, env);
+  assert.deepEqual(source, { id: other, filename, format: 'antigravity' });
+  assert.equal((await googleSessionAdapter.history.page(source)).messages[0].text, 'Live AGY conversation');
+
+  await writeSidecar({ conversation_id: '', cycle_mode: undefined, agent_state: 'authenticating',
+    transcript_path: undefined, model: null, tool_confirmation_pending: false });
+  assert.deepEqual((await readAntigravitySidecar(agent, env)).status.permission,
+    { id: 'default', mode: 'default', labelKey: 'permission_manual' });
+  assert.equal(await antigravitySession.session.discover(agent, env), null);
+
+  for (const mismatch of [{ pane: '%28' }, { pid: identity.pid + 1 }, { product: 'gemini' },
+    { started_at_ticks: identity.started_at_ticks - 1 }, { started_at_ticks: undefined }]) {
+    await writeSidecar(mismatch);
+    assert.equal(await readAntigravitySidecar(agent, env), null);
+  }
+  const staleProcess = { ...identity, started_at_ticks: identity.started_at_ticks - 1 };
+  await writeSidecar(staleProcess);
+  assert.equal(await readAntigravitySidecar({ ...agent, process: staleProcess }, env), null);
+
+  const unrelated = await transcript(join(profile, 'unrelated', 'brain', other,
+    '.system_generated', 'logs', 'transcript.jsonl'), []);
+  await writeSidecar({ transcript_path: unrelated });
+  assert.equal(await antigravitySession.session.discover(agent, env), null);
+  const redirectedSidecar = join(profile, 'untrusted-sidecar.json');
+  await writeFile(redirectedSidecar, JSON.stringify(payload));
+  await unlink(sidecar);
+  await symlink(redirectedSidecar, sidecar);
+  assert.equal(await readAntigravitySidecar(agent, env), null);
 });
