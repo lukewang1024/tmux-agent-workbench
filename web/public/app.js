@@ -2705,7 +2705,7 @@ function chatActivityContext() {
   const available = route === 'agents' && active?.pane?.key && (opened || !mobile.matches) && !transcript?.selected;
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
-  const queue = Boolean(machine?.chatQueue && supportsChat() && active.thread);
+  const queue = Boolean(machine?.chatQueue && supportsChat() && !terminalConversation() && active.thread);
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
   const target = confirmations || queue || blocked.length ? chatTarget() : null;

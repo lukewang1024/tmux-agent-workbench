@@ -73,6 +73,7 @@ const terminal = (read, cursorProbe) => Object.freeze({
   },
 });
 const adapters = new Map(Object.entries(composers).map(([id, read]) => [id, terminal(read, id === 'opencode' ? 'Right' : 'End')]));
+adapters.set('traex', adapters.get('trae'));
 adapters.set('codex', Object.freeze({ mode: 'codex' }));
 
 export function conversationAdapter(kind) { return adapters.get(kind); }

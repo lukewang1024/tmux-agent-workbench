@@ -1053,6 +1053,76 @@ test('a missing Codex hook ID resolves to a single verified CLI rollout', {
   assert.equal((await new History(directory).activeThreads([agent])).has(agent.instance_id), false);
 });
 
+test('Trae history follows its live process and a new prompt keeps that exact transcript', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const directory = await scratch(t);
+  const profile = join(directory, 'trae-profile');
+  const sessions = join(profile, 'cli', 'sessions');
+  await mkdir(sessions, { recursive: true });
+  const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const unrelated = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const worker = 'e5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const metadata = (id, source = 'cli') => ({ type: 'session_meta', payload: { id, source } });
+  const message = (role, text) => ({ type: 'response_item', timestamp: '2026-12-03T04:00:00Z', payload: {
+    type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
+  } });
+  const write = (records) => records.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  const filename = join(sessions, `rollout-test-${thread}.jsonl`);
+  const otherProfile = join(directory, `rollout-test-${unrelated}.jsonl`);
+  const workerFile = join(sessions, `rollout-test-${worker}.jsonl`);
+  const initial = write([metadata(thread), message('user', '<environment_context>hidden</environment_context>'),
+    message('user', '原来的问题'), message('assistant', '原来的回答')]);
+  await writeFile(filename, initial);
+  await writeFile(otherProfile, write([metadata(unrelated), message('assistant', 'Wrong profile')]));
+  await writeFile(workerFile, write([metadata(worker, 'subagent'), message('assistant', 'Worker message')]));
+
+  const child = spawn(process.execPath, ['-e', `for (const name of process.argv.slice(1)) require('node:fs').openSync(name);
+    console.log('ready'); setInterval(() => {}, 1000);`, filename, otherProfile, workerFile], {
+    env: { ...process.env, TRAE_HOME: profile, TRAECLI_HOME: profile }, stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const closed = once(child, 'close');
+  t.after(async () => { child.kill(); await closed; });
+  await once(child.stdout, 'data');
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const pane = { pane: '%9', key: '1.2.9.4' };
+  const agent = { instance_id: 'trae', kind: 'trae', display_state: 'idle',
+    target: { pane_id: pane.pane }, process: { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 } };
+  const node = new LocalNode({ core: '/bin/false' });
+  node.history = new History(join(directory, 'codex'));
+  node.snapshot = async () => ({ agents: [agent], sessions: [] });
+  node.panes = async () => [pane];
+  node.tmux = async () => '';
+  t.after(() => node.close());
+
+  const [entry] = (await node.catalog(true)).agents;
+  assert.equal(entry.thread, thread);
+  assert.equal(entry.structured, true);
+  assert.equal(entry.conversation, 'terminal');
+  assert.equal(entry.confirmationThread, undefined);
+  const earlier = await node.transcript(agent.instance_id, null, thread);
+  assert.deepEqual(earlier.messages.map(({ role, text }) => [role, text]), [['user', '原来的问题'], ['assistant', '原来的回答']]);
+  await assert.rejects(node.transcript(agent.instance_id, null, unrelated), { status: 409 });
+  await assert.rejects(node.chatQueue({ agent: agent.instance_id, thread, pane: pane.key }), { status: 409 });
+
+  node.agentScreen = async () => ({ text: '────────\n❯\n────────\nDeepSeek · Context 100% left', cursor: 1, x: 2 });
+  node.paste = async (target, bytes, { check, submit }) => {
+    assert.equal(target, pane);
+    assert.equal(submit, true);
+    await check();
+    await appendFile(filename, write([message('user', bytes.toString()), message('assistant', '新回答')]));
+  };
+  const receipt = await node.sendPrompt(agent.instance_id, thread, '新问题', pane.key);
+  assert.equal(receipt.after, Buffer.byteLength(initial));
+  const current = await node.transcript(agent.instance_id, null, thread);
+  assert.deepEqual(current.messages.slice(-2).map(({ text }) => text), ['新问题', '新回答']);
+  assert.equal(current.messages.at(-2).id, receipt.after);
+  agent.process.started_at_ticks++;
+  assert.equal((await node.catalog(true)).agents[0].thread, null);
+});
+
 test('tmux control mode streams a background Pane and sends input to that exact PTY', async (t) => {
   const directory = await scratch(t);
   const socket = join(directory, 't');

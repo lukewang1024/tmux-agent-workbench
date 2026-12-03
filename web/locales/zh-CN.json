@@ -590,6 +590,8 @@
     "Codex has not written history for this thread.": "Codex 尚未写入这条会话的历史。",
     "Codex history moved. Refresh to reopen it.": "Codex 历史记录的位置已变更。请刷新后重新打开。",
     "Codex history does not match the running thread.": "Codex 历史记录与正在运行的会话不一致。",
+    "Agent history moved. Refresh to reopen it.": "智能体历史记录的位置已变更。请刷新后重新打开。",
+    "Agent history does not match the running thread.": "智能体历史记录与正在运行的会话不一致。",
     "Pane closed or no longer accessible.": "Pane 已关闭或无法访问。",
     "Pane identity changed. Reopen it.": "Pane 已变更，请重新打开。",
     "No structured history for this running agent.": "此智能体暂无结构化历史记录。",

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { open, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { open, readFile, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -101,6 +101,60 @@ async function startTimes(pids) {
 
 export async function sameProcess({ pid, started_at_ticks }) {
   return (await startTimes([pid])).get(pid) === started_at_ticks;
+}
+
+async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
+  const candidates = agents.filter(({ process }) => Number.isInteger(process?.pid) && process.pid > 0
+    && Number.isSafeInteger(process.started_at_ticks) && process.started_at_ticks > 0);
+  const rollouts = new Map();
+  if (!candidates.length) return rollouts;
+  const pids = [...new Set(candidates.map(({ process }) => process.pid))];
+  const files = await openRollouts(pids);
+  const observed = pids.filter((pid) => files.get(pid).length);
+  if (!observed.length) return rollouts;
+  // Compare the native Unix process fingerprint before trusting its descriptors.
+  const times = await startTimes(observed);
+  for (const agent of candidates) {
+    const { pid, started_at_ticks } = agent.process;
+    if (times.get(pid) !== started_at_ticks) continue;
+    const roots = await rootsForProcess(pid);
+    const hint = agent.hook_session_id;
+    const matches = new Map();
+    for (const name of new Set(files.get(pid))) {
+      const id = basename(name).match(rolloutPattern)?.[1];
+      if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
+      const filename = await realpath(name).catch(() => null);
+      if (!filename || !roots.some((root) => root && filename.startsWith(root + sep))) continue;
+      const file = await open(filename, 'r').catch(() => null);
+      if (!file) continue;
+      try {
+        const meta = await rolloutMetadata(file);
+        const primary = meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
+        if (meta?.id === id && (!interactiveOnly || primary)) matches.set(id, { id, filename, primary, hint });
+      } catch {
+        // The process can replace or close the rollout during observation.
+      } finally { await file.close(); }
+    }
+    const match = matches.get(hint) || (matches.size === 1 ? matches.values().next().value : null);
+    if (match) rollouts.set(agent.instance_id, match);
+  }
+  return rollouts;
+}
+
+export function activeTraeRollouts(agents) {
+  return liveRollouts(agents, async (pid) => {
+    const environment = process.platform === 'linux'
+      ? await readFile('/proc/' + pid + '/environ', 'utf8').catch(() => null) : null;
+    const variables = environment?.split('\0');
+    const get = (key) => variables ? variables.find((entry) => entry.startsWith(key + '='))?.slice(key.length + 1) : process.env[key];
+    const cli = get('TRAECLI_HOME');
+    const base = get('TRAE_HOME');
+    const home = get('HOME');
+    const root = cli && isAbsolute(cli) ? cli : join(base && isAbsolute(base) ? base
+      : join(home && isAbsolute(home) ? home : homedir(), '.trae'), 'cli');
+    // Launchers may set TRAECLI_HOME to either the CLI directory or the profile root.
+    return Promise.all(['sessions', 'cli/sessions'].map((name) => realpath(join(root, name)).catch(() => null)));
+  }, true);
 }
 
 export function stripGoalContext(text) {
@@ -308,45 +362,16 @@ export class History {
   }
 
   async activeThreads(agents) {
-    const candidates = agents.filter(({ process }) => Number.isInteger(process?.pid) && process.pid > 0
-      && Number.isSafeInteger(process.started_at_ticks) && process.started_at_ticks > 0);
     const threads = new Map();
-    if (!candidates.length) return threads;
-    const pids = [...new Set(candidates.map(({ process }) => process.pid))];
-    const files = await openRollouts(pids);
-    const observed = pids.filter((pid) => files.get(pid).length);
-    if (!observed.length) return threads;
-    // Compare the same start time as the native Unix process fingerprint before
-    // using a descriptor from a snapshot's PID.
-    const times = await startTimes(observed);
-    const roots = await Promise.all(['sessions', 'archived_sessions'].map((name) => realpath(join(this.root, name)).catch(() => null)));
-    for (const agent of candidates) {
-      if (times.get(agent.process.pid) !== agent.process.started_at_ticks) continue;
-      const hint = agent.hook_session_id;
-      const matches = new Map();
-      for (const name of new Set(files.get(agent.process.pid))) {
-        const id = basename(name).match(rolloutPattern)?.[1];
-        if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
-        const filename = await realpath(name).catch(() => null);
-        if (!filename || !roots.some((root) => root && filename.startsWith(root + sep))) continue;
-        const file = await open(filename, 'r').catch(() => null);
-        if (!file) continue;
-        try {
-          const meta = await rolloutMetadata(file);
-          if (meta?.id === id) matches.set(id, { filename, primary: meta.source === 'cli'
-            && (meta.thread_source == null || meta.thread_source === 'user') });
-        } catch {
-          // The process can replace or close the rollout during observation.
-        } finally { await file.close(); }
-      }
-      const id = matches.has(hint) ? hint : matches.size === 1 ? matches.keys().next().value : null;
-      if (!id) continue;
-      const { filename, primary } = matches.get(id);
+    let roots;
+    const rollouts = await liveRollouts(agents, () => roots ??= Promise.all(['sessions', 'archived_sessions']
+      .map((name) => realpath(join(this.root, name)).catch(() => null))));
+    for (const [agent, { id, filename, primary, hint }] of rollouts) {
       // An exact hook ID can exist before Codex writes that thread. Only
       // correct a missing ID using one verified, interactive CLI rollout.
       if (hasThread(hint) && id !== hint && (!primary || !await this.#missingHint(hint))) continue;
       this.remember(id, filename);
-      threads.set(agent.instance_id, id);
+      threads.set(agent, id);
     }
     return threads;
   }
@@ -377,9 +402,9 @@ export class History {
     return filename;
   }
 
-  async endOffset(id) {
+  async endOffset(id, filename) {
     try {
-      return (await stat(await this.locate(id))).size;
+      return (await stat(filename || await this.locate(id))).size;
     } catch (error) {
       if (error.code === 'ENOENT' || error instanceof Failure && error.status === 404) return 0;
       throw error;
@@ -442,19 +467,18 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false } = {}) {
-    const filename = await this.locate(id);
+  async page(id, before, { withCompletedReply = false, filename } = {}) {
     let file;
     try {
-      file = await open(filename, 'r');
+      file = await open(filename || await this.locate(id), 'r');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      this.filenames.delete(id);
-      throw new Failure(404, 'Codex history moved. Refresh to reopen it.');
+      if (!filename) this.filenames.delete(id);
+      throw new Failure(404, filename ? 'Agent history moved. Refresh to reopen it.' : 'Codex history moved. Refresh to reopen it.');
     }
     try {
       if (await rolloutId(file) !== id) {
-        throw new Failure(409, 'Codex history does not match the running thread.');
+        throw new Failure(409, filename ? 'Agent history does not match the running thread.' : 'Codex history does not match the running thread.');
       }
 
       const size = (await file.stat()).size;
@@ -506,10 +530,10 @@ export class History {
     }
   }
 
-  async image(id, message, index) {
+  async image(id, message, index, filename) {
     const unavailable = () => new Failure(404, 'Image is unavailable.');
     if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
-    const file = await open(await this.locate(id), 'r');
+    const file = await open(filename || await this.locate(id), 'r');
     try {
       if (await rolloutId(file) !== id) throw unavailable();
       const row = await rolloutRecord(file, message, (await file.stat()).size);
@@ -524,11 +548,11 @@ export class History {
     } finally { await file.close(); }
   }
 
-  async toolResult(id, callOffset, resultOffset) {
+  async toolResult(id, callOffset, resultOffset, filename) {
     const unavailable = () => new Failure(404, 'Tool result is unavailable.');
     if (!Number.isSafeInteger(callOffset) || !Number.isSafeInteger(resultOffset)
         || callOffset < 1 || resultOffset <= callOffset) throw unavailable();
-    const file = await open(await this.locate(id), 'r');
+    const file = await open(filename || await this.locate(id), 'r');
     try {
       if (await rolloutId(file) !== id) throw unavailable();
       const { size } = await file.stat();
