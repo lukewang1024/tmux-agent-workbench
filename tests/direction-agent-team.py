@@ -326,8 +326,11 @@ def main():
 
                     def new_direction():
                         rows = tmux('list-sessions', '-F', '#{session_name}\t#{@workbench_direction}')
-                        return next((row.split('\t', 1)[1] for row in rows.splitlines()
-                                     if row.split('\t', 1)[0] == name), None)
+                        for row in rows.splitlines():
+                            session_name, _, direction = row.partition('\t')
+                            if session_name == name and direction:
+                                return direction
+                        return None
 
                     return wait(new_direction, 'ordinary status + did not create a direction')
 

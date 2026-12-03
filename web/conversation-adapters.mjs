@@ -1,4 +1,5 @@
 import { Failure } from './state.mjs';
+import { antigravitySession, geminiSession } from './google-agent-sessions.mjs';
 import { activeOpenCodeSessions, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
@@ -47,13 +48,6 @@ function trae(screen) {
   if (!shaded && traePlaceholders.has(text)) return 'placeholder';
   const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[2m/u;
   return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
-}
-
-function antigravity(screen) {
-  const box = frame(screen);
-  if (!box || !/^>(?:\s|$)/.test(box.lines[0]) || !/^\? for shortcuts\b/m.test(box.footer)
-      || screen.rows.some((line) => /^(?:\s*⎿\s*)?Eligibility check failed:/.test(line))) return null;
-  return screen.x === 2 && box.lines.length === 1 && !box.lines[0].slice(1).trim() ? 'empty' : 'draft';
 }
 
 function pi(screen) {
@@ -366,7 +360,7 @@ const adapters = new Map([
     controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
       observe: (node, entry, summary) => node.piConversationSettings(entry, summary) },
     send: (node, entry, prompt) => node.deliverPiPrompt(entry, prompt),
-    operations: { changeSettings: 'changePiSettings' } })], ['antigravity', terminal(antigravity)],
+    operations: { changeSettings: 'changePiSettings' } })], ['antigravity', antigravitySession], ['gemini', geminiSession],
 ]);
 
 export function conversationAdapter(kind) { return adapters.get(kind); }

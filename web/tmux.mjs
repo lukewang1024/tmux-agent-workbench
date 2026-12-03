@@ -812,7 +812,7 @@ export class LocalNode {
     try {
       const source = this.agentHistories.get(entry);
       const history = conversationAdapter(entry.kind)?.session;
-      if (source && history?.page) return await history.page(source, before);
+      if (source && history?.page) return await history.page(source, before > 0 ? before : undefined);
       if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
       return await this.history.page(entry.thread, before, source);
     } catch (error) {
@@ -1370,10 +1370,12 @@ export class LocalNode {
     this.terminalControls.add(pane.key);
     let readMenu;
     let commandDraft;
+    const registeredSlash = adapter.slash || terminalSlash;
+    const matchesDraft = adapter.commandDraft || terminalCommandDraft;
     const screen = () => this.agentScreen(pane);
     const verify = async () => {
       const current = await this.chatAgent(entry.id, entry.thread, pane.key);
-      if (current.kind !== entry.kind || !closeStates.includes(current.state) || current.pane.inMode) throw unavailable();
+      if (current.kind !== entry.kind || !(closeStates.includes(current.state) || current.state === 'unknown') || current.pane.inMode) throw unavailable();
     };
     const wait = async (read) => {
       const until = Date.now() + 2100;
@@ -1400,9 +1402,9 @@ export class LocalNode {
       }
       commandDraft = command;
       await keys('-l', command);
-      await wait((view) => terminalSlash(view, command));
+      await wait((view) => registeredSlash(view, command));
       await verify();
-      if (!terminalSlash(await screen(), command)) throw unavailable();
+      if (!registeredSlash(await screen(), command)) throw unavailable();
     };
     const menu = {
       open: async (command, read) => {
@@ -1416,10 +1418,10 @@ export class LocalNode {
         await prepare(command, expected);
         await keys('-l', ' ' + argument);
         commandDraft = command + ' ' + argument;
-        await wait((view) => terminalCommandDraft(view, commandDraft));
+        await wait((view) => matchesDraft(view, commandDraft));
         await verify();
         const view = await screen();
-        if (!terminalCommandDraft(view, commandDraft) || !expected(view)) throw unavailable();
+        if (!matchesDraft(view, commandDraft) || !expected(view)) throw unavailable();
         await keys('Enter');
         commandDraft = null;
       },
@@ -1470,7 +1472,7 @@ export class LocalNode {
         await verify();
         const current = await screen();
         if (readMenu?.(current)) await keys('Escape');
-        else if (commandDraft && terminalCommandDraft(current, commandDraft)) {
+        else if (commandDraft && matchesDraft(current, commandDraft)) {
           await keys(...Array(commandDraft.length).fill('BSpace'));
         }
       } catch {} finally { this.terminalControls.delete(pane.key); }

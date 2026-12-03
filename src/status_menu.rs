@@ -337,6 +337,18 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+fn agy_has_custom_statusline() -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return true;
+    };
+    let settings = home.join(".gemini/antigravity-cli/settings.json");
+    match std::fs::read(settings) {
+        Ok(contents) => serde_json::from_slice::<serde_json::Value>(&contents)
+            .map_or(true, |value| value.get("statusLine").is_some()),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 impl LaunchSettings {
     fn from_options(options: &MenuOptions) -> Self {
         Self {
@@ -486,14 +498,23 @@ impl LaunchSettings {
         paths: &Paths,
         argv: &mut Vec<String>,
     ) -> Result<()> {
-        if !matches!(tool, Tool::Pi | Tool::PiTrae) {
-            return Ok(());
-        }
-        let directory = paths.state_dir.join("pi-live");
-        let extension = directory.join("session.mjs");
-        let bytes = include_bytes!("../web/pi-workbench-extension.mjs");
+        let (subdirectory, filename, bytes): (&str, &str, &[u8]) = match tool {
+            Tool::Pi | Tool::PiTrae => (
+                "pi-live",
+                "session.mjs",
+                include_bytes!("../web/pi-workbench-extension.mjs"),
+            ),
+            Tool::Antigravity if executable("node") && !agy_has_custom_statusline() => (
+                "agy-live",
+                "status.mjs",
+                include_bytes!("../web/agy-workbench-status.mjs"),
+            ),
+            _ => return Ok(()),
+        };
+        let directory = paths.state_dir.join(subdirectory);
+        let helper = directory.join(filename);
         let _lock = crate::state_file::lock(&directory.join("install.lock"))?;
-        if std::fs::read(&extension).ok().as_deref() != Some(bytes.as_slice()) {
+        if std::fs::read(&helper).ok().as_deref() != Some(bytes) {
             let staging = directory.join(format!(".session-{}.mjs", uuid::Uuid::new_v4()));
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -501,16 +522,31 @@ impl LaunchSettings {
                 .mode(0o600)
                 .open(&staging)?;
             if let Err(error) = std::io::Write::write_all(&mut file, bytes)
-                .and_then(|()| std::fs::rename(&staging, &extension))
+                .and_then(|()| std::fs::rename(&staging, &helper))
             {
                 let _ = std::fs::remove_file(&staging);
                 return Err(error.into());
             }
         }
-        let name = extension
+        let name = helper
             .to_str()
-            .ok_or("Pi extension path is not valid UTF-8")?;
-        argv.splice(1..1, ["--extension".into(), name.into()]);
+            .ok_or("session helper path is not valid UTF-8")?;
+        match tool {
+            Tool::Pi | Tool::PiTrae => {
+                argv.splice(1..1, ["--extension".into(), name.into()]);
+            }
+            Tool::Antigravity => {
+                let settings = serde_json::json!({
+                    "statusLine": {
+                        "type": "command",
+                        "command": format!("exec node {}", shell_quote(name)),
+                        "stack_with_default": true,
+                    }
+                });
+                argv.splice(1..1, ["--settings".into(), settings.to_string()]);
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     }
 
