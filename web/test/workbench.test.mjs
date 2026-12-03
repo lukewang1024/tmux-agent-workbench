@@ -1375,7 +1375,10 @@ test('an empty live Codex Pane accepts the first prompt and enforces the thread 
     await assert.rejects(node.sendPrompt('agent', thread, 'ignored', entry.pane.key), { status: 409 });
     kind = 'claude';
     const [changed] = (await node.catalog(true)).agents;
-    assert.equal(changed.chat, false);
+    assert.equal(changed.chat, true);
+    assert.equal(changed.conversation, 'terminal');
+    assert.equal(changed.structured, false);
+    await assert.rejects(node.sendPrompt('agent', null, 'ignored', entry.pane.key), { status: 409 });
     await assert.rejects(node.interrupt({ agent: 'agent', thread, pane: entry.pane.key }), { status: 409 });
   } finally {
     node.close();

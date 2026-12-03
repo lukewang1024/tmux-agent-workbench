@@ -68,6 +68,7 @@
     <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M7 11H5v9h14v-9h-2"/></symbol>
     <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-4 1.5-3 4v3l-1.5 1.5-7-7L7 10h3l4-3Zm-6 11.5L4 20"/></symbol>
     <symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="10" r="4"/><path d="m11.2 12.6 6.3 6.4h2.5v-2.6l-1.6-1.6h-2v-2"/></symbol>
+    <symbol id="icon-edit" viewBox="0 0 24 24"><path d="M12 20H4v-4L15.5 4.5a2.8 2.8 0 0 1 4 4L8 20m5.5-13.5 4 4"/></symbol>
     <symbol id="icon-settings" viewBox="0 0 24 24"><path d="m10 3-.6 2.5-1.7 1-2.5-.7-2 3.4 1.8 1.8v2l-1.8 1.8 2 3.4 2.5-.7 1.7 1L10 21h4l.6-2.5 1.7-1 2.5.7 2-3.4L19 13v-2l1.8-1.8-2-3.4-2.5.7-1.7-1L14 3z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
     <symbol id="icon-upgrade" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16V8m-4 4 4-4 4 4"/></symbol>
@@ -175,9 +176,9 @@
             </div>
             <div class="composer-wrap">
               <div class="composer-inner">
-                <div id="chat-delivery-error" class="chat-blocked" hidden>
-                  <p id="chat-error" class="message-error" role="status"></p>
-                  <button id="chat-draft-terminal" type="button" class="secondary" hidden>{{openTerminal}}</button>
+                <div id="chat-delivery-error" class="chat-delivery-error" hidden>
+                  <span id="chat-error" class="message-error" role="status"></span>
+                  <button id="chat-draft-terminal" type="button" class="chat-error-action" hidden>{{openTerminal}}</button>
                 </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
@@ -197,6 +198,10 @@
                     <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
                   </span>
                   <span class="composer-controls">
+                    <button type="button" class="row-action" id="chat-provider-terminal"
+                        aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}" hidden>
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
+                    </button>
                     <span id="chat-next-turn" hidden>{{nextTurn}}</span>
                     <button type="button" class="picker-button composer-speed" id="chat-speed" aria-label="{{chatSpeed}}"
                         aria-keyshortcuts="Shift+Enter" hidden>

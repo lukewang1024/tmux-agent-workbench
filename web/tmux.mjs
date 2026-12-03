@@ -10,6 +10,7 @@ import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, hasThread, sameProcess } from './history.mjs';
 import { loadLaunchCatalog } from './launch-adapters.mjs';
+import { conversationAdapter } from './conversation-adapters.mjs';
 import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, secret, workbenchState } from './state.mjs';
@@ -364,11 +365,13 @@ export class LocalNode {
       const location = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id);
       const target = location || byPane.get(agent.target.pane_id);
       if (!target) continue;
-      const runningCodex = !agent.exited && !agent.stale && agent.kind === 'codex';
+      const adapter = conversationAdapter(agent.kind);
+      const runningCodex = !agent.exited && !agent.stale && adapter?.mode === 'codex';
       const thread = runningCodex && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
       if (runningCodex && observedProcess) threadCandidates.push(agent);
+      const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
@@ -383,7 +386,8 @@ export class LocalNode {
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(runningCodex && needsHookReview(agent) && { blockedReason: 'hook_review' }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
-        structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
+        structured: Boolean(thread), chat: terminalChat || (runningCodex && (Boolean(thread) || observedProcess)),
+        ...(terminalChat && { conversation: 'terminal' }),
         ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
       };
       const memberKind = directionMemberKind(record);
@@ -451,10 +455,10 @@ export class LocalNode {
         ...(agent?.worker && { worker: agent.worker }),
         ...(agent?.fixedPin && { fixedPin: true }),
         ...(agent?.directionMemberKind && { directionMemberKind: agent.directionMemberKind }),
-        state: (agent && (isDirectionOwner(agent) || agent.blockedReason)) ? agent.state : card.state,
+        state: (agent && (isDirectionOwner(agent) || agent.blockedReason || agent.conversation)) ? agent.state : card.state,
         ...(agent?.blockedReason && { blockedReason: agent.blockedReason }),
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
-        structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
+        structured: agent?.structured, chat: agent?.chat, conversation: agent?.conversation, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
@@ -783,9 +787,9 @@ export class LocalNode {
     return completionSummary(await this.history.page(thread, undefined, { withCompletedReply: true }), completedAt);
   }
 
-  async chatAgent(agentId, thread, paneKey, fresh = true) {
+  async chatAgent(agentId, thread, paneKey, fresh = true, allowTerminal = false) {
     const entry = (await this.catalog(fresh)).agents.find((item) => item.id === agentId && item.chat);
-    if (!entry || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
+    if (!entry || (!allowTerminal && entry.conversation === 'terminal') || !matchesThread(entry, thread) || entry.pane.key !== paneKey) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     const process = this.agentProcesses.get(entry);
@@ -965,8 +969,14 @@ export class LocalNode {
   }
 
   async deliverPrompt(agentId, thread, text, paneKey, settings, images) {
+    const entry = await this.chatAgent(agentId, thread, paneKey, true, true);
+    if (entry.conversation === 'terminal') {
+      if (images.length || settings?.model || settings?.permission) {
+        throw new Failure(400, 'Use the Agent terminal to send attachments or change its settings.');
+      }
+      return this.deliverTerminalPrompt(entry, text);
+    }
     const canSend = (entry) => !entry.pane.inMode && (entry.thread ? promptStates.includes(entry.state) : entry.state === 'idle');
-    const entry = await this.chatAgent(agentId, thread, paneKey);
     if (!canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
     const settingsApplied = settings && closeStates.includes(entry.state) && (settings.model || settings.permission);
     if (settingsApplied) {
@@ -993,6 +1003,44 @@ export class LocalNode {
     const response = submittedAt === undefined ? { after } : { submittedAt };
     if (settingsApplied) response.settingsApplied = true;
     return response;
+  }
+
+  async deliverTerminalPrompt(entry, text) {
+    const canSend = (candidate) => candidate.conversation === 'terminal' && !candidate.pane.inMode
+      && ['idle', 'done', 'unknown'].includes(candidate.state);
+    const unavailable = () => new Failure(409, 'Check the Agent terminal before trying again.', 'agent_composer_unavailable');
+    const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before sending this message.', 'agent_terminal_draft');
+    const adapter = conversationAdapter(entry.kind);
+    if (!adapter || !canSend(entry)) throw unavailable();
+    const read = async () => {
+      const screen = await this.agentScreen(entry.pane);
+      const composer = adapter.read(screen);
+      if (composer === 'draft') throw draft();
+      if (!composer) throw unavailable();
+      return { screen, composer };
+    };
+    const normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    const needsBracketedPaste = /[\t\n]/.test(normalized);
+    const input = Buffer.from(normalized);
+    await this.paste(entry.pane, input, {
+      bracketed: true, submit: true,
+      check: async () => {
+        const current = await this.chatAgent(entry.id, null, entry.pane.key, true, true);
+        if (!canSend(current) || current.kind !== entry.kind) throw unavailable();
+        const before = await read();
+        if (needsBracketedPaste && !before.screen.bracketed) throw unavailable();
+        if (before.composer === 'placeholder') {
+          // A native cursor movement distinguishes the software placeholder
+          // from text typed into the editor, even if they render identically.
+          await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.cursorProbe]);
+          await delay(450);
+          const after = await read();
+          if (after.screen.x !== before.screen.x || after.screen.cursor !== before.screen.cursor) throw draft();
+        }
+      },
+    });
+    this.recentSnapshot = null;
+    return { submittedAt: Date.now() };
   }
 
   async interrupt({ agent, thread, pane, turnId }) {
@@ -1022,13 +1070,17 @@ export class LocalNode {
   }
 
   async codexScreen(pane) {
+    return this.agentScreen(pane, 'Leave tmux copy mode before changing the model.');
+  }
+
+  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
     const target = await this.verify(pane);
-    if (target.inMode) throw new Failure(409, 'Leave tmux copy mode before changing the model.');
-    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}',
+    if (target.inMode) throw new Failure(409, copyModeError);
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}',
       ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
     const headerEnd = output.indexOf('\n');
-    const [cursor, x, cols] = output.slice(0, headerEnd).split('|').map(Number);
-    return { text: output.slice(headerEnd + 1), cursor, x, cols };
+    const [cursor, x, cols, bracketed] = output.slice(0, headerEnd).split('|').map(Number);
+    return { text: output.slice(headerEnd + 1), cursor, x, cols, bracketed: bracketed === 1 };
   }
 
   async requireEmptyCodexComposer(pane, command = false) {

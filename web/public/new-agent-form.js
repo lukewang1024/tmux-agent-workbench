@@ -32,7 +32,7 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, launch
   let busy = false;
 
   const fields = launchFields({ t, target: 'direction', load: loadOptions, update, setPicker, edit });
-  form.append(label('machine', machine), direction ? label('sessionName', name) : label('executorTargetDirection', session),
+  form.append(label('machine', machine), direction ? label('directionName', name) : label('executorTargetDirection', session),
     fields.element, summary, submit);
 
   function label(key, field) {

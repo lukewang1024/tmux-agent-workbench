@@ -481,7 +481,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
 
   await header.locator('#new-agent').click();
   const menu = page.locator('#sheet-body');
-  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Executor']);
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
   await page.keyboard.press('Escape');
   await page.keyboard.press('Control+3');
   await page.waitForURL('**/sessions');
@@ -1680,9 +1680,11 @@ test('Direction and Executor use shared launch pickers with independent saved co
   try {
     await page.goto(origin + '/agents');
     await page.locator('#new-agent').click();
-    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Direction', 'Executor']);
+    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
     await sheet.getByRole('button', { name: 'Direction', exact: true }).click();
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
+    assert.equal(await choose.locator('svg').count(), 1);
+    assert.equal(await choose.textContent(), '');
     await choose.click();
     await editor.locator('button[aria-label^="Model"]').waitFor();
     assert.equal(await editor.evaluate((el) => el.matches(':popover-open')), true);
@@ -1702,7 +1704,7 @@ test('Direction and Executor use shared launch pickers with independent saved co
     await editor.waitFor({ state: 'hidden' });
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
 
-    await sheet.getByRole('textbox', { name: 'Session name' }).fill(title);
+    await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
     await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
     const progress = page.locator('.creation-progress:popover-open');
     await progress.getByText('Starting Agent on Fixture…').waitFor();
@@ -1713,7 +1715,7 @@ test('Direction and Executor use shared launch pickers with independent saved co
     assert.deepEqual(writes[0], { node: 'local', newSession: title, role: 'direction', profile: lastDirection });
 
     await page.locator('#new-agent').click();
-    await sheet.getByRole('button', { name: 'Executor', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Subdirection', exact: true }).click();
     await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
@@ -1861,6 +1863,63 @@ test('a created Terminal opens the authoritative pane once its Session appears',
     assert.equal(await page.locator('#terminal-pane').evaluate((button) => button.value), pane.key);
     await progress.waitFor({ state: 'hidden' });
     assert.equal(writes, 1);
+  } finally { await page.close(); }
+});
+
+test('terminal-backed conversations send text from Web without requesting Codex controls', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', windowName: 'Claude Code' };
+  const agent = { id: 'native-claude', kind: 'claude', title: 'Claude terminal', pane, state: 'idle', chat: true, conversation: 'terminal' };
+  const writes = [];
+  const unexpected = [];
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+      agents: [agent], pinnedAgents: [agent], imagePrompts: true, chatSpeed: true, chatQueue: true,
+    }] } });
+    if (pathname === '/api/prompt') {
+      writes.push(route.request().postDataJSON());
+      return writes.length === 1 ? route.fulfill({ status: 409, json: {
+        error: 'Finish the draft in the Agent terminal before sending this message.', code: 'agent_terminal_draft',
+      } }) : route.fulfill({ json: { submittedAt: Date.now() } });
+    }
+    if (pathname.startsWith('/api/chat-') || pathname.startsWith('/api/history')) unexpected.push(pathname);
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#messages').getByText(/Replies and existing history/).waitFor();
+    for (const id of ['#chat-settings', '#chat-permission', '#chat-speed', '#stop-agent']) {
+      assert.equal(await page.locator(id).isVisible(), false);
+    }
+    const input = page.locator('#chat-input');
+    await input.fill('Send from Workbench');
+    await page.locator('#send').click();
+    await page.locator('#chat-error').getByText(/Finish the draft/).waitFor();
+    assert.equal(await page.locator('#chat-draft-terminal').isVisible(), true);
+    const measured = await page.locator('#chat-draft-terminal').evaluate((action) => {
+      const label = document.getElementById('chat-error');
+      const size = (element) => getComputedStyle(element).fontSize;
+      return [size(action) === size(label), action.offsetHeight < 25,
+        Math.abs(action.getBoundingClientRect().top - label.getBoundingClientRect().top) < 4];
+    });
+    assert.deepEqual(measured, [true, true, true]);
+    assert.equal(await input.inputValue(), 'Send from Workbench');
+    await page.locator('#send').click();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Send from Workbench').waitFor();
+    assert.equal(writes[0].requestId, writes[1].requestId);
+    assert.deepEqual(writes[1], { node: 'local', agent: agent.id, pane: pane.key, thread: null,
+      text: 'Send from Workbench', requestId: writes[0].requestId });
+    assert.deepEqual(unexpected, []);
+    await page.locator('#chat-provider-terminal').click();
+    await page.locator('#agent-terminal[open][data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
 });
 

@@ -1,4 +1,4 @@
-import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
 const codexControls = ['permission', 'speed'];
@@ -27,16 +27,23 @@ function preserveProfile(settings, provider, target) {
 export function launchFields({ t, target, load, update, setPicker, edit }) {
   const element = make('fieldset', 'launch-fields');
   element.hidden = true;
-  const legend = make('legend', '', t('launchConfiguration'));
+  const title = t('launchConfiguration');
+  element.setAttribute('aria-label', title);
+  const heading = make('div', 'launch-profile-heading');
+  heading.append(make('b', '', title));
   const status = make('p', 'sheet-note');
   status.setAttribute('role', 'status');
-  const actions = make('div', 'launch-profile-actions');
-  const choose = make('button', 'secondary', t('chooseLaunchConfiguration'));
+  const choose = make('button', 'row-action launch-profile-edit');
+  const editLabel = t('chooseLaunchConfiguration');
+  choose.setAttribute('aria-label', editLabel);
+  choose.dataset.tooltip = editLabel;
+  choose.append(glyph('edit'));
   const reset = make('button', 'plain', t('useLastLaunchConfiguration'));
   choose.type = reset.type = 'button';
   choose.setAttribute('aria-haspopup', 'dialog');
-  actions.append(choose, reset);
-  element.append(legend, status, actions);
+  heading.append(choose);
+  reset.classList.add('launch-profile-reset');
+  element.append(heading, status, reset);
   let nodeId;
   let generation = 0;
   let ready = true;
@@ -49,7 +56,7 @@ export function launchFields({ t, target, load, update, setPicker, edit }) {
   const findProvider = (id) => providers.find((item) => item.id === id);
 
   function paint() {
-    actions.hidden = !ready;
+    choose.hidden = !ready;
     reset.hidden = !last || !customized;
     if (!profile) return;
     const provider = findProvider(profile.tool);

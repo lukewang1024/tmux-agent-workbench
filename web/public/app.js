@@ -555,6 +555,7 @@ function recordKey(item) {
   return [item.node, item.id, identity || ''].join('/');
 }
 function supportsChat(item = active) { return Boolean(item?.chat ?? item?.structured); }
+const terminalConversation = (item = active) => item?.conversation === 'terminal';
 
 function conversationKey(item = active) {
   return item?.thread ? item.node + '/thread/' + item.thread : recordKey(item);
@@ -1729,7 +1730,8 @@ function paintDetail() {
   if (transcript?.key !== key) {
     transcript = { key, rows: new Map(), elements: new Map(), workbench: new Map(), folds: new Map(),
       before: null, latest: -1, loaded: !active.thread, selected: null };
-    byId('messages').replaceChildren(make('p', active.thread ? 'day' : 'empty', t(active.thread ? 'readingHistory' : 'noMessages')));
+    const history = active.thread ? 'readingHistory' : terminalConversation() ? 'terminalConversationHistory' : 'noMessages';
+    byId('messages').replaceChildren(make('p', active.thread ? 'day' : 'empty', t(history)));
     byId('history-progress').hidden = true;
     paintMessageNavigation();
     paintOutgoing();
@@ -1838,7 +1840,7 @@ function paintSessionPanes(empty) {
 }
 
 function imageContext() {
-  return route === 'agents' && active?.chat && machines.some((node) => node.id === active.node && node.imagePrompts)
+  return route === 'agents' && active?.chat && !terminalConversation() && machines.some((node) => node.id === active.node && node.imagePrompts)
     ? conversationKey() : '';
 }
 
@@ -1850,7 +1852,9 @@ function paintComposer() {
     chatInput.value = chatState.draft(key);
   }
   paintDraftQuote(key);
-  const ready = (active.thread ? ['idle', 'done', 'working'].includes(active.state) : active.state === 'idle') && !active.pane.inMode;
+  const terminal = terminalConversation();
+  const writableStates = terminal ? ['idle', 'done', 'unknown'] : active.thread ? ['idle', 'done', 'working'] : ['idle'];
+  const ready = writableStates.includes(active.state) && !active.pane.inMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
@@ -1872,13 +1876,15 @@ function paintComposer() {
     const text = t(active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
+  byId('chat-provider-terminal').hidden = !terminal;
+  byId('chat-provider-terminal').disabled = disconnected;
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
   if (ready || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
-  stop.hidden = (!working && !pendingStop) || !active.chat || active.pane.inMode;
+  stop.hidden = terminal || (!working && !pendingStop) || !active.chat || active.pane.inMode;
   stop.disabled = pendingStop || submitting || disconnected;
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
@@ -1886,10 +1892,10 @@ function paintComposer() {
   sendButton.hidden = !stop.hidden && !chatInput.value.trim() && !chatState.draftImages(key).length;
   stop.classList.toggle('secondary-stop', !sendButton.hidden);
   const settings = byId('chat-settings');
-  settings.hidden = !active.chat;
+  settings.hidden = terminal || !active.chat;
   settings.disabled = disconnected;
   const { pending: queued, model, permission } = chatState.settings(key);
-  chatSpeed.hidden = !active.chat || !machines.find(({ id }) => id === active.node)?.chatSpeed;
+  chatSpeed.hidden = terminal || !active.chat || !machines.find(({ id }) => id === active.node)?.chatSpeed;
   chatSpeed.disabled = !ready || submitting || changingSpeed || disconnected;
   chatSpeed.dataset.speed = model?.speed || '';
   chatSpeed.toggleAttribute('data-accelerated', ['fast', 'ultrafast'].includes(model?.speed));
@@ -1904,7 +1910,7 @@ function paintComposer() {
   settings.dataset.tooltip = [modelText, queued?.model && t('queuedSetting', { value: modelStatusLabel(queued) })].filter(Boolean).join('\n');
   settings.setAttribute('aria-label', t('modelAndThinking') + ' · ' + settings.dataset.tooltip.replace('\n', ' · '));
   const permissions = byId('chat-permission');
-  permissions.hidden = !active.chat;
+  permissions.hidden = terminal || !active.chat;
   permissions.disabled = disconnected;
   permissions.classList.toggle('next-setting', Boolean(queued?.permission));
   const permissionText = permission ? activePermissionLabel(permission) : t(reading ? 'permission' : 'permissionStatusUnavailable');
@@ -1915,7 +1921,7 @@ function paintComposer() {
     queued?.permission && t('queuedSetting', { value: permissionProfileLabel(queued.permission) }),
   ].filter(Boolean).join('\n');
   permissions.setAttribute('aria-label', t('permission') + ' · ' + permissions.dataset.tooltip.replace('\n', ' · '));
-  byId('chat-next-turn').hidden = !queued?.model && !queued?.permission;
+  byId('chat-next-turn').hidden = terminal || (!queued?.model && !queued?.permission);
   const composerLabel = byId('composer-label');
   composerLabel.style.setProperty('--state-color', stateToken(pendingStop ? 'working' : state, { id: active.node }));
   composerLabel.toggleAttribute('data-working', working && !pendingStop);
@@ -1955,7 +1961,7 @@ async function changeChatSpeed(action) {
 
 function refreshChatStatus(force = false) {
   if (!signedIn || disconnected || document.hidden || route !== 'agents' || !active?.chat
-      || (!opened && mobile.matches)) return;
+      || terminalConversation() || (!opened && mobile.matches)) return;
   const key = conversationKey();
   const record = activeKey;
   const same = chatStatusRead?.key === key && chatStatusRead.record === record;
@@ -2144,7 +2150,7 @@ function chatQuery(target, kind) {
 }
 
 function suggestionToken() {
-  if (composingPrompt || disconnected || route !== 'agents' || !active?.chat
+  if (composingPrompt || disconnected || route !== 'agents' || !active?.chat || terminalConversation()
       || chatState.draftQuote(conversationKey())
       || chatInput.selectionStart !== chatInput.selectionEnd) return null;
   const end = chatInput.selectionStart;
@@ -3316,7 +3322,7 @@ function paintOutgoing() {
   const failed = entries.findLast((entry) => entry.state === 'failed');
   status('chat-error', failed?.error);
   byId('chat-delivery-error').hidden = !failed;
-  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable'].includes(failed?.errorCode);
+  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable', 'agent_terminal_draft', 'agent_composer_unavailable'].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -3476,12 +3482,12 @@ async function send(text = chatInput.value, retry = null) {
   const quote = retry ? retry.quote : chatState.draftQuote(key);
   if (!text.trim() && !images.length) return;
   if (images.length && !imageContext()) { toast(t('imageAttachmentUnavailable')); return; }
-  if (!retry && !quote && !images.length && active.chat
+  if (!retry && !quote && !images.length && active.chat && !terminalConversation()
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text);
   hideSuggestions();
   const item = active;
   const generation = authGeneration;
-  const requestedSettings = chatState.settings(key).pending;
+  const requestedSettings = terminalConversation(item) ? undefined : chatState.settings(key).pending;
   const previous = retry || chatState.failedDelivery(key, text, images, quote);
   if (previous && item.thread) await loadHistory();
   if (generation !== authGeneration || byId('send').disabled || conversationKey() !== key || route !== 'agents') return;
@@ -3658,7 +3664,7 @@ function creationOptions() {
   const online = machines.filter(({ state }) => state === 'online');
   return [
     ['direction', 'createDirectionOption', 'grouped-sort', online.some(canCreateDirection)],
-    ['executor', 'agentRoleExecutor', 'terminal', online.some(canCreateExecutor)],
+    ['executor', 'createSubdirectionOption', 'terminal', online.some(canCreateExecutor)],
   ].filter(([, , , enabled]) => enabled);
 }
 
@@ -4527,6 +4533,7 @@ function openActiveTerminal(event) {
 terminalBack.addEventListener('click', back);
 terminalDialog.addEventListener('cancel', (event) => { event.preventDefault(); back(); });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
+byId('chat-provider-terminal').addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 let nativeComposerLineBreak = false;

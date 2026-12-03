@@ -572,6 +572,12 @@ a.kanban-task-source { color: var(--accent); }
 .composer-inner { display: flex; flex-direction: column; min-height: 0; }
 .chat-blocked { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 5px; }
 .chat-blocked button { margin-inline-start: auto; }
+.chat-delivery-error { margin-block-end: 5px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+.chat-delivery-error .message-error { font: inherit; margin: 0; }
+.chat-error-action {
+  padding: 0; border: 0; background: none; color: var(--accent); font: inherit;
+  text-decoration: underline; text-underline-offset: .15em; white-space: nowrap;
+}
 .composer { display: flex; flex: none; flex-direction: column; padding: 4px 5px 4px 11px; border: 1px solid var(--composer-line); border-radius: 16px; background: var(--composer-fill); box-shadow: 0 1px 3px var(--composer-shadow); }
 .composer:focus-within { border-color: var(--composer-focus); box-shadow: 0 0 0 1px var(--composer-glow); }
 .composer-input-row { display: flex; align-items: flex-end; gap: 6px; min-width: 0; }
@@ -712,10 +718,15 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .choice { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 650; }
 .workspace-form, .pane-form { display: grid; gap: 8px; }
 .launch-fields:not([hidden]) { display: grid; gap: 5px; border: 0; padding: 0; margin: 2px 0; min-width: 0; }
-.launch-fields legend { padding: 0; font-size: 13px; font-weight: 650; }
+.launch-profile-heading { display: flex; align-items: center; gap: 4px; font-size: 13px; }
+.launch-profile-heading b { font-weight: 650; }
+.launch-profile-edit { min-width: 26px; min-height: 26px; }
+.launch-profile-edit .glyph { width: 14px; height: 14px; }
 .launch-fields .sheet-note { overflow-wrap: anywhere; }
-.launch-profile-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.launch-profile-actions button { font-size: 13px; }
+.launch-profile-reset { justify-self: start; font-size: 13px; }
+@media (pointer: coarse) {
+  .launch-profile-edit { min-width: 44px; }
+}
 .workspace-form label, .pane-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 650; }
 .workspace-form :is(.picker-button, input, textarea, select), .pane-form input { width: 100%; min-width: 0; min-height: 37px; padding: 5px 7px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
 .sheet-note { color: var(--muted); font-size: 12px; }
