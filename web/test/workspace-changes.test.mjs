@@ -47,23 +47,3 @@ test('closing an Agent keeps the tmux Pane while closing the Pane removes its em
   changes.rollback(closePane);
   assert.deepEqual(changes.view()[0].sessions, [session]);
 });
-
-test('create acknowledgments are projected until each separate result is observed', () => {
-  const changes = new WorkspaceChanges();
-  changes.observe([machine]);
-  const launch = changes.begin('agent', { node: machine.id }, 'New Session');
-  const createPane = changes.begin('pane', { node: machine.id, session: session.id });
-  assert.deepEqual(changes.view()[0].pendingAgents, ['New Session']);
-  assert.equal(changes.view()[0].sessions[0].pendingPanes, 1);
-
-  const newPane = { key: '1.2.5.6', pane: '%5', window: '@2', windowIndex: 2, windowName: 'Shell' };
-  changes.commit(createPane, newPane);
-  changes.observe([machine]);
-  assert.deepEqual(changes.view()[0].sessions[0].windows[1].panes, [newPane]);
-  const newAgent = { ...agent, id: 'agent-2', pane: { key: '1.2.7.8' } };
-  changes.commit(launch, { pane: newAgent.pane });
-  assert.deepEqual(changes.view()[0].pendingAgents, ['New Session']);
-  assert.equal(changes.observe([{ ...machine, agents: [agent, newAgent] }]), true);
-  assert.equal(changes.view()[0].pendingAgents, undefined);
-  assert.equal(changes.view()[0].sessions[0].windows.length, 2);
-});

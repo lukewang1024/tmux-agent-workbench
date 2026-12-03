@@ -630,8 +630,8 @@ export class LocalNode {
     } finally {
       this.recentSnapshot = null;
     }
-    const pane = (await this.panes()).find((item) => item.pane === result.pane && (!session || item.session === session));
-    return { pane: pane || null };
+    const pane = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && (!session || item.session === session));
+    return pane ? { pane } : { pane: null, paneId: result.pane };
   }
 
   async addSubdirection({ session, direction, name, message, profile }) {

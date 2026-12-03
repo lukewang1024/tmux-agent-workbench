@@ -213,17 +213,13 @@ export function kanbanTaskDetails(id, {
   } };
 }
 
-export function kanbanBoard({ t, paged, showEmpty, scopeName, machineName, readPage, openTask, openAssignee, previewText }) {
+export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machineName, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
-  const filter = make('select');
-  filter.setAttribute('aria-label', t('kanbanStatus'));
+  const filter = make('button', 'picker-button');
   const label = (state) => taskStateLabel(t, state);
-  for (const [value, text] of [['', t('kanbanAll')], ...taskStates.map((state) => [state, label(state)])]) {
-    const option = make('option', '', text);
-    option.value = value;
-    filter.append(option);
-  }
+  setPicker(filter, t('kanbanStatus'), [{ value: '', label: t('kanbanAll') },
+    ...taskStates.map((state) => ({ value: state, label: label(state) }))], '', reset);
   const refresh = button(t('refresh'), 'secondary', () => reset());
   const columns = make('div', 'kanban-columns');
   columns.tabIndex = 0;
@@ -449,7 +445,6 @@ export function kanbanBoard({ t, paged, showEmpty, scopeName, machineName, readP
     const state = visible[Math.round(columns.scrollLeft / columns.clientWidth)];
     if (state && state !== current) activate(state);
   }, { passive: true });
-  filter.addEventListener('change', reset);
   return {
     panel, reset,
     updateScopeName() { scopeLabel.textContent = scopeName(); },
