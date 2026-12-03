@@ -175,6 +175,7 @@ const adapters = {
   antigravity: { load: antigravityModels },
   gemini: { load: geminiModels },
   pi: { load: piModels },
+  dsh: { customModel: false },
   traex: { load: (env) => traeModels(env), modelMaxAge: modelLoadMaxAge },
 };
 

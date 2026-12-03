@@ -90,7 +90,7 @@ function messageOf({ row, offset }) {
   const error = message.role === 'assistant' && message.stopReason === 'error' && typeof message.errorMessage === 'string'
     ? message.errorMessage.slice(0, 1000) : '';
   if (!text && !images && !error) return null;
-  return { id: offset, role: message.role, text: (text || error).slice(0, 32_000), time: row.timestamp, ...(images && { images }) };
+  return { id: offset, role: message.role, text: (text || error).slice(0, 32_000), time: row.timestamp, ...(images && { images, imagePlaceholderIds: [] }) };
 }
 
 export const piHistoryAdapter = {

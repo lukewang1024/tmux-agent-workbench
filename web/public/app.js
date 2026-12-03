@@ -125,6 +125,7 @@ const agentProviders = {
   pi: { name: 'Pi', mark: 'pi.svg', observationOnly: true },
   antigravity: { name: 'Antigravity', mark: 'antigravity.svg', observationOnly: true },
   gemini: { name: 'Gemini CLI', observationOnly: true },
+  dsh: { name: 'DeepSeek Harness', observationOnly: true },
 };
 
 function agentProvider(kind) {
