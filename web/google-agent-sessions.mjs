@@ -272,7 +272,7 @@ export const antigravitySession = Object.freeze({
       return live?.status;
     },
   }),
-  features: Object.freeze({}), operations: Object.freeze({}),
+  features: Object.freeze({ model: true, permission: true }), operations: Object.freeze({}),
 });
 
 export const geminiSession = Object.freeze({
