@@ -85,6 +85,15 @@ function geminiApproval(screen) {
   return geminiApprovalModes.find((option) => option.status === status);
 }
 
+function geminiStatus(screen) {
+  const current = geminiFrame(screen);
+  if (!current) return {};
+  const permission = geminiApprovalModes.find(({ status }) => status === current.approval);
+  if (!permission) return { model: current.model };
+  const { id, mode, labelKey } = permission;
+  return { model: current.model, permission: { id, mode, labelKey } };
+}
+
 const geminiPermissions = Object.freeze({
   read: geminiApproval,
   options: (current) => current?.id === 'yolo' ? [] : geminiApprovalModes.slice(0, 3),
@@ -137,7 +146,7 @@ const geminiModelEnvironment = [
 ];
 
 const geminiControls = Object.freeze({
-  read: (screen) => ({ model: geminiFrame(screen)?.model }),
+  read: geminiStatus,
   matchesModel: ({ id, label }, model) => id === model || label === model,
   async models(node, entry) {
     const identity = node.agentProcesses.get(entry);
@@ -225,27 +234,39 @@ export function readAntigravityStatus(payload) {
   };
 }
 
+// The Web transcript renderer still uses time, while the registry contract uses timestamp.
 const googleHistory = Object.freeze({
-  discover: discoverGoogleSession,
   page: (source, before) => readGoogleSession(source, { before }),
   image: readGoogleSessionImage,
+  endOffset: readGoogleSessionEndOffset,
+});
+
+export const googleSessionAdapter = Object.freeze({
+  discover: discoverGoogleSession,
+  history: Object.freeze({
+    ...googleHistory,
+    async page(source, before) {
+      const page = await googleHistory.page(source, before);
+      return { ...page, messages: page.messages.map(({ time, ...message }) => ({ ...message, timestamp: time })) };
+    },
+  }),
 });
 
 const terminal = {
   mode: 'terminal', cursorProbe: 'End',
-  session: googleHistory,
+  session: Object.freeze({ discover: googleSessionAdapter.discover, ...googleHistory }),
   send: (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
   settings: (node, entry, args) => node.readTerminalSettings(entry, args),
 };
 
 export const antigravitySession = Object.freeze({
-  ...terminal, history: 'antigravity', read: antigravityComposer,
+  ...terminal, history: 'antigravity', read: antigravityComposer, readStatus: antigravityScreenStatus,
   controls: Object.freeze({ read: antigravityScreenStatus }),
   features: Object.freeze({}), operations: Object.freeze({}),
 });
 
 export const geminiSession = Object.freeze({
-  ...terminal, history: 'gemini', read: geminiComposer,
+  ...terminal, history: 'gemini', read: geminiComposer, readStatus: geminiStatus,
   imageCount: geminiImageCount, commandDraft: geminiCommandDraft, slash: geminiSlash,
   permissions: geminiPermissions, controls: geminiControls,
   features: Object.freeze({ images: true, permission: true, model: true }),
@@ -377,11 +398,11 @@ function decodeGemini(text, legacy, id) {
   const [metadata, ...deltas] = legacy ? [json(text)] : completeLines(text).map(json);
   if (!geminiMetadataMatches(metadata, id)) return null;
   const messages = new Map();
-  let sequence = 0;
+  const offsets = new Map();
   function append(message) {
     if (typeof message?.id !== 'string' || typeof message.type !== 'string') return;
-    const cursor = messages.get(message.id)?.cursor ?? ++sequence;
-    messages.set(message.id, { message, cursor });
+    if (!offsets.has(message.id)) offsets.set(message.id, offsets.size + 1);
+    messages.set(message.id, message);
   }
   if (Array.isArray(metadata.messages)) metadata.messages.forEach(append);
   for (const delta of deltas) {
@@ -405,7 +426,9 @@ function decodeGemini(text, legacy, id) {
       append(delta);
     }
   }
-  return [...messages.values()].flatMap(({ message, cursor }) => geminiMessage(message, cursor) || []);
+  const entries = [...messages.values()].flatMap((message) => geminiMessage(message, offsets.get(message.id)) || []);
+  return { messages: entries.sort((left, right) => left.id - right.id),
+    ...(!legacy && { endOffset: offsets.size + 1 }) };
 }
 
 function textParts(content) {
@@ -473,7 +496,7 @@ function visible(id, role, value, time, assets) {
   return { id, role, text, time, assets };
 }
 
-async function historyMessages({ id, filename, format }) {
+async function readHistory({ id, filename, format }) {
   if (!hasThread(id) || typeof filename !== 'string' || !isAbsolute(filename)
       || await realpath(filename).catch(() => null) !== filename) {
     throw new Failure(404, 'Agent history is unavailable.');
@@ -481,11 +504,11 @@ async function historyMessages({ id, filename, format }) {
   if (format === 'antigravity') {
     const suffix = sep + join('brain', id, '.system_generated', 'logs', 'transcript.jsonl');
     if (!filename.endsWith(suffix)) throw new Failure(409, 'Agent history does not match the running thread.');
-    return decodeAntigravity(await readBounded(filename));
+    return { messages: decodeAntigravity(await readBounded(filename)) };
   }
   if (format === 'gemini' && geminiFilename.test(basename(filename))) {
-    const messages = decodeGemini(await readBounded(filename), filename.endsWith('.json'), id);
-    if (messages) return messages;
+    const history = decodeGemini(await readBounded(filename), filename.endsWith('.json'), id);
+    if (history) return history;
   }
   throw new Failure(409, 'Agent history does not match the running thread.');
 }
@@ -495,7 +518,7 @@ export async function readGoogleSession(source, { before, limit = 35 } = {}) {
       || before != null && (!Number.isSafeInteger(before) || before < 1)) {
     throw new Failure(400, 'Invalid Agent history page.');
   }
-  const all = await historyMessages(source);
+  const { messages: all } = await readHistory(source);
   const eligible = before == null ? all : all.filter(({ id }) => id < before);
   const messages = eligible.slice(-limit).map(({ assets, ...message }) => ({
     ...message, ...(assets.length && { images: assets.length }),
@@ -507,8 +530,16 @@ export async function readGoogleSessionImage(source, message, index) {
   if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) {
     throw new Failure(404, 'Image is unavailable.');
   }
-  const row = (await historyMessages(source)).find(({ id }) => id === message);
+  const { messages } = await readHistory(source);
+  const row = messages.find(({ id }) => id === message);
   const image = row?.assets[index];
   if (!image) throw new Failure(404, 'Image is unavailable.');
   return image;
+}
+
+async function readGoogleSessionEndOffset(source) {
+  // The Gemini journal preserves a sequence across rewind and snapshot records.
+  // The legacy JSON and Antigravity trajectory can be rewritten in place.
+  if (source?.format !== 'gemini' || !source.filename?.endsWith('.jsonl')) return undefined;
+  return (await readHistory(source)).endOffset;
 }

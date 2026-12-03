@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import {
-  activeGoogleSessions, antigravitySession, geminiSession, googleSessionFormat,
+  activeGoogleSessions, antigravitySession, geminiSession, googleSessionAdapter, googleSessionFormat,
   readAntigravityStatus, readGoogleSession, readGoogleSessionImage,
 } from '../google-agent-sessions.mjs';
 import { workbenchState } from '../state.mjs';
@@ -127,7 +127,9 @@ test('model changes select the native session-only picker and confirm the live m
   state = modelPicker(['Auto', 'Manual'], 0, true);
   await assert.rejects(geminiSession.controls.changeModel(menu, { id: 'auto' }), { status: 409 });
   assert.equal(choices.length, 2);
-  assert.deepEqual(geminiSession.controls.read(gemini()), { model: 'auto' });
+  assert.deepEqual(geminiSession.readStatus(gemini()), {
+    model: 'auto', permission: { id: 'default', mode: 'default', labelKey: 'permission_manual' },
+  });
   assert.equal(geminiSession.features.speed, undefined);
 });
 
@@ -214,8 +216,39 @@ test('supports legacy Gemini JSON and rejects a transcript whose delta changes t
   ] }));
   const source = { format: 'gemini', id: primary, filename };
   assert.deepEqual((await readGoogleSession(source)).messages.map(({ text }) => text), ['A legacy prompt', 'A legacy reply']);
+  assert.equal(await googleSessionAdapter.history.endOffset(source), undefined);
   const replaced = await transcript(filename + 'l', [geminiMetadata(), { $set: { sessionId: other } }]);
   await assert.rejects(readGoogleSession({ ...source, filename: replaced }), { status: 409 });
+});
+
+test('registry history exposes timestamps and stable Gemini offsets across rewind and snapshots', async (t) => {
+  const root = await fixtureRoot(t);
+  const first = { id: 'original', timestamp: time, type: 'user', content: [{ text: 'Original prompt' }] };
+  const filename = await transcript(join(root, 'session-2026-12-03T16-18-e8796a76.jsonl'), [
+    geminiMetadata(), first,
+    { id: 'removed', timestamp: time, type: 'gemini', content: 'Reply to be removed' },
+  ]);
+  const source = { format: 'gemini', id: primary, filename };
+  const { history } = googleSessionAdapter;
+  assert.equal(await history.endOffset(source), 3);
+
+  await appendFile(filename, JSON.stringify({ $rewindTo: 'removed' }) + '\n');
+  assert.equal(await history.endOffset(source), 3);
+
+  const next = { id: 'followup', timestamp: time, type: 'user', content: [{ text: 'Follow-up prompt' }] };
+  await appendFile(filename, JSON.stringify({ $set: { messages: [first, next] } }) + '\n');
+  assert.equal(await history.endOffset(source), 4);
+  assert.deepEqual(await history.page(source), {
+    messages: [
+      { id: 1, role: 'user', text: 'Original prompt', timestamp: time },
+      { id: 3, role: 'user', text: 'Follow-up prompt', timestamp: time },
+    ],
+    before: null,
+  });
+  assert.deepEqual(await history.page(source, 3), {
+    messages: [{ id: 1, role: 'user', text: 'Original prompt', timestamp: time }], before: null,
+  });
+  assert.equal((await geminiSession.session.page(source)).messages[0].time, time);
 });
 
 test('reads Antigravity trajectory messages in step order and skips cleared steps', async (t) => {
@@ -229,6 +262,7 @@ test('reads Antigravity trajectory messages in step order and skips cleared step
     { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'CLEARED', created_at: time },
   ]);
   const source = { format: 'antigravity', id: primary, filename };
+  assert.equal(await googleSessionAdapter.history.endOffset(source), undefined);
   assert.deepEqual(await readGoogleSession(source), { messages: [
     { id: 1, role: 'user', text: 'Fixture prompt', time },
     { id: 3, role: 'assistant', text: 'Fixture reply', time },
@@ -260,8 +294,8 @@ test('requires live process and exact native session identity even when files sh
 
   const agent = { instance_id: 'one', kind: 'gemini', process: identity, cwd: '/same/workspace' };
   assert.equal((await activeGoogleSessions([agent], env)).size, 0);
-  const matched = await activeGoogleSessions([{ ...agent, hook_session_id: primary }], env);
-  assert.equal(matched.get('one').filename, filename);
+  const matched = await googleSessionAdapter.discover({ ...agent, hook_session_id: primary }, env);
+  assert.equal(matched.filename, filename);
   const resumed = await activeGoogleSessions([{ ...agent, hook_session_id: other }], env);
   assert.equal(resumed.get('one').filename, neighboring);
   assert.equal((await activeGoogleSessions([{ ...agent, hook_session_id: other, hook_transcript_path: filename }], env)).size, 0);
