@@ -27,7 +27,7 @@ const thread = (value) => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4
 function record(kind, payload) {
   const pane = process.env.TMUX_PANE;
   if (!/^%\d+$/.test(pane || '')) return;
-  if (kind === 'antigravity' && payload?.product !== kind || kind === 'gemini' && payload?.hook_event_name !== 'SessionStart') return;
+  if (kind === 'antigravity' && payload?.product !== kind || kind === 'gemini' && !['SessionStart', 'BeforeAgent'].includes(payload?.hook_event_name)) return;
   const identity = agentIdentity(kind);
   if (!Number.isSafeInteger(identity?.started_at_ticks)) return;
   const model = string(payload.model?.id, 128);

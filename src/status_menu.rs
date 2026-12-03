@@ -581,13 +581,14 @@ impl LaunchSettings {
                 argv.splice(1..1, ["--settings".into(), settings.to_string()]);
             }
             Tool::Gemini => {
+                let observer = serde_json::json!([{ "hooks": [{
+                    "name": "workbench-session",
+                    "type": "command",
+                    "command": format!("exec node {} gemini", shell_quote(name)),
+                    "timeout": 3000
+                }] }]);
                 let settings = serde_json::json!({
-                    "hooks": { "SessionStart": [{ "hooks": [{
-                        "name": "workbench-session",
-                        "type": "command",
-                        "command": format!("exec node {} gemini", shell_quote(name)),
-                        "timeout": 3000
-                    }] }] }
+                    "hooks": { "SessionStart": observer, "BeforeAgent": observer }
                 });
                 let defaults = directory.join("defaults.json");
                 if crate::state_file::read::<serde_json::Value>(&defaults).ok()
