@@ -114,8 +114,8 @@ export async function readTraeConversationModels(env, executable) {
   return [...models.values()];
 }
 
-async function claudeTraeModels(env) {
-  const output = JSON.parse(await command('claude-trae', ['--workbench-models'], env));
+async function bridgeModels(tool, env) {
+  const output = JSON.parse(await command(tool, ['--workbench-models'], env));
   return Array.isArray(output) ? output : [];
 }
 
@@ -168,7 +168,9 @@ async function piModels(env) {
 const adapters = {
   codex: { managed: true, controls: ['permission', 'speed'], load: (_, readCodex) => readCodex() },
   claude: { load: (env) => claudeModels(env) },
-  'claude-trae': { load: claudeTraeModels, customModel: false },
+  'claude-trae': { load: (env) => bridgeModels('claude-trae', env), customModel: false },
+  'opencode-trae': { load: (env) => bridgeModels('opencode-trae', env), customModel: false },
+  'pi-trae': { load: (env) => bridgeModels('pi-trae', env), customModel: false },
   opencode: { load: opencodeModels },
   antigravity: { load: antigravityModels },
   gemini: { load: geminiModels },

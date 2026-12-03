@@ -52,9 +52,11 @@ pub enum Tool {
     ClaudeTrae,
     Traex,
     Opencode,
+    OpencodeTrae,
     Antigravity,
     Gemini,
     Pi,
+    PiTrae,
 }
 impl Tool {
     fn name(self) -> &'static str {
@@ -64,9 +66,11 @@ impl Tool {
             Self::ClaudeTrae => "claude-trae",
             Self::Traex => "traex",
             Self::Opencode => "opencode",
+            Self::OpencodeTrae => "opencode-trae",
             Self::Antigravity => "antigravity",
             Self::Gemini => "gemini",
             Self::Pi => "pi",
+            Self::PiTrae => "pi-trae",
         }
     }
 
@@ -81,7 +85,12 @@ impl Tool {
     fn team(self) -> bool {
         !matches!(
             self,
-            Self::Antigravity | Self::Gemini | Self::Pi | Self::ClaudeTrae
+            Self::Antigravity
+                | Self::Gemini
+                | Self::Pi
+                | Self::ClaudeTrae
+                | Self::OpencodeTrae
+                | Self::PiTrae
         )
     }
 
@@ -91,10 +100,13 @@ impl Tool {
                 "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
             ],
             Self::Claude => &["low", "medium", "high", "xhigh", "max"],
-            Self::ClaudeTrae => &[],
             Self::Antigravity => &["low", "medium", "high"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            Self::Opencode | Self::Gemini => &[],
+            Self::ClaudeTrae
+            | Self::Opencode
+            | Self::OpencodeTrae
+            | Self::Gemini
+            | Self::PiTrae => &[],
         }
     }
 
@@ -105,9 +117,11 @@ impl Tool {
             Self::ClaudeTrae => "Claude Code (Trae)",
             Self::Traex => "Trae",
             Self::Opencode => "OpenCode",
+            Self::OpencodeTrae => "OpenCode (Trae)",
             Self::Antigravity => "Antigravity",
             Self::Gemini => "Gemini CLI",
             Self::Pi => "Pi",
+            Self::PiTrae => "Pi (Trae)",
         }
     }
 }
@@ -457,7 +471,7 @@ impl LaunchSettings {
                 Tool::Claude | Tool::ClaudeTrae if resume => {
                     args.extend(["--resume".into(), thread.into()])
                 }
-                Tool::Opencode => args.push(format!("--prompt={prompt}")),
+                Tool::Opencode | Tool::OpencodeTrae => args.push(format!("--prompt={prompt}")),
                 Tool::Antigravity | Tool::Gemini => {
                     args.push(format!("--prompt-interactive={prompt}"))
                 }
@@ -3073,7 +3087,12 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
             Tool::Codex => vec!["--approve-for-me".into()],
             Tool::Claude | Tool::Traex => vec!["--permission-mode".into(), "auto".into()],
             Tool::Opencode => vec!["--auto".into()],
-            Tool::Antigravity | Tool::Gemini | Tool::Pi | Tool::ClaudeTrae => unreachable!(),
+            Tool::Antigravity
+            | Tool::Gemini
+            | Tool::Pi
+            | Tool::ClaudeTrae
+            | Tool::OpencodeTrae
+            | Tool::PiTrae => unreachable!(),
         });
     }
     args.extend(configured);
@@ -3095,15 +3114,17 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         }))
 }
 
-const TOOL_CHOICES: [(Tool, char); 8] = [
+const TOOL_CHOICES: [(Tool, char); 10] = [
     (Tool::Codex, 'x'),
     (Tool::Claude, 'c'),
     (Tool::ClaudeTrae, 'b'),
     (Tool::Traex, 't'),
     (Tool::Opencode, 'o'),
+    (Tool::OpencodeTrae, 'u'),
     (Tool::Antigravity, 'g'),
     (Tool::Gemini, 'j'),
     (Tool::Pi, 'i'),
+    (Tool::PiTrae, 'k'),
 ];
 
 fn launch_tools() -> impl Iterator<Item = Tool> {
@@ -4129,6 +4150,28 @@ mod tests {
                 "first message",
             ]
         );
+        for (tool, executable, prompt) in [
+            (
+                Tool::OpencodeTrae,
+                "opencode-trae",
+                vec!["--prompt=first message"],
+            ),
+            (Tool::PiTrae, "pi-trae", vec!["--", "first message"]),
+        ] {
+            let options = MenuOptions {
+                tool,
+                model: Some("workbench-trae/DeepSeek-V4.1-Flash".into()),
+                ..Default::default()
+            };
+            let direct = [executable, "--model", "workbench-trae/DeepSeek-V4.1-Flash"];
+            assert_eq!(launch_argv(&options).unwrap(), direct);
+            assert_eq!(
+                LaunchSettings::from_options(&options)
+                    .direction_argv("", "first message")
+                    .unwrap(),
+                direct.into_iter().chain(prompt).collect::<Vec<_>>(),
+            );
+        }
         assert!(
             !LaunchSettings {
                 yolo: false,
@@ -4162,7 +4205,12 @@ mod tests {
                         Tool::Codex => unreachable!(),
                         Tool::Claude | Tool::Traex => &["--permission-mode", "auto"],
                         Tool::Opencode => &["--auto"],
-                        Tool::Antigravity | Tool::Gemini | Tool::Pi | Tool::ClaudeTrae => &[],
+                        Tool::Antigravity
+                        | Tool::Gemini
+                        | Tool::Pi
+                        | Tool::ClaudeTrae
+                        | Tool::OpencodeTrae
+                        | Tool::PiTrae => &[],
                     };
                     assert_eq!(&args[args.len() - flags.len()..], flags);
                 }

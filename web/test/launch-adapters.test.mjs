@@ -11,9 +11,11 @@ const providers = [
   { id: 'claude', name: 'Claude Code', efforts: ['low', 'high', 'max'], managed: true },
   { id: 'claude-trae', name: 'Claude Code (Trae)', efforts: [], managed: true },
   { id: 'opencode', name: 'OpenCode', efforts: [], managed: true },
+  { id: 'opencode-trae', name: 'OpenCode (Trae)', efforts: [], managed: true },
   { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], managed: true },
   { id: 'gemini', name: 'Gemini CLI', efforts: [], managed: true },
   { id: 'pi', name: 'Pi', efforts: ['off', 'low', 'high'], managed: true },
+  { id: 'pi-trae', name: 'Pi (Trae)', efforts: [], managed: true },
   { id: 'traex', name: 'Trae', efforts: ['low', 'high'], managed: true },
 ];
 const codex = [
@@ -45,6 +47,8 @@ test('launch adapters publish model-specific options without leaking backend met
   await Promise.all([
     executable('claude', "IFS= read -r request\nprintf '%s\\n' '" + response + "'\n"),
     executable('claude-trae', "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"DeepSeek-V4.1-Flash\"}]'\n"),
+    ...['opencode-trae', 'pi-trae'].map((tool) => executable(tool,
+      "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"workbench-trae/DeepSeek-V4.1-Flash\"}]'\n")),
     executable('traex', "IFS= read -r request\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\nIFS= read -r request\nIFS= read -r request\nprintf '%s\\n' '" + traeResponse + "'\n"),
     executable('opencode', 'test "$*" = models || exit 1\n'
       + "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
@@ -76,6 +80,10 @@ test('launch adapters publish model-specific options without leaking backend met
   assert.deepEqual(model('gemini', 'gemini-cli-model').efforts, []);
   assert.deepEqual(model('pi', 'provider-a/model-a').efforts, []);
   assert.deepEqual(model('claude-trae', 'DeepSeek-V4.1-Flash').efforts, []);
+  for (const id of ['opencode-trae', 'pi-trae']) {
+    assert.equal(standalone.providers.find((provider) => provider.id === id).customModel, false);
+    assert.deepEqual(model(id, 'workbench-trae/DeepSeek-V4.1-Flash').efforts, []);
+  }
   assert.deepEqual(model('traex', 'trae-model').efforts, ['high']);
   const loads = [{ id: 'trae-model', loadPercent: 156 }, { id: 'trae-zero', loadPercent: 0 },
     { id: 'trae-unavailable', loadPercent: undefined }, { id: 'trae-invalid', loadPercent: undefined }];
