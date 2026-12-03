@@ -272,7 +272,7 @@ export async function readOpenCodeHistory(source, before) {
       if (!text.trim() && !images.length) continue;
       const time = new Date(row.time_created).toISOString();
       messages.push({ id: row.key, role, text, time, timestamp: time,
-        ...(images.length && { images: images.length }) });
+        ...(images.length && { images: images.length, imagePlaceholderIds: [] }) });
       if (messages.length === pageSize) break;
     }
     return { messages: messages.reverse(), before: visited < rows.length ? rows[visited - 1].key : null };

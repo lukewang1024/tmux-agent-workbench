@@ -1,6 +1,6 @@
 import { Failure } from './state.mjs';
 import { antigravitySession, geminiSession } from './google-agent-sessions.mjs';
-import { activeOpenCodeSessions, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from './opencode-session.mjs';
+import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
 // A terminal composer is recognized by its cursor and surrounding controls, not by
@@ -86,11 +86,11 @@ function imageDraft(screen, prompt) {
   return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
 }
 
-function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, permissions, controls,
+function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
   send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
   return Object.freeze({
     mode: 'terminal', history, session, cursorProbe, permissions, controls,
-    features: Object.freeze({ ...(imagePrompt && { images: true }), ...(permissions && { permission: true }),
+    features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
       ...(controls?.changeModel && { model: true }), ...(controls?.changeSpeed && { speed: true }), ...features }),
     operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
     read({ text, cursor, x }) {
@@ -98,6 +98,7 @@ function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, pe
       if (!Number.isInteger(cursor) || !Number.isInteger(x) || raw[cursor] === undefined) return null;
       return read({ raw, rows: raw.map(stripStyle), cursor, x });
     },
+    ...(imageCount && { imageCount }),
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
     send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
@@ -353,8 +354,10 @@ const adapters = new Map([
     controls: claudeControls, operations: { changeSettings: 'changeTerminalSettings', changeSpeed: 'changeTerminalSpeed' } })],
   ['trae', traeAdapter], ['traex', traeAdapter],
   ['opencode', terminal(opencode, { cursorProbe: 'Right', features: { model: true, permission: true },
-    session: { discover: async (agent, _env, context) => (await activeOpenCodeSessions([agent], context)).get(agent.instance_id),
-      page: readOpenCodeHistory, image: readOpenCodeImage },
+    session: { discover: (agent, env, { socket }) => openCodeSessionAdapter.discover(agent, {
+      ...env, ...(socket && { TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket }),
+    }), ...openCodeSessionAdapter.history },
+    imageCount: openCodeSessionAdapter.imageCount,
     controls: { observe: (node, entry, _summary, screen) => openCodeSettings(node.agentHistories.get(entry), screen) } })],
   ['pi', terminal(pi, { session: piHistoryAdapter, features: { model: true, permission: true, images: true },
     controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
