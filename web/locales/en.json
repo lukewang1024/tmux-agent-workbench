@@ -562,7 +562,7 @@
     "collapseSession": "Collapse {session}",
     "agentBlocked": "The Agent needs your input in its terminal.",
     "agentGoalResume": "Codex is waiting for you to choose whether to resume a paused goal in the terminal.",
-    "agentTerminalMode": "Exit the tmux terminal mode to send. Press q if you are viewing scrollback.",
+    "agentTerminalMode": "Exit the tmux terminal mode to send. Use Esc in the terminal to leave scrollback.",
     "agentHookReview": "Codex needs you to review a new or changed hook in the terminal.",
     "blockedHookReview": "Blocked · Hook review",
     "respondInTerminal": "Respond in terminal",

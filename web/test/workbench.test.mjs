@@ -1685,6 +1685,11 @@ test('terminal navigation and Backspace reach the pane as native keys', async (t
     assert.ok(tmux('capture-pane', '-pt', pane).includes('ready'));
     const [target] = await node.panes();
     const { watch } = await node.watchOpen(target.key);
+    tmux('set-window-option', '-t', target.window, 'mode-keys', 'vi');
+    tmux('copy-mode', '-t', pane);
+    assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_mode}'), 'copy-mode');
+    await node.request('input', { watch, data: '\x1b' });
+    assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}'), '0');
     for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r', '\x7f', '\b']) {
       await node.request('input', { watch, data });
     }

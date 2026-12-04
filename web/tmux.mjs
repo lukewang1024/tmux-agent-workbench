@@ -1940,7 +1940,11 @@ export class LocalNode {
     if (key) {
       // tmux encodes the key for the pane's current cursor mode.
       const target = await this.verify(pane);
-      await this.tmux(['send-keys', '-t', target.pane, key]);
+      if (key === 'Escape' && target.inMode) {
+        // Escape alone does not exit tmux's vi-style copy mode.
+        await this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:#{pane_mode},copy-mode}',
+          'send-keys -t ' + target.pane + ' -X cancel', 'send-keys -t ' + target.pane + ' Escape']);
+      } else await this.tmux(['send-keys', '-t', target.pane, key]);
     } else await this.paste(pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
     return {};
   }
