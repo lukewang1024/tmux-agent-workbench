@@ -113,6 +113,7 @@
     "confirmationAgentUnavailable": "The requesting Agent is no longer open.",
     "workbenchBuild": "Build",
     "loadingEarlierMessages": "Loading earlier messages…",
+    "copyMessage": "Copy message",
     "selectMessages": "Select messages",
     "messageActions": "Message actions",
     "chatActivity": "Conversation activity",

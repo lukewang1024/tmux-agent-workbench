@@ -2619,10 +2619,16 @@ function readableMessages(rows) {
 
 async function copyMessages(rows) {
   if (!rows.length) return;
+  const selected = transcript?.selected;
   try {
     await navigator.clipboard.writeText(readableMessages(rows));
-    toast(t('messagesCopied', { count: rows.length }));
-  } catch { toast(t('copyFailed')); }
+  } catch {
+    toast(t('copyFailed'));
+    return;
+  }
+  if (selected && transcript?.selected === selected && selected.size === rows.length
+      && rows.every(({ id }) => selected.has(id))) exitMessageSelection();
+  toast(t('messagesCopied', { count: rows.length }));
 }
 
 function selectedMessages() {
@@ -2685,7 +2691,7 @@ function elapsedLabel(durationMs) {
   return units.join(' ');
 }
 
-function messageMenu(event, region, select, reply, time) {
+function messageMenu(event, region, { select, reply, copy, time }) {
   if (transcript?.selected || window.getSelection()?.toString()) return false;
   event.preventDefault();
   const actions = [];
@@ -2699,6 +2705,14 @@ function messageMenu(event, region, select, reply, time) {
     quote.prepend(glyph('reply'));
     actions.push(quote);
   }
+  if (copy) {
+    const copyAction = choice(t('copyMessage'), '', () => {
+      closeSheet();
+      copy();
+    });
+    copyAction.prepend(glyph('copy'));
+    actions.push(copyAction);
+  }
   const selection = choice(t('selectMessages'), '', () => {
     closeSheet();
     select();
@@ -2711,19 +2725,13 @@ function messageMenu(event, region, select, reply, time) {
   return true;
 }
 
-function bindChatPress(region, selectMessage, reply, time) {
-  const openLinkMenu = (event) => !transcript?.selected && linkActions.open(event);
-  onHold(region, (event) => {
+function bindChatPress(region, actions = {}) {
+  const openMenu = (event) => {
     if (event.target.closest('.message-fold-toggle')) return false;
-    if (openLinkMenu(event)) return true;
-    if (!selectMessage) return false;
-    if (reply || time) return messageMenu(event, region, selectMessage, reply, time);
-    selectMessage();
-    return true;
-  }, (event) => {
-    if (event.target.closest('.message-fold-toggle')) return;
-    if (!openLinkMenu(event) && selectMessage) messageMenu(event, region, selectMessage, reply, time);
-  });
+    if (!transcript?.selected && linkActions.open(event)) return true;
+    return Boolean(actions.select && messageMenu(event, region, actions));
+  };
+  onHold(region, openMenu, openMenu);
 }
 
 function updateLinkHistory(visible) {
@@ -3554,7 +3562,8 @@ function renderHistory(target, added, older) {
       const quote = historyQuote({ ...row, text: referenceText });
       if (quote) setDraftQuote(quote);
     } : null;
-    bindChatPress(element, startSelection, reply, row.time);
+    const copy = row.text || row.quote || workbench ? () => copyMessages([row]) : null;
+    bindChatPress(element, { select: startSelection, reply, copy, time: row.time });
     element.addEventListener('click', (event) => {
       if (target.selected && !event.target.closest('input')) {
         event.preventDefault();

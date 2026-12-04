@@ -921,7 +921,10 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       page.setDefaultTimeout(6500);
 
       await page.addInitScript(() => {
-        Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) { window.fixtureClipboard = text; } } });
+        Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) {
+          if (window.fixtureClipboardFails) throw new Error('Clipboard unavailable');
+          window.fixtureClipboard = text;
+        } } });
       });      await page.route('**/api/**', (route) => {
         switch (new URL(route.request().url()).pathname) {
           case '/api/session': return route.continue();
@@ -945,11 +948,13 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       assert.match(await row(6).innerText(), /Stopped\s*Worked for <1s/);
       assert.equal(await page.locator('#messages .turn-timing').count(), 2);
       assert.equal(await row(2).locator('time').count(), 0);
-      if (mobile) {
+      const overlay = page.locator('#overlay');
+      const drawer = overlay.locator(':scope[data-drawer][open] > .sheet');
+      const toast = page.locator('#toast');
+      async function holdMessage() {
         await row(2).scrollIntoViewIfNeeded();
         const { x, y, width, height } = await row(2).boundingBox();
         const device = await page.context().newCDPSession(page);
-        const drawer = page.locator('#overlay[data-drawer][open] > .sheet');
         await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
         try {
           await drawer.waitFor();
@@ -957,8 +962,13 @@ test('chat shows message times and one elapsed footer per completed or stopped t
             const { left, right } = sheet.getBoundingClientRect();
             return [left, innerWidth - right, document.activeElement === sheet];
           }), [12, 12, true]);
+        } finally {
+          await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          await device.detach();
         }
-        finally { await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); }
+      }
+      if (mobile) {
+        await holdMessage();
         assert.equal(await drawer.evaluate((sheet) => document.activeElement === sheet), true);
         assert.equal(await drawer.locator('.sheet-row:is(:focus, :active)').count(), 0);
         assert.equal(await page.locator('#messages.selecting').count(), 0);
@@ -989,11 +999,31 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await reply.tap();
         await page.locator('#overlay').waitFor({ state: 'hidden' });
         await page.locator('#draft-quote').getByText('Checking now.').waitFor();
-      } else {
-        await page.locator('#overlay').getByRole('button', { name: 'Select messages' }).click();
-        await page.locator('#copy-selection').click();
-        await page.locator('#toast').getByText('Message copied', { exact: true }).waitFor();
-        assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.');
+        await holdMessage();
+      }
+      await overlay.getByRole('button', { name: 'Copy message', exact: true }).click();
+      await toast.getByText('Message copied', { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.');
+      assert.equal(await page.locator('#messages.selecting').count(), 0);
+      if (!mobile) {
+        await toast.locator('#notification-dismiss').click();
+        await row(2).click({ button: 'right' });
+        await overlay.getByRole('button', { name: 'Select messages' }).click();
+        await row(3).locator('.message-pick').check();
+        const selectionReference = await page.evaluate(() => history.state.workbench);
+        const copy = page.locator('#copy-selection');
+        await page.evaluate(() => { window.fixtureClipboardFails = true; });
+        await copy.click();
+        await toast.getByText('Couldn’t copy the selected text.').waitFor();
+        assert.equal(await page.locator('#messages .message-pick:checked').count(), 2);
+        await toast.locator('#notification-dismiss').click();
+        await page.evaluate(() => { window.fixtureClipboardFails = false; });
+        await copy.click();
+        await toast.getByText('2 messages copied', { exact: true }).waitFor();
+        await copy.waitFor({ state: 'hidden' });
+        await page.waitForFunction((reference) => history.state.workbench !== reference, selectionReference);
+        assert.equal(await page.locator('#messages .message-pick:checked').count(), 0);
+        assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.\n\nHere is the result.');
         assert.equal(await page.locator('#notification-count').isVisible(), false);
         await page.locator('#notification-trigger').click();
         assert.equal(await page.locator('#notification-list .notification-row').count(), 0);
