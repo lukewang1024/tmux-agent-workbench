@@ -60,9 +60,9 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   let pending = [];
   let current;
   let timeout;
-  let sequence = 0;
 
   const centerOpen = () => popover.matches(':popover-open');
+  const canPresent = (item) => Boolean(item && (item.feedback || items.get(item.key) === item));
 
   function hide() {
     if (centerOpen()) popover.hidePopover();
@@ -98,12 +98,11 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   function render() {
     const update = items.get(updateKey);
     const notices = [...items.values()].filter((item) => item !== update).reverse();
-    if (update) notices.unshift(update);
     const required = notices.find((item) => item.required);
     if (required && current !== required) {
-      if (current && items.get(current.key) === current) pending.unshift(current);
+      if (canPresent(current)) pending.unshift(current);
       present(required);
-    } else if (!current || items.get(current.key) !== current) showNext();
+    } else if (!canPresent(current)) showNext();
     badge.hidden = !notices.length;
     badge.textContent = notices.length <= 99 ? String(notices.length) : '99+';
     trigger.setAttribute('aria-label', notices.length ? t('unreadNotifications', { count: notices.length }) : t('notifications'));
@@ -113,7 +112,6 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     clear.disabled = !notices.some(canClear);
     list.replaceChildren(...notices.map((item) => {
       const row = item.action ? button('', 'notification-row', () => activate(item)) : make('div', 'notification-row');
-      row.toggleAttribute('data-app-update', item === update);
       if (item.busy) row.disabled = true;
       const copy = make('span', 'row-copy');
       copy.append(make('b', '', item.title));
@@ -177,9 +175,10 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     },
     feedback(title) {
       if (!title || current?.title === title || pending.some((notice) => notice.title === title)) return;
-      const seen = [...items.values()].filter((notice) => notice.feedback);
-      if (seen.length >= feedbackLimit) drop(seen[0].key);
-      publish({ key: 'feedback:' + ++sequence, title, feedback: true });
+      const queued = pending.filter((notice) => notice.feedback);
+      if (queued.length >= feedbackLimit) pending.splice(pending.indexOf(queued[0]), 1);
+      pending.push({ title, feedback: true });
+      if (!current) showNext();
     },
     observeAgents(nodes) {
       const { added, removed } = completions.observe(nodes);
@@ -196,6 +195,8 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     resetAccount() {
       completions.reset();
       for (const item of items.values()) if (!item.public) drop(item.key);
+      pending = pending.filter((notice) => !notice.feedback);
+      if (current?.feedback) present();
       hide();
       render();
     },

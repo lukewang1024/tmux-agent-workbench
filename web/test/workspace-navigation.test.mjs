@@ -919,7 +919,10 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 },
         isMobile: mobile, hasTouch: mobile, timezoneId: 'UTC', serviceWorkers: 'block' });
       page.setDefaultTimeout(6500);
-      await page.route('**/api/**', (route) => {
+
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) { window.fixtureClipboard = text; } } });
+      });      await page.route('**/api/**', (route) => {
         switch (new URL(route.request().url()).pathname) {
           case '/api/session': return route.continue();
           case '/api/workspace': return route.fulfill({ json: { nodes: [
@@ -986,6 +989,14 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await reply.tap();
         await page.locator('#overlay').waitFor({ state: 'hidden' });
         await page.locator('#draft-quote').getByText('Checking now.').waitFor();
+      } else {
+        await page.locator('#overlay').getByRole('button', { name: 'Select messages' }).click();
+        await page.locator('#copy-selection').click();
+        await page.locator('#toast').getByText('Message copied', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.');
+        assert.equal(await page.locator('#notification-count').isVisible(), false);
+        await page.locator('#notification-trigger').click();
+        assert.equal(await page.locator('#notification-list .notification-row').count(), 0);
       }
       await page.close();
     }
@@ -2620,7 +2631,8 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       const [dot, mark] = await Promise.all([updateBadge.boundingBox(), brand.boundingBox()]);
       assert.ok(dot.x < mark.x && dot.y < mark.y);
       assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
-      assert.equal(await trigger.getAttribute('aria-label'), '1 notification');
+      assert.equal(await trigger.getAttribute('aria-label'), 'Notifications');
+      assert.equal(await page.locator('#notification-count').isVisible(), false);
       const plus = page.locator('#new-agent');
       const controls = [page.locator('#search-trigger'), trigger, page.locator('#kanban-trigger'), plus];
       const bounds = await Promise.all(controls.map((control) => control.boundingBox()));
@@ -2646,17 +2658,17 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       await version('0011223344556677');
       assert.equal(await updateBadge.isVisible(), true);
       state = 'done';
-      await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '2');
+      await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '1');
       await trigger.click();
       const rows = list.locator('.notification-row');
-      assert.match(await rows.first().innerText(), /New version ready/);
-      assert.match(await rows.nth(1).innerText(), /Verify upgrade/);
+      assert.equal(await rows.count(), 1);
+      assert.match(await rows.first().innerText(), /Verify upgrade/);
       await version('1122334455667788');
       await updateBadge.waitFor();
-      assert.equal(await list.locator('[data-app-update]').count(), 1);
-      await center.locator('#notification-clear').click();
       assert.equal(await rows.count(), 1);
-      assert.match(await rows.first().innerText(), /New version ready/);
+      await center.locator('#notification-clear').click();
+      assert.equal(await rows.count(), 0);
+      assert.equal(await page.locator('#notification-count').isVisible(), false);
       assert.equal(await updateBadge.isVisible(), true);
       const current = await page.locator('script[type="module"][src^="/app.js"]').evaluate((script) => new URL(script.src).searchParams.get('v'));
       await version(current);

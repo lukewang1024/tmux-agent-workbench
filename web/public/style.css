@@ -831,8 +831,6 @@ button { touch-action: manipulation; }
 .notification-row .row-copy { min-width: 0; flex: 1; }
 .notification-row .row-copy b { white-space: normal; overflow-wrap: anywhere; }
 .notification-row .glyph { flex: none; width: 14px; height: 14px; color: var(--muted); }
-.notification-row[data-app-update] { background: var(--quiet); }
-.notification-row[data-app-update] .glyph:first-child { color: var(--accent); }
 .notification-toast { position: fixed; z-index: 7; inset-block-start: calc(var(--toolbar-height) + env(safe-area-inset-top) + 6px); inset-inline: 8px; display: flex; align-items: center; gap: 6px; width: fit-content; max-width: min(425px, calc(100% - 16px)); margin-inline: auto; padding: 3px 4px 3px 8px; border: 1px solid var(--outline); border-radius: 11px; background: var(--paper); box-shadow: 0 4px 18px var(--shadow); font-size: 13px; }
 .creation-progress:popover-open {
   position: fixed; inset: 0; margin: auto; display: flex; align-items: center; gap: 5px;
