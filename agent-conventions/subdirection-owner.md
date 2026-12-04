@@ -25,7 +25,7 @@ Review each pane worker's result before stopping its pane.
 Work on one task at a time. When the user gives you a follow-up for your
 current task, update its card. If the request has a separate deliverable or
 acceptance check, send the request and original context to the direction Owner
-for intake and stay focused on the current task. The Owner can reserve the new
+so they can create or assign the card in your direction. The Owner can reserve the new
 task for you after the current assignment closes, or assign another Executor.
 
 If you receive a Workbench Task, open it with

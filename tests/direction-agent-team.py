@@ -758,7 +758,8 @@ def main():
                 assert all(item['name'] not in ('Inbox', 'Retrospective') for item in choices)
                 create = ['kanban', 'create', '--title', 'Kanban fixture', '--description', 'Deploy after review',
                           '--source', 'fixture:request:1']
-                failure(actor(expert, *create), 'only the Inbox')
+                failure(actor(owner, *create), 'only Inbox or a direction Owner')
+                failure(actor(retrospective, *create), 'only Inbox or a direction Owner')
                 task = success(actor(inbox, *create))
                 assert success(actor(inbox, *create)) == task
                 task_id = str(task['id'])
@@ -886,6 +887,29 @@ def main():
                 assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
+
+                direct = success(actor(expert, *create))
+                assert direct['id'] != int(task_id), 'Inbox and Owner use separate source namespaces'
+                assert direct['owner']['direction'] == primary['direction'] and direct['state'] == 'todo'
+                assert direct['executor'] is None and direct['delivery'] is None
+                assert success(actor(expert, *create)) == direct
+                failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'only the Inbox')
+                failure(actor(inbox, *create, '--executor', owner), 'only a task')
+                failure(actor(expert, *create, '--executor', worker), 'independent Window Subagent')
+                delegated_create = ['kanban', 'create', '--title', 'Owner to Executor',
+                                    '--description', 'Return the verified result', '--source', 'fixture:owner:executor',
+                                    '--executor', owner]
+                assigned = success(actor(expert, *delegated_create, env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert assigned['owner']['direction'] == primary['direction'] and assigned['state'] == 'todo'
+                assert assigned['executor']['thread'] == child_thread and assigned['delivery']['queuedAt'] is None
+                assert success(actor(owner, 'kanban', 'show', str(assigned['id']))) == assigned
+                assigned = success(actor(expert, *delegated_create))
+                assert assigned['delivery']['to'] == 'window-subagent' and assigned['delivery']['queuedAt']
+                assert success(actor(expert, *delegated_create)) == assigned
+                events = [row for row in queue_records() if row[4].startswith(f"[Workbench Task · {assigned['id']} ·")]
+                assert [row[2] for row in events] == [child_thread], events
+                failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
+                print('PASS direction Owners create directly for themselves or a verified Executor without Inbox delivery')
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_quick_agent')

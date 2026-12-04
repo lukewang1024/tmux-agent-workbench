@@ -204,6 +204,15 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     assert.equal(remoteCalls.filter(({ mode }) => mode === 'queue').length, 2);
     assert.equal(calls.filter(({ mode }) => mode === 'ack').length, 1);
 
+    const own = { command: 'create', title: 'Direct intake', description: 'Verify the direction', node: 'local' };
+    assert.deepEqual(await run(connectorPath, own, { owner: { direction: 'fake', name: 'fake' } }),
+      { result: { accepted: true } });
+    assert.deepEqual(calls.at(-1).owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
+    assert.equal(calls.at(-1).executor, undefined);
+    assert.deepEqual(await run(connectorPath, { ...own, executor: '%3' }), { result: { accepted: true } });
+    assert.deepEqual(remoteCalls.at(-1), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(calls.at(-1).executor, { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
+
     const sameNode = await run(connectorPath, { command: 'delegate', pane: '%3', direction: 'ignored' });
     assert.deepEqual(sameNode, { result: { accepted: true } });
     assert.deepEqual(remoteCalls.find(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3', direction: 'remote-id' });

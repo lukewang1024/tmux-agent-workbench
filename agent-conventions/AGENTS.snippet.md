@@ -154,10 +154,13 @@ Use the task card for progress and delivery evidence.
 Users can bring work directly to Inbox, an Owner, or an Executor. Look for a
 matching card before registering work with a distinct deliverable or acceptance
 check. Update the original card for follow-ups. Keep discussion and status
-questions in the conversation. Inbox creates and assigns new cards. An Owner
-who receives a new request sends Inbox its context and acceptance criteria.
-An Executor who receives a new request sends that context to the Owner for
-intake. The user can continue in the original conversation.
+questions in the conversation. Inbox creates and assigns cards to direction
+owners for requests the user gives directly to Inbox. An Owner who receives
+work in their direction reuses its card or runs `kanban create` for their own
+direction. Add `--executor %PANE` to assign it to one of that direction's
+Executors. An Executor brings separate requests to their direction Owner.
+Owners give instructions with `direction assign` or the task card. Executors
+report results through the card or `direction report`.
 
 Give each Executor one active task at a time. The Owner can coordinate several
 tasks in parallel using separate Executors. Before reusing an Executor for new

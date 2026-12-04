@@ -819,18 +819,22 @@ cards, and a Window Subagent sees its assignments. Use `kanban show ID` to
 read the task, history, and current revision. `kanban list --state review`
 filters a column.
 
-Users can bring requests to Inbox, an Owner, or an Executor. An Owner
-reuses the matching card or sends a new deliverable to Inbox for intake.
-Executors update their assigned card and bring separate requests to the Owner.
-Each Executor has one active task at a time. Owners use separate Executors
-when tasks need to run in parallel.
+Bring cross-direction intake to Inbox in its conversation. Bring work for a
+known direction to its Owner or Executor. The Owner reuses a matching card
+or creates one for their direction. Executors update their assigned card and
+bring separate requests to the Owner. Owners give instructions in the
+direction or on the card. Executors report their results through the card or
+`direction report`. Each Executor has one active task at a time.
 
-1. Inbox runs `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`
-   followed by `kanban assign ID --revision REV --direction UUID`.
-   Get the UUID from `kanban directions`. Use `direction create --name NAME`
-   if the request needs a new direction. Omit `--source` when the request has
-   no stable source key.
-2. The direction owner can work directly or run
+1. For a request brought to Inbox, run
+   `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`,
+   then `kanban assign ID --revision REV --direction UUID`. Find the UUID with
+   `kanban directions`. For a request brought to a direction Owner, the same
+   `kanban create` command sets the current direction as the Owner and puts
+   the card in Todo. Add `--executor %123` to assign it to an Executor in
+   that direction and deliver the task notification. Use a stable `--source`
+   to deduplicate retries within the direction.
+2. To delegate an existing card, the direction owner can run
    `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
    Use `kanban update ID --revision REV --state in-progress` when execution
    begins. A blocker or a submission for review also needs a `--note`.
@@ -843,9 +847,9 @@ when tasks need to run in parallel.
    and records a batch with `kanban retrospective --task ID --task ID --summary 'Lessons'`.
    `kanban retrospectives` shows the recorded batches.
 
-Commands emit JSON. Only the Inbox owner can create and assign cards. Only
-current task owners can write progress, and only the direction owner can
-close a card. Each state-changing command checks the revision it was given.
+Commands emit JSON. Inbox assigns backlog cards across directions. A direction
+Owner creates cards for their own direction. Current task owners can write
+progress, and the direction Owner closes the card. Each state-changing command checks the revision it was given.
 
 #### Shared Tasks across paired machines
 

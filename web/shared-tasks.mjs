@@ -194,6 +194,16 @@ export class SharedTasks {
         const { direction, name, session } = await this.#call(target, { mode: 'owner', direction: command.direction });
         call.owner = { direction, name, ...(session && { session }), ...(target && { node: target }) };
       }
+      if (command.command === 'create' && actor.role === 'owner' && actor.node) {
+        const { direction, name } = await this.#call(actor.node, { mode: 'owner', direction: actor.direction });
+        call.owner = { direction, name, node: actor.node };
+        if (command.executor != null) {
+          const { thread, title, direction } = await this.#call(actor.node, {
+            mode: 'executor', pane: command.executor, direction: actor.direction,
+          });
+          call.executor = { thread, title, direction, node: actor.node };
+        }
+      }
       if (command.command === 'delegate') {
         const { thread, title, direction } = await this.#call(target, {
           mode: 'executor', pane: command.pane, ...(target === actor.node && actor.direction && { direction: actor.direction }),

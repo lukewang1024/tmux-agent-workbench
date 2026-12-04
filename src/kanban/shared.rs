@@ -492,5 +492,27 @@ mod tests {
             read_operator(&paths, None, None, None, Some("owner-host".into())).unwrap()["tasks"],
             json!([])
         );
+
+        let direct = json!({
+            "mode":"run", "actor":owner,
+            "command":{"command":"create","title":"Owner intake","description":"Check the result","source":"own:1","executor":"%5"},
+            "owner":{"node":"owner-host","direction":owner_dir,"name":"Remote direction"},
+            "executor":{"node":"owner-host","direction":owner_dir,"thread":thread,"title":"Executor"}
+        });
+        let mut invalid = direct.clone();
+        invalid["executor"]["node"] = json!("executor-host");
+        assert!(command(invalid).is_err());
+        let mut invalid = direct.clone();
+        invalid["owner"]["direction"] = json!(executor_dir);
+        assert!(command(invalid).is_err());
+        let own_task = command(direct.clone()).unwrap();
+        assert_eq!(own_task["state"], "todo");
+        assert_eq!(own_task["owner"]["direction"], owner_dir.to_string());
+        assert_eq!(own_task["executor"]["thread"], thread.to_string());
+        assert_eq!(command(direct).unwrap(), own_task);
+        let own_notice = pending();
+        assert_eq!(own_notice.as_array().unwrap().len(), 1);
+        assert_eq!(own_notice[0]["thread"], thread.to_string());
+        command(json!({"mode":"ack","task":own_task["id"],"key":own_notice[0]["key"]})).unwrap();
     }
 }

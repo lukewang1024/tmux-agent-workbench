@@ -49,7 +49,7 @@ pub enum Command {
         #[arg(long)]
         node: Option<String>,
     },
-    /// Open an Inbox card. Supply a stable source key to deduplicate intake.
+    /// Open an Inbox card or a card for your own direction.
     Create {
         #[arg(long)]
         title: String,
@@ -57,6 +57,9 @@ pub enum Command {
         description: String,
         #[arg(long)]
         source: Option<String>,
+        /// Assign the new card to a Window Subagent in your direction.
+        #[arg(long, value_name = "PANE")]
+        executor: Option<String>,
     },
     /// Inbox assigns a backlog card to a direction UUID.
     Assign {
@@ -734,6 +737,7 @@ pub fn create_operator_task(
         title,
         description,
         Some(format!("workbench-web:{request_id}")),
+        None,
     )?;
     Ok(json!({ "id": task.id, "title": task.title }))
 }
@@ -763,6 +767,7 @@ fn create_task(
     title: &str,
     description: &str,
     source: Option<String>,
+    assignment: Option<(Owner, Option<Executor>)>,
 ) -> Result<Task, String> {
     let title = text(title, 240, "a title")?;
     if title.chars().any(char::is_control) {
@@ -771,7 +776,15 @@ fn create_task(
     let description = text(description, 6000, "a description")?;
     let source = source
         .map(|source| text(&source, 1024, "a source key"))
-        .transpose()?;
+        .transpose()?
+        .map(|source| match &assignment {
+            Some((owner, _)) => format!(
+                "owner/{}/{}/{source}",
+                owner.node.as_deref().unwrap_or("local"),
+                owner.direction
+            ),
+            None => source,
+        });
     state_file::update(path, |board: &mut State| {
         if let Some(prior) = source.as_ref().and_then(|key| {
             board
@@ -779,6 +792,9 @@ fn create_task(
                 .values()
                 .find(|task| task.source.as_ref() == Some(key))
         }) {
+            if assignment.is_some() && !prior.primary(actor) {
+                return Err("this source key is unavailable".into());
+            }
             if prior.title == title && prior.description == description {
                 return Ok(prior.clone());
             }
@@ -790,6 +806,9 @@ fn create_task(
                 .values()
                 .find(|task| task.source.as_ref() == Some(key))
         }) {
+            if assignment.is_some() && !prior.primary(actor) {
+                return Err("this source key is unavailable".into());
+            }
             return Err(format!("source key already belongs to task {}", prior.id));
         }
         let id = board
@@ -807,13 +826,25 @@ fn create_task(
             title,
             description,
             source,
-            state: Status::Backlog,
+            state: if assignment.is_some() {
+                Status::Todo
+            } else {
+                Status::Backlog
+            },
             owner: None,
             executor: None,
             delivery: None,
             history: Vec::new(),
         };
         task.record(actor, "created", None);
+        if let Some((owner, executor)) = assignment {
+            task.owner = Some(owner);
+            if let Some(executor) = executor {
+                task.record(actor, "delegated", Some(executor.title.clone()));
+                task.executor = Some(executor);
+                task.notify(Destination::WindowSubagent);
+            }
+        }
         board.tasks.insert(id, task.clone());
         Ok(task)
     })
@@ -916,11 +947,62 @@ fn run_as(
             title,
             description,
             source,
+            executor,
         } => {
-            if actor.role != ActorRole::Inbox {
-                return Err("only the Inbox direction owner can create task cards".into());
+            let assignment = match actor.role {
+                ActorRole::Inbox if executor.is_none() => None,
+                ActorRole::Inbox => {
+                    return Err("only a task's direction owner can choose its Executor".into());
+                }
+                ActorRole::Owner => {
+                    let direction = actor
+                        .direction
+                        .ok_or("the Owner needs a verified direction")?;
+                    let mut owner = if actor.node.is_none() {
+                        shared::local_owner(tmux()?, direction)?
+                    } else {
+                        inputs
+                            .owner
+                            .filter(|owner| {
+                                owner.direction == direction && owner.node == actor.node
+                            })
+                            .ok_or("the calling machine has not verified its Owner")?
+                    };
+                    owner.session.clear();
+                    let executor = executor
+                        .map(|pane| {
+                            if actor.node.is_none() {
+                                return direction::kanban_executor(
+                                    paths,
+                                    tmux()?,
+                                    direction,
+                                    &pane,
+                                );
+                            }
+                            inputs
+                                .executor
+                                .filter(|executor| {
+                                    executor.direction == Some(direction)
+                                        && executor.node == actor.node
+                                })
+                                .ok_or_else(|| "choose an Executor in your own direction".into())
+                        })
+                        .transpose()?;
+                    Some((owner, executor))
+                }
+                _ => return Err("only Inbox or a direction Owner can create task cards".into()),
+            };
+            let task = create_task(&path, &actor, &title, &description, source, assignment)?;
+            if task
+                .delivery
+                .as_ref()
+                .is_some_and(|notice| notice.queued_at.is_none())
+                && task.primary(&actor)
+            {
+                let _lock = lock(task.id)?;
+                let task = load()?.tasks.remove(&task.id).ok_or("task not found")?;
+                return as_json(dispatch(&path, paths, server, task)?);
             }
-            let task = create_task(&path, &actor, &title, &description, source)?;
             as_json(task)
         }
         Command::Assign {
