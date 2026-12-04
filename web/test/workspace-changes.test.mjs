@@ -47,3 +47,29 @@ test('closing an Agent keeps the tmux Pane while closing the Pane removes its em
   changes.rollback(closePane);
   assert.deepEqual(changes.view()[0].sessions, [session]);
 });
+
+test('an Agent close hides its temporary Terminal pin without hiding other pins or the Session', () => {
+  const changes = new WorkspaceChanges();
+  const terminal = { id: pane.window, kind: 'shell', pane: { ...pane, key: '1.2.5.4', pane: '%5' } };
+  const other = { id: '@2', kind: 'shell', pane: { key: '1.2.6.4', pane: '%6', window: '@2' } };
+  const replacement = { ...agent, id: 'agent-2' };
+  const live = { ...machine, pinnedAgents: [agent, other] };
+  const transitioning = { ...live, agents: [], pinnedAgents: [terminal, other] };
+  const payload = { node: machine.id, scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window };
+
+  changes.observe([live]);
+  const failed = changes.begin('close', payload);
+  changes.observe([transitioning]);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [other]);
+  changes.observe([live]);
+  changes.rollback(failed);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [agent, other]);
+
+  const close = changes.begin('close', payload);
+  changes.commit(close);
+  assert.equal(changes.observe([transitioning]), false);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [other]);
+  assert.deepEqual(changes.view()[0].sessions, [session]);
+  assert.equal(changes.observe([{ ...live, agents: [replacement], pinnedAgents: [replacement, other] }]), true);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [replacement, other]);
+});

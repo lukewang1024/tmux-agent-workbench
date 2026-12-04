@@ -678,6 +678,48 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
   }
 });
 
+test('closing a pinned Agent never flashes its Terminal fallback', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6' };
+  const agent = { id: 'agent-123456789012345678901234', title: 'Closing agent', kind: 'codex', state: 'idle', pane, canClose: true };
+  const terminal = { id: '@6', title: 'Transient terminal', kind: 'shell', pane };
+  const other = { id: '@7', title: 'Other terminal', kind: 'shell',
+    pane: { ...pane, key: '1.2.5.4', pane: '%5', window: '@7' } };
+  let stage = 'live';
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') {
+      const agents = stage === 'live' ? [agent] : [];
+      const checkpoint = { ...other, title: other.title + ' ' + stage };
+      const pinnedAgents = stage === 'live' ? [agent, checkpoint]
+        : stage === 'closing' ? [terminal, checkpoint] : [checkpoint];
+      return { snapshotAvailable: true, agents, pinnedAgents, sidebar: {} };
+    }
+    assert.equal(method, 'close-target');
+    assert.deepEqual(input, { node: 'local', scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window });
+    stage = 'closing';
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  try {
+    await page.goto(origin);
+    const pinned = page.locator('.pinned-records');
+    const first = pinned.locator('.record-row').filter({ hasText: agent.title });
+    await first.locator('.item-menu').click();
+    const close = page.locator('#overlay').getByRole('button', { name: 'Close Agent', exact: true });
+    await close.click();
+    await close.click();
+    await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
+    assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
+    assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
+    stage = 'closed';
+    await pinned.getByText('Other terminal closed', { exact: true }).waitFor();
+    assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
+  } finally {
+    await page.close();
+  }
+});
+
 test('Session, Window, and Pane close menus confirm and send the scoped target', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {

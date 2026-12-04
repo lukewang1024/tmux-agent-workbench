@@ -31,6 +31,13 @@ function closesAgent({ scope, pane, agent }) {
   return (item) => item.pane?.key === pane && (scope === 'pane' || item.id === agent);
 }
 
+function closesPin(payload) {
+  const matchesAgent = closesAgent(payload);
+  // A window pin temporarily uses the window ID when its Agent is gone but tmux still lists the window.
+  return (item) => matchesAgent(item)
+    || (payload.scope === 'agent' && item.kind === 'shell' && item.id === payload.window);
+}
+
 function withoutPane(session, pane) {
   if (!hasPane(session, pane)) return [session];
   const windows = (session.windows || []).map((window) => ({
@@ -43,6 +50,7 @@ function withoutPane(session, pane) {
 
 function updateClose(machine, payload) {
   const matches = closesAgent(payload);
+  const closesPinned = closesPin(payload);
   const removed = (machine.agents || []).filter(matches);
   const counts = new Map();
   for (const item of removed) counts.set(item.state, (counts.get(item.state) || 0) + 1);
@@ -52,7 +60,7 @@ function updateClose(machine, payload) {
   return {
     ...machine,
     agents: (machine.agents || []).filter((item) => !matches(item)),
-    pinnedAgents: (machine.pinnedAgents || []).filter((item) => !matches(item)),
+    pinnedAgents: (machine.pinnedAgents || []).filter((item) => !closesPinned(item)),
     sidebar: stats ? { ...machine.sidebar, stats } : machine.sidebar,
     sessions: payload.scope === 'pane'
       ? (machine.sessions || []).flatMap((session) => withoutPane(session, payload.pane)) : machine.sessions,
@@ -64,7 +72,7 @@ function observed(machine, { kind, payload }) {
   if (kind === 'pin') return pinned(machine, payload) === payload.pinned;
   if (payload.scope === 'pane') return !machine.sessions?.some((session) => hasPane(session, payload.pane));
   const matches = closesAgent(payload);
-  return !machine.agents?.some(matches) && !machine.pinnedAgents?.some(matches);
+  return !machine.agents?.some(matches) && !machine.pinnedAgents?.some(closesPin(payload));
 }
 
 export class WorkspaceChanges {

@@ -1233,7 +1233,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
       move.disabled = pendingAgentMoves.has(recordKey(item));
       actions.push(move);
     }
-    const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key };
+    const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
     actions.push(closeChoice(title, machine.name, payload, item.canClose, item.exited));
   }
   if (actions.length) actionSheet(title, actions, anchor, trigger);
