@@ -1,2 +1,41 @@
 version = 1
 aliases = ["pi"]
+
+[[rules]]
+id = "pi-working"
+priority = 200
+state = "working"
+region = "bottom_lines"
+visible = "working"
+# Pi renders the active spinner in the editor border or on its own line just
+# above it. Require this placement so output mentioning the spinner is ignored.
+[rules.matcher.regex]
+value = '''(?mx)
+  ^(?:
+    ─{2,}[\x20\t]*[\x{2801}-\x{28ff}][^\n]*─+[\x20\t]*
+    |
+    [\x20\t]+[\x{2801}-\x{28ff}][^\n]*(?:to\x20interrupt|to\x20cancel)\)[\x20\t]*\n
+    (?:[\x20\t]*\n){0,2}─{8,}[\x20\t]*
+  )\n
+  [^─\n]*(?:\n[^─\n]*){0,3}\n─{8,}[\x20\t]*\n
+  (?:/|~)[^\n]*\n
+  [^\n]*(?:[0-9]+(?:\.[0-9]+)?%|\?)/[0-9]+(?:\.[0-9]+)?[kKmM]?
+  (?:\x20\(auto\))?[\x20\t]{2,}\S[^\n]*(?:\n[^\n]+)?[\x20\t\n]*\z
+'''
+
+[[rules]]
+id = "pi-idle"
+priority = 100
+state = "idle"
+region = "bottom_lines"
+visible = "idle"
+# The plain editor border, working directory and bottom-aligned context stats
+# distinguish Pi's idle composer from output and menus in its transcript.
+[rules.matcher.regex]
+value = '''(?mx)
+  ^─{8,}[\x20\t]*\n
+  [^─\n]*(?:\n[^─\n]*){0,3}\n─{8,}[\x20\t]*\n
+  (?:/|~)[^\n]*\n
+  [^\n]*(?:[0-9]+(?:\.[0-9]+)?%|\?)/[0-9]+(?:\.[0-9]+)?[kKmM]?
+  (?:\x20\(auto\))?[\x20\t]{2,}\S[^\n]*(?:\n[^\n]+)?[\x20\t\n]*\z
+'''

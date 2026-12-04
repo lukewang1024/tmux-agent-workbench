@@ -652,6 +652,45 @@ matcher = { contains = { value = "approval ready" } }"#;
     }
 
     #[test]
+    fn pi_status_comes_from_the_visible_editor_and_footer() {
+        let manifest = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let pi = manifest.get(AgentKind::Pi);
+        let editor = "────────────────────\n\n────────────────────\n/data00/projects/workbench\n↑7.5k 0.0%/200k (auto)      DeepSeek-V4.1-Flash\n";
+        let previous_output = "── ⠋ Working ───\nEarlier answer about the spinner.\n\n";
+        for screen in [
+            format!("{previous_output}{editor}"),
+            editor.replace("/data00/projects/workbench", "~/project"),
+            editor.replace("↑7.5k 0.0%/200k", "?/200k") + "Extension status\n\n",
+            editor.replacen("\n\n", "\nunfinished draft\n", 1),
+        ] {
+            assert_eq!(pi.classify(&screen, "").state, BaseState::Idle, "{screen}");
+        }
+        for screen in [
+            editor.replacen("────────────────────", "── ⠋ Working ───────", 1),
+            format!(" ⠋ Retrying (1/3) in 2s... (esc to cancel)\n\n{editor}"),
+        ] {
+            assert_eq!(
+                pi.classify(&screen, "").state,
+                BaseState::Working,
+                "{screen}"
+            );
+        }
+        for screen in [
+            editor
+                .replace("\n\n", "\nSelect a model\n▸ Current model\n")
+                .replace("────────────────────", "╭────────────────────╮"),
+            editor.replace("0.0%/200k (auto)", "no status available"),
+            format!("{editor}Select a model\n▸ Current model\n"),
+        ] {
+            assert_eq!(
+                pi.classify(&screen, "").state,
+                BaseState::Unknown,
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
     fn codex_startup_hook_review_is_a_visible_blocker() {
         let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
         let codex = set.get(AgentKind::Codex);
