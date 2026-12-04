@@ -818,7 +818,9 @@ export class LocalNode {
       const history = conversationAdapter(entry.kind)?.session;
       if (source && history?.page) return await history.page(source, before > 0 ? before : undefined);
       if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
-      return await this.history.page(entry.thread, before, source);
+      const hideInboxBackground = entry.kind === 'codex' && entry.session === 'Inbox'
+        && Boolean(entry.direction) && isDirectionOwner(entry);
+      return await this.history.page(entry.thread, before, { ...source, hideInboxBackground });
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;

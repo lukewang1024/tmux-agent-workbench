@@ -441,6 +441,40 @@ function turnTiming(row, id) {
   return { id, ...(Number.isFinite(time) && { time }), ...(durationMs !== undefined && { durationMs }) };
 }
 
+function rolloutTurnId(payload) {
+  return payload?.internal_chat_message_metadata_passthrough?.turn_id || payload?.root_turn_id || payload?.turn_id;
+}
+
+function inboxBackgroundTurns(bytes) {
+  if (!bytes.includes('<codex_delegation>')) return new Set();
+  const turns = new Map();
+  let current;
+  for (const line of bytes.toString('utf8').split('\n')) {
+    if (!/task_started|turn_started|user_message|send_message_to_thread|"user"/.test(line)) continue;
+    const row = decode(line);
+    const item = row?.payload;
+    if (!item) continue;
+    if (row.type === 'event_msg' && ['task_started', 'turn_started'].includes(item.type)
+        && hasThread(item.turn_id) && rolloutTurnId(item) === item.turn_id) {
+      current = { id: item.turn_id, user: false, delegated: false };
+      turns.set(current.id, current);
+    }
+    if (!current) continue;
+    const turn = rolloutTurnId(item);
+    if (turn && turn !== current.id) continue;
+    if (row.type === 'event_msg' && item.type === 'user_message'
+        || row.type === 'response_item' && item.type === 'message' && item.role === 'user') {
+      current.user = true;
+    } else if (row.type === 'response_item' && item.type === 'function_call_output'
+        && item.namespace === 'codex_tui' && item.name === 'send_message_to_thread'
+        && turn === current.id && typeof item.output === 'string'
+        && item.output.startsWith('<codex_delegation>\n') && item.output.endsWith('\n</codex_delegation>')) {
+      current.delegated = true;
+    }
+  }
+  return new Set([...turns.values()].filter(({ delegated, user }) => delegated && !user).map(({ id }) => id));
+}
+
 export class History {
   filenames = new Map();
   #missingHints = new Map();
@@ -677,7 +711,7 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false, filename, format } = {}) {
+  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false } = {}) {
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -702,6 +736,7 @@ export class History {
       // A rollout may be in the middle of an append. Only parse complete records.
       let last = bytes.lastIndexOf(10);
       const first = start ? bytes.indexOf(10) + 1 : 0;
+      const hidden = hideInboxBackground ? inboxBackgroundTurns(bytes.subarray(first, last + 1)) : null;
       const records = [];
       const stopped = [];
       const turnTimings = [];
@@ -714,9 +749,20 @@ export class History {
         if (lineStart < first) break;
         const entry = decode(bytes.subarray(lineStart, last));
         const row = format === 'claude' ? claudeRecord(entry, id) : entry;
-        const message = visibleMessage(row, format);
         const offset = start + lineStart;
         const pastPage = records.length === 35;
+        if (hidden?.has(rolloutTurnId(row?.payload))) {
+          if (!pastPage && !turn) {
+            const event = turnEvent(row, offset, false);
+            if (event) {
+              const { timing, ...lifecycle } = event;
+              turn = lifecycle;
+            }
+          }
+          last = previous;
+          continue;
+        }
+        const message = visibleMessage(row, format);
         if (pastPage && message?.role === 'assistant') break;
         tools.observe(row, message, offset);
         if (pastPage && message) break;

@@ -834,6 +834,50 @@ test('turn timings use recorded root completion and survive history paging', asy
   assert.deepEqual((await history.page(id, latest.before)).turnTimings, page.turnTimings);
 });
 
+test('Inbox history leaves background delegation in the rollout and shows user turns', async (t) => {
+  const directory = await scratch(t);
+  const [id, user, intake, mixed] = [1, 2, 3, 4].map((n) => 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);
+  const sessions = join(directory, 'sessions');
+  await mkdir(sessions);
+  const filename = join(sessions, 'rollout-fixture-' + id + '.jsonl');
+  const time = '2026-12-04T12:13:50.872Z';
+  const event = (type, turn) => ({ type: 'event_msg', timestamp: time,
+    payload: { type, turn_id: turn, root_turn_id: turn, duration_ms: 123 } });
+  const item = (turn, payload) => ({ type: 'response_item', timestamp: time,
+    payload: { ...payload, internal_chat_message_metadata_passthrough: { turn_id: turn } } });
+  const message = (turn, role, text) => item(turn, { type: 'message', role,
+    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] });
+  const delegated = (turn) => item(turn, {
+    type: 'function_call_output', namespace: 'codex_tui', name: 'send_message_to_thread',
+    output: '<codex_delegation>\n  <input>Register a card</input>\n</codex_delegation>',
+  });
+  const encode = (...rows) => rows.map((row) => JSON.stringify(row) + '\n').join('');
+  await writeFile(filename, encode(
+    { type: 'session_meta', payload: { id } },
+    event('task_started', user), message(user, 'user', 'User asks for status'),
+    message(user, 'assistant', 'User-facing answer'), event('task_complete', user),
+    event('task_started', mixed), message(mixed, 'user', 'User steers'), delegated(mixed),
+    message(mixed, 'assistant', 'Reply to user steering'), event('task_complete', mixed),
+    event('task_started', intake), delegated(intake), message(intake, 'assistant', 'Background commentary'),
+    message(intake, 'assistant', 'Background receipt'), event('task_complete', intake),
+  ));
+  const history = new History(directory);
+  const visible = ['User asks for status', 'User-facing answer', 'User steers', 'Reply to user steering'];
+  const scoped = await history.page(id, undefined, { hideInboxBackground: true });
+  assert.deepEqual(scoped.messages.map(({ text }) => text), visible);
+  assert.equal(scoped.turnTimings.length, 2);
+  assert.equal(scoped.turn.id, intake);
+  assert.equal(scoped.turn.state, 'finished');
+  const original = await history.page(id);
+  assert.deepEqual(original.messages.map(({ text }) => text), [...visible, 'Background commentary', 'Background receipt']);
+
+  await appendFile(filename, encode(...Array.from({ length: 35 }, (_, n) => message(user, 'user', 'Later ' + n))));
+  const latest = await history.page(id, undefined, { hideInboxBackground: true });
+  assert.equal(latest.messages.length, 35);
+  const earlier = await history.page(id, latest.before, { hideInboxBackground: true });
+  assert.deepEqual(earlier.messages.map(({ text }) => text), visible);
+});
+
 test('interrupt sends Escape only for the expected live turn when the rollout can verify it', async () => {
   const node = new LocalNode({ socket: 'unused' });
   const [thread, turnId, newerId] = [5, 6, 7].map((n) => 'c5a27de3-936f-446e-9de1-797eaa1cfc0' + n);
