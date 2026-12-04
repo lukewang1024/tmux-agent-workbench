@@ -17,7 +17,8 @@ export async function discoverLocalSession(agent, profile) {
       && (basename(marker.filename) === marker.id + '.jsonl' || basename(marker.filename).endsWith('_' + marker.id + '.jsonl'))
       && Math.abs(marker.startedAt - identity.started_at_ticks * 1000) < 3000
       && socketInfo?.isSocket() && socketInfo.uid === process.getuid?.() && !(socketInfo.mode & 0o077)) {
-    return { id: marker.id, cwd, filename: marker.filename, socket };
+    return { id: marker.id, cwd, filename: marker.filename, socket,
+      ...(marker.features && { features: marker.features }) };
   }
   return null;
 }

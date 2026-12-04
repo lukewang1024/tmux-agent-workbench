@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { connectDshAcp } from '../dsh-acp.mjs';
+import { connectAgentAcp, connectDshAcp } from '../acp-session.mjs';
 
 const cwd = join(tmpdir(), 'dsh-workspace');
 const id = 'operator-chosen-session';
@@ -22,10 +22,10 @@ const options = (model = 'flash', effort = 'high') => [
 ];
 const initialize = {
   protocolVersion: 1, agentInfo: { name: 'deepseek-harness-acp' },
-  agentCapabilities: { sessionCapabilities: { close: {}, resume: {} }, promptCapabilities: { image: true } },
+  agentCapabilities: { sessionCapabilities: { close: {}, resume: {} }, promptCapabilities: { image: false } },
 };
 
-function mocked(t, handle) {
+function mocked(t, handle, greeting = initialize) {
   const input = new PassThrough();
   const output = new PassThrough();
   const calls = [];
@@ -53,7 +53,7 @@ function mocked(t, handle) {
       return;
     }
     calls.push(message);
-    if (message.method === 'initialize') reply(message, initialize);
+    if (message.method === 'initialize') reply(message, greeting);
     else if (message.method === 'session/close') reply(message, {});
     else handle(message, { frame, reply, event });
   });
@@ -139,6 +139,45 @@ test('prompt routes only this session’s text, declines permission, and reports
   assert.equal(session.settings().model.current, 'pro');
   assert.deepEqual(fake.responses.get('approval').result, { outcome: { outcome: 'cancelled' } });
   assert.equal(fake.responses.get('other').error.code, -32601);
+  await session.close();
+});
+
+test('AGY uses advertised image, model and permission controls and can cancel a turn', async (t) => {
+  const configOptions = [...options().map((item) => item.id === 'reasoning_effort' ? { ...item, id: 'thought_level' } : item),
+    { id: 'mode', type: 'select', currentValue: 'default', options: [
+      { value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' },
+    ] }];
+  let turn;
+  const fake = mocked(t, (request, { reply }) => {
+    if (request.method === 'session/new') reply(request, { sessionId: id, configOptions });
+    if (request.method === 'session/set_config_option') {
+      const option = configOptions.find(({ id: key }) => key === request.params.configId);
+      option.currentValue = request.params.value;
+      reply(request, { configOptions });
+    }
+    if (request.method === 'session/prompt') turn = request;
+    if (request.method === 'session/cancel') reply(turn, { stopReason: 'cancelled' });
+  }, { ...initialize, agentInfo: { name: 'Antigravity ACP Server' },
+    agentCapabilities: { ...initialize.agentCapabilities, promptCapabilities: { image: true } } });
+  const session = await connectAgentAcp({ provider: 'antigravity', input: fake.input, output: fake.output, cwd, session: 'new',
+    onPermission: (choices) => choices.find(({ optionId }) => optionId === 'once')?.optionId });
+  assert.equal(session.features.images, true);
+  assert.equal(session.features.permissions, true);
+  await session.setEffort('max');
+  await session.setPermission('plan');
+  assert.equal(session.settings().effort.current, 'max');
+  assert.equal(session.settings().permission.current, 'plan');
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2h0AAAAASUVORK5CYII=';
+  const prompt = session.prompt('Describe the image', { images: [{ mime: 'image/png', content: png }] });
+  fake.frame({ id: 'permission', method: 'session/request_permission', params: { sessionId: id,
+    options: [{ optionId: 'once', name: 'Allow once' }], toolCall: { title: 'Read project state' } } });
+  await delay(0);
+  assert.deepEqual(fake.responses.get('permission').result, { outcome: { outcome: 'selected', optionId: 'once' } });
+  assert.deepEqual(turn.params.prompt, [
+    { type: 'text', text: 'Describe the image' }, { type: 'image', mimeType: 'image/png', data: png },
+  ]);
+  assert.equal(session.cancel(), true);
+  assert.equal((await prompt).stopReason, 'cancelled');
   await session.close();
 });
 

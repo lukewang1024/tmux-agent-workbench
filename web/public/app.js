@@ -124,7 +124,6 @@ const agentProviders = {
   trae: { name: 'Trae', mark: 'trae.png' },
   pi: { name: 'Pi', mark: 'pi.svg', observationOnly: true },
   antigravity: { name: 'Antigravity', mark: 'antigravity.svg', observationOnly: true },
-  gemini: { name: 'Gemini CLI', mark: 'gemini.png', observationOnly: true },
   dsh: { name: 'DeepSeek Harness', mark: 'dsh.svg', observationOnly: true },
 };
 
@@ -1925,7 +1924,8 @@ function paintComposer() {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? 'agentTerminalMode'
       : inputBlock === 'goal_resume' ? 'agentGoalResume'
-      : active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
+      : ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
+        account_ineligible: 'agentAccountIneligible' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
@@ -2402,10 +2402,10 @@ function permissionProfileLabel(id, labelKey) {
   return Object.hasOwn(permissionLabels, id) ? t(permissionLabels[id]) : id;
 }
 
-function activePermissionLabel({ id, mode, labelKey }) {
+function activePermissionLabel({ id, mode, label, labelKey }) {
   if (labelKey) return t(labelKey);
   if (Object.hasOwn(permissionModeLabels, mode)) return t(permissionModeLabels[mode]);
-  return id ? permissionProfileLabel(id) : t('permissionStatusUnavailable');
+  return label || (id ? permissionProfileLabel(id) : t('permissionStatusUnavailable'));
 }
 
 async function showPermissionSettings() {
@@ -2418,7 +2418,7 @@ async function showPermissionSettings() {
   try {
     const { profiles } = await api(pathWith('/api/chat-capabilities', chatQuery(target, 'permissions')));
     if (!mainSheet.isOpen || !loading.isConnected || conversationKey() !== key) return;
-    const options = profiles.map(({ id, labelKey }) => ({ value: id, label: permissionProfileLabel(id, labelKey) }));
+    const options = profiles.map(({ id, label, labelKey }) => ({ value: id, label: label || permissionProfileLabel(id, labelKey) }));
     if (!options.length) { loading.textContent = t('noPermissions'); return; }
     const form = make('form', 'workspace-form');
     const picker = make('button', 'picker-button');

@@ -1,2 +1,48 @@
 version = 1
 aliases = ["agy"]
+
+[[rules]]
+id = "agy-ineligible"
+priority = 310
+state = "blocked"
+reason_category = "account_ineligible"
+region = "bottom_lines"
+visible = "blocker"
+matcher = { line_regex = { value = '^\s*(?:⎿\s*)?(?:Eligibility check failed:|Account ineligible:)' } }
+
+[[rules]]
+id = "agy-login"
+priority = 300
+state = "blocked"
+reason_category = "authentication"
+region = "bottom_lines"
+visible = "blocker"
+matcher = { line_regex = { value = '^\s*(?:⎿\s*)?You are currently not signed in\.' } }
+
+[[rules]]
+id = "agy-trust"
+priority = 290
+state = "blocked"
+reason_category = "approval"
+region = "bottom_lines"
+visible = "blocker"
+matcher = { all = { items = [
+  { line_regex = { value = '^Do you trust the contents of this project\?\s*$' } },
+  { line_regex = { value = '^\s*>?\s*Yes, I trust this folder\s*$' } }
+] } }
+
+[[rules]]
+id = "agy-working"
+priority = 200
+state = "working"
+region = "bottom_lines"
+visible = "working"
+matcher = { line_regex = { value = '^\s*[\x{2801}-\x{28ff}✶✻].*\b(?:esc|Esc) to (?:interrupt|cancel)\b' } }
+
+[[rules]]
+id = "agy-idle"
+priority = 100
+state = "idle"
+region = "bottom_lines"
+visible = "idle"
+matcher = { regex = { value = '(?m)^─{8,}�?\s*\n>[^\n]*(?:\n[^─\n]*){0,4}\n─{8,}�?\s*\n\? for shortcuts(?:\s|$)' } }

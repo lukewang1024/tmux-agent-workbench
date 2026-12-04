@@ -26,7 +26,7 @@ pub enum ManifestError {
         source: std::io::Error,
     },
     #[error(
-        "unknown manifest filename {0}; expected codex.toml, claude.toml, trae.toml, opencode.toml, pi.toml, antigravity.toml, gemini.toml, or dsh.toml"
+        "unknown manifest filename {0}; expected codex.toml, claude.toml, trae.toml, opencode.toml, pi.toml, antigravity.toml, or dsh.toml"
     )]
     UnknownAgent(String),
 }
@@ -261,22 +261,21 @@ impl ManifestSet {
                 Manifest::parse(include_str!("../manifests/antigravity.toml"))?,
             ),
             (
-                AgentKind::Gemini,
-                Manifest::parse(include_str!("../manifests/gemini.toml"))?,
-            ),
-            (
                 AgentKind::Dsh,
                 Manifest::parse(include_str!("../manifests/dsh.toml"))?,
             ),
         ]);
-        if !overrides_dir.exists() {
-            return Ok(Self { manifests });
-        }
-        let entries = fs::read_dir(overrides_dir).map_err(|source| ManifestError::Read {
-            path: overrides_dir.display().to_string(),
-            source,
-        })?;
-        for entry in entries {
+        let entries = match fs::read_dir(overrides_dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(ManifestError::Read {
+                    path: overrides_dir.display().to_string(),
+                    source,
+                });
+            }
+        };
+        for entry in entries.into_iter().flatten() {
             let entry = entry.map_err(|source| ManifestError::Read {
                 path: overrides_dir.display().to_string(),
                 source,
@@ -289,6 +288,9 @@ impl ManifestSet {
                 .file_stem()
                 .and_then(|value| value.to_str())
                 .unwrap_or("");
+            if stem == "gemini" {
+                continue;
+            }
             let kind = kind_for_stem(stem)
                 .ok_or_else(|| ManifestError::UnknownAgent(path.display().to_string()))?;
             let input = fs::read_to_string(&path).map_err(|source| ManifestError::Read {
@@ -296,6 +298,15 @@ impl ManifestSet {
                 source,
             })?;
             manifests.insert(kind, Manifest::parse(&input)?);
+        }
+        let acp = Manifest::parse(include_str!("../manifests/acp.toml"))?;
+        for kind in [AgentKind::Antigravity, AgentKind::Dsh] {
+            let manifest = manifests.get_mut(&kind).expect("ACP provider manifest");
+            manifest.rules.extend(acp.rules.iter().cloned());
+            manifest
+                .rules
+                .sort_by_key(|rule| std::cmp::Reverse(rule.priority));
+            manifest.validate()?;
         }
         let mut aliases = HashMap::new();
         for (kind, manifest) in &manifests {
@@ -602,7 +613,6 @@ fn kind_for_stem(stem: &str) -> Option<AgentKind> {
         "opencode" => Some(AgentKind::Opencode),
         "pi" => Some(AgentKind::Pi),
         "antigravity" => Some(AgentKind::Antigravity),
-        "gemini" => Some(AgentKind::Gemini),
         "dsh" => Some(AgentKind::Dsh),
         _ => None,
     }
@@ -649,6 +659,43 @@ matcher = { contains = { value = "approval ready" } }"#;
         assert_eq!(set.get(AgentKind::Codex).version, 1);
         assert_eq!(set.aliases().get("codex-cli"), Some(&AgentKind::Codex));
         assert_eq!(set.aliases().get("traex"), Some(&AgentKind::Trae));
+    }
+
+    #[test]
+    fn antigravity_and_harness_report_live_status_and_actionable_account_errors() {
+        let manifests = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let agy = manifests.get(AgentKind::Antigravity);
+        let ready = "────────────────\n>\n────────────────\n? for shortcuts    Gemini 4 · high\n";
+        assert_eq!(agy.classify(ready, "").state, BaseState::Idle);
+        let rejected =
+            format!("  ⎿ Eligibility check failed: Your current account is not eligible\n{ready}");
+        let state = agy.classify(&rejected, "");
+        assert_eq!(state.state, BaseState::Blocked);
+        assert_eq!(state.reason_category.as_deref(), Some("account_ineligible"));
+        let dsh = manifests.get(AgentKind::Dsh);
+        assert_eq!(dsh.classify("DeepSeek > \n\n", "").state, BaseState::Idle);
+        let state = dsh.classify(
+            "DeepSeek Harness: no API key for provider\n\nDeepSeek > \n",
+            "",
+        );
+        assert_eq!(state.state, BaseState::Blocked);
+        assert_eq!(state.reason_category.as_deref(), Some("authentication"));
+        for (kind, name) in [
+            (AgentKind::Antigravity, "antigravity"),
+            (AgentKind::Dsh, "dsh"),
+        ] {
+            let manifest = manifests.get(kind);
+            let title = |state| format!("Workbench {name} {state}");
+            assert_eq!(
+                manifest.classify("", &title("Working")).state,
+                BaseState::Working
+            );
+            assert_eq!(manifest.classify("", &title("Idle")).state, BaseState::Idle);
+            assert_eq!(
+                manifest.classify("", &title("Blocked approval")).state,
+                BaseState::Blocked
+            );
+        }
     }
 
     #[test]

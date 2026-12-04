@@ -1,7 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
@@ -135,27 +133,6 @@ async function antigravityModels(env) {
   });
 }
 
-async function geminiModels(env) {
-  const cwd = await mkdtemp(join(tmpdir(), 'workbench-gemini-models-'));
-  try {
-    return await queryModels('gemini', ['--acp'], env, {
-      jsonrpc: '2.0', id: 1, method: 'initialize', params: {
-        protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'tmux-agent-workbench', version: '1.0.0' },
-      },
-    }, (message, send) => {
-      if (message?.id === 1) {
-        if (message.error) return [];
-        send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd, mcpServers: [] } });
-      }
-      if (message?.id !== 2) return;
-      const models = message.result?.models?.availableModels;
-      return (Array.isArray(models) ? models : []).map((model) => ({ id: model?.modelId, label: model?.name }));
-    }, cwd);
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
-}
-
 async function piModels(env) {
   const output = await command('pi', ['--list-models'], env);
   return plain(output).split('\n').flatMap((line) => {
@@ -173,7 +150,6 @@ const adapters = {
   'pi-trae': { load: (env) => bridgeModels('pi-trae', env), customModel: false },
   opencode: { load: opencodeModels },
   antigravity: { load: antigravityModels },
-  gemini: { load: geminiModels },
   pi: { load: piModels },
   dsh: { customModel: false },
   traex: { load: (env) => traeModels(env), modelMaxAge: modelLoadMaxAge },

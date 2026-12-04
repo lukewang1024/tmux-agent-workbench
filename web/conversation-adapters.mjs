@@ -1,6 +1,6 @@
 import { Failure } from './state.mjs';
-import { dshWorkbenchSession } from './dsh-workbench-session.mjs';
-import { antigravitySession, geminiSession } from './google-agent-sessions.mjs';
+import { acpWorkbenchSession } from './acp-workbench-session.mjs';
+import { antigravitySession } from './antigravity-session.mjs';
 import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
@@ -349,6 +349,26 @@ const codex = Object.freeze({
   send: (node, entry, prompt) => node.deliverCodexPrompt(entry, prompt),
   settings: (node, entry, args) => node.readCodexSettings(entry, args),
 });
+const acpOperations = Object.freeze({ changeSettings: 'changeLocalSessionSettings',
+  capabilities: 'localSessionCapabilities', changePermission: 'changeLocalSessionPermission', interrupt: 'interruptLocalSession' });
+const acpSend = (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt);
+const acpSettings = (node, entry, summary) => node.localConversationSettings(entry, summary);
+const antigravity = Object.freeze({
+  ...antigravitySession,
+  session: Object.freeze({
+    async discover(agent, env) {
+      return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
+    },
+    features: acpWorkbenchSession.features,
+    page: (source, before) => source.socket ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
+    image: acpWorkbenchSession.image,
+  }),
+  controls: Object.freeze({ ...antigravitySession.controls,
+    observe: (node, entry, summary) => node.agentHistories.get(entry)?.socket
+      ? acpSettings(node, entry, summary) : antigravitySession.controls.observe(node, entry, summary) }),
+  send: acpSend,
+  operations: acpOperations,
+});
 const adapters = new Map([
   ['codex', codex],
   ['claude', terminal(claude, { history: 'claude', imagePrompt: { prefix: imagePrefix, borders: [] }, permissions: claudePermissions,
@@ -365,11 +385,9 @@ const adapters = new Map([
       observe: (node, entry, summary) => node.localConversationSettings(entry, summary, { id: 'cli', mode: 'default', labelKey: 'launchCliDefaultPermission' }) },
     send: (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt),
     operations: { changeSettings: 'changeLocalSessionSettings' } })],
-  ['dsh', terminal(() => null, { session: dshWorkbenchSession, features: { model: true },
-    controls: { observe: (node, entry, summary) => node.localConversationSettings(entry, summary) },
-    send: (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt),
-    operations: { changeSettings: 'changeLocalSessionSettings' } })],
-  ['antigravity', antigravitySession], ['gemini', geminiSession],
+  ['dsh', terminal(() => null, { session: acpWorkbenchSession, features: { model: true },
+    controls: { observe: acpSettings }, send: acpSend, operations: acpOperations })],
+  ['antigravity', antigravity],
 ]);
 
 export function conversationAdapter(kind) { return adapters.get(kind); }

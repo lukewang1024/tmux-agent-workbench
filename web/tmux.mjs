@@ -404,7 +404,8 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
-        ...(hookThread && needsHookReview(agent) && { blockedReason: 'hook_review' }),
+        ...(hookThread && needsHookReview(agent) ? { blockedReason: 'hook_review' }
+          : ['authentication', 'account_ineligible'].includes(agent.reason_category) && { blockedReason: agent.reason_category }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
         structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
@@ -1280,7 +1281,7 @@ export class LocalNode {
       ...((observation?.permissionWritable === false || !adapter.operations.changePermission) && { permissionWritable: false }),
       ...(speedModes && { speedModes }),
       ...(!summary && models && { models }),
-      ...(permission && { permission: { id: permission.id, mode: permission.mode, labelKey: permission.labelKey } }) };
+      ...(permission && { permission: { id: permission.id, mode: permission.mode, label: permission.label, labelKey: permission.labelKey } }) };
   }
 
   async localConversationSettings(entry, summary, permission) {
@@ -1288,7 +1289,33 @@ export class LocalNode {
     const observed = await sessionControl(source, 'status').catch(() => null);
     if (!observed) return null;
     const models = summary ? undefined : (await sessionControl(source, 'models').catch(() => null))?.models;
-    return { ...observed, ...(models && { models }), permission };
+    return { ...observed, ...(models && { models }), ...(permission && { permission }) };
+  }
+
+  async localSessionCapabilities(entry, { kind }) {
+    if (kind !== 'permissions') return { suggestions: [] };
+    const source = this.agentHistories.get(entry);
+    if (!source?.features?.permission) return { profiles: [] };
+    return sessionControl(source, 'permissions');
+  }
+
+  async changeLocalSessionPermission(entry, { permission }) {
+    const source = this.agentHistories.get(entry);
+    if (!source?.features?.permission || (await this.verify(entry.pane)).inMode) {
+      throw new Failure(409, 'This Agent cannot change its permission mode now.');
+    }
+    const status = await sessionControl(source, 'permission', { permission });
+    if (status.permission?.id !== permission) throw new Failure(409, 'The Agent did not apply the selected permission mode.');
+    return { permission };
+  }
+
+  async interruptLocalSession(entry) {
+    const source = this.agentHistories.get(entry);
+    if (!source?.features?.interrupt || entry.state !== 'working' || (await this.verify(entry.pane)).inMode) {
+      throw new Failure(409, 'The Agent is not running a turn that can be stopped.');
+    }
+    await sessionControl(source, 'interrupt');
+    return {};
   }
 
   async changeLocalSessionSettings(entry, { model, effort }) {

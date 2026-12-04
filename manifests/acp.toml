@@ -1,0 +1,39 @@
+version = 1
+
+[[rules]]
+id = "acp-working"
+priority = 500
+region = "pane_title"
+visible = "working"
+matcher = { regex = { value = '^Workbench (?:antigravity|dsh) Working$' } }
+
+[[rules]]
+id = "acp-idle"
+priority = 500
+region = "pane_title"
+visible = "idle"
+matcher = { regex = { value = '^Workbench (?:antigravity|dsh) Idle$' } }
+
+[[rules]]
+id = "acp-approval"
+priority = 500
+region = "pane_title"
+visible = "blocker"
+reason_category = "approval"
+matcher = { regex = { value = '^Workbench (?:antigravity|dsh) Blocked approval$' } }
+
+[[rules]]
+id = "acp-authentication"
+priority = 500
+region = "pane_title"
+visible = "blocker"
+reason_category = "authentication"
+matcher = { regex = { value = '^Workbench (?:antigravity|dsh) Blocked authentication$' } }
+
+[[rules]]
+id = "acp-account-ineligible"
+priority = 500
+region = "pane_title"
+visible = "blocker"
+reason_category = "account_ineligible"
+matcher = { regex = { value = '^Workbench (?:antigravity|dsh) Blocked account_ineligible$' } }

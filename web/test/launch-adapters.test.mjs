@@ -13,7 +13,6 @@ const providers = [
   { id: 'opencode', name: 'OpenCode', efforts: [], managed: true },
   { id: 'opencode-trae', name: 'OpenCode (Trae)', efforts: [], managed: true },
   { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], managed: true },
-  { id: 'gemini', name: 'Gemini CLI', efforts: [], managed: true },
   { id: 'pi', name: 'Pi', efforts: ['off', 'low', 'high'], managed: true },
   { id: 'pi-trae', name: 'Pi (Trae)', efforts: [], managed: true },
   { id: 'traex', name: 'Trae', efforts: ['low', 'high'], managed: true },
@@ -53,10 +52,6 @@ test('launch adapters publish model-specific options without leaking backend met
     executable('opencode', 'test "$*" = models || exit 1\n'
       + "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
     executable('agy', "printf '%s\\n' 'Model ID   Name' 'gemini4-low\tGemini 4 (Low)' 'Not eligible'\n"),
-    executable('gemini', "IFS= read -r request\n"
-      + "printf '%s\\n' '{\"id\":1,\"result\":{\"protocolVersion\":1}}'\n"
-      + "IFS= read -r request\n"
-      + "printf '%s\\n' '{\"id\":2,\"result\":{\"models\":{\"availableModels\":[{\"modelId\":\"gemini-cli-model\",\"name\":\"Gemini model\"}]}}}'\n"),
     executable('pi', "printf '%s\\n' 'provider model context max-out thinking images' 'provider-a model-a 200K 32K yes no'\n"),
   ]);
   let codexReads = 0;
@@ -77,7 +72,6 @@ test('launch adapters publish model-specific options without leaking backend met
   assert.deepEqual(model('claude', 'sonnet').efforts, ['low', 'high']);
   assert.deepEqual(model('opencode', 'opencode/model').efforts, []);
   assert.deepEqual(model('antigravity', 'gemini4-low').efforts, []);
-  assert.deepEqual(model('gemini', 'gemini-cli-model').efforts, []);
   assert.deepEqual(model('pi', 'provider-a/model-a').efforts, []);
   assert.deepEqual(model('claude-trae', 'DeepSeek-V4.1-Flash').efforts, []);
   for (const id of ['opencode-trae', 'pi-trae']) {

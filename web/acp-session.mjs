@@ -3,12 +3,18 @@ import { StringDecoder } from 'node:string_decoder';
 
 const maxFrame = 4 * 1024 * 1024;
 const maxPrompt = 128 * 1024;
+const imageLimit = 1024 * 1024;
+const runtimes = {
+  dsh: { name: 'deepseek-harness-acp', effort: 'reasoning_effort' },
+  antigravity: { name: 'Antigravity ACP Server', effort: 'thought_level', mode: 'mode' },
+};
 
-class DshAcpTransport {
-  constructor(input, output, notify) {
+class AcpTransport {
+  constructor(input, output, notify, authorize) {
     this.input = input;
     this.output = output;
     this.notify = notify;
+    this.authorize = authorize;
     this.decoder = new StringDecoder('utf8');
     this.buffer = '';
     this.pending = new Map();
@@ -87,7 +93,12 @@ class DshAcpTransport {
     if (typeof frame.method === 'string') {
       if (Object.hasOwn(frame, 'id')) {
         if (frame.method === 'session/request_permission') {
-          this.write({ id: frame.id, result: { outcome: { outcome: 'cancelled' } } });
+          const cancelled = { outcome: 'cancelled' };
+          const respond = (optionId) => this.write({ id: frame.id, result: {
+            outcome: optionId ? { outcome: 'selected', optionId } : cancelled,
+          } });
+          if (this.authorize) Promise.resolve().then(() => this.authorize(frame.params)).then(respond, () => respond());
+          else respond();
         } else {
           this.write({ id: frame.id, error: { code: -32601, message: 'Method not supported by Workbench' } });
         }
@@ -127,9 +138,10 @@ function selector(config, id) {
   return { current: option.currentValue, options };
 }
 
-function settingsFor(options) {
+function settingsFor(options, runtime) {
   const config = Array.isArray(options) ? options : [];
-  return { model: selector(config, 'model'), effort: selector(config, 'reasoning_effort') };
+  return { model: selector(config, 'model'), effort: selector(config, runtime.effort),
+    ...(runtime.mode && { permission: selector(config, runtime.mode) }) };
 }
 
 function validId(id) {
@@ -140,8 +152,12 @@ function validId(id) {
 // standalone dsh --profile acp process dedicated to this connector, pass
 // session: 'new' or session: { id } and an absolute cwd. Only the caller
 // manages that process, its environment, and any storage ownership checks.
-export async function connectDshAcp({ input, output, cwd, session,
+export const connectDshAcp = (options) => connectAgentAcp({ ...options, provider: 'dsh' });
+
+export async function connectAgentAcp({ provider, input, output, cwd, session, onPermission,
   requestTimeoutMs = 15_000, promptTimeoutMs = 300_000 }) {
+  const runtime = Object.hasOwn(runtimes, provider) && runtimes[provider];
+  if (!runtime) throw new TypeError('Unknown Workbench ACP provider.');
   const create = session === 'new';
   const requestedId = create ? undefined : session?.id;
   if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.includes('\0') || (!create && !validId(requestedId))) {
@@ -156,14 +172,15 @@ export async function connectDshAcp({ input, output, cwd, session,
 
   let id;
   let settings;
+  let supportsImages = false;
   let active;
   let closing;
   let settingQueue = Promise.resolve();
-  const peer = new DshAcpTransport(input, output, (params) => {
+  const peer = new AcpTransport(input, output, (params) => {
     if (!id || params?.sessionId !== id) return;
     const update = params.update;
     if (update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
-      settings = settingsFor(update.configOptions);
+      settings = settingsFor(update.configOptions, runtime);
     }
     if (!active || update?.sessionUpdate !== 'agent_message_chunk' || update.content?.type !== 'text'
         || typeof update.content.text !== 'string') return;
@@ -178,15 +195,23 @@ export async function connectDshAcp({ input, output, cwd, session,
         Promise.resolve(active.onText(text)).catch(() => {});
       } catch { /* UI observers cannot break protocol delivery. */ }
     }
-  });
+  }, onPermission && (async (params) => {
+    if (!active || params?.sessionId !== id || !Array.isArray(params.options)) return;
+    const options = params.options.slice(0, 8).filter((option) =>
+      validId(option?.optionId) && typeof option?.name === 'string' && option.name.length > 0);
+    if (!options.length) return;
+    const selected = await onPermission(options, params.toolCall);
+    if (options.some(({ optionId }) => optionId === selected)) return selected;
+  }));
   const request = (method, params, timeout = requestTimeoutMs) => peer.request(method, params, timeout);
   try {
     const info = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
     const capabilities = info?.agentCapabilities?.sessionCapabilities;
-    if (info?.agentInfo?.name !== 'deepseek-harness-acp' || info.protocolVersion !== 1
+    if (info?.agentInfo?.name !== runtime.name || info.protocolVersion !== 1
         || !capabilities?.close || (!create && !capabilities.resume)) {
-      throw new Error('Expected a compatible DeepSeek Harness ACP runtime.');
+      throw new Error('Expected a compatible ACP runtime for this Agent.');
     }
+    supportsImages = info.agentCapabilities?.promptCapabilities?.image === true;
     const target = { cwd, mcpServers: [] };
     const opened = await (create ? request('session/new', target)
       : request('session/resume', { ...target, sessionId: requestedId }));
@@ -196,7 +221,7 @@ export async function connectDshAcp({ input, output, cwd, session,
     }
     id = create ? opened?.sessionId : requestedId;
     if (!validId(id)) throw new Error('DeepSeek Harness ACP did not return a valid session ID.');
-    settings = settingsFor(opened?.configOptions);
+    settings = settingsFor(opened?.configOptions, runtime);
   } catch (error) {
     peer.stop(error);
     throw error;
@@ -214,7 +239,7 @@ export async function connectDshAcp({ input, output, cwd, session,
       }
       const response = await request('session/set_config_option', { sessionId: id, configId, value });
       if (!Array.isArray(response?.configOptions)) throw new Error('DeepSeek Harness ACP did not return configuration options.');
-      settings = settingsFor(response.configOptions);
+      settings = settingsFor(response.configOptions, runtime);
       return structuredClone(settings);
     });
     settingQueue = operation.catch(() => {});
@@ -226,26 +251,43 @@ export async function connectDshAcp({ input, output, cwd, session,
     get features() {
       const open = !closing && !peer.error;
       return { model: open && Boolean(settings.model?.options.length), effort: open && Boolean(settings.effort?.options.length),
-        images: false, permissions: false, mode: false };
+        images: open && supportsImages, permissions: open && Boolean(settings.permission?.options.length),
+        mode: open && Boolean(settings.permission?.options.length) };
     },
     settings: () => structuredClone(settings),
     setModel: (value) => setChoice('model', 'model', value),
-    setEffort: (value) => setChoice('effort', 'reasoning_effort', value),
-    async prompt(text, { onText } = {}) {
+    setEffort: (value) => setChoice('effort', runtime.effort, value),
+    setPermission: (value) => setChoice('permission', runtime.mode, value),
+    async prompt(text, { onText, images = [] } = {}) {
       checkOpen();
-      if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > maxPrompt) {
+      if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > maxPrompt) {
         throw new TypeError('DeepSeek Harness ACP requires a non-empty text prompt within the size limit.');
+      }
+      if (!Array.isArray(images) || images.length > 3 || (images.length && !supportsImages)) throw new TypeError('Unsupported ACP attachments.');
+      const parts = text ? [{ type: 'text', text }] : [];
+      for (const { mime, content } of images) {
+        if (!/^image\/(?:png|jpeg|gif|webp)$/.test(mime) || typeof content !== 'string'
+            || content.length > Math.ceil(imageLimit / 3) * 4
+            || !content || Buffer.from(content, 'base64').toString('base64') !== content) {
+          throw new TypeError('Invalid ACP image attachment.');
+        }
+        parts.push({ type: 'image', mimeType: mime, data: content });
       }
       if (onText !== undefined && typeof onText !== 'function') throw new TypeError('onText must be a function.');
       if (active) throw new Error('DeepSeek Harness ACP is already processing a prompt.');
       active = { text: '', onText };
       try {
-        const result = await request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text }] }, promptTimeoutMs);
+        const result = await request('session/prompt', { sessionId: id, prompt: parts }, promptTimeoutMs);
         if (typeof result?.stopReason !== 'string') throw new Error('DeepSeek Harness ACP did not return a stop reason.');
         return { text: active.text, stopReason: result.stopReason };
       } finally {
         active = undefined;
       }
+    },
+    cancel() {
+      checkOpen();
+      if (active) peer.write({ method: 'session/cancel', params: { sessionId: id } });
+      return Boolean(active);
     },
     close() {
       closing ||= request('session/close', { sessionId: id }).finally(() => peer.stop());

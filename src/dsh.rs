@@ -70,6 +70,20 @@ pub(crate) fn is_workbench_process(args: &[OsString]) -> bool {
             .is_some_and(|launcher| official_entry(Path::new(launcher)).is_some())
 }
 
+pub(crate) fn is_antigravity_workbench_process(args: &[OsString]) -> bool {
+    let Some(script) = args.get(1).map(Path::new) else {
+        return false;
+    };
+    if !script.is_absolute() || !script.ends_with("agy-acp/terminal.mjs") {
+        return false;
+    }
+    let Ok(paths) = crate::paths::Paths::discover_read_only() else {
+        return false;
+    };
+    script == paths.state_dir.join("agy-acp/terminal.mjs")
+        && args.get(2).is_some_and(|launcher| launcher == "agy")
+}
+
 pub(crate) const WEB_ARGS: &[&str] = &[
     "--profile",
     "web",

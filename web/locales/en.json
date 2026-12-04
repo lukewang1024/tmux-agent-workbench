@@ -563,6 +563,8 @@
     "agentBlocked": "The Agent needs your input in its terminal.",
     "agentGoalResume": "Codex is waiting for you to choose whether to resume a paused goal in the terminal.",
     "agentTerminalMode": "Exit the tmux terminal mode to send. Use Esc in the terminal to leave scrollback.",
+    "agentAuthentication": "This session needs sign-in or API credentials. Check the terminal for details.",
+    "agentAccountIneligible": "The provider rejected this account. Check the eligibility message in the terminal.",
     "agentHookReview": "Codex needs you to review a new or changed hook in the terminal.",
     "blockedHookReview": "Blocked · Hook review",
     "respondInTerminal": "Respond in terminal",

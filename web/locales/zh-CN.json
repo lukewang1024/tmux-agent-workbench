@@ -551,6 +551,8 @@
     "agentBlocked": "Agent 正在等待你在终端里处理提示。",
     "agentGoalResume": "Codex 正在等待你到终端选择是否恢复已暂停的目标。",
     "agentTerminalMode": "退出 tmux 的终端模式后即可发送。如果正在查看终端历史，请在终端点 Esc 退出。",
+    "agentAuthentication": "此会话需要登录或配置 API 凭据。请在终端查看具体要求。",
+    "agentAccountIneligible": "当前账号未通过服务商的资格检查。请在终端查看详情。",
     "agentHookReview": "Codex 正在等待你到终端确认新增或变更的 Hook。",
     "blockedHookReview": "等待中 · Hook 待确认",
     "respondInTerminal": "去终端处理",

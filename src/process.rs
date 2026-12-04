@@ -75,9 +75,7 @@ fn interactive_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
                     matches!(arg.as_ref(), "-p" | "--print") || arg.starts_with("--print=")
                 }
                 AgentKind::Opencode => matches!(arg.as_ref(), "run" | "serve" | "web"),
-                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini | AgentKind::Dsh => {
-                    false
-                }
+                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Dsh => false,
             }
         })
 }
@@ -306,7 +304,6 @@ fn agent_aliases() -> HashMap<String, AgentKind> {
         ("opencode".into(), AgentKind::Opencode),
         ("pi".into(), AgentKind::Pi),
         ("agy".into(), AgentKind::Antigravity),
-        ("gemini".into(), AgentKind::Gemini),
     ])
 }
 
@@ -537,6 +534,9 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
         {
             return Some(AgentKind::Dsh);
         }
+        if runtime == "node" && crate::dsh::is_antigravity_workbench_process(args) {
+            return Some(AgentKind::Antigravity);
+        }
         if !matches!(runtime, "node" | "bun" | "deno") {
             return None;
         }
@@ -547,13 +547,6 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
                 .is_some_and(|script| is_pi_script(Path::new(script)))
         {
             return aliases.get("pi").copied();
-        }
-        if args.get(1).is_some_and(|script| {
-            let script = Path::new(script);
-            script.ends_with("gemini-cli/bundle/gemini.js")
-                || script.ends_with("gemini-cli/dist/index.js")
-        }) {
-            return aliases.get("gemini").copied();
         }
         args.iter().find_map(|arg| {
             let kind = identify_token(

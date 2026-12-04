@@ -8,7 +8,8 @@ const option = (value, label = value) => ({ value, label });
 const effortOptions = (provider, model) => provider.models.find(({ id }) => id === model)?.efforts || [];
 
 function compatibleProviders(options, target) {
-  return (options.providers || []).filter((provider) => !managedTarget(target) || (provider.managed ?? provider.id === 'codex'))
+  return (options.providers || []).filter((provider) => provider.id !== 'gemini'
+    && (!managedTarget(target) || (provider.managed ?? provider.id === 'codex')))
     .map((provider) => ({ ...provider,
       models: provider.models || (provider.id === 'codex' ? options.models : null) || [],
       controls: provider.controls || (provider.id === 'codex' ? codexControls : []),

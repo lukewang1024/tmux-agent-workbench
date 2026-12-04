@@ -54,7 +54,6 @@ pub enum Tool {
     Opencode,
     OpencodeTrae,
     Antigravity,
-    Gemini,
     Pi,
     PiTrae,
     Dsh,
@@ -69,7 +68,6 @@ impl Tool {
             Self::Opencode => "opencode",
             Self::OpencodeTrae => "opencode-trae",
             Self::Antigravity => "antigravity",
-            Self::Gemini => "gemini",
             Self::Pi => "pi",
             Self::PiTrae => "pi-trae",
             Self::Dsh => "dsh",
@@ -93,14 +91,13 @@ impl Tool {
     }
 
     fn supports_direction(self) -> bool {
-        self != Self::Dsh || executable("node")
+        !matches!(self, Self::Dsh | Self::Antigravity) || executable("node")
     }
 
     fn team(self) -> bool {
         !matches!(
             self,
             Self::Antigravity
-                | Self::Gemini
                 | Self::Pi
                 | Self::ClaudeTrae
                 | Self::OpencodeTrae
@@ -117,12 +114,9 @@ impl Tool {
             Self::Claude => &["low", "medium", "high", "xhigh", "max"],
             Self::Antigravity => &["low", "medium", "high"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            Self::ClaudeTrae
-            | Self::Opencode
-            | Self::OpencodeTrae
-            | Self::Gemini
-            | Self::PiTrae
-            | Self::Dsh => &[],
+            Self::ClaudeTrae | Self::Opencode | Self::OpencodeTrae | Self::PiTrae | Self::Dsh => {
+                &[]
+            }
         }
     }
 
@@ -135,7 +129,6 @@ impl Tool {
             Self::Opencode => "OpenCode",
             Self::OpencodeTrae => "OpenCode (Trae)",
             Self::Antigravity => "Antigravity",
-            Self::Gemini => "Gemini CLI",
             Self::Pi => "Pi",
             Self::PiTrae => "Pi (Trae)",
             Self::Dsh => "DeepSeek Harness",
@@ -366,16 +359,6 @@ fn agy_has_custom_statusline() -> bool {
     }
 }
 
-fn gemini_has_system_defaults() -> bool {
-    std::env::var_os("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").is_some()
-        || std::path::Path::new(if cfg!(target_os = "macos") {
-            "/Library/Application Support/GeminiCli/system-defaults.json"
-        } else {
-            "/etc/gemini-cli/system-defaults.json"
-        })
-        .exists()
-}
-
 fn install_terminal_helper(
     directory: &std::path::Path,
     filename: &str,
@@ -447,6 +430,14 @@ impl LaunchSettings {
                 .join(format!("{}.json", target.state_file())),
         ) {
             Ok(bytes) => {
+                // Drop the saved Quick Launch choice for the retired provider.
+                if serde_json::from_slice::<serde_json::Value>(&bytes)?
+                    .get("tool")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("gemini")
+                {
+                    return Ok(None);
+                }
                 let settings: Self = serde_json::from_slice(&bytes)?;
                 if target == LaunchTarget::Agent {
                     launch_argv(&settings.options(&MenuOptions::default()))?;
@@ -488,7 +479,11 @@ impl LaunchSettings {
 
     pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
         if !self.tool.supports_direction() {
-            return Err("DeepSeek Harness requires Node.js for managed sessions".into());
+            return Err(format!(
+                "{} requires Node.js for managed sessions",
+                self.tool.label()
+            )
+            .into());
         }
         if self.preset != Preset::Single
             || self.panes
@@ -544,9 +539,7 @@ impl LaunchSettings {
                     args.extend(["--resume".into(), thread.into()])
                 }
                 Tool::Opencode | Tool::OpencodeTrae => args.push(format!("--prompt={prompt}")),
-                Tool::Antigravity | Tool::Gemini => {
-                    args.push(format!("--prompt-interactive={prompt}"))
-                }
+                Tool::Antigravity => args.push(format!("--prompt-interactive={prompt}")),
                 _ => args.extend(["--".into(), prompt.into()]),
             }
         }
@@ -566,11 +559,6 @@ impl LaunchSettings {
             ),
             Tool::Antigravity if executable("node") && !agy_has_custom_statusline() => (
                 "agy-live",
-                "status.mjs",
-                include_bytes!("../web/terminal-session-recorder.mjs"),
-            ),
-            Tool::Gemini if executable("node") && !gemini_has_system_defaults() => (
-                "gemini-live",
                 "status.mjs",
                 include_bytes!("../web/terminal-session-recorder.mjs"),
             ),
@@ -595,33 +583,6 @@ impl LaunchSettings {
                 });
                 argv.splice(1..1, ["--settings".into(), settings.to_string()]);
             }
-            Tool::Gemini => {
-                let observer = serde_json::json!([{ "hooks": [{
-                    "name": "workbench-session",
-                    "type": "command",
-                    "command": format!("exec node {} gemini", shell_quote(name)),
-                    "timeout": 3000
-                }] }]);
-                let settings = serde_json::json!({
-                    "hooks": { "SessionStart": observer, "BeforeAgent": observer }
-                });
-                let defaults = directory.join("defaults.json");
-                if crate::state_file::read::<serde_json::Value>(&defaults).ok()
-                    != Some(settings.clone())
-                {
-                    crate::state_file::update(&defaults, |value| {
-                        *value = settings;
-                        Ok(())
-                    })?;
-                }
-                argv.splice(
-                    0..0,
-                    [
-                        "env".into(),
-                        format!("GEMINI_CLI_SYSTEM_DEFAULTS_PATH={}", defaults.display()),
-                    ],
-                );
-            }
             _ => unreachable!(),
         }
         Ok(())
@@ -632,35 +593,60 @@ impl LaunchSettings {
         paths: &Paths,
         argv: &mut Vec<String>,
     ) -> Result<()> {
-        if self.tool != Tool::Dsh {
+        if !matches!(self.tool, Tool::Dsh | Tool::Antigravity) {
             return Self::bind_terminal_session(self.tool, paths, argv);
         }
-        let launcher =
-            crate::dsh::launcher().ok_or("The @deepseek-ai/dsh npm launcher is unavailable")?;
-        let directory = paths.state_dir.join("dsh-live");
+        let (directory, launcher, prompt) = if self.tool == Tool::Dsh {
+            let launcher =
+                crate::dsh::launcher().ok_or("The @deepseek-ai/dsh npm launcher is unavailable")?;
+            let launcher = launcher
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "DeepSeek Harness CLI path is not valid UTF-8")?;
+            (
+                "dsh-live",
+                launcher,
+                argv.last().map(String::as_str).unwrap_or(""),
+            )
+        } else {
+            let prompt = argv
+                .last()
+                .and_then(|arg| arg.strip_prefix("--prompt-interactive="))
+                .unwrap_or("");
+            ("agy-acp", "agy".into(), prompt)
+        };
+        let directory = paths.state_dir.join(directory);
         install_terminal_helper(
             &directory,
-            "dsh-acp.mjs",
-            include_bytes!("../web/dsh-acp.mjs"),
+            "acp-session.mjs",
+            include_bytes!("../web/acp-session.mjs"),
         )?;
         let helper = install_terminal_helper(
             &directory,
             "terminal.mjs",
-            include_bytes!("../web/dsh-workbench-terminal.mjs"),
+            include_bytes!("../web/acp-workbench-terminal.mjs"),
         )?;
         let helper = helper
             .to_str()
-            .ok_or("DeepSeek Harness helper path is not valid UTF-8")?;
-        let launcher = launcher
-            .to_str()
-            .ok_or("DeepSeek Harness CLI path is not valid UTF-8")?;
-        argv.splice(..1, ["node".into(), helper.into(), launcher.into()]);
+            .ok_or("Workbench ACP helper path is not valid UTF-8")?;
+        let options = serde_json::json!({ "core": std::env::current_exe()?, "model": self.model, "effort": self.effort });
+        *argv = vec![
+            "node".into(),
+            helper.into(),
+            launcher,
+            prompt.into(),
+            options.to_string(),
+        ];
         Ok(())
     }
 
     pub(crate) fn direction_available(&self) -> Result<()> {
         if !self.tool.supports_direction() {
-            return Err("DeepSeek Harness requires Node.js for managed sessions".into());
+            return Err(format!(
+                "{} requires Node.js for managed sessions",
+                self.tool.label()
+            )
+            .into());
         }
         if self.tool.available() {
             Ok(())
@@ -2706,7 +2692,7 @@ fn catalog(kind: AgentKind) -> &'static [(&'static str, char, bool, bool)] {
             ("/details", 'd', false, true),
             ("/thinking", 't', false, true),
         ],
-        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Gemini | AgentKind::Dsh => &[],
+        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Dsh => &[],
     }
 }
 
@@ -3294,7 +3280,6 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
             Tool::Claude | Tool::Traex => vec!["--permission-mode".into(), "auto".into()],
             Tool::Opencode => vec!["--auto".into()],
             Tool::Antigravity
-            | Tool::Gemini
             | Tool::Pi
             | Tool::ClaudeTrae
             | Tool::OpencodeTrae
@@ -3321,7 +3306,7 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         }))
 }
 
-const TOOL_CHOICES: [(Tool, char); 11] = [
+const TOOL_CHOICES: [(Tool, char); 10] = [
     (Tool::Codex, 'x'),
     (Tool::Claude, 'c'),
     (Tool::ClaudeTrae, 'b'),
@@ -3329,7 +3314,6 @@ const TOOL_CHOICES: [(Tool, char); 11] = [
     (Tool::Opencode, 'o'),
     (Tool::OpencodeTrae, 'u'),
     (Tool::Antigravity, 'g'),
-    (Tool::Gemini, 'j'),
     (Tool::Pi, 'i'),
     (Tool::PiTrae, 'k'),
     (Tool::Dsh, 'd'),
@@ -4425,7 +4409,6 @@ mod tests {
                         Tool::Claude | Tool::Traex => &["--permission-mode", "auto"],
                         Tool::Opencode => &["--auto"],
                         Tool::Antigravity
-                        | Tool::Gemini
                         | Tool::Pi
                         | Tool::ClaudeTrae
                         | Tool::OpencodeTrae

@@ -3202,6 +3202,8 @@ fn parse_agent_kind(value: &str) -> Result<AgentKind, String> {
         "claude" => Ok(AgentKind::Claude),
         "trae" | "traex" => Ok(AgentKind::Trae),
         "opencode" => Ok(AgentKind::Opencode),
+        "antigravity" | "agy" => Ok(AgentKind::Antigravity),
+        "dsh" => Ok(AgentKind::Dsh),
         _ => Err(format!("unknown agent kind: {value}")),
     }
 }
