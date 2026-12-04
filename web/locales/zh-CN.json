@@ -550,6 +550,7 @@
     "collapseSession": "折叠 {session}",
     "agentBlocked": "Agent 正在等待你在终端里处理提示。",
     "agentGoalResume": "Codex 正在等待你到终端选择是否恢复已暂停的目标。",
+    "agentTerminalMode": "退出 tmux 的终端模式后即可发送。如果正在查看终端历史，按 q 退出。",
     "agentHookReview": "Codex 正在等待你到终端确认新增或变更的 Hook。",
     "blockedHookReview": "等待中 · Hook 待确认",
     "respondInTerminal": "去终端处理",

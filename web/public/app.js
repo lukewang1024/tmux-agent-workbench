@@ -1899,9 +1899,10 @@ function paintComposer() {
   paintDraftQuote(key);
   const features = activeFeatures();
   const { inputBlock, inputReady } = activeChatStatus() || {};
+  const terminalInMode = active.pane.inMode;
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
   const ready = !inputBlock && (!checksComposerReadiness() || inputReady === true)
-    && writableStates.includes(active.state) && !active.pane.inMode;
+    && writableStates.includes(active.state) && !terminalInMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
@@ -1919,20 +1920,21 @@ function paintComposer() {
   const blocked = state === 'blocked';
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
   const alreadyExplained = inputBlock === 'goal_resume' && failed?.errorCode === 'codex_goal_resume_required';
-  byId('chat-blocked').hidden = !blocked || alreadyExplained;
-  if (blocked) {
+  byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained));
+  if (terminalInMode || blocked) {
     const message = byId('chat-blocked-message');
-    const text = t(inputBlock === 'goal_resume' ? 'agentGoalResume'
+    const text = t(terminalInMode ? 'agentTerminalMode'
+      : inputBlock === 'goal_resume' ? 'agentGoalResume'
       : active.blockedReason === 'hook_review' ? 'agentHookReview' : 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
-  if (ready || blocked) delete display.dataset.tooltip;
+  if (ready || terminalInMode || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
-  stop.hidden = !features.interrupt || (!working && !pendingStop) || active.pane.inMode;
+  stop.hidden = !features.interrupt || (!working && !pendingStop) || terminalInMode;
   stop.disabled = pendingStop || submitting || disconnected;
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
@@ -4627,6 +4629,7 @@ function hideAgentTerminal() {
   } else if (active) focus('detail-name');
   terminalInvoker = null;
   const settings = activeChatStatus();
+  if (active?.pane.inMode) refresh();
   if (settings?.inputBlock || (checksComposerReadiness() && settings?.inputReady !== true)) refreshChatStatus(true);
 }
 
@@ -4666,7 +4669,8 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
 }
 function openActiveTerminal(event) {
   openPaneTerminal(active?.node, active?.pane, {
-    takeInput: active?.state === 'blocked' || Boolean(activeChatStatus()?.inputBlock) || event.currentTarget.id === 'chat-draft-terminal',
+    takeInput: active?.pane.inMode || active?.state === 'blocked'
+      || Boolean(activeChatStatus()?.inputBlock) || event.currentTarget.id === 'chat-draft-terminal',
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }

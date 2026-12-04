@@ -2057,6 +2057,58 @@ test('the composer explains the paused-goal decision and preserves a draft when 
   } finally { await page.close(); }
 });
 
+test('a working Codex conversation explains tmux copy mode and recovers its draft', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1200, height: 800 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(7000);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', inMode: true };
+  const agent = { id: 'codex-copy-mode', kind: 'codex', title: 'Copy mode fixture',
+    state: 'working', chat: true, thread: '01944000-1111-7777-aaaa-555555555555', pane };
+  const writes = [];
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    assert.equal(new URL(socket.url()).searchParams.get('pane'), pane.key);
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: true }));
+  });
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !pane.inMode } });
+    if (path === '/api/prompt') {
+      writes.push(route.request().postDataJSON().text);
+      return route.fulfill({ json: { submittedAt: Date.now() } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-status').getByText('Working', { exact: true }).waitFor();
+    await page.locator('#chat-blocked-message').getByText(/Exit the tmux terminal mode/).waitFor();
+    const input = page.locator('#chat-input');
+    await input.fill('Send after leaving copy mode');
+    assert.equal(await page.locator('#send').isDisabled(), true);
+    assert.equal(await page.locator('#stop-agent').isVisible(), false);
+    await input.press('Enter');
+    assert.deepEqual(writes, []);
+
+    await page.locator('#chat-open-terminal').click();
+    await page.locator('#agent-terminal[open]').waitFor();
+    pane.inMode = false;
+    await page.locator('#agent-terminal-back').click();
+    await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
+    assert.equal(await input.inputValue(), 'Send after leaving copy mode');
+    await page.locator('#send').click();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+    assert.deepEqual(writes, ['Send after leaving copy mode']);
+  } finally { await page.close(); }
+});
+
 test('conversation settings follow provider capabilities and use the same controls', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
