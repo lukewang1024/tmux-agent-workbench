@@ -124,8 +124,8 @@ const agentProviders = {
   trae: { name: 'Trae', mark: 'trae.png' },
   pi: { name: 'Pi', mark: 'pi.svg', observationOnly: true },
   antigravity: { name: 'Antigravity', mark: 'antigravity.svg', observationOnly: true },
-  gemini: { name: 'Gemini CLI', observationOnly: true },
-  dsh: { name: 'DeepSeek Harness', observationOnly: true },
+  gemini: { name: 'Gemini CLI', mark: 'gemini.png', observationOnly: true },
+  dsh: { name: 'DeepSeek Harness', mark: 'dsh.svg', observationOnly: true },
 };
 
 function agentProvider(kind) {

@@ -2294,6 +2294,7 @@ test('Agent provider icons share one list and detail rendering path', {
     ['codex', 'Codex', 'chatgpt.svg'], ['claude', 'Claude Code', 'claude.svg'],
     ['opencode', 'OpenCode', 'opencode.svg'], ['traex', 'Trae', 'trae.png'],
     ['pi', 'Pi', 'pi.svg'], ['antigravity', 'Antigravity', 'antigravity.svg'],
+    ['gemini', 'Gemini CLI', 'gemini.png'], ['dsh', 'DeepSeek Harness', 'dsh.svg'],
   ];
   const agents = providers.map(([kind, title], index) => ({
     id: kind, title, kind, state: 'unknown', chat: false, canClose: false,
@@ -2313,15 +2314,15 @@ test('Agent provider icons share one list and detail rendering path', {
   try {
     await page.goto(origin + '/agents');
     await page.locator('#groups .provider-mark').first().waitFor();
-    await page.waitForFunction(() => {
+    await page.waitForFunction((count) => {
       const marks = [...document.querySelectorAll('#groups .provider-mark')];
-      return marks.length === 6 && marks.every((mark) => mark.complete && mark.naturalWidth > 0);
-    });
+      return marks.length === count && marks.every((mark) => mark.complete && mark.naturalWidth > 0);
+    }, providers.length);
     for (const [kind, name, file] of providers) {
       const row = page.locator('#groups .record-row').filter({ has: page.getByText(name, { exact: true }) });
       const open = row.locator('.record-open');
       assert.equal(new URL(await row.locator('img').getAttribute('src'), origin).pathname, '/providers/' + file);
-      if (kind !== 'pi' && kind !== 'antigravity') continue;
+      if (!['pi', 'antigravity', 'gemini', 'dsh'].includes(kind)) continue;
       assert.ok((await open.innerText()).includes('Status unavailable'));
       await open.click();
       const provider = page.locator('#detail-provider');
