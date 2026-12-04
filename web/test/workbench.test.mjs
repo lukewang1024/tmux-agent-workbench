@@ -2568,7 +2568,7 @@ test('gateway protects data and accepts an outbound node handshake only after en
     assert.equal(result.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await result.json(), resultReply);
     assert.deepEqual(requests, [
-      { method: 'file-preview', args: expectedArgs },
+      { method: 'file-preview', args: { ...expectedArgs, allowOutsideWorkspace: true } },
       { method: 'history-tool-result', args: resultRequest },
     ]);
     controller.abort();

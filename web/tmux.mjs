@@ -1682,15 +1682,16 @@ export class LocalNode {
     return cwd;
   }
 
-  async readConversationFile(entry, { path }) {
+  async readConversationFile(entry, { path, allowOutsideWorkspace }) {
     const cwd = await this.codexDirectory(entry);
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
       entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, isAbsolute(repository) ? repository : cwd, roots);
+    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
   async codexCapabilities(entry, { kind }) {

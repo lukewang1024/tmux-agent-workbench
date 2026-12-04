@@ -180,18 +180,25 @@ test('file previews read bounded content from the selected workspace and reject 
   await writeFile(join(cwd, 'large.txt'), Buffer.alloc(768 * 1024 + 1, 32));
   await writeFile(join(cwd, 'binary'), Buffer.from([0, 1]));
   for (const path of [text, '../read me.md']) {
-    const file = await readWorkspaceFile(path, cwd, workspace);
+    const file = await readWorkspaceFile(path, cwd, { repository: workspace });
     assert.equal(file.mime, 'text/markdown');
     assert.equal(Buffer.from(file.content, 'base64').toString(), '# 预览\n');
   }
-  assert.equal(Buffer.from((await readWorkspaceFile(sharedFile, cwd, workspace, [shared])).content, 'base64').toString(),
+  assert.equal(Buffer.from((await readWorkspaceFile(sharedFile, cwd, { repository: workspace, additionalRoots: [shared] })).content, 'base64').toString(),
     '# Attached workspace\n');
-  await assert.rejects(readWorkspaceFile(outside, cwd, workspace, [shared]), { status: 403, code: 'file_preview_outside' });
-  await assert.rejects(readWorkspaceFile(join(shared, 'escape'), cwd, workspace, [shared]), { status: 403 });
-  await assert.rejects(readWorkspaceFile('escape', cwd, workspace), { status: 403 });
-  await assert.rejects(readWorkspaceFile('large.txt', cwd, workspace), { status: 413 });
-  await assert.rejects(readWorkspaceFile('binary', cwd, workspace), { status: 415 });
-  await assert.rejects(readWorkspaceFile('missing.txt', cwd, workspace), { status: 404 });
+  await assert.rejects(readWorkspaceFile(outside, cwd, { repository: workspace, additionalRoots: [shared] }), { status: 403, code: 'file_preview_outside' });
+  await assert.rejects(readWorkspaceFile(join(shared, 'escape'), cwd, { repository: workspace, additionalRoots: [shared] }), { status: 403 });
+  await assert.rejects(readWorkspaceFile('escape', cwd, { repository: workspace }), { status: 403 });
+  const owner = { allowOutsideWorkspace: true };
+  for (const path of [outside, '../../outside.txt', 'escape']) {
+    const preview = await readWorkspaceFile(path, cwd, owner);
+    assert.equal(preview.path, outside);
+    assert.equal(Buffer.from(preview.content, 'base64').toString(), 'external contents');
+  }
+  await assert.rejects(readWorkspaceFile(shared, cwd, owner), { status: 415 });
+  await assert.rejects(readWorkspaceFile('large.txt', cwd, owner), { status: 413 });
+  await assert.rejects(readWorkspaceFile('binary', cwd, owner), { status: 415 });
+  await assert.rejects(readWorkspaceFile('missing.txt', cwd, owner), { status: 404 });
 });
 
 test('MDN documentation links map to the corresponding public Markdown source', () => {

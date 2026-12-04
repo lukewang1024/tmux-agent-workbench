@@ -29,18 +29,21 @@ function fileType(filename, bytes) {
   return /\.(?:md|markdown)$/i.test(filename) ? 'text/markdown' : 'text/plain';
 }
 
-export async function readWorkspaceFile(path, cwd, repository = cwd, additionalRoots = []) {
+export async function readWorkspaceFile(path, cwd, { repository = cwd, additionalRoots = [], allowOutsideWorkspace = false } = {}) {
   if (typeof path !== 'string' || !path || path.length > 8192 || /[\x00-\x1f\x7f]/.test(path)) {
     throw new Failure(400, 'Invalid file path.');
   }
   const outside = () => new Failure(403, 'This file is outside the Agent workspace.', 'file_preview_outside');
   const missing = () => new Failure(404, 'The linked file is unavailable on the Agent machine.');
   try {
-    const directory = await realpath(cwd);
-    const checkout = await realpath(repository).catch(() => directory);
-    const root = inside(checkout, directory) ? checkout : directory;
-    const permitted = [root, ...await Promise.all(additionalRoots.map((path) => realpath(path).catch(() => null)))];
-    const allowed = (path) => permitted.some((root) => root && inside(root, path));
+    let permitted;
+    if (!allowOutsideWorkspace) {
+      const directory = await realpath(cwd);
+      const checkout = await realpath(repository).catch(() => directory);
+      const root = inside(checkout, directory) ? checkout : directory;
+      permitted = [root, ...await Promise.all(additionalRoots.map((path) => realpath(path).catch(() => null)))];
+    }
+    const allowed = (path) => !permitted || permitted.some((root) => root && inside(root, path));
     const requested = resolve(cwd, path);
     const canonical = await realpath(requested);
     if (!allowed(canonical)) throw outside();

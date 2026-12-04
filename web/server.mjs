@@ -611,9 +611,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/file-preview' && method === 'POST') {
       const input = await body(req);
-      return json(res, await requestNode(req, session, input.node, 'file-preview', {
+      const allowOutsideWorkspace = access(session).role === 'owner';
+      const preview = await requestNode(req, session, input.node, 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
-      }));
+        ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
+      });
+      if (allowOutsideWorkspace) requireOwner(session);
+      return json(res, preview);
     }
     if (path === '/api/push' || path === '/api/logout') {
       const grant = access(session);
