@@ -99,6 +99,10 @@ fi
 # Maintenance must initialize it and release its lock if the client vanished.
 responsive_runtime=$test_root/long-runtime-parent-that-the-core-may-not-create/runtime
 [ ! -e "$responsive_runtime" ]
+# A server-side session-window-changed hook has no client to maintain.
+XDG_RUNTIME_DIR="$responsive_runtime" PATH="$responsive_mock_bin:$PATH" \
+  "$repo/bin/workbench-responsive-maintain" "$repo/tests/fixtures/fake-responsive-core" ""
+[ ! -e "$responsive_runtime" ]
 XDG_RUNTIME_DIR="$responsive_runtime" PATH="$responsive_mock_bin:$PATH" \
   "$repo/bin/workbench-responsive-maintain" "$repo/tests/fixtures/fake-responsive-core" /dev/pts/missing
 [ -d "$responsive_runtime" ]

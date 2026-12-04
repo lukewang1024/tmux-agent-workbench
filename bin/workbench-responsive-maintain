@@ -4,7 +4,11 @@ set -eu
 [ "$#" -eq 2 ] || exit 2
 core=$1
 client=$2
-case $client in ''|*[!A-Za-z0-9_./-]*) exit 2 ;; esac
+# Session hooks also run for window changes without an attached client.
+case $client in
+  '') exit 0 ;;
+  *[!A-Za-z0-9_./-]*) exit 2 ;;
+esac
 [ -x "$core" ] || exit 1
 
 runtime=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
