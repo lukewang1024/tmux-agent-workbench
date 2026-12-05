@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
-import { RemoteNode, nodeProtocol } from './connector.mjs';
+import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
 import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
 import { readPublicDocument } from './public-document.mjs';
@@ -292,7 +292,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
-  const peers = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
+  const peers = new WebSocketServer({ noServer: true, maxPayload: nodeReplyLimit, perMessageDeflate: false });
   const browser = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024, perMessageDeflate: false });
   let fabricCache = { until: 0, task: null };
 
@@ -827,7 +827,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const attached = chatOperation === 'prompt' && decodePromptImages(input.images).length > 0;
       if (path === '/api/chat-commands') input.kind = 'commands';
       if (typeof input.pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(input.pane)) throw new Failure(400, 'Invalid Pane.');
-      grantNode(session, input.node, chatOperation !== 'chat-capabilities');
+      // Discovering the live slash menu can input keys to the target pane.
+      // This POST has the same access and lease as other terminal mutations.
+      grantNode(session, input.node, true);
       const lease = input.node + ':' + input.pane;
       if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
         ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
@@ -835,7 +837,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       leases.set(lease, prompt);
       try {
         return json(res, await requestNode(req, session, input.node,
-          attached ? 'prompt-with-images' : chatOperation, input, chatOperation !== 'chat-capabilities'));
+          attached ? 'prompt-with-images' : chatOperation, input, true));
       } finally {
         if (leases.get(lease) === prompt) leases.delete(lease);
       }

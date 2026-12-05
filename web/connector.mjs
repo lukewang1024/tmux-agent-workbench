@@ -6,6 +6,7 @@ import { requirePeerTaskCall, startTaskBridge, taskBridgeRequest } from './share
 import { Failure, parseOrigin } from './state.mjs';
 
 export const nodeProtocol = '1';
+export const nodeReplyLimit = 2 * 1024 * 1024;
 const headers = (id, credential) => ({
   'x-workbench-node': id,
   'x-workbench-protocol': nodeProtocol,
@@ -25,11 +26,40 @@ export async function enrollNode(gateway, invite) {
   return { ...await response.json(), gateway: origin };
 }
 
-function send(socket, value) {
+function send(socket, value, maxBytes = Infinity) {
   if (socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 2 * 1024 * 1024) {
     throw new Failure(503, 'Connection is unavailable.');
   }
-  socket.send(JSON.stringify(value));
+  const payload = JSON.stringify(value);
+  if (Buffer.byteLength(payload) > maxBytes) {
+    throw new Failure(413, 'The node response exceeds the supported size.');
+  }
+  socket.send(payload);
+}
+
+function fitHistoryReply(id, result) {
+  const { messages } = result ?? {};
+  if (!Array.isArray(messages) || messages.length === 0) return result;
+  // Reserve space for the envelope and the exclusive numeric cursor. Retain
+  // the newest complete records so a subsequent page resumes at the cut.
+  let bytes = Buffer.byteLength(JSON.stringify({ id, result: { ...result, messages: [], before: Number.MAX_SAFE_INTEGER } }));
+  let first = messages.length;
+  while (first > 0) {
+    const size = Buffer.byteLength(JSON.stringify(messages[first - 1])) + (first < messages.length ? 1 : 0);
+    if (bytes + size > nodeReplyLimit) break;
+    bytes += size;
+    first--;
+  }
+  if (first === 0 || first === messages.length) return result;
+  const before = messages[first].id;
+  if (!Number.isSafeInteger(before) || before <= 0) return result;
+  return {
+    ...result,
+    messages: messages.slice(first),
+    before,
+    ...(result.stopped && { stopped: result.stopped.filter((id) => id >= before) }),
+    ...(result.turnTimings && { turnTimings: result.turnTimings.filter(({ id }) => id >= before) }),
+  };
 }
 
 export class RemoteNode {
@@ -169,12 +199,13 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
           } else {
             result = await local.request(packet.method, packet.args);
           }
-          send(socket, { id: packet.id, result });
+          if (packet.method === 'history') result = fitHistoryReply(packet.id, result);
+          send(socket, { id: packet.id, result }, nodeReplyLimit);
         } catch (error) {
           try {
             send(socket, { id: packet.id, error: error instanceof Failure
-              ? { status: error.status, message: error.message, code: error.code }
-              : { status: 502, message: 'Workbench could not complete the node operation.' } });
+              ? { status: error.status, message: error.message.slice(0, 300), code: error.code }
+              : { status: 502, message: 'Workbench could not complete the node operation.' } }, nodeReplyLimit);
           } catch {}
         } finally {
           inFlight--;
