@@ -38,6 +38,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       else expanded.delete(item.id);
     });
     const summary = make('summary');
+    summary.dataset.confirmationControl = 'summary';
     const labels = make('div', 'confirmation-title');
     labels.append(make('b', '', item.title), make('small', '', requester.title));
     summary.append(labels);
@@ -47,6 +48,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     const body = make('div', 'confirmation-body');
     body.append(make('p', 'confirmation-message', item.message));
     const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester, item));
+    agent.dataset.confirmationControl = 'agent';
     agent.prepend(glyph('next'));
     const links = make('div', 'confirmation-links');
     links.append(agent);
@@ -62,12 +64,14 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       body.append(answer);
       if (waiting && update) {
         const retry = button(t('confirmationRetry'), 'secondary', () => submit(item.id, { retry: true }));
+        retry.dataset.confirmationControl = 'retry';
         retry.disabled = busy;
         body.append(retry);
       }
     } else if (!skipped && update) {
       const form = make('form', 'confirmation-form');
       const input = make('textarea', 'scrollable');
+      input.dataset.confirmationControl = 'answer';
       input.rows = 3;
       input.required = true;
       input.value = drafts.get(item.id) || '';
@@ -75,6 +79,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       const label = make('label', '', t('confirmationAnswer'));
       label.append(input);
       const send = make('button', 'primary', t('confirmationSend'));
+      send.dataset.confirmationControl = 'send';
       send.type = 'submit';
       send.disabled = busy;
       input.addEventListener('input', () => drafts.set(item.id, input.value));
@@ -86,6 +91,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       actions.append(send);
       if (canSkip?.()) {
         const skip = button(t('confirmationSkip'), 'plain confirmation-skip', () => submit(item.id, { skip: true }));
+        skip.dataset.confirmationControl = 'skip';
         skip.disabled = busy;
         actions.append(skip);
       }
@@ -202,9 +208,28 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     focusId = null;
   }
 
+  function replaceItems(items) {
+    if (!keepSettled || busy || JSON.stringify(items) === JSON.stringify(current)) return;
+    const active = document.activeElement;
+    const row = list.contains(active) && active.closest('[data-confirmation-id]');
+    const control = row && active.dataset.confirmationControl;
+    const selection = active instanceof HTMLTextAreaElement
+      ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    current = items;
+    paint();
+    if (!control) return;
+    const nextRow = [...list.children].find((entry) => entry.dataset.confirmationId === row.dataset.confirmationId);
+    const nextControl = nextRow?.querySelector('[data-confirmation-control="' + control + '"]');
+    (nextControl || nextRow?.querySelector('summary'))?.focus({ preventScroll: true });
+    if (selection && nextControl instanceof HTMLTextAreaElement) nextControl.setSelectionRange(...selection);
+  }
+
   paint();
   return {
     panel,
+    get updating() { return busy; },
+    get version() { return revision; },
+    replaceItems,
     focus(id) { focusId = id; reveal(); },
     refresh() { if (read && panel.isConnected && !busy && !reading) load(); },
   };

@@ -99,11 +99,17 @@ function taskTime(timestamp, formatTime) {
 
 export function kanbanTaskDetails(id, {
   t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
+  isCurrent = () => true,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
+  let displayed;
   let confirmations;
+  let confirmationSection;
   let confirmationId;
+  let inFlight;
+  let lastRead = 0;
+  let latestSummary;
 
   function activity(entry, label, showStatus = false, skipNote = false) {
     const item = make('div', 'kanban-event');
@@ -119,6 +125,8 @@ export function kanbanTaskDetails(id, {
   }
 
   function render(task) {
+    const activeLink = document.activeElement?.closest('a[href]');
+    const hrefToRestore = panel.contains(activeLink) ? activeLink.getAttribute('href') : null;
     const state = make('span', 'kanban-task-state', taskStateLabel(t, task.state));
     state.dataset.state = task.state;
     const header = make('div', 'kanban-task-meta');
@@ -162,15 +170,17 @@ export function kanbanTaskDetails(id, {
       brief.append(make('h3', '', t('kanbanDescription')), renderText(task.description));
       main.append(brief);
     }
-    if (Array.isArray(task.confirmations) && task.confirmations.length) {
-      const section = make('section', 'kanban-task-section');
+    const items = task.confirmations || [];
+    if (!confirmations && items.length) {
+      confirmationSection = make('section', 'kanban-task-section');
       const heading = make('h3', '', t('kanbanConfirmations'));
-      section.setAttribute('aria-label', heading.textContent);
-      confirmations = confirmationBoard({ t, items: task.confirmations,
-        update: updateConfirmation, openAgent: openRequester, canSkip: () => task.confirmationSkip === true });
-      section.append(heading, confirmations.panel);
-      main.append(section);
-    }
+      confirmationSection.setAttribute('aria-label', heading.textContent);
+      confirmations = confirmationBoard({ t, items,
+        update: updateConfirmation, openAgent: openRequester, canSkip: () => displayed.confirmationSkip === true });
+      confirmationSection.append(heading, confirmations.panel);
+    } else confirmations?.replaceItems(items);
+    const focused = confirmationSection?.contains(document.activeElement) ? document.activeElement : null;
+    if (items.length) main.append(confirmationSection);
     if (history.length) {
       const timeline = make('section', 'kanban-task-section');
       const list = make('ol', 'kanban-history');
@@ -189,27 +199,59 @@ export function kanbanTaskDetails(id, {
     }
     grid.append(main, fields);
     panel.replaceChildren(header, grid);
-    if (confirmationId) confirmations?.focus(confirmationId);
-  }
-
-  async function open(initialTask) {
-    const loading = make('p', 'sheet-note', t('kanbanLoading'));
-    loading.setAttribute('role', 'status');
-    panel.replaceChildren(loading);
-    try {
-      const task = initialTask || await readTask(id);
-      if (!panel.isConnected) return;
-      setTitle(task.title);
-      render(task);
-    } catch {
-      const error = make('p', 'sheet-note', t('kanbanTaskError'));
-      error.setAttribute('role', 'status');
-      panel.replaceChildren(error, button(t('refresh'), 'secondary', () => open()));
+    if (focused?.isConnected) focused.focus({ preventScroll: true });
+    else if (hrefToRestore) panel.querySelector('a[href="' + CSS.escape(hrefToRestore) + '"]')?.focus({ preventScroll: true });
+    if (confirmationId && confirmations?.panel.isConnected) {
+      confirmations.focus(confirmationId);
+      confirmationId = null;
     }
   }
-  return { panel, open, focusConfirmation(id) {
-    confirmationId = id;
+
+  function load(initialTask) {
+    if (inFlight) return inFlight;
+    if (!panel.isConnected || !isCurrent() || confirmations?.updating) return;
+    const version = confirmations?.version;
+    const summary = latestSummary;
+    lastRead = Date.now();
+    if (!displayed) {
+      const loading = make('p', 'sheet-note', t('kanbanLoading'));
+      loading.setAttribute('role', 'status');
+      panel.replaceChildren(loading);
+    }
+    inFlight = Promise.resolve().then(() => initialTask || readTask(id)).then((task) => {
+      if (!panel.isConnected || !isCurrent() || version !== confirmations?.version
+          || confirmations?.updating || String(task.id) !== String(id) || task.revision < displayed?.revision
+          || JSON.stringify(task) === JSON.stringify(displayed)) return;
+      displayed = task;
+      setTitle(task.title);
+      render(task);
+    }).catch(() => {
+      if (displayed || !panel.isConnected || !isCurrent()) return;
+      const error = make('p', 'sheet-note', t('kanbanTaskError'));
+      error.setAttribute('role', 'status');
+      panel.replaceChildren(error, button(t('refresh'), 'secondary', () => load()));
+    }).finally(() => {
+      inFlight = null;
+      if (latestSummary !== summary) refresh();
+    });
+    return inFlight;
+  }
+
+  function refresh(summary) {
+    if (summary) latestSummary = summary;
+    if (latestSummary && displayed) {
+      const versioned = latestSummary.revision != null && displayed.revision != null;
+      const changed = versioned ? latestSummary.revision > displayed.revision
+        : latestSummary.title != null && latestSummary.title !== displayed.title
+          || latestSummary.state != null && latestSummary.state !== displayed.state;
+      if (changed) return load();
+    }
+    // Confirmations may change independently of the task revision.
+    if (Date.now() - lastRead >= 12000) return load();
+  }
+  return { panel, open: load, refresh, focusConfirmation(id) {
     if (confirmations?.panel.isConnected) confirmations.focus(id);
+    else confirmationId = id;
   } };
 }
 

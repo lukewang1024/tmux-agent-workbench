@@ -2,7 +2,7 @@ import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_
 import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
-import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
@@ -336,6 +336,9 @@ const taskList = mountTaskList(byId('task-rows'), {
   openTask: (task) => selectTask(String(task.id), task.title),
   mountMenu: (row, actions, task, togglePin) =>
     itemMenu(row, (anchor, trigger) => showTaskMenu(task, togglePin, anchor, trigger), actions),
+  dismissMenu: dismissRecordMenu,
+  focusFallback: byId('list-heading'),
+  onTasks: refreshTaskSummaries,
   onError: toast,
   onFilterChange: paintStateFilters,
   onSortChange: paintSidebarSort,
@@ -1051,6 +1054,14 @@ function itemMenu(container, open, actions = container) {
   return trigger;
 }
 
+function dismissRecordMenu(root) {
+  const trigger = mainSheet.invoker;
+  if (!mainSheet.isMenu || !trigger?.matches('.item-menu') || !root.contains(trigger)) return;
+  pickerSheet.close();
+  mainSheet.close();
+  return trigger;
+}
+
 function showTaskMenu(task, togglePin, anchor, trigger) {
   const pin = choice(t(task.pinned ? 'unpin' : 'pin'), '', () => {
     closeSheet();
@@ -1401,7 +1412,7 @@ function paintCollection() {
   // Preserve the source element during a drag, even when the catalog refreshes.
   if (pinOrder.active || (agentDrag && route === 'agents')) return;
   const groups = agentGroups;
-  const focusKey = document.activeElement?.dataset.listItemFocus;
+  const restoreFocus = preserveRecordListFocus(groups, dismissRecordMenu, byId('list-heading'));
   const pinnedScroll = new Map();
   for (const rack of groups.querySelectorAll('.pinned-records')) {
     if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
@@ -1474,9 +1485,7 @@ function paintCollection() {
   }
   groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
   if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
-  if (focusKey && document.activeElement === document.body) {
-    groups.querySelector('[data-list-item-focus="' + CSS.escape(focusKey) + '"]')?.focus({ preventScroll: true });
-  }
+  restoreFocus();
 }
 
 function openRecord(item, { target = route, node = scope, confirmationContext, focusComposer = true } = {}) {
@@ -3156,6 +3165,9 @@ function taskDetail(task, heading, split = false) {
     t,
     href: split ? taskHref : kanbanTaskHref,
     readTask: (id) => api('/api/kanban/' + id),
+    isCurrent: () => signedIn && !disconnected && (split
+      ? route === 'kanban' && taskSelection === String(task.id)
+      : kanbanTaskSheet.isOpen),
     updateConfirmation: canWrite() ? async (id, fields) => {
       const item = await api('/api/kanban/' + task.id + '/confirmations', 'POST', { id, ...fields });
       refresh(true);
@@ -3179,6 +3191,13 @@ function taskDetail(task, heading, split = false) {
       return body;
     },
   });
+}
+
+function refreshTaskSummaries(tasks) {
+  const modal = kanbanTaskSheet.isOpen ? kanbanTaskView : null;
+  for (const details of [taskDetails, modal]) {
+    if (details) details.refresh(tasks.find((task) => String(task.id) === details.id));
+  }
 }
 
 function selectTask(id, title) {
@@ -3222,6 +3241,7 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
     kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
     setKanbanTaskLocation(task.id);
     if (confirmationId) kanbanTaskView.focusConfirmation(confirmationId);
+    kanbanTaskView.refresh(task);
     return;
   }
   const heading = byId('kanban-task-heading');
@@ -4999,6 +5019,8 @@ setInterval(() => {
   if (document.hidden) return;
   refresh();
   if (signedIn && !disconnected && route === 'kanban' && !document.hidden) taskList.refresh();
+  taskDetails?.refresh();
+  if (kanbanTaskSheet.isOpen) kanbanTaskView?.refresh();
   if (signedIn && route === 'agents' && supportsChat() && (opened || !mobile.matches)) {
     loadHistory();
     refreshChatStatus();

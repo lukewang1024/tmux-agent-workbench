@@ -1,7 +1,7 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { taskDeliveryPending, taskHref, taskInMachine, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
-import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 
 export const taskSortOptions = {
   'number-asc': { label: 'taskNumberAscending', icon: 'sort-asc' },
@@ -11,7 +11,9 @@ export const taskSortOptions = {
 
 const defaultSort = 'number-desc';
 
-export function mountTaskList(root, { t, read, writePin, movePin, openTask, mountMenu, onError, onFilterChange, onSortChange }) {
+export function mountTaskList(root, {
+  t, read, writePin, movePin, openTask, mountMenu, dismissMenu, focusFallback, onTasks, onError, onFilterChange, onSortChange,
+}) {
   const excluded = new Set();
   const pending = new Set();
   let rows;
@@ -79,6 +81,7 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
       href: taskHref(task.id),
       open: () => openTask(task),
       current: String(task.id) === selected,
+      focusId: 'task/' + task.id,
       state: { color: 'var(--task-' + task.state + ')' },
       grip: reorderable && {
         label: t('reorderPinnedTask', { task: task.title }),
@@ -105,8 +108,7 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
   function render() {
     onFilterChange();
     if (!rows || pinOrder.active) return;
-    const focused = document.activeElement;
-    const focusedRow = focused?.closest('.task-row');
+    const restoreFocus = preserveRecordListFocus(root, dismissMenu, focusFallback);
     const scoped = rows.filter((task) => taskInMachine(task, machine));
     const visible = scoped.filter(({ state }) => !excluded.has(state));
     const pins = visible.filter((task) => task.pinned);
@@ -122,11 +124,7 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
     content.push(...regular.map((task) => taskRow(task)));
     if (!content.length) content.push(make('p', 'empty', t(scoped.length ? 'taskFilteredEmpty' : 'kanbanEmpty')));
     root.replaceChildren(...content);
-    if (focusedRow) {
-      const selector = focused.matches('.pin-grip') ? '.pin-grip'
-        : focused.matches('.item-menu') ? '.item-menu' : '.record-open';
-      root.querySelector('[data-task="' + CSS.escape(focusedRow.dataset.task) + '"] ' + selector)?.focus({ preventScroll: true });
-    }
+    restoreFocus();
   }
 
   function refresh(force = false) {
@@ -145,6 +143,7 @@ export function mountTaskList(root, { t, read, writePin, movePin, openTask, moun
       if (JSON.stringify(tasks) === JSON.stringify(rows)) return;
       rows = tasks;
       render();
+      onTasks?.(tasks);
     }).catch(() => {
       if (request === operation && !rows) {
         root.replaceChildren(make('p', 'empty', t('tasksError')), button(t('refresh'), 'secondary task-retry', () => refresh(true)));

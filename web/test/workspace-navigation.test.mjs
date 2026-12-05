@@ -2774,3 +2774,139 @@ test('pending confirmations share the Agent subtitle with executor counts and ke
     }
   }
 });
+
+test('record menus close and restore focus when desktop or touch rows are replaced', {
+  skip: !playwright, timeout: 36_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (id, title, pane) => ({ id, title, kind: 'codex', state: 'idle',
+    pane: { key: '1.2.3.' + pane, pane: '%' + pane, session: '$2', window: '@3' } });
+  const first = agent('a', 'First agent', 4);
+  const second = agent('b', 'Second agent', 5);
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    page.setDefaultTimeout(8000);
+    let agents = [first, second];
+    try {
+      await page.route('**/api/workspace', (route) => route.fulfill({ json: {
+        nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents }],
+      } }));
+      await page.goto(origin + '/agents');
+      const trigger = page.locator('#groups .record-row').filter({ hasText: first.title }).locator('.item-menu');
+      const menu = page.locator('#overlay:popover-open, #overlay[open]');
+      if (mobile) await trigger.tap(); else await trigger.click();
+      await menu.waitFor();
+      agents = [first, { ...second, title: 'Updated second agent' }];
+      await page.locator('#groups').getByText('Updated second agent').waitFor();
+      await menu.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      assert.equal(await trigger.evaluate((button) => document.activeElement === button), true);
+
+      if (mobile) await trigger.tap(); else await trigger.click();
+      await menu.waitFor();
+      agents = [second];
+      await trigger.waitFor({ state: 'detached' });
+      await menu.waitFor({ state: 'hidden' });
+      assert.equal(await page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
+    } finally { await page.close(); }
+  }
+});
+
+test('task revision updates an open detail without discarding its answer or applying a late reply elsewhere', {
+  skip: !playwright, timeout: 32_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  t.after(() => page.close());
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const item = { id, title: 'Check the source', message: 'Can we proceed?', participants: [{ title: 'Owner', thread: id }] };
+  const first = { id: 7, title: 'First task', state: 'in-progress', revision: 1 };
+  const second = { id: 8, title: 'Second task', state: 'review', revision: 1 };
+  let summary = first;
+  let detail = { ...first, confirmations: [item], confirmationSkip: true };
+  let held;
+  try {
+    await page.route('**/api/**', async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
+      if (pathname === '/api/tasks') return route.fulfill({ json: { tasks: [summary, second] } });
+      if (pathname === '/api/kanban/7') {
+        const task = detail;
+        if (held) await held.promise;
+        return route.fulfill({ json: task });
+      }
+      if (pathname === '/api/kanban/8') return route.fulfill({ json: second });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(origin + '/tasks/7');
+    const heading = page.locator('#task-view-title');
+    const confirmation = page.locator('#task-view-body .confirmation-item');
+    await confirmation.locator('summary').click();
+    const draft = confirmation.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Preserve this answer');
+    await draft.evaluate((input) => input.setSelectionRange(2, 7, 'forward'));
+
+    summary = { ...first, revision: 2, title: 'Updated first task', state: 'blocked' };
+    detail = { ...summary, confirmations: [{ ...item, message: 'Please verify the updated source.' }] };
+    await heading.filter({ hasText: summary.title }).waitFor();
+    await confirmation.getByText('Please verify the updated source.').waitFor();
+    assert.equal(await draft.inputValue(), 'Preserve this answer');
+    assert.deepEqual(await draft.evaluate((input) => [document.activeElement === input, input.selectionStart, input.selectionEnd]),
+      [true, 2, 7]);
+
+    const late = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/kanban/7');
+    let release;
+    held = { promise: new Promise((resolve) => { release = resolve; }) };
+    t.after(release);
+    summary = { ...summary, revision: 3, title: 'Late first task' };
+    detail = { ...detail, ...summary };
+    const pending = await late;
+    await page.locator('#task-rows').getByRole('link', { name: /Second task/ }).click();
+    await heading.filter({ hasText: second.title }).waitFor();
+    release();
+    const response = await pending.response();
+    assert.equal(response.status(), 200);
+    assert.equal(await heading.textContent(), second.title);
+  } finally { await page.close(); }
+});
+
+test('an open Kanban detail refreshes confirmations with the same task revision and stops when closed', {
+  skip: !playwright, timeout: 22_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  await page.clock.install();
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const owner = { title: 'Owner', thread: id };
+  const item = { id, title: 'Check the source', message: 'Can we proceed?', participants: [owner] };
+  let shown = item;
+  let reads = 0;
+  await page.route('**/api/**', async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
+    if (pathname === '/api/kanban/7') {
+      reads++;
+      return route.fulfill({ json: { id: 7, title: 'Board task', state: 'review', revision: 1, confirmations: [shown] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/kanban/7');
+  const dialog = page.locator('#kanban-task-dialog');
+  await dialog.getByText('Awaiting answer', { exact: true }).waitFor();
+  shown = { ...item, resolution: { from: owner, message: 'Approved in another session', via: 'kanban' } };
+  await page.clock.fastForward(12500);
+  await dialog.getByText('Answered', { exact: true }).waitFor();
+  assert.ok(reads >= 2);
+  await dialog.locator('#kanban-task-close').click();
+  await dialog.waitFor({ state: 'hidden' });
+  const closedAt = reads;
+  await page.clock.fastForward(13000);
+  assert.equal(reads, closedAt);
+});
