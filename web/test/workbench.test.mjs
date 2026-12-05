@@ -583,6 +583,8 @@ test('completion notifications only add observed working-to-done transitions', (
   const initial = [node('local', item('a', 'working'), item('old', 'done')), node('remote', item('b', 'working'))];
   assert.deepEqual(tracker.observe(initial), { added: [], removed: [] });
   const completed = [node('local', item('a', 'done'), item('old', 'done')), node('remote', item('b', 'done'))];
+  assert.deepEqual(tracker.observe(completed.map((machine) => ({ ...machine, catalogStale: true }))),
+    { added: [], removed: [] });
   assert.deepEqual(tracker.observe(completed).added.map(({ id }) => id), ['a', 'b']);
   assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
   tracker.observe(initial);

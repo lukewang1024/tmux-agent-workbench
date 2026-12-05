@@ -20,6 +20,8 @@ test('pin feedback stays visible across older catalogs and rollback uses the lat
   changes.commit(pin, {});
   assert.equal(changes.observe([machine]), false);
   assert.deepEqual(changes.view()[0].pinnedAgents, [agent]);
+  assert.equal(changes.observe([{ ...machine, catalogStale: true, pinnedAgents: [agent] }]), false);
+  assert.equal(changes.pinPending(payload), true);
   assert.equal(changes.observe([{ ...machine, pinnedAgents: [agent] }]), true);
   assert.equal(changes.pinPending(payload), false);
 

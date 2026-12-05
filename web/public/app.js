@@ -4094,7 +4094,7 @@ async function refresh(force = false) {
     const fingerprint = JSON.stringify(result);
     const settled = workspaceChanges.observe(result.nodes);
     if (fingerprint !== overview || force || settled) {
-      promoteChats(result.nodes);
+      promoteChats(result.nodes.filter(({ catalogStale }) => !catalogStale));
       notifications.observeAgents(result.nodes);
       overview = fingerprint;
       paintWorkspaceCatalog();
