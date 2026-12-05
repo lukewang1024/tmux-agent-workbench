@@ -99,6 +99,7 @@ export function mountSheet(dialog) {
   });
   return {
     get isOpen() { return isOpen(); },
+    get isMenu() { return isOpen() && dialog.hasAttribute('data-menu'); },
     get anchor() { return anchor; },
     get invoker() { return invoker; },
     close,

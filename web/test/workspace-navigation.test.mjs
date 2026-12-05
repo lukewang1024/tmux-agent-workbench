@@ -229,15 +229,19 @@ test('Tasks header filters independently, shares pin state, and restores a detai
     { id: 12, title: 'Completed delivery', state: 'done', pinned: true },
     { id: 11, title: 'Continue work', state: 'in-progress', pinned: false },
   ];
-  await page.route('**/api/**', (request) => {
+  const confirmMove = Promise.withResolvers();
+  let waitForMove = false;
+  await page.route('**/api/**', async (request) => {
     const url = new URL(request.request().url());
     if (url.pathname === '/api/session') return request.continue();
     if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
     if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks } });
     if (url.pathname === '/api/tasks/pin-order') {
       const { source, target, before } = request.request().postDataJSON();
+      if (waitForMove) await confirmMove.promise;
       const [task] = tasks.splice(tasks.findIndex(({ id }) => id === Number(source)), 1);
       tasks.splice(tasks.findIndex(({ id }) => id === Number(target)) + Number(!before), 0, task);
+      if (waitForMove) tasks.find(({ id }) => id === 12).title = 'Completed delivery (confirmed)';
       return request.fulfill({ json: {} });
     }
     if (url.pathname === '/api/tasks/13/pin') {
@@ -290,10 +294,20 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   await page.reload();
   await completed.waitFor();
   assert.deepEqual(await taskIds(), ['12', '13', '11']);
+  waitForMove = true;
   await reviewGrip.focus();
-  await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.keyboard.press('ArrowUp')]);
+  const gripFocused = () => page.evaluate(() =>
+    document.activeElement?.matches('[data-task="13"] .pin-grip'));
+  try {
+    await Promise.all([page.waitForRequest('**/api/tasks/pin-order'), page.keyboard.press('ArrowUp')]);
+    assert.deepEqual(await taskIds(), ['13', '12', '11']);
+    assert.equal(await gripFocused(), true);
+  } finally {
+    confirmMove.resolve();
+  }
+  await completed.getByText('Completed delivery (confirmed)').waitFor();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
-  assert.equal(await reviewGrip.evaluate((grip) => document.activeElement === grip), true);
+  assert.equal(await gripFocused(), true);
   const header = list.locator('#home-bar');
   const filterSlot = header.locator('#state-filter-slot');
   const filter = filterSlot.locator('[data-filter="review"]:visible');
@@ -1711,7 +1725,6 @@ for (const mobile of [false, true]) {
 test('Direction and Subdirection expand launch fields inline with independent saved configurations', {
   skip: !playwright, timeout: 40_000,
 }, async (t) => {
-  const { origin, browser } = await fixture(t);
   const direction = '01944000-1111-7777-aaaa-555555555555';
   const pane = { key: '1.2.4.5', session: '$2', window: '@3', pane: '%4', direction, windowIndex: 1, index: 0 };
   const managed = { id: '$2', title: 'Managed fixture', pane, windows: [] };
@@ -1737,6 +1750,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   let publish = false;
   const options = { providers, lastDirection, lastAgent, models: [{ id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', efforts: ['high', 'xhigh', 'ultra'] },
     { id: 'gpt-6-luna', label: 'gpt-6-luna', efforts: ['low', 'max'] }] };
+  const { origin, browser } = await fixture(t, (method) => method === 'launch-options' ? options : {});
   const installRoutes = (page) => page.route('**/api/**', (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/session') return route.continue();
@@ -1745,7 +1759,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
         agents: [{ id: 'new-owner', title, kind: 'codex', chat: true, state: 'idle', pane: createdPane }] } : node;
       return route.fulfill({ json: { nodes: [machines] } });
     }
-    if (pathname === '/api/agent-launch-options') return route.fulfill({ json: options });
+    if (pathname === '/api/agent-launch-options') return route.continue();
     if (['/api/agents', '/api/subdirections'].includes(pathname)) {
       writes.push(route.request().postDataJSON());
       return route.fulfill({ status: 201, json: pathname === '/api/agents' ? { pane: createdPane } : {} });
@@ -1855,15 +1869,22 @@ test('Direction and Subdirection expand launch fields inline with independent sa
 test('a standalone CLI in a new Session window uses its own model and effort catalog', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(6000);
   const anchor = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5', windowName: 'Shell', index: 0 };
   const created = { ...anchor, key: '1.2.8.17', pane: '%8', window: '@9', windowName: 'Claude Code' };
   const models = [
     { id: 'sonnet', label: 'Sonnet', efforts: ['low', 'medium', 'high'], loadPercent: 156 },
     { id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] },
   ];
+  const providers = [
+    { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
+    { id: 'opencode', name: 'OpenCode', managed: false, controls: [], modelWritable: false,
+      models: [{ id: 'fixture/readonly', label: 'Read-only model' }] },
+    { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
+    { id: 'unavailable', name: 'Unavailable CLI', available: false },
+  ];
+  const { origin, browser } = await fixture(t, (method) => method === 'launch-options' ? { providers } : {});
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
   let launched;
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
@@ -1876,10 +1897,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     }] } });
     if (url.pathname === '/api/agent-launch-options') {
       assert.equal(url.searchParams.get('target'), 'agent');
-      return route.fulfill({ json: { providers: [
-        { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
-        { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
-      ] } });
+      return route.continue();
     }
     if (url.pathname === '/api/agents') {
       launched = route.request().postDataJSON();
@@ -1900,7 +1918,11 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     await form.getByText(/Defaults · Codex · CLI default/).waitFor();
     await form.getByRole('button', { name: 'Choose configuration…' }).click();
     const editor = form.locator('.launch-profile-editor');
-    await select(editor, 'CLI · Codex', 'Claude Code');
+    await editor.getByRole('button', { name: 'CLI · Codex' }).click();
+    assert.equal(await page.locator('#picker-options').getByRole('button', { name: 'Unavailable CLI' }).count(), 0);
+    await page.locator('#picker-options').getByRole('button', { name: 'OpenCode', exact: true }).click();
+    assert.equal(await editor.getByRole('button', { name: 'Model · CLI default' }).isDisabled(), true);
+    await select(editor, 'CLI · OpenCode', 'Claude Code');
     assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
     assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
     await select(editor, 'Model · CLI default', 'Opus');
@@ -2773,4 +2795,143 @@ test('pending confirmations share the Agent subtitle with executor counts and ke
       await page.close();
     }
   }
+});
+
+test('record menus close and restore focus when desktop or touch rows are replaced', {
+  skip: !playwright, timeout: 36_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (id, title, pane) => ({ id, title, kind: 'codex', state: 'idle',
+    pane: { key: '1.2.3.' + pane, pane: '%' + pane, session: '$2', window: '@3' } });
+  const first = agent('a', 'First agent', 4);
+  const second = agent('b', 'Second agent', 5);
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    page.setDefaultTimeout(8000);
+    let agents = [first, second];
+    let catalogStale = false;
+    try {
+      await page.route('**/api/workspace', (route) => route.fulfill({ json: {
+        nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, catalogStale, agents }],
+      } }));
+      await page.goto(origin + '/agents');
+      const trigger = page.locator('#groups .record-row').filter({ hasText: first.title }).locator('.item-menu');
+      const menu = page.locator('#overlay:popover-open, #overlay[open]');
+      if (mobile) await trigger.tap(); else await trigger.click();
+      await menu.waitFor();
+      agents = [first, { ...second, title: 'Updated second agent' }];
+      catalogStale = true;
+      await page.locator('#groups').getByText('Updated second agent').waitFor();
+      await page.locator('#groups .group-count').filter({ hasText: 'Snapshot delayed' }).waitFor();
+      await menu.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      assert.equal(await trigger.evaluate((button) => document.activeElement === button), true);
+
+      if (mobile) await trigger.tap(); else await trigger.click();
+      await menu.waitFor();
+      agents = [second];
+      await trigger.waitFor({ state: 'detached' });
+      await menu.waitFor({ state: 'hidden' });
+      assert.equal(await page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
+    } finally { await page.close(); }
+  }
+});
+
+test('task revision updates an open detail without discarding its answer or applying a late reply elsewhere', {
+  skip: !playwright, timeout: 32_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  t.after(() => page.close());
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const item = { id, title: 'Check the source', message: 'Can we proceed?', participants: [{ title: 'Owner', thread: id }] };
+  const first = { id: 7, title: 'First task', state: 'in-progress', revision: 1 };
+  const second = { id: 8, title: 'Second task', state: 'review', revision: 1 };
+  let summary = first;
+  let detail = { ...first, confirmations: [item], confirmationSkip: true };
+  let held;
+  try {
+    await page.route('**/api/**', async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
+      if (pathname === '/api/tasks') return route.fulfill({ json: { tasks: [summary, second] } });
+      if (pathname === '/api/kanban/7') {
+        const task = detail;
+        if (held) await held.promise;
+        return route.fulfill({ json: task });
+      }
+      if (pathname === '/api/kanban/8') return route.fulfill({ json: second });
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(origin + '/tasks/7');
+    const heading = page.locator('#task-view-title');
+    const confirmation = page.locator('#task-view-body .confirmation-item');
+    await confirmation.locator('summary').click();
+    const draft = confirmation.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Preserve this answer');
+    await draft.evaluate((input) => input.setSelectionRange(2, 7, 'forward'));
+
+    summary = { ...first, revision: 2, title: 'Updated first task', state: 'blocked' };
+    detail = { ...summary, confirmations: [{ ...item, message: 'Please verify the updated source.' }] };
+    await heading.filter({ hasText: summary.title }).waitFor();
+    await confirmation.getByText('Please verify the updated source.').waitFor();
+    assert.equal(await draft.inputValue(), 'Preserve this answer');
+    assert.deepEqual(await draft.evaluate((input) => [document.activeElement === input, input.selectionStart, input.selectionEnd]),
+      [true, 2, 7]);
+
+    const late = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/kanban/7');
+    let release;
+    held = { promise: new Promise((resolve) => { release = resolve; }) };
+    t.after(release);
+    summary = { ...summary, revision: 3, title: 'Late first task' };
+    detail = { ...detail, ...summary };
+    const pending = await late;
+    await page.locator('#task-rows').getByRole('link', { name: /Second task/ }).click();
+    await heading.filter({ hasText: second.title }).waitFor();
+    release();
+    const response = await pending.response();
+    assert.equal(response.status(), 200);
+    assert.equal(await heading.textContent(), second.title);
+  } finally { await page.close(); }
+});
+
+test('an open Kanban detail refreshes confirmations with the same task revision and stops when closed', {
+  skip: !playwright, timeout: 22_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  t.after(() => page.close());
+  await page.clock.install();
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const owner = { title: 'Owner', thread: id };
+  const item = { id, title: 'Check the source', message: 'Can we proceed?', participants: [owner] };
+  let shown = item;
+  let reads = 0;
+  await page.route('**/api/**', async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
+    if (pathname === '/api/kanban/7') {
+      reads++;
+      return route.fulfill({ json: { id: 7, title: 'Board task', state: 'review', revision: 1, confirmations: [shown] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/kanban/7');
+  const dialog = page.locator('#kanban-task-dialog');
+  await dialog.getByText('Awaiting answer', { exact: true }).waitFor();
+  shown = { ...item, resolution: { from: owner, message: 'Approved in another session', via: 'kanban' } };
+  await page.clock.fastForward(12500);
+  await dialog.getByText('Answered', { exact: true }).waitFor();
+  assert.ok(reads >= 2);
+  await dialog.locator('#kanban-task-close').click();
+  await dialog.waitFor({ state: 'hidden' });
+  const closedAt = reads;
+  await page.clock.fastForward(13000);
+  assert.equal(reads, closedAt);
 });

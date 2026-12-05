@@ -68,7 +68,7 @@ function updateClose(machine, payload) {
 }
 
 function observed(machine, { kind, payload }) {
-  if (!machine?.snapshotAvailable) return false;
+  if (!machine?.snapshotAvailable || machine.catalogStale) return false;
   if (kind === 'pin') return pinned(machine, payload) === payload.pinned;
   if (payload.scope === 'pane') return !machine.sessions?.some((session) => hasPane(session, payload.pane));
   const matches = closesAgent(payload);

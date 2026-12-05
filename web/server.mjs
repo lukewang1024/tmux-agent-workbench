@@ -1,4 +1,3 @@
-import { isDirectionOwner } from './public/agent-roles.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -12,10 +11,12 @@ import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
 import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
+import { normalizeLaunchOptions } from './launch-options.mjs';
+import { isUnsupportedNodeOperation } from './node-compat.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
 import { githubMarkdownURL } from './public/link-policy.js';
-import { placePin, sessionPinKey } from './public/pin-order.js';
+import { placePin } from './public/pin-order.js';
 import { workspacePathPattern } from './public/workspace-route.js';
 import { readReaderSource } from './reader-source.mjs';
 import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
@@ -24,9 +25,10 @@ import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 import { taskConfirmationAction } from './tmux.mjs';
 import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
+import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
@@ -36,6 +38,10 @@ const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
 const loopbackHosts = ['localhost', '127.0.0.1'];
+const catalogMutations = new Set([
+  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'interrupt', 'kanban-call', 'launch', 'move-agent',
+  'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
+]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
 const assets = new Map([
   ['/', ['public/index.html', 'text/html; charset=utf-8']],
@@ -67,51 +73,6 @@ const assets = new Map([
   [diagramScript, ['public/mermaid-renderer.js', 'text/javascript; charset=utf-8']],
   [diagramLibrary, ['node_modules/mermaid/dist/mermaid.min.js', 'text/javascript; charset=utf-8']],
 ]);
-
-function withAssistantTitles(catalog, title) {
-  const pinned = catalog.pinnedAgents || [];
-  const assistants = new Set(pinned.filter((card) => card.assistant).map((card) => card.id));
-  if (!assistants.size) return catalog;
-  return {
-    ...catalog,
-    agents: catalog.agents?.map((agent) => assistants.has(agent.id) ? { ...agent, title } : agent),
-    pinnedAgents: pinned.map((card) => card.assistant ? { ...card, title } : card),
-  };
-}
-
-const fixedPinNames = ['Inbox', 'Retrospective'];
-
-function legacyPinKey(pin) {
-  if (!pin.pane?.key || pin.exited || pin.stale) return undefined;
-  return pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key;
-}
-
-function orderPins(pins, savedOrder) {
-  const order = Array.isArray(savedOrder) ? savedOrder : [];
-  const rank = new Map(order.map((key, index) => [key, index]));
-  return pins.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
-}
-
-function orderedSessionPins(catalog, savedOrder) {
-  const keys = new Map((catalog.sessions || []).map((session) => [session.id, sessionPinKey(session)]));
-  return orderPins((catalog.sidebar?.pinnedSessions || []).map((id) => ({ id, pinOrderKey: keys.get(id) })), savedOrder);
-}
-
-function orderedAgentPins(pins, savedOrder, shared = false) {
-  const fixed = [];
-  const other = [];
-  for (const pin of pins) {
-    const fixedRank = isDirectionOwner(pin) || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
-    if (fixedRank >= 0 || pin.fixedPin) {
-      fixed.push({ pin: { ...pin, fixedPin: true, pinOrderKey: undefined },
-        fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });
-      continue;
-    }
-    const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
-    other.push({ ...pin, pinOrderKey: key });
-  }
-  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...orderPins(other, savedOrder)];
-}
 
 function security(res) {
   res.setHeader('Cache-Control', 'no-store');
@@ -273,9 +234,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
   async function requestNode(req, session, id, method, args, write = false) {
     const entry = auditEvents.get(req);
     if (entry) entry.node = id;
-    const result = await node(grantNode(session, id, write)).request(method, args);
-    grantNode(session, id, write);
-    return result;
+    const machine = node(grantNode(session, id, write));
+    try {
+      const result = await machine.request(method, args);
+      grantNode(session, id, write);
+      return result;
+    } finally {
+      if (write && catalogMutations.has(method) && catalogNode(id) === machine) catalogs.invalidate(id);
+    }
   }
 
   function requireOwner(session) {
@@ -294,7 +260,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const browserSockets = new Set();
   const peers = new WebSocketServer({ noServer: true, maxPayload: nodeReplyLimit, perMessageDeflate: false });
   const browser = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024, perMessageDeflate: false });
-  let fabricCache = { until: 0, task: null };
+  let fabricUntil = 0;
+  let fabricHealth = new Map();
+  const catalogs = new WorkspaceCatalog({ inventory: workspaceNodes, lookup: catalogNode,
+    pinnedOrders: (scope) => store.pinnedOrders(scope), assistantTitle: locale.messages.personalAssistant });
 
   function errorMessage(error, fallback) {
     const message = error instanceof Failure ? error.message : fallback;
@@ -302,15 +271,21 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return Object.hasOwn(locale.errors, message) ? locale.errors[message] : message;
   }
 
-  async function fabricStatus() {
-    if (!fabric.length) return new Map();
-    if (fabricCache.until < Date.now()) {
-      const task = run('machine-fabric', ['context'], { timeout: 3000, maxBuffer: 1_000_000 })
-        .then(({ stdout }) => new Map((JSON.parse(stdout).result?.executors || []).map((item) => [item.executorId, item.health])))
-        .catch(() => new Map());
-      fabricCache = { until: Date.now() + 20_000, task };
+  function fabricStatus() {
+    if (fabric.length && fabricUntil < Date.now()) {
+      fabricUntil = Date.now() + 20_000;
+      void run('machine-fabric', ['context'], { timeout: 3000, maxBuffer: 1_000_000 })
+        .then(({ stdout }) => {
+          fabricHealth = new Map((JSON.parse(stdout).result?.executors || []).map((item) => [item.executorId, item.health]));
+        }).catch(() => { fabricHealth = new Map(); });
     }
-    return fabricCache.task;
+    return fabricHealth;
+  }
+
+  function catalogNode(id) {
+    if (id === 'local') return local;
+    const peer = remote.get(id);
+    return peer?.socket.readyState === WebSocket.OPEN && peer.authorized() ? peer : null;
   }
 
   function node(id) {
@@ -432,52 +407,21 @@ export async function startServer({ local, localName, store, listen, origin, cer
     throw new Failure(404, 'This confirmation is unavailable.');
   }
 
-  async function catalogPins(machine, catalog, savedOrder) {
-    const pins = catalog.pinnedAgents || [];
-    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
-    if (!catalog.sharedPinOrder && catalog.snapshotAvailable !== false && Array.isArray(savedOrder) && savedOrder.length) {
-      // Older Web builds could resolve a thread independently from the core.
-      const aliases = new Map(pins.filter((pin) => pin.pinOrderKey).map((pin) => [legacyPinKey(pin), pin.pinOrderKey]));
-      const order = [...new Set(savedOrder.map((key) => aliases.get(key) || key))];
-      const stored = await machine.request('seed-pinned-agent-order', { order });
-      return orderedAgentPins(pins, stored, true);
-    }
-    return orderedAgentPins(pins, undefined, true);
-  }
-
-  async function workspace(hidden, grant) {
-    const agentPinOrders = store.pinnedOrders('agent');
-    const sessionPinOrders = store.pinnedOrders('session');
-    const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
+  function workspaceNodes() {
+    const inventory = new Map(store.listNodes().map((record) => [record.id,
+      { id: record.id, name: record.id, state: catalogNode(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
     for (const id of store.pendingNodes()) {
       if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending' });
     }
-    const discovered = await fabricStatus();
+    const discovered = fabricStatus();
     for (const [id, executor] of fabric) {
       if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending', fabric: discovered.get(executor) || 'unknown' });
     }
-    const result = await Promise.all([
-      { id: 'local', name: localName, state: 'online' }, ...inventory.values(),
-    ].filter(({ id }) => canRead(grant, id)).map(async (info) => {
-      if (info.state !== 'online') return info;
-      try {
-        const machine = node(info.id);
-        const catalog = await machine.request('catalog', { hidden });
-        const display = withAssistantTitles(catalog, locale.messages.personalAssistant);
-        return { ...info, ...display,
-          ...(display.pinnedAgents && { pinnedAgents: await catalogPins(machine, display, agentPinOrders[info.id]) }),
-          ...(display.sidebar && { sidebar: { ...display.sidebar,
-            pinnedSessions: orderedSessionPins(display, sessionPinOrders[info.id]).map(({ id }) => id) } }),
-        };
-      } catch {
-        return { ...info, snapshotAvailable: false };
-      }
-    }));
-    return { nodes: result };
+    return [{ id: 'local', name: localName, state: 'online' }, ...inventory.values()];
   }
 
   async function completionCatalogs(after, pending) {
-    const catalogs = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => {
+    const results = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => {
       const machine = node(id);
       if (!legacyCompletionPeers.has(machine)) {
         try {
@@ -485,14 +429,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
           if (!pending(id, events)) return null;
         } catch (error) {
           // Only older connectors need the combined catalog poll.
-          if (id === 'local' || error.status !== 400 || error.message !== 'Unknown node operation.') throw error;
+          if (id === 'local' || !isUnsupportedNodeOperation(error)) throw error;
           legacyCompletionPeers.add(machine);
         }
       }
       const catalog = await machine.request('catalog', { hidden: [] });
-      return { ...withAssistantTitles(catalog, locale.messages.personalAssistant), id, state: 'online' };
+      return { id, machine, display: withAssistantTitles(catalog, locale.messages.personalAssistant) };
     }));
-    return { nodes: catalogs.flatMap(({ status, value }) => status === 'fulfilled' && value ? [value] : []) };
+    const nodes = results.flatMap(({ status, value }) => {
+      if (status !== 'fulfilled' || !value || catalogNode(value.id) !== value.machine) return [];
+      return [{ ...value.display, id: value.id, state: 'online' }];
+    });
+    return { nodes };
   }
 
   function authorized(req, loopback, touch = req.method !== 'GET') {
@@ -675,12 +623,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/agent-launch-options' && method === 'GET') {
       const target = request.searchParams.get('target');
-      return json(res, await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
-        { target: target === 'agent' ? 'agent' : 'managed' }));
+      const options = await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
+        { target: target === 'agent' ? 'agent' : 'managed' });
+      return json(res, normalizeLaunchOptions(options));
     }
     if (path === '/api/workspace' && method === 'GET') {
-      const result = await workspace(request.searchParams.getAll('hide').slice(0, 4), access(session));
-      access(session);
+      const result = await catalogs.read(request.searchParams.getAll('hide').slice(0, 4), () => {
+        const grant = access(session);
+        return (id) => canRead(grant, id);
+      });
       return json(res, result);
     }
     const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];
@@ -694,15 +645,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const catalog = await machine.request('catalog', { hidden: [], fresh: true });
       grantNode(session, id, true);
       const savedOrder = store.pinnedOrders(pinScope)[id];
-      const current = pinScope === 'session' ? orderedSessionPins(catalog, savedOrder) : await catalogPins(machine, catalog, savedOrder);
+      const current = pinScope === 'session' ? orderedSessionPins(catalog, savedOrder) : await catalogs.agentPins(machine, catalog, savedOrder);
       const ordered = placePin(current, { source, target, before });
       if (ordered === current) throw new Failure(409, `Pinned ${scopeName}s changed. Refresh and try again.`);
+      grantNode(session, id, true);
+      if (catalogNode(id) !== machine) throw new Failure(503, 'The node is offline or has not been paired.');
       if (pinScope === 'agent' && typeof catalog.sharedPinOrder === 'boolean') {
         const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
         await machine.request('move-pinned-agent', { active, source, target, before });
       } else {
         store.writePinnedOrder(pinScope, id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
       }
+      catalogs.invalidate(id);
       return json(res, {});
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
@@ -1018,8 +972,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
             if (!current()) { ws.close(4001, 'Node credential revoked'); return; }
             store.markConnected(record);
           } catch { ws.close(1011, 'Unable to record node connection'); return; }
-          remote.get(id)?.socket.close(4000, 'Replaced by node reconnect');
-          const peer = new RemoteNode(ws, () => { if (remote.get(id) === peer) remote.delete(id); }, current);
+          const previous = remote.get(id);
+          if (previous) {
+            catalogs.forget(id, previous);
+            previous.socket.close(4000, 'Replaced by node reconnect');
+          }
+          const peer = new RemoteNode(ws, () => {
+            catalogs.forget(id, peer);
+            if (remote.get(id) === peer) remote.delete(id);
+          }, current);
           remote.set(id, peer);
           peer.heartbeat = true;
           ws.on('pong', () => { peer.heartbeat = true; });

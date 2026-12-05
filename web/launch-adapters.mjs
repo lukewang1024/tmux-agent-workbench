@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { launchModels, normalizeLaunchOptions, providerSupportsLaunch } from './launch-options.mjs';
 
 const run = promisify(execFile);
 const modelId = /^(?!-)[a-z0-9._/+:@-]{1,128}$/i;
@@ -143,15 +144,14 @@ async function piModels(env) {
 
 // Providers share the launch form, while each adapter selects its own metadata source.
 const adapters = {
-  codex: { managed: true, controls: ['permission', 'speed'], load: (_, readCodex) => readCodex() },
+  codex: { load: (_, readCodex) => readCodex() },
   claude: { load: (env) => claudeModels(env) },
-  'claude-trae': { load: (env) => bridgeModels('claude-trae', env), customModel: false },
-  'opencode-trae': { load: (env) => bridgeModels('opencode-trae', env), customModel: false },
-  'pi-trae': { load: (env) => bridgeModels('pi-trae', env), customModel: false },
+  'claude-trae': { load: (env) => bridgeModels('claude-trae', env) },
+  'opencode-trae': { load: (env) => bridgeModels('opencode-trae', env) },
+  'pi-trae': { load: (env) => bridgeModels('pi-trae', env) },
   opencode: { load: opencodeModels },
   antigravity: { load: antigravityModels },
   pi: { load: piModels },
-  dsh: { customModel: false },
   traex: { load: (env) => traeModels(env), modelMaxAge: modelLoadMaxAge },
 };
 
@@ -192,17 +192,17 @@ export function modelCatalogCache() {
 export function loadLaunchCatalog(env, readCodex) {
   const catalog = modelCatalogCache();
   return async (options, target) => {
-    const providers = await Promise.all((options.providers || []).map(async (provider) => {
-      const adapter = adapters[provider.id] || {};
-      const managed = provider.managed ?? Boolean(adapter.managed);
-      const capabilities = { ...provider, managed, controls: adapter.controls || [],
-        ...(adapter.customModel === false && { customModel: false }) };
-      if (!adapter.load || (target !== 'agent' && !managed)) return {
-        ...capabilities, models: [],
-      };
+    const normalized = normalizeLaunchOptions(options);
+    const provided = new Map((Array.isArray(options?.providers) ? options.providers : []).filter(Boolean)
+      .map((provider) => [provider.id, launchModels(provider, options)]));
+    const providers = await Promise.all(normalized.providers.map(async (provider) => {
+      if (!providerSupportsLaunch(provider, target)) return { ...provider, models: [] };
+      if (provider.modelWritable === false) return provider;
+      const adapter = Object.hasOwn(adapters, provider.id) && adapters[provider.id];
+      if (!adapter?.load || provided.get(provider.id)) return provider;
       const models = await catalog(provider.id, () => adapter.load(env, readCodex), adapter.modelMaxAge);
-      return { ...capabilities, models: projectModels(provider, models) };
+      return { ...provider, models: projectModels(provider, models) };
     }));
-    return { ...options, providers, models: providers.find(({ id }) => id === 'codex')?.models || [] };
+    return { ...normalized, providers, models: providers.find(({ id }) => id === 'codex')?.models || [] };
   };
 }

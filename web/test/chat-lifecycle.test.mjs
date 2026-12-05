@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { chromium } from 'playwright';
+import { ChatSession } from '../public/chat-session.js';
+import { ChatState } from '../public/chat-state.js';
+import { startServer } from '../server.mjs';
+import { Store } from '../state.mjs';
+
+const agent = (id, thread, extra = {}) => ({
+  id, title: id.toUpperCase(), kind: 'claude', thread, state: 'idle', chat: true, conversation: 'terminal',
+  pane: { key: id === 'alpha' ? '1.2.3.4' : '1.2.5.6', session: '$1', window: '@2' },
+  ...extra,
+});
+const models = ['current', 'late', 'replacement', 'next'].map((id) => ({ id, label: id, efforts: [] }));
+const permissions = [{ id: 'default', mode: 'default', label: 'Provider default' }, { id: 'plan', mode: 'plan', label: 'Plan' }];
+const prompt = '/api/prompt';
+const command = '/api/chat-command';
+const model = '/api/chat-settings';
+const permission = '/api/chat-permission';
+
+test('chat operations keep their target through view changes, trusted aliases and account reset', () => {
+  const session = new ChatSession();
+  const target = { node: 'local', agent: 'alpha', pane: '1.2.3.4', thread: 'alias' };
+  const first = session.select('local/thread/alias', target);
+  assert.equal(session.select(first.key, { ...target }), first);
+  const pending = session.begin(first);
+  assert.equal(session.select('', null), null);
+  assert.equal(session.transcript, null);
+  assert.equal(session.owns(pending), true);
+  const moved = session.select(first.key, { ...target, pane: '1.2.5.6' });
+  assert.notEqual(moved.transcript, first.transcript);
+  assert.equal(session.isCurrent(pending), false);
+  assert.equal(session.begin(moved), null);
+  const real = { ...target, thread: 'real' };
+  session.promote(first.key, 'local/thread/real', { ...real, pane: moved.target.pane }, 'alias');
+  assert.equal(pending.target, target);
+  session.promote(first.key, 'local/thread/real', real, 'alias');
+  const promoted = session.select('local/thread/real', real);
+  assert.equal(session.isCurrent(pending), true);
+  session.reset();
+  const next = session.begin(session.select(promoted.key, real));
+  assert.equal(session.owns(pending), false);
+  assert.equal(session.finish(pending), false);
+  assert.equal(session.isCurrent(next), true);
+  assert.equal(session.busy, true);
+});
+
+test('settings receipts only consume the queued fields they captured, including across promotion', () => {
+  const state = new ChatState(() => undefined);
+  state.queueSettings('temporary', { model: 'current', effort: 'max' });
+  state.queueSettings('temporary', { permission: 'default' });
+  const { pendingVersion } = state.settings('temporary');
+  state.queueSettings('permanent', { permission: 'plan' });
+  state.promote('temporary', 'permanent');
+  state.applySettings('permanent', { model: 'current', effort: 'max', permission: 'default' }, pendingVersion);
+  assert.equal(state.settings('permanent').pending.model, undefined);
+  assert.equal(state.settings('permanent').pending.permission, 'plan');
+
+  const empty = state.settings('empty').pendingVersion;
+  state.queueSettings('empty', { model: 'next' });
+  state.applySettings('empty', { model: 'current' }, empty);
+  assert.equal(state.settings('empty').pending.model, 'next');
+});
+
+async function fixture(t, mobile, initialAgents) {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-chat-lifecycle-'));
+  const requests = [];
+  const deferred = [];
+  let gateway;
+  let browser;
+  let scenario = { agents: initialAgents, authenticated: true, modelForThread: () => 'current' };
+  t.after(async () => {
+    for (const { reply } of deferred) reply.resolve({ json: {} });
+    try { await browser?.close(); }
+    finally {
+      try { await gateway?.close(); }
+      finally { await rm(directory, { recursive: true, force: true }); }
+    }
+  });
+  const local = { cleanup() {}, close() {}, request() { return {}; } };
+  const previousLocale = process.env.LOCALE;
+  process.env.LOCALE = 'en-US';
+  try {
+    gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory),
+      origin: 'http://localhost', listen: '127.0.0.1:0' });
+  } finally {
+    if (previousLocale === undefined) delete process.env.LOCALE;
+    else process.env.LOCALE = previousLocale;
+  }
+  browser = await chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  const page = await browser.newPage({
+    viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+  });
+  page.setDefaultTimeout(8500);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error));
+  t.after(() => assert.deepEqual(errors, []));
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const { pathname, searchParams } = new URL(request.url());
+    if (pathname === '/api/session') return route.fulfill({ json: { authenticated: scenario.authenticated, loopback: true } });
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
+      { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: scenario.agents },
+    ] } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [], stopped: [], before: null } });
+    if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles: permissions } });
+    if (pathname === '/api/chat-commands') return route.fulfill({ json: { suggestions: [] } });
+    if (pathname === model && request.method() === 'GET') {
+      const body = { model: scenario.modelForThread(searchParams.get('thread')), models, permission: permissions[0] };
+      if (searchParams.has('summary') && scenario.holdSummary) await scenario.holdSummary.promise;
+      return route.fulfill({ json: body });
+    }
+    if (![prompt, command, model, permission].includes(pathname)) return route.fulfill({ json: {} });
+    const body = request.postDataJSON();
+    requests.push({ pathname, body });
+    const pending = deferred.find((item) => item.path === pathname && !item.used);
+    if (!pending) return route.fulfill({ json: { submittedAt: Date.now() } });
+    pending.used = true;
+    pending.start.resolve(body);
+    await route.fulfill(await pending.reply.promise);
+  });
+  await page.goto('http://127.0.0.1:' + gateway.address.port + '/agents');
+  const groups = page.locator('#groups');
+  const send = page.locator('#send');
+  const input = page.locator('#chat-input');
+  return {
+    page, requests, send, input,
+    update(fields) { scenario = { ...scenario, ...fields }; },
+    hold(path) {
+      const pending = { path, start: Promise.withResolvers(), reply: Promise.withResolvers() };
+      deferred.push(pending);
+      return {
+        started: pending.start.promise,
+        resolve(json = { submittedAt: Date.now() }, status = 200) { pending.reply.resolve({ json, status }); },
+      };
+    },
+    async open(title) {
+      const mobileDetail = page.locator('#workspace[data-module="agents"][data-mobile-view="detail"]');
+      if (mobile && await mobileDetail.isVisible()) await page.locator('#back').click();
+      await groups.getByText(title, { exact: true }).click();
+      await page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
+    },
+    async writable() {
+      await page.waitForFunction(() => !document.querySelector('#send').disabled);
+    },
+    async typeAndSend(text) {
+      await input.fill(text);
+      await send.click();
+    },
+    duplicate() {
+      return page.locator('#chat-form').evaluate((form) => {
+        form.requestSubmit();
+        form.requestSubmit();
+      });
+    },
+    pendingSettings(thread) {
+      return page.evaluate((key) => JSON.parse(localStorage.getItem(key)), 'workbench-chat-v1/settings/local/thread/' + thread);
+    },
+    async changeSetting(trigger, option) {
+      await page.locator(trigger).click();
+      const form = page.locator('#sheet-body form');
+      await form.locator('.picker-button').first().click();
+      await page.locator('#picker-options').getByRole('button', { name: option, exact: true }).click();
+      await form.locator('button[type="submit"]').click();
+    },
+  };
+}
+
+for (const mobile of [false, true]) {
+  const viewport = mobile ? 'mobile' : 'desktop';
+  test(viewport + ' serializes a conversation and lets another send while its prompt is still pending', { timeout: 30_000 }, async (t) => {
+    const a = agent('alpha', 'thread-a');
+    const b = agent('beta', 'thread-b', { chatFeatures: { commands: true } });
+    const chat = await fixture(t, mobile, [a, b]);
+    const { page, input, send, requests } = chat;
+    const pendingA = chat.hold(prompt);
+    const betaPrompt = chat.hold(prompt);
+    const betaCommand = chat.hold(command);
+    await chat.open('ALPHA');
+    await chat.typeAndSend('Alpha text');
+    assert.equal((await pendingA.started).agent, 'alpha');
+    await chat.duplicate();
+    await chat.open('BETA');
+    await chat.writable();
+    await chat.typeAndSend('Beta text');
+    assert.equal((await betaPrompt.started).agent, 'beta');
+    await chat.duplicate();
+    betaPrompt.resolve();
+    await chat.writable();
+    await chat.typeAndSend('/status beta');
+    assert.equal((await betaCommand.started).agent, 'beta');
+    await chat.duplicate();
+    pendingA.resolve({ error: 'Alpha failed' }, 409);
+    await chat.open('ALPHA');
+    await page.locator('#chat-error').getByText('Alpha failed', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Alpha text');
+    await chat.open('BETA');
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await input.inputValue(), '/status beta');
+    betaCommand.resolve({ output: 'Beta command result' });
+    await page.locator('#command-result-text').getByText('Beta command result', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), '');
+    assert.deepEqual(requests.map(({ pathname, body }) => [pathname, body.agent]),
+      [[prompt, 'alpha'], [prompt, 'beta'], [command, 'beta']]);
+  });
+
+  test(viewport + ' discards a prior thread’s model response and preserves newer queued settings', { timeout: 30_000 }, async (t) => {
+    const a = agent('alpha', 'old-thread', { chatFeatures: { model: true } });
+    const chat = await fixture(t, mobile, [a]);
+    const { page, send } = chat;
+    const oldSave = chat.hold(model);
+    await chat.open('ALPHA');
+    const badge = page.locator('#chat-settings-label');
+    await badge.getByText('current', { exact: true }).waitFor();
+    await chat.changeSetting('#chat-settings', 'late');
+    assert.equal((await oldSave.started).thread, 'old-thread');
+    chat.update({
+      agents: [{ ...a, thread: 'new-thread', state: 'working' }],
+      modelForThread: (thread) => thread === 'new-thread' ? 'replacement' : 'current',
+    });
+    await badge.getByText('replacement', { exact: true }).waitFor();
+    assert.equal(await send.isDisabled(), true);
+    await chat.changeSetting('#chat-settings', 'next');
+    assert.equal((await chat.pendingSettings('new-thread')).model, 'next');
+
+    const holdSummary = Promise.withResolvers();
+    chat.update({ holdSummary });
+    try {
+      await page.locator('#chat-settings-label').evaluate((badge) => {
+        badge.dataset.lateModel = 'false';
+        new MutationObserver(() => {
+          if (badge.textContent === 'late') badge.dataset.lateModel = 'true';
+        }).observe(badge, { childList: true, subtree: true, characterData: true });
+      });
+      oldSave.resolve({ model: 'late' });
+      chat.update({ agents: [{ ...a, thread: 'new-thread' }] });
+      await chat.writable();
+      assert.equal(await badge.textContent(), 'replacement');
+      assert.equal(await badge.getAttribute('data-late-model'), 'false');
+      assert.equal((await chat.pendingSettings('new-thread')).model, 'next');
+    } finally { holdSummary.resolve(); }
+  });
+
+  test(viewport + ' protects a replacement pane’s queued permission from an old receipt', { timeout: 30_000 }, async (t) => {
+    const a = agent('alpha', 'same-thread', { chatFeatures: { permission: true } });
+    const chat = await fixture(t, mobile, [a]);
+    const { page, send } = chat;
+    const oldSave = chat.hold(permission);
+    await chat.open('ALPHA');
+    await chat.changeSetting('#chat-permission', 'Plan');
+    const oldTarget = await oldSave.started;
+    const replacement = { ...a, state: 'working', pane: { ...a.pane, key: '1.2.7.8' } };
+    assert.notEqual(oldTarget.pane, replacement.pane.key);
+    chat.update({ agents: [replacement] });
+    await page.locator('#chat').waitFor({ state: 'hidden' });
+    await chat.open('ALPHA');
+    assert.equal(await send.isDisabled(), true);
+    await chat.changeSetting('#chat-permission', 'Plan');
+    assert.equal((await chat.pendingSettings('same-thread')).permission, 'plan');
+    oldSave.resolve({});
+    chat.update({ agents: [{ ...replacement, state: 'idle' }] });
+    await chat.writable();
+    assert.equal((await chat.pendingSettings('same-thread')).permission, 'plan');
+  });
+
+  test(viewport + ' migrates a pending delivery with a temporary conversation key', { timeout: 30_000 }, async (t) => {
+    const a = agent('alpha', null);
+    const chat = await fixture(t, mobile, [a]);
+    const { page, input, send } = chat;
+    const pending = chat.hold(prompt);
+    await chat.open('ALPHA');
+    await chat.typeAndSend('Draft to keep');
+    const original = await pending.started;
+    assert.equal(original.thread, null);
+    chat.update({ agents: [{ ...a, thread: 'permanent' }] });
+    await page.locator('#chat-input[data-thread="local/thread/permanent"]').waitFor();
+    assert.equal(await send.isDisabled(), true);
+    await page.locator('#outgoing-messages [data-delivery-state="sending"]').getByText('Draft to keep').waitFor();
+    await chat.duplicate();
+    pending.resolve({ error: 'Try again' }, 409);
+    await page.locator('#chat-error').getByText('Try again', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Draft to keep');
+    const retry = chat.hold(prompt);
+    await page.locator('.delivery-retry').click();
+    const request = await retry.started;
+    assert.equal(request.thread, 'permanent');
+    assert.equal(request.requestId, original.requestId);
+    retry.resolve();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Draft to keep').waitFor();
+  });
+
+  test(viewport + ' drops a late response across account reset while a new delivery is in flight', { timeout: 30_000 }, async (t) => {
+    const chat = await fixture(t, mobile, [agent('alpha', 'thread')]);
+    const { page, input, send } = chat;
+    const old = chat.hold(prompt);
+    await chat.open('ALPHA');
+    await chat.typeAndSend('Previous account text');
+    await old.started;
+    chat.update({ authenticated: false });
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await page.locator('#login').waitFor();
+    assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('workbench-chat-v1/'))), []);
+
+    chat.update({ authenticated: true });
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await chat.open('ALPHA');
+    assert.equal(await input.inputValue(), '');
+    const fresh = chat.hold(prompt);
+    await chat.typeAndSend('New account text');
+    const request = await fresh.started;
+    old.resolve({ error: 'Late error' }, 409);
+    assert.equal(await send.isDisabled(), true);
+    fresh.resolve();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('New account text').waitFor();
+    const deliveries = await page.evaluate(() =>
+      Object.keys(localStorage).filter((key) => key.startsWith('workbench-chat-v1/delivery/')));
+    assert.deepEqual(deliveries, ['workbench-chat-v1/delivery/' + request.requestId]);
+    assert.equal(await page.getByText('Late error', { exact: true }).count(), 0);
+  });
+}
+
+test('retry keeps the original settings payload and preserves a newer selection', { timeout: 30_000 }, async (t) => {
+  const chat = await fixture(t, false, [
+    agent('alpha', 'thread', { state: 'working', chatFeatures: { model: true, sendWhileWorking: true } }),
+  ]);
+  const first = chat.hold(prompt);
+  await chat.open('ALPHA');
+  await chat.changeSetting('#chat-settings', 'late');
+  await chat.typeAndSend('Keep the original request');
+  const original = await first.started;
+  assert.equal(original.settings.model, 'late');
+  first.resolve({ error: 'The response was lost' }, 502);
+  await chat.page.locator('#chat-error').getByText('The response was lost').waitFor();
+
+  await chat.changeSetting('#chat-settings', 'next');
+  const retry = chat.hold(prompt);
+  await chat.page.locator('.delivery-retry').click();
+  const replayed = await retry.started;
+  assert.equal(replayed.requestId, original.requestId);
+  assert.deepEqual(replayed.settings, original.settings);
+  retry.resolve({ settingsApplied: true, submittedAt: Date.now() });
+  await chat.page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Keep the original request').waitFor();
+  assert.equal((await chat.pendingSettings('thread')).model, 'next');
+});

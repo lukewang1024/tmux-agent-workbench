@@ -530,6 +530,7 @@ impl Status {
 #[derive(Clone, Debug, Serialize)]
 pub struct TaskSummary {
     pub(crate) id: u64,
+    revision: u64,
     pub(crate) title: String,
     pub(crate) state: Status,
     pub(crate) pinned: bool,
@@ -605,6 +606,7 @@ pub fn task_summaries(paths: &Paths) -> Result<(TaskSort, Vec<TaskSummary>), Str
             let node = task.execution_node().map(str::to_owned);
             TaskSummary {
                 id: task.id,
+                revision: task.revision,
                 title: task.title,
                 state: task.state,
                 pinned: pins.contains(task.id),
@@ -1213,7 +1215,7 @@ mod task_list_tests {
                     id,
                     Task {
                         id,
-                        revision: 1,
+                        revision: id + 2,
                         title: format!("Task {id}"),
                         description: String::new(),
                         source: None,
@@ -1232,6 +1234,9 @@ mod task_list_tests {
 
         let read = || {
             let (sort, tasks) = task_summaries(&paths).unwrap();
+            for task in &tasks {
+                assert_eq!(serde_json::to_value(task).unwrap()["revision"], task.id + 2);
+            }
             let ids = tasks.into_iter().map(|task| task.id).collect::<Vec<_>>();
             (sort, ids)
         };

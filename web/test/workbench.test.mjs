@@ -583,6 +583,8 @@ test('completion notifications only add observed working-to-done transitions', (
   const initial = [node('local', item('a', 'working'), item('old', 'done')), node('remote', item('b', 'working'))];
   assert.deepEqual(tracker.observe(initial), { added: [], removed: [] });
   const completed = [node('local', item('a', 'done'), item('old', 'done')), node('remote', item('b', 'done'))];
+  assert.deepEqual(tracker.observe(completed.map((machine) => ({ ...machine, catalogStale: true }))),
+    { added: [], removed: [] });
   assert.deepEqual(tracker.observe(completed).added.map(({ id }) => id), ['a', 'b']);
   assert.deepEqual(tracker.observe(completed), { added: [], removed: [] });
   tracker.observe(initial);
@@ -1672,6 +1674,7 @@ test('an empty live Codex Pane accepts the first prompt and enforces the thread 
     assert.ok(tmux('capture-pane', '-pt', pane).split('\n').includes('FIRST:received'));
     thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
     assert.deepEqual(await node.sendPrompt('agent', null, text, entry.pane.key, requestId), receipt);
+    assert.deepEqual(await node.sendPrompt('agent', thread, text, entry.pane.key, requestId), receipt);
     assert.equal(tmux('capture-pane', '-pt', pane).split('\n').filter((line) => line === 'FIRST:received').length, 1);
     await assert.rejects(node.sendPrompt('agent', thread, 'different', entry.pane.key, requestId), { status: 409 });
     await assert.rejects(node.sendPrompt('agent', null, 'ignored', entry.pane.key), { status: 409 });
@@ -2436,6 +2439,19 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
         assert.ok(script.includes('./' + module + '?v=' + version));
         assert.ok(worker.includes('/' + module));
         assert.equal((await fetch(address + '/' + module + '?v=' + version)).status, 200);
+      }
+      const modules = new Map([['/app.js', script]]);
+      for (const [importer, source] of modules) {
+        for (const [, name, query] of source.matchAll(/(?:\bfrom\s*|^\s*import\s*)['"]\.\/([\w/-]+\.js)([^'"]*)['"]/gm)) {
+          const asset = '/' + name;
+          assert.equal(query, '?v=' + version, importer + ' imports ' + name);
+          assert.ok(worker.includes(JSON.stringify(asset)), asset + ' must be in the application shell');
+          if (modules.has(asset)) continue;
+          const response = await fetch(address + asset + query);
+          assert.equal(response.status, 200, asset);
+          assert.match(response.headers.get('content-type'), /^text\/javascript\b/, asset);
+          modules.set(asset, await response.text());
+        }
       }
       const panel = await fetch(address + '/link-panel.js?v=' + version).then((response) => response.text());
       assert.ok(panel.includes('./dom.js?v=' + version));

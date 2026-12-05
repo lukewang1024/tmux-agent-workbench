@@ -1,5 +1,20 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+// A list can replace its rows while the user has focus in an action menu.
+// Capture the stable control key before removing the old invoker.
+export function preserveRecordListFocus(root, dismissMenu, fallback) {
+  const invoker = dismissMenu?.(root);
+  const focused = invoker || document.activeElement;
+  const key = root.contains(focused) ? focused.dataset.listItemFocus : undefined;
+  return () => {
+    if (!key || focused.isConnected) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    const control = root.querySelector('[data-list-item-focus="' + CSS.escape(key) + '"]') || fallback;
+    control?.focus({ preventScroll: true });
+  };
+}
+
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
   state, grip, menu, disclosure, expanded, focusId,

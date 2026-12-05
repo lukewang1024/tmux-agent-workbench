@@ -13,7 +13,7 @@ export class CompletionTracker {
     const added = [];
     const removed = [];
     for (const node of nodes) {
-      if (node.state !== 'online' || !node.snapshotAvailable) continue;
+      if (node.state !== 'online' || !node.snapshotAvailable || node.catalogStale) continue;
       const previous = this.#observed.get(node.id);
       const current = new Map();
       for (const agent of node.agents || []) {
