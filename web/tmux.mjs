@@ -100,7 +100,9 @@ function needsHookReview(agent) {
 
 function closableAgent(agent) {
   return !agent.exited && !agent.stale && Boolean(agent.process)
-    && (needsHookReview(agent) || agent.base_state === 'idle' && closeStates.includes(agent.display_state));
+    && (needsHookReview(agent)
+      || agent.base_state === 'blocked' && ['authentication', 'account_ineligible'].includes(agent.reason_category)
+      || agent.base_state === 'idle' && closeStates.includes(agent.display_state));
 }
 
 function matchesThread(agent, thread) {

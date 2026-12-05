@@ -41,3 +41,12 @@ state = "idle"
 region = "bottom_non_empty_lines"
 visible = "idle"
 matcher = { line_regex = { value = "^\\s*[›❯>]\\s*$" } }
+
+[[rules]]
+id = "opencode-framed-composer"
+priority = 90
+state = "idle"
+region = "bottom_lines"
+visible = "idle"
+# The active editor shows its mode and selected model directly above the frame edge.
+matcher = { regex = { value = '(?m)^[ \t]*┃[ \t]{2,}\S[^\n]*[ \t]·[ \t]\S[^\n]*\n[ \t]*╹▀{8,}[ \t]*$' } }
