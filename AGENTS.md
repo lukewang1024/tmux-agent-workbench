@@ -1,6 +1,7 @@
 # Delivery and release
 
-- Run `sh tests/p0.sh` for the required PR gate. Run `sh tests/verify.sh`
+- Run `sh tests/p0.sh` and the Web suite in `docs/testing.md` for the
+  required PR gate. Run `sh tests/verify.sh`
   before shipping for the full P1 unit, tmux, relay, and installer suite.
   Manual CI dispatch also runs the extended Linux/macOS and platform checks.
 - Ship through a feature branch and PR; enable GitHub squash auto-merge and

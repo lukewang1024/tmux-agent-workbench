@@ -2,8 +2,8 @@
 
 Run `sh tests/p0.sh` for the required fast gate. It checks Rust library and
 binary unit tests, CLI startup, task/workspace isolation, pane routing, and
-daemon shutdown. Automatic PR and main-push CI runs this P0 suite on Ubuntu,
-with a five-minute job timeout; the stable CI gate requires only P0.
+daemon shutdown. Automatic PR and main-push CI run Native P0 on Ubuntu with a
+five-minute job timeout and the [Web suite](testing.md) in a parallel job.
 
 Run `sh tests/verify.sh` locally before shipping for the full P1 regression
 suite: formatting, all Rust tests, isolated tmux integration, relay pairing,
@@ -16,8 +16,8 @@ The required PR gate and extended Linux and Apple Silicon macOS CI build tmux
 and direction flows on the supported tmux version. The macOS source build uses
 Homebrew libevent, ncurses, utf8proc and jemalloc. Intel title-hook
 coverage also checks the current Homebrew tmux.
-The stable aggregate check is named **CI gate**; a failed, skipped, or cancelled
-platform prevents it from passing.
+The stable aggregate check **CI gate** passes only when both Native P0 and the
+Web job succeed.
 
 `main` requires a PR, an up-to-date branch, and CI gate, including for admins.
 There is no mandatory reviewer count for this personal repository. Enable
