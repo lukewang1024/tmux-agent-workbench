@@ -324,3 +324,27 @@ for (const mobile of [false, true]) {
     assert.equal(await page.getByText('Late error', { exact: true }).count(), 0);
   });
 }
+
+test('retry keeps the original settings payload and preserves a newer selection', { timeout: 30_000 }, async (t) => {
+  const chat = await fixture(t, false, [
+    agent('alpha', 'thread', { state: 'working', chatFeatures: { model: true, sendWhileWorking: true } }),
+  ]);
+  const first = chat.hold(prompt);
+  await chat.open('ALPHA');
+  await chat.changeSetting('#chat-settings', 'late');
+  await chat.typeAndSend('Keep the original request');
+  const original = await first.started;
+  assert.equal(original.settings.model, 'late');
+  first.resolve({ error: 'The response was lost' }, 502);
+  await chat.page.locator('#chat-error').getByText('The response was lost').waitFor();
+
+  await chat.changeSetting('#chat-settings', 'next');
+  const retry = chat.hold(prompt);
+  await chat.page.locator('.delivery-retry').click();
+  const replayed = await retry.started;
+  assert.equal(replayed.requestId, original.requestId);
+  assert.deepEqual(replayed.settings, original.settings);
+  retry.resolve({ settingsApplied: true, submittedAt: Date.now() });
+  await chat.page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Keep the original request').waitFor();
+  assert.equal((await chat.pendingSettings('thread')).model, 'next');
+});

@@ -252,6 +252,16 @@ export class ChatState {
     return { pending: pendingVersion?.payload, pendingVersion, model: this.#models.get(key), permission: this.#permissions.get(key) };
   }
 
+  pendingVersionFor(key, settings) {
+    const current = this.#pendingSettings.get(key);
+    if (!current || !settings) return null;
+    const { model, permission } = current;
+    return {
+      model: model?.model === settings.model && model?.effort === settings.effort ? model : undefined,
+      permission: permission?.permission === settings.permission ? permission : undefined,
+    };
+  }
+
   observeModel(key, model) { this.#models.set(key, model); }
 
   observeSettings(key, { model, effort, label, speed, models, permission }) {
@@ -345,11 +355,13 @@ export class ChatState {
       entry.state === 'failed' && entry.text === text && entry.match === match && sameImages(entry.images, images));
   }
 
-  beginDelivery(key, { text, images = [], quote, previous, after, replaceDraft }) {
+  beginDelivery(key, { text, images = [], quote, previous, settings, after, replaceDraft }) {
     const entries = this.deliveries(key);
     if (previous && (previous.state !== 'failed' || !entries.includes(previous))) return null;
     const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
       ...(images.length && { images }), ...(quote && { quote }) };
+    // A retry uses the original payload even if a newer setting is queued.
+    if (!Object.hasOwn(entry, 'settings')) entry.settings = settings ? { ...settings } : null;
     entry.state = 'sending';
     entry.startedAt = Date.now();
     entry.after = after;

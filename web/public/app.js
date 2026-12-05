@@ -3723,15 +3723,17 @@ async function send(text = chatInput.value, retry = null) {
       await loadHistory();
       if (!chatSession.isCurrent(operation) || disconnected) return;
     }
-    const { pending, pendingVersion } = chatState.settings(operation.key);
-    const requestedSettings = (features.model || features.permission) ? pending : undefined;
+    const { pending } = chatState.settings(operation.key);
     const now = chatSession.transcript;
     const delivery = chatState.beginDelivery(operation.key, {
-      text, images, quote, previous, after: operation.target.thread && now.loaded ? now.latest + 1 : null,
+      text, images, quote, previous, settings: (features.model || features.permission) ? pending : undefined,
+      after: operation.target.thread && now.loaded ? now.latest + 1 : null,
       replaceDraft: !retry && chatState.draftVersion(operation.key) === draftVersion && chatInput.value === text,
     });
     if (!delivery) return;
     entry = delivery.entry;
+    const requestedSettings = entry.settings ?? undefined;
+    const pendingVersion = chatState.pendingVersionFor(operation.key, requestedSettings);
     exitMessageSelection();
     if (delivery.clearDraft) chatInput.value = '';
     paintComposer();
