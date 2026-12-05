@@ -110,9 +110,8 @@ def main():
             assert close(pane, key="1.2.3.4").returncode != 0
             for title in ("⠋ Working", "Action Required"):
                 tmux("select-pane", "-t", pane, "-T", title)
-                for identity in (target, None):
-                    refused = close(pane, identity)
-                    assert refused.returncode != 0 and "Only idle or done" in refused.stderr, refused
+                refused = close(pane)
+                assert refused.returncode != 0 and "Only idle or done" in refused.stderr, refused
             tmux("select-pane", "-t", pane, "-T", "Idle")
             closed = close(pane, target)
             assert closed.returncode == 0, closed.stderr
@@ -159,7 +158,7 @@ def main():
                     assert "Hooks need review" in viewport and not any(
                         line.strip() for line in viewport.splitlines()[-40:]
                     ), viewport
-                result = close(pane, row["instance_id"])
+                result = close(pane)
                 assert (result.returncode == 0) == allowed, result
                 if not allowed:
                     assert "Only idle or done" in result.stderr, result
@@ -167,7 +166,8 @@ def main():
                     result = close_group(session, pane, blocked_window)
                     assert result.returncode != 0 and "Only idle or done" in result.stderr, result
                     assert close_group(session, pane).returncode != 0
-                tmux("kill-pane", "-t", pane)
+                    assert close(pane, row["instance_id"]).returncode == 0
+                    tmux("kill-pane", "-t", pane)
             spare, shell = tmux("new-session", "-d", "-s", "spare", "-PF",
                                 "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
             assert close_group(spare, shell, key="1.2.3.4").returncode != 0
@@ -248,7 +248,8 @@ def main():
                 assert row["kind"] == kind and row["instance_id"] in sidebar_ids, row
                 if kind in {"pi", "antigravity"}:
                     assert row["display_state"] == "unknown", row
-                    assert close(pane, row["instance_id"]).returncode != 0
+                    assert close(pane).returncode != 0
+                    assert close(pane, row["instance_id"]).returncode == 0
             opencode = root / "opencode"
             shutil.copyfile(agent, opencode)
             opencode.chmod(0o700)
@@ -280,8 +281,11 @@ def main():
                     changed = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
                     renamed.rename(root / command)
                     assert changed and changed.get("rule_id") == expected, changed
+                if not allowed:
+                    result = close(pane)
+                    assert result.returncode != 0, (command, expected, result)
                 result = close(pane, row["instance_id"])
-                assert (result.returncode == 0) == allowed, (command, expected, result)
+                assert result.returncode == 0, (command, expected, result)
                 tmux("kill-pane", "-t", pane)
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()

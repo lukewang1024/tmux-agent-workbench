@@ -49,7 +49,11 @@ pub(crate) fn accepts_terminal_input(agent: &AgentProcess) -> bool {
     })
 }
 
-/// Manual close also supports foreground CLIs whose state is verified from the pane.
+pub(crate) fn is_live_agent(agent: &AgentProcess) -> bool {
+    matches_live_process(agent, |_| true)
+}
+
+/// Whole-pane closes also support foreground CLIs whose state is verified from the pane.
 pub(crate) fn can_close_foreground(agent: &AgentProcess) -> bool {
     foreground_ids_for_pids(&[agent.fingerprint.pid]).contains(&agent.fingerprint.pid)
         && matches_live_process(agent, |process| match agent.kind {

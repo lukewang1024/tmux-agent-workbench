@@ -795,12 +795,12 @@ fn event_loop(
                             && list.navigation.selection_visible
                             && let Some(entry) = list.selected_entry()
                         {
-                            if !entry.startup_review
+                            if kind == Kind::Pane
+                                && !entry.startup_review
                                 && matches!(
                                     entry.state,
                                     DisplayState::Working | DisplayState::Blocked
                                 )
-                                || kind == Kind::Agent && entry.state == DisplayState::Unknown
                             {
                                 list.error = Some(
                                     tr(

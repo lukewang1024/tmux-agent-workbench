@@ -734,6 +734,59 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
+test('Agent close allows every state and confirms higher-risk stops twice', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
+  const agents = states.map((state, index) => ({ id: 'agent-' + String(index).padStart(24, '0'),
+    title: 'Agent ' + state, state, kind: state === 'unknown' ? 'antigravity' : 'codex', canClose: true,
+    pane: { key: '1.2.' + (3 + index) + '.4', pane: '%' + (3 + index), session: '$2', window: '@6' },
+  }));
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: agents.filter((agent) =>
+      !requests.some((request) => request.agent === agent.id)), sidebar: {} };
+    assert.equal(method, 'close-target');
+    requests.push(input);
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    serviceWorkers: 'block' });
+  try {
+    await page.goto(origin + '/agents');
+    const modal = page.locator('#overlay');
+    const close = modal.getByRole('button', { name: 'Close Agent', exact: true });
+    const closeAnyway = modal.getByRole('button', { name: 'Close anyway', exact: true });
+    for (const current of agents) {
+      const row = page.locator('#groups .record-row').filter({ hasText: current.title });
+      const open = async () => {
+        await row.locator('.item-menu').tap();
+        await close.tap();
+      };
+      const before = requests.length;
+      await open();
+      if (current.state !== 'idle') {
+        await close.tap();
+        await closeAnyway.waitFor();
+        assert.equal(requests.length, before);
+        if (current.state === 'unknown') {
+          assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
+          await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
+          assert.equal(requests.length, before);
+          await open();
+          await close.tap();
+        }
+      }
+      const confirm = current.state === 'idle' ? close : closeAnyway;
+      const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
+      assert.ok(response.ok());
+      assert.equal(requests.length, before + 1);
+      assert.equal(requests.at(-1).agent, current.id);
+      assert.equal(requests.at(-1).pane, current.pane.key);
+    }
+  } finally { await page.close(); }
+});
+
 test('Session, Window, and Pane close menus confirm and send the scoped target', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
