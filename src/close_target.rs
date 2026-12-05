@@ -51,14 +51,6 @@ impl Target<'_> {
         let agent = tree
             .agents_for_roots(&[live.root], &aliases)
             .remove(&live.root);
-        if !tree.only_agent_in_pane(live.root, &aliases, agent.as_ref()) {
-            return Err(if self.agent.is_some() {
-                CHANGED
-            } else {
-                UNVERIFIED
-            }
-            .into());
-        }
         if let Some(id) = self.agent {
             return match agent {
                 Some(agent)
@@ -68,6 +60,9 @@ impl Target<'_> {
                 }
                 _ => Err(CHANGED.into()),
             };
+        }
+        if !tree.only_agent_in_pane(live.root, &aliases, agent.as_ref()) {
+            return Err(UNVERIFIED.into());
         }
         let mut hook_idle = false;
         let mut startup_review = false;

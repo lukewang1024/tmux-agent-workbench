@@ -250,6 +250,34 @@ def main():
                     assert row["display_state"] == "unknown", row
                     assert close(pane).returncode != 0
                     assert close(pane, row["instance_id"]).returncode == 0
+            if node:
+                wrapper = root / "codex"
+                wrapper.write_text(
+                    "const {spawn} = require('node:child_process');\n"
+                    "const child = spawn(process.argv[2], [], {detached: true, stdio: 'ignore'});\n"
+                    "child.once('spawn', () => console.log('› Ask Codex to do anything'));\n"
+                    "const stop = () => { child.kill(); process.exit(0); };\n"
+                    "process.once('SIGTERM', stop); process.once('SIGHUP', stop);\n"
+                    "setInterval(() => {}, 1000);\n"
+                )
+                group_pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(wrapper), agent)
+                for _ in range(40):
+                    row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == group_pane), None)
+                    if row and row["display_state"] == "idle":
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(row)
+                refused = close(group_pane)
+                assert refused.returncode != 0 and "Only idle or done" in refused.stderr, refused
+                exact = close(group_pane, row["instance_id"])
+                assert exact.returncode == 0, exact.stderr
+                for _ in range(40):
+                    if not any(item["target"]["pane_id"] == group_pane for item in observe()["agents"]):
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("the confirmed process remained active")
             opencode = root / "opencode"
             shutil.copyfile(agent, opencode)
             opencode.chmod(0o700)
