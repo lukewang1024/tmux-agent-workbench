@@ -3,7 +3,8 @@ import { sessionPinKey } from './public/pin-order.js';
 
 const states = ['blocked', 'done', 'working', 'idle'];
 const fixedPinNames = ['Inbox', 'Retrospective'];
-const freshFor = 850;
+const requestCooldown = 850;
+const freshFor = 5_000;
 const retainFor = 15_000;
 
 export function withAssistantTitles(catalog, title) {
@@ -88,6 +89,7 @@ export class WorkspaceCatalog {
     for (const entry of this.#nodes.get(id)?.filters.values() || []) {
       entry.next = 0;
       entry.refresh = null;
+      entry.latest = undefined;
     }
   }
 
@@ -129,7 +131,7 @@ export class WorkspaceCatalog {
       if (current()) entry.latest = undefined;
     }).finally(() => {
       if (!current()) return;
-      entry.next = this.now() + freshFor;
+      entry.next = this.now() + requestCooldown;
       entry.refresh = null;
     });
     // All callers share both the query and its initial waiting period.
@@ -159,11 +161,14 @@ export class WorkspaceCatalog {
       const state = this.#nodes.get(info.id);
       if (state?.machine !== this.lookup(info.id)) return { ...info, snapshotAvailable: false };
       const entry = state?.filters.get(key);
-      const fresh = entry?.next > this.now() && entry.latest;
-      if (fresh && fresh.snapshotAvailable !== false) return { ...fresh, ...info };
       const good = entry?.lastGood;
-      if (good && this.now() - good.at < retainFor) return { ...good.payload, ...info, catalogStale: true };
-      return { ...fresh, ...info, snapshotAvailable: false };
+      const age = good ? this.now() - good.at : Infinity;
+      // A regular refresh can outlast the HTTP wait. The previous successful
+      // snapshot remains recent until its age, a failure, or a write says otherwise.
+      if (age < freshFor && entry.latest === good.payload) return { ...good.payload, ...info };
+      if (age < retainFor) return { ...good.payload, ...info, catalogStale: true };
+      const unavailable = entry?.latest?.snapshotAvailable === false ? entry.latest : undefined;
+      return { ...unavailable, ...info, snapshotAvailable: false };
     });
     return { nodes };
   }

@@ -49,21 +49,60 @@ test('catalog single-flights clients per node and filter, keeping a bounded stal
   await slow.promise;
   assert.equal((await service.read(['idle', 'done'], both)).nodes[1].agents[0].title, 'peer-first');
 
-  now += 1000;
+  now = 4000;
   slow = Promise.withResolvers();
   const late = await service.read(['idle', 'done'], both);
   assert.equal(late.nodes[0].agents[0].title, 'local-2done/idle');
   assert.equal(late.nodes[1].agents[0].title, 'peer-first');
-  assert.equal(late.nodes[1].catalogStale, true);
-  now += 15_001;
+  assert.equal(late.nodes[1].catalogStale, undefined);
+
+  now = 5200;
+  slow.resolve(catalog('peer-second'));
+  await delay(0);
+  now = 7000;
+  slow = Promise.withResolvers();
+  const nextPoll = await service.read(['idle', 'done'], both);
+  assert.equal(nextPoll.nodes[1].agents[0].title, 'peer-second');
+  assert.equal(nextPoll.nodes[1].catalogStale, undefined);
+
+  now = 12001;
+  const stale = await service.read(['idle', 'done'], both);
+  assert.equal(stale.nodes[1].agents[0].title, 'peer-second');
+  assert.equal(stale.nodes[1].catalogStale, true);
+  now = 20201;
   assert.deepEqual((await service.read(['idle', 'done'], both)).nodes[1], {
     id: 'peer', state: 'online', snapshotAvailable: false,
   });
 
   const isolated = await service.read(['working'], withScope('local'));
-  assert.equal(isolated.nodes[0].agents[0].title, 'local-4working');
-  assert.equal(slowReads, 2);
+  assert.equal(isolated.nodes[0].agents[0].title, 'local-6working');
+  assert.equal(slowReads, 3);
   slow.resolve(catalog('peer-late'));
+});
+
+test('a failed or invalidated catalog read makes even a recent snapshot stale until renewed', async () => {
+  let now = 1000;
+  let reply = () => catalog('initial');
+  const peer = { request: () => reply() };
+  const service = new WorkspaceCatalog({
+    inventory: () => [{ id: 'peer', state: 'online' }],
+    lookup: () => peer, pinnedOrders: () => ({}), wait: 15, now: () => now,
+  });
+  const read = async () => (await service.read([], withScope('peer'))).nodes[0];
+  assert.equal((await read()).catalogStale, undefined);
+  now = 2000;
+  reply = () => { throw new Error('Local fixture lost its catalog'); };
+  assert.equal((await read()).catalogStale, true);
+  now = 3000;
+  reply = () => catalog('renewed');
+  assert.equal((await read()).catalogStale, undefined);
+  const held = Promise.withResolvers();
+  reply = () => held.promise;
+  service.invalidate('peer');
+  const afterWrite = await read();
+  assert.equal(afterWrite.agents[0].title, 'renewed');
+  assert.equal(afterWrite.catalogStale, true);
+  held.resolve(catalog('after write'));
 });
 
 test('a directory mutation starts a fresh read only for its node and discards the pre-mutation reply', async () => {
