@@ -312,6 +312,7 @@
     "waitingForPairing": "Waiting for the node to pair.",
     "nodeReconnect": "The list will refresh when the node reconnects.",
     "snapshotUnavailable": "The Workbench snapshot is currently unavailable.",
+    "snapshotDelayed": "Snapshot delayed",
     "noSessions": "No sessions yet.",
     "loadingWorkspace": "Loading machines and sessions…",
     "readingHistory": "Loading conversation history…",

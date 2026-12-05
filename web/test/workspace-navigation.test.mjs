@@ -2790,9 +2790,10 @@ test('record menus close and restore focus when desktop or touch rows are replac
     });
     page.setDefaultTimeout(8000);
     let agents = [first, second];
+    let catalogStale = false;
     try {
       await page.route('**/api/workspace', (route) => route.fulfill({ json: {
-        nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents }],
+        nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, catalogStale, agents }],
       } }));
       await page.goto(origin + '/agents');
       const trigger = page.locator('#groups .record-row').filter({ hasText: first.title }).locator('.item-menu');
@@ -2800,7 +2801,9 @@ test('record menus close and restore focus when desktop or touch rows are replac
       if (mobile) await trigger.tap(); else await trigger.click();
       await menu.waitFor();
       agents = [first, { ...second, title: 'Updated second agent' }];
+      catalogStale = true;
       await page.locator('#groups').getByText('Updated second agent').waitFor();
+      await page.locator('#groups .group-count').filter({ hasText: 'Snapshot delayed' }).waitFor();
       await menu.waitFor({ state: 'hidden' });
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await trigger.evaluate((button) => document.activeElement === button), true);

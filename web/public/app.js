@@ -1434,7 +1434,8 @@ function paintCollection() {
       }) : nodeStates[machine.state];
     const name = make('span', 'group-name', machine.name);
     name.dataset.tooltipOverflow = '';
-    heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', count));
+    const label = machine.state === 'online' && machine.catalogStale ? t('snapshotDelayed') : count;
+    heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', label));
     header.append(heading);
     const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
     const rack = pinned.length ? make('div', 'pinned-records scrollable') : null;
