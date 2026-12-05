@@ -2,23 +2,14 @@ import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
-const codexControls = ['permission', 'speed'];
 const managedTarget = (target) => target !== 'agent';
 const option = (value, label = value) => ({ value, label });
 const effortOptions = (provider, model) => provider.models.find(({ id }) => id === model)?.efforts || [];
 
-function compatibleProviders(options, target) {
-  return (options.providers || []).filter((provider) => provider.id !== 'gemini'
-    && (!managedTarget(target) || (provider.managed ?? provider.id === 'codex')))
-    .map((provider) => ({ ...provider,
-      models: provider.models || (provider.id === 'codex' ? options.models : null) || [],
-      controls: provider.controls || (provider.id === 'codex' ? codexControls : []),
-    }));
-}
-
 function preserveProfile(settings, provider, target) {
   const savedModel = settings?.model || '';
-  const model = provider.customModel === false && !provider.models.some(({ id }) => id === savedModel) ? '' : savedModel;
+  const model = provider.modelWritable === false
+    || (provider.customModel === false && !provider.models.some(({ id }) => id === savedModel)) ? '' : savedModel;
   const effort = model && effortOptions(provider, model).includes(settings?.effort) ? settings.effort : '';
   return {
     tool: provider.id, preset: 'single', ...(model && { model }), ...(effort && { effort }),
@@ -96,7 +87,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     try {
       const data = await load(node, target);
       if (generation !== expected) return;
-      providers = compatibleProviders(data, target);
+      providers = data.providers.filter((provider) => !managedTarget(target) || provider.managed);
       if (!providers.length) throw new Error(t('noAgentLauncher'));
       const roleProfile = target === 'direction' ? data.lastDirection : target === 'executor' ? data.lastExecutor : null;
       const saved = [roleProfile, data.lastAgent].find((item) => item?.preset === 'single' && !item.recommendation
@@ -169,8 +160,11 @@ export function launchFields({ t, target, load, update, setPicker }) {
     };
     const setProviderFields = (settings) => {
       const provider = currentProvider();
-      const modelOptions = [cliDefault, ...provider.models.map((item) => modelPickerOption(item, t))];
-      if (provider.customModel !== false) modelOptions.push(option(customModel, t('customLaunchModel')));
+      const modelOptions = [cliDefault];
+      if (provider.modelWritable !== false) {
+        modelOptions.push(...provider.models.map((item) => modelPickerOption(item, t)));
+        if (provider.customModel !== false) modelOptions.push(option(customModel, t('customLaunchModel')));
+      }
       const initial = settings?.model || '';
       modelText.value = initial && !provider.models.some(({ id }) => id === initial) ? initial : '';
       setPicker(model, t('model'), modelOptions, modelText.value ? customModel : initial, () => {
@@ -178,6 +172,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
         updateEffort();
         if (!custom.hidden) modelText.focus();
       });
+      model.disabled = modelOptions.length === 1;
       updateCustom();
       updateEffort(settings?.effort);
       permissionField.hidden = !provider.controls.includes('permission');

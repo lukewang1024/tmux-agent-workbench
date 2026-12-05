@@ -1,0 +1,170 @@
+import { isDirectionOwner } from './public/agent-roles.js';
+import { sessionPinKey } from './public/pin-order.js';
+
+const states = ['blocked', 'done', 'working', 'idle'];
+const fixedPinNames = ['Inbox', 'Retrospective'];
+const freshFor = 850;
+const retainFor = 15_000;
+
+export function withAssistantTitles(catalog, title) {
+  const pinned = catalog.pinnedAgents || [];
+  const assistants = new Set(pinned.filter((card) => card.assistant).map((card) => card.id));
+  if (!assistants.size) return catalog;
+  return {
+    ...catalog,
+    agents: catalog.agents?.map((agent) => assistants.has(agent.id) ? { ...agent, title } : agent),
+    pinnedAgents: pinned.map((card) => card.assistant ? { ...card, title } : card),
+  };
+}
+
+function legacyPinKey(pin) {
+  if (!pin.pane?.key || pin.exited || pin.stale) return undefined;
+  return pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key;
+}
+
+function orderPins(pins, savedOrder) {
+  const order = Array.isArray(savedOrder) ? savedOrder : [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  return pins.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
+}
+
+export function orderedSessionPins(catalog, savedOrder) {
+  const keys = new Map((catalog.sessions || []).map((session) => [session.id, sessionPinKey(session)]));
+  return orderPins((catalog.sidebar?.pinnedSessions || []).map((id) => ({ id, pinOrderKey: keys.get(id) })), savedOrder);
+}
+
+function orderedAgentPins(pins, savedOrder, shared = false) {
+  const fixed = [];
+  const other = [];
+  for (const pin of pins) {
+    const fixedRank = isDirectionOwner(pin) || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
+    if (fixedRank >= 0 || pin.fixedPin) {
+      fixed.push({ pin: { ...pin, fixedPin: true, pinOrderKey: undefined },
+        fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });
+      continue;
+    }
+    const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
+    other.push({ ...pin, pinOrderKey: key });
+  }
+  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...orderPins(other, savedOrder)];
+}
+
+export class WorkspaceCatalog {
+  #nodes = new Map();
+  #migrations = new WeakMap();
+
+  constructor({ inventory, lookup, pinnedOrders, assistantTitle, wait = 300, now = Date.now }) {
+    this.inventory = inventory;
+    this.lookup = lookup;
+    this.pinnedOrders = pinnedOrders;
+    this.assistantTitle = assistantTitle;
+    this.wait = wait;
+    this.now = now;
+  }
+
+  async agentPins(machine, catalog, savedOrder) {
+    const pins = catalog.pinnedAgents || [];
+    if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
+    if (catalog.sharedPinOrder) this.#migrations.delete(machine);
+    if (!catalog.sharedPinOrder && catalog.snapshotAvailable !== false && Array.isArray(savedOrder) && savedOrder.length) {
+      // A legacy Web build can know a thread alias that was absent in Core.
+      const aliases = new Map(pins.filter((pin) => pin.pinOrderKey).map((pin) => [legacyPinKey(pin), pin.pinOrderKey]));
+      const order = [...new Set(savedOrder.map((key) => aliases.get(key) || key))];
+      let seeding = this.#migrations.get(machine);
+      if (!seeding) {
+        seeding = Promise.resolve().then(() => machine.request('seed-pinned-agent-order', { order }));
+        this.#migrations.set(machine, seeding);
+        // A later retry can seed when the underlying Core operation failed.
+        seeding.catch(() => {
+          if (this.#migrations.get(machine) === seeding) this.#migrations.delete(machine);
+        });
+      }
+      return orderedAgentPins(pins, await seeding, true);
+    }
+    return orderedAgentPins(pins, undefined, true);
+  }
+
+  invalidate(id) {
+    for (const entry of this.#nodes.get(id)?.filters.values() || []) {
+      entry.next = 0;
+      entry.refresh = null;
+    }
+  }
+
+  forget(id, machine) {
+    if (this.#nodes.get(id)?.machine === machine) this.#nodes.delete(id);
+  }
+
+  #entry(id, machine, key) {
+    let state = this.#nodes.get(id);
+    if (state?.machine !== machine) {
+      state = { machine, filters: new Map() };
+      this.#nodes.set(id, state);
+    }
+    if (!state.filters.has(key)) state.filters.set(key, { next: 0 });
+    return state.filters.get(key);
+  }
+
+  #load(id, machine, hidden, entry) {
+    if (entry.refresh || entry.next > this.now()) return entry.refresh?.visible;
+    const refresh = {};
+    entry.refresh = refresh;
+    const current = () => entry.refresh === refresh && this.lookup(id) === machine;
+    const task = Promise.resolve().then(async () => {
+      if (!current()) return;
+      const raw = await machine.request('catalog', { hidden });
+      if (!current()) return;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid workspace catalog');
+      const display = withAssistantTitles(raw, this.assistantTitle);
+      const payload = {
+        ...display,
+        ...(display.pinnedAgents && { pinnedAgents: await this.agentPins(machine, display, this.pinnedOrders('agent')[id]) }),
+        ...(display.sidebar && { sidebar: { ...display.sidebar,
+          pinnedSessions: orderedSessionPins(display, this.pinnedOrders('session')[id]).map(({ id }) => id) } }),
+      };
+      if (!current()) return;
+      entry.latest = payload;
+      if (payload.snapshotAvailable !== false) entry.lastGood = { payload, at: this.now() };
+    }).catch(() => {
+      if (current()) entry.latest = undefined;
+    }).finally(() => {
+      if (!current()) return;
+      entry.next = this.now() + freshFor;
+      entry.refresh = null;
+    });
+    // All callers share both the query and its initial waiting period.
+    refresh.visible = new Promise((resolve) => {
+      const timer = setTimeout(resolve, this.wait);
+      void task.then(() => { clearTimeout(timer); resolve(); });
+    });
+    return refresh.visible;
+  }
+
+  async read(requested, readRange) {
+    const hidden = states.filter((state) => requested.includes(state));
+    const key = hidden.join(',');
+    const canRead = readRange();
+    const allowed = new Set();
+    const waits = [];
+    for (const { id, state } of this.inventory()) {
+      if (!canRead(id)) continue;
+      allowed.add(id);
+      const machine = state === 'online' && this.lookup(id);
+      if (machine) waits.push(this.#load(id, machine, hidden, this.#entry(id, machine, key)));
+    }
+    await Promise.all(waits);
+    const stillAllowed = readRange();
+    const nodes = this.inventory().filter(({ id }) => allowed.has(id) && stillAllowed(id)).map((info) => {
+      if (info.state !== 'online') return info;
+      const state = this.#nodes.get(info.id);
+      if (state?.machine !== this.lookup(info.id)) return { ...info, snapshotAvailable: false };
+      const entry = state?.filters.get(key);
+      const fresh = entry?.next > this.now() && entry.latest;
+      if (fresh && fresh.snapshotAvailable !== false) return { ...fresh, ...info };
+      const good = entry?.lastGood;
+      if (good && this.now() - good.at < retainFor) return { ...good.payload, ...info, catalogStale: true };
+      return { ...fresh, ...info, snapshotAvailable: false };
+    });
+    return { nodes };
+  }
+}

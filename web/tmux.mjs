@@ -1,5 +1,6 @@
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -11,6 +12,7 @@ import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { CoreCapabilities, coreSnapshot, unknownCoreCommand, unsupportedNodeOperation } from './node-compat.mjs';
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
@@ -105,6 +107,12 @@ function matchesThread(agent, thread) {
   return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
 }
 
+function promptFingerprint(text, images, settings) {
+  // Labels belong to the browser's presentation. These are the settings the node can apply.
+  const { model, effort, permission } = settings ?? {};
+  return createHash('sha256').update(JSON.stringify([text, imageFingerprint(images), model, effort, permission])).digest('hex');
+}
+
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
@@ -179,11 +187,8 @@ export class LocalNode {
   queueReads = new Map();
   conversationGoals = new Map();
   commandLists = new Map();
-  subdirectionSupport = null;
-  agentMoveSupport = null;
+  coreCapabilities = new CoreCapabilities((args, options) => this.coreCommand(args, options));
   confirmationRead = null;
-  confirmationSkipSupport = null;
-  groupCloseSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -251,31 +256,16 @@ export class LocalNode {
     const states = sidebarStates.filter((state) => hidden.includes(state));
     const key = states.join(',');
     if (!fresh && this.recentSnapshot?.key === key && this.recentSnapshot.expires > Date.now()) return this.recentSnapshot.task;
-    const task = (async () => {
-      const args = ['snapshot', '--json'];
-      if (this.observeSnapshot) args.push('--observe');
-      let stdout;
-      try {
-        stdout = await this.coreCommand([...args, '--sidebar', ...states.flatMap((state) => ['--hide-state', state])]);
-      } catch (error) {
-        // Older cores still provide the normal agent and session catalog.
-        if (!/(?:unexpected|unknown) argument '--sidebar'/.test(error.stderr || '')) throw error;
-        stdout = await this.coreCommand(args);
-      }
-      const data = JSON.parse(stdout);
-      if (data.schema_version !== 1 || !Array.isArray(data.agents) || !Array.isArray(data.sessions)) {
-        throw new Error('Unsupported Workbench snapshot.');
-      }
-      return data;
-    })();
+    const args = ['snapshot', '--json'];
+    if (this.observeSnapshot) args.push('--observe');
+    const task = this.coreCapabilities.snapshot(args, states);
     this.recentSnapshot = { key, expires: Date.now() + 850, task };
     return task;
   }
 
   async completionCandidates({ after }) {
     const args = ['snapshot', '--json', ...(this.observeSnapshot ? ['--observe'] : [])];
-    const data = JSON.parse(await this.coreCommand(args));
-    if (data.schema_version !== 1 || !Array.isArray(data.agents)) throw new Error('Unsupported Workbench snapshot.');
+    const data = coreSnapshot(await this.coreCommand(args), false);
     return data.agents.flatMap((agent) => {
       const event = agent.attention;
       return agent.display_state === 'done' && !agent.exited && !agent.stale
@@ -289,26 +279,18 @@ export class LocalNode {
   }
 
   supportsSubdirectionCreation() {
-    if (this.subdirectionSupport?.until > Date.now()) return this.subdirectionSupport.task;
-    const task = this.coreCommand(['direction', 'add-subdirection', '--help'])
-      .then((help) => /^[ \t]*Usage: .* direction add-subdirection(?:\s|$)/m.test(help)).catch(() => false);
-    this.subdirectionSupport = { task, until: Date.now() + 30_000 };
-    return task;
+    return this.coreCapabilities.supports(['direction', 'add-subdirection']);
   }
 
   supportsAgentMove() {
-    if (this.agentMoveSupport?.until > Date.now()) return this.agentMoveSupport.task;
-    const task = this.coreCommand(['web-move-agent', '--help'])
-      .then((help) => /^[ \t]*Usage: .* web-move-agent(?:\s|$)/m.test(help)).catch(() => false);
-    this.agentMoveSupport = { task, until: Date.now() + 30_000 };
-    return task;
+    return this.coreCapabilities.supports(['web-move-agent']);
   }
 
   confirmationCounts() {
     if (this.confirmationRead?.until > Date.now()) return this.confirmationRead.task;
     const receipt = { until: Date.now() + 850 };
     receipt.task = this.coreCommand(['web-confirmations', 'counts']).then(JSON.parse).catch((error) => {
-      if (/unrecognized subcommand|unknown command/.test(error.stderr || '')) receipt.until = Date.now() + 30_000;
+      if (unknownCoreCommand(error)) receipt.until = Date.now() + 30_000;
       return null;
     });
     this.confirmationRead = receipt;
@@ -316,19 +298,11 @@ export class LocalNode {
   }
 
   supportsConfirmationSkip() {
-    if (this.confirmationSkipSupport?.until > Date.now()) return this.confirmationSkipSupport.task;
-    const task = this.coreCommand(['web-confirmations', 'skip', '--help'], { useTmux: false })
-      .then((help) => /^[ \t]*Usage: .* web-confirmations skip(?:\s|$)/m.test(help)).catch(() => false);
-    this.confirmationSkipSupport = { task, until: Date.now() + 30_000 };
-    return task;
+    return this.coreCapabilities.supports(['web-confirmations', 'skip'], { useTmux: false });
   }
 
   supportsGroupClose() {
-    if (this.groupCloseSupport?.until > Date.now()) return this.groupCloseSupport.task;
-    const task = this.coreCommand(['close-group', '--help'], { useTmux: false })
-      .then((help) => /^[ \t]*Usage: .* close-group(?:\s|$)/m.test(help)).catch(() => false);
-    this.groupCloseSupport = { task, until: Date.now() + 30_000 };
-    return task;
+    return this.coreCapabilities.supports(['close-group'], { useTmux: false });
   }
 
   async catalog(fresh = false, hidden = []) {
@@ -1036,16 +1010,23 @@ export class LocalNode {
       throw new Failure(400, 'Enter a text message under 16 KB.');
     }
     if (requestId != null && !hasThread(requestId)) throw new Failure(400, 'Invalid message request ID.');
-    const receiptKey = requestId && [agentId, paneKey, requestId].join('/');
-    const fingerprint = imageFingerprint(images);
+    if (!requestId) return this.deliverPrompt(agentId, thread, text, paneKey, settings, images);
+    const receiptKey = requestId.toLowerCase();
+    const target = { agentId, paneKey, thread: thread ?? null };
+    const fingerprint = promptFingerprint(text, images, settings);
     const previous = this.promptReceipts.get(receiptKey);
     if (previous) {
-      if (previous.text !== text || previous.fingerprint !== fingerprint) throw new Failure(409, 'A message request ID was reused with different content.');
+      if (previous.target.agentId !== agentId || previous.target.paneKey !== paneKey || previous.fingerprint !== fingerprint
+          || !await this.matchesPromptReceipt(previous, target.thread)) {
+        throw new Failure(409, 'A message request ID was reused with different content.');
+      }
       return previous.delivery;
     }
-    const delivery = this.deliverPrompt(agentId, thread, text, paneKey, settings, images);
-    if (!receiptKey) return delivery;
-    const receipt = { text, fingerprint, delivery, complete: false };
+    const receipt = { target, fingerprint, complete: false };
+    const delivery = this.deliverPrompt(agentId, thread, text, paneKey, settings, images, (entry) => {
+      if (!target.thread && !entry.thread) receipt.unboundProcess = this.agentProcesses.get(entry);
+    });
+    receipt.delivery = delivery;
     this.promptReceipts.set(receiptKey, receipt);
     try {
       const response = await delivery;
@@ -1062,8 +1043,25 @@ export class LocalNode {
     }
   }
 
-  async deliverPrompt(agentId, thread, text, paneKey, settings, images) {
+  async matchesPromptReceipt(receipt, thread) {
+    if (thread === receipt.target.thread || thread === receipt.boundThread) return true;
+    if (!thread || receipt.target.thread || receipt.boundThread) return false;
+    // A first delivery can start without a thread. The browser then promotes
+    // the retry to the thread reported for this same live Agent.
+    await receipt.delivery;
+    if (!receipt.unboundProcess) return false;
+    const { agentId, paneKey } = receipt.target;
     const entry = await this.chatAgent(agentId, thread, paneKey);
+    const process = this.agentProcesses.get(entry);
+    if (entry.thread !== thread || process?.pid !== receipt.unboundProcess.pid
+        || process.started_at_ticks !== receipt.unboundProcess.started_at_ticks) return false;
+    receipt.boundThread ??= thread;
+    return receipt.boundThread === thread;
+  }
+
+  async deliverPrompt(agentId, thread, text, paneKey, settings, images, bind) {
+    const entry = await this.chatAgent(agentId, thread, paneKey);
+    bind?.(entry);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');
     const features = entry.chatFeatures || adapter.features;
@@ -2075,7 +2073,7 @@ export class LocalNode {
       case 'resize': return this.watchResize(args.watch, args.cols, args.rows);
       case 'close': return this.watchClose(args.watch);
       case 'usage': return this.usage(args.refresh);
-      default: throw new Failure(400, 'Unknown node operation.');
+      default: throw unsupportedNodeOperation();
     }
   }
 

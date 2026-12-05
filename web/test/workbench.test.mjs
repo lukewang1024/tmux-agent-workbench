@@ -1674,6 +1674,7 @@ test('an empty live Codex Pane accepts the first prompt and enforces the thread 
     assert.ok(tmux('capture-pane', '-pt', pane).split('\n').includes('FIRST:received'));
     thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
     assert.deepEqual(await node.sendPrompt('agent', null, text, entry.pane.key, requestId), receipt);
+    assert.deepEqual(await node.sendPrompt('agent', thread, text, entry.pane.key, requestId), receipt);
     assert.equal(tmux('capture-pane', '-pt', pane).split('\n').filter((line) => line === 'FIRST:received').length, 1);
     await assert.rejects(node.sendPrompt('agent', thread, 'different', entry.pane.key, requestId), { status: 409 });
     await assert.rejects(node.sendPrompt('agent', null, 'ignored', entry.pane.key), { status: 409 });

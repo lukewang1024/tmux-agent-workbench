@@ -5,6 +5,8 @@ import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { loadLaunchCatalog, modelCatalogCache, readTraeConversationModels } from '../launch-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
+import { CoreCapabilities, isUnsupportedNodeOperation } from '../node-compat.mjs';
+import { Failure } from '../state.mjs';
 
 const providers = [
   { id: 'codex', name: 'Codex', efforts: ['none', 'minimal', 'low', 'xhigh', 'max', 'ultra'], managed: true },
@@ -97,6 +99,45 @@ test('the connector rejects an explicit effort without the matching model before
     ['--profile={"tool":"codex","model":"gpt-b","effort":"max"}']);
   assert.deepEqual(await node.launchProfile({ tool: 'claude', model: 'custom' }, 'agent'),
     ['--profile={"tool":"claude","model":"custom"}']);
+});
+
+test('explicit Core capabilities take precedence over adapters and the older Codex defaults', async () => {
+  let probes = 0;
+  const load = loadLaunchCatalog({ PATH: '' }, () => { probes++; return codex; });
+  const source = { providers: [
+    { id: 'codex', managed: false, controls: [], models: [] },
+    { id: 'claude', managed: true, modelWritable: false, models: [{ id: 'sonnet' }] },
+    { id: 'configured', managed: true, models: [{ id: 'chosen', efforts: ['high'] }] },
+  ], models: [{ id: 'legacy-model' }] };
+  const { providers, models } = await load(source, 'agent');
+  assert.deepEqual(providers[0], { id: 'codex', name: 'codex', managed: false, controls: [], models: [] });
+  assert.deepEqual(providers[1].models, []);
+  assert.equal(providers[1].customModel, false);
+  assert.deepEqual(providers[2].models, [{ id: 'chosen', label: 'chosen', efforts: ['high'] }]);
+  assert.deepEqual(models, []);
+  assert.equal(probes, 0);
+});
+
+test('Core compatibility shares help probes and preserves the legacy sidebar and node replies', async () => {
+  const calls = [];
+  const oldCore = new CoreCapabilities(async (args) => {
+    calls.push(args);
+    if (args.includes('--sidebar')) throw Object.assign(new Error(), { stderr: "error: unexpected argument '--sidebar'" });
+    if (args.includes('--help')) return 'Usage: tmux-agent-workbench-core web-confirmations skip';
+    return JSON.stringify({ schema_version: 1, agents: [], sessions: [] });
+  });
+  assert.deepEqual(await Promise.all([
+    oldCore.supports(['web-confirmations', 'skip']), oldCore.supports(['web-confirmations', 'skip']),
+  ]), [true, true]);
+  await oldCore.snapshot(['snapshot', '--json'], ['idle']);
+  await oldCore.snapshot(['snapshot', '--json'], []);
+  assert.deepEqual(calls, [
+    ['web-confirmations', 'skip', '--help'], ['snapshot', '--json', '--sidebar', '--hide-state', 'idle'],
+    ['snapshot', '--json'], ['snapshot', '--json'],
+  ]);
+  assert.equal(isUnsupportedNodeOperation(new Failure(400, 'Unknown node operation.')), true);
+  assert.equal(isUnsupportedNodeOperation(new Failure(400, 'Different wording', 'unsupported_node_operation')), true);
+  assert.equal(isUnsupportedNodeOperation(new Failure(401, 'Unknown node operation.')), false);
 });
 
 test('model catalogs share an in-flight probe and allow a fresh attempt after failure', async () => {

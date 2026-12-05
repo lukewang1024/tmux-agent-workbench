@@ -1711,7 +1711,6 @@ for (const mobile of [false, true]) {
 test('Direction and Subdirection expand launch fields inline with independent saved configurations', {
   skip: !playwright, timeout: 40_000,
 }, async (t) => {
-  const { origin, browser } = await fixture(t);
   const direction = '01944000-1111-7777-aaaa-555555555555';
   const pane = { key: '1.2.4.5', session: '$2', window: '@3', pane: '%4', direction, windowIndex: 1, index: 0 };
   const managed = { id: '$2', title: 'Managed fixture', pane, windows: [] };
@@ -1737,6 +1736,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   let publish = false;
   const options = { providers, lastDirection, lastAgent, models: [{ id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', efforts: ['high', 'xhigh', 'ultra'] },
     { id: 'gpt-6-luna', label: 'gpt-6-luna', efforts: ['low', 'max'] }] };
+  const { origin, browser } = await fixture(t, (method) => method === 'launch-options' ? options : {});
   const installRoutes = (page) => page.route('**/api/**', (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/session') return route.continue();
@@ -1745,7 +1745,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
         agents: [{ id: 'new-owner', title, kind: 'codex', chat: true, state: 'idle', pane: createdPane }] } : node;
       return route.fulfill({ json: { nodes: [machines] } });
     }
-    if (pathname === '/api/agent-launch-options') return route.fulfill({ json: options });
+    if (pathname === '/api/agent-launch-options') return route.continue();
     if (['/api/agents', '/api/subdirections'].includes(pathname)) {
       writes.push(route.request().postDataJSON());
       return route.fulfill({ status: 201, json: pathname === '/api/agents' ? { pane: createdPane } : {} });
@@ -1855,15 +1855,22 @@ test('Direction and Subdirection expand launch fields inline with independent sa
 test('a standalone CLI in a new Session window uses its own model and effort catalog', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
-  const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(6000);
   const anchor = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5', windowName: 'Shell', index: 0 };
   const created = { ...anchor, key: '1.2.8.17', pane: '%8', window: '@9', windowName: 'Claude Code' };
   const models = [
     { id: 'sonnet', label: 'Sonnet', efforts: ['low', 'medium', 'high'], loadPercent: 156 },
     { id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] },
   ];
+  const providers = [
+    { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
+    { id: 'opencode', name: 'OpenCode', managed: false, controls: [], modelWritable: false,
+      models: [{ id: 'fixture/readonly', label: 'Read-only model' }] },
+    { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
+    { id: 'unavailable', name: 'Unavailable CLI', available: false },
+  ];
+  const { origin, browser } = await fixture(t, (method) => method === 'launch-options' ? { providers } : {});
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
   let launched;
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
@@ -1876,10 +1883,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     }] } });
     if (url.pathname === '/api/agent-launch-options') {
       assert.equal(url.searchParams.get('target'), 'agent');
-      return route.fulfill({ json: { providers: [
-        { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
-        { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
-      ] } });
+      return route.continue();
     }
     if (url.pathname === '/api/agents') {
       launched = route.request().postDataJSON();
@@ -1900,7 +1904,11 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     await form.getByText(/Defaults · Codex · CLI default/).waitFor();
     await form.getByRole('button', { name: 'Choose configuration…' }).click();
     const editor = form.locator('.launch-profile-editor');
-    await select(editor, 'CLI · Codex', 'Claude Code');
+    await editor.getByRole('button', { name: 'CLI · Codex' }).click();
+    assert.equal(await page.locator('#picker-options').getByRole('button', { name: 'Unavailable CLI' }).count(), 0);
+    await page.locator('#picker-options').getByRole('button', { name: 'OpenCode', exact: true }).click();
+    assert.equal(await editor.getByRole('button', { name: 'Model · CLI default' }).isDisabled(), true);
+    await select(editor, 'CLI · OpenCode', 'Claude Code');
     assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
     assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
     await select(editor, 'Model · CLI default', 'Opus');
