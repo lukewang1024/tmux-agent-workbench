@@ -20,6 +20,7 @@ import unicodedata
 import uuid
 
 from daemon_fixture import running_daemon
+from terminal_screen import screen_rows
 
 
 MOCK = r"""
@@ -918,15 +919,22 @@ def main():
                 # A custom legacy range still reaches the same board popup.
                 old_status = tmux('show-option', '-gqv', 'status-left')
                 tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
-                with attached_client(primary['session'], 30, columns=70) as master:
+                columns, rows = 70, 30
+                with attached_client(primary['session'], rows, columns=columns) as master:
+                    output = bytearray()
+
                     def expect_screen(*texts):
-                        screen = bytearray()
-                        wanted = [text.encode() for text in texts]
                         deadline = time.monotonic() + 10
-                        while not all(text in screen for text in wanted) and time.monotonic() < deadline:
-                            if select.select([master], [], [], .1)[0]:
-                                screen.extend(os.read(master, 65536))
-                        assert all(text in screen for text in wanted), screen[-2000:].decode(errors='replace')
+                        visible = ''
+                        while time.monotonic() < deadline:
+                            if not select.select([master], [], [], .1)[0]:
+                                continue
+                            output.extend(os.read(master, 65536))
+                            # Tmux emits terminal deltas, so unchanged text can stay on screen.
+                            visible = '\n'.join(screen_rows(output, columns, rows, compact=True))
+                            if all(text in visible for text in texts):
+                                return
+                        raise AssertionError((texts, visible))
 
                     expect_screen(' K ')
                     os.write(master, b'\x1b[<0;2;30M')
