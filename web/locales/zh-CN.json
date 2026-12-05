@@ -606,6 +606,7 @@
     "Revoke the existing node before pairing again.": "请先撤销现有节点，再重新配对。",
     "Connection is unavailable.": "连接暂时不可用。",
     "The node operation failed.": "节点操作失败。",
+    "The node response exceeds the supported size.": "节点返回的数据超过大小限制。",
     "The node disconnected.": "节点已断开。",
     "The node is busy.": "节点正忙。",
     "The node did not respond.": "节点没有响应。",

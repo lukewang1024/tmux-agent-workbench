@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ci_gate:
-    name: CI gate
+  native_p0:
+    name: Native P0
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -43,6 +43,46 @@ jobs:
           fi
           sh .github/scripts/install-ci-tmux.sh
       - run: sh tests/p0.sh
+
+  web:
+    name: Web tests and Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Check tmux for the Web integration fixtures
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y tmux
+          fi
+          tmux -V
+      - run: npm ci --include=dev
+      - run: npm exec --no -- playwright install --with-deps --only-shell chromium
+      - run: npm test
+
+  ci_gate:
+    name: CI gate
+    if: ${{ always() }}
+    needs: [native_p0, web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require both test jobs
+        env:
+          NATIVE_RESULT: ${{ needs.native_p0.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+        run: |
+          printf 'Native P0: %s\nWeb: %s\n' "$NATIVE_RESULT" "$WEB_RESULT"
+          test "$NATIVE_RESULT" = success && test "$WEB_RESULT" = success
 
   extended:
     name: P1 full suite (${{ matrix.os }})

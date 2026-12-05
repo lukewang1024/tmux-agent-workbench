@@ -104,7 +104,7 @@ Sidebar's tool order.
 Install the Workbench core and use its launcher from the same checkout. The Web
 module requires Node.js 22 or newer and the dependencies in its lockfile.
 
-    npm ci --prefix web
+    npm ci --omit=dev --prefix web
     tmux-agent-workbench web serve --name my-devbox
 
 Run the service as the user who owns the tmux server. To choose a specific

@@ -2216,6 +2216,44 @@ fi
   assert.equal(probes, 1);
 });
 
+test('live command discovery requires write access while skill hints remain readable', async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  store.enroll(store.issue('node', 'remote'));
+  store.writeKeys([
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } },
+    { id: 'operator', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'remote-operator', grant: { role: 'operator', nodes: ['remote'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(['viewer', 'operator', 'remote-operator'].map((id) => [id, auth.issueSession(id).split(';')[0]]));
+  const requests = [];
+  const local = { cleanup() {}, close() {}, request(method, args) {
+    requests.push([method, args.kind]);
+    return { suggestions: [] };
+  } };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
+  t.after(() => gateway.close());
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const target = { node: 'local', pane: '1.2.3.4', agent: 'example', thread: 'thread' };
+  const read = (kind, id) => fetch(address + '/api/chat-capabilities?' + new URLSearchParams({ ...target, kind }),
+    { headers: { Cookie: cookies.get(id) } });
+  const probe = (id) => fetch(address + '/api/chat-commands', {
+    method: 'POST',
+    headers: { Cookie: cookies.get(id), Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(target),
+  });
+
+  assert.equal((await read('skills', 'viewer')).status, 200);
+  assert.equal((await probe('viewer')).status, 403);
+  assert.equal((await read('commands', 'viewer')).status, 400);
+  assert.equal((await probe('remote-operator')).status, 403);
+  assert.deepEqual(requests, [['chat-capabilities', 'skills']]);
+  assert.equal((await probe('operator')).status, 200);
+  assert.equal((await probe('viewer')).status, 403);
+  assert.deepEqual(requests, [['chat-capabilities', 'skills'], ['chat-capabilities', 'commands']]);
+});
+
 test('Kanban confirmations validate writes and keep core results readable on the task', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'https://workbench.example';
@@ -2622,4 +2660,65 @@ test('gateway protects data and accepts an outbound node handshake only after en
     await connector;
     await gateway.close();
   }
+});
+
+test('paired history returns complete records within the wire budget and keeps the node online', async (t) => {
+  const store = new Store(await scratch(t));
+  const local = { request: () => ({ agents: [] }), cleanup() {}, close() {} };
+  const origin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('owner').split(';')[0];
+  const gateway = await startServer({ store, local, localName: 'fixture', origin, listen: '127.0.0.1:0' });
+  const address = 'http://127.0.0.1:' + gateway.address.port;
+  const controller = new AbortController();
+  const config = { ...store.enroll(store.issue('node', 'peer')), gateway: address };
+  const text = '中文\\\"\n'.repeat(80_000);
+  const messages = [10, 20, 30].map((id) => ({ id, role: 'assistant', text, ...(id === 20 && { images: 1 }) }));
+  const stopped = [15, 25];
+  const turnTimings = stopped.map((id) => ({ id, durationMs: 1000 }));
+  const connection = runConnector(config, { ...local, request(method, args) {
+    if (method === 'history') return {
+      messages: args.before ? messages.filter(({ id }) => id < args.before) : messages,
+      before: null,
+      stopped: stopped.filter((id) => !args.before || id < args.before),
+      turnTimings: turnTimings.filter(({ id }) => !args.before || id < args.before),
+    };
+    if (method === 'history-tool-result') return { output: text.repeat(3) };
+    return { agents: [] };
+  } }, controller.signal);
+  t.after(async () => {
+    controller.abort();
+    await connection;
+    await gateway.close();
+  });
+
+  const get = (path, values = {}) => fetch(address + path + '?' + new URLSearchParams(values), {
+    headers: { Cookie: cookie },
+  });
+  const peerOnline = async () => {
+    const workspace = await (await get('/api/workspace')).json();
+    return workspace.nodes.some((node) => node.id === 'peer' && node.state === 'online' && node.snapshotAvailable !== false);
+  };
+  const deadline = Date.now() + 2500;
+  while (!await peerOnline() && Date.now() < deadline) await delay(25);
+  assert.equal(await peerOnline(), true);
+
+  const target = { node: 'peer', agent: 'agent', thread: 'thread' };
+  const first = await get('/api/history', target);
+  assert.equal(first.status, 200);
+  const page = await first.json();
+  assert.deepEqual(page.messages, messages.slice(1));
+  assert.equal(page.before, 20);
+  assert.deepEqual(page.stopped, [25]);
+  assert.deepEqual(page.turnTimings, [turnTimings[1]]);
+
+  const [older, tooLarge] = await Promise.all([
+    get('/api/history', { ...target, before: page.before }),
+    get('/api/history-tool-result', { ...target, call: '10', result: '15' }),
+  ]);
+  assert.equal(older.status, 200);
+  assert.deepEqual(await older.json(), { messages: messages.slice(0, 1), before: null,
+    stopped: [15], turnTimings: [turnTimings[0]] });
+  assert.equal(tooLarge.status, 413);
+  assert.equal(await peerOnline(), true);
 });
