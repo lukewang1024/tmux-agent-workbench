@@ -3308,7 +3308,7 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
     kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
     setKanbanTaskLocation(task.id);
     if (confirmationId) kanbanTaskView.focusConfirmation(confirmationId);
-    kanbanTaskView.refresh(task);
+    kanbanTaskView.open();
     return;
   }
   const heading = byId('kanban-task-heading');
