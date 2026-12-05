@@ -424,6 +424,14 @@ impl LaunchSettings {
     }
 
     fn load_for(paths: &Paths, target: LaunchTarget) -> Result<Option<Self>> {
+        Self::load_with_agent_team(paths, target, || executable("agent-team"))
+    }
+
+    fn load_with_agent_team(
+        paths: &Paths,
+        target: LaunchTarget,
+        agent_team_available: impl FnOnce() -> bool,
+    ) -> Result<Option<Self>> {
         match std::fs::read(
             paths
                 .state_dir
@@ -440,7 +448,10 @@ impl LaunchSettings {
                 }
                 let settings: Self = serde_json::from_slice(&bytes)?;
                 if target == LaunchTarget::Agent {
-                    launch_argv(&settings.options(&MenuOptions::default()))?;
+                    launch_argv_with_agent_team(
+                        &settings.options(&MenuOptions::default()),
+                        agent_team_available,
+                    )?;
                 } else {
                     settings.direction_argv("", "")?;
                 }
@@ -3200,6 +3211,13 @@ fn configured_model_args(options: &MenuOptions) -> Result<Vec<String>> {
 }
 
 fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
+    launch_argv_with_agent_team(options, || executable("agent-team"))
+}
+
+fn launch_argv_with_agent_team(
+    options: &MenuOptions,
+    agent_team_available: impl FnOnce() -> bool,
+) -> Result<Vec<String>> {
     if options.tool == Tool::Dsh {
         if options.preset.is_team()
             || options.panes
@@ -3222,7 +3240,7 @@ fn launch_argv(options: &MenuOptions) -> Result<Vec<String>> {
         return Ok(args);
     }
     let configured = configured_model_args(options)?;
-    if !options.tool.team() || !executable("agent-team") {
+    if !options.tool.team() || !agent_team_available() {
         if options.preset.is_team() || options.recommendation.is_some() {
             return Err("The selected launch options require agent-team".into());
         }
@@ -4255,13 +4273,17 @@ mod tests {
                 .any(|(cmd, _, _, _)| *cmd == "/models")
         );
     }
+    fn launch_with_team(options: &MenuOptions) -> Result<Vec<String>> {
+        launch_argv_with_agent_team(options, || true)
+    }
+
     #[test]
     fn codex_permission_and_fast_combinations_use_compatible_argv() {
         for preset in [Preset::Single, Preset::Team] {
             for panes in [false, true] {
                 for no_fast in [false, true] {
                     for yolo in [false, true] {
-                        let args = launch_argv(&MenuOptions {
+                        let args = launch_with_team(&MenuOptions {
                             tool: Tool::Codex,
                             preset,
                             panes,
@@ -4391,7 +4413,7 @@ mod tests {
         for tool in [Tool::Claude, Tool::Traex, Tool::Opencode] {
             for preset in [Preset::Single, Preset::Team] {
                 for panes in [false, true] {
-                    let args = launch_argv(&MenuOptions {
+                    let args = launch_with_team(&MenuOptions {
                         tool,
                         preset,
                         panes,
@@ -4590,8 +4612,11 @@ mod tests {
         let settings = LaunchSettings::from_options(&options);
         settings.save(&paths).unwrap();
         assert_eq!(
-            LaunchSettings::load(&paths).unwrap(),
+            LaunchSettings::load_with_agent_team(&paths, LaunchTarget::Agent, || true).unwrap(),
             Some(settings.clone())
+        );
+        assert!(
+            LaunchSettings::load_with_agent_team(&paths, LaunchTarget::Agent, || false).is_err()
         );
         assert!(settings.options(&options).launch_error.is_none());
         let saved = paths.state_dir.join("last-agent-launch.json");
@@ -4604,7 +4629,7 @@ mod tests {
         assert_eq!(json.as_object().unwrap().len(), 6);
         assert_eq!(json["no_fast"], true);
         assert_eq!(json["yolo"], true);
-        let quick_args = launch_argv(&settings.options(&MenuOptions::default())).unwrap();
+        let quick_args = launch_with_team(&settings.options(&MenuOptions::default())).unwrap();
         assert!(quick_args.contains(&"--no-fast".into()));
         assert!(quick_args.contains(&"--yolo".into()));
         assert!(!quick_args.contains(&"--no-yolo".into()));
@@ -4628,16 +4653,22 @@ mod tests {
             r#"{"tool":"traex","preset":"single","scene":"computer","panes":false}"#,
         )
         .unwrap();
-        assert!(LaunchSettings::load(&paths).is_err());
+        assert!(
+            LaunchSettings::load_with_agent_team(&paths, LaunchTarget::Agent, || true).is_err()
+        );
     }
     #[test]
     fn codex_uses_only_dynamic_recommendation_ids_or_native_defaults() {
         assert!(Scene::choices(Tool::Codex).is_empty());
-        let default = launch_argv(&MenuOptions::default()).unwrap();
+        let default = launch_with_team(&MenuOptions::default()).unwrap();
         assert_eq!(&default[..3], ["agent-team", "start", "codex"]);
         assert!(!default.contains(&"--scene".into()));
+        assert_eq!(
+            launch_argv_with_agent_team(&MenuOptions::default(), || false).unwrap(),
+            ["codex"]
+        );
 
-        let selected = launch_argv(&MenuOptions {
+        let selected = launch_with_team(&MenuOptions {
             tool: Tool::Codex,
             recommendation: Some("daily-development-a1b2c3d4".into()),
             preset: Preset::Team,
@@ -4649,7 +4680,7 @@ mod tests {
             ["--recommendation", "daily-development-a1b2c3d4", "--team"]
         );
         assert!(
-            launch_argv(&MenuOptions {
+            launch_with_team(&MenuOptions {
                 recommendation: Some("bad #{id}".into()),
                 ..Default::default()
             })
@@ -4686,7 +4717,7 @@ mod tests {
     fn no_cached_codex_data_still_has_a_default_launch_choice() {
         assert!(Scene::choices(Tool::Codex).is_empty());
         assert_eq!(
-            launch_argv(&MenuOptions {
+            launch_with_team(&MenuOptions {
                 tool: Tool::Codex,
                 preset: Preset::Team,
                 ..Default::default()
@@ -4703,7 +4734,7 @@ mod tests {
     fn simple_tools_have_only_two_modes_and_no_scene_arguments() {
         for tool in [Tool::Claude, Tool::Opencode] {
             for preset in [Preset::Single, Preset::Team] {
-                let args = launch_argv(&MenuOptions {
+                let args = launch_with_team(&MenuOptions {
                     tool,
                     preset,
                     scene: Scene::Hard,
