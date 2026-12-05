@@ -183,10 +183,15 @@ async function openChat(page, origin) {
 }
 
 async function readyImage(locator) {
-  assert.equal(await locator.evaluate(async (image) => {
-    await image.decode();
-    return image.naturalWidth > 0;
-  }), true);
+  await locator.scrollIntoViewIfNeeded();
+  const image = await locator.elementHandle();
+  try {
+    const frame = await image.ownerFrame();
+    await frame.waitForFunction((element) => element.complete && element.naturalWidth > 0, image, { timeout: 6000 });
+    await image.evaluate((element) => element.decode());
+  } finally {
+    await image.dispose();
+  }
 }
 
 test('browser confirms each external image or iframe and keeps local attachments', { skip: !playwright, timeout: 25_000 }, async (t) => {
