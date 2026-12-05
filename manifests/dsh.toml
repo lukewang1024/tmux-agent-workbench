@@ -1,0 +1,18 @@
+version = 1
+
+[[rules]]
+id = "dsh-authentication"
+priority = 300
+state = "blocked"
+reason_category = "authentication"
+region = "bottom_lines"
+visible = "blocker"
+matcher = { regex = { value = '(?m)^DeepSeek Harness:[^\n]*(?:no API key|authentication required)[^\n]*(?:\n[^\n]*){0,7}\nDeepSeek >[^\n]*\s*\z' } }
+
+[[rules]]
+id = "dsh-idle"
+priority = 100
+state = "idle"
+region = "bottom_lines"
+visible = "idle"
+matcher = { regex = { value = '(?m)^DeepSeek >[^\n]*\s*\z' } }

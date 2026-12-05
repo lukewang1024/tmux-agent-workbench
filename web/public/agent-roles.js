@@ -45,10 +45,6 @@ export function executorCountLabel(t, count) {
   return t('agentExecutorCount', { count });
 }
 
-export function executorAction(t, key = 'addAgentRole') {
-  return t(key, { role: agentRoleLabel(t, AgentRole.Executor) });
-}
-
 const legacyRoleTitles = new Map([
   ['direction expert', AgentRole.Owner],
   ['direction owner', AgentRole.Owner],

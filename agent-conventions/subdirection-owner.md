@@ -7,19 +7,27 @@ direction windows are assigned by the direction owner.
 
 Send one closing report per assignment with outcomes, verification, and any
 blockers using `tmux-agent-workbench direction report --message '...'`.
+Workbench sends your latest report when the turn ends. Record intermediate
+progress and blockers that need the owner's action in the task card. If the
+user asks for an update, reply in the current conversation.
 When you need a human decision, run
 `tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
 The direction owner sees the same item. When the user settles an item in
 chat, use `tmux-agent-workbench direction confirmations list` to find its ID,
 then run `tmux-agent-workbench direction confirmations resolve --id ID --message 'answer'`.
 Workbench records and forwards the answer. Handle each confirmation ID once.
-Send an interim report for other blockers or when the user asks for an update.
 Route requests involving another subdirection through
 the direction owner.
 
 When the subdirection is complete, run `agent-team direction complete` and
 leave the window open so the user can review and decide when to close it.
 Review each pane worker's result before stopping its pane.
+
+Work on one task at a time. When the user gives you a follow-up for your
+current task, update its card. If the request has a separate deliverable or
+acceptance check, send the request and original context to the direction Owner
+so they can create or assign the card in your direction. The Owner can reserve
+the new task for you after the current assignment closes, or assign another Executor.
 
 If you receive a Workbench Task, open it with
 `tmux-agent-workbench kanban show ID`. Use its current revision with

@@ -12,7 +12,36 @@ use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::{State, Status, Task, board_path};
-use crate::{navigation_list::Screen, paths::Paths, state_file, ui_language::text as tr};
+use crate::{
+    confirmations::{Board, Confirmation},
+    navigation_list::Screen,
+    paths::Paths,
+    popup::{self, Sizing},
+    popup_surface::Surface,
+    server::ServerIdentity,
+    state_file,
+    ui_language::text as tr,
+};
+
+pub fn open(
+    paths: &Paths,
+    target: Option<(&str, &str)>,
+    task: Option<u64>,
+    language: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    crate::ui_language::set_language(language);
+    let Some((pane, client)) = target else {
+        return render(paths, task);
+    };
+    let server = ServerIdentity::discover()?;
+    let mut args = vec!["kanban-popup", "--language", crate::ui_language::name()];
+    let id;
+    if let Some(task) = task {
+        id = task.to_string();
+        args.extend(["--task", &id]);
+    }
+    popup::open(&server, pane, client, &args, Sizing::Kanban)
+}
 
 const STATUSES: [Status; 6] = [
     Status::Backlog,
@@ -34,7 +63,7 @@ fn label(status: Status) -> &'static str {
     }
 }
 
-fn detail(task: &Task) -> Text<'static> {
+fn detail(task: &Task, confirmations: &[Confirmation]) -> Text<'static> {
     let mut lines = vec![
         Line::from(format!("#{}  {}", task.id, task.title)).bold(),
         Line::from(label(task.state)),
@@ -53,6 +82,30 @@ fn detail(task: &Task) -> Text<'static> {
             .lines()
             .map(|line| Line::from(line.to_owned())),
     );
+    if !confirmations.is_empty() {
+        lines.extend([
+            Line::default(),
+            Line::from(tr("Confirmations", "确认事项")).bold(),
+        ]);
+        for item in confirmations {
+            let status = match &item.resolution {
+                None if item.skipped_at.is_some() => tr("Skipped", "已跳过"),
+                None => tr("Pending", "待确认"),
+                Some(result) if result.awaiting_delivery.is_empty() => tr("Answered", "已答复"),
+                Some(_) => tr("Answer awaiting delivery", "答复待送达"),
+            };
+            lines.push(Line::from(format!("{status}  {}", item.title)));
+            lines.extend(item.message.lines().map(|line| Line::from(line.to_owned())));
+            if let Some(result) = &item.resolution {
+                lines.extend(
+                    result
+                        .message
+                        .lines()
+                        .map(|line| Line::from(line.to_owned())),
+                );
+            }
+        }
+    }
     if !task.history.is_empty() {
         lines.extend([
             Line::default(),
@@ -162,17 +215,29 @@ impl Lanes {
     }
 }
 
-pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
+fn render(paths: &Paths, direct_task: Option<u64>) -> Result<(), Box<dyn Error>> {
     let path = board_path(paths);
     let mut board: State = state_file::read(&path)?;
+    let confirmations = ServerIdentity::discover()
+        .ok()
+        .map(|server| Board::new(paths, &server));
     let _screen = Screen::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let mut terminal = Terminal::new(Surface::from_env(CrosstermBackend::new(stdout()))?)?;
     terminal.hide_cursor()?;
     let mut lanes = Lanes::new();
-    let mut opened = None;
+    let mut opened = direct_task;
+    let mut opened_confirmations = (None, Vec::new());
     let mut scroll = 0u16;
     let mut body = Rect::default();
+    let mut exit_area = Rect::default();
     loop {
+        if opened_confirmations.0 != opened {
+            let items = match (opened, &confirmations) {
+                (Some(task), Some(board)) => board.for_task(task, None)?,
+                _ => Vec::new(),
+            };
+            opened_confirmations = (opened, items);
+        }
         let tasks: [Vec<&Task>; STATUSES.len()] = STATUSES.map(|state| {
             board
                 .tasks
@@ -190,17 +255,22 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
             ])
             .areas(frame.area());
             body = content;
-            let (heading, hint) = if let Some(task) = opened.and_then(|id| board.tasks.get(&id)) {
-                let details = Paragraph::new(detail(task)).wrap(Wrap { trim: false });
-                max_scroll = details
-                    .line_count(content.width)
-                    .saturating_sub(usize::from(content.height))
-                    .min(usize::from(u16::MAX)) as u16;
-                scroll = scroll.min(max_scroll);
-                frame.render_widget(details.scroll((scroll, 0)), content);
+            let (heading, hint) = if let Some(id) = opened {
+                if let Some(task) = board.tasks.get(&id) {
+                    let details = Paragraph::new(detail(task, &opened_confirmations.1))
+                        .wrap(Wrap { trim: false });
+                    max_scroll = details
+                        .line_count(content.width)
+                        .saturating_sub(usize::from(content.height))
+                        .min(usize::from(u16::MAX)) as u16;
+                    scroll = scroll.min(max_scroll);
+                    frame.render_widget(details.scroll((scroll, 0)), content);
+                } else {
+                    frame.render_widget(Line::from(tr("Task unavailable", "任务不可用")), content);
+                }
                 (
                     tr("Task details", "任务详情").to_owned(),
-                    tr("↑↓ Scroll   Esc Back", "↑↓ 滚动   Esc 返回"),
+                    tr("↑↓ Scroll  R Refresh", "↑↓ 滚动  R 刷新"),
                 )
             } else {
                 let visible = lanes.render(frame, content, &tasks);
@@ -213,18 +283,45 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                 (
                     title,
                     tr(
-                        "←→ Lane  ↑↓ Task  Enter Open  R Refresh  Esc Close",
-                        "←→ 切列  ↑↓ 选卡  Enter 打开  R 刷新  Esc 关闭",
+                        "←→ Lane  ↑↓ Task  Enter Open  R Refresh",
+                        "←→ 切列  ↑↓ 选卡  Enter 打开  R 刷新",
                     ),
                 )
             };
             frame.render_widget(Line::from(heading).bold(), header);
-            frame.render_widget(Line::from(hint).dim(), footer);
+            let exit = if opened.is_some() && direct_task.is_none() {
+                tr("Esc Back", "Esc 返回")
+            } else {
+                tr("Esc Close", "Esc 关闭")
+            };
+            let exit = Line::from(exit).bold();
+            let exit_width = (exit.width() as u16).min(footer.width);
+            let hint_width = footer.width - exit_width;
+            exit_area = Rect::new(footer.x + hint_width, footer.y, exit_width, footer.height);
+            frame.render_widget(
+                Line::from(hint).dim(),
+                Rect {
+                    width: hint_width.saturating_sub(1),
+                    ..footer
+                },
+            );
+            frame.render_widget(exit, exit_area);
         })?;
-        match event::read()? {
+        let input = match terminal.backend_mut().take_pending_input() {
+            Some(input) => input,
+            None => event::read()?,
+        };
+        let from_mouse = matches!(input, Event::Mouse(_));
+        let Some(input) = terminal.backend_mut().input(input)? else {
+            continue;
+        };
+        match input {
             Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Char('q') => break,
-                KeyCode::Esc if opened.is_some() => opened = None,
+                // The surface turns a backdrop click into Escape. It dismisses
+                // the whole popup, including when a task was opened in the board.
+                KeyCode::Esc if from_mouse => break,
+                KeyCode::Esc if opened.is_some() && direct_task.is_none() => opened = None,
                 KeyCode::Esc => break,
                 KeyCode::Down if opened.is_some() => {
                     scroll = scroll.saturating_add(1).min(max_scroll)
@@ -234,6 +331,10 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                     scroll = scroll.saturating_add(body.height).min(max_scroll)
                 }
                 KeyCode::PageUp if opened.is_some() => scroll = scroll.saturating_sub(body.height),
+                KeyCode::Char('r' | 'R') => {
+                    board = state_file::read(&path)?;
+                    opened_confirmations.0 = None;
+                }
                 _ if opened.is_some() => {}
                 KeyCode::Left | KeyCode::BackTab => lanes.move_lane(-1),
                 KeyCode::Right | KeyCode::Tab => lanes.move_lane(1),
@@ -248,10 +349,19 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                         scroll = 0;
                     }
                 }
-                KeyCode::Char('r' | 'R') => board = state_file::read(&path)?,
                 _ => {}
             },
             Event::Mouse(mouse) => {
+                let point = Position::new(mouse.column, mouse.row);
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && exit_area.contains(point)
+                {
+                    if opened.is_some() && direct_task.is_none() {
+                        opened = None;
+                        continue;
+                    }
+                    break;
+                }
                 if opened.is_some() {
                     match mouse.kind {
                         MouseEventKind::ScrollDown => {
@@ -282,7 +392,6 @@ pub fn open(paths: &Paths) -> Result<(), Box<dyn Error>> {
                     }
                     _ => {}
                 }
-                let point = Position::new(mouse.column, mouse.row);
                 let Some(lane) = lanes.cards.iter().position(|area| area.contains(point)) else {
                     continue;
                 };

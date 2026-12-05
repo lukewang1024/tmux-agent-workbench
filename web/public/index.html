@@ -48,6 +48,8 @@
     <symbol id="icon-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10m-7 6h4"/></symbol>
     <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
     <symbol id="icon-grouped-sort" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="5" rx="1"/><path d="M12 8.5V12m-7 3.5V12h14v3.5"/><rect x="2" y="15.5" width="6" height="5" rx="1"/><rect x="16" y="15.5" width="6" height="5" rx="1"/></symbol>
+    <symbol id="icon-sort-asc" viewBox="0 0 24 24"><path d="M7 19V5m-4 4 4-4 4 4m3-3h6m-6 6h4m-4 6h2"/></symbol>
+    <symbol id="icon-sort-desc" viewBox="0 0 24 24"><path d="M7 5v14m-4-4 4 4 4-4m3-9h2m-2 6h4m-4 6h6"/></symbol>
     <symbol id="icon-priority-sort" viewBox="0 0 24 24"><path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9L12 3Z"/></symbol>
     <symbol id="icon-preview-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M14 5v14"/></symbol>
     <symbol id="icon-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-9 9m8 0v4H6V6h4"/></symbol>
@@ -66,14 +68,17 @@
     <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M7 11H5v9h14v-9h-2"/></symbol>
     <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-4 1.5-3 4v3l-1.5 1.5-7-7L7 10h3l4-3Zm-6 11.5L4 20"/></symbol>
     <symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="10" r="4"/><path d="m11.2 12.6 6.3 6.4h2.5v-2.6l-1.6-1.6h-2v-2"/></symbol>
+    <symbol id="icon-edit" viewBox="0 0 24 24"><path d="M12 20H4v-4L15.5 4.5a2.8 2.8 0 0 1 4 4L8 20m5.5-13.5 4 4"/></symbol>
     <symbol id="icon-settings" viewBox="0 0 24 24"><path d="m10 3-.6 2.5-1.7 1-2.5-.7-2 3.4 1.8 1.8v2l-1.8 1.8 2 3.4 2.5-.7 1.7 1L10 21h4l.6-2.5 1.7-1 2.5.7 2-3.4L19 13v-2l1.8-1.8-2-3.4-2.5.7-1.7-1L14 3z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></symbol>
+    <symbol id="icon-upgrade" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16V8m-4 4 4-4 4 4"/></symbol>
     <symbol id="icon-logout" viewBox="0 0 24 24"><path d="M11 4H5v16h6m2-8h8m-4-4 4 4-4 4"/></symbol>
   </svg>
   <main class="app" id="app" data-route="login">
     <header class="toolbar home-bar" id="home-bar" hidden>
       <button class="module-trigger" id="modules" type="button" aria-haspopup="dialog" aria-label="{{mainNavigation}}" data-tooltip-overflow="b">
-        <span class="brand-mark" aria-hidden="true"></span><b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+        <span class="brand-mark" aria-hidden="true"><span id="navigation-update-badge" hidden></span></span>
+        <b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
         <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
@@ -84,6 +89,10 @@
           </button>
           <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
         </div>
+        <button class="row-action workspace-sort-trigger" id="workspace-sort-trigger" type="button" hidden
+          aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{sortSidebar}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-sort-desc"></use></svg>
+        </button>
         <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
@@ -92,7 +101,11 @@
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>
         </button>
-        <button class="new-agent" id="new-agent" type="button" aria-label="{{newAgent}}" data-tooltip="{{newAgent}}" aria-haspopup="dialog">
+        <button class="row-action kanban-trigger" id="kanban-trigger" type="button" hidden
+          aria-controls="kanban-board-dialog" aria-haspopup="dialog" aria-expanded="false" aria-label="{{openKanban}}" data-tooltip="{{openKanban}}">
+          <svg class="glyph" aria-hidden="true"><use href="#icon-kanban"></use></svg>
+        </button>
+        <button class="new-agent" id="new-agent" type="button" aria-label="{{createItem}}" data-tooltip="{{createItem}}" aria-controls="overlay" aria-expanded="false" aria-haspopup="dialog">
           <svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>
         </button>
       </div>
@@ -103,13 +116,15 @@
           <h1 class="sr-only" id="list-heading" tabindex="-1">{{agents}}</h1>
           <div class="list-content scrollable">
             <div id="groups"></div>
+            <div id="task-rows" hidden></div>
           </div>
         </section>
         <div class="panel-separator" data-resize-panel="list" role="separator" aria-orientation="vertical"
              aria-controls="list" aria-label="{{resizeList}}" tabindex="0"></div>
         <section class="screen" id="detail" hidden>
           <header class="toolbar bar detail-bar">
-            <button id="back" type="button" aria-label="{{backToAgents}}"></button>
+            <button class="back-button" id="back" type="button" aria-label="{{closeDetails}}"></button>
+            <div class="detail-heading" id="task-view-heading" hidden><h2 id="task-view-title" tabindex="-1"></h2></div>
             <span class="detail-provider" id="detail-provider" role="img" hidden></span>
             <div class="detail-heading">
               <h2 id="detail-name" tabindex="-1" data-tooltip-overflow></h2>
@@ -123,6 +138,10 @@
             <button class="row-action chat-activity-trigger" id="chat-activity" type="button" aria-label="{{chatActivity}}" data-tooltip="{{chatActivity}}"
                     aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
+            </button>
+            <button class="row-action" id="chat-provider-terminal" type="button" aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}"
+                    aria-haspopup="dialog" aria-controls="agent-terminal" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
             </button>
             <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" data-tooltip="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-more"></use></svg>
@@ -161,7 +180,10 @@
             </div>
             <div class="composer-wrap">
               <div class="composer-inner">
-                <p id="chat-error" class="message-error" role="status" hidden></p>
+                <div id="chat-delivery-error" class="chat-delivery-error" hidden>
+                  <span id="chat-error" class="message-error" role="status"></span>
+                  <button id="chat-draft-terminal" type="button" class="chat-error-action" hidden>{{openTerminal}}</button>
+                </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
                   <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
@@ -174,6 +196,10 @@
                   </div>
                 </div>
                 <div class="suggestions scrollable" id="chat-suggestions" role="listbox" aria-label="{{chatSuggestions}}" hidden></div>
+                <div class="composer-goal" id="chat-goal" hidden>
+                  <span id="chat-goal-status" role="status"></span>
+                  <span id="chat-goal-objective"></span>
+                </div>
                 <div class="composer-label" id="composer-label">
                   <span class="composer-state">
                     <span class="dot" aria-hidden="true"></span><span id="chat-status" role="status"></span>
@@ -195,14 +221,14 @@
                     </button>
                   </span>
                 </div>
-                <div class="draft-quote" id="draft-quote" hidden>
-                  <div id="draft-quote-preview"></div>
-                  <button class="row-action" id="cancel-quote" type="button" aria-label="{{removeQuote}}" data-tooltip="{{removeQuote}}">
-                    <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
-                  </button>
-                </div>
                 <form class="composer" id="chat-form">
                   <input type="file" id="image-picker" accept="image/*" multiple hidden>
+                  <div class="draft-quote" id="draft-quote" hidden>
+                    <div id="draft-quote-preview"></div>
+                    <button class="row-action" id="cancel-quote" type="button" aria-label="{{removeQuote}}" data-tooltip="{{removeQuote}}">
+                      <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+                    </button>
+                  </div>
                   <div class="draft-images" id="draft-images" hidden></div>
                   <div class="composer-input-row">
                     <button class="row-action composer-attach" id="attach-image" type="button" aria-label="{{attachImages}}" data-tooltip="{{attachImages}}" hidden>
@@ -212,7 +238,7 @@
                     <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
                     </button>
-                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter">
+                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter" disabled>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
                     </button>
                   </div>
@@ -248,6 +274,9 @@
             </form>
           </div>
           <div class="detail-empty" id="detail-empty" hidden></div>
+          <section class="screen" id="task-view" aria-labelledby="task-view-title" hidden>
+            <div id="task-view-body" class="scrollable"></div>
+          </section>
           <div class="detail-empty workspace-welcome" id="workspace-welcome" hidden>
             <img src="/icon-192.png?v=WORKBENCH_CACHE_VERSION" width="80" height="80" alt="">
             <h2>Workbench Web</h2>
@@ -278,10 +307,6 @@
           <div class="link-pages" id="link-pages"></div>
         </aside>
       </div>
-      <section class="screen kanban-page" id="kanban-page" aria-labelledby="kanban-heading" hidden>
-        <h1 class="sr-only" id="kanban-heading" tabindex="-1">{{kanban}}</h1>
-        <div id="kanban-content"></div>
-      </section>
       <section class="screen login" id="login">
         <div class="login-inner">
           <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Workbench Web</span>
@@ -329,6 +354,11 @@
               <span>{{openLinks}}</span>
               <button class="picker-button" type="button" id="link-preference"></button>
             </div>
+            <label class="preference-row">
+              <span>{{unfoldedChatTurns}}</span>
+              <input class="picker-button" id="unfolded-chat-turns" type="number" inputmode="numeric"
+                min="1" max="9007199254740991" step="1" required>
+            </label>
             <label class="preference-row" id="kanban-empty-lanes-row" hidden>
               <span>{{kanbanShowEmptyLanes}}</span>
               <input id="kanban-empty-lanes" type="checkbox">
@@ -382,7 +412,13 @@
     <dialog class="overlay" id="overlay" aria-labelledby="sheet-title">
       <section class="sheet scrollable" tabindex="-1">
         <header class="sheet-head">
-          <h2 id="sheet-title"></h2>
+          <div class="sheet-title-group">
+            <h2 id="sheet-title"></h2>
+            <button class="plain icon" id="update-trigger" type="button" aria-label="{{updateWorkbench}}"
+                    data-tooltip="{{updateWorkbench}}" hidden>
+              <svg class="glyph" aria-hidden="true"><use href="#icon-upgrade"></use></svg>
+            </button>
+          </div>
           <button class="plain icon" type="button" id="close" aria-label="{{close}}" autofocus><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
           <div class="navigation-actions" id="navigation-actions" hidden>
             <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
@@ -396,6 +432,17 @@
           </div>
         </header>
         <div id="sheet-body"></div>
+      </section>
+    </dialog>
+    <dialog class="overlay" id="kanban-board-dialog" aria-labelledby="kanban-heading">
+      <section class="sheet kanban-board-sheet" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="kanban-heading">{{kanban}}</h2>
+          <button class="plain icon" id="kanban-close" type="button" aria-label="{{close}}" autofocus>
+            <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
+          </button>
+        </header>
+        <div id="kanban-content"></div>
       </section>
     </dialog>
     <dialog class="overlay" id="kanban-task-dialog" aria-labelledby="kanban-task-heading">
@@ -423,9 +470,9 @@
         <header class="sheet-head search-bar">
           <h2 class="sr-only" id="workspace-search-title">{{searchWorkspace}}</h2>
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
-          <input type="text" inputmode="search" enterkeyhint="search" role="combobox" aria-label="{{searchPlaceholder}}"
+          <input type="text" inputmode="search" enterkeyhint="search" role="combobox" aria-label="{{searchAllWithCommands}}"
             aria-autocomplete="list" aria-controls="workspace-search-results" aria-expanded="false"
-            placeholder="{{searchPlaceholder}}" autocomplete="off" spellcheck="false" autofocus>
+            placeholder="{{searchAllWithCommands}}" autocomplete="off" spellcheck="false" autofocus>
           <button class="plain search-clear" type="button" id="search-clear" hidden>{{searchClear}}</button>
         </header>
         <div class="search-results scrollable" id="workspace-search-results" role="listbox" aria-label="{{searchWorkspace}}" hidden></div>

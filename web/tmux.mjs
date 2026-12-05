@@ -1,19 +1,22 @@
 import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner } from './public/agent-roles.js';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
-import { History, hasThread, sameProcess } from './history.mjs';
-import { codexQueueSocket, readCodexQueue } from './codex-queue.mjs';
+import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
+import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
+import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
-import { Failure, secret, workbenchState } from './state.mjs';
+import { Failure, nodeName, secret, workbenchState } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
-import { codexCommands, codexComposer, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
+import { codexCommands, codexComposer, codexInputBlock, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
 
 const run = promisify(execFile);
@@ -41,7 +44,44 @@ const terminalNavigationKeys = new Map([
   ['\x1b[A', 'Up'], ['\x1bOA', 'Up'], ['\x1b[B', 'Down'], ['\x1bOB', 'Down'],
   ['\x1b[C', 'Right'], ['\x1bOC', 'Right'], ['\x1b[D', 'Left'], ['\x1bOD', 'Left'],
   ['\x1b', 'Escape'], ['\r', 'Enter'],
+  ['\x7f', 'BSpace'], ['\b', 'BSpace'],
 ]);
+
+function validTaskId(value) {
+  return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+function promptImageKey(entry) { return entry.id + '/' + entry.pane.key; }
+
+function validConfirmationAnswer(message) {
+  return typeof message === 'string' && Boolean(message.trim())
+    && Buffer.byteLength(message.trim()) <= 6000 && !message.includes('\0');
+}
+
+function confirmationAction({ message, retry, skip }) {
+  if (retry === undefined && skip === undefined && validConfirmationAnswer(message)) return 'resolve';
+  if (message !== undefined) return null;
+  if (retry === true && skip === undefined) return 'retry';
+  if (skip === true && retry === undefined) return 'skip';
+  return null;
+}
+
+export function taskConfirmationAction(input) {
+  const action = confirmationAction(input);
+  if (!validTaskId(input.task) || !hasThread(input.id) || !action) {
+    throw new Failure(400, 'Invalid confirmation request.');
+  }
+  return action;
+}
+
+function taskConfirmationFailure(reason) {
+  if (reason === 'task not found') return new Failure(404, 'Task not found.');
+  if (reason === 'confirmation was not found for this task') return new Failure(404, 'This confirmation is unavailable.');
+  if (reason === 'this confirmation has already been answered') return new Failure(409, 'This confirmation has already been answered.');
+  if (reason === 'this confirmation has already been skipped') return new Failure(409, 'This confirmation has already been skipped.');
+  if (reason === 'this confirmation has no answer to send') return new Failure(409, 'This confirmation has no answer to send.');
+  return new Failure(502, 'Could not read or update confirmations.');
+}
 
 function newSessionName(value) {
   const name = typeof value === 'string' ? value.trim() : '';
@@ -65,16 +105,17 @@ function matchesThread(agent, thread) {
   return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
 }
 
-function paneFrom(line) {
+function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
-      || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || dead === '1') return null;
+      || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
     pane, session, window, cols: Number(cols), rows: Number(rows), x: Number(x), y: Number(y),
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
     ...(hasThread(direction) && {
@@ -110,18 +151,39 @@ function terminalBytes(value) {
   return decoded.subarray(0, length);
 }
 
+function launchProfileArgs(profile) {
+  if (profile === undefined) return [];
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Failure(400, 'Invalid launch options.');
+  const json = JSON.stringify(profile);
+  if (Buffer.byteLength(json) > 2048) throw new Failure(400, 'Invalid launch options.');
+  return ['--profile=' + json];
+}
+
+function terminalModel(models, activeModel, controls) {
+  if (!activeModel || !models) return undefined;
+  const matches = (option) => controls.matchesModel
+    ? controls.matchesModel(option, activeModel) : option.id.toLowerCase() === activeModel.toLowerCase();
+  return models.find((option) => option.id !== 'default' && matches(option)) || models.find(matches);
+}
+
 export class LocalNode {
   watches = new Map();
   recentSnapshot = null;
   recentThreads = new WeakMap();
   recentModels = null;
   agentProcesses = new WeakMap();
+  terminalCatalog = modelCatalogCache();
+  terminalControls = new Set();
+  agentHistories = new WeakMap();
   promptReceipts = new Map();
   queueReads = new Map();
+  conversationGoals = new Map();
   commandLists = new Map();
   subdirectionSupport = null;
   agentMoveSupport = null;
   confirmationRead = null;
+  confirmationSkipSupport = null;
+  groupCloseSupport = null;
   refreshingUsage = null;
   refreshedUsage = null;
   history = new History();
@@ -132,6 +194,7 @@ export class LocalNode {
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.env = { ...process.env };
+    this.launchCatalog = loadLaunchCatalog(this.env, () => this.models());
     delete this.env.TMUX;
     delete this.env.TMUX_PANE;
   }
@@ -151,13 +214,37 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args, { useTmux = true } = {}) {
-    const socket = useTmux && await this.socketPath();
-    const { stdout } = await run(this.core, args, {
+  async coreCommand(args, { useTmux = true, optionalTmux = false, input } = {}) {
+    const socket = useTmux && await this.socketPath().catch((error) => {
+      if (!optionalTmux) throw error;
+    });
+    const command = run(this.core, args, {
       env: socket ? { ...this.env, TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket } : this.env,
       timeout: 8000, maxBuffer: 4 * 1024 * 1024,
     });
+    const stdin = command.child.stdin;
+    stdin.on('error', () => {});
+    stdin.end(input);
+    const { stdout } = await command;
     return stdout;
+  }
+
+  async kanbanBridgeInfo() {
+    return JSON.parse(await this.coreCommand(['web-kanban-bridge-info'], { optionalTmux: true }));
+  }
+
+  async kanbanCall(input) {
+    try {
+      return JSON.parse(await this.coreCommand(['web-kanban-call'], {
+        optionalTmux: true, input: JSON.stringify(input) + '\n',
+      }));
+    } catch (error) {
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
+      throw new Failure(reason ? 400 : 502, reason || 'Could not complete the shared task operation.');
+    } finally {
+      if (input.mode === 'answer-confirmation') this.confirmationRead = null;
+    }
   }
 
   snapshot(fresh = false, hidden = []) {
@@ -196,9 +283,9 @@ export class LocalNode {
     });
   }
 
-  async panes() {
+  async panes(includeDead = false) {
     const rows = await this.tmux(['list-panes', '-a', '-F', paneFormat]);
-    return rows.split('\n').map(paneFrom).filter((pane) => pane && !pane.sidebar);
+    return rows.split('\n').map((row) => paneFrom(row, includeDead)).filter((pane) => pane && !pane.sidebar);
   }
 
   supportsSubdirectionCreation() {
@@ -228,16 +315,36 @@ export class LocalNode {
     return receipt.task;
   }
 
+  supportsConfirmationSkip() {
+    if (this.confirmationSkipSupport?.until > Date.now()) return this.confirmationSkipSupport.task;
+    const task = this.coreCommand(['web-confirmations', 'skip', '--help'], { useTmux: false })
+      .then((help) => /^[ \t]*Usage: .* web-confirmations skip(?:\s|$)/m.test(help)).catch(() => false);
+    this.confirmationSkipSupport = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
+  supportsGroupClose() {
+    if (this.groupCloseSupport?.until > Date.now()) return this.groupCloseSupport.task;
+    const task = this.coreCommand(['close-group', '--help'], { useTmux: false })
+      .then((help) => /^[ \t]*Usage: .* close-group(?:\s|$)/m.test(help)).catch(() => false);
+    this.groupCloseSupport = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations] = await Promise.allSettled([
-      this.snapshot(fresh, hidden), this.panes(),
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose] = await Promise.allSettled([
+      this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
       this.supportsAgentMove(),
       this.confirmationCounts(),
+      this.supportsConfirmationSkip(),
+      this.supportsGroupClose(),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
-    const raw = panes.status === 'fulfilled' ? panes.value : [];
+    const inventory = panes.status === 'fulfilled' ? panes.value : [];
+    const raw = inventory.filter((pane) => !pane.dead);
+    const retained = new Map(inventory.filter((pane) => pane.dead).map((pane) => [pane.session, pane.key]));
     const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
     const sidebar = data?.sidebar;
     const byPane = new Map(raw.map((pane) => [pane.pane, pane]));
@@ -267,16 +374,24 @@ export class LocalNode {
       }
     }
     const threadCandidates = [];
+    const traeCandidates = [];
+    const claudeCandidates = [];
+    const sessionCandidates = [];
     for (const agent of data?.agents || []) {
       if (!agent.target?.pane_id || (!sidebar && (agent.exited || agent.stale))) continue;
       const location = byLocation.get(agent.target.session_id + '/' + agent.target.pane_id);
       const target = location || byPane.get(agent.target.pane_id);
       if (!target) continue;
-      const runningCodex = !agent.exited && !agent.stale && agent.kind === 'codex';
-      const thread = runningCodex && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
+      const adapter = conversationAdapter(agent.kind);
+      const hookThread = !agent.exited && !agent.stale && adapter?.hookThread;
+      const thread = hookThread && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
-      if (runningCodex && observedProcess) threadCandidates.push(agent);
+      if (hookThread && observedProcess) threadCandidates.push(agent);
+      const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
+      if (terminalChat && adapter.history === 'trae') traeCandidates.push(agent);
+      if (terminalChat && adapter.history === 'claude') claudeCandidates.push(agent);
+      if (terminalChat && adapter.session?.discover) sessionCandidates.push([agent, adapter.session]);
       const direction = location?.direction;
       const expert = direction ? location.directionExpert : experts.has(agent.instance_id);
       const title = expert ? agent.target.session_name : agent.label || agent.target.window_name || agent.kind;
@@ -289,9 +404,12 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
-        ...(runningCodex && needsHookReview(agent) && { blockedReason: 'hook_review' }),
+        ...(hookThread && needsHookReview(agent) ? { blockedReason: 'hook_review' }
+          : ['authentication', 'account_ineligible'].includes(agent.reason_category) && { blockedReason: agent.reason_category }),
         exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
-        structured: Boolean(thread), chat: runningCodex && (Boolean(thread) || observedProcess),
+        structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
+        ...(terminalChat && { conversation: 'terminal' }),
+        ...(adapter && { chatFeatures: adapter.features }),
         ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
       };
       const memberKind = directionMemberKind(record);
@@ -310,29 +428,52 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (threadCandidates.length) {
+    if (threadCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
-        task = this.history.activeThreads(threadCandidates).catch(() => new Map());
+        task = Promise.all([
+          this.history.activeThreads(threadCandidates).catch(() => new Map()),
+          activeTraeRollouts(traeCandidates).catch(() => new Map()),
+          claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
+          Promise.all(sessionCandidates.map(async ([agent, session]) => {
+            const source = await session.discover(agent, this.env, { socket: this.socket }).catch(() => null);
+            return [agent.instance_id, source];
+          })).then((sessions) => new Map(sessions)),
+        ]);
         this.recentThreads.set(data, task);
       }
-      const threads = await task;
+      const [threads, rollouts, claude, sessions] = await task;
       for (const agent of agents) {
-        const thread = threads.get(agent.id);
+        const rollout = rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
+        const thread = threads.get(agent.id) || rollout?.id;
         if (!thread) continue;
+        if (rollout) this.agentHistories.set(agent, rollout);
         if (agent.thread && agent.thread !== thread) agent.threadAlias = agent.thread;
         agent.thread = thread;
         agent.structured = true;
       }
     }
+    for (const agent of agents) {
+      const session = conversationAdapter(agent.kind)?.session;
+      const source = this.agentHistories.get(agent);
+      const features = session?.features?.(source);
+      if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
+      if (session?.required && !source) agent.chat = false;
+    }
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
+      const closeKey = pane?.key || retained.get(id);
+      const canCloseGroup = groupClose.status === 'fulfilled' && groupClose.value && !session.session_name.startsWith('__workbench_manager_');
+      const windows = [...(sessionWindows.get(id)?.values() || [])].map((window) => canCloseGroup ? {
+        ...window, canClose: window.panes[0].linked || window.panes.every((pane) => pane.canClose),
+      } : window);
       return {
         id, title: session.session_name, state: session.rollup_state, agentCount: session.agent_count,
         ...(movable && directionSessions.has(id) && { moveDirection: directionSessions.get(id) }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
-        windows: [...(sessionWindows.get(id)?.values() || [])],
+        windows,
+        ...(canCloseGroup && closeKey && { closeKey, canClose: windows.every((window) => window.canClose) }),
         pane,
       };
     });
@@ -353,10 +494,10 @@ export class LocalNode {
         ...(agent?.worker && { worker: agent.worker }),
         ...(agent?.fixedPin && { fixedPin: true }),
         ...(agent?.directionMemberKind && { directionMemberKind: agent.directionMemberKind }),
-        state: (agent && (isDirectionOwner(agent) || agent.blockedReason)) ? agent.state : card.state,
+        state: (agent && (isDirectionOwner(agent) || agent.blockedReason || agent.conversation)) ? agent.state : card.state,
         ...(agent?.blockedReason && { blockedReason: agent.blockedReason }),
         kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
-        structured: agent?.structured, chat: agent?.chat, canClose: agent?.canClose, thread: agent?.thread,
+        structured: agent?.structured, chat: agent?.chat, conversation: agent?.conversation, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
@@ -372,12 +513,14 @@ export class LocalNode {
       pinnedAgents: prependFixedPins(fixedPins, pinnedAgents, (agent) => agent.pane?.window || agent.id),
       ...(typeof sidebar?.sharedPinOrder === 'boolean' && { sharedPinOrder: sidebar.sharedPinOrder }),
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
-      imagePrompts: true, agentSessionCreation: true, chatSpeed: true, chatQueue: true,
+      imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
+      chatInputReadiness: true,
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
+      ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
     if (sidebar) {
-      const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch } = sidebar;
-      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, launchTool, directionLaunch,
+      const { sort, colors, stats, agentRows, sessionRows, pinnedSessions, launchTool, directionLaunch, launchProfiles } = sidebar;
+      catalog.sidebar = { sort, colors, stats, agentRows, sessionRows, launchTool, directionLaunch, launchProfiles,
         pinnedSessions: pinnedSessions || [] };
     }
     if (palette.status === 'fulfilled' && palette.value) catalog.palette = palette.value;
@@ -390,10 +533,10 @@ export class LocalNode {
     return pane;
   }
 
-  async verify(target) {
+  async verify(target, location = target.pane) {
     let current;
     try {
-      current = paneFrom((await this.tmux(['display-message', '-p', '-t', target.pane, paneFormat])).trimEnd());
+      current = paneFrom((await this.tmux(['display-message', '-p', '-t', location, paneFormat])).trimEnd());
     } catch {
       throw new Failure(404, 'Pane closed or no longer accessible.');
     }
@@ -401,14 +544,23 @@ export class LocalNode {
     return current;
   }
 
-  async closeTarget({ scope, pane, agent }) {
-    if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane) || !['agent', 'pane'].includes(scope)
-        || (scope === 'agent' && (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)))) {
+  async closeTarget({ scope, pane, agent, session, window, linked }) {
+    if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane) || !['agent', 'pane', 'window', 'session'].includes(scope)
+        || (scope === 'agent' && (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)))
+        || (['window', 'session'].includes(scope) && (typeof session !== 'string' || !/^\$\d+$/.test(session)))
+        || (scope === 'window' && (typeof window !== 'string' || !/^@\d+$/.test(window) || typeof linked !== 'boolean'))) {
       throw new Failure(400, 'Invalid close request.');
     }
-    const target = await this.pane(pane);
-    const args = ['close-target', '--pane', target.pane, '--key', target.key];
-    if (scope === 'agent') args.push('--agent', agent);
+    let args;
+    if (scope === 'window' || scope === 'session') {
+      if (!await this.supportsGroupClose()) throw new Failure(503, 'Update Workbench on this machine to close Sessions or Windows.');
+      args = ['close-group', '--session', session, '--key', pane];
+      if (scope === 'window') args.push('--window', window, '--linked', String(linked));
+    } else {
+      const target = await this.pane(pane);
+      args = ['close-target', '--pane', target.pane, '--key', target.key];
+      if (scope === 'agent') args.push('--agent', agent);
+    }
     if (this.observeSnapshot) args.push('--observe');
     try {
       await this.coreCommand(args);
@@ -483,18 +635,39 @@ export class LocalNode {
     return {};
   }
 
-  async launch({ session, pane, newSession, role }) {
+  async launchOptions({ target }) {
+    const options = JSON.parse(await this.coreCommand(['web-launch-profiles'], { useTmux: false }));
+    return this.launchCatalog(options, target);
+  }
+
+  async launchProfile(profile, target) {
+    const args = launchProfileArgs(profile);
+    if (profile?.effort != null) {
+      const { providers } = await this.launchOptions({ target });
+      const provider = providers.find(({ id, managed }) => id === profile.tool && (target === 'agent' || managed !== false));
+      const model = provider?.models.find(({ id }) => id === profile.model);
+      if (!model?.efforts.includes(profile.effort)) {
+        throw new Failure(400, 'Choose a reasoning effort supported by the selected model.');
+      }
+    }
+    return args;
+  }
+
+  async launch({ session, pane, newSession, role, profile }) {
+    const options = await this.launchProfile(profile, role === undefined ? 'agent' : 'managed');
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
-      return this.launchDirection(['create', '--name', newSessionName(newSession)]);
+      return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);
     }
     if (role !== undefined && (role !== LaunchRole.Executor || newSession !== undefined)) throw new Failure(400, 'Invalid Agent role.');
     if (newSession !== undefined) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
-      return this.launchInNewSession(newSessionName(newSession));
+      return this.launchInNewSession(newSessionName(newSession), options);
     }
     const catalog = await this.catalog(true);
-    if (!(role === LaunchRole.Executor ? catalog.sidebar?.directionLaunch : catalog.sidebar?.launchTool)) {
+    const canLaunch = role === LaunchRole.Executor ? catalog.sidebar?.directionLaunch
+      : profile === undefined ? catalog.sidebar?.launchTool : catalog.sidebar?.launchProfiles;
+    if (!canLaunch) {
       throw new Failure(503, 'No Agent launcher is available on this machine.');
     }
     const target = catalog.sessions.find((item) => item.id === session && item.pane?.key === pane);
@@ -502,7 +675,7 @@ export class LocalNode {
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     if (role === LaunchRole.Executor) return this.launchDirection(['spawn', '--session', session], session);
-    return this.launchFrom(live);
+    return this.launchFrom(live, options);
   }
 
   async launchDirection(args, session) {
@@ -515,11 +688,11 @@ export class LocalNode {
     } finally {
       this.recentSnapshot = null;
     }
-    const pane = (await this.panes()).find((item) => item.pane === result.pane && (!session || item.session === session));
-    return { pane: pane || null };
+    const pane = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && (!session || item.session === session));
+    return pane ? { pane } : { pane: null, paneId: result.pane };
   }
 
-  async addSubdirection({ session, direction, name, message }) {
+  async addSubdirection({ session, direction, name, message, profile }) {
     if (typeof session !== 'string' || !/^\$\d+$/.test(session) || !hasThread(direction)) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
@@ -537,7 +710,8 @@ export class LocalNode {
       const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
         .then((value) => value.trim(), () => '');
       if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
-      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name];
+      const options = await this.launchProfile(profile, 'managed');
+      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name, ...options];
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
       try {
@@ -584,7 +758,7 @@ export class LocalNode {
     }
   }
 
-  async launchInNewSession(name) {
+  async launchInNewSession(name, options) {
     let id;
     try {
       id = (await this.tmux(['new-session', '-d', '-s', name, '-n', 'Launch',
@@ -599,7 +773,7 @@ export class LocalNode {
     const anchor = (await this.panes()).find(({ pane }) => pane === id);
     if (!anchor) throw new Failure(502, 'The new Pane exited before it could be opened.');
     try {
-      const result = await this.launchFrom(await this.verify(anchor));
+      const result = await this.launchFrom(await this.verify(anchor), options);
       if (!result.pane && !(await this.panes()).some(({ pane, session }) => pane !== id && session === anchor.session)) {
         throw new Failure(502, 'The new Agent exited before it could be opened.');
       }
@@ -611,10 +785,10 @@ export class LocalNode {
     }
   }
 
-  async launchFrom(live) {
+  async launchFrom(live, options) {
     let result;
     try {
-      result = JSON.parse(await this.coreCommand(['web-launch-agent', '--pane', live.pane, '--session', live.session]));
+      result = JSON.parse(await this.coreCommand(['web-launch-agent', '--pane', live.pane, '--session', live.session, ...options]));
     } catch (error) {
       const reason = (error.stderr || '').trim().replace(/^tmux-agent-workbench: /, '');
       if (reason === 'no available Agent launcher') throw new Failure(503, 'No Agent launcher is available on this machine.');
@@ -627,7 +801,8 @@ export class LocalNode {
     }
     if (!/^%\d+$/.test(result.pane || '')) return { pane: null };
     const created = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && item.session === live.session);
-    if (!created || created.key.split('.').slice(0, 2).join('.') !== live.key.split('.').slice(0, 2).join('.')) {
+    if (!created) return { pane: null, paneId: result.pane };
+    if (created.key.split('.').slice(0, 2).join('.') !== live.key.split('.').slice(0, 2).join('.')) {
       return { pane: null };
     }
     return { pane: created };
@@ -639,17 +814,29 @@ export class LocalNode {
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
     if (!entry.thread) return { messages: [], before: null };
     try {
-      return await this.history.page(entry.thread, before);
+      const source = this.agentHistories.get(entry);
+      const history = conversationAdapter(entry.kind)?.session;
+      if (source && history?.page) return await history.page(source, before > 0 ? before : undefined);
+      if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
+      const hideInboxBackground = entry.kind === 'codex' && entry.session === 'Inbox'
+        && Boolean(entry.direction) && isDirectionOwner(entry);
+      return await this.history.page(entry.thread, before, { ...source, hideInboxBackground });
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
     }
   }
 
-  async completionSummary({ agent, thread, pane, event, completedAt }) {
+  async completionSummary(args) {
+    const { agent, thread, pane, event, completedAt } = args;
     if (!hasThread(thread) || !Number.isSafeInteger(completedAt) || typeof event !== 'string') return;
     const entry = await this.chatAgent(agent, thread, pane);
     if (entry.thread !== thread || entry.completion !== event || entry.completionAt !== completedAt) return;
+    const method = conversationAdapter(entry.kind)?.operations?.completionSummary;
+    if (method) return this[method](entry, args);
+  }
+
+  async codexCompletionSummary({ thread }, { completedAt }) {
     return completionSummary(await this.history.page(thread, undefined, { withCompletedReply: true }), completedAt);
   }
 
@@ -663,45 +850,164 @@ export class LocalNode {
     return entry;
   }
 
-  async chatQueue({ agent, thread, pane }) {
-    const entry = await this.chatAgent(agent, thread, pane, false);
+  async chatOperation(operation, args, fresh = true) {
+    const entry = await this.chatAgent(args.agent, args.thread, args.pane, fresh);
+    const adapter = conversationAdapter(entry.kind);
+    const method = adapter?.operations?.[operation];
+    if (!method) throw new Failure(409, 'This operation is unavailable for the active Agent.');
+    return this[method](entry, args, adapter);
+  }
+
+  chatQueue(args) { return this.chatOperation('chatQueue', args, false); }
+  interrupt(args) { return this.chatOperation('interrupt', args); }
+  changeSettings(args) { return this.chatOperation('changeSettings', args); }
+  changeSpeed(args) { return this.chatOperation('changeSpeed', args); }
+  changePermission(args) { return this.chatOperation('changePermission', args); }
+  capabilities(args) { return this.chatOperation('capabilities', args); }
+  slashCommand(args) { return this.chatOperation('slashCommand', args); }
+  previewFile(args) { return this.chatOperation('previewFile', args); }
+
+  async readCodexChatQueue(entry, { thread }) {
     if (!hasThread(thread) || entry.thread !== thread) {
       throw new Failure(409, 'The active thread changed. Reopen the agent.');
     }
     let task = this.queueReads.get(thread);
     if (!task) {
-      task = readCodexQueue(codexQueueSocket(this.env), thread).finally(() => this.queueReads.delete(thread));
+      task = readCodexQueue(codexControlSocket(this.env), thread).finally(() => this.queueReads.delete(thread));
       this.queueReads.set(thread, task);
     }
     return { thread, items: await task };
   }
 
-  async kanban({ id, state, before }) {
-    const validId = (value) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
-    if ((id != null && !validId(id)) || (before != null && !validId(before))
+  async readCodexChatGoal({ thread }) {
+    return readCodexGoal(codexControlSocket(this.env), thread);
+  }
+
+  async observeConversationGoal(entry, adapter) {
+    const method = adapter.operations.goal;
+    if (!method || !hasThread(entry.thread)) return undefined;
+    const key = entry.kind + '/' + entry.thread;
+    let observed = this.conversationGoals.get(key);
+    if (!observed) {
+      observed = {};
+      if (this.conversationGoals.size >= 100) this.conversationGoals.delete(this.conversationGoals.keys().next().value);
+      this.conversationGoals.set(key, observed);
+    }
+    if (!observed.request && !(observed.until > Date.now())) {
+      observed.request = this[method](entry).then((goal) => { observed.goal = goal; }).catch(() => {}).finally(() => {
+        observed.request = null;
+        observed.until = Date.now() + 3000;
+      });
+    }
+    // A slow or unavailable goal source must not delay input readiness.
+    if (observed.goal === undefined && observed.request) await Promise.race([observed.request, delay(200)]);
+    return observed.goal;
+  }
+
+  async tasks() {
+    try {
+      return JSON.parse(await this.coreCommand(['web-tasks'], { useTmux: false }));
+    } catch {
+      throw new Failure(502, 'Could not load tasks.');
+    }
+  }
+
+  async createTask({ title, description, requestId }) {
+    if (typeof title !== 'string' || !title.trim() || [...title.trim()].length > 240 || /\p{Cc}/u.test(title.trim())
+        || typeof description !== 'string' || !description.trim() || [...description.trim()].length > 6000
+        || description.includes('\0') || !hasThread(requestId)) {
+      throw new Failure(400, 'Enter a title up to 240 characters and a description up to 6,000 characters.');
+    }
+    try {
+      const args = ['web-task-create', '--title=' + title.trim(), '--description=' + description.trim(), '--request-id=' + requestId];
+      return JSON.parse(await this.coreCommand(args, { useTmux: false }));
+    } catch (error) {
+      if (/source key already belongs to task/.test(error.stderr || '')) throw new Failure(409, 'This request already created a task.');
+      throw new Failure(502, 'Could not create the task.');
+    }
+  }
+
+  async setTaskSort({ sort }) {
+    if (!['number-asc', 'number-desc', 'priority'].includes(sort)) throw new Failure(400, 'Invalid task sort.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-sort', sort], { useTmux: false }));
+    } catch {
+      throw new Failure(502, 'Could not change task sort.');
+    }
+  }
+
+  async setTaskPin({ id, pinned }) {
+    if (!validTaskId(id) || typeof pinned !== 'boolean') throw new Failure(400, 'Invalid task pin.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-pin', id, String(pinned)], { useTmux: false }));
+    } catch (error) {
+      if (/(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
+      throw new Failure(502, 'Could not update the task pin.');
+    }
+  }
+
+  async moveTaskPin({ source, target, before }) {
+    if (typeof source !== 'string' || !validTaskId(source) || typeof target !== 'string' || !validTaskId(target)
+        || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned task order.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-pin-move', source, target, String(before)], { useTmux: false }));
+    } catch (error) {
+      if (/(?:^|: )pinned tasks changed\s*$/.test(error.stderr || '')) throw new Failure(409, 'Pinned tasks changed. Refresh and try again.');
+      throw new Failure(502, 'Could not reorder pinned tasks.');
+    }
+  }
+
+  async deleteTask({ id }) {
+    if (!validTaskId(id)) throw new Failure(400, 'Invalid task.');
+    try {
+      return JSON.parse(await this.coreCommand(['web-task-delete', id], { useTmux: false }));
+    } catch (error) {
+      if (/(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
+      throw new Failure(502, 'Could not delete the task.');
+    }
+  }
+
+  async kanban({ id, state, before, node }) {
+    if ((id != null && !validTaskId(id)) || (before != null && !validTaskId(before))
         || (state != null && !['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'].includes(state))) {
       throw new Failure(400, 'Invalid task board request.');
     }
     const args = id ? ['web-kanban', '--id', id] : ['web-kanban'];
     if (state) args.push('--state', state);
     if (before) args.push('--before', before);
+    if (node != null) args.push('--node=' + (node === 'local' ? node : nodeName(node)));
     try {
-      return JSON.parse(await this.coreCommand(args, { useTmux: false }));
+      const result = JSON.parse(await this.coreCommand(args, id ? { optionalTmux: true } : { useTmux: false }));
+      if (id && result.confirmations?.length && await this.supportsConfirmationSkip()) result.confirmationSkip = true;
+      return result;
     } catch (error) {
       if (id && /(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
       throw new Failure(502, 'Could not read the task board.');
     }
   }
 
-  async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry }, update) {
+  async updateTaskConfirmation(input) {
+    const action = taskConfirmationAction(input);
+    const { task, id, message } = input;
+    const args = ['web-confirmations', 'task-' + action, '--task', task, '--id', id];
+    if (action === 'resolve') args.push('--message=' + message.trim());
+    try {
+      return JSON.parse(await this.coreCommand(args));
+    } catch (error) {
+      throw taskConfirmationFailure(error.stderr?.trim().replace(/^tmux-agent-workbench: /, ''));
+    } finally {
+      this.confirmationRead = null;
+    }
+  }
+
+  async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry, skip }, update) {
+    const action = update ? confirmationAction({ message, retry, skip }) : 'list';
     if (!hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
-        || (update && (!hasThread(id) || (retry !== true && (typeof message !== 'string' || !message.trim()
-          || Buffer.byteLength(message.trim()) > 6000 || message.includes('\0')))))) {
+        || (update && (!hasThread(id) || !action))) {
       throw new Failure(400, 'Invalid confirmation request.');
     }
     const entry = await this.chatAgent(agent, thread, pane);
     if (!hasThread(entry.confirmationThread)) throw new Failure(409, 'Confirmations are unavailable for this Agent.');
-    const action = update ? retry === true ? 'retry' : 'resolve' : 'list';
     const args = ['web-confirmations', action, '--thread', entry.confirmationThread];
     if (update) {
       args.push('--id', id);
@@ -715,6 +1021,7 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (reason === 'this confirmation has already been answered') throw new Failure(409, 'This confirmation has already been answered.');
+      if (reason === 'this confirmation has already been skipped') throw new Failure(409, 'This confirmation has already been skipped.');
       if (reason === 'confirmation was not found for this agent') throw new Failure(404, 'This confirmation is unavailable.');
       throw new Failure(502, 'Could not read or update confirmations.');
     } finally {
@@ -734,17 +1041,51 @@ export class LocalNode {
     const previous = this.promptReceipts.get(receiptKey);
     if (previous) {
       if (previous.text !== text || previous.fingerprint !== fingerprint) throw new Failure(409, 'A message request ID was reused with different content.');
-      return previous.response;
+      return previous.delivery;
     }
-    const canSend = (entry) => !entry.pane.inMode && (entry.thread ? promptStates.includes(entry.state) : entry.state === 'idle');
+    const delivery = this.deliverPrompt(agentId, thread, text, paneKey, settings, images);
+    if (!receiptKey) return delivery;
+    const receipt = { text, fingerprint, delivery, complete: false };
+    this.promptReceipts.set(receiptKey, receipt);
+    try {
+      const response = await delivery;
+      receipt.complete = true;
+      if (this.promptReceipts.size > 256) {
+        for (const [key, candidate] of this.promptReceipts) {
+          if (candidate.complete) { this.promptReceipts.delete(key); break; }
+        }
+      }
+      return response;
+    } catch (error) {
+      this.promptReceipts.delete(receiptKey);
+      throw error;
+    }
+  }
+
+  async deliverPrompt(agentId, thread, text, paneKey, settings, images) {
     const entry = await this.chatAgent(agentId, thread, paneKey);
-    if (!canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
-    const settingsApplied = settings && closeStates.includes(entry.state) && (settings.model || settings.permission);
-    if (settingsApplied) {
-      const target = { agent: agentId, pane: paneKey, thread };
-      if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort });
-      if (settings.permission) await this.changePermission({ ...target, permission: settings.permission });
+    const adapter = conversationAdapter(entry.kind);
+    if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');
+    const features = entry.chatFeatures || adapter.features;
+    if (images.length && !features.images || settings?.model && !features.model || settings?.permission && !features.permission) {
+      throw new Failure(400, 'Use the Agent terminal for this attachment or setting.');
     }
+    return adapter.send(this, entry, { text, settings, images, target: { agent: agentId, pane: paneKey, thread } });
+  }
+
+  async applyPromptSettings(entry, { settings, target }, check) {
+    if (!(settings?.model || settings?.permission) || !closeStates.includes(entry.state)) return false;
+    await check();
+    if (settings.model) await this.changeSettings({ ...target, model: settings.model, effort: settings.effort });
+    if (settings.permission) await this.changePermission({ ...target, permission: settings.permission });
+    return true;
+  }
+
+  async deliverCodexPrompt(entry, { text, settings, images, target }) {
+    const { agent, pane, thread } = target;
+    const canSend = (entry) => !entry.pane.inMode && (entry.thread ? promptStates.includes(entry.state) : entry.state === 'idle');
+    if (!canSend(entry)) throw new Failure(409, 'The Agent cannot accept input right now.');
+    const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => this.requireEmptyCodexComposer(entry.pane));
     let after;
     let submittedAt;
     const paths = await stagePromptImages(images);
@@ -753,27 +1094,103 @@ export class LocalNode {
       bracketed: true,
       submit: true,
       check: async () => {
-        const latest = await this.chatAgent(agentId, thread, paneKey);
+        const latest = await this.chatAgent(agent, thread, pane);
         if (!canSend(latest)) throw new Failure(409, 'The agent can no longer accept this message.');
         if (latest.thread) after = await this.history.endOffset(latest.thread).catch(() => undefined);
         else submittedAt = Date.now();
+        await this.requireEmptyCodexComposer(latest.pane);
       },
     });
     const response = submittedAt === undefined ? { after } : { submittedAt };
     if (settingsApplied) response.settingsApplied = true;
-    if (receiptKey) {
-      this.promptReceipts.set(receiptKey, { text, fingerprint, response });
-      if (this.promptReceipts.size > 256) this.promptReceipts.delete(this.promptReceipts.keys().next().value);
-    }
     return response;
   }
 
-  async interrupt({ agent, thread, pane, turnId }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async deliverTerminalPrompt(entry, { text, images, settings, target }) {
+    const canSend = (candidate) => candidate.conversation === 'terminal' && !candidate.pane.inMode
+      && ['idle', 'done', 'unknown'].includes(candidate.state);
+    const unavailable = () => new Failure(409, 'Check the Agent terminal before trying again.', 'agent_composer_unavailable');
+    const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before sending this message.', 'agent_terminal_draft');
+    const adapter = conversationAdapter(entry.kind);
+    if (!adapter || !canSend(entry) || this.terminalControls.has(entry.pane.key)) throw unavailable();
+    const read = async () => {
+      const screen = await this.agentScreen(entry.pane);
+      const composer = adapter.read(screen);
+      if (composer === 'draft') throw draft();
+      if (!composer) throw unavailable();
+      return { screen, composer };
+    };
+    const normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    const needsBracketedPaste = images.length || /[\t\n]/.test(normalized);
+    const retainImages = images.length > 0 && adapter.history === 'trae';
+    const input = Buffer.from(normalized);
+    let after;
+    let submittedAt;
+    const check = async (attached = 0) => {
+      const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
+      if (!canSend(current) || current.kind !== entry.kind || this.terminalControls.has(entry.pane.key)) throw unavailable();
+      if (attached) {
+        const screen = await this.agentScreen(current.pane);
+        if (!screen.bracketed || adapter.imageCount(screen) !== attached) throw draft();
+      } else {
+        const before = await read();
+        if (needsBracketedPaste && !before.screen.bracketed) throw unavailable();
+        if (before.composer === 'placeholder') {
+          // A native cursor movement distinguishes the software placeholder
+          // from text typed into the editor, even if they render identically.
+          await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.cursorProbe]);
+          await delay(450);
+          const probe = await read();
+          if (probe.screen.x !== before.screen.x || probe.screen.cursor !== before.screen.cursor) throw draft();
+        }
+      }
+      return current;
+    };
+    const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => check());
+    if (images.length) {
+      const paths = await stagePromptImages(images);
+      for (const [index, path] of paths.entries()) {
+        await this.paste(entry.pane, Buffer.from(path), { bracketed: true, check: () => check(index) });
+        const until = Date.now() + 1_800;
+        let attached = false;
+        do {
+          attached = adapter.imageCount(await this.agentScreen(entry.pane)) === index + 1;
+          if (!attached) await delay(80);
+        } while (!attached && Date.now() < until);
+        if (!attached) throw new Failure(409, 'The Agent did not attach the image. Check its terminal before trying again.',
+          'agent_composer_unavailable');
+      }
+    }
+    let forgetImages;
+    try {
+      await this.paste(entry.pane, input, {
+        bracketed: true, submit: true,
+        check: async () => {
+          const current = await check(images.length);
+          const source = this.agentHistories.get(current);
+          if (source && adapter.session) after = await adapter.session.endOffset?.(source).catch(() => undefined);
+          else if (source?.filename) after = await this.history.endOffset(current.thread, source.filename).catch(() => undefined);
+          submittedAt = Date.now();
+          if (retainImages && source?.format === 'trae') {
+            forgetImages = await this.history.rememberImagePrompt(current.thread, source.filename, after, normalized, images, submittedAt);
+          } else if (retainImages && !source) {
+            forgetImages = await this.history.rememberFirstImagePrompt(promptImageKey(current), normalized, images, submittedAt);
+          }
+        },
+      });
+    } catch (error) {
+      await forgetImages?.();
+      throw error;
+    }
+    this.recentSnapshot = null;
+    return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
+  }
+
+  async interruptConversation(entry, { turnId }) {
     if (entry.state !== 'working' || entry.pane.inMode) throw new Failure(409, 'The Agent is not running a turn.');
     // The last recorded turn guards a delayed request and identifies the input it targeted.
     // The rollout's actual end event arrives separately.
-    const turn = entry.thread && (await this.history.page(entry.thread).catch(() => null))?.turn;
+    const turn = entry.thread && (await this.history.page(entry.thread, undefined, this.agentHistories.get(entry)).catch(() => null))?.turn;
     if (hasThread(turnId) && turn?.id && (turn.id !== turnId || turn.state !== 'running')) {
       throw new Failure(409, 'The active turn changed. Try again if it is still running.');
     }
@@ -795,10 +1212,32 @@ export class LocalNode {
   }
 
   async codexScreen(pane) {
+    return this.agentScreen(pane, 'Leave tmux copy mode before changing the model.');
+  }
+
+  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
     const target = await this.verify(pane);
-    if (target.inMode) throw new Failure(409, 'Leave tmux copy mode before changing the model.');
-    const text = await this.tmux(['capture-pane', '-p', '-e', '-t', target.pane]);
-    return { text, cursor: target.y };
+    if (target.inMode) throw new Failure(409, copyModeError);
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}',
+      ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
+    const headerEnd = output.indexOf('\n');
+    const [cursor, x, cols, bracketed] = output.slice(0, headerEnd).split('|').map(Number);
+    return { text: output.slice(headerEnd + 1), cursor, x, cols, bracketed: bracketed === 1 };
+  }
+
+  async requireEmptyCodexComposer(pane, command = false) {
+    const screen = await this.codexScreen(pane);
+    if (codexInputBlock(screen) === 'goal_resume') {
+      throw new Failure(409, 'Choose whether to resume the paused goal in the Codex terminal before sending.', 'codex_goal_resume_required');
+    }
+    const draft = codexComposer(screen);
+    if (draft === '') return screen;
+    if (draft === null) {
+      throw new Failure(409, 'Check the Codex terminal before trying again.', 'codex_composer_unavailable');
+    }
+    const message = command ? 'Finish the draft in the Codex terminal before running this command.'
+      : 'Finish the draft in the Codex terminal before sending this message.';
+    throw new Failure(409, message, 'codex_terminal_draft');
   }
 
   async waitCodexScreen(pane, check, timeout) {
@@ -811,8 +1250,337 @@ export class LocalNode {
     return false;
   }
 
-  async settings({ agent, thread, pane, summary }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async settings(args) {
+    const entry = await this.chatAgent(args.agent, args.thread, args.pane);
+    const adapter = conversationAdapter(entry.kind);
+    if (!adapter) throw new Failure(409, 'This Agent does not provide chat settings.');
+    const [settings, goal] = await Promise.all([adapter.settings(this, entry, args),
+      args.summary ? this.observeConversationGoal(entry, adapter) : undefined]);
+    return goal === undefined ? settings : { ...settings, goal };
+  }
+
+  async readTerminalSettings(entry, { summary }) {
+    const adapter = conversationAdapter(entry.kind);
+    const [screen, profile] = await Promise.all([
+      this.agentScreen(entry.pane).catch(() => null),
+      adapter.controls?.profile?.(this, entry),
+    ]);
+    const observation = await adapter.controls?.observe?.(this, entry, summary, screen);
+    const status = observation || (screen && adapter.controls?.read(screen));
+    const permission = (screen && adapter.permissions?.read(screen)) || status?.permission;
+    const catalog = observation?.models || (adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
+      ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null);
+    const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
+    const current = terminalModel(models, status?.model, adapter.controls);
+    const effort = current?.effortLabelKey === 'thinkingLevel' ? status?.effort : status?.variant ?? status?.effort;
+    const model = profile?.fixedModel || current?.id || status?.model;
+    const speedModes = observation?.speedModes ?? adapter.controls?.speeds?.(status, current, profile);
+    return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
+      ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
+        effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
+      ...((observation?.modelWritable === false || profile?.fixedModel || !adapter.operations.changeSettings
+        || (adapter.controls?.observe && !observation)) && { modelWritable: false }),
+      ...((observation?.permissionWritable === false || !adapter.operations.changePermission) && { permissionWritable: false }),
+      ...(speedModes && { speedModes }),
+      ...(!summary && models && { models }),
+      ...(permission && { permission: { id: permission.id, mode: permission.mode, label: permission.label, labelKey: permission.labelKey } }) };
+  }
+
+  async localConversationSettings(entry, summary, permission) {
+    const source = this.agentHistories.get(entry);
+    const observed = await sessionControl(source, 'status').catch(() => null);
+    if (!observed) return null;
+    const models = summary ? undefined : (await sessionControl(source, 'models').catch(() => null))?.models;
+    return { ...observed, ...(models && { models }), ...(permission && { permission }) };
+  }
+
+  async localSessionCapabilities(entry, { kind }) {
+    if (kind !== 'permissions') return { suggestions: [] };
+    const source = this.agentHistories.get(entry);
+    if (!source?.features?.permission) return { profiles: [] };
+    return sessionControl(source, 'permissions');
+  }
+
+  async changeLocalSessionPermission(entry, { permission }) {
+    const source = this.agentHistories.get(entry);
+    if (!source?.features?.permission || (await this.verify(entry.pane)).inMode) {
+      throw new Failure(409, 'This Agent cannot change its permission mode now.');
+    }
+    const status = await sessionControl(source, 'permission', { permission });
+    if (status.permission?.id !== permission) throw new Failure(409, 'The Agent did not apply the selected permission mode.');
+    return { permission };
+  }
+
+  async interruptLocalSession(entry) {
+    const source = this.agentHistories.get(entry);
+    if (!source?.features?.interrupt || entry.state !== 'working' || (await this.verify(entry.pane)).inMode) {
+      throw new Failure(409, 'The Agent is not running a turn that can be stopped.');
+    }
+    await sessionControl(source, 'interrupt');
+    return {};
+  }
+
+  async changeLocalSessionSettings(entry, { model, effort }) {
+    const source = this.agentHistories.get(entry);
+    const profiles = await sessionControl(source, 'models');
+    const option = profiles.models.find(({ id }) => id === model);
+    if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
+      throw new Failure(400, 'Select a model and thinking level supported by this Agent.');
+    }
+    const status = await sessionControl(source, 'settings', { model, effort });
+    if (status.model !== model || (effort && status.effort !== effort)) throw new Failure(409, 'The Agent did not apply the selected model.');
+    return { model, effort: effort ?? null };
+  }
+
+  async deliverLocalSessionPrompt(entry, prompt) {
+    const source = this.agentHistories.get(entry);
+    if (!source?.socket) return this.deliverTerminalPrompt(entry, prompt);
+    const check = async () => {
+      if ((await this.verify(entry.pane)).inMode || !(await sessionControl(source, 'status')).inputReady) {
+        throw new Failure(409, 'Finish the draft in the Agent terminal or wait for the active turn.', 'agent_terminal_draft');
+      }
+    };
+    const { text, images } = prompt;
+    const settingsApplied = await this.applyPromptSettings(entry, prompt, check);
+    await check();
+    const after = await conversationAdapter(entry.kind).session.endOffset?.(source);
+    const submittedAt = Date.now();
+    await sessionControl(source, 'send', { text, images: images.map(({ bytes, mime }) => ({ mime, content: bytes.toString('base64') })) });
+    this.recentSnapshot = null;
+    return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
+  }
+
+  async traeConversationModels(entry, { refreshLoad = false } = {}) {
+    const pid = this.agentProcesses.get(entry)?.pid;
+    const get = await processEnvironment(pid, this.env);
+    const executable = process.platform === 'linux' && pid
+      ? await readlink('/proc/' + pid + '/exe').catch(() => null) : null;
+    if (executable && (!isAbsolute(executable) || !/^trae(?:x|cli)?(?:-[a-z0-9._-]+)?$/i.test(basename(executable)))) return [];
+    const env = { ...this.env };
+    for (const key of ['HOME', 'TRAE_HOME', 'TRAECLI_HOME']) {
+      const value = get(key);
+      if (value && isAbsolute(value)) env[key] = value;
+      else if (key !== 'HOME') delete env[key];
+    }
+    return this.terminalCatalog(JSON.stringify(['trae', executable, env.HOME, env.TRAE_HOME, env.TRAECLI_HOME]),
+      () => readTraeConversationModels(env, executable || undefined), refreshLoad ? modelLoadMaxAge : undefined);
+  }
+
+  async claudeConversationProfile(entry) {
+    const get = await processEnvironment(this.agentProcesses.get(entry)?.pid, this.env);
+    const baseURL = get('ANTHROPIC_BASE_URL');
+    const configuredModel = get('ANTHROPIC_MODEL');
+    let gateway;
+    if (baseURL) {
+      try { gateway = new URL(baseURL).origin !== 'https://api.anthropic.com'; }
+      catch { gateway = true; }
+    }
+    return {
+      directory: get('CLAUDE_CONFIG_DIR'),
+      home: get('HOME'),
+      gateway: Boolean(gateway) || get('CLAUDE_CODE_DISABLE_FAST_MODE') === '1',
+      fixedModel: gateway && /^[a-z0-9._-]{1,128}$/i.test(configuredModel || '') ? configuredModel : null,
+    };
+  }
+
+  async claudeConversationModels(entry) {
+    const profile = await this.claudeConversationProfile(entry);
+    if (profile.fixedModel) return [];
+    const env = { ...this.env };
+    if (profile.home && isAbsolute(profile.home)) env.HOME = profile.home;
+    if (profile.directory && isAbsolute(profile.directory)) env.CLAUDE_CONFIG_DIR = profile.directory;
+    else delete env.CLAUDE_CONFIG_DIR;
+    return this.terminalCatalog(JSON.stringify(['claude', env.HOME, env.CLAUDE_CONFIG_DIR]), () => readClaudeConversationModels(env));
+  }
+
+  async operateTerminalMenu(entry, adapter, action) {
+    const unavailable = () => new Failure(409, 'The Agent terminal did not confirm the requested setting.');
+    const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before changing settings.', 'agent_terminal_draft');
+    const { pane } = entry;
+    if (this.terminalControls.has(pane.key)) throw unavailable();
+    this.terminalControls.add(pane.key);
+    let readMenu;
+    let commandDraft;
+    const registeredSlash = adapter.slash || terminalSlash;
+    const matchesDraft = adapter.commandDraft || terminalCommandDraft;
+    const screen = () => this.agentScreen(pane);
+    const verify = async () => {
+      const current = await this.chatAgent(entry.id, entry.thread, pane.key);
+      if (current.kind !== entry.kind || !(closeStates.includes(current.state) || current.state === 'unknown') || current.pane.inMode) throw unavailable();
+    };
+    const wait = async (read) => {
+      const until = Date.now() + 2100;
+      do {
+        const value = read(await screen());
+        if (value) return value;
+        await delay(65);
+      } while (Date.now() < until);
+      throw unavailable();
+    };
+    const keys = (...keys) => this.tmux(['send-keys', '-t', pane.pane, ...keys]);
+    const prepare = async (command, expected = () => true) => {
+      await verify();
+      const before = await screen();
+      if (!expected(before)) throw unavailable();
+      const input = adapter.read(before);
+      if (input === 'draft') throw draft();
+      if (!input) throw unavailable();
+      if (input === 'placeholder') {
+        await keys(adapter.cursorProbe);
+        await delay(120);
+        const probe = await screen();
+        if (probe.x !== before.x || probe.cursor !== before.cursor || adapter.read(probe) !== 'placeholder') throw draft();
+      }
+      commandDraft = command;
+      await keys('-l', command);
+      await wait((view) => registeredSlash(view, command));
+      await verify();
+      if (!registeredSlash(await screen(), command)) throw unavailable();
+    };
+    const menu = {
+      open: async (command, read) => {
+        await prepare(command);
+        readMenu = read;
+        await keys('Enter');
+        commandDraft = null;
+        return wait(read);
+      },
+      command: async (command, argument, expected) => {
+        await prepare(command, expected);
+        await keys('-l', ' ' + argument);
+        commandDraft = command + ' ' + argument;
+        await wait((view) => matchesDraft(view, commandDraft));
+        await verify();
+        const view = await screen();
+        if (!matchesDraft(view, commandDraft) || !expected(view)) throw unavailable();
+        await keys('Enter');
+        commandDraft = null;
+      },
+      type: async (text) => {
+        await verify();
+        if (!readMenu?.(await screen())) throw unavailable();
+        await keys('-l', text);
+      },
+      follow: async (read) => {
+        await wait(read);
+        readMenu = read;
+      },
+      press: async (key, expected) => {
+        await verify();
+        if (!expected(await screen())) throw unavailable();
+        await keys(key);
+      },
+      choose: async (read, match, commit = 'Enter') => {
+        const visible = (view) => {
+          if (!readMenu?.(view)) return;
+          const options = read(view);
+          const current = options?.findIndex(({ selected }) => selected);
+          const wanted = options?.findIndex(match);
+          if (current >= 0 && wanted >= 0) return { current, wanted };
+        };
+        const { current, wanted } = await wait(visible);
+        await verify();
+        const latest = visible(await screen());
+        if (latest?.current !== current || latest.wanted !== wanted) throw unavailable();
+        if (current !== wanted) await keys(...Array(Math.abs(wanted - current)).fill(wanted > current ? 'Down' : 'Up'));
+        await wait((view) => {
+          const selection = visible(view);
+          return selection && selection.current === selection.wanted;
+        });
+        await verify();
+        const confirmed = visible(await screen());
+        if (!confirmed || confirmed.current !== confirmed.wanted) throw unavailable();
+        if (commit) await keys(commit);
+      },
+      wait,
+    };
+    try {
+      const result = await action(menu);
+      this.recentSnapshot = null;
+      return result;
+    } finally {
+      try {
+        await verify();
+        const current = await screen();
+        if (readMenu?.(current)) await keys('Escape');
+        else if (commandDraft && matchesDraft(current, commandDraft)) {
+          await keys(...Array(commandDraft.length).fill('BSpace'));
+        }
+      } catch {} finally { this.terminalControls.delete(pane.key); }
+    }
+  }
+
+  async changeTerminalSettings(entry, { model, effort }, adapter) {
+    const option = (await adapter.controls.models(this, entry)).find(({ id }) => id === model);
+    if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
+      throw new Failure(400, 'Select a model and mode supported by the Agent.');
+    }
+    await this.operateTerminalMenu(entry, adapter, (menu) => adapter.controls.changeModel(menu, option, effort));
+    return { model, effort };
+  }
+
+  async changeTerminalSpeed(entry, { action }, adapter) {
+    if (action !== 'toggle') throw new Failure(400, 'Select a speed supported by the Agent.');
+    const profile = await adapter.controls.profile(this, entry);
+    const status = adapter.controls.read(await this.agentScreen(entry.pane));
+    const options = await adapter.controls.models(this, entry);
+    const option = terminalModel(options, status?.model, adapter.controls);
+    if (!adapter.controls.speeds(status, option, profile).includes('fast')) {
+      throw new Failure(409, 'Fast mode is unavailable for this Agent or model.');
+    }
+    return this.operateTerminalMenu(entry, adapter, (menu) => adapter.controls.changeSpeed(menu, option, status));
+  }
+
+  async terminalCapabilities(entry, { kind }, adapter) {
+    if (kind !== 'permissions') return { suggestions: [] };
+    const screen = await this.agentScreen(entry.pane).catch(() => null);
+    const current = screen && adapter.permissions.read(screen);
+    return { profiles: adapter.permissions.options(current).map(({ id, mode, labelKey, descriptionKey }) => ({ id, mode, labelKey, descriptionKey })) };
+  }
+
+  async changeTerminalPermission(entry, { permission }, adapter) {
+    const unavailable = () => new Failure(409, 'Could not confirm the permission mode in the Agent terminal.');
+    if (adapter.permissions.change) {
+      const option = adapter.permissions.options().find(({ id }) => id === permission);
+      if (!option) throw new Failure(400, 'Select a permission mode supported by the Agent.');
+      await this.operateTerminalMenu(entry, adapter, (menu) => adapter.permissions.change(menu, option));
+      return { permission };
+    }
+    const read = async () => {
+      const screen = await this.agentScreen(entry.pane);
+      const composer = adapter.read(screen);
+      if (composer === 'draft') throw new Failure(409, 'Finish the draft in the Agent terminal before changing permissions.',
+        'agent_terminal_draft');
+      if (composer !== 'empty') throw unavailable();
+      const mode = adapter.permissions.read(screen);
+      if (!mode) throw unavailable();
+      return mode;
+    };
+    if (!closeStates.includes(entry.state) || entry.pane.inMode) throw unavailable();
+    let current = await read();
+    if (!adapter.permissions.options(current).some(({ id }) => id === permission)) {
+      throw new Failure(400, 'Select a permission mode supported by the Agent.');
+    }
+    const seen = new Set();
+    while (current.id !== permission && !seen.has(current.id)) {
+      const latest = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
+      if (latest.kind !== entry.kind || !closeStates.includes(latest.state) || (await read()).id !== current.id) throw unavailable();
+      seen.add(current.id);
+      await this.tmux(['send-keys', '-t', entry.pane.pane, adapter.permissions.key]);
+      const until = Date.now() + 850;
+      let next;
+      do {
+        await delay(70);
+        next = await read();
+      } while (next.id === current.id && Date.now() < until);
+      current = next;
+    }
+    if (current.id !== permission) throw unavailable();
+    this.recentSnapshot = null;
+    return { permission };
+  }
+
+  async readCodexSettings(entry, { summary }) {
     const [models, screen, recorded] = await Promise.all([
       summary ? this.models().catch(() => []) : this.models(),
       this.codexScreen(entry.pane).catch(() => null),
@@ -824,11 +1592,12 @@ export class LocalNode {
     const speed = footer?.speed ?? (model === recorded?.model ? recorded?.speed : null);
     const label = models.find((candidate) => candidate.id === model)?.label || model;
     const permission = recorded?.permission || await codexLaunchPermission(this.agentProcesses.get(entry)?.pid);
-    return { model, effort, label, speed, permission, ...(summary ? {} : { models }) };
+    const inputBlock = screen ? codexInputBlock(screen) : undefined;
+    return { model, effort, label, speed, permission, inputBlock,
+      ...(summary ? { inputReady: Boolean(screen && !inputBlock && codexComposer(screen) !== null) } : { models }) };
   }
 
-  async changeSettings({ agent, thread, pane, model, effort }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async changeCodexSettings(entry, { model, effort }) {
     const models = await this.models();
     const option = models.find((item) => item.id === model);
     if (!option || (option.efforts.length ? !option.efforts.includes(effort) : effort != null)) {
@@ -850,9 +1619,8 @@ export class LocalNode {
     return wanted;
   }
 
-  async changeSpeed({ agent, thread, pane, action }) {
+  async changeCodexSpeed(entry, { action }) {
     if (!['toggle', 'ultrafast'].includes(action)) throw new Failure(400, 'Invalid Codex speed action.');
-    const entry = await this.chatAgent(agent, thread, pane);
     const [models, before] = await Promise.all([this.models(), this.codexScreen(entry.pane)]);
     const current = codexSettings(before.text, before.cursor, models);
     if (!current.model || !current.speed) throw new Failure(409, 'Could not read the current Codex speed.');
@@ -873,7 +1641,7 @@ export class LocalNode {
 
   async clearCodexCommand(pane, command) {
     const screen = await this.codexScreen(pane);
-    if (codexComposer(screen.text, screen.cursor) === command) {
+    if (codexComposer(screen) === command) {
       await this.tmux(['send-keys', '-t', pane.pane, ...Array(command.length).fill('BSpace')]);
     }
   }
@@ -886,10 +1654,7 @@ export class LocalNode {
         if (!(allowWorking ? promptStates : closeStates).includes(latest.state) || latest.pane.inMode) {
           throw new Failure(409, 'Wait for the current turn to finish before running this command.');
         }
-        const screen = await this.codexScreen(entry.pane);
-        if (codexComposer(screen.text, screen.cursor) !== '') {
-          throw new Failure(409, 'Finish the draft in the Codex terminal before running this command.');
-        }
+        const screen = await this.requireEmptyCodexComposer(entry.pane, true);
         if (speed) {
           const current = codexSettings(screen.text, screen.cursor, await this.models());
           if (current.model !== speed.model || current.speed !== speed.speed) {
@@ -899,14 +1664,11 @@ export class LocalNode {
       },
     });
     const selected = ({ text, cursor }) => codexCommands(text, cursor).some(({ name, selected }) => '/' + name === command && selected);
-    const entered = ({ text, cursor }) =>
-      codexComposer(text, cursor)?.replaceAll(/\s+/g, '') === command.replaceAll(/\s+/g, '');
+    const entered = (screen) => codexComposer(screen)?.replaceAll(/\s+/g, '') === command.replaceAll(/\s+/g, '');
     const ready = (screen) => entered(screen) && (!speed || selected(screen));
-    if (await this.waitCodexScreen(entry.pane, ready, 1400)) {
-      if (!speed || ready(await this.codexScreen(entry.pane))) {
-        await this.tmux(['send-keys', '-t', entry.pane.pane, 'Enter']);
-        return;
-      }
+    if (await this.waitCodexScreen(entry.pane, ready, 1400) && ready(await this.codexScreen(entry.pane))) {
+      await this.tmux(['send-keys', '-t', entry.pane.pane, 'Enter']);
+      return;
     }
     if (speed) {
       await this.clearCodexCommand(entry.pane, command);
@@ -922,20 +1684,19 @@ export class LocalNode {
     return cwd;
   }
 
-  async previewFile({ agent, thread, pane, path }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async readConversationFile(entry, { path, allowOutsideWorkspace }) {
     const cwd = await this.codexDirectory(entry);
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
       entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, isAbsolute(repository) ? repository : cwd, roots);
+    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
-  async capabilities({ agent, thread, pane, kind }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async codexCapabilities(entry, { kind }) {
     if (kind === 'commands') return { suggestions: await this.commands(entry) };
     const cwd = await this.codexDirectory(entry);
     if (kind === 'permissions') {
@@ -952,7 +1713,7 @@ export class LocalNode {
     const fallback = cached?.items || webCommands;
     if (!promptStates.includes(entry.state) || entry.pane.inMode) return fallback;
     const before = await this.codexScreen(entry.pane).catch(() => null);
-    if (!before || codexComposer(before.text, before.cursor) !== '') return fallback;
+    if (!before || codexComposer(before) !== '') return fallback;
     const target = entry.pane.pane;
     const items = new Map();
     await this.tmux(['send-keys', '-t', target, '-l', '/']);
@@ -961,7 +1722,7 @@ export class LocalNode {
       for (let page = 0; page < 12; page++) {
         let visible;
         const updated = await this.waitCodexScreen(entry.pane, (screen) => {
-          if (codexComposer(screen.text, screen.cursor) !== '/') return false;
+          if (codexComposer(screen) !== '/') return false;
           visible = codexCommands(screen.text, screen.cursor);
           return visible.length && visible.find((item) => item.selected)?.name !== previous;
         }, 360);
@@ -975,7 +1736,7 @@ export class LocalNode {
       }
     } finally {
       const screen = await this.codexScreen(entry.pane).catch(() => null);
-      if (screen && codexComposer(screen.text, screen.cursor) === '/') {
+      if (screen && codexComposer(screen) === '/') {
         // Escape can interrupt a running turn if the native menu closed.
         await this.tmux(['send-keys', '-t', target, 'BSpace']);
       }
@@ -987,8 +1748,7 @@ export class LocalNode {
     return list;
   }
 
-  async changePermission({ agent, thread, pane, permission }) {
-    const entry = await this.chatAgent(agent, thread, pane);
+  async changeCodexPermission(entry, { agent, thread, pane, permission }) {
     if (permission === 'mode:yolo' && entry.thread) {
       // A queued selection can outlive a change made in the terminal or at launch.
       const current = await this.history.latestSettings(entry.thread).catch(() => null);
@@ -1019,11 +1779,10 @@ export class LocalNode {
     return { permission };
   }
 
-  async slashCommand({ agent, thread, pane, text }) {
+  async codexSlashCommand(entry, { text }) {
     if (typeof text !== 'string' || !/^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text) || text.length > 2048) {
       throw new Failure(400, 'Enter a single Codex slash command.');
     }
-    const entry = await this.chatAgent(agent, thread, pane);
     const before = await this.codexScreen(entry.pane);
     await this.submitCodexCommand(entry, text, { allowWorking: true });
     await delay(450);
@@ -1032,14 +1791,14 @@ export class LocalNode {
     const output = after ? codexOutput(before.text, after.text) : '';
     const command = text.split(' ', 1)[0].toLowerCase();
     if (after && output.includes("'" + command + "' is disabled while a task is in progress")
-        && codexComposer(after.text, after.cursor) === text.trim()) {
+        && codexComposer(after) === text.trim()) {
       const target = await this.verify(entry.pane);
       const latest = await this.codexScreen(target);
-      if (codexComposer(latest.text, latest.cursor) !== text.trim()) return { output };
+      if (codexComposer(latest) !== text.trim()) return { output };
       // Keep the cursor past the command name so Tab queues the draft in
       // Codex instead of completing the slash menu.
       await this.tmux(['send-keys', '-t', target.pane, '-l', ' ', ';', 'send-keys', '-t', target.pane, 'Tab']);
-      const accepted = await this.waitCodexScreen(target, (screen) => codexComposer(screen.text, screen.cursor) === '', 1400);
+      const accepted = await this.waitCodexScreen(target, (screen) => codexComposer(screen) === '', 1400);
       if (!accepted) throw new Failure(409, 'Codex did not accept the command.');
       return { queued: true };
     }
@@ -1078,14 +1837,29 @@ export class LocalNode {
     }
   }
 
-  async create(split, session, anchor) {
+  async createSession(name) {
+    return this.create(false, undefined, undefined, newSessionName(name));
+  }
+
+  async create(split, session, anchor, name) {
     let output;
-    if (session) {
+    let splitWindow;
+    if (name !== undefined) {
+      try {
+        output = await this.tmux(['new-session', '-d', '-s', name, '-n', 'Shell',
+          '-c', homedir(), '-P', '-F', '#{pane_id}']);
+      } catch (error) {
+        if (/^duplicate session:/m.test(error.stderr || '')) throw new Failure(409, 'A tmux Session with that name already exists.');
+        throw new Failure(502, 'Could not create the tmux Session.');
+      }
+    } else if (session) {
       const pane = (await this.panes()).find((item) => item.session === session && item.key === anchor);
       if (!pane || typeof split !== 'boolean') throw new Failure(409, 'The target changed. Refresh the list and try again.');
-      const live = await this.verify(pane);
+      const location = session + ':' + pane.window + '.' + pane.pane;
+      const live = await this.verify(pane, location);
       if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
-      const placement = split ? ['split-window', '-t', pane.pane] : ['new-window', '-t', session + ':', '-n', 'Shell'];
+      const placement = split ? ['split-window', '-t', location] : ['new-window', '-t', session + ':', '-n', 'Shell'];
+      if (split) splitWindow = pane.window;
       output = await this.tmux([...placement, '-d', '-P', '-F', '#{pane_id}', '-c', '#{pane_current_path}']);
     } else if (split) {
       const target = await this.pane(split);
@@ -1104,14 +1878,15 @@ export class LocalNode {
     if (!/^%\d+$/.test(id)) throw new Failure(502, 'tmux did not return a Pane ID.');
     try {
       await this.tmux(['set-option', '-p', '-t', id, '@workbench-web-pane', split ? 'split' : 'window']);
-      const pane = paneFrom((await this.tmux(['display-message', '-p', '-t', id, paneFormat])).trimEnd());
+      const location = splitWindow ? session + ':' + splitWindow + '.' + id : id;
+      const pane = paneFrom((await this.tmux(['display-message', '-p', '-t', location, paneFormat])).trimEnd());
       if (!pane) throw new Failure(502, 'The new Pane exited before it could be opened.');
       return pane;
     } catch (error) {
       // This ID was returned by the just-completed create operation.
       await this.tmux(['kill-pane', '-t', id]).catch(() => {});
       throw error;
-    }
+    } finally { this.recentSnapshot = null; }
   }
 
   append(watch, chunk) {
@@ -1195,7 +1970,11 @@ export class LocalNode {
     if (key) {
       // tmux encodes the key for the pane's current cursor mode.
       const target = await this.verify(pane);
-      await this.tmux(['send-keys', '-t', target.pane, key]);
+      if (key === 'Escape' && target.inMode) {
+        // Escape alone does not exit tmux's vi-style copy mode.
+        await this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:#{pane_mode},copy-mode}',
+          'send-keys -t ' + target.pane + ' -X cancel', 'send-keys -t ' + target.pane + ' Escape']);
+      } else await this.tmux(['send-keys', '-t', target.pane, key]);
     } else await this.paste(pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
     return {};
   }
@@ -1256,12 +2035,20 @@ export class LocalNode {
       case 'acknowledge-done': return this.acknowledgeDone(args);
       case 'close-target': return this.closeTarget(args);
       case 'sidebar-sort': return this.setSort(args.sort);
+      case 'launch-options': return this.launchOptions(args);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
       case 'history': return this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
+      case 'tasks': return this.tasks();
+      case 'task-create': return this.createTask(args);
+      case 'task-sort': return this.setTaskSort(args);
+      case 'task-pin': return this.setTaskPin(args);
+      case 'task-pin-move': return this.moveTaskPin(args);
+      case 'task-delete': return this.deleteTask(args);
+      case 'update-task-confirmation': return this.updateTaskConfirmation(args);
       case 'confirmations': return this.confirmations(args, false);
       case 'resolve-confirmation': return this.confirmations(args, true);
       case 'history-image': return this.transcriptImage(args);
@@ -1277,6 +2064,7 @@ export class LocalNode {
       case 'change-chat-permission': return this.changePermission(args);
       case 'slash-command': return this.slashCommand(args);
       case 'create': return this.create(args.split, args.session, args.anchor);
+      case 'create-session': return this.createSession(args.name);
       case 'open': return this.watchOpen(args.pane);
       case 'read': return this.watchRead(args.watch, args.after);
       case 'input': {
@@ -1294,12 +2082,16 @@ export class LocalNode {
   async transcriptImage({ agent, thread, message, index }) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
-    return this.history.image(entry.thread, Number(message), Number(index));
+    const source = this.agentHistories.get(entry);
+    const history = conversationAdapter(entry.kind)?.session;
+    if (source && history?.image) return history.image(source, Number(message), Number(index));
+    if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
+    return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format);
   }
 
   async transcriptToolResult({ agent, thread, call, result }) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
-    return this.history.toolResult(entry.thread, Number(call), Number(result));
+    return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentHistories.get(entry)?.filename);
   }
 }

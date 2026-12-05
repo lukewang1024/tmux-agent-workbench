@@ -1,11 +1,13 @@
-const quoteRoles = new Set(['user', 'assistant', 'report', 'assignment']);
-const header = /^\[Workbench quote v1: (user|assistant|report|assignment) message (\d+)\]\n/;
+const quoteRoles = new Set(['user', 'assistant', 'report', 'assignment', 'notice']);
+const header = /^\[Workbench quote v1: (\w+) message (\d+)\]\n/;
 const footer = '\n[/Workbench quote]';
 const excerptLimit = 1000;
 export const quotedImage = '[Image attachment]';
 
 export function quoteRole(message) {
-  const role = message.role === 'workbench' ? message.workbench?.kind : message.role;
+  const kind = message.workbench?.kind;
+  const role = message.role === 'workbench'
+    ? (kind === 'assignment' || kind === 'report' ? kind : 'notice') : message.role;
   return quoteRoles.has(role) ? role : undefined;
 }
 

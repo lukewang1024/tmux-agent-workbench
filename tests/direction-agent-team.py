@@ -20,6 +20,7 @@ import unicodedata
 import uuid
 
 from daemon_fixture import running_daemon
+from terminal_screen import screen_rows
 
 
 MOCK = r"""
@@ -95,6 +96,8 @@ def main():
         codex = root / 'codex'
         codex.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "codex.js"))} "$@"\n')
         codex.chmod(0o700)
+        for tool in ('claude', 'claude-trae'):
+            (root / tool).symlink_to(codex)
         (root / 'codex.js').write_text(MOCK)
         (root / 'runtime.js').write_text(RUNTIME)
         config = root / 'config/tmux-agent-workbench'
@@ -119,8 +122,9 @@ def main():
         for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
             environment.pop(key, None)
 
-        def run(argv, *, input=None):
-            return subprocess.run(argv, env=environment, input=input, text=True, capture_output=True, timeout=10)
+        def run(argv, *, input=None, env=None):
+            return subprocess.run(argv, env={**environment, **(env or {})}, input=input, text=True,
+                                  capture_output=True, timeout=10)
 
         def tmux(*argv):
             result = run(['tmux', '-S', socket, *argv])
@@ -271,7 +275,7 @@ def main():
                     'explicitly closed owner resumed', ready(pane))
                 time.sleep(.08)
 
-        def create_from_status_plus(session, name, *, managed, task=None):
+        def create_from_status_plus(session, name, *, managed, task=None, customize=False):
             with attached_client(session, 30) as master:
                 screen = bytearray()
 
@@ -295,19 +299,46 @@ def main():
                 else:
                     prompt('会话')
                     assert '添加执行者'.encode() not in screen
+                def launch_config(shortcut):
+                    screen.clear()
+                    os.write(master, shortcut)
+                    prompt('推理档位')
+                    prompt('启动')
+                    if customize:
+                        screen.clear()
+                        os.write(master, b'm')
+                        prompt('模型 ID')
+                        screen.clear()
+                        os.write(master, b'fixture-model\r')
+                        prompt('推理档位')
+                        screen.clear()
+                        os.write(master, b'e')
+                        prompt('xhigh')
+                        screen.clear()
+                        os.write(master, b'7')
+                        prompt('启动')
+                    screen.clear()
+                    os.write(master, b'\r')
+
                 if task is None:
-                    os.write(master, b'd')
+                    launch_config(b'd')
                     prompt('方向名称')
                     os.write(master, (name + '\r').encode())
 
                     def new_direction():
                         rows = tmux('list-sessions', '-F', '#{session_name}\t#{@workbench_direction}')
-                        return next((row.split('\t', 1)[1] for row in rows.splitlines()
-                                     if row.split('\t', 1)[0] == name), None)
+                        for row in rows.splitlines():
+                            session_name, _, direction = row.partition('\t')
+                            if session_name == name and direction:
+                                return direction
+                        return None
 
-                    return wait(new_direction, 'ordinary status + did not create a direction')
+                    created = wait(new_direction, 'ordinary status + did not create a direction')
+                    wait(lambda: created in tmux('list-clients', '-F', '#{@workbench_direction}').splitlines(),
+                         'native create callback did not switch the attached fixture client')
+                    return created
 
-                os.write(master, b'u')
+                launch_config(b'u')
                 prompt('执行者名称')
                 os.write(master, (name + '\r').encode())
                 prompt('初始目标')
@@ -318,7 +349,10 @@ def main():
                     return next((row.split('\t', 1)[0] for row in rows.splitlines()
                                  if row.split('\t', 1)[1] == name), None)
 
-                return wait(new_pane, 'menu did not create the named window')
+                created = wait(new_pane, 'menu did not create the named window')
+                wait(lambda: created in tmux('list-clients', '-F', '#{pane_id}').splitlines(),
+                     'native executor callback did not switch the attached fixture client')
+                return created
 
         def assert_shell_exits(owner):
             window = tmux('display-message', '-pt', owner, '#{window_id}')
@@ -416,6 +450,39 @@ def main():
                 tmux('set-option', '-g', 'status-left', f'#[range=user|{status_range}] {icon} #[range=]')
                 tmux('set-option', '-g', 'status-right', '')
                 new_direction = create_from_status_plus('unmanaged', '快捷新建', managed=False)
+                # Both managed commands forward the selected CLI, model and role to the new pane.
+                state = root / 'state/tmux-agent-workbench'
+                profiles = {path: path.read_bytes() if path.exists() else None
+                            for path in (state / 'last-direction-launch.json', state / 'last-executor-launch.json')}
+                profile = json.dumps({'tool': 'claude', 'model': 'sonnet', 'effort': 'high'})
+                created = success(result(run([core, 'direction', 'create', '--name',
+                                              'claude-direction-fixture', '--profile=' + profile])))['pane']
+                assert ready(created)['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
+                assert 'direction expert' in ready(created)['argv'][-1]
+                session_id, direction_id = tmux('display-message', '-p', '-t', created,
+                                               '#{session_id}|#{@workbench_direction}').split('|')
+                member = success(result(run([core, 'direction', 'add-subdirection',
+                                             '--session', session_id, '--direction', direction_id,
+                                             '--name', 'Claude member',
+                                             '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
+                                             '--message=fixture initial goal'])))['pane']
+                assert ready(member)['argv'][:3] == ['--model', 'DeepSeek-V4.1-Flash', '--']
+                assert 'fixture initial goal' in ready(member)['argv'][-1]
+                assert tmux('display-message', '-p', '-t', member,
+                            '#{@workbench_direction_subdirection_owner}') == direction_id
+                old_pid = ready(created)['pid']
+                os.kill(old_pid, signal.SIGKILL)
+                relaunched = success(result(run([core, 'direction', 'ensure', '--session', session_id])))['pane']
+                restored = wait(lambda: (entry := ready(relaunched))['pid'] != old_pid and entry,
+                                'alternate direction launcher was not restored')
+                assert relaunched == created and restored['argv'][:5] == ['--model', 'sonnet', '--effort', 'high', '--']
+                tmux('kill-session', '-t', session_id)
+                for path, previous in profiles.items():
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(previous)
+                print('PASS both direction roles launch and restore the selected CLI and model')
                 assert uuid.UUID(new_direction)
                 expert = success(result(run([core, 'direction', 'create', '--name', 'integration'])))['pane']
                 assert tmux('show-options', '-pqv', '-t', expert, 'remain-on-exit') == 'on'
@@ -463,14 +530,18 @@ def main():
                 assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
                 menu_name = '菜单 O\'Reilly "目标" %2'
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
-                menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True, task=menu_task)
-                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][1]
+                menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True,
+                                                    task=menu_task, customize=True)
+                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"', '--yolo']
+                assert ready(menu_pane)['argv'][:-1] == selected
+                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][-1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
                             '@workbench_direction_subdirection_owner') == primary['direction']
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
-                assert 'Wait for user guidance' in ready(no_task)['argv'][1]
+                assert ready(no_task)['argv'][:-1] == selected
+                assert 'Wait for user guidance' in ready(no_task)['argv'][-1]
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)
@@ -587,15 +658,25 @@ def main():
                 assert tmux('display-message', '-p', '-t', owner, '#{pane_pid}') == owner_pid
                 assert not any(member['pane'] == owner and member.get('completed')
                                for member in success(actor(expert, 'status'))['members'])
-                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == {'queued': True}
+                staged = {'staged': True, 'delivery': 'after-turn'}
+                hook(owner, child_thread, 'UserPromptSubmit')
+                hook(sibling, sibling_thread, 'UserPromptSubmit')
+                assert success(actor(owner, 'report', '--message', 'fixture intermediate update')) == staged
+                assert success(actor(owner, 'report', '--message', 'fixture owner to parent')) == staged
                 member_report = "中文汇报\n\n保留 '内容' 和正文末尾的换行\n"
                 assert success(actor(sibling, 'report', '--message', member_report,
-                                     env={'TMUX_PANE': expert})) == {'queued': True}
+                                     env={'TMUX_PANE': expert})) == staged
+                assert not any(' · Subagent report · ' in row[4] for row in queue_records())
                 failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
                 failure(actor(ordinary[0], 'report', '--message', 'forbidden', env={'TMUX_PANE': sibling}),
                         'not in a managed direction')
                 failure(human('report', '--message', 'forbidden'), 'run from a Workbench agent pane')
+                hook(owner, child_thread, 'Stop')
+                hook(sibling, sibling_thread, 'Stop')
+                wait(lambda: len([row for row in queue_records() if ' · Subagent report · ' in row[4]]) >= 2,
+                     'completed executors did not deliver their reports')
                 records = queue_records()
+                assert not any('fixture intermediate update' in row[4] for row in records)
                 rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
                 retry = ['queue', '--thread', child_thread, '--message',
                          f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']
@@ -678,7 +759,8 @@ def main():
                 assert all(item['name'] not in ('Inbox', 'Retrospective') for item in choices)
                 create = ['kanban', 'create', '--title', 'Kanban fixture', '--description', 'Deploy after review',
                           '--source', 'fixture:request:1']
-                failure(actor(expert, *create), 'only the Inbox')
+                failure(actor(owner, *create), 'only Inbox or a direction Owner')
+                failure(actor(retrospective, *create), 'only Inbox or a direction Owner')
                 task = success(actor(inbox, *create))
                 assert success(actor(inbox, *create)) == task
                 task_id = str(task['id'])
@@ -710,6 +792,65 @@ def main():
                 failure(change(expert, 'delegate', task, '--pane', worker), 'independent Window Subagent')
                 task = success(change(expert, 'delegate', task, '--pane', owner))
                 assert task['executor']['thread'] == child_thread and task['delivery']['queuedAt']
+
+                def card_confirmations(pane):
+                    return success(actor(pane, 'kanban', 'show', task_id)).get('confirmations', [])
+
+                def web_task(*arguments, env=None):
+                    return result(run([core, 'web-confirmations', *arguments], env=env))
+
+                linked_ask = ['confirmations', 'request', '--title', 'Choose a scope',
+                              '--message', 'May I include the second host?', '--task', task_id]
+                failure(actor(sibling, *linked_ask), 'owner or assigned executor')
+                linked = success(actor(owner, *linked_ask))
+                linked_id = linked['id']
+                assert linked['taskId'] == int(task_id) and linked_id != uid
+                assert success(actor(owner, *linked_ask))['id'] == linked_id
+                assert card_confirmations(expert) == [linked] == card_confirmations(owner)
+                details = success(result(run([core, 'web-kanban', '--id', task_id])))
+                assert details['confirmations'] == [linked]
+                assert not card_confirmations(inbox), 'Inbox is not a participant'
+                assert 'confirmations' not in success(actor(expert, 'kanban', 'list'))['tasks'][0]
+                failure(web_task('task-resolve', '--task', task_id, '--id', uid, '--message=No'),
+                        'not found for this task')
+
+                answer = success(actor(expert, 'confirmations', 'resolve', '--id', linked_id,
+                                       '--message', 'Use the first host.'))
+                assert card_confirmations(expert) == card_confirmations(owner) == [answer]
+                assert answer['resolution']['awaitingDelivery'] == []
+                assert 'via' not in answer['resolution']
+
+                second = success(actor(expert, 'confirmations', 'request', '--task', task_id,
+                                       '--title', 'Approve the test run', '--message', 'May I run tests?'))
+                receipt = success(web_task('task-resolve', '--task', task_id, '--id', second['id'],
+                                           '--message=Yes, run the isolated fixture.',
+                                           env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert receipt['resolution']['via'] == 'kanban'
+                assert receipt['resolution']['awaitingDelivery'][0]['thread'] == root_thread
+                assert success(actor(expert, 'confirmations', 'list'))['items'][0] == receipt
+                assert receipt in card_confirmations(expert)
+                receipt = success(web_task('task-retry', '--task', task_id, '--id', second['id']))
+                assert receipt['resolution']['awaitingDelivery'] == []
+                assert receipt in success(actor(expert, 'confirmations', 'list', '--resolved'))['items']
+                assert receipt in card_confirmations(expert)
+                assert [row[2] for row in queue_records() if second['id'] in row[4]] == [root_thread]
+                obsolete = success(actor(owner, 'confirmations', 'request', '--task', task_id,
+                                           '--title', 'Old approval', '--message', 'Please choose.'))
+                old_id = obsolete['id']
+                failure(actor(sibling, 'confirmations', 'skip', '--id', old_id), 'not found for this agent')
+                skipped = success(web_task('task-skip', '--task', task_id, '--id', old_id))
+                assert skipped['skippedAt'] and skipped['resolution'] is None
+                assert skipped == success(actor(expert, 'confirmations', 'skip', '--id', old_id))
+                assert skipped in card_confirmations(expert) and skipped in card_confirmations(owner)
+                assert not success(actor(expert, 'confirmations', 'list'))['items']
+                assert skipped in success(actor(expert, 'confirmations', 'list', '--resolved'))['items']
+                assert root_thread not in json.loads(run([core, 'web-confirmations', 'counts']).stdout)
+                failure(actor(expert, 'confirmations', 'resolve', '--id', old_id, '--message', 'Too late'),
+                        'already been skipped')
+                failure(web_task('task-skip', '--task', task_id, '--id', second['id']), 'already been answered')
+                assert not any(old_id in row[4] for row in queue_records())
+                print('PASS Kanban and conversation share linked decisions, enforce ownership, and retain answers')
+
                 failure(change(expert, 'update', task, '--state', 'in-progress'), 'outside your ownership')
                 stale = task
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))
@@ -747,22 +888,53 @@ def main():
                 assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
-                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == 'wb_kanban'
+
+                direct = success(actor(expert, *create))
+                assert direct['id'] != int(task_id), 'Inbox and Owner use separate source namespaces'
+                assert direct['owner']['direction'] == primary['direction'] and direct['state'] == 'todo'
+                assert direct['executor'] is None and direct['delivery'] is None
+                assert success(actor(expert, *create)) == direct
+                failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'only the Inbox')
+                failure(actor(inbox, *create, '--executor', owner), 'only a task')
+                failure(actor(expert, *create, '--executor', worker), 'independent Window Subagent')
+                delegated_create = ['kanban', 'create', '--title', 'Owner to Executor',
+                                    '--description', 'Return the verified result', '--source', 'fixture:owner:executor',
+                                    '--executor', owner]
+                assigned = success(actor(expert, *delegated_create, env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert assigned['owner']['direction'] == primary['direction'] and assigned['state'] == 'todo'
+                assert assigned['executor']['thread'] == child_thread and assigned['delivery']['queuedAt'] is None
+                assert success(actor(owner, 'kanban', 'show', str(assigned['id']))) == assigned
+                assigned = success(actor(expert, *delegated_create))
+                assert assigned['delivery']['to'] == 'window-subagent' and assigned['delivery']['queuedAt']
+                assert success(actor(expert, *delegated_create)) == assigned
+                events = [row for row in queue_records() if row[4].startswith(f"[Workbench Task · {assigned['id']} ·")]
+                assert [row[2] for row in events] == [child_thread], events
+                failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
+                print('PASS direction Owners create directly for themselves or a verified Executor without Inbox delivery')
+                assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
-                    'action:workbench_menu action:workbench_kanban action:workbench_quick_agent')
+                    'action:workbench_menu action:workbench_quick_agent')
                 assert [tmux('show-option', '-gqv', f'@adaptive_action_{slot}_range') for slot in (1, 2, 3)] == [
-                    'wb_workbench', 'wb_kanban', 'wb_quick_agent']
+                    'wb_workbench', 'wb_quick_agent', '']
+                # A custom legacy range still reaches the same board popup.
                 old_status = tmux('show-option', '-gqv', 'status-left')
                 tmux('set-option', '-g', 'status-left', '#[range=user|wb_kanban] K #[range=]')
-                with attached_client(primary['session'], 30, columns=70) as master:
+                columns, rows = 70, 30
+                with attached_client(primary['session'], rows, columns=columns) as master:
+                    output = bytearray()
+
                     def expect_screen(*texts):
-                        screen = bytearray()
-                        wanted = [text.encode() for text in texts]
                         deadline = time.monotonic() + 10
-                        while not all(text in screen for text in wanted) and time.monotonic() < deadline:
-                            if select.select([master], [], [], .1)[0]:
-                                screen.extend(os.read(master, 65536))
-                        assert all(text in screen for text in wanted), screen[-2000:].decode(errors='replace')
+                        visible = ''
+                        while time.monotonic() < deadline:
+                            if not select.select([master], [], [], .1)[0]:
+                                continue
+                            output.extend(os.read(master, 65536))
+                            # Tmux emits terminal deltas, so unchanged text can stay on screen.
+                            visible = '\n'.join(screen_rows(output, columns, rows, compact=True))
+                            if all(text in visible for text in texts):
+                                return
+                        raise AssertionError((texts, visible))
 
                     expect_screen(' K ')
                     os.write(master, b'\x1b[<0;2;30M')
@@ -773,9 +945,13 @@ def main():
                     expect_screen('已完成', 'No delegation')
                     os.write(master, b'\r')
                     expect_screen('Direct task')
+                    os.write(master, b'\x1b')
+                    expect_screen('Esc 关闭')
+                    os.write(master, b'\x1b[B\r')
+                    expect_screen('确认事项', '已答复', 'fixture.')
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
-                print('PASS real tmux status Kanban opens a horizontally scrollable board and task detail')
+                print('PASS real tmux legacy Kanban shortcut opens a horizontally scrollable board and task detail')
                 for temporary_owner in (inbox, retrospective):
                     tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
                 print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
@@ -806,21 +982,16 @@ def main():
                     return any(member['pane'] == notice_pane and member['state'] == state
                                for member in success(actor(notice_expert, 'status'))['members'])
 
-                hook(notice_pane, notice_member_thread, 'Stop')
-                wait(lambda: has_member_state('done'), 'Done did not remain visible in direction status')
-                # Give maintenance its full 15-second queue cooldown and one more sampling cycle.
-                deadline = time.monotonic() + 16.5
-                while time.monotonic() < deadline:
-                    assert not roster_updates(notice_thread), 'New or Done roster queued a direction update'
-                    time.sleep(.1)
-
-                hook(notice_pane, notice_member_thread, 'PermissionRequest')
-                wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
-                blocked = wait(lambda: roster_updates(notice_thread), 'Blocked did not queue a direction update')
-                assert blocked == [[{'pane': notice_pane, 'title': 'Report status', 'state': 'blocked'}]], blocked
-                assert any(recipient == notice_thread and 'These members just became blocked' in body
-                           and 'inspect the member' in body for _, _, recipient, _, body in queue_records())
-                print('PASS report metadata and routing, quiet new/Done rosters, and contextual Blocked notice')
+                for index in range(2):
+                    hook(notice_pane, notice_member_thread, 'Stop')
+                    wait(lambda: has_member_state('done'), 'Done did not remain visible in direction status')
+                    if index == 0:
+                        time.sleep(2)
+                    hook(notice_pane, notice_member_thread, 'PermissionRequest')
+                    wait(lambda: has_member_state('blocked'), 'Blocked did not appear in direction status')
+                    time.sleep(3)
+                    assert not roster_updates(notice_thread), 'Blocked roster queued a direction update'
+                print('PASS report routing and live status without automatic roster messages')
 
                 # Check the rendered worker row, not the state label on the
                 # next line. Give each state a distinct custom theme color.

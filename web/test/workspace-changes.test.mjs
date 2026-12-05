@@ -48,22 +48,28 @@ test('closing an Agent keeps the tmux Pane while closing the Pane removes its em
   assert.deepEqual(changes.view()[0].sessions, [session]);
 });
 
-test('create acknowledgments are projected until each separate result is observed', () => {
+test('an Agent close hides its temporary Terminal pin without hiding other pins or the Session', () => {
   const changes = new WorkspaceChanges();
-  changes.observe([machine]);
-  const launch = changes.begin('agent', { node: machine.id }, 'New Session');
-  const createPane = changes.begin('pane', { node: machine.id, session: session.id });
-  assert.deepEqual(changes.view()[0].pendingAgents, ['New Session']);
-  assert.equal(changes.view()[0].sessions[0].pendingPanes, 1);
+  const terminal = { id: pane.window, kind: 'shell', pane: { ...pane, key: '1.2.5.4', pane: '%5' } };
+  const other = { id: '@2', kind: 'shell', pane: { key: '1.2.6.4', pane: '%6', window: '@2' } };
+  const replacement = { ...agent, id: 'agent-2' };
+  const live = { ...machine, pinnedAgents: [agent, other] };
+  const transitioning = { ...live, agents: [], pinnedAgents: [terminal, other] };
+  const payload = { node: machine.id, scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window };
 
-  const newPane = { key: '1.2.5.6', pane: '%5', window: '@2', windowIndex: 2, windowName: 'Shell' };
-  changes.commit(createPane, newPane);
-  changes.observe([machine]);
-  assert.deepEqual(changes.view()[0].sessions[0].windows[1].panes, [newPane]);
-  const newAgent = { ...agent, id: 'agent-2', pane: { key: '1.2.7.8' } };
-  changes.commit(launch, { pane: newAgent.pane });
-  assert.deepEqual(changes.view()[0].pendingAgents, ['New Session']);
-  assert.equal(changes.observe([{ ...machine, agents: [agent, newAgent] }]), true);
-  assert.equal(changes.view()[0].pendingAgents, undefined);
-  assert.equal(changes.view()[0].sessions[0].windows.length, 2);
+  changes.observe([live]);
+  const failed = changes.begin('close', payload);
+  changes.observe([transitioning]);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [other]);
+  changes.observe([live]);
+  changes.rollback(failed);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [agent, other]);
+
+  const close = changes.begin('close', payload);
+  changes.commit(close);
+  assert.equal(changes.observe([transitioning]), false);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [other]);
+  assert.deepEqual(changes.view()[0].sessions, [session]);
+  assert.equal(changes.observe([{ ...live, agents: [replacement], pinnedAgents: [replacement, other] }]), true);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [replacement, other]);
 });

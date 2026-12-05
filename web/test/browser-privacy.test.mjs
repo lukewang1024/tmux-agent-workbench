@@ -113,8 +113,12 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
       case '/sw.js': return route.fulfill({ status: 404 });
       case '/api/session':
         if (direct) return route.continue();
-        if (session === 'offline') return route.abort('connectionrefused');
+        if (session === 'offline' || session === 'session-unreachable') return route.abort('connectionrefused');
+        if (session === 'busy') return json(route, { error: 'Gateway busy' }, 503);
+        if (session === 'invalid') return route.fulfill({ status: 200, contentType: 'text/html', body: 'Unexpected response' });
+        if (session === 'unauthorized') return json(route, { error: 'Session expired' }, 401);
         return json(route, { authenticated: session === 'valid', ...(viewId && { viewId }) });
+      case '/healthz': return session === 'offline' ? route.abort('connectionrefused') : route.continue();
       case '/api/workspace':
         if (workspaceDenied) return json(route, { error: 'Workspace access denied' }, 401);
         return route.continue();
@@ -125,6 +129,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
         ] });
       case '/api/history-image': return route.fulfill({ contentType: 'image/png', body: localImage });
       case '/api/chat-settings': return json(route, { model: 'fixture-model' });
+      case '/api/tasks': return json(route, { tasks: [{ id: task.id, title: task.title, state: task.state, pinned: false }] });
       case '/api/kanban/7': return json(route, task);
       case '/api/kanban': return json(route, { tasks: [{ ...task, preview: task.description }] });
       case '/api/usage': return json(route, {});
@@ -237,7 +242,7 @@ test('browser confirms each external image or iframe and keeps local attachments
   assert.deepEqual(harness.external.map(({ path }) => path), expected);
 
   await page.locator('#modules').click();
-  await page.locator('#sheet-body').getByRole('button', { name: 'Kanban', exact: true }).click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'Tasks', exact: true }).click();
   await page.getByText('Private task title', { exact: true }).click();
   const taskImage = page.getByRole('button', { name: 'Task image · Load image from privacy.example' });
   await taskImage.waitFor();
@@ -295,14 +300,28 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
   await page.reload();
   await openChat(page, origin);
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
-  await page.locator('#draft-images img').waitFor();
-  await page.locator('#draft-quote-preview').getByText('Private quote').waitFor();
+  const form = page.locator('#chat-form');
+  const quote = form.locator('#draft-quote');
+  const images = form.locator('#draft-images');
+  await images.locator('img').waitFor();
+  await quote.getByText('Private quote').waitFor();
+  const [frame, quoteRow, imageRow, inputRow] = await Promise.all(
+    [form, quote, images, form.locator('.composer-input-row')].map((row) => row.boundingBox()));
+  assert.ok(frame.y < quoteRow.y && quoteRow.y + quoteRow.height <= imageRow.y
+    && imageRow.y + imageRow.height <= inputRow.y && inputRow.y + inputRow.height < frame.y + frame.height);
+  await quote.locator('#cancel-quote').click();
+  await quote.waitFor({ state: 'hidden' });
+  assert.equal(await images.locator('img').count(), 1);
+  assert.equal(await form.locator('textarea').inputValue(), 'Private draft');
+  await page.locator('#messages').getByText('Private history image', { exact: true }).click({ button: 'right' });
+  await page.getByRole('button', { name: 'Reply with quote', exact: true }).click();
+  await quote.getByText('Private history image').waitFor();
   assert.deepEqual(Object.keys(await page.evaluate(() => history.state)), ['workbench']);
 
   const sibling = await harness.page();
   await openChat(sibling.page, origin);
   harness.session('offline');
-  await page.locator('#connection-overlay').waitFor();
+  await page.locator('#connection-overlay').waitFor({ timeout: 12_000 });
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
   assert.equal(await page.locator('#messages').getByText('Private response').count(), 1);
   assert.equal(await page.evaluate((key) => Boolean(localStorage.getItem(key)), chatPrefix + 'draft/' + key), true);
@@ -375,7 +394,7 @@ test('browser can sign out during an outage and finishes server logout after rel
   await openChat(page, origin);
   await seedDraft(page);
   harness.session('offline');
-  await page.locator('#disconnected-signout').click();
+  await page.locator('#disconnected-signout').click({ timeout: 12_000 });
   await assertCleared(page);
   assert.equal(await page.locator('#passkey').isDisabled(), true);
   await page.reload();
@@ -388,6 +407,62 @@ test('browser can sign out during an outage and finishes server logout after rel
   assert.equal(await page.locator('#passkey').isDisabled(), false);
   assert.deepEqual(errors, []);
 });
+
+test('gateway loss needs three consecutive transport failures; HTTP and session errors stay separate',
+  { skip: !playwright, timeout: 45_000 }, async (t) => {
+    const { browser, origin } = await fixture(t);
+    const harness = await browserFixture(browser, origin);
+    const { page, errors } = await harness.page();
+    await openChat(page, origin);
+    const overlay = page.locator('#connection-overlay');
+    const chat = page.locator('#chat-input');
+    const sessionURL = origin + '/api/session';
+    const healthURL = origin + '/healthz';
+    const healthFailure = () => page.waitForEvent('requestfailed', {
+      predicate: (request) => request.url() === healthURL, timeout: 9000,
+    });
+    const observeSession = (mode, status) => {
+      const received = page.waitForResponse((response) => response.url() === sessionURL && response.status() === status);
+      harness.session(mode);
+      return received;
+    };
+    await chat.fill('Keep my draft');
+    await observeSession('busy', 503);
+    assert.equal(await overlay.isVisible(), false);
+    await observeSession('invalid', 200);
+    assert.equal(await overlay.isVisible(), false);
+    const reachable = page.waitForResponse(healthURL);
+    harness.session('session-unreachable');
+    assert.equal((await reachable).status(), 200);
+    assert.equal(await overlay.isVisible(), false);
+    assert.equal(await chat.inputValue(), 'Keep my draft');
+
+    const first = healthFailure();
+    harness.session('offline');
+    await first;
+    assert.equal(await overlay.isVisible(), false);
+    await healthFailure();
+    assert.equal(await overlay.isVisible(), false);
+    await observeSession('valid', 200);
+    assert.equal(await overlay.isVisible(), false);
+
+    const firstAfterRestored = healthFailure();
+    harness.session('offline');
+    await firstAfterRestored;
+    assert.equal(await overlay.isVisible(), false);
+    await healthFailure();
+    assert.equal(await overlay.isVisible(), false);
+    await healthFailure();
+    await overlay.waitFor();
+    await observeSession('busy', 503);
+    await overlay.waitFor({ state: 'hidden' });
+    assert.equal(await chat.inputValue(), 'Keep my draft');
+    await observeSession('unauthorized', 401);
+    await page.locator('#login').waitFor();
+    assert.equal(await chat.inputValue(), '');
+    assert.equal(await overlay.isVisible(), false);
+    assert.deepEqual(errors, []);
+  });
 
 test('browser treats a private API 401 as auth loss and preserves direct localhost on refresh',
   { skip: !playwright, timeout: 25_000 }, async (t) => {

@@ -10,12 +10,12 @@ import { AccessAudit } from './ingress.mjs';
 const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
   + '  serve [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
   + '        [--cert PATH --key PATH] [--fabric-node NAME=EXECUTOR] [--observe-snapshot]\n'
-  + '        [--loopback-auth auto|off] [--trusted-proxy]\n'
+  + '        [--loopback-auth auto|off] [--trusted-proxy] [--shared-tasks]\n'
   + '  invite --origin URL              Create a one-time Passkey enrollment link\n'
   + '         [--role owner|operator|viewer] [--node ID ...]\n'
   + '  node invite NAME                Create a one-time node invitation\n'
   + '  node join --gateway URL         Enroll this host (invitation read from stdin)\n'
-  + '  node run [--socket PATH] [--observe-snapshot]   Run the enrolled host connector\n'
+  + '  node run [--socket PATH] [--observe-snapshot] [--shared-tasks]   Run the enrolled host connector\n'
   + '  node list | node revoke NAME    Inspect or revoke paired nodes\n'
   + '  node forget                     Remove this host’s saved connector credential\n\n'
   + 'Commands accept --state PATH to override the XDG state directory.\n'
@@ -31,6 +31,7 @@ function configuration(args) {
       state: { type: 'string' }, gateway: { type: 'string' },
       'fabric-node': { type: 'string', multiple: true },
       'observe-snapshot': { type: 'boolean' }, 'trusted-proxy': { type: 'boolean' },
+      'shared-tasks': { type: 'boolean' },
       'loopback-auth': { type: 'string' }, role: { type: 'string' }, node: { type: 'string', multiple: true },
     },
   });
@@ -98,6 +99,7 @@ async function main() {
       listen: values.listen || '127.0.0.1:7080', origin, cert: values.cert, key: values.key, fabric,
       terminalTheme: process.env.WORKBENCH_WEB_TERMINAL_THEME,
       loopbackAuth: loopbackAuth === 'auto', trustedProxy: values['trusted-proxy'] === true,
+      sharedTasks: values['shared-tasks'] === true,
     });
     process.stderr.write('Workbench Web listening on ' + service.address.address + ':' + service.address.port + ' for ' + origin + '\n');
     if (!signal.aborted) await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
@@ -151,7 +153,7 @@ async function main() {
       const config = readJson(connector);
       if (!config) throw new Failure(404, 'Pair this machine with web node join first.');
       const { runConnector } = await import('./connector.mjs');
-      await runConnector(config, local(values), stopSignal());
+      await runConnector(config, local(values), stopSignal(), { sharedTasks: values['shared-tasks'] === true });
       return;
     }
   }

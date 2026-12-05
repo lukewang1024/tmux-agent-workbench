@@ -42,11 +42,21 @@ export function imagePreview(image, t, canOpen) {
   const element = make('img');
   element.alt = image.name || t('attachedImage');
   element.referrerPolicy = 'no-referrer';
-  if (typeof image.src === 'string' && image.src.startsWith('/api/history-image?')) element.src = image.src;
-  else if (originalTypes.has(image.mime) && typeof image.content === 'string') {
+  const preview = imagePreviewButton(element, t, canOpen);
+  if (typeof image.src === 'string' && image.src.startsWith('/api/history-image?')) {
+    element.addEventListener('error', () => {
+      const label = t('attachedImageUnavailable');
+      preview.replaceChildren(make('span', '', label));
+      preview.disabled = true;
+      preview.removeAttribute('aria-haspopup');
+      preview.setAttribute('aria-label', label);
+      delete preview.dataset.tooltip;
+    }, { once: true });
+    element.src = image.src;
+  } else if (originalTypes.has(image.mime) && typeof image.content === 'string') {
     element.src = 'data:' + image.mime + ';base64,' + image.content;
   }
-  return imagePreviewButton(element, t, canOpen);
+  return preview;
 }
 
 export function mountComposerImages(attach, picker, input, strip, { t, context, getImages, setImages, canAttach, onUpdate, onError }) {

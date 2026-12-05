@@ -100,6 +100,10 @@ test('direct localhost and IPv4 loopback share workspace access at the configure
     assert.equal(session.headers['set-cookie'], undefined);
     assert.equal((await http(port, '/api/workspace', { headers: { Host } })).status, 200);
     assert.equal((await http(port, '/api/usage', { method: 'POST', headers: { Host, Origin } })).status, 200);
+    assert.equal((await http(port, '/api/file-preview', {
+      method: 'POST', headers: { Host, Origin, ...json }, input: { node: 'local', path: '/outside.md' },
+    })).status, 200);
+    assert.equal(requests.at(-1).args.allowOutsideWorkspace, true);
     assert.equal((await http(port, '/api/passkeys', { headers: { Host } })).status, 401);
     assert.equal((await http(port, '/api/usage', { method: 'POST', headers: { Host } })).status, 403);
   }
@@ -293,6 +297,7 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   const keys = [
     { id: 'viewer-key', grant: { role: 'viewer', nodes: ['local'] } },
     { id: 'operator-key', grant: { role: 'operator', nodes: ['paired-1'] } },
+    { id: 'local-operator-key', grant: { role: 'operator', nodes: ['local'] } },
   ];
   const { port, store, cookie, cookies, requests } = await fixture(t, origin, '127.0.0.1:0', { keys, nodes: ['paired-1'] });
   const view = { Cookie: cookies['viewer-key'], Origin: origin };
@@ -311,7 +316,12 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
   const sensitive = 'private test data';
-  assert.equal((await post('/api/file-preview', view, { node: 'local', path: sensitive })).status, 200);
+  const preview = { node: 'local', path: sensitive, allowOutsideWorkspace: true };
+  for (const headers of [view, { Cookie: cookies['local-operator-key'], Origin: origin }]) {
+    assert.equal((await post('/api/file-preview', headers, preview)).status, 200);
+    assert.equal(requests.at(-1).args.allowOutsideWorkspace, undefined);
+  }
+  assert.equal((await post('/api/file-preview', operate, preview)).status, 403);
   assert.equal((await post('/api/panes', view, { node: 'local' })).status, 403);
   assert.equal((await post('/api/prompt', view, { node: 'local', pane: '1.2.3.4', text: sensitive })).status, 403);
   assert.equal((await post('/api/passkeys/invitations', view, {})).status, 403);

@@ -47,8 +47,9 @@ slash command to run it, and open the session Pane for commands that require
 further terminal interaction. Drafts and failed sends stay in the browser.
 
 Use **New Direction** from the Web or tmux status bar **+** menu. In a
-managed direction, use **Add Executor** in either menu or in the Web
-conversation's direction picker. Enter a name and an optional initial goal.
+managed direction, use **Add Subdirection** in the Web creation menu or
+conversation's direction picker, or **Add Executor** in the tmux menu.
+Enter a name and an optional initial goal.
 Workbench starts the Executor in a separate tmux window. In Web, open it once
 the conversation becomes available.
 

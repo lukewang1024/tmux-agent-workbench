@@ -640,6 +640,10 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
         popups.append(sidebar)
         text('󰚩')
         tap(2, 1)
+        views = ('Agents', 'Tasks', 'Sessions')
+        wait(lambda: all(label in visible_rows()[row] for row, label in enumerate(views, start=1)),
+             'Sidebar view menu did not open')
+        tap(3, 4)
         wait(lambda: '' in visible_rows()[0] and any('other' in row for row in visible_rows()),
              'Sidebar session view not ready')
         wheel(True, 20)

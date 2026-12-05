@@ -2,10 +2,17 @@ import { singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSI
 
 const pointer = matchMedia('(any-hover: hover) and (any-pointer: fine)');
 const singleColumn = matchMedia(singleColumnQuery);
+const mouse = matchMedia('(hover: hover) and (pointer: fine)');
+const phone = matchMedia('(width < 650px), (pointer: coarse) and (height < 500px)');
+
+function sheetPresentation(anchor) {
+  if (phone.matches) return 'bottom';
+  return anchor && mouse.matches ? 'anchored' : 'centered';
+}
 const margin = 8;
 
 export function actionMenuAnchor(event, element) {
-  if (event?.type === 'click' && !singleColumn.matches) return element;
+  if (event?.type === 'click') return element;
   if (!event || event.pointerType === 'touch' || (!event.pointerType && !pointer.matches)) return null;
   if (event.type === 'contextmenu' && (event.clientX || event.clientY)) return { x: event.clientX, y: event.clientY };
   return element;
@@ -60,6 +67,7 @@ export function mountSheet(dialog) {
   function reset() {
     invoker?.setAttribute('aria-expanded', 'false');
     delete dialog.dataset.drawer;
+    delete dialog.dataset.presentation;
     anchor = undefined;
     invoker = undefined;
   }
@@ -94,12 +102,17 @@ export function mountSheet(dialog) {
     get anchor() { return anchor; },
     get invoker() { return invoker; },
     close,
-    open({ anchor: target, trigger, drawer = false, menu = false, position } = {}) {
+    open({ anchor: target, trigger, menu = false, position, drawer, adaptive = false } = {}) {
       const source = trigger || (target instanceof Element ? target : undefined);
+      const presentation = adaptive ? sheetPresentation(target) : undefined;
+      if (presentation && presentation !== 'anchored') target = undefined;
+      drawer ??= menu && (presentation ? presentation === 'bottom' : !target && !position && singleColumn.matches);
       if (isOpen() && (anchor !== target || invoker !== source || Boolean(target) !== isPopover())) close();
       anchor = target;
       invoker = source;
       invoker?.setAttribute('aria-expanded', 'true');
+      if (presentation) dialog.dataset.presentation = presentation;
+      else delete dialog.dataset.presentation;
       dialog.toggleAttribute('data-drawer', drawer);
       dialog.toggleAttribute('data-menu', menu);
       if (target || position) dialog.dataset.position = target ? 'anchored' : position;
@@ -114,6 +127,10 @@ export function mountSheet(dialog) {
         }
       }
       place();
+      if (menu && drawer) {
+        panel.focus({ preventScroll: true });
+        return;
+      }
       const initial = menu ? choices().find((row) => row.getAttribute('aria-current') === 'true') || choices()[0]
         : panel.querySelector('[autofocus]') || panel.querySelector('.sheet-head button');
       (initial || panel).focus({ preventScroll: true });

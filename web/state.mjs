@@ -211,12 +211,12 @@ export class Store {
   keys() { return readJson(this.credentials, []); }
   writeKeys(keys) { writeJson(this.credentials, keys); }
 
-  pinnedAgentOrders() {
-    return readJson(join(this.directory, 'pinned-agent-orders.json'), {});
+  pinnedOrders(scope) {
+    return readJson(join(this.directory, `pinned-${scope}-orders.json`), {});
   }
 
-  writePinnedAgentOrder(node, order) {
-    writeJson(join(this.directory, 'pinned-agent-orders.json'), { ...this.pinnedAgentOrders(), [node]: order });
+  writePinnedOrder(scope, node, order) {
+    writeJson(join(this.directory, `pinned-${scope}-orders.json`), { ...this.pinnedOrders(scope), [node]: order });
   }
 
   sessions(origin) {

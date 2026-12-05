@@ -63,6 +63,14 @@ fn execution<'a>(task: &Task, snapshot: &'a Snapshot, roles: &[PaneRole]) -> Exe
     let Some(owner) = &task.owner else {
         return Execution::Unknown;
     };
+    if owner.node.is_some()
+        || task
+            .executor
+            .as_ref()
+            .is_some_and(|executor| executor.node.is_some())
+    {
+        return Execution::Unknown;
+    }
     let mut experts = roles.iter().filter(|role| {
         role.is_expert() && Uuid::parse_str(&role.direction).ok() == Some(owner.direction)
     });
@@ -260,10 +268,13 @@ mod tests {
                 direction,
                 name: "Direction".into(),
                 session: String::new(),
+                node: None,
             }),
             executor: Some(Executor {
                 thread,
                 title: "Executor".into(),
+                node: None,
+                direction: None,
             }),
             delivery: None,
             history: vec![Event {
@@ -326,6 +337,7 @@ mod tests {
         queued.delivery = Some(Delivery {
             to: Destination::WindowSubagent,
             queued_at: Some(observed),
+            key: None,
         });
         let board = State {
             tasks: [
@@ -340,7 +352,7 @@ mod tests {
             .into_iter()
             .map(|task| (task.id, task))
             .collect(),
-            retrospectives: Vec::new(),
+            ..State::default()
         };
         let path = board_path(&paths);
         state_file::update(&path, |state| {

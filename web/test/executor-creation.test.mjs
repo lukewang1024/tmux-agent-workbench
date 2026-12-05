@@ -22,7 +22,7 @@ const owner = { id: 'owner', title: 'Fixture direction', kind: 'codex', state: '
   session: 'Fixture direction', direction, pane: ownerPane, expert: true };
 const executor = { ...owner, id: 'executor', title: 'Review', expert: false, pane: executorPane };
 
-test('Add Executor waits for a usable conversation and opens the matching Executor or hook review',
+test('Add Subdirection waits for a usable conversation and opens the matching Executor or hook review',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'wb-executor-creation-'));
     let gateway;
@@ -65,6 +65,8 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
         let created = false;
         let ready = false;
         let writes = 0;
+        let release;
+        const responseDelay = new Promise((resolve) => { release = resolve; });
         await page.route('**/api/**', async (route) => {
           const { pathname } = new URL(route.request().url());
           if (pathname === '/api/workspace') {
@@ -80,6 +82,8 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
           if (pathname === '/api/subdirections') {
             writes++;
             assert.deepEqual(route.request().postDataJSON(), { node: 'local', session, direction, name: 'Review' });
+            if (!hookReview && writes === 1) return route.fulfill({ status: 409, json: { error: 'Creation failed' } });
+            await responseDelay;
             created = true;
             return route.fulfill({ status: 201, json: { pane: hookReview ? null : executorPane, paneId: executorPane.pane } });
           }
@@ -89,34 +93,51 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
         await page.goto(origin);
         if (hookReview) {
           await page.locator('#new-agent').click();
-          await page.locator('#sheet-body button').filter({ hasText: /^New Direction$/ }).first().click();
-          await page.locator('#picker-options').getByRole('button', { name: 'Add Executor', exact: true }).click();
-          await page.locator('#sheet-body').getByRole('button', { name: /^tmux Session(?: · .+)?$/ }).click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'Subdirection', exact: true }).click();
+          const target = page.locator('#sheet-body').getByRole('button', { name: 'To direction · Select a direction' });
+          assert.equal(await target.textContent(), 'Select a direction');
+          assert.equal(await page.locator('#sheet-body').getByRole('button', { name: 'Add Subdirection', exact: true }).isDisabled(), true);
+          await target.click();
           await page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }).click();
         } else {
           await page.locator('#groups').getByText(owner.title, { exact: true }).click();
+          await page.locator('#new-agent').click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'Subdirection', exact: true }).click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'To direction · ' + owner.title }).waitFor();
+          await page.keyboard.press('Escape');
           await page.locator('#detail-direction').click();
         }
         const sheet = page.locator('#sheet-body');
-        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+        await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+        assert.equal(await page.locator('#sheet-title').textContent(), 'Add Subdirection');
         await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Review');
-        const catalog = page.waitForResponse((response) => created && new URL(response.url()).pathname === '/api/workspace');
-        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
-        await catalog;
-        await sheet.getByText('Starting Review…').waitFor();
-        assert.equal(await sheet.getByRole('button', { name: 'Open', exact: true }).isDisabled(), true);
+        const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
+        const progress = page.locator('.creation-progress:popover-open');
+        if (!hookReview) {
+          await submit.click();
+          await sheet.getByRole('alert').getByText('Creation failed').waitFor();
+          assert.equal(await progress.count(), 0);
+          assert.equal(await sheet.getByRole('textbox', { name: 'Name', exact: true }).inputValue(), 'Review');
+        }
+        const response = page.waitForResponse((response) => response.status() === 201
+          && new URL(response.url()).pathname === '/api/subdirections');
+        await submit.click();
+        await progress.getByText('Starting Review…').waitFor();
+        assert.equal(await sheet.getByRole('textbox', { name: 'Name', exact: true }).isDisabled(), true);
+        release();
+        await response;
+        assert.equal(await progress.isVisible(), true);
+        assert.equal(await page.locator('#agent-terminal').isVisible(), false);
+        assert.notEqual(await page.locator('#detail-name').textContent(), 'Review');
         ready = true;
         if (hookReview) {
-          await sheet.getByText(/needs you to review a new or changed hook/).waitFor();
-          await sheet.getByRole('button', { name: 'Respond in terminal' }).click();
           await page.locator('#agent-terminal[open][data-target="local/1.2.5.6"]').waitFor();
         } else {
-          await sheet.getByText('Review is ready to open.').waitFor();
-          await sheet.getByRole('button', { name: 'Open', exact: true }).click();
           await page.locator('#detail-name').getByText('Review', { exact: true }).waitFor();
           assert.equal(await page.locator('#chat').isVisible(), true);
         }
-        assert.equal(writes, 1);
+        await progress.waitFor({ state: 'hidden' });
+        assert.equal(writes, hookReview ? 1 : 2);
       } finally {
         await context.close();
       }

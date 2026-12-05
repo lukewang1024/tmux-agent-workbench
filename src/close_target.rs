@@ -285,6 +285,173 @@ fn read_pane(tmux: &Tmux, pane: &str) -> Result<LivePane> {
     })
 }
 
+#[derive(PartialEq, Eq)]
+struct GroupPane {
+    pane: String,
+    window: String,
+    key: String,
+    linked: bool,
+    dead: bool,
+    sidebar: bool,
+}
+
+fn group_panes(tmux: &Tmux, session: &str, window: Option<&str>) -> Result<Vec<GroupPane>> {
+    let reserved = format!(
+        "#{{m:{}*,#{{session_name}}}}",
+        crate::manager_session::SESSION_PREFIX
+    );
+    let format = [
+        "#{session_id}",
+        "#{window_id}",
+        "#{pane_id}",
+        "#{pane_pid}",
+        "#{pid}",
+        "#{start_time}",
+        "#{pane_dead}",
+        "#{==:#{@pane_role},sidebar}",
+        "#{window_linked}",
+        &reserved,
+    ]
+    .join("|");
+    let rows =
+        tmux.output_with_timeout(&["list-panes", "-a", "-F", &format], Duration::from_secs(2))?;
+    let mut group = Vec::new();
+    for row in rows.lines() {
+        let fields: Vec<_> = row.split('|').collect();
+        let [
+            owner,
+            id,
+            pane,
+            root,
+            server,
+            start,
+            dead,
+            role,
+            linked,
+            manager,
+        ] = fields.as_slice()
+        else {
+            return Err(CHANGED.into());
+        };
+        if *owner != session || window.is_some_and(|window| window != *id) {
+            continue;
+        }
+        if *manager == "1" || !valid_pane_id(pane) {
+            return Err(CHANGED.into());
+        }
+        group.push(GroupPane {
+            pane: (*pane).to_owned(),
+            window: (*id).to_owned(),
+            key: format!("{server}.{start}.{}.{root}", &pane[1..]),
+            linked: *linked == "1",
+            dead: *dead == "1",
+            sidebar: *role == "1",
+        });
+    }
+    Ok(group)
+}
+
+pub fn close_group(
+    paths: &Paths,
+    server: &ServerIdentity,
+    session: &str,
+    window: Option<&str>,
+    linked: Option<bool>,
+    key: &str,
+    observe: bool,
+) -> Result<()> {
+    let id = |value: &str, prefix: char| {
+        value
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    if !id(session, '$') || window.is_some_and(|window| !id(window, '@')) {
+        return Err(CHANGED.into());
+    }
+    let tmux = Tmux::new(server.clone());
+    let group = group_panes(&tmux, session, window)?;
+    let anchor = group
+        .iter()
+        .find(|pane| !pane.sidebar && pane.key == key)
+        .ok_or(CHANGED)?;
+    if window.is_some() && linked != Some(anchor.linked) {
+        return Err(CHANGED.into());
+    }
+    for pane in group
+        .iter()
+        .filter(|pane| !pane.dead && !pane.sidebar && !pane.linked)
+    {
+        Target {
+            pane: &pane.pane,
+            key: &pane.key,
+            agent: None,
+        }
+        .validate(paths, &tmux, observe)?;
+    }
+    let close = || {
+        if group_panes(&tmux, session, window)? != group {
+            return Err(CHANGED.into());
+        }
+        let command = match window {
+            Some(window) if anchor.linked => format!("unlink-window -t '{session}:{window}'"),
+            Some(window) => format!("kill-window -t '{session}:{window}'"),
+            None => format!("kill-session -t '{session}'"),
+        };
+        let target = format!("{session}:{}.{}", anchor.window, anchor.pane);
+        let fields: Vec<_> = anchor.key.split('.').collect();
+        let (shape, expected) = if window.is_some() {
+            (
+                "#{window_panes}/#{window_linked}",
+                format!("{}/{}", group.len(), u8::from(anchor.linked)),
+            )
+        } else {
+            let expected = group
+                .chunk_by(|a, b| a.window == b.window)
+                .map(|panes| {
+                    format!(
+                        "{}/{}/{};",
+                        panes[0].window,
+                        panes.len(),
+                        u8::from(panes[0].linked)
+                    )
+                })
+                .collect::<String>();
+            (
+                "#{W:#{window_id}/#{window_panes}/#{window_linked};}",
+                expected,
+            )
+        };
+        let condition = format!(
+            "#{{==:#{{session_id}}:#{{window_id}}:#{{pid}}.#{{start_time}}.#{{pane_id}}.#{{pane_pid}}:{shape},{session}:{}:{}.{}.{}.{}:{expected}}}",
+            anchor.window, fields[0], fields[1], anchor.pane, fields[3],
+        );
+        let output = tmux
+            .output_with_timeout(
+                &[
+                    "if-shell",
+                    "-F",
+                    "-t",
+                    &target,
+                    &condition,
+                    &command,
+                    "display-message -p changed",
+                ],
+                Duration::from_secs(2),
+            )
+            .map_err(|_| CHANGED)?;
+        if !output.is_empty() {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    };
+    match window {
+        Some(window) if !anchor.linked => {
+            crate::direction::with_user_close(paths, server, window, close)
+        }
+        _ => close(),
+    }
+}
+
 pub(crate) fn agent_closable(agent: &AgentSnapshot) -> bool {
     !agent.exited
         && !agent.stale

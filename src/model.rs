@@ -9,12 +9,12 @@ pub enum BaseState {
     Unknown,
 }
 
-/// A stale idle observation is retried separately; unknown/active is not idle.
+/// Poll tracked activity at the active cadence unless all tracked agents are idle.
 pub(crate) fn agents_are_idle(agents: &[AgentSnapshot]) -> bool {
-    agents
-        .iter()
-        .filter(|agent| !agent.exited)
-        .all(|agent| agent.base_state == BaseState::Idle)
+    agents.iter().filter(|agent| !agent.exited).all(|agent| {
+        agent.base_state == BaseState::Idle
+            || (agent.kind.observation_only() && agent.base_state == BaseState::Unknown)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -59,6 +59,29 @@ pub enum AgentKind {
     Claude,
     Trae,
     Opencode,
+    Pi,
+    Antigravity,
+    Dsh,
+}
+
+impl AgentKind {
+    // Process discovery alone cannot establish whether a provider is ready for
+    // Workbench's managed commands.
+    pub(crate) fn observation_only(self) -> bool {
+        matches!(self, Self::Pi | Self::Antigravity | Self::Dsh)
+    }
+
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Trae => "Trae",
+            Self::Opencode => "OpenCode",
+            Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
+            Self::Dsh => "DeepSeek Harness",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

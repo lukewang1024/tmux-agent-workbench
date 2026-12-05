@@ -1,0 +1,393 @@
+import { Failure } from './state.mjs';
+import { acpWorkbenchSession } from './acp-workbench-session.mjs';
+import { antigravitySession } from './antigravity-session.mjs';
+import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
+import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
+
+// A terminal composer is recognized by its cursor and surrounding controls, not by
+// a prompt glyph alone. Unknown screens stay in the terminal control path.
+const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+const border = /^\s*─{8,}\s*$/u;
+const traeBorders = [/^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u];
+const imagePrefix = /^❯\s*/u;
+const screenRows = ({ text }) => text.split('\n').map(stripStyle);
+const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+
+function frame({ rows, cursor }, top = border, bottom = top) {
+  const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
+  const after = rows.findIndex((line, index) => index > cursor && bottom.test(line));
+  if (before < 0 || after < 0 || cursor - before > 6 || after - cursor > 6) return null;
+  return { before, after, lines: rows.slice(before + 1, after), footer: rows.slice(after + 1).join('\n') };
+}
+
+function claude(screen) {
+  const box = frame(screen);
+  const prompt = box?.lines[0].match(/^❯(?:[ \u00a0](.*))?$/u);
+  if (!prompt) return null;
+  if (box.lines.length !== 1 || screen.x !== 2) return 'draft';
+  const text = (prompt[1] || '').trim();
+  if (!text) return 'empty';
+  return /^Try ["“].+["”]$/u.test(text) ? 'placeholder' : 'draft';
+}
+
+// Some Trae builds render their built-in suggestions without dim styling.
+const traePlaceholders = new Set([
+  'Explain this codebase', 'Summarize recent commits', 'Implement {feature}', 'Find and fix a bug in @filename',
+  'Write tests for @filename', 'Improve documentation in @filename', 'Run /review on my current changes',
+  'Use /skills to list available skills', 'Check recently modified functions for compatibility',
+  'How many files have been modified?', 'Will this algorithm scale well?',
+]);
+
+function trae(screen) {
+  const shaded = frame(screen, ...traeBorders);
+  const box = shaded || frame(screen);
+  if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])
+      || !/^\s*[^\n]+ · Context \d+% left(?: ·|$)/m.test(box.footer)) return null;
+  if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
+  const text = box.lines[0].slice(1).trim();
+  if (!text) return 'empty';
+  if (!shaded && traePlaceholders.has(text)) return 'placeholder';
+  const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[2m/u;
+  return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
+}
+
+function pi(screen) {
+  const box = frame(screen);
+  if (!box || !/\([a-z\d_.-]+\)\s+\S+\s*$/imu.test(box.footer.replace(/\s+•[^\n]*$/mu, ''))) return null;
+  if (!screen.raw[screen.cursor]?.startsWith('\x1b[7m') && screen.x === 0 && !screen.rows[screen.cursor]?.trim()) return null;
+  return screen.x === 0 && box.lines.length === 1 && !box.lines[0].trim() ? 'empty' : 'draft';
+}
+
+function opencode({ raw, rows, cursor, x }) {
+  const row = rows[cursor] || '';
+  const prompt = /^( *)┃ {0,2}(.*)$/u.exec(row);
+  if (!prompt) return null;
+  const rail = prompt[1] + '┃';
+  const begin = rows.findLastIndex((line, index) => index < cursor && !line.startsWith(rail)) + 1;
+  const end = rows.findIndex((line, index) => index > cursor && !line.startsWith(rail));
+  if (end < 0 || end - begin > 8 || !rows[end].trimStart().startsWith('╹')
+      || !rows.slice(cursor + 1, end).some((line) => / · /u.test(line))) return null;
+  if (x !== prompt[1].length + 3 || rows.slice(begin, cursor).some((line) => line.slice(rail.length).trim())) return 'draft';
+  const text = prompt[2].trim();
+  if (!text) return 'empty';
+  if (!/^Ask anything(?:…|\.\.\.)(?: ["“].*["”])?$/u.test(text)) return 'draft';
+  // The modern TUI changes foreground color after the gutter spaces when
+  // drawing a hint. User-entered text inherits the editor foreground.
+  if (/┃(?:\x1b\[[0-9;]*m)*  \x1b\[38;(?:2|5);[0-9;]+mAsk anything/u.test(raw[cursor])) return 'empty';
+  return 'placeholder';
+}
+
+function imageDraft(screen, prompt) {
+  const raw = screen.text.split('\n');
+  const view = { rows: raw.map(stripStyle), cursor: screen.cursor };
+  const box = frame(view, ...prompt.borders) || frame(view);
+  if (!box || !prompt.prefix.test(box.lines[0])) return null;
+  const value = box.lines.join(' ').replace(prompt.prefix, '').trim();
+  if (!/^(?:\[Image #\d+\] *)+$/u.test(value)) return null;
+  return [...value.matchAll(/\[Image #(\d+)\]/gu)].length;
+}
+
+function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
+  send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
+  return Object.freeze({
+    mode: 'terminal', history, session, cursorProbe, permissions, controls,
+    features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
+      ...(controls?.changeModel && { model: true }), ...(controls?.changeSpeed && { speed: true }), ...features }),
+    operations: Object.freeze({ ...(permissions && { capabilities: 'terminalCapabilities', changePermission: 'changeTerminalPermission' }), ...operations }),
+    read({ text, cursor, x }) {
+      const raw = text.split('\n');
+      if (!Number.isInteger(cursor) || !Number.isInteger(x) || raw[cursor] === undefined) return null;
+      return read({ raw, rows: raw.map(stripStyle), cursor, x });
+    },
+    ...(imageCount && { imageCount }),
+    ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
+    send,
+    settings: (node, entry, args) => node.readTerminalSettings(entry, args),
+  });
+}
+
+// Native controls are acted on only after the visible composer and the CLI's
+// own slash suggestion agree. Some CLIs send unknown slash strings as chat.
+export function terminalCommandDraft({ text, cursor, x }, command) {
+  const line = screenRows({ text })[cursor];
+  return Boolean(line && imagePrefix.test(line) && line.replace(imagePrefix, '').trimEnd() === command && x === command.length + 2);
+}
+
+export function terminalSlash(screen, command) {
+  if (!terminalCommandDraft(screen, command)) return false;
+  const { text, cursor } = screen;
+  const rows = screenRows({ text });
+  const suggestion = (line) => {
+    const value = line.trim().replace(/^[›❯>]\s*/u, '');
+    return value.startsWith(command + '  ') && value.length > command.length + 2;
+  };
+  return rows.slice(cursor + 1, cursor + 15).some(suggestion)
+    || rows.slice(Math.max(0, cursor - 8), cursor).some((line) => /^\s*[›❯>]\s*/u.test(line) && suggestion(line));
+}
+
+function traeMenu(screen, heading) {
+  const rows = screenRows(screen);
+  const start = rows.findLastIndex((line) => line.trim() === heading);
+  if (start < 0 || !rows.slice(start + 1).some((line) => /^\s*Press enter to confirm or esc to go back/i.test(line))) return;
+  return rows.slice(start + 1, rows.findIndex((line, index) => index > start
+    && /^\s*Press enter to confirm or esc to go back/i.test(line)));
+}
+
+function numberedOptions(rows) {
+  return rows.flatMap((line) => {
+    const match = /^\s*(❯\s*)?(\d+)\.\s+(\S.*?)(?=\s{2,}|$)/u.exec(line);
+    if (!match) return [];
+    return [{ label: match[3].replace(/\s+(?:\(current\)|✔)$/i, ''), selected: Boolean(match[1]) }];
+  });
+}
+
+function traeModelMenu(screen) {
+  const rows = traeMenu(screen, 'Select Model and Effort');
+  if (!rows) return;
+  const variants = rows.flatMap((line) => {
+    const match = /^\s*(❯\s*)?([^\s].*?)\s+\/\s+(\S+)(?:\s+\(current\))?\s{2,}/u.exec(line);
+    return match ? [{ model: match[2], label: match[3].toLowerCase(), selected: Boolean(match[1]) }] : [];
+  });
+  return { models: numberedOptions(rows), variants };
+}
+
+const traePermissionOptions = Object.freeze([
+  { id: 'default', mode: 'default', labelKey: 'permission_providerDefault', name: 'Default' },
+  { id: 'plan', mode: 'plan', labelKey: 'permission_plan', name: 'Plan' },
+  { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort', name: 'Auto' },
+  { id: 'full-access', mode: 'fullAccess', labelKey: 'fullAccessPermission', name: 'Full Access',
+    descriptionKey: 'permission_providerFullAccessScope' },
+]);
+
+function traeStatus(screen) {
+  const rows = screenRows(screen);
+  const view = { rows, cursor: screen.cursor };
+  const box = frame(view, ...traeBorders) || frame(view);
+  const footer = box?.footer.match(/^\s*(\S.*?)\s+·\s+Context \d+% left\b(.*)$/m);
+  if (!footer) return {};
+  const model = footer[1].replace(/ \(MAX\)$/i, '');
+  const variant = model === footer[1] ? 'standard' : 'max';
+  const change = rows.slice(0, box.before).findLast((line) => /^\s*[◆•]\s+Model changed to /.test(line));
+  const last = change?.trim().split(/\s+/).at(-1);
+  const effort = change && last && effortText.test(last) && change.includes('Model changed to ' + model + ' ') ? last.toLowerCase() : null;
+  const mode = /\b(Plan|Auto|Full Access) mode\b/i.exec(footer[2])?.[1] || 'Default';
+  const permission = traePermissionOptions.find(({ name }) => name.toLowerCase() === mode.toLowerCase());
+  return { model, variant, effort, permission };
+}
+
+const traePermissions = Object.freeze({
+  read: (screen) => traeStatus(screen).permission,
+  options: () => traePermissionOptions,
+  async change(menu, option) {
+    const read = (screen) => {
+      const rows = traeMenu(screen, 'Update Model Permissions');
+      return rows && numberedOptions(rows);
+    };
+    await menu.open('/permissions', read);
+    await menu.choose(read, ({ label }) => label === option.name);
+    const applied = (screen) => traeStatus(screen).permission?.id === option.id;
+    if (option.id === 'full-access') {
+      const confirmation = (screen) => {
+        const rows = traeMenu(screen, 'Enable full access?');
+        const options = rows && numberedOptions(rows);
+        return options?.some(({ label }) => label === 'Yes, continue anyway')
+          && options.some(({ label }) => label === 'Cancel') ? options : null;
+      };
+      const requiresConfirmation = await menu.wait((screen) => confirmation(screen) ? 'confirmation' : applied(screen) ? 'applied' : null);
+      if (requiresConfirmation === 'confirmation') {
+        await menu.follow(confirmation);
+        await menu.choose(confirmation, ({ label }) => label === 'Yes, continue anyway');
+      }
+    }
+    await menu.wait(applied);
+  },
+});
+
+const traeControls = Object.freeze({
+  models: (node, entry, options) => node.traeConversationModels(entry, options),
+  read: traeStatus,
+  async changeModel(menu, { id, label, effortLabelKey }, effort) {
+    const picker = await menu.open('/model', traeModelMenu);
+    if (picker.variants.length) throw new Failure(409, 'The Agent is already choosing a model mode.');
+    const matches = (name) => [id, label].some((value) => value.toLowerCase() === name.toLowerCase());
+    await menu.type(id);
+    await menu.choose((screen) => traeModelMenu(screen)?.models, ({ label }) => matches(label));
+    await menu.choose((screen) => traeModelMenu(screen)?.variants, (option) => matches(option.model) && option.label === effort);
+    return menu.wait((screen) => {
+      const status = traeStatus(screen);
+      return status.model && matches(status.model)
+        && (effortLabelKey === 'modelMode' ? status.variant : status.effort) === effort;
+    });
+  },
+});
+
+const claudePermissionOptions = Object.freeze([
+  { id: 'manual', mode: 'manual', labelKey: 'permission_manual', marker: 'manual mode on' },
+  { id: 'acceptEdits', mode: 'acceptEdits', labelKey: 'permission_acceptEdits', marker: 'accept edits on' },
+  { id: 'plan', mode: 'plan', labelKey: 'permission_plan', marker: 'plan mode on' },
+  { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort', marker: 'auto mode on' },
+  { id: 'bypassPermissions', mode: 'bypassPermissions', labelKey: 'permission_yolo', marker: 'bypass permissions on' },
+]);
+const claudePermissions = Object.freeze({
+  key: 'BTab',
+  read(screen) {
+    const view = { rows: screen.text.split('\n').map(stripStyle), cursor: screen.cursor };
+    const footer = frame(view)?.footer;
+    if (!footer) return null;
+    return claudePermissionOptions.find(({ marker }) => footer.includes(marker)) || null;
+  },
+  options(current) {
+    return claudePermissionOptions.filter(({ id }, index) => index < 3 || id === current?.id);
+  },
+});
+
+function claudeModelMenu(screen) {
+  const rows = screenRows(screen);
+  const start = rows.findLastIndex((line) => line.trim() === 'Select model');
+  if (start < 0 || !rows.slice(start + 1).some((line) => /s to use this session only.*Esc to cancel/.test(line))) return;
+  const options = rows.slice(start + 1);
+  const effort = options.find((line) => /←\/→ to adjust/.test(line))
+    ?.match(/\b(low|medium|high|xhigh|max) effort\b/i)?.[1]?.toLowerCase();
+  return { models: numberedOptions(options), effort };
+}
+
+function claudeStatus(screen) {
+  const rendered = screenRows(screen);
+  const rows = rendered.slice(0, screen.cursor);
+  const announcement = rows.findLast((line) => /^\s*⎿\s*(?:Set model to|Kept model as)\b/.test(line));
+  const header = rows.findLast((line) => /^\s*▝\S+\s{2,}.+? · /.test(line));
+  const source = announcement?.replace(/^\s*⎿\s*(?:Set model to|Kept model as)\s+/, '')
+    || header?.trim().replace(/^▝\S+\s{2,}/, '').split(' · ', 1)[0];
+  const model = source?.split(/\s+(?:for this session only|with (?:low|medium|high|xhigh|max) effort)\b/)[0]
+    .replace(/ \(default\)$/i, '').trim();
+  const changedEffort = rows.findLast((line) => /^\s*⎿\s*Set effort level to (?:low|medium|high|xhigh|max)\b/.test(line));
+  const effort = changedEffort && rows.lastIndexOf(changedEffort) > rows.lastIndexOf(announcement)
+    ? changedEffort.match(/\bSet effort level to (\w+)\b/)?.[1]
+    : source?.match(/\bwith (low|medium|high|xhigh|max) effort\b/i)?.[1]?.toLowerCase()
+      || rows.findLast((line) => / · \/effort\s*$/.test(line))?.match(/\b(low|medium|high|xhigh|max) · \/effort/i)?.[1]?.toLowerCase();
+  const fastNotices = rows.filter((line) => /^\s*⎿\s*Fast mode (?:ON|OFF|unavailable:)/i.test(line));
+  const lastFast = fastNotices.at(-1);
+  const indicator = rendered.slice(Math.max(0, screen.cursor - 2), screen.cursor + 4)
+    .some((line) => /^\s*(?:↯\s*❯|❯\s*↯|↯(?:\s+Fast mode)?\s*(?:·|$))/u.test(line));
+  return { model, effort, fastNotices, fastUnavailable: Boolean(lastFast?.match(/Fast mode unavailable:/i)),
+    speed: indicator || /Fast mode ON\b/.test(lastFast || '') ? 'fast' : 'standard' };
+}
+
+function matchesClaudeModel(option, current) {
+  const normalize = (value) => value?.toLowerCase().replace(/^claude[- ]/, '').replace(/[.\s]+/g, '-');
+  return [option.id, option.label, option.resolved].some((value) => value && normalize(value) === normalize(current));
+}
+
+const claudeControls = Object.freeze({
+  profile: (node, entry) => node.claudeConversationProfile(entry),
+  models: (node, entry) => node.claudeConversationModels(entry),
+  read: claudeStatus,
+  matchesModel: matchesClaudeModel,
+  speeds(status, option, profile) {
+    return !profile?.gateway && status?.model && !status.fastUnavailable && option?.fast ? ['standard', 'fast'] : [];
+  },
+  async changeSpeed(menu, option, before) {
+    const wanted = before.speed === 'fast' ? 'standard' : 'fast';
+    await menu.command('/fast', wanted === 'fast' ? 'on' : 'off', (screen) => {
+      const status = claudeStatus(screen);
+      return matchesClaudeModel(option, status.model) && status.speed === before.speed && !status.fastUnavailable;
+    });
+    const status = await menu.wait((screen) => {
+      const observed = claudeStatus(screen);
+      if (!observed.fastNotices.length || observed.fastNotices.join('\n') === before.fastNotices.join('\n')) return;
+      return observed;
+    });
+    return !status.fastUnavailable && status.speed === wanted && matchesClaudeModel(option, status.model)
+      ? { model: option.id, speed: wanted } : { unconfirmed: true };
+  },
+  async changeModel(menu, option, effort) {
+    const readOptions = (screen) => claudeModelMenu(screen)?.models;
+    const match = ({ label }) => label === option.label;
+    await menu.open('/model', claudeModelMenu);
+    await menu.choose(readOptions, match, null);
+    const selected = (screen) => {
+      const view = claudeModelMenu(screen);
+      return view?.models.some((item) => item.selected && match(item)) ? view : null;
+    };
+    if (effort) {
+      const levels = option.efforts;
+      const first = await menu.wait(selected);
+      let current = levels.indexOf(first.effort);
+      const wanted = levels.indexOf(effort);
+      if (current < 0 || wanted < 0) throw new Failure(409, 'The Agent did not expose a usable thinking level.');
+      while (current !== wanted) {
+        const next = current + Math.sign(wanted - current);
+        await menu.press(current < wanted ? 'Right' : 'Left', (screen) => selected(screen)?.effort === levels[current]);
+        await menu.wait((screen) => selected(screen)?.effort === levels[next]);
+        current = next;
+      }
+    }
+    // "s" applies the selection to this session. Enter would make it the
+    // launch default for other conversations that use the same Claude profile.
+    await menu.press('s', (screen) => {
+      const view = selected(screen);
+      return Boolean(view && (!effort || view.effort === effort));
+    });
+    return menu.wait((screen) => {
+      if (claudeModelMenu(screen)) return false;
+      const status = claudeStatus(screen);
+      return status.model && matchesClaudeModel(option, status.model) && (!effort || status.effort === effort);
+    });
+  },
+});
+const traeAdapter = terminal(trae, { history: 'trae', imagePrompt: { prefix: imagePrefix, borders: traeBorders },
+  permissions: traePermissions, controls: traeControls, operations: { changeSettings: 'changeTerminalSettings' } });
+const codex = Object.freeze({
+  mode: 'native', history: 'codex', hookThread: true,
+  features: Object.freeze({ images: true, model: true, permission: true, speed: true,
+    commands: true, skills: true, queue: true, goal: true, interrupt: true, sendWhileWorking: true }),
+  operations: Object.freeze({
+    changeSettings: 'changeCodexSettings', changePermission: 'changeCodexPermission', changeSpeed: 'changeCodexSpeed',
+    capabilities: 'codexCapabilities', slashCommand: 'codexSlashCommand', chatQueue: 'readCodexChatQueue', goal: 'readCodexChatGoal',
+    interrupt: 'interruptConversation', completionSummary: 'codexCompletionSummary', previewFile: 'readConversationFile',
+  }),
+  send: (node, entry, prompt) => node.deliverCodexPrompt(entry, prompt),
+  settings: (node, entry, args) => node.readCodexSettings(entry, args),
+});
+const acpOperations = Object.freeze({ changeSettings: 'changeLocalSessionSettings',
+  capabilities: 'localSessionCapabilities', changePermission: 'changeLocalSessionPermission', interrupt: 'interruptLocalSession' });
+const acpSend = (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt);
+const acpSettings = (node, entry, summary) => node.localConversationSettings(entry, summary);
+const antigravity = Object.freeze({
+  ...antigravitySession,
+  session: Object.freeze({
+    async discover(agent, env) {
+      return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
+    },
+    features: acpWorkbenchSession.features,
+    page: (source, before) => source.socket ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
+    image: acpWorkbenchSession.image,
+  }),
+  controls: Object.freeze({ ...antigravitySession.controls,
+    observe: (node, entry, summary) => node.agentHistories.get(entry)?.socket
+      ? acpSettings(node, entry, summary) : antigravitySession.controls.observe(node, entry, summary) }),
+  send: acpSend,
+  operations: acpOperations,
+});
+const adapters = new Map([
+  ['codex', codex],
+  ['claude', terminal(claude, { history: 'claude', imagePrompt: { prefix: imagePrefix, borders: [] }, permissions: claudePermissions,
+    controls: claudeControls, operations: { changeSettings: 'changeTerminalSettings', changeSpeed: 'changeTerminalSpeed' } })],
+  ['trae', traeAdapter], ['traex', traeAdapter],
+  ['opencode', terminal(opencode, { cursorProbe: 'Right', features: { model: true, permission: true },
+    session: { discover: (agent, env, { socket }) => openCodeSessionAdapter.discover(agent, {
+      ...env, ...(socket && { TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket }),
+    }), ...openCodeSessionAdapter.history },
+    imageCount: openCodeSessionAdapter.imageCount,
+    controls: { observe: (node, entry, _summary, screen) => openCodeSettings(node.agentHistories.get(entry), screen) } })],
+  ['pi', terminal(pi, { session: piHistoryAdapter, features: { model: true, permission: true, images: true },
+    controls: { read: piStatus, profile: (node, entry) => piProfile(node.agentProcesses.get(entry)?.pid, node.env),
+      observe: (node, entry, summary) => node.localConversationSettings(entry, summary, { id: 'cli', mode: 'default', labelKey: 'launchCliDefaultPermission' }) },
+    send: (node, entry, prompt) => node.deliverLocalSessionPrompt(entry, prompt),
+    operations: { changeSettings: 'changeLocalSessionSettings' } })],
+  ['dsh', terminal(() => null, { session: acpWorkbenchSession, features: { model: true },
+    controls: { observe: acpSettings }, send: acpSend, operations: acpOperations })],
+  ['antigravity', antigravity],
+]);
+
+export function conversationAdapter(kind) { return adapters.get(kind); }

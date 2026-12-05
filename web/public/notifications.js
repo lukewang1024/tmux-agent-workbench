@@ -3,6 +3,8 @@ import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 const completionKey = (node, id, pane) => JSON.stringify([node, id, pane]);
 const toastDuration = 7000;
 const feedbackLimit = 20;
+const updateKey = 'app-update';
+const canClear = (item) => item.key !== updateKey && !item.required;
 
 export class CompletionTracker {
   #observed = new Map();
@@ -38,9 +40,12 @@ export class CompletionTracker {
   reset() { this.#observed.clear(); }
 }
 
-export function mountNotifications(root, { t, openAgent }) {
+export function mountNotifications(root, { t, openAgent, reloadApp }) {
   const byId = (id) => root.querySelector('#' + id);
   const trigger = byId('notification-trigger');
+  const updateTrigger = byId('update-trigger');
+  const navigationTrigger = byId('modules');
+  const updateBadge = byId('navigation-update-badge');
   const badge = byId('notification-count');
   const popover = byId('notification-center');
   const list = byId('notification-list');
@@ -55,9 +60,9 @@ export function mountNotifications(root, { t, openAgent }) {
   let pending = [];
   let current;
   let timeout;
-  let sequence = 0;
 
   const centerOpen = () => popover.matches(':popover-open');
+  const canPresent = (item) => Boolean(item && (item.feedback || items.get(item.key) === item));
 
   function hide() {
     if (centerOpen()) popover.hidePopover();
@@ -91,16 +96,20 @@ export function mountNotifications(root, { t, openAgent }) {
   }
 
   function render() {
-    const notices = [...items.values()].reverse();
+    const update = items.get(updateKey);
+    const notices = [...items.values()].filter((item) => item !== update).reverse();
     const required = notices.find((item) => item.required);
     if (required && current !== required) {
-      if (current && items.get(current.key) === current) pending.unshift(current);
+      if (canPresent(current)) pending.unshift(current);
       present(required);
-    } else if (!current || items.get(current.key) !== current) showNext();
+    } else if (!canPresent(current)) showNext();
     badge.hidden = !notices.length;
     badge.textContent = notices.length <= 99 ? String(notices.length) : '99+';
     trigger.setAttribute('aria-label', notices.length ? t('unreadNotifications', { count: notices.length }) : t('notifications'));
-    clear.disabled = !notices.some((item) => !item.required);
+    updateTrigger.hidden = !update;
+    updateBadge.hidden = !update;
+    navigationTrigger.setAttribute('aria-label', update ? t('mainNavigation') + ' · ' + t('updateReady') : t('mainNavigation'));
+    clear.disabled = !notices.some(canClear);
     list.replaceChildren(...notices.map((item) => {
       const row = item.action ? button('', 'notification-row', () => activate(item)) : make('div', 'notification-row');
       if (item.busy) row.disabled = true;
@@ -148,19 +157,28 @@ export function mountNotifications(root, { t, openAgent }) {
   });
   new ResizeObserver(() => { if (centerOpen()) place(); }).observe(trigger.closest('.home-bar'));
   bannerAction.addEventListener('click', () => activate(current));
+  updateTrigger.addEventListener('click', () => activate(items.get(updateKey)));
   dismiss.addEventListener('click', showNext);
   clear.addEventListener('click', () => {
-    for (const item of items.values()) if (!item.required) drop(item.key);
+    for (const item of items.values()) if (canClear(item)) drop(item.key);
     render();
   });
   render();
   return {
-    publish,
+    setAppUpdate(version) {
+      if (!version) {
+        if (drop(updateKey)) render();
+      } else if (items.get(updateKey)?.version !== version) {
+        publish({ key: updateKey, version, title: t('updateReady'), icon: 'upgrade', public: true,
+          actionLabel: t('reloadApp'), action: reloadApp });
+      }
+    },
     feedback(title) {
       if (!title || current?.title === title || pending.some((notice) => notice.title === title)) return;
-      const seen = [...items.values()].filter((notice) => notice.feedback);
-      if (seen.length >= feedbackLimit) drop(seen[0].key);
-      publish({ key: 'feedback:' + ++sequence, title, feedback: true });
+      const queued = pending.filter((notice) => notice.feedback);
+      if (queued.length >= feedbackLimit) pending.splice(pending.indexOf(queued[0]), 1);
+      pending.push({ title, feedback: true });
+      if (!current) showNext();
     },
     observeAgents(nodes) {
       const { added, removed } = completions.observe(nodes);
@@ -172,12 +190,13 @@ export function mountNotifications(root, { t, openAgent }) {
       }
       if (added.length || changed) render();
     },
-    remove(key) { if (drop(key)) render(); },
     readAgent(node, id, pane) { if (drop(completionKey(node, id, pane))) render(); },
     hide,
     resetAccount() {
       completions.reset();
       for (const item of items.values()) if (!item.public) drop(item.key);
+      pending = pending.filter((notice) => !notice.feedback);
+      if (current?.feedback) present();
       hide();
       render();
     },

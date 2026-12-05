@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
-import { open, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { link, mkdir, open, readFile, readdir, readlink, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
 import { execResult, HistoryTools } from './history-tools.mjs';
-import { Failure } from './state.mjs';
+import { Failure, hash, secret, workbenchState } from './state.mjs';
 
 const maxRead = 4 * 1024 * 1024;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -53,13 +53,15 @@ async function rolloutRecord(file, offset, size) {
   return block[0] === 10 && end > 0 ? decode(block.subarray(1, end)) : null;
 }
 
-async function rolloutMetadata(file) {
+async function rolloutHeader(file) {
   const head = Buffer.alloc(64 * 1024);
   const { bytesRead } = await file.read(head, 0, head.length, 0);
   const newline = head.subarray(0, bytesRead).indexOf(10);
   const meta = newline < 0 ? null : decode(head.subarray(0, newline));
-  return meta?.type === 'session_meta' ? meta.payload : null;
+  return meta?.type === 'session_meta' ? { metadata: meta.payload, offset: newline + 1 } : null;
 }
+
+async function rolloutMetadata(file) { return (await rolloutHeader(file))?.metadata; }
 
 async function rolloutId(file) { return (await rolloutMetadata(file))?.id; }
 
@@ -103,6 +105,111 @@ export async function sameProcess({ pid, started_at_ticks }) {
   return (await startTimes([pid])).get(pid) === started_at_ticks;
 }
 
+async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
+  const candidates = agents.filter(({ process }) => Number.isInteger(process?.pid) && process.pid > 0
+    && Number.isSafeInteger(process.started_at_ticks) && process.started_at_ticks > 0);
+  const rollouts = new Map();
+  if (!candidates.length) return rollouts;
+  const pids = [...new Set(candidates.map(({ process }) => process.pid))];
+  const files = await openRollouts(pids);
+  const observed = pids.filter((pid) => files.get(pid).length);
+  if (!observed.length) return rollouts;
+  // Compare the native Unix process fingerprint before trusting its descriptors.
+  const times = await startTimes(observed);
+  for (const agent of candidates) {
+    const { pid, started_at_ticks } = agent.process;
+    if (times.get(pid) !== started_at_ticks) continue;
+    const roots = await rootsForProcess(pid);
+    const hint = agent.hook_session_id;
+    const matches = new Map();
+    for (const name of new Set(files.get(pid))) {
+      const id = basename(name).match(rolloutPattern)?.[1];
+      if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
+      const filename = await realpath(name).catch(() => null);
+      if (!filename || !roots.some((root) => root && filename.startsWith(root + sep))) continue;
+      const file = await open(filename, 'r').catch(() => null);
+      if (!file) continue;
+      try {
+        const meta = await rolloutMetadata(file);
+        const primary = meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
+        if (meta?.id === id && (!interactiveOnly || primary)) matches.set(id, { id, filename, primary, hint });
+      } catch {
+        // The process can replace or close the rollout during observation.
+      } finally { await file.close(); }
+    }
+    const match = matches.get(hint) || (matches.size === 1 ? matches.values().next().value : null);
+    if (match) rollouts.set(agent.instance_id, match);
+  }
+  return rollouts;
+}
+
+export async function processEnvironment(pid, defaults = process.env) {
+  const environment = process.platform === 'linux'
+    ? await readFile('/proc/' + pid + '/environ', 'utf8').catch(() => null) : null;
+  if (environment === null) return (name) => defaults[name];
+  const variables = environment.split('\0');
+  return (name) => variables.find((entry) => entry.startsWith(name + '='))?.slice(name.length + 1);
+}
+
+async function claudeTranscriptMatches(file, id) {
+  const head = Buffer.alloc(64 * 1024);
+  const { bytesRead } = await file.read(head, 0, head.length, 0);
+  const bytes = head.subarray(0, bytesRead);
+  const end = bytes.lastIndexOf(10);
+  if (end < 0) return false;
+  return bytes.subarray(0, end).toString('utf8').split('\n').some((line) => decode(line)?.sessionId === id);
+}
+
+async function claudeTranscriptPath(root, project, id) {
+  const filename = join(root, project, id + '.jsonl');
+  if (await realpath(filename).catch(() => null) !== filename) return null;
+  return (await stat(filename).catch(() => null))?.isFile() ? filename : null;
+}
+
+function claudeRecord(row, id) {
+  if (row?.sessionId !== id || row.isSidechain || row.isMeta || row.isCompactSummary) return null;
+  if (row.type === 'system' && row.subtype === 'turn_duration') {
+    return { type: 'event_msg', timestamp: row.timestamp, payload: { type: 'turn_completed', duration_ms: row.durationMs } };
+  }
+  const role = row.type;
+  if (!['user', 'assistant'].includes(role) || row.message?.role !== role) return null;
+  const value = row.message.content;
+  const blocks = typeof value === 'string' ? [{ type: 'text', text: value }] : value;
+  if (!Array.isArray(blocks)) return null;
+  const content = blocks.flatMap((part) => {
+    if (part?.type === 'text' && typeof part.text === 'string'
+        && (role !== 'user' || !/^\s*<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name)\b/.test(part.text))) {
+      return [{ type: role === 'user' ? 'input_text' : 'output_text', text: part.text }];
+    }
+    const src = part?.source;
+    if (role === 'user' && part?.type === 'image' && src?.type === 'base64'
+        && /^image\/(?:png|jpeg|gif|webp)$/.test(src.media_type) && typeof src.data === 'string'
+        && src.data.length <= Math.ceil(maxHistoryImage / 3) * 4) {
+      return [{ type: 'input_image', image_url: `data:${src.media_type};base64,${src.data}` }];
+    }
+    return [];
+  });
+  const pasted = Array.isArray(row.imagePasteIds) ? row.imagePasteIds : [];
+  const imagePlaceholderIds = pasted.every((index) => Number.isSafeInteger(index) && index > 0)
+    && pasted.length === content.filter(({ type }) => type === 'input_image').length ? pasted : [];
+  return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content, imagePlaceholderIds } };
+}
+
+export async function activeTraeRollouts(agents) {
+  const rollouts = await liveRollouts(agents, async (pid) => {
+    const get = await processEnvironment(pid);
+    const cli = get('TRAECLI_HOME');
+    const base = get('TRAE_HOME');
+    const home = get('HOME');
+    const root = cli && isAbsolute(cli) ? cli : join(base && isAbsolute(base) ? base
+      : join(home && isAbsolute(home) ? home : homedir(), '.trae'), 'cli');
+    // Launchers may set TRAECLI_HOME to either the CLI directory or the profile root.
+    return Promise.all(['sessions', 'cli/sessions'].map((name) => realpath(join(root, name)).catch(() => null)));
+  }, true);
+  for (const rollout of rollouts.values()) rollout.format = 'trae';
+  return rollouts;
+}
+
 export function stripGoalContext(text) {
   let visible = text;
   for (let start; (start = visible.match(goalContext)); ) {
@@ -115,11 +222,21 @@ export function stripGoalContext(text) {
 
 const directionReportHeader = /^\[Workbench direction · Subagent report · (%\d+)\]\r?\n/;
 const directionAssignmentHeader = /^\[Workbench direction · Expert assignment · (%\d+)\]\r?\n/;
+const userAssignmentHeader = /^\[Workbench direction · User assignment\]\r?\n/;
 const inboxAssignmentHeader = /^\[Workbench Inbox · 用户委派\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
+const inboxNoticeHeader = /^\[Workbench Inbox · ([^\]\r\n]+)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
+const directionNoticeHeader = /^\[Workbench direction · Expert (assignment update|scope update|review|note) · (%\d+)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
+const terminalNoticeHeader = /^\[Workbench direction · 全屏 TUI 切换回执\]\r?\n/;
+const workspaceNoticeHeader = /^\[Workbench (跨方向依赖 · [^\]\r\n]+|#[1-9]\d* \/ [^\]\r\n]+)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
+const confirmationNotice = /^\[Workbench confirmation · Resolved · ([0-9a-f-]+)\]\r?\n([^\r\n]+)\r?\n\r?\nQuestion: ([\s\S]+?)\r?\n\r?\nAnswer: ([\s\S]+?)\r?\n\r?\nApply this answer to the existing work\. If this confirmation ID was already handled, do not repeat the action\.[ \t\r\n]*$/;
+const handoffHeader = /^You are taking over an in-progress coding task from another coding agent\.\r?\n(?:[^\r\n]+\r?\n){5}\r?\n\[workbench context\]\r?\nsource_session: ([^\r\n]*)\r?\nsource_window: ([^\r\n]*)\r?\nsource_pane: %\d+\r?\n(?:[^\r\n]+\r?\n){8}\r?\n\[agent handoff\]\r?\n/;
 const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
 const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
+// Compatibility with earlier plain-text watcher messages.
+const legacyWatchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
+const bracketHeader = /^\[([^\[\]\r\n]{1,160})\][ \t]*\r?\n/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
 
 function parseMetadata(text) {
@@ -129,6 +246,25 @@ function parseMetadata(text) {
 function reportTitle(title) {
   if (typeof title !== 'string') return undefined;
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
+}
+
+function bracketedNotice(message) {
+  const watch = legacyWatchHeader.exec(message.text);
+  if (watch) {
+    const title = watch[1];
+    const lines = message.text.slice(watch[0].length).trim().split(/\r?\n/);
+    if (lines.at(-1) === '通知编号 ' + title) lines.pop();
+    const text = lines.join('\n').trimEnd();
+    if (text) return { ...message, role: 'workbench', text, workbench: { kind: 'watch', title } };
+    return message;
+  }
+  const header = bracketHeader.exec(message.text);
+  const title = header && reportTitle(header[1]);
+  if (!title || /^Workbench (?:Task|confirmation|quote)(?: |$)/.test(title)) return message;
+  const headerLength = header[0].length;
+  return message.text.slice(headerLength).trim()
+    ? { ...message, workbench: { kind: 'bracketNotice', title, headerLength } }
+    : message;
 }
 
 export function workbenchHistoryMessages(messages) {
@@ -152,11 +288,41 @@ export function workbenchHistoryMessages(messages) {
       if (!text) return message;
       return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', title: 'Inbox', source: 'inbox' } };
     }
+    const confirmation = message.text.match(confirmationNotice);
+    if (confirmation) {
+      const [, id, rawTitle, question, answer] = confirmation;
+      const title = reportTitle(rawTitle);
+      if (!hasThread(id) || !title || !question.trim() || !answer.trim()) return message;
+      return { ...message, role: 'workbench', text: answer, workbench: { kind: 'confirmation', id, title, question } };
+    }
     const assignment = message.text.match(directionAssignmentHeader);
     if (assignment) {
       const text = message.text.slice(assignment[0].length);
       if (!text.trim()) return message;
       return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', pane: assignment[1] } };
+    }
+    const userAssignment = message.text.match(userAssignmentHeader);
+    if (userAssignment) {
+      const text = message.text.slice(userAssignment[0].length);
+      if (!text.trim()) return message;
+      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', source: 'user' } };
+    }
+    const directionNotice = message.text.match(directionNoticeHeader);
+    if (directionNotice) {
+      const [, type, pane, subject] = directionNotice;
+      const text = [subject, message.text.slice(directionNotice[0].length)].filter((part) => part?.trim()).join('\n\n');
+      if (!text) return message;
+      return { ...message, role: 'workbench', text, workbench: { kind: 'directionNotice', type, pane } };
+    }
+    for (const [header, kind] of [[inboxNoticeHeader, 'inbox'], [workspaceNoticeHeader, 'workspaceNotice'],
+      [terminalNoticeHeader, 'terminalNotice'], [handoffHeader, 'handoff']]) {
+      const notice = message.text.match(header);
+      if (!notice) continue;
+      const title = kind === 'handoff' ? reportTitle(notice[2] || notice[1]) : reportTitle(notice[1]);
+      const subject = kind === 'handoff' ? '' : notice[2];
+      const text = [subject, message.text.slice(notice[0].length)].filter((part) => part?.trim()).join('\n\n');
+      if (!text) return message;
+      return { ...message, role: 'workbench', text, workbench: { kind, ...(title && { title }) } };
     }
     const report = message.text.match(directionReportHeader);
     if (report) {
@@ -170,7 +336,7 @@ export function workbenchHistoryMessages(messages) {
       return { ...message, role: 'workbench', text, workbench: { kind: 'report', pane, title: titles.get(pane) } };
     }
     const status = message.text.match(directionStatusHeader);
-    if (!status) return message;
+    if (!status) return bracketedNotice(message);
     const rows = parseMetadata(status[1]);
     if (!Array.isArray(rows) || !rows.length || rows.some((row) => typeof row?.pane !== 'string'
       || !/^%\d+$/.test(row.pane) || !directionStates.has(row.state))) return message;
@@ -183,17 +349,22 @@ export function workbenchHistoryMessages(messages) {
   });
 }
 
-function imageItems(content) {
-  if (content?.role !== 'user' || !Array.isArray(content.content)) return [];
-  return content.content.filter((part) => part?.type === 'input_image' && typeof part.image_url === 'string'
-    && part.image_url.length <= Math.ceil(maxHistoryImage / 3) * 4 + 64 && imageData.test(part.image_url));
+function inlineImage(url) {
+  return url.length <= Math.ceil(maxHistoryImage / 3) * 4 + 64 && imageData.test(url);
 }
 
-function visibleMessage(row) {
+function imageItems(content, format) {
+  if (content?.role !== 'user' || !Array.isArray(content.content)) return [];
+  return content.content.filter((part) => part?.type === 'input_image' && typeof part.image_url === 'string'
+    && (inlineImage(part.image_url) || format === 'trae' && part.image_url.length > 0 && part.image_url.length <= 4096
+      && !/^data:/i.test(part.image_url)));
+}
+
+function visibleMessage(row, format) {
   const content = row?.payload;
   if (row?.type !== 'response_item' || content?.type !== 'message'
       || !['user', 'assistant'].includes(content.role)) return null;
-  const images = imageItems(content).length;
+  const images = imageItems(content, format).length;
   const text = (Array.isArray(content.content) ? content.content : [])
     .filter((part) => ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
@@ -201,7 +372,44 @@ function visibleMessage(row) {
     .filter((part) => !images || !/^(?:<image(?: name=.+)?>|<\/image>)$/.test(part))
     .join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
   return text.trim() || images ? { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
-    phase: content.phase, ...(images && { images }) } : null;
+    phase: content.phase, ...(images && { images }), ...(images && format === 'claude' && { imagePlaceholderIds: content.imagePlaceholderIds }) } : null;
+}
+
+function archivedCaption(text, count) {
+  for (let index = 1; index <= count; index++) {
+    const label = `[Image #${index}]`;
+    if (!text.startsWith(label)) return null;
+    text = text.slice(label.length).replace(/^ /, '');
+  }
+  return text.trim();
+}
+
+function promptImageReceipt(text, images, time) {
+  return { time, caption: hash(text.trim()), images: images.map(({ bytes }) => bytes.toString('base64')) };
+}
+
+async function saveImageReceipt(path, receipt) {
+  const temporary = path + '.' + secret();
+  try {
+    await writeFile(temporary, JSON.stringify(receipt), { mode: 0o600, flag: 'wx' });
+    await link(temporary, path);
+  } finally { await unlink(temporary).catch(() => {}); }
+  return () => unlink(path).catch(() => {});
+}
+
+async function isFirstPrompt(file, start, offset) {
+  const length = offset - start + 1;
+  if (length < 1 || length > maxRead) return false;
+  const bytes = Buffer.alloc(length);
+  const { bytesRead } = await file.read(bytes, 0, length, start - 1);
+  if (bytesRead !== length || bytes[0] !== 10 || bytes.at(-1) !== 10) return false;
+  // Trae also writes generated context as role:user. Its user_message event
+  // distinguishes a submitted prompt from that context.
+  return !bytes.toString('utf8').split('\n').some((line) => {
+    const row = decode(line);
+    return row?.type === 'event_msg' && row.payload?.type === 'user_message'
+      || row?.type === 'response_item' && imageItems(row.payload, 'trae').length > 0;
+  });
 }
 
 function turnEvent(row, offset, withCompletedReply) {
@@ -216,16 +424,126 @@ function turnEvent(row, offset, withCompletedReply) {
   const reply = row.payload?.last_agent_message;
   const completedReply = withCompletedReply && ['task_complete', 'turn_completed'].includes(type)
     && typeof reply === 'string' && { text: reply, time: row.timestamp };
-  return { offset, state, ...(hasThread(id) && { id }), ...(completedReply && { completedReply }) };
+  const timed = state === 'stopped' || (type === 'task_complete' || type === 'turn_completed') && !row.payload.error;
+  const timing = timed && turnTiming(row, offset);
+  return { offset, state, ...(hasThread(id) && { id }), ...(completedReply && { completedReply }), ...(timing && { timing }) };
+}
+
+function turnTiming(row, id) {
+  const { started_at: started, completed_at: completed, duration_ms: recorded } = row.payload;
+  const epochSeconds = (value) => Number.isSafeInteger(value) && value > 0 && value <= 8.64e12;
+  const hasCompletionTime = epochSeconds(completed);
+  const time = hasCompletionTime ? completed * 1_000 : Date.parse(typeof row.timestamp === 'string' ? row.timestamp : '');
+  let durationMs;
+  if (Number.isSafeInteger(recorded) && recorded >= 0) durationMs = recorded;
+  else if (hasCompletionTime && epochSeconds(started) && completed >= started) durationMs = (completed - started) * 1_000;
+  if (!Number.isFinite(time) && durationMs === undefined) return null;
+  return { id, ...(Number.isFinite(time) && { time }), ...(durationMs !== undefined && { durationMs }) };
+}
+
+function rolloutTurnId(payload) {
+  return payload?.internal_chat_message_metadata_passthrough?.turn_id || payload?.root_turn_id || payload?.turn_id;
+}
+
+function inboxBackgroundTurns(bytes) {
+  if (!bytes.includes('<codex_delegation>')) return new Set();
+  const turns = new Map();
+  let current;
+  for (const line of bytes.toString('utf8').split('\n')) {
+    if (!/task_started|turn_started|user_message|send_message_to_thread|"user"/.test(line)) continue;
+    const row = decode(line);
+    const item = row?.payload;
+    if (!item) continue;
+    if (row.type === 'event_msg' && ['task_started', 'turn_started'].includes(item.type)
+        && hasThread(item.turn_id) && rolloutTurnId(item) === item.turn_id) {
+      current = { id: item.turn_id, user: false, delegated: false };
+      turns.set(current.id, current);
+    }
+    if (!current) continue;
+    const turn = rolloutTurnId(item);
+    if (turn && turn !== current.id) continue;
+    if (row.type === 'event_msg' && item.type === 'user_message'
+        || row.type === 'response_item' && item.type === 'message' && item.role === 'user') {
+      current.user = true;
+    } else if (row.type === 'response_item' && item.type === 'function_call_output'
+        && item.namespace === 'codex_tui' && item.name === 'send_message_to_thread'
+        && turn === current.id && typeof item.output === 'string'
+        && item.output.startsWith('<codex_delegation>\n') && item.output.endsWith('\n</codex_delegation>')) {
+      current.delegated = true;
+    }
+  }
+  return new Set([...turns.values()].filter(({ delegated, user }) => delegated && !user).map(({ id }) => id));
 }
 
 export class History {
   filenames = new Map();
   #missingHints = new Map();
   #settings = new Map();
+  #claudeFiles = new Map();
 
-  constructor(codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+  constructor(codexHome = process.env.CODEX_HOME || join(homedir(), '.codex'), attachmentRoot = join(workbenchState, 'history-images')) {
     this.root = codexHome;
+    this.attachmentRoot = attachmentRoot;
+  }
+
+  async rememberImagePrompt(id, filename, offset, text, images, time) {
+    return this.#writePromptImages(id, filename, offset, promptImageReceipt(text, images, time));
+  }
+
+  async #writePromptImages(id, filename, offset, receipt) {
+    if (!hasThread(id) || !Number.isSafeInteger(offset) || offset < 1) return;
+    const { ino, dev } = await stat(filename);
+    const directory = join(this.attachmentRoot, id);
+    const target = join(directory, offset + '.json');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const stored = { ...receipt, ino, dev };
+    return saveImageReceipt(target, stored);
+  }
+
+  async rememberFirstImagePrompt(key, text, images, time) {
+    const directory = join(this.attachmentRoot, 'first');
+    const path = join(directory, hash(key) + '.json');
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const old = await stat(path).catch(() => null);
+    if (old && time - old.mtimeMs > 120_000) await unlink(path).catch(() => {});
+    return saveImageReceipt(path, promptImageReceipt(text, images, time));
+  }
+
+  async bindFirstImagePrompt(key, id, filename) {
+    const path = join(this.attachmentRoot, 'first', hash(key) + '.json');
+    const receipt = decode(await readFile(path).catch(() => Buffer.alloc(0)));
+    if (!receipt) return;
+    const file = await open(filename, 'r');
+    try {
+      const header = await rolloutHeader(file);
+      if (header?.metadata?.id !== id) return;
+      try {
+        await this.#writePromptImages(id, filename, header.offset, receipt);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      await unlink(path).catch(() => {});
+    } finally { await file.close(); }
+  }
+
+  async #promptImages(file, id, message, count, offsets, identity) {
+    const start = offsets.find((before) => before <= message.id);
+    if (!start) return null;
+    const caption = archivedCaption(message.text, count);
+    const time = Date.parse(message.time);
+    if (caption === null || !Number.isFinite(time)) return null;
+    const stored = decode(await readFile(join(this.attachmentRoot, id, start + '.json')).catch(() => Buffer.alloc(0)));
+    if (!Array.isArray(stored?.images) || stored.images.length !== count || stored.ino !== identity.ino || stored.dev !== identity.dev
+        || stored.caption !== hash(caption) || !Number.isFinite(stored.time) || time < stored.time - 1000 || time - stored.time > 120_000
+        || !await isFirstPrompt(file, start, message.id)) return null;
+    return stored.images;
+  }
+
+  async #promptImageOffsets(id) {
+    if (!hasThread(id)) return [];
+    const entries = await readdir(join(this.attachmentRoot, id)).catch(() => []);
+    return entries.filter((name) => /^[1-9]\d*\.json$/.test(name)).map((name) => Number(name.slice(0, -5)))
+      .filter(Number.isSafeInteger).sort((a, b) => b - a);
   }
 
   remember(id, filename) {
@@ -235,47 +553,70 @@ export class History {
   }
 
   async activeThreads(agents) {
-    const candidates = agents.filter(({ process }) => Number.isInteger(process?.pid) && process.pid > 0
-      && Number.isSafeInteger(process.started_at_ticks) && process.started_at_ticks > 0);
     const threads = new Map();
-    if (!candidates.length) return threads;
-    const pids = [...new Set(candidates.map(({ process }) => process.pid))];
-    const files = await openRollouts(pids);
-    const observed = pids.filter((pid) => files.get(pid).length);
-    if (!observed.length) return threads;
-    // Compare the same start time as the native Unix process fingerprint before
-    // using a descriptor from a snapshot's PID.
-    const times = await startTimes(observed);
-    const roots = await Promise.all(['sessions', 'archived_sessions'].map((name) => realpath(join(this.root, name)).catch(() => null)));
-    for (const agent of candidates) {
-      if (times.get(agent.process.pid) !== agent.process.started_at_ticks) continue;
-      const hint = agent.hook_session_id;
-      const matches = new Map();
-      for (const name of new Set(files.get(agent.process.pid))) {
-        const id = basename(name).match(rolloutPattern)?.[1];
-        if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
-        const filename = await realpath(name).catch(() => null);
-        if (!filename || !roots.some((root) => root && filename.startsWith(root + sep))) continue;
-        const file = await open(filename, 'r').catch(() => null);
-        if (!file) continue;
-        try {
-          const meta = await rolloutMetadata(file);
-          if (meta?.id === id) matches.set(id, { filename, primary: meta.source === 'cli'
-            && (meta.thread_source == null || meta.thread_source === 'user') });
-        } catch {
-          // The process can replace or close the rollout during observation.
-        } finally { await file.close(); }
-      }
-      const id = matches.has(hint) ? hint : matches.size === 1 ? matches.keys().next().value : null;
-      if (!id) continue;
-      const { filename, primary } = matches.get(id);
+    let roots;
+    const rollouts = await liveRollouts(agents, () => roots ??= Promise.all(['sessions', 'archived_sessions']
+      .map((name) => realpath(join(this.root, name)).catch(() => null))));
+    for (const [agent, { id, filename, primary, hint }] of rollouts) {
       // An exact hook ID can exist before Codex writes that thread. Only
       // correct a missing ID using one verified, interactive CLI rollout.
       if (hasThread(hint) && id !== hint && (!primary || !await this.#missingHint(hint))) continue;
       this.remember(id, filename);
-      threads.set(agent.instance_id, id);
+      threads.set(agent, id);
     }
     return threads;
+  }
+
+  async activeClaudeTranscripts(agents, env) {
+    const eligible = agents.filter(({ hook_session_id, process }) => hasThread(hook_session_id)
+      && Number.isInteger(process?.pid) && process.pid > 0 && Number.isSafeInteger(process.started_at_ticks));
+    if (!eligible.length) return new Map();
+    const times = await startTimes([...new Set(eligible.map(({ process }) => process.pid))]);
+    const projectListings = new Map();
+    const matches = await Promise.all(eligible.map(async ({ instance_id, hook_session_id: id, process }) => {
+      if (times.get(process.pid) !== process.started_at_ticks) return;
+      const get = await processEnvironment(process.pid, env);
+      const configured = get('CLAUDE_CONFIG_DIR');
+      const home = get('HOME');
+      const config = configured && isAbsolute(configured) ? configured : join(home && isAbsolute(home) ? home : homedir(), '.claude');
+      const root = await realpath(join(config, 'projects')).catch(() => null);
+      if (!root) return;
+      const key = root + '\0' + id;
+      let project = this.#claudeFiles.get(key);
+      let filename = project && await claudeTranscriptPath(root, project, id);
+      if (filename) return [instance_id, { id, filename, format: 'claude' }];
+      const cwd = process.platform === 'linux' ? await readlink('/proc/' + process.pid + '/cwd').catch(() => '') : '';
+      if (cwd) {
+        project = cwd.replace(/[^a-z0-9]/gi, '-');
+        filename = await claudeTranscriptPath(root, project, id);
+      }
+      if (!filename) {
+        let listing = projectListings.get(root);
+        if (!listing) {
+          listing = readdir(root, { withFileTypes: true }).catch(() => []);
+          projectListings.set(root, listing);
+        }
+        const paths = (await listing).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+        for (const name of paths) {
+          const found = await claudeTranscriptPath(root, name, id);
+          if (!found) continue;
+          if (filename) return; // An ambiguous fallback must never expose another project's transcript.
+          filename = found;
+          project = name;
+        }
+      }
+      if (!filename) return;
+      const file = await open(filename, 'r').catch(() => null);
+      if (!file) return;
+      try {
+        if (!await claudeTranscriptMatches(file, id)) return;
+      } catch { return; }
+      finally { await file.close(); }
+      this.#claudeFiles.set(key, project);
+      if (this.#claudeFiles.size > 100) this.#claudeFiles.delete(this.#claudeFiles.keys().next().value);
+      return [instance_id, { id, filename, format: 'claude' }];
+    }));
+    return new Map(matches.filter(Boolean));
   }
 
   async #missingHint(id) {
@@ -304,14 +645,15 @@ export class History {
     return filename;
   }
 
-  async endOffset(id) {
+  async endOffset(id, filename) {
     try {
-      return (await stat(await this.locate(id))).size;
+      return (await stat(filename || await this.locate(id))).size;
     } catch (error) {
       if (error.code === 'ENOENT' || error instanceof Failure && error.status === 404) return 0;
       throw error;
     }
   }
+
 
   async latestSettings(id) {
     return (await this.#latestContext(id))?.settings ?? null;
@@ -369,22 +711,23 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false } = {}) {
-    const filename = await this.locate(id);
+  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false } = {}) {
     let file;
     try {
-      file = await open(filename, 'r');
+      file = await open(filename || await this.locate(id), 'r');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      this.filenames.delete(id);
-      throw new Failure(404, 'Codex history moved. Refresh to reopen it.');
+      if (!filename) this.filenames.delete(id);
+      throw new Failure(404, filename ? 'Agent history moved. Refresh to reopen it.' : 'Codex history moved. Refresh to reopen it.');
     }
     try {
-      if (await rolloutId(file) !== id) {
-        throw new Failure(409, 'Codex history does not match the running thread.');
+      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      if (!matches) {
+        throw new Failure(409, filename ? 'Agent history does not match the running thread.' : 'Codex history does not match the running thread.');
       }
 
-      const size = (await file.stat()).size;
+      const identity = await file.stat();
+      const { size } = identity;
       const end = Number.isSafeInteger(before) && before > 0 ? Math.min(before, size) : size;
       const start = Math.max(0, end - maxRead);
       const block = Buffer.alloc(end - start);
@@ -393,53 +736,86 @@ export class History {
       // A rollout may be in the middle of an append. Only parse complete records.
       let last = bytes.lastIndexOf(10);
       const first = start ? bytes.indexOf(10) + 1 : 0;
+      const hidden = hideInboxBackground ? inboxBackgroundTurns(bytes.subarray(first, last + 1)) : null;
       const records = [];
       const stopped = [];
+      const turnTimings = [];
+      const detached = [];
       let turn;
       const tools = new HistoryTools(end === size && !before);
       while (last >= first) {
         const previous = last > 0 ? bytes.lastIndexOf(10, last - 1) : -1;
         const lineStart = previous + 1;
         if (lineStart < first) break;
-        const row = decode(bytes.subarray(lineStart, last));
-        const message = visibleMessage(row);
+        const entry = decode(bytes.subarray(lineStart, last));
+        const row = format === 'claude' ? claudeRecord(entry, id) : entry;
         const offset = start + lineStart;
         const pastPage = records.length === 35;
+        if (hidden?.has(rolloutTurnId(row?.payload))) {
+          if (!pastPage && !turn) {
+            const event = turnEvent(row, offset, false);
+            if (event) {
+              const { timing, ...lifecycle } = event;
+              turn = lifecycle;
+            }
+          }
+          last = previous;
+          continue;
+        }
+        const message = visibleMessage(row, format);
         if (pastPage && message?.role === 'assistant') break;
         tools.observe(row, message, offset);
         if (pastPage && message) break;
         const event = turnEvent(row, offset, withCompletedReply && !turn);
         if (event && !pastPage) {
-          turn ??= event;
+          const { timing, ...lifecycle } = event;
+          turn ??= lifecycle;
           if (event.state === 'stopped') stopped.push(offset);
+          if (timing) turnTimings.push(timing);
         }
-        if (message) records.push(Object.assign(message, { id: offset }));
+        if (message) {
+          records.push(Object.assign(message, { id: offset }));
+          if (format === 'trae' && message.images && imageItems(row.payload, format).some((part) => !inlineImage(part.image_url))) detached.push(message);
+        }
         last = previous;
       }
       if (records.length < 35) tools.finish();
+      if (detached.length) {
+        const offsets = await this.#promptImageOffsets(id);
+        for (const message of detached) {
+          if (!await this.#promptImages(file, id, message, message.images, offsets, identity)) message.imageFallback = true;
+        }
+      }
       // Advance even if a block contained only tool data or part of a large record.
       const blockBoundary = first && start + first < end ? start + first : start;
       const next = records.length === 35 ? records.at(-1).id : blockBoundary;
       const runningToolNames = tools.runningNames.reverse();
       return { messages: records.reverse(), before: next || null,
         ...(!before && turn && { turn }), ...(stopped.length && { stopped: stopped.reverse() }),
+        ...(turnTimings.length && { turnTimings: turnTimings.reverse() }),
         ...(runningToolNames.length && { runningTools: runningToolNames.length, runningToolNames }) };
     } finally {
       await file.close();
     }
   }
 
-  async image(id, message, index) {
+  async image(id, message, index, filename, format) {
     const unavailable = () => new Failure(404, 'Image is unavailable.');
     if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
-    const file = await open(await this.locate(id), 'r');
+    const file = await open(filename || await this.locate(id), 'r');
     try {
-      if (await rolloutId(file) !== id) throw unavailable();
-      const row = await rolloutRecord(file, message, (await file.stat()).size);
+      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      if (!matches) throw unavailable();
+      const identity = await file.stat();
+      const entry = await rolloutRecord(file, message, identity.size);
+      const row = format === 'claude' ? claudeRecord(entry, id) : entry;
       if (row?.type !== 'response_item' || row.payload?.type !== 'message') throw unavailable();
-      const data = imageItems(row.payload)[index]?.image_url;
+      const images = imageItems(row.payload, format);
+      const data = images[index]?.image_url;
       if (!data) throw unavailable();
-      const content = data.replace(imageData, '');
+      const content = inlineImage(data) ? data.replace(imageData, '') : (await this.#promptImages(file, id,
+        { ...visibleMessage(row, format), id: message }, images.length, await this.#promptImageOffsets(id), identity))?.[index];
+      if (typeof content !== 'string') throw unavailable();
       const bytes = Buffer.from(content, 'base64');
       const mime = imageType(bytes);
       if (!mime || bytes.length > maxHistoryImage || bytes.toString('base64') !== content) throw unavailable();
@@ -447,11 +823,11 @@ export class History {
     } finally { await file.close(); }
   }
 
-  async toolResult(id, callOffset, resultOffset) {
+  async toolResult(id, callOffset, resultOffset, filename) {
     const unavailable = () => new Failure(404, 'Tool result is unavailable.');
     if (!Number.isSafeInteger(callOffset) || !Number.isSafeInteger(resultOffset)
         || callOffset < 1 || resultOffset <= callOffset) throw unavailable();
-    const file = await open(await this.locate(id), 'r');
+    const file = await open(filename || await this.locate(id), 'r');
     try {
       if (await rolloutId(file) !== id) throw unavailable();
       const { size } = await file.stat();

@@ -31,6 +31,8 @@ enum DirectionCommand {
     Create {
         #[arg(long)]
         name: String,
+        #[arg(long, hide = true)]
+        profile: Option<String>,
     },
     Ensure {
         #[arg(long)]
@@ -68,6 +70,8 @@ enum DirectionCommand {
         name: String,
         #[arg(long)]
         message: Option<String>,
+        #[arg(long, hide = true)]
+        profile: Option<String>,
     },
     Assign {
         #[arg(long)]
@@ -96,6 +100,9 @@ enum ConfirmationCommand {
         title: String,
         #[arg(long)]
         message: String,
+        /// Associate this decision with an active task you own or execute.
+        #[arg(long)]
+        task: Option<u64>,
     },
     List {
         #[arg(long)]
@@ -110,6 +117,11 @@ enum ConfirmationCommand {
         message: String,
     },
     Retry {
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    /// Close a pending confirmation without sending an answer.
+    Skip {
         #[arg(long)]
         id: uuid::Uuid,
     },
@@ -140,6 +152,32 @@ enum WebConfirmationCommand {
         #[arg(long)]
         id: uuid::Uuid,
     },
+    Skip {
+        #[arg(long)]
+        thread: uuid::Uuid,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    TaskResolve {
+        #[arg(long)]
+        task: u64,
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        message: String,
+    },
+    TaskRetry {
+        #[arg(long)]
+        task: u64,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    TaskSkip {
+        #[arg(long)]
+        task: u64,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -162,21 +200,69 @@ enum SidebarPinOrderCommand {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Read and update the single-machine Workbench task board.
+    /// Read and update the Workbench task board.
     Kanban {
         #[command(subcommand)]
         command: tmux_agent_workbench::kanban::Command,
     },
     #[command(hide = true)]
-    KanbanPopup,
+    KanbanPopup {
+        #[arg(long, requires = "client")]
+        pane: Option<String>,
+        #[arg(long, requires = "pane")]
+        client: Option<String>,
+        #[arg(long)]
+        task: Option<u64>,
+        #[arg(long, value_parser = ["en", "zh"])]
+        language: Option<String>,
+    },
     #[command(hide = true)]
     WebKanban {
-        #[arg(long, conflicts_with_all = ["state", "before"])]
+        #[arg(long, conflicts_with_all = ["state", "before", "node"])]
         id: Option<u64>,
         #[arg(long)]
         state: Option<tmux_agent_workbench::kanban::Status>,
         #[arg(long)]
         before: Option<u64>,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    #[command(hide = true)]
+    WebKanbanBridgeInfo,
+    #[command(hide = true)]
+    WebKanbanCall,
+    #[command(hide = true)]
+    WebTasks,
+    #[command(hide = true)]
+    WebTaskCreate {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: String,
+        #[arg(long)]
+        request_id: uuid::Uuid,
+    },
+    #[command(hide = true)]
+    WebTaskSort {
+        #[arg(value_enum)]
+        sort: tmux_agent_workbench::kanban::TaskSort,
+    },
+    #[command(hide = true)]
+    WebTaskPin {
+        id: u64,
+        #[arg(action = clap::ArgAction::Set)]
+        pinned: bool,
+    },
+    #[command(hide = true)]
+    WebTaskPinMove {
+        source: u64,
+        target: u64,
+        #[arg(action = clap::ArgAction::Set)]
+        before: bool,
+    },
+    #[command(hide = true)]
+    WebTaskDelete {
+        id: u64,
     },
     /// Manage one direction expert and its subagents in a tmux session.
     Direction {
@@ -223,7 +309,11 @@ enum Command {
         pane: String,
         #[arg(long)]
         session: String,
+        #[arg(long)]
+        profile: Option<String>,
     },
+    #[command(hide = true)]
+    WebLaunchProfiles,
     #[command(hide = true)]
     WebMoveAgent {
         #[arg(long)]
@@ -260,6 +350,19 @@ enum Command {
         confirm: bool,
         #[arg(long, value_parser = ["en", "zh"])]
         language: Option<String>,
+    },
+    #[command(hide = true)]
+    CloseGroup {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        window: Option<String>,
+        #[arg(long, requires = "window", action = clap::ArgAction::Set)]
+        linked: Option<bool>,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        observe: bool,
     },
     Sidebar {
         #[arg(long, requires_all = ["pane", "client"])]
@@ -334,6 +437,11 @@ enum Command {
     },
     #[command(hide = true)]
     DirectionPrompt {
+        buffer: String,
+        request: String,
+    },
+    #[command(hide = true)]
+    LaunchModelPrompt {
         buffer: String,
         request: String,
     },
@@ -1818,8 +1926,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         &cli.command,
         Command::Snapshot { observe: true, .. }
             | Command::CloseTarget { observe: true, .. }
-            | Command::KanbanPopup
+            | Command::CloseGroup { observe: true, .. }
+            | Command::KanbanPopup { .. }
             | Command::WebKanban { .. }
+            | Command::WebTasks
     ) {
         Paths::discover_read_only()?
     } else {
@@ -2124,12 +2234,81 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Kanban { command } => {
             println!("{}", tmux_agent_workbench::kanban::run(&paths, command)?);
         }
-        Command::KanbanPopup => tmux_agent_workbench::kanban::open_popup(&paths)?,
-        Command::WebKanban { id, state, before } => {
+        Command::KanbanPopup {
+            pane,
+            client,
+            task,
+            language,
+        } => tmux_agent_workbench::kanban::open_popup(
+            &paths,
+            pane.as_deref().zip(client.as_deref()),
+            task,
+            language.as_deref(),
+        )?,
+        Command::WebKanban {
+            id,
+            state,
+            before,
+            node,
+        } => {
             println!(
                 "{}",
-                tmux_agent_workbench::kanban::read_operator(&paths, id, state, before)?
+                tmux_agent_workbench::kanban::read_operator(&paths, id, state, before, node)?
             );
+        }
+        Command::WebKanbanBridgeInfo => {
+            println!("{}", tmux_agent_workbench::kanban::bridge_info(&paths));
+        }
+        Command::WebKanbanCall => {
+            use std::io::Read;
+            let mut input = String::new();
+            std::io::stdin().take(65_537).read_to_string(&mut input)?;
+            if input.len() > 65_536 {
+                return Err("shared Tasks request is too large".into());
+            }
+            println!(
+                "{}",
+                tmux_agent_workbench::kanban::run_bridge(&paths, &input)?
+            );
+        }
+        Command::WebTasks => {
+            let (sort, tasks) = tmux_agent_workbench::kanban::task_summaries(&paths)?;
+            println!("{}", serde_json::json!({ "tasks": tasks, "sort": sort }));
+        }
+        Command::WebTaskCreate {
+            title,
+            description,
+            request_id,
+        } => {
+            println!(
+                "{}",
+                tmux_agent_workbench::kanban::create_operator_task(
+                    &paths,
+                    &title,
+                    &description,
+                    request_id
+                )?
+            );
+        }
+        Command::WebTaskSort { sort } => {
+            tmux_agent_workbench::kanban::set_task_sort(&paths, sort)?;
+            println!("{}", serde_json::json!({ "sort": sort }));
+        }
+        Command::WebTaskPin { id, pinned } => {
+            tmux_agent_workbench::kanban::set_task_pin(&paths, id, pinned)?;
+            println!("{}", serde_json::json!({ "pinned": pinned }));
+        }
+        Command::WebTaskPinMove {
+            source,
+            target,
+            before,
+        } => {
+            tmux_agent_workbench::kanban::move_task_pin(&paths, source, target, before)?;
+            println!("{{}}");
+        }
+        Command::WebTaskDelete { id } => {
+            tmux_agent_workbench::kanban::delete_operator_task(&paths, id)?;
+            println!("{{}}");
         }
         Command::Direction { command } => {
             use tmux_agent_workbench::direction;
@@ -2138,8 +2317,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 session.map_or_else(|| direction::calling_session(&server), Ok)
             };
             let result = match command {
-                DirectionCommand::Create { name } => {
-                    serde_json::json!({ "pane": direction::create(&paths, &server, &name)? })
+                DirectionCommand::Create { name, profile } => {
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let pane = direction::create(&paths, &server, &name, profile.as_ref())?;
+                    if let Some(profile) = profile {
+                        profile.remember_direction_launch(&paths, false);
+                    }
+                    serde_json::json!({ "pane": pane })
                 }
                 DirectionCommand::Ensure { session } => {
                     serde_json::json!({ "pane": direction::ensure(&paths, &server, &resolve(session)?)? })
@@ -2177,8 +2361,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     direction: expected,
                     name,
                     message,
+                    profile,
                 } => {
-                    serde_json::json!({ "pane": direction::add_subdirection(&paths, &server, &session, &expected, &name, message.as_deref())?, "launchState": "starting" })
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let pane = direction::add_subdirection(
+                        &paths,
+                        &server,
+                        &session,
+                        &expected,
+                        &name,
+                        message.as_deref(),
+                        profile.as_ref(),
+                    )?;
+                    if let Some(profile) = profile {
+                        profile.remember_direction_launch(&paths, true);
+                    }
+                    serde_json::json!({ "pane": pane, "launchState": "starting" })
                 }
                 DirectionCommand::Assign {
                     pane,
@@ -2186,7 +2384,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     message,
                 } => {
                     let title_applied =
-                        direction::send(&paths, &server, Some(&pane), &message, title.as_deref())?;
+                        direction::send(&paths, &server, &pane, &message, title.as_deref())?;
                     let mut result = serde_json::json!({ "queued": true });
                     if title.is_some() {
                         result["titleApplied"] = serde_json::json!(title_applied);
@@ -2194,17 +2392,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     result
                 }
                 DirectionCommand::Report { message } => {
-                    direction::send(&paths, &server, None, &message, None)?;
-                    serde_json::json!({ "queued": true })
+                    direction::stage_report(&paths, &server, &message)?;
+                    serde_json::json!({ "staged": true, "delivery": "after-turn" })
                 }
                 DirectionCommand::Confirmations { command } => {
                     use tmux_agent_workbench::confirmations::Board;
                     let board = Board::new(&paths, &server);
                     let actor = || Board::actor(&paths, &server);
                     match command {
-                        ConfirmationCommand::Request { title, message } => {
-                            serde_json::to_value(board.request(&paths, &server, &title, &message)?)?
-                        }
+                        ConfirmationCommand::Request {
+                            title,
+                            message,
+                            task,
+                        } => serde_json::to_value(
+                            board.request(&paths, &server, &title, &message, task)?,
+                        )?,
                         ConfirmationCommand::List { resolved, before } => {
                             serde_json::to_value(board.list(&actor()?, resolved, before)?)?
                         }
@@ -2214,14 +2416,29 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         ConfirmationCommand::Retry { id } => {
                             serde_json::to_value(board.retry(&actor()?, id)?)?
                         }
+                        ConfirmationCommand::Skip { id } => {
+                            serde_json::to_value(board.skip(&actor()?, id)?)?
+                        }
                     }
                 }
             };
             println!("{}", result);
         }
-        Command::WebLaunchAgent { pane, session } => {
-            let pane =
-                tmux_agent_workbench::status_menu::launch_web_agent(&paths, &pane, &session)?;
+        Command::WebLaunchProfiles => {
+            println!(
+                "{}",
+                tmux_agent_workbench::status_menu::web_launch_options_catalog(&paths)
+            );
+        }
+        Command::WebLaunchAgent {
+            pane,
+            session,
+            profile,
+        } => {
+            let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+            let pane = tmux_agent_workbench::status_menu::launch_web_agent(
+                &paths, &pane, &session, profile,
+            )?;
             println!("{}", serde_json::json!({ "pane": pane }));
         }
         Command::WebMoveAgent {
@@ -2273,6 +2490,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 WebConfirmationCommand::Retry { thread, id } => {
                     serde_json::to_value(board.retry(&thread.to_string(), id)?)?
                 }
+                WebConfirmationCommand::Skip { thread, id } => {
+                    serde_json::to_value(board.skip(&thread.to_string(), id)?)?
+                }
+                WebConfirmationCommand::TaskResolve { task, id, message } => serde_json::to_value(
+                    board.answer_from_task(&paths, task, id, Some(&message))?,
+                )?,
+                WebConfirmationCommand::TaskRetry { task, id } => {
+                    serde_json::to_value(board.answer_from_task(&paths, task, id, None)?)?
+                }
+                WebConfirmationCommand::TaskSkip { task, id } => {
+                    serde_json::to_value(board.skip_from_task(&paths, task, id)?)?
+                }
             };
             println!("{value}");
         }
@@ -2298,6 +2527,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 client.as_deref(),
                 confirm,
                 language.as_deref(),
+            )?;
+        }
+        Command::CloseGroup {
+            session,
+            window,
+            linked,
+            key,
+            observe,
+        } => {
+            tmux_agent_workbench::close_target::close_group(
+                &paths,
+                &ServerIdentity::discover()?,
+                &session,
+                window.as_deref(),
+                linked,
+                &key,
+                observe,
             )?;
         }
         Command::Sidebar {
@@ -2390,6 +2636,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::DirectionPrompt { buffer, request } => {
             tmux_agent_workbench::status_menu::submit_direction_prompt(&paths, &buffer, &request)?;
+        }
+        Command::LaunchModelPrompt { buffer, request } => {
+            tmux_agent_workbench::status_menu::submit_launch_model_prompt(&buffer, &request)?;
         }
         Command::StatusMenu {
             kind,
@@ -2953,6 +3202,8 @@ fn parse_agent_kind(value: &str) -> Result<AgentKind, String> {
         "claude" => Ok(AgentKind::Claude),
         "trae" | "traex" => Ok(AgentKind::Trae),
         "opencode" => Ok(AgentKind::Opencode),
+        "antigravity" | "agy" => Ok(AgentKind::Antigravity),
+        "dsh" => Ok(AgentKind::Dsh),
         _ => Err(format!("unknown agent kind: {value}")),
     }
 }

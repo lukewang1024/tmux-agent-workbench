@@ -1,6 +1,6 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function confirmationBoard({ t, read, update, openAgent }) {
+export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction }) {
   const panel = make('div', 'confirmation-board');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
@@ -8,12 +8,14 @@ export function confirmationBoard({ t, read, update, openAgent }) {
   alert.setAttribute('role', 'status');
   const drafts = new Map();
   const expanded = new Set();
-  let current;
+  let current = initialItems;
+  const keepSettled = initialItems !== undefined;
   let next;
   let revision = 0;
   let busy = false;
   let reading = false;
   let pageCount = 1;
+  let focusId;
   panel.append(alert, list);
 
   function report(error) {
@@ -24,8 +26,11 @@ export function confirmationBoard({ t, read, update, openAgent }) {
   function itemRow(item) {
     const [requester] = item.participants;
     const response = item.resolution;
+    const skipped = item.skippedAt != null;
     const waiting = response?.awaitingDelivery?.length > 0;
     const entry = make('details', 'confirmation-item');
+    entry.dataset.confirmationId = item.id;
+    entry.dataset.state = skipped ? 'skipped' : response ? 'answered' : 'pending';
     entry.open = expanded.has(item.id);
     entry.addEventListener('toggle', () => {
       if (!entry.isConnected) return;
@@ -37,14 +42,22 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     labels.append(make('b', '', item.title), make('small', '', requester.title));
     summary.append(labels);
     if (waiting) summary.append(make('span', 'confirmation-awaiting', t('confirmationDeliveryPending')));
+    else if (keepSettled) summary.append(make('span', 'confirmation-status',
+      t(skipped ? 'confirmationSkipped' : response ? 'confirmationAnswered' : 'confirmationPending')));
     const body = make('div', 'confirmation-body');
     body.append(make('p', 'confirmation-message', item.message));
-    const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester));
+    const agent = button(t('confirmationOpenAgent'), 'plain', () => openAgent(requester, item));
     agent.prepend(glyph('next'));
-    body.append(agent);
+    const links = make('div', 'confirmation-links');
+    links.append(agent);
+    const task = taskAction?.(requester, item);
+    if (task) links.append(task);
+    body.append(links);
     if (response) {
       const answer = make('div', 'confirmation-answer');
-      answer.append(make('b', '', t('confirmationAnsweredFrom', { agent: response.from.title })),
+      const attribution = response.via === 'kanban' ? t('confirmationAnsweredFromKanban')
+        : t('confirmationAnsweredFrom', { agent: response.from.title });
+      answer.append(make('b', '', attribution),
         make('p', 'confirmation-message', response.message));
       body.append(answer);
       if (waiting && update) {
@@ -52,7 +65,7 @@ export function confirmationBoard({ t, read, update, openAgent }) {
         retry.disabled = busy;
         body.append(retry);
       }
-    } else if (update) {
+    } else if (!skipped && update) {
       const form = make('form', 'confirmation-form');
       const input = make('textarea', 'scrollable');
       input.rows = 3;
@@ -69,7 +82,14 @@ export function confirmationBoard({ t, read, update, openAgent }) {
         event.preventDefault();
         if (input.value.trim()) submit(item.id, { message: input.value.trim() });
       });
-      form.append(label, send);
+      const actions = make('div', 'confirmation-actions');
+      actions.append(send);
+      if (canSkip?.()) {
+        const skip = button(t('confirmationSkip'), 'plain confirmation-skip', () => submit(item.id, { skip: true }));
+        skip.disabled = busy;
+        actions.append(skip);
+      }
+      form.append(label, actions);
       body.append(form);
     }
     entry.append(summary, body);
@@ -89,6 +109,7 @@ export function confirmationBoard({ t, read, update, openAgent }) {
       view.push(more);
     }
     list.replaceChildren(...view);
+    reveal();
   }
 
   async function load(before) {
@@ -136,26 +157,55 @@ export function confirmationBoard({ t, read, update, openAgent }) {
     revision++;
     reading = false;
     report();
-    paint();
+    const row = list.children[current.findIndex((entry) => entry.id === id)];
+    const hadFocus = row?.contains(document.activeElement);
+    for (const control of list.querySelectorAll('button.secondary, button.primary, .confirmation-more, .confirmation-skip')) {
+      control.disabled = true;
+    }
+    let failed = false;
     try {
       const item = await update(id, fields);
       drafts.delete(id);
-      if (item.resolution?.awaitingDelivery?.length) {
+      if (keepSettled || item.resolution?.awaitingDelivery?.length) {
         expanded.add(id);
-        current = current.map((entry) => entry.id === id ? item : entry);
+        current = current.map((entry) => entry.id === id
+          ? { ...(entry.node !== undefined && { node: entry.node }), ...item } : entry);
       } else {
         expanded.delete(id);
         current = current.filter((entry) => entry.id !== id);
       }
     } catch (error) {
+      failed = true;
       report(error);
     } finally {
+      const active = document.activeElement;
+      const restoreFocus = keepSettled && hadFocus && (row.contains(active) || active === document.body)
+        && panel.closest('dialog[open]');
       busy = false;
       paint();
-      if (panel.isConnected) load();
+      if (restoreFocus) {
+        const updated = list.children[current.findIndex((entry) => entry.id === id)];
+        const control = failed && updated?.querySelector('textarea, button.secondary');
+        (control || updated?.querySelector('summary'))?.focus({ preventScroll: true });
+      }
+      if (read && panel.isConnected) load();
     }
   }
 
+  function reveal() {
+    if (!focusId || !panel.isConnected) return;
+    const entry = [...list.children].find((row) => row.dataset.confirmationId === focusId);
+    if (!entry) return;
+    expanded.add(focusId);
+    entry.open = true;
+    entry.querySelector('summary').focus();
+    focusId = null;
+  }
+
   paint();
-  return { panel, refresh: () => { if (panel.isConnected && !busy && !reading) load(); } };
+  return {
+    panel,
+    focus(id) { focusId = id; reveal(); },
+    refresh() { if (read && panel.isConnected && !busy && !reading) load(); },
+  };
 }

@@ -6,6 +6,16 @@ const deliveryPrefix = 'workbench-chat-v1/delivery/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
 const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix));
 
+// Older connectors advertised only machine-wide Codex controls. The explicit
+// conversation contract takes precedence, including an empty capability list.
+export function chatFeatures(agent, machine) {
+  if (!(agent?.chat ?? agent?.structured)) return {};
+  if (agent.chatFeatures) return agent.chatFeatures;
+  if (agent.conversation === 'terminal') return {};
+  return { model: true, permission: true, commands: true, skills: true, interrupt: true, sendWhileWorking: true,
+    images: Boolean(machine?.imagePrompts), speed: Boolean(machine?.chatSpeed), queue: Boolean(machine?.chatQueue) };
+}
+
 function normalizeText(text) {
   return text.replace(/\r\n?/g, '\n').trim();
 }
@@ -38,25 +48,59 @@ function matchingDelivery(entries, message) {
 export function normalizeHistoryMessage(message) {
   const { role, images } = message;
   if (role !== 'user') return message;
-  // Codex prefixes the caption with one numbered placeholder per pasted image.
   let { text } = message;
-  for (let index = 1; Number.isSafeInteger(images) && index <= images; index++) {
-    const label = '[Image #' + index + ']';
-    if (index === images && text === label) return { ...message, text: '' };
-    if (!text.startsWith(label + ' ')) return message;
-    text = text.slice(label.length + 1);
+  if (Array.isArray(message.imagePlaceholderIds)) {
+    for (const [index, id] of message.imagePlaceholderIds.entries()) {
+      const label = `[Image #${id}]`;
+      if (!text.startsWith(label)) return message;
+      text = text.slice(label.length);
+      if (index + 1 < message.imagePlaceholderIds.length) text = text.replace(/^ /, '');
+    }
+  } else {
+    // Older connectors report the native Codex-style prefix with spaces.
+    for (let index = 1; Number.isSafeInteger(images) && index <= images; index++) {
+      const label = '[Image #' + index + ']';
+      if (index === images && text === label) return { ...message, text: '' };
+      if (!text.startsWith(label + ' ')) return message;
+      text = text.slice(label.length + 1);
+    }
   }
   const reply = parseQuotedPrompt(text);
   if (reply && reply.quote.id < message.id && (reply.text.trim() || images)) return { ...message, ...reply };
   return text === message.text ? message : { ...message, text };
 }
 
+const noticeLabels = {
+  inbox: 'workbenchInboxNotice',
+  watch: 'workbenchWatch',
+  workspaceNotice: 'workbenchWorkspaceNotice',
+  terminalNotice: 'workbenchTerminalNotice',
+  handoff: 'workbenchHandoff',
+};
+const directionNoticeLabels = {
+  'assignment update': 'workbenchAssignmentUpdate',
+  'scope update': 'workbenchScopeUpdate',
+  review: 'workbenchReview',
+  note: 'workbenchDirectionNote',
+};
+
 export function workbenchMessage(message, direction, agents, t) {
   const metadata = message.workbench;
-  if (message.role !== 'workbench') return null;
-  if (metadata?.kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
+  const kind = metadata?.kind;
+  if (kind === 'bracketNotice' && message.role === 'user' && typeof metadata.title === 'string' && metadata.title
+      && Number.isSafeInteger(metadata.headerLength) && metadata.headerLength > 0 && metadata.headerLength < message.text?.length) {
+    return { kind: 'notice', title: metadata.title, headerLength: metadata.headerLength };
+  }
+  if (message.role !== 'workbench' || !kind) return null;
+  if (kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
-  if (!['report', 'status', 'assignment'].includes(metadata?.kind)) return null;
+  if (kind === 'confirmation') return metadata;
+  if (kind === 'watch' && !(typeof metadata.title === 'string' && metadata.title)) return null;
+  if (Object.hasOwn(noticeLabels, kind)) return {
+    kind: 'notice', labelKey: noticeLabels[kind], title: metadata.title,
+    ...(kind === 'inbox' && { author: 'Inbox', fromLabelKey: 'workbenchNoticeFrom' }),
+  };
+  if (!['report', 'assignment', 'directionNotice'].includes(kind)) return null;
 
   const title = (value) => typeof value === 'string' && !/^%\d+$/.test(value.trim()) ? value.trim() : '';
   function author(member, fallbackRole = AgentRole.Executor) {
@@ -70,15 +114,13 @@ export function workbenchMessage(message, direction, agents, t) {
     return agentRoleTitle(t, title(matches[0].title), role) || agentRoleLabel(t, role);
   }
 
-  if (metadata.kind === 'report') return { kind: 'report', author: author(metadata) };
-  if (metadata.kind === 'assignment') return { kind: 'assignment', author: author(metadata, AgentRole.Owner) };
-  const members = Array.isArray(metadata.members) ? metadata.members : [];
-  return { kind: 'status', members: members.filter((member) => typeof member?.state === 'string')
-    .map((member) => ({
-      author: author(member), state: member.state,
-      ...(member.state === 'blocked' && member.blockedReason === 'hook_review' && { blockedReason: member.blockedReason }),
-      ...(typeof member.pane === 'string' && { pane: member.pane }),
-    })) };
+  if (kind === 'report') return { kind, author: author(metadata) };
+  if (kind === 'assignment') return metadata.source === 'user'
+    ? { kind, source: 'user' }
+    : { kind, author: author(metadata, AgentRole.Owner) };
+  const labelKey = Object.hasOwn(directionNoticeLabels, metadata.type)
+    ? directionNoticeLabels[metadata.type] : directionNoticeLabels.note;
+  return { kind: 'notice', labelKey, author: author(metadata, AgentRole.Owner) };
 }
 
 export function isWorkbenchInbox(agent) {
@@ -87,8 +129,8 @@ export function isWorkbenchInbox(agent) {
 
 export function workbenchMessageSender(row, recipient, agents) {
   const message = row.workbench;
-  if (row.role !== 'workbench' || !recipient || !['assignment', 'report'].includes(message?.kind)) return null;
-  const fromInbox = message.kind === 'assignment' && message.source === 'inbox';
+  if (row.role !== 'workbench' || !recipient || !['assignment', 'report', 'directionNotice', 'inbox'].includes(message?.kind)) return null;
+  const fromInbox = (message.kind === 'assignment' && message.source === 'inbox') || message.kind === 'inbox';
   const toInbox = message.kind === 'report' && isWorkbenchInbox(recipient);
   const title = typeof message.title === 'string' ? message.title.trim() : '';
   const matches = agents.filter((agent) => {
@@ -214,7 +256,10 @@ export class ChatState {
       delete pending.effort;
       delete pending.label;
     }
-    if (permission) delete pending.permission;
+    if (permission) {
+      delete pending.permission;
+      delete pending.permissionLabelKey;
+    }
     this.#setPending(key, pending);
   }
 
@@ -303,13 +348,27 @@ export class ChatState {
     this.#persist(deliveryPrefix + entry.id, entry);
   }
 
-  failed(entry, message) {
+  failed(entry, message, code) {
     if (!this.deliveries(entry.key).includes(entry)) return false;
     entry.state = 'failed';
     entry.error = message;
+    entry.errorCode = code;
     this.#persist(deliveryPrefix + entry.id, entry);
     if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
     return true;
+  }
+
+  discardFailed(entry) {
+    if (entry.state !== 'failed') return null;
+    const queue = this.#deliveries.get(entry.key);
+    const index = queue?.entries.indexOf(entry) ?? -1;
+    if (index < 0) return null;
+    queue.entries.splice(index, 1);
+    if (!queue.entries.length) this.#deliveries.delete(entry.key);
+    this.#persist(deliveryPrefix + entry.id, null);
+    const draftCleared = this.#drafts.get(entry.key)?.retry === entry.id;
+    if (draftCleared) this.clearDraft(entry.key);
+    return { draftCleared };
   }
 
   reconcile(key, messages, onMatch) {
@@ -320,6 +379,15 @@ export class ChatState {
       if (message.role !== 'user' || queue.matched.has(message.id)) continue;
       const index = matchingDelivery(queue.entries, message);
       if (index < 0) continue;
+      if (message.imageFallback) {
+        if (queue.entries[index].state !== 'sent') continue;
+        // The sending browser may still have the attachment from an older
+        // connector. Keep that receipt so reload can restore the preview.
+        onMatch?.(message, queue.entries[index]);
+        queue.matched.add(message.id);
+        result.changed = true;
+        continue;
+      }
       const [entry] = queue.entries.splice(index, 1);
       onMatch?.(message, entry);
       this.#persist(deliveryPrefix + entry.id, null);

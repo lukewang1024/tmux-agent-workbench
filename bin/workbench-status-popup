@@ -28,11 +28,7 @@ if [ "$kind" = extract-url ]; then
   exec "$core" extract-urls --pane "$pane" --client "$client"
 fi
 if [ "$kind" = kanban ]; then
-  popup_width='96%'
-  columns=$(tmux display-message -p -c "$client" '#{client_width}')
-  if [ "${columns:-0}" -ge 157 ]; then popup_width=150; fi
-  exec tmux display-popup -EE -c "$client" -t "$pane" -w "$popup_width" -h '94%' -T Kanban \
-    -e WORKBENCH_POPUP=1 "$core" kanban-popup
+  exec "$core" kanban-popup --pane "$pane" --client "$client"
 fi
 if [ "$kind" = create ]; then
   exec "$core" status-menu menu --pane "$pane" --client "$client" --view create

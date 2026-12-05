@@ -1,0 +1,251 @@
+import { constants } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { hasThread, processEnvironment, sameProcess } from './history.mjs';
+import { Failure, workbenchState } from './state.mjs';
+
+const maxTranscript = 32 * 1024 * 1024;
+const maxMetadata = 64 * 1024;
+const separator = /^\s*─{8,}\s*$/u;
+const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+const reasoning = /^(?:low|medium|high|xhigh|max)$/;
+const json = (text) => { try { return JSON.parse(text); } catch { return null; } };
+
+function composerFrame({ text, cursor, x }, prefix) {
+  if (!Number.isInteger(cursor) || !Number.isInteger(x)) return null;
+  const rows = text.split('\n').map(stripStyle);
+  const top = rows.findLastIndex((row, index) => index < cursor && separator.test(row));
+  const bottom = rows.findIndex((row, index) => index > cursor && separator.test(row));
+  if (top < 0 || bottom < 0 || bottom - top > 10 || !prefix.test(rows[top + 1])) return null;
+  return { rows, top, bottom, first: rows[top + 1], input: rows.slice(top + 1, bottom), cursor, x };
+}
+
+function antigravityFrame(screen) {
+  const view = composerFrame(screen, /^>(?: |$)/);
+  if (!view) return null;
+  const footer = view.rows[view.bottom + 1];
+  if (!/^\? for shortcuts(?:\s|$)/.test(footer || '')) return null;
+  return { ...view, footer };
+}
+
+function antigravityComposer(screen) {
+  const view = antigravityFrame(screen);
+  if (!view || view.rows.some((row) => /Eligibility check failed:|Account ineligible:|Do you trust the contents of this project\?|You are currently not signed in\./i.test(row))) return null;
+  return view.cursor === view.top + 1 && view.x === 2 && view.input.length === 1
+    && !view.first.slice(1).trim() ? 'empty' : 'draft';
+}
+
+function antigravityScreenStatus(screen) {
+  const match = /^\? for shortcuts\s{2,}(\S.*?)\s+·\s+(low|medium|high|xhigh|max)\s*$/u
+    .exec(antigravityFrame(screen)?.footer || '');
+  return match ? { model: match[1], effort: match[2] } : {};
+}
+
+// The optional Antigravity statusline payload carries the exact live model and
+// cycle mode. A statusline consumer must obtain it from the active process.
+export function readAntigravityStatus(payload) {
+  const id = payload?.conversation_id;
+  const model = payload?.model?.id;
+  const label = payload?.model?.display_name;
+  const effort = payload?.model?.effort;
+  const mode = payload?.cycle_mode;
+  return {
+    ...(hasThread(id) && { id }),
+    ...(typeof model === 'string' && model.length && model.length <= 128 && !/\p{Cc}/u.test(model) && { model }),
+    ...(typeof label === 'string' && label.length && label.length <= 128 && !/\p{Cc}/u.test(label) && { label }),
+    ...(typeof effort === 'string' && reasoning.test(effort) && { effort }),
+    ...(['default', 'accept-edits', 'auto', 'plan'].includes(mode) && { permission: mode }),
+  };
+}
+
+const terminal = {
+  mode: 'terminal', cursorProbe: 'End',
+  session: Object.freeze({ discover: discoverAntigravitySession,
+    page: (source, before) => readAntigravityHistory(source, { before }) }),
+  send: (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
+  settings: (node, entry, args) => node.readTerminalSettings(entry, args),
+};
+
+export const antigravitySession = Object.freeze({
+  ...terminal, history: 'antigravity', read: antigravityComposer, readStatus: antigravityScreenStatus,
+  controls: Object.freeze({
+    read: antigravityScreenStatus,
+    async observe(node, entry) {
+      const live = await readAntigravitySidecar({
+        kind: entry.kind, process: node.agentProcesses.get(entry), target: { pane_id: entry.pane?.pane },
+      }, node.env);
+      return live?.status;
+    },
+  }),
+  features: Object.freeze({ model: true, permission: true }), operations: Object.freeze({}),
+});
+
+function within(root, filename) {
+  const path = relative(root, filename);
+  return Boolean(path && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path));
+}
+
+async function canonicalFile(root, filename) {
+  const actual = await realpath(filename).catch(() => null);
+  return actual === filename && within(root, filename) ? actual : null;
+}
+
+async function readBounded(filename, limit = maxTranscript, prefix = false) {
+  // Canonical paths are checked during discovery. Refuse a replaced final symlink.
+  const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile()) throw new Failure(404, 'Agent history is unavailable.');
+    const { size } = info;
+    if (!prefix && size > limit) throw new Failure(413, 'Agent history exceeds the supported size.');
+    const buffer = Buffer.alloc(Math.min(size, limit));
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    return buffer.toString('utf8', 0, bytesRead);
+  } finally {
+    await file.close();
+  }
+}
+
+function completeLines(text) {
+  return text.slice(0, Math.max(0, text.lastIndexOf('\n'))).split('\n');
+}
+
+function validProcess(identity) {
+  return Number.isSafeInteger(identity?.pid) && identity.pid > 0
+    && Number.isSafeInteger(identity.started_at_ticks) && identity.started_at_ticks > 0;
+}
+
+function activeAgent(agent) {
+  return !agent.exited && !agent.stale && !agent.relay_focus && validProcess(agent.process);
+}
+
+const antigravityApprovalModes = Object.freeze({
+  default: { id: 'default', mode: 'default', labelKey: 'permission_manual' },
+  'accept-edits': { id: 'accept-edits', mode: 'acceptEdits', labelKey: 'permission_acceptEdits' },
+  auto: { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort' },
+  plan: { id: 'plan', mode: 'plan', labelKey: 'permission_plan' },
+});
+
+async function readSidecar(agent, env) {
+  const { process: identity, target } = agent;
+  const pane = target?.pane_id;
+  if (agent.kind !== 'antigravity' || !activeAgent(agent) || !/^%\d+$/.test(pane || '')) return null;
+  try {
+    const state = validHome(env.XDG_STATE_HOME) ? join(env.XDG_STATE_HOME, 'tmux-agent-workbench') : workbenchState;
+    const root = await realpath(state);
+    const directory = join(root, 'agy-live');
+    const filename = await canonicalFile(root, join(directory, identity.pid + '.json'));
+    if (!filename) return null;
+    const payload = json(await readBounded(filename, maxMetadata));
+    if (payload?.product !== 'antigravity' || payload.pid !== identity.pid || payload.pane !== pane
+        || payload.started_at_ticks !== identity.started_at_ticks || !await sameProcess(identity)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export async function readAntigravitySidecar(agent, env = process.env) {
+  const payload = await readSidecar(agent, env);
+  if (!payload) return null;
+  const { id, permission: mode, ...model } = readAntigravityStatus(payload);
+  const permission = antigravityApprovalModes[mode ?? (payload.cycle_mode == null ? 'default' : '')];
+  const transcriptPath = validHome(payload.transcript_path);
+  const busy = payload.tool_confirmation_pending === true
+    || ['working', 'tool_use', 'reviewing', 'authenticating', 'initializing'].includes(payload.agent_state);
+  return { id, transcriptPath, status: {
+    ...model, ...(permission && { permission }), ...(busy && { inputReady: false }),
+    modelWritable: false, permissionWritable: false,
+  } };
+}
+
+// A native statusline supplies the current ID across resume
+// and clear. Startup arguments and workspace caches can point to an older turn.
+async function discoverAntigravitySession(agent, env = process.env) {
+  const identity = agent.process;
+  if (agent.kind !== 'antigravity' || !activeAgent(agent)) return null;
+  const payload = await readSidecar(agent, env);
+  const id = payload ? payload.conversation_id : agent.hook_session_id;
+  const path = payload ? validHome(payload.transcript_path) : agent.hook_transcript_path;
+  if (!hasThread(id)) return null;
+  try {
+    if (!payload && !await sameProcess(identity)) return null;
+    const get = await processEnvironment(identity.pid, env);
+    const home = validHome(get('HOME')) || homedir();
+    const filename = await antigravityTranscript(home, id, path, Boolean(payload));
+    return filename && await sameProcess(identity) ? { id, filename, format: 'antigravity' } : null;
+  } catch {
+    // The native process or its transcript can disappear during observation.
+    return null;
+  }
+}
+
+function validHome(value) {
+  return typeof value === 'string' && isAbsolute(value) ? value : null;
+}
+
+async function antigravityTranscript(home, id, path, live) {
+  const reported = path && await realpath(path).catch(() => null);
+  if (path && !reported) return null;
+  const locations = reported && live ? ['antigravity-cli', 'antigravity'] : ['antigravity-cli'];
+  for (const location of locations) {
+    const root = await realpath(join(home, '.gemini', location)).catch(() => null);
+    if (!root) continue;
+    const filename = join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    if (reported && reported !== filename) continue;
+    const match = await canonicalFile(root, filename);
+    if (match) return match;
+  }
+  return null;
+}
+
+function decodeAntigravity(text) {
+  const byStep = new Map();
+  for (const line of completeLines(text)) {
+    const record = json(line);
+    if (!Number.isSafeInteger(record?.step_index) || record.step_index < 0 || record.step_index >= Number.MAX_SAFE_INTEGER) continue;
+    byStep.set(record.step_index, record);
+  }
+  return [...byStep.entries()].sort(([left], [right]) => left - right).flatMap(([step, record]) => {
+    if (record.status !== 'DONE' || typeof record.content !== 'string') return [];
+    if (record.type === 'USER_INPUT' && record.source === 'USER_EXPLICIT') {
+      const request = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u.exec(record.content)?.[1];
+      return visible(step + 1, 'user', request ?? record.content, record.created_at) || [];
+    }
+    if (record.type === 'PLANNER_RESPONSE' && record.source === 'MODEL') {
+      return visible(step + 1, 'assistant', record.content, record.created_at) || [];
+    }
+    return [];
+  });
+}
+
+function visible(id, role, value, time) {
+  const text = value.trim().slice(0, 32_000);
+  if (!text) return null;
+  return { id, role, text, time };
+}
+
+async function readHistory({ id, filename, format }) {
+  if (!hasThread(id) || typeof filename !== 'string' || !isAbsolute(filename)
+      || await realpath(filename).catch(() => null) !== filename) {
+    throw new Failure(404, 'Agent history is unavailable.');
+  }
+  if (format === 'antigravity') {
+    const suffix = sep + join('brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    if (!filename.endsWith(suffix)) throw new Failure(409, 'Agent history does not match the running thread.');
+    return { messages: decodeAntigravity(await readBounded(filename)) };
+  }
+  throw new Failure(409, 'Agent history does not match the running thread.');
+}
+
+export async function readAntigravityHistory(source, { before, limit = 35 } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100
+      || before != null && (!Number.isSafeInteger(before) || before < 1)) {
+    throw new Failure(400, 'Invalid Agent history page.');
+  }
+  const { messages: all } = await readHistory(source);
+  const eligible = before == null ? all : all.filter(({ id }) => id < before);
+  const messages = eligible.slice(-limit);
+  return { messages, before: eligible.length > limit ? messages[0].id : null };
+}

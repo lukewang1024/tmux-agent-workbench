@@ -15,20 +15,22 @@ import { loadLocale, renderDocument } from './i18n.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
 import { githubMarkdownURL } from './public/link-policy.js';
-import { placePin } from './public/pin-order.js';
+import { placePin, sessionPinKey } from './public/pin-order.js';
 import { workspacePathPattern } from './public/workspace-route.js';
 import { readReaderSource } from './reader-source.mjs';
-import { Failure, hash, nodeName, parseOrigin } from './state.mjs';
+import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
+import { Failure, hash, parseOrigin } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
+import { taskConfirmationAction } from './tmux.mjs';
 import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
-  'kanban-board.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
-  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
+  'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
+  'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
+  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -50,6 +52,9 @@ const assets = new Map([
   ['/providers/claude.svg', ['public/providers/claude.svg', 'image/svg+xml']],
   ['/providers/opencode.svg', ['public/providers/opencode.svg', 'image/svg+xml']],
   ['/providers/trae.png', ['public/providers/trae.png', 'image/png']],
+  ['/providers/pi.svg', ['public/providers/pi.svg', 'image/svg+xml']],
+  ['/providers/antigravity.svg', ['public/providers/antigravity.svg', 'image/svg+xml']],
+  ['/providers/dsh.svg', ['public/providers/dsh.svg', 'image/svg+xml']],
   ['/vendor/passkeys.js', ['node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js', 'text/javascript; charset=utf-8']],
   ['/vendor/xterm.js', ['node_modules/@xterm/xterm/lib/xterm.js', 'text/javascript; charset=utf-8']],
   ['/vendor/xterm.css', ['node_modules/@xterm/xterm/css/xterm.css', 'text/css; charset=utf-8']],
@@ -81,6 +86,17 @@ function legacyPinKey(pin) {
   return pin.thread ? 'thread/' + pin.thread : 'pane/' + pin.pane.key;
 }
 
+function orderPins(pins, savedOrder) {
+  const order = Array.isArray(savedOrder) ? savedOrder : [];
+  const rank = new Map(order.map((key, index) => [key, index]));
+  return pins.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
+}
+
+function orderedSessionPins(catalog, savedOrder) {
+  const keys = new Map((catalog.sessions || []).map((session) => [session.id, sessionPinKey(session)]));
+  return orderPins((catalog.sidebar?.pinnedSessions || []).map((id) => ({ id, pinOrderKey: keys.get(id) })), savedOrder);
+}
+
 function orderedAgentPins(pins, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
@@ -94,10 +110,7 @@ function orderedAgentPins(pins, savedOrder, shared = false) {
     const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
     other.push({ ...pin, pinOrderKey: key });
   }
-  const order = Array.isArray(savedOrder) ? savedOrder : [];
-  const rank = new Map(order.map((key, index) => [key, index]));
-  other.sort((a, b) => (rank.get(a.pinOrderKey) ?? order.length) - (rank.get(b.pinOrderKey) ?? order.length));
-  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...other];
+  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...orderPins(other, savedOrder)];
 }
 
 function security(res) {
@@ -116,6 +129,11 @@ function security(res) {
 function json(res, result, status = 200) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(result));
+}
+
+function taskNodes(task) {
+  const assignments = [task.owner, task.executor].filter(Boolean);
+  return new Set(assignments.length ? assignments.map(({ node }) => node ?? 'local') : ['local']);
 }
 
 async function body(req, limit = 64 * 1024) {
@@ -161,6 +179,7 @@ async function cachedAssets(locale, palettes) {
   const worker = loaded.get('/sw.js');
   worker.data = Buffer.from(worker.data.toString()
     .replace('WORKBENCH_BROWSER_MODULES', () => JSON.stringify(browserModules.map((name) => '/' + name)))
+    .replace('WORKBENCH_PROVIDER_ASSETS', () => JSON.stringify([...loaded.keys()].filter((path) => path.startsWith('/providers/'))))
     .replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)));
   const manifest = loaded.get('/manifest.webmanifest');
   // Keep the installed shell on the platform theme until the document supplies its palette.
@@ -196,7 +215,8 @@ function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
   return requestOrigin.length === 1 && requestOrigin[0] === origin.protocol + '//' + authority;
 }
 
-export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme, pushRequest, loopbackAuth = true, trustedProxy = false }) {
+export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme,
+  pushRequest, loopbackAuth = true, trustedProxy = false, sharedTasks = false }) {
   const url = parseOrigin(origin);
   const isLoopbackOrigin = loopbackHosts.includes(url.hostname);
   if (trustedProxy && (isLoopbackOrigin || url.protocol !== 'https:')) {
@@ -268,6 +288,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
+  const tasks = sharedTasks ? new SharedTasks(local, node, () => remote.keys()) : null;
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -303,6 +324,114 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return peer;
   }
 
+  function authenticateNode(req) {
+    const { 'x-workbench-node': ids, authorization, 'x-workbench-protocol': versions } = req.headersDistinct;
+    const id = ids?.length === 1 && ids[0];
+    const token = authorization?.length === 1 && authorization[0].match(/^Bearer (.+)$/)?.[1];
+    const record = store.isPaired(id) && store.enrolled(id);
+    if (!record || !sameSecret(record.digest, token) || versions?.length !== 1 || versions[0] !== nodeProtocol) {
+      throw new Failure(401, 'Node authentication failed.');
+    }
+    return record;
+  }
+
+  function kanbanFilter(session, requested) {
+    if (!tasks) {
+      grantNode(session, 'local');
+      return undefined;
+    }
+    if (requested === null && access(session).role === 'owner') return undefined;
+    const id = grantNode(session, requested ?? 'local');
+    if (id !== 'local' && !store.isPaired(id)) throw new Failure(403, 'This passkey does not allow that operation.');
+    return id;
+  }
+
+  async function readKanban(req, session, query, filter) {
+    const entry = auditEvents.get(req);
+    if (entry) entry.node = filter ?? 'local';
+    const result = await local.request('kanban', { ...query, ...(filter && { node: filter }) });
+    kanbanFilter(session, filter ?? null);
+    const grant = access(session);
+    if (!tasks || grant.role === 'owner') return result;
+    return { ...result, tasks: result.tasks.filter((card) =>
+      [...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) };
+  }
+
+  function canReadTaskNode(grant, id) {
+    return canRead(grant, id) && (id === 'local' || store.isPaired(id));
+  }
+
+  async function readSharedTask(session, id) {
+    const card = await local.request('kanban', { id });
+    const grant = access(session);
+    if (grant.role !== 'owner' && ![...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) {
+      throw new Failure(403, 'This passkey does not allow that operation.');
+    }
+    return card;
+  }
+
+  function remoteTaskNodes(session, card) {
+    const grant = access(session);
+    return [...taskNodes(card)].filter((id) => id !== 'local' && canReadTaskNode(grant, id));
+  }
+
+  async function linkedConfirmations(req, session, nodes, task) {
+    return Promise.allSettled(nodes.map(async (id) => {
+      const result = await requestNode(req, session, id, 'kanban-call', { mode: 'confirmations', task });
+      const items = result?.items;
+      if (!Array.isArray(items)) throw new Failure(502, 'Could not read or update confirmations.');
+      return items.filter((item) => item?.taskId === task && hasThread(item.id))
+        .map((item) => ({ ...item, node: id }));
+    }));
+  }
+
+  async function taskDetail(req, session, id) {
+    if (!tasks) return requestNode(req, session, 'local', 'kanban', { id });
+    const { confirmations, confirmationSkip, ...card } = await readSharedTask(session, id);
+    const replies = await linkedConfirmations(req, session, remoteTaskNodes(session, card), Number(id));
+    const items = replies.flatMap((reply) => reply.status === 'fulfilled' ? reply.value : []);
+    const localAccess = canRead(access(session), 'local');
+    if (items.length) {
+      const linked = [...(localAccess ? confirmations ?? [] : []), ...items]
+        .sort((left, right) => Number(right.createdAt ?? 0) - Number(left.createdAt ?? 0));
+      return { ...card, confirmations: linked, confirmationSkip: true };
+    }
+    return localAccess ? { ...card, confirmations, confirmationSkip } : card;
+  }
+
+  async function answerTaskConfirmation(req, session, input) {
+    const updateLocal = () => requestNode(req, session, 'local', 'update-task-confirmation', input, true);
+    if (!tasks) return updateLocal();
+    if (access(session).role === 'viewer') throw new Failure(403, 'This passkey does not allow that operation.');
+    const action = taskConfirmationAction(input);
+    const { task, id: confirmation } = input;
+    const matchesId = ({ id }) => id?.toLowerCase() === confirmation.toLowerCase();
+    const card = await readSharedTask(session, task);
+    const localAccess = canRead(access(session), 'local');
+    const remoteNodes = remoteTaskNodes(session, card);
+    if (localAccess && (!remoteNodes.length || card.confirmations?.some(matchesId))) {
+      return updateLocal();
+    }
+    const replies = await linkedConfirmations(req, session, remoteNodes, Number(task));
+    const matches = replies.flatMap((reply) => reply.status === 'fulfilled' ? reply.value : []).filter(matchesId);
+    access(session);
+    if (matches.length > 1) throw new Failure(409, 'This confirmation is linked on multiple assigned nodes.');
+    if (matches.length === 1) {
+      const id = matches[0].node;
+      const current = await readSharedTask(session, task);
+      if (!remoteTaskNodes(session, current).includes(id)) throw new Failure(404, 'This confirmation is unavailable.');
+      const updated = await requestNode(req, session, id, 'kanban-call', {
+        mode: 'answer-confirmation', task: Number(task), id: confirmation,
+        ...(action === 'resolve' && { message: input.message.trim() }),
+        ...(action === 'skip' && { skip: true }),
+      }, true);
+      return { ...updated, node: id };
+    }
+    const unavailable = replies.find((reply) => reply.status === 'rejected');
+    if (unavailable) throw unavailable.reason;
+    throw new Failure(404, 'This confirmation is unavailable.');
+  }
+
   async function catalogPins(machine, catalog, savedOrder) {
     const pins = catalog.pinnedAgents || [];
     if (typeof catalog.sharedPinOrder !== 'boolean') return orderedAgentPins(pins, savedOrder);
@@ -317,7 +446,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function workspace(hidden, grant) {
-    const pinOrders = store.pinnedAgentOrders();
+    const agentPinOrders = store.pinnedOrders('agent');
+    const sessionPinOrders = store.pinnedOrders('session');
     const inventory = new Map(store.listNodes().map((record) => [record.id, { id: record.id, name: record.id, state: remote.has(record.id) ? 'online' : record.connected ? 'offline' : 'pending' }]));
     for (const id of store.pendingNodes()) {
       if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending' });
@@ -334,9 +464,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
         const machine = node(info.id);
         const catalog = await machine.request('catalog', { hidden });
         const display = withAssistantTitles(catalog, locale.messages.personalAssistant);
-        if (display.pinnedAgents) return { ...info, ...display,
-          pinnedAgents: await catalogPins(machine, display, pinOrders[info.id]) };
-        return { ...info, ...display };
+        return { ...info, ...display,
+          ...(display.pinnedAgents && { pinnedAgents: await catalogPins(machine, display, agentPinOrders[info.id]) }),
+          ...(display.sidebar && { sidebar: { ...display.sidebar,
+            pinnedSessions: orderedSessionPins(display, sessionPinOrders[info.id]).map(({ id }) => id) } }),
+        };
       } catch {
         return { ...info, snapshotAvailable: false };
       }
@@ -407,6 +539,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
       limitAuth(client);
       return json(res, store.enroll((await body(req)).invite), 201);
     }
+    if (path === '/node/tasks') {
+      if (!tasks || method !== 'POST') throw new Failure(404, 'Page not found.');
+      if (req.headersDistinct.origin) throw new Failure(403, 'Shared task requests require the connector.');
+      limits.consume('node.tasks.client', client, 120);
+      const record = authenticateNode(req);
+      limits.consume('node.tasks.node', record.id, 120);
+      limits.consume('node.tasks.total', '*', 600);
+      const input = await body(req, taskRequestLimit);
+      if (authenticateNode(req).digest !== record.digest) throw new Failure(401, 'Node authentication failed.');
+      entry.actor = 'connector';
+      entry.node = record.id;
+      return json(res, { result: await tasks.run(input, record.id) });
+    }
     const passkeyOnly = path === '/api/logout' || path === '/api/passkeys'
       || path.startsWith('/api/passkeys/') || path.startsWith('/api/auth/');
     const loopback = !passkeyOnly && acceptsLoopback(req, url, directHosts);
@@ -466,9 +611,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/file-preview' && method === 'POST') {
       const input = await body(req);
-      return json(res, await requestNode(req, session, input.node, 'file-preview', {
+      const allowOutsideWorkspace = access(session).role === 'owner';
+      const preview = await requestNode(req, session, input.node, 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
-      }));
+        ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
+      });
+      if (allowOutsideWorkspace) requireOwner(session);
+      return json(res, preview);
     }
     if (path === '/api/push' || path === '/api/logout') {
       const grant = access(session);
@@ -524,45 +673,80 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }
       return json(res, {});
     }
+    if (path === '/api/agent-launch-options' && method === 'GET') {
+      const target = request.searchParams.get('target');
+      return json(res, await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
+        { target: target === 'agent' ? 'agent' : 'managed' }));
+    }
     if (path === '/api/workspace' && method === 'GET') {
       const result = await workspace(request.searchParams.getAll('hide').slice(0, 4), access(session));
       access(session);
       return json(res, result);
     }
-    if (path === '/api/pinned-agent-order' && method === 'POST') {
+    const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];
+    if (pinScope && method === 'POST') {
+      const scopeName = pinScope === 'session' ? 'Session' : 'Agent';
       const { node: id, source, target, before } = await body(req);
       if (typeof id !== 'string' || typeof source !== 'string' || typeof target !== 'string'
-          || source === target || typeof before !== 'boolean') throw new Failure(400, 'Invalid pinned Agent order.');
+          || source === target || typeof before !== 'boolean') throw new Failure(400, `Invalid pinned ${scopeName} order.`);
       if (entry) entry.node = id;
       const machine = node(grantNode(session, id, true));
       const catalog = await machine.request('catalog', { hidden: [], fresh: true });
       grantNode(session, id, true);
-      const current = await catalogPins(machine, catalog, store.pinnedAgentOrders()[id]);
+      const savedOrder = store.pinnedOrders(pinScope)[id];
+      const current = pinScope === 'session' ? orderedSessionPins(catalog, savedOrder) : await catalogPins(machine, catalog, savedOrder);
       const ordered = placePin(current, { source, target, before });
-      if (ordered === current) throw new Failure(409, 'Pinned Agents changed. Refresh and try again.');
-      if (typeof catalog.sharedPinOrder === 'boolean') {
+      if (ordered === current) throw new Failure(409, `Pinned ${scopeName}s changed. Refresh and try again.`);
+      if (pinScope === 'agent' && typeof catalog.sharedPinOrder === 'boolean') {
         const active = current.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []);
         await machine.request('move-pinned-agent', { active, source, target, before });
       } else {
-        store.writePinnedAgentOrder(id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
+        store.writePinnedOrder(pinScope, id, ordered.flatMap(({ pinOrderKey }) => pinOrderKey ? [pinOrderKey] : []));
       }
       return json(res, {});
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
       return json(res, await requestNode(req, session, 'local', 'usage', { refresh: method === 'POST' }, method === 'POST'));
     }
+    if (path === '/api/tasks' && method === 'GET') {
+      return json(res, await requestNode(req, session, 'local', 'tasks', {}));
+    }
+    if (path === '/api/tasks' && method === 'POST') {
+      const { title, description, requestId } = await body(req);
+      return json(res, await requestNode(req, session, 'local', 'task-create', { title, description, requestId }, true), 201);
+    }
+    if (path === '/api/tasks/sort' && method === 'POST') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, 'local', 'task-sort', { sort: input.sort }, true));
+    }
+    if (path === '/api/tasks/pin-order' && method === 'POST') {
+      const { source, target, before } = await body(req);
+      return json(res, await requestNode(req, session, 'local', 'task-pin-move', { source, target, before }, true));
+    }
+    const task = path.match(/^\/api\/tasks\/([0-9]+)$/);
+    if (task && method === 'DELETE') {
+      return json(res, await requestNode(req, session, 'local', 'task-delete', { id: task[1] }, true));
+    }
+    const taskPin = path.match(/^\/api\/tasks\/([0-9]+)\/pin$/);
+    if (taskPin && method === 'POST') {
+      const input = await body(req);
+      return json(res, await requestNode(req, session, 'local', 'task-pin',
+        { id: taskPin[1], pinned: input.pinned }, true));
+    }
     if (path === '/api/kanban' && method === 'GET') {
-      return json(res, await requestNode(req, session, 'local', 'kanban', {
+      const filter = kanbanFilter(session, request.searchParams.get('node'));
+      return json(res, await readKanban(req, session, {
         state: request.searchParams.get('state'), before: request.searchParams.get('before'),
-      }));
+      }, filter));
     }
     if (path === '/api/kanban/index' && method === 'GET') {
-      const tasks = [];
+      const filter = kanbanFilter(session, request.searchParams.get('node'));
+      const cards = [];
       let before;
       for (;;) {
-        const page = await requestNode(req, session, 'local', 'kanban', { before });
-        for (const { id, title, state } of page.tasks) tasks.push({ id, title, state });
-        if (page.next == null) return json(res, { tasks });
+        const page = await readKanban(req, session, { before }, filter);
+        for (const { id, title, state } of page.tasks) cards.push({ id, title, state });
+        if (page.next == null) return json(res, { tasks: cards });
         if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) {
           throw new Failure(502, 'Could not read the task board.');
         }
@@ -571,7 +755,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {
-      return json(res, await requestNode(req, session, 'local', 'kanban', { id: kanbanTask[1] }));
+      return json(res, await taskDetail(req, session, kanbanTask[1]));
+    }
+    const taskConfirmation = path.match(/^\/api\/kanban\/([0-9]+)\/confirmations$/);
+    if (taskConfirmation && method === 'POST') {
+      const input = await body(req);
+      if (Object.keys(input).some((key) => !['id', 'message', 'retry', 'skip'].includes(key))) {
+        throw new Failure(400, 'Invalid confirmation request.');
+      }
+      return json(res, await answerTaskConfirmation(req, session, { task: taskConfirmation[1], ...input }));
     }
     if (path === '/api/history' && method === 'GET') {
       const id = request.searchParams.get('node') || 'local';
@@ -594,7 +786,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (queue.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
       const items = workbenchHistoryMessages(queue.items.map((item) => ({
         ...item, role: 'user', text: stripGoalContext(item.text),
-      })));
+      }))).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { thread, items });
     }
     if (path === '/api/confirmations' && method === 'GET') {
@@ -620,7 +812,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const kind = request.searchParams.get('kind');
       const operation = path === '/api/chat-settings' ? 'chat-settings' : 'chat-capabilities';
       if (operation === 'chat-capabilities' && !['skills', 'permissions'].includes(kind)) {
-        throw new Failure(400, 'Invalid Codex capability request.');
+        throw new Failure(400, 'Invalid chat capability request.');
       }
       const summary = request.searchParams.get('summary') === '1';
       return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', operation, { agent, thread, pane, kind, summary }));
@@ -651,6 +843,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/panes' && method === 'POST') {
       const input = await body(req);
       return json(res, await requestNode(req, session, input.node, 'create', { split: input.split, session: input.session, anchor: input.anchor }, true), 201);
+    }
+    if (path === '/api/sessions' && method === 'POST') {
+      const { node: id, name } = await body(req);
+      return json(res, await requestNode(req, session, id, 'create-session', { name }, true), 201);
     }
     const operation = {
       '/api/pins': 'pin',
@@ -809,14 +1005,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     try {
       log.client = clientAddress(req, url, trustedProxy);
       limits.consume('upgrade.client', log.client, 90);
-      if (relay && !req.headers.origin) {
-        const id = nodeName(req.headers['x-workbench-node']);
+      if (relay && !req.headersDistinct.origin) {
+        const record = authenticateNode(req);
+        const id = record.id;
         log.node = id;
-        const record = store.enrolled(id);
-        const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
-        if (!record || !sameSecret(record.digest, token) || req.headers['x-workbench-protocol'] !== nodeProtocol) {
-          throw new Failure(401, 'Node authentication failed.');
-        }
         log.actor = 'connector';
         peers.handleUpgrade(req, socket, head, (ws) => {
           const current = () => store.enrolled(id)?.digest === record.digest;
@@ -829,6 +1021,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
           remote.set(id, peer);
           peer.heartbeat = true;
           ws.on('pong', () => { peer.heartbeat = true; });
+          tasks?.schedule();
           audit.record({ ...log, status: 101 });
         });
         return;
@@ -867,6 +1060,22 @@ export async function startServer({ local, localName, store, listen, origin, cer
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
+  let bridge;
+  if (tasks) {
+    try {
+      bridge = await startTaskBridge(local, 'gateway', (input) => tasks.run(input));
+      tasks.start();
+    } catch (error) {
+      tasks.stop();
+      clearInterval(tick);
+      for (const peer of remote.values()) peer.socket.terminate();
+      peers.close();
+      browser.close();
+      local.close();
+      await new Promise((resolve) => server.close(resolve));
+      throw error;
+    }
+  }
   push.start(completionCatalogs, () => {
     const recipients = new Map();
     if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
@@ -882,6 +1091,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
   return {
     address: server.address(),
     async close() {
+      tasks?.stop();
+      if (bridge) await bridge.close();
       push.close();
       clearInterval(tick);
       for (const client of browserSockets) client.socket.terminate();

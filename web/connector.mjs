@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import { promptBodyLimit } from './prompt-images.mjs';
+import { requirePeerTaskCall, startTaskBridge, taskBridgeRequest } from './shared-tasks.mjs';
 import { Failure, parseOrigin } from './state.mjs';
 
 export const nodeProtocol = '1';
@@ -92,8 +93,34 @@ export class RemoteNode {
   }
 }
 
-export async function runConnector(config, local, signal) {
+async function sendTaskRequest(gateway, config, input, signal) {
+  const response = await fetch(gateway.origin + '/node/tasks', {
+    method: 'POST',
+    headers: { ...headers(config.id, config.credential), 'content-type': 'application/json' },
+    body: JSON.stringify(taskBridgeRequest(input)),
+    redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
+  });
+  const reply = await response.json();
+  if (!response.ok) {
+    throw new Failure(response.status, typeof reply.error === 'string' ? reply.error : 'The task gateway rejected the request.');
+  }
+  if (!Object.hasOwn(reply, 'result')) throw new Failure(502, 'Invalid task gateway response.');
+  return reply.result;
+}
+
+export async function runConnector(config, local, signal, { sharedTasks = false } = {}) {
   const gateway = parseOrigin(config.gateway);
+  if (signal.aborted) return;
+  const bridge = sharedTasks && await startTaskBridge(local, 'connector', (input) => sendTaskRequest(gateway, config, input, signal));
+  try {
+    await maintainConnection(gateway, config, local, signal, sharedTasks);
+  } finally {
+    if (bridge) await bridge.close();
+  }
+}
+
+async function maintainConnection(gateway, config, local, signal, sharedTasks) {
   const protocol = gateway.protocol === 'https:' ? 'wss:' : 'ws:';
   const destination = protocol + '//' + gateway.host + '/node/control';
   let backoff = 500;
@@ -134,7 +161,14 @@ export async function runConnector(config, local, signal) {
         }
         inFlight++;
         try {
-          const result = await local.request(packet.method, packet.args);
+          let result;
+          if (packet.method === 'kanban-call') {
+            if (!sharedTasks) throw new Failure(400, 'Shared tasks are disabled on this node.');
+            requirePeerTaskCall(packet.args, config.id);
+            result = await local.kanbanCall(packet.args);
+          } else {
+            result = await local.request(packet.method, packet.args);
+          }
           send(socket, { id: packet.id, result });
         } catch (error) {
           try {

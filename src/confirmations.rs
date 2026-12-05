@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
+use crate::{direction, kanban, paths::Paths, server::ServerIdentity, state_file};
 
 const PAGE_SIZE: usize = 24;
 const MESSAGE_BYTES: usize = 6000;
@@ -22,20 +22,61 @@ pub(crate) struct Participant {
 #[serde(rename_all = "camelCase")]
 pub struct Confirmation {
     id: Uuid,
-    title: String,
-    message: String,
+    pub(crate) title: String,
+    pub(crate) message: String,
     created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) shared_task: bool,
     participants: Vec<Participant>,
-    resolution: Option<Resolution>,
+    pub(crate) resolution: Option<Resolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) skipped_at: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Resolution {
-    message: String,
+pub(crate) struct Resolution {
+    pub(crate) message: String,
     from: Participant,
     at: u64,
-    awaiting_delivery: Vec<Participant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<AnswerSurface>,
+    pub(crate) awaiting_delivery: Vec<Participant>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum AnswerSurface {
+    Kanban,
+}
+
+enum AnswerSource<'a> {
+    Conversation(&'a str),
+    Task { id: u64, shared: bool },
+}
+
+impl AnswerSource<'_> {
+    fn participant<'a>(&self, item: Option<&'a Confirmation>) -> Result<&'a Participant, String> {
+        match self {
+            Self::Conversation(thread) => item
+                .and_then(|item| {
+                    item.participants
+                        .iter()
+                        .find(|agent| agent.thread == *thread)
+                })
+                .ok_or_else(|| "confirmation was not found for this agent".into()),
+            Self::Task { id, shared } => item
+                .filter(|item| item.task_id == Some(*id) && item.shared_task == *shared)
+                .and_then(|item| item.participants.first())
+                .ok_or_else(|| "confirmation was not found for this task".into()),
+        }
+    }
 }
 
 impl Confirmation {
@@ -44,9 +85,11 @@ impl Confirmation {
     }
 
     fn needs_attention(&self) -> bool {
-        self.resolution
-            .as_ref()
-            .is_none_or(|result| !result.awaiting_delivery.is_empty())
+        self.skipped_at.is_none()
+            && self
+                .resolution
+                .as_ref()
+                .is_none_or(|result| !result.awaiting_delivery.is_empty())
     }
 }
 
@@ -100,6 +143,7 @@ impl Board {
         server: &ServerIdentity,
         title: &str,
         message: &str,
+        task_id: Option<u64>,
     ) -> Result<Confirmation, String> {
         let title = title.trim();
         if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
@@ -107,11 +151,20 @@ impl Board {
         }
         let message = clean_message(message)?;
         let participants = direction::confirmation_participants(paths, server)?;
+        let shared_task = match task_id {
+            Some(id) => {
+                kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?
+            }
+            None => false,
+        };
         self.update(|board| {
             if let Some(existing) = board.values().find(|item| {
                 item.resolution.is_none()
+                    && item.skipped_at.is_none()
                     && item.title == title
                     && item.message == message
+                    && item.task_id == task_id
+                    && item.shared_task == shared_task
                     && item.participants[0].thread == participants[0].thread
             }) {
                 return Ok(existing.clone());
@@ -121,12 +174,31 @@ impl Board {
                 title: title.into(),
                 message: message.into(),
                 created_at: now_ms(),
+                task_id,
+                shared_task,
                 participants,
                 resolution: None,
+                skipped_at: None,
             };
             board.insert(item.id, item.clone());
             Ok(item)
         })
+    }
+
+    pub(crate) fn for_task(
+        &self,
+        task: u64,
+        thread: Option<&str>,
+    ) -> Result<Vec<Confirmation>, String> {
+        let mut items: Vec<_> = self
+            .load()?
+            .into_values()
+            .filter(|item| {
+                item.task_id == Some(task) && thread.is_none_or(|thread| item.visible_to(thread))
+            })
+            .collect();
+        items.sort_unstable_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
+        Ok(items)
     }
 
     pub fn counts(&self) -> Result<HashMap<String, usize>, String> {
@@ -178,41 +250,115 @@ impl Board {
         actor_has_answer: bool,
     ) -> Result<Confirmation, String> {
         let message = clean_message(message)?;
-        self.settle(thread, id, Some(message), actor_has_answer)
+        self.settle(
+            AnswerSource::Conversation(thread),
+            id,
+            Some(message),
+            actor_has_answer,
+        )
     }
 
     pub fn retry(&self, thread: &str, id: Uuid) -> Result<Confirmation, String> {
-        self.settle(thread, id, None, false)
+        self.settle(AnswerSource::Conversation(thread), id, None, false)
+    }
+
+    pub fn skip(&self, thread: &str, id: Uuid) -> Result<Confirmation, String> {
+        self.skip_item(AnswerSource::Conversation(thread), id)
+    }
+
+    pub fn skip_from_task(
+        &self,
+        paths: &Paths,
+        task: u64,
+        id: Uuid,
+    ) -> Result<Confirmation, String> {
+        kanban::require_confirmation_task(paths, task)?;
+        self.skip_item(
+            AnswerSource::Task {
+                id: task,
+                shared: false,
+            },
+            id,
+        )
+    }
+
+    fn skip_item(&self, source: AnswerSource<'_>, id: Uuid) -> Result<Confirmation, String> {
+        source.participant(self.load()?.get(&id))?;
+        let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
+        self.update(|board| {
+            let item = board.get_mut(&id).ok_or("confirmation was not found")?;
+            if item.resolution.is_some() {
+                return Err("this confirmation has already been answered".into());
+            }
+            item.skipped_at.get_or_insert_with(now_ms);
+            Ok(item.clone())
+        })
+    }
+
+    pub fn answer_from_task(
+        &self,
+        paths: &Paths,
+        task: u64,
+        id: Uuid,
+        message: Option<&str>,
+    ) -> Result<Confirmation, String> {
+        kanban::require_confirmation_task(paths, task)?;
+        let message = message.map(clean_message).transpose()?;
+        self.settle(
+            AnswerSource::Task {
+                id: task,
+                shared: false,
+            },
+            id,
+            message,
+            false,
+        )
+    }
+
+    pub(crate) fn answer_shared_task(
+        &self,
+        task: u64,
+        id: Uuid,
+        message: Option<&str>,
+        skip: bool,
+    ) -> Result<Confirmation, String> {
+        let source = AnswerSource::Task {
+            id: task,
+            shared: true,
+        };
+        if skip {
+            self.skip_item(source, id)
+        } else {
+            let message = message.map(clean_message).transpose()?;
+            self.settle(source, id, message, false)
+        }
     }
 
     fn settle(
         &self,
-        thread: &str,
+        source: AnswerSource<'_>,
         id: Uuid,
         message: Option<&str>,
         actor_has_answer: bool,
     ) -> Result<Confirmation, String> {
-        let actor = self
-            .load()?
-            .get(&id)
-            .and_then(|item| {
-                item.participants
-                    .iter()
-                    .find(|agent| agent.thread == thread)
-            })
-            .cloned()
-            .ok_or("confirmation was not found for this agent")?;
+        let item = self.load()?.remove(&id);
+        let actor = source.participant(item.as_ref())?;
+        let via = matches!(source, AnswerSource::Task { .. }).then_some(AnswerSurface::Kanban);
         let _item_lock = state_file::lock(&self.directory.join(format!("{id}.lock")))?;
         let item = self.update(|board| {
             let item = board
                 .get_mut(&id)
                 .ok_or("confirmation was not found for this agent")?;
+            if item.skipped_at.is_some() {
+                return Err("this confirmation has already been skipped".into());
+            }
             match (&item.resolution, message) {
                 (None, Some(message)) => {
                     item.resolution = Some(Resolution {
                         message: message.into(),
                         from: actor.clone(),
                         at: now_ms(),
+                        via,
                         awaiting_delivery: item
                             .participants
                             .iter()

@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import test from 'node:test';
+import { loadLaunchCatalog, modelCatalogCache, readTraeConversationModels } from '../launch-adapters.mjs';
+import { LocalNode } from '../tmux.mjs';
+
+const providers = [
+  { id: 'codex', name: 'Codex', efforts: ['none', 'minimal', 'low', 'xhigh', 'max', 'ultra'], managed: true },
+  { id: 'claude', name: 'Claude Code', efforts: ['low', 'high', 'max'], managed: true },
+  { id: 'claude-trae', name: 'Claude Code (Trae)', efforts: [], managed: true },
+  { id: 'opencode', name: 'OpenCode', efforts: [], managed: true },
+  { id: 'opencode-trae', name: 'OpenCode (Trae)', efforts: [], managed: true },
+  { id: 'antigravity', name: 'Antigravity', efforts: ['low', 'medium', 'high'], managed: true },
+  { id: 'pi', name: 'Pi', efforts: ['off', 'low', 'high'], managed: true },
+  { id: 'pi-trae', name: 'Pi (Trae)', efforts: [], managed: true },
+  { id: 'traex', name: 'Trae', efforts: ['low', 'high'], managed: true },
+];
+const codex = [
+  { id: 'gpt-a', label: 'GPT A', efforts: ['low', 'ultra', 'ultra', 'unknown'] },
+  { id: 'gpt-b', label: 'GPT B', efforts: ['low', 'max'] },
+];
+
+test('launch adapters publish model-specific options without leaking backend metadata', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-adapters-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const executable = async (name, contents) => {
+    const file = join(directory, name);
+    await writeFile(file, '#!/bin/sh\n' + contents);
+    await chmod(file, 0o700);
+  };
+  const response = JSON.stringify({ type: 'control_response', response: { request_id: 'models', response: {
+    account: { email: 'private@example.invalid' },
+    models: [null, { value: 'default' },
+      { value: 'fable[1m]', displayName: 'Fable', supportedEffortLevels: ['low', 'max', 'ultra'] },
+      { value: 'sonnet', displayName: 'Sonnet', supportedEffortLevels: ['low', 'high'] }],
+  } } });
+  const traeResponse = JSON.stringify({ id: 2, result: { data: [
+    { model: 'trae-model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      businessMetadata: { load: { load_percent: 156, queue_size: 44 }, backend: 'private' } },
+    { model: 'trae-zero', businessMetadata: { load: { load_percent: 0 } } },
+    { model: 'trae-unavailable', businessMetadata: { load: null } },
+    { model: 'trae-invalid', businessMetadata: { load: { load_percent: -42 } } },
+  ] } });
+  await Promise.all([
+    executable('claude', "IFS= read -r request\nprintf '%s\\n' '" + response + "'\n"),
+    executable('claude-trae', "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"DeepSeek-V4.1-Flash\"}]'\n"),
+    ...['opencode-trae', 'pi-trae'].map((tool) => executable(tool,
+      "test \"$1\" = --workbench-models && printf '%s\\n' '[{\"id\":\"workbench-trae/DeepSeek-V4.1-Flash\"}]'\n")),
+    executable('traex', "IFS= read -r request\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\nIFS= read -r request\nIFS= read -r request\nprintf '%s\\n' '" + traeResponse + "'\n"),
+    executable('opencode', 'test "$*" = models || exit 1\n'
+      + "printf '%s\\n' 'opencode/model' 'no provider' 'bad/;name'\n"),
+    executable('agy', "printf '%s\\n' 'Model ID   Name' 'gemini4-low\tGemini 4 (Low)' 'Not eligible'\n"),
+    executable('pi', "printf '%s\\n' 'provider model context max-out thinking images' 'provider-a model-a 200K 32K yes no'\n"),
+  ]);
+  let codexReads = 0;
+  const load = loadLaunchCatalog({ ...process.env, PATH: directory }, async () => { codexReads++; return codex; });
+  const managed = await load({ providers }, 'managed');
+  assert.equal(managed.providers.filter(({ managed }) => managed).length, providers.length);
+  assert.ok(managed.providers.every(({ models }) => models.length));
+  assert.equal(managed.providers.find(({ id }) => id === 'claude-trae').customModel, false);
+  const legacy = await load({ providers: [{ ...providers[1], managed: false }] }, 'managed');
+  assert.deepEqual(legacy.providers[0].models, []);
+  const standalone = await load({ providers }, 'agent');
+  assert.equal(codexReads, 1);
+  assert.equal(JSON.stringify(standalone).includes('private@example.invalid'), false);
+  const model = (provider, id) => standalone.providers.find(({ id: key }) => key === provider).models.find((item) => item.id === id);
+  assert.deepEqual(model('codex', 'gpt-a').efforts, ['low', 'ultra']);
+  assert.deepEqual(model('codex', 'gpt-b').efforts, ['low', 'max']);
+  assert.deepEqual(model('claude', 'fable[1m]').efforts, ['low', 'max']);
+  assert.deepEqual(model('claude', 'sonnet').efforts, ['low', 'high']);
+  assert.deepEqual(model('opencode', 'opencode/model').efforts, []);
+  assert.deepEqual(model('antigravity', 'gemini4-low').efforts, []);
+  assert.deepEqual(model('pi', 'provider-a/model-a').efforts, []);
+  assert.deepEqual(model('claude-trae', 'DeepSeek-V4.1-Flash').efforts, []);
+  for (const id of ['opencode-trae', 'pi-trae']) {
+    assert.equal(standalone.providers.find((provider) => provider.id === id).customModel, false);
+    assert.deepEqual(model(id, 'workbench-trae/DeepSeek-V4.1-Flash').efforts, []);
+  }
+  assert.deepEqual(model('traex', 'trae-model').efforts, ['high']);
+  const loads = [{ id: 'trae-model', loadPercent: 156 }, { id: 'trae-zero', loadPercent: 0 },
+    { id: 'trae-unavailable', loadPercent: undefined }, { id: 'trae-invalid', loadPercent: undefined }];
+  const projectLoads = (models) => models.map(({ id, loadPercent }) => ({ id, loadPercent }));
+  assert.deepEqual(projectLoads(standalone.providers.find(({ id }) => id === 'traex').models), loads);
+  assert.deepEqual(projectLoads(await readTraeConversationModels({ ...process.env, PATH: directory })), loads);
+  assert.equal(JSON.stringify(standalone).includes('queue_size'), false);
+});
+
+test('the connector rejects an explicit effort without the matching model before launching', async () => {
+  const node = new LocalNode({});
+  node.launchOptions = async () => ({ providers: [{ id: 'codex', models: codex }] });
+  for (const profile of [{ effort: 'ultra' }, { model: 'gpt-b', effort: 'ultra' }, { model: 'gpt-a', effort: 'none' }]) {
+    await assert.rejects(node.launchProfile({ tool: 'codex', ...profile }, 'managed'), { status: 400 });
+  }
+  assert.deepEqual(await node.launchProfile({ tool: 'codex', model: 'gpt-b', effort: 'max' }, 'managed'),
+    ['--profile={"tool":"codex","model":"gpt-b","effort":"max"}']);
+  assert.deepEqual(await node.launchProfile({ tool: 'claude', model: 'custom' }, 'agent'),
+    ['--profile={"tool":"claude","model":"custom"}']);
+});
+
+test('model catalogs share an in-flight probe and allow a fresh attempt after failure', async () => {
+  const catalog = modelCatalogCache();
+  const { promise, resolve } = Promise.withResolvers();
+  const first = catalog('provider', () => promise);
+  const retry = () => [{ id: 'available' }];
+  assert.equal(catalog('provider', retry), first);
+  resolve([]);
+  assert.deepEqual(await first, []);
+  const recovered = catalog('provider', retry);
+  assert.deepEqual(await recovered, [{ id: 'available' }]);
+  assert.equal(catalog('provider', () => []), recovered);
+  const refreshed = catalog('provider', () => [{ id: 'fresh' }], 0);
+  assert.equal(catalog('provider', retry, 0), refreshed);
+  assert.deepEqual(await refreshed, [{ id: 'fresh' }]);
+});
+
+test('Trae retries app-server model discovery and recovers after repeated empty responses', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-trae-catalog-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const binary = join(directory, 'traex');
+  const attempts = join(directory, 'attempts');
+  await writeFile(binary, `#!/bin/sh
+IFS= read -r request
+printf '%s\\n' '{"id":1,"result":{}}'
+IFS= read -r request
+IFS= read -r request
+printf 'probe\\n' >> "$TEST_TRAE_ATTEMPTS"
+if [ "$(wc -l < "$TEST_TRAE_ATTEMPTS")" -lt 4 ]; then
+  printf '%s\\n' '{"id":2,"result":{"data":[]}}'
+else
+  printf '%s\\n' '{"id":2,"result":{"data":[{"id":"trae-model"}]}}'
+fi
+`);
+  await chmod(binary, 0o700);
+  const load = loadLaunchCatalog({ ...process.env, PATH: directory + delimiter + process.env.PATH, TEST_TRAE_ATTEMPTS: attempts });
+  const options = { providers: [providers.find(({ id }) => id === 'traex')] };
+  assert.deepEqual((await load(options, 'managed')).providers[0].models, []);
+  const expected = [{ id: 'trae-model', label: 'trae-model', efforts: [] }];
+  assert.deepEqual((await load(options, 'managed')).providers[0].models, expected);
+  assert.deepEqual((await load(options, 'managed')).providers[0].models, expected);
+  assert.equal((await readFile(attempts, 'utf8')).trim().split('\n').length, 4);
+});

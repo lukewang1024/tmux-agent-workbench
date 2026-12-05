@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
 
@@ -14,7 +15,7 @@ try { playwright = require('playwright'); } catch (error) {
   if (error.code !== 'MODULE_NOT_FOUND') throw error;
 }
 
-async function fixture(t) {
+async function fixture(t, request = () => ({})) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-workspace-navigation-'));
   let gateway;
   let browser;
@@ -34,7 +35,7 @@ async function fixture(t) {
     });
   });
   const origin = 'http://localhost:' + port;
-  const local = { cleanup() {}, close() {}, request() { return {}; } };
+  const local = { cleanup() {}, close() {}, request };
   const previousLocale = process.env.LOCALE;
   process.env.LOCALE = 'en-US';
   try {
@@ -49,7 +50,7 @@ async function fixture(t) {
   return { origin, browser };
 }
 
-test('mobile Kanban skips empty lanes while state filters stay on the Agents toolbar',
+test('mobile Kanban skips empty lanes and shares a header filter with Agents',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);
     const context = await browser.newContext({
@@ -70,6 +71,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
       const url = new URL(route.request().url());
       const state = url.searchParams.get('state');
       const before = Number(url.searchParams.get('before')) || Infinity;
+      if (url.pathname === '/api/tasks') return route.fulfill({ json: { tasks } });
       if (url.pathname === '/api/kanban') {
         reads.push({ state, before });
         const results = tasks.filter((task) => (!state || task.state === state) && task.id < before);
@@ -115,12 +117,23 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
     await menu.locator('.sheet-row').nth(1).tap();
-    assert.equal(new URL(page.url()).pathname, '/kanban');
+    assert.equal(new URL(page.url()).pathname, '/tasks');
+    assert.equal(await page.locator('#module-label').textContent(), 'Tasks');
+    const openBoard = page.locator('#home-bar #kanban-trigger');
+    const closeBoard = page.locator('#kanban-close');
+    await filterSlot.locator('.state-filters[aria-label="Task status"]').waitFor({ state: 'attached' });
+    assert.equal(await filterSlot.locator('[data-filter="working"]').count(), 0);
+    if (await filterTrigger.isVisible()) await filterTrigger.tap();
+    const review = filterSlot.locator('[data-filter="review"]:visible');
+    await review.tap();
+    assert.equal(await review.getAttribute('aria-pressed'), 'false');
+    await review.tap();
+    if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
+    await openBoard.tap();
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
     const activeLane = (state) => page.locator('.kanban-lane[data-state="' + state + '"]:not([inert]):not([hidden])');
     await activeLane('blocked').getByText('Blocked card').waitFor();
-    assert.equal(await filterSlot.isVisible(), false);
     assert.deepEqual(await laneNames(), ['in-progress', 'blocked', 'review', 'done']);
     assert.deepEqual(reads.filter(({ state }) => state === 'review'), [{ state: 'review', before: 8 }]);
     const columns = page.locator('.kanban-columns');
@@ -153,6 +166,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await activeLane('in-progress').getByText('Working card').waitFor();
     await dots.nth(0).and(page.locator('[aria-current="true"]')).waitFor();
 
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     assert.equal(await menu.locator('[data-filter]').count(), 0);
     await gear.tap();
@@ -160,22 +174,27 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     assert.equal(await showEmpty.isChecked(), false);
     await showEmpty.check();
     await page.locator('#settings-close').tap();
+    await openBoard.tap();
+    await activeLane('blocked').waitFor();
     assert.deepEqual(await laneNames(), ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done']);
-    await activeLane('in-progress').waitFor();
     await page.reload();
     await activeLane('blocked').waitFor();
     assert.equal(await laneNames().then((lanes) => lanes.length), 6);
     await activeLane('blocked').getByText('Blocked card').tap();
-    assert.equal(new URL(page.url()).pathname, '/kanban/10');
+    assert.equal(new URL(page.url()).pathname, '/tasks');
+    assert.equal(new URL(page.url()).searchParams.get('task'), '10');
     await page.reload();
     await page.locator('#kanban-task-dialog').getByText('Blocked example').waitFor();
     await page.locator('#kanban-task-close').tap();
-    await page.waitForURL('**/kanban');
+    await page.waitForURL('**/tasks?board=1');
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     await machine.tap();
     await menu.locator('.sheet-row').filter({ hasText: 'Fixture' }).tap();
+    await openBoard.tap();
     await page.reload();
     await activeLane('blocked').waitFor();
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     assert.equal(await machine.locator('#scope').textContent(), 'Fixture');
     await page.keyboard.press('Escape');
@@ -185,6 +204,7 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await gear.tap();
     await page.locator('#kanban-empty-lanes').uncheck();
     await page.locator('#settings-close').tap();
+    await openBoard.tap();
     await page.reload();
     await activeLane('review').getByText('Review only').waitFor();
     assert.deepEqual(await laneNames(), ['review']);
@@ -192,11 +212,299 @@ test('mobile Kanban skips empty lanes while state filters stay on the Agents too
     await page.reload();
     await page.locator('.kanban-board-empty').waitFor();
     assert.deepEqual(await laneNames(), []);
+    await closeBoard.tap();
     await page.locator('#modules').tap();
     await menu.getByRole('button', { name: 'Sessions', exact: true }).tap();
     assert.equal(await filterSlot.isVisible(), false);
     assert.deepEqual(errors, []);
   });
+
+test('Tasks header filters independently, shares pin state, and restores a detail path', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1920, height: 850 }, serviceWorkers: 'block' });
+  const tasks = [
+    { id: 13, title: 'Review the patch', state: 'review', pinned: false },
+    { id: 12, title: 'Completed delivery', state: 'done', pinned: true },
+    { id: 11, title: 'Continue work', state: 'in-progress', pinned: false },
+  ];
+  await page.route('**/api/**', (request) => {
+    const url = new URL(request.request().url());
+    if (url.pathname === '/api/session') return request.continue();
+    if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
+    if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks } });
+    if (url.pathname === '/api/tasks/pin-order') {
+      const { source, target, before } = request.request().postDataJSON();
+      const [task] = tasks.splice(tasks.findIndex(({ id }) => id === Number(source)), 1);
+      tasks.splice(tasks.findIndex(({ id }) => id === Number(target)) + Number(!before), 0, task);
+      return request.fulfill({ json: {} });
+    }
+    if (url.pathname === '/api/tasks/13/pin') {
+      tasks[0].pinned = request.request().postDataJSON().pinned;
+      return request.fulfill({ json: { pinned: tasks[0].pinned } });
+    }
+    if (url.pathname === '/api/tasks/13' && request.request().method() === 'DELETE') {
+      tasks.splice(tasks.findIndex(({ id }) => id === 13), 1);
+      return request.fulfill({ json: {} });
+    }
+    if (url.pathname === '/api/kanban/13') return request.fulfill({ json: { ...tasks[0], description: 'Validate the result' } });
+    return request.fulfill({ json: {} });
+  });
+
+  await page.goto(origin + '/tasks');
+  const list = page.locator('#workspace #list');
+  await list.locator('.task-pinned [data-task="12"]').waitFor();
+  const taskIds = () => list.locator('[data-task]').evaluateAll((rows) => rows.map((row) => row.dataset.task));
+  assert.deepEqual(await taskIds(), ['12', '13', '11']);
+  const colors = await list.locator('.task-row .state-dot').evaluateAll((dots) => dots.map((dot) => getComputedStyle(dot).backgroundColor));
+  assert.equal(new Set(colors).size, 3);
+  const review = list.locator('[data-task="13"]');
+  const reviewLink = review.getByRole('link');
+  const reviewMenu = review.getByRole('button', { name: 'Item actions', exact: true });
+  const actions = page.locator('#sheet-body');
+  await list.locator('[data-task="12"]').getByRole('button', { name: 'Item actions' }).focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await reviewLink.evaluate((link) => link.matches(':focus-visible')), true);
+  assert.equal(await reviewLink.evaluate((link) => getComputedStyle(link).outlineStyle), 'none');
+  assert.equal(await review.evaluate((row) => getComputedStyle(row).outlineStyle), 'solid');
+  await page.keyboard.press('Tab');
+  assert.equal(await reviewMenu.evaluate((menu) => menu.matches(':focus-visible') && getComputedStyle(menu).outlineStyle === 'solid'), true);
+  assert.equal(await review.evaluate((row) => getComputedStyle(row).outlineStyle), 'none');
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Pin', exact: true }).click();
+  await list.locator('.task-pinned [data-task="13"]').waitFor();
+  assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  const rowActions = await review.locator('.record-actions > *').evaluateAll((items) =>
+    items.map((item) => ['pin-grip', 'record-state', 'item-menu'].find((name) => item.classList.contains(name))));
+  assert.deepEqual(rowActions, ['pin-grip', 'record-state', 'item-menu']);
+  const reviewGrip = review.getByRole('button', { name: 'Reorder Review the patch' });
+  const reviewGripBox = await reviewGrip.boundingBox();
+  const completed = list.locator('[data-task="12"]');
+  const completedBox = await completed.boundingBox();
+  await page.mouse.move(reviewGripBox.x + reviewGripBox.width / 2, reviewGripBox.y + reviewGripBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(completedBox.x + completedBox.width / 2, completedBox.y + completedBox.height * .8, { steps: 5 });
+  assert.equal(await completed.getAttribute('data-pin-drop'), 'after');
+  await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.mouse.up()]);
+  await page.reload();
+  await completed.waitFor();
+  assert.deepEqual(await taskIds(), ['12', '13', '11']);
+  await reviewGrip.focus();
+  await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.keyboard.press('ArrowUp')]);
+  assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  assert.equal(await reviewGrip.evaluate((grip) => document.activeElement === grip), true);
+  const header = list.locator('#home-bar');
+  const filterSlot = header.locator('#state-filter-slot');
+  const filter = filterSlot.locator('[data-filter="review"]:visible');
+  const board = header.locator('#kanban-trigger');
+  const search = header.locator('#search-trigger');
+  assert.ok((await filterSlot.boundingBox()).x < (await search.boundingBox()).x);
+  assert.ok((await search.boundingBox()).x < (await board.boundingBox()).x);
+  await filter.click();
+  assert.deepEqual(await taskIds(), ['12', '11']);
+  await page.setViewportSize({ width: 1024, height: 850 });
+  await filterSlot.locator('#state-filter-trigger').click();
+  await filter.click();
+  assert.deepEqual(await taskIds(), ['13', '12', '11']);
+  await page.keyboard.press('Escape');
+  await list.getByRole('link', { name: /Review the patch/ }).click();
+  await page.locator('#task-view').getByText('Validate the result').waitFor();
+  assert.equal(new URL(page.url()).pathname, '/tasks/13');
+  await page.reload();
+  await page.locator('#task-view').getByText('Validate the result').waitFor();
+  await list.locator('.task-pinned [data-task="13"]').waitFor();
+  const detailAction = page.locator('#detail #back');
+  assert.equal(await detailAction.getAttribute('aria-label'), 'Close details');
+  await list.getByRole('link', { name: /Continue work/ }).click();
+  await page.waitForURL('**/tasks/11');
+  assert.equal(await detailAction.getAttribute('aria-label'), 'Back to previous detail');
+  await detailAction.click();
+  await page.waitForURL('**/tasks/13');
+  await page.locator('#task-view').getByText('Validate the result').waitFor();
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Unpin', exact: true }).click();
+  await list.locator('.task-pinned [data-task="13"]').waitFor({ state: 'detached' });
+  assert.equal(await review.count(), 1);
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Delete task', exact: true }).click();
+  await actions.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await review.count(), 1);
+  await reviewMenu.click();
+  await actions.getByRole('button', { name: 'Delete task', exact: true }).click();
+  await Promise.all([page.waitForResponse('**/api/tasks/13'),
+    actions.getByRole('button', { name: 'Delete task', exact: true }).click()]);
+  await review.waitFor({ state: 'detached' });
+  await page.waitForURL('**/tasks');
+  await page.locator('#workspace-welcome').waitFor();
+});
+
+test('Tasks shares the resizable Workspace sidebar and follows Core sort receipts', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 850 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5500);
+  const cards = ['blocked', 'review', 'done', 'in-progress', 'todo', 'backlog', 'review']
+    .map((state, index) => ({ id: index + 1, state, title: 'Task ' + (index + 1), pinned: index === 5 }));
+  const orders = {
+    'number-asc': [6, 1, 2, 3, 4, 5, 7],
+    'number-desc': [6, 7, 5, 4, 3, 2, 1],
+    priority: [6, 1, 7, 2, 3, 4, 5],
+  };
+  let sort = 'number-desc';
+  const changes = [];
+  await page.route('**/api/**', (request) => {
+    const url = new URL(request.request().url());
+    if (url.pathname === '/api/session') return request.continue();
+    if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
+    if (url.pathname === '/api/tasks') {
+      return request.fulfill({ json: { sort, tasks: orders[sort].map((id) => cards[id - 1]) } });
+    }
+    if (url.pathname === '/api/tasks/sort') {
+      sort = request.request().postDataJSON().sort;
+      changes.push(sort);
+      return request.fulfill({ json: { sort } });
+    }
+    return request.fulfill({ json: {} });
+  });
+
+  await page.goto(origin + '/agents');
+  const sidebar = page.locator('#workspace #list');
+  await sidebar.waitFor();
+  await sidebar.evaluate((element) => { element.dataset.testSidebar = 'shared'; });
+  const separator = page.locator('[data-resize-panel="list"]');
+  await separator.press('ArrowRight');
+  const width = (await sidebar.boundingBox()).width;
+  await page.locator('#modules').click();
+  await page.locator('#sheet-body').getByRole('button', { name: 'Tasks', exact: true }).click();
+  assert.equal(await sidebar.getAttribute('data-test-sidebar'), 'shared');
+  assert.equal((await sidebar.boundingBox()).width, width);
+  await sidebar.locator('[data-task="6"]').waitFor();
+  const visibleIds = () => sidebar.locator('[data-task]').evaluateAll((rows) => rows.map((row) => Number(row.dataset.task)));
+  assert.deepEqual(await visibleIds(), orders['number-desc']);
+
+  const trigger = sidebar.locator('#workspace-sort-trigger');
+  const choices = page.locator('#sheet-body');
+  for (const [label, mode] of [['Task number · Ascending', 'number-asc'], ['Status priority', 'priority'], ['Task number · Descending', 'number-desc']]) {
+    await trigger.click();
+    const selected = choices.locator('[aria-current="true"]');
+    assert.equal(await selected.count(), 1);
+    await choices.getByRole('button', { name: label, exact: true }).click();
+    await trigger.and(page.getByRole('button', { name: 'Sort tasks · ' + label, exact: true })).waitFor();
+    assert.deepEqual(await visibleIds(), orders[mode]);
+  }
+  assert.deepEqual(changes, ['number-asc', 'priority', 'number-desc']);
+
+  sort = 'priority';
+  await trigger.and(page.getByRole('button', { name: 'Sort tasks · Status priority', exact: true })).waitFor();
+  assert.deepEqual(await visibleIds(), orders.priority);
+  await page.reload();
+  await sidebar.locator('[data-task="6"]').waitFor();
+  assert.equal((await sidebar.boundingBox()).width, width);
+  assert.deepEqual(await visibleIds(), orders.priority);
+});
+
+test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a task', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 850 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  const direction = '01944000-1111-7777-aaaa-555555555555';
+  const node = { id: 'local', name: 'Local machine', state: 'online',
+    snapshotAvailable: true, agentSessionCreation: true, terminalSessionCreation: true, directionSubdirectionCreation: true,
+    sidebar: { sort: 'grouped', directionLaunch: true, agentRows: [] },
+    sessions: [{ id: '$2', title: 'Delivery', pane: { key: '1.2.3.4', direction } }], agents: [] };
+  const remote = { id: 'peer', name: 'Remote machine', state: 'online', snapshotAvailable: true,
+    sidebar: { sort: 'grouped', agentRows: [] }, sessions: [], agents: [] };
+  const nodes = [node, remote, { id: 'offline', name: 'Offline machine', state: 'offline' }];
+  let task;
+  let releaseTask;
+  const taskDelay = new Promise((resolve) => { releaseTask = resolve; });
+  const agentSortWrites = [];
+  await page.route('**/api/**', async (request) => {
+    const { pathname } = new URL(request.request().url());
+    if (pathname === '/api/session') return request.continue();
+    if (pathname === '/api/workspace') return request.fulfill({ json: { nodes } });
+    if (pathname === '/api/sidebar-sort') {
+      const { node, sort } = request.request().postDataJSON();
+      assert.ok(['local', 'peer'].includes(node));
+      assert.equal(sort, 'prioritized');
+      agentSortWrites.push(node);
+      nodes.find(({ id }) => id === node).sidebar.sort = sort;
+      return request.fulfill({ json: {} });
+    }
+    if (pathname === '/api/tasks' && request.request().method() === 'POST') {
+      const { title, description, requestId } = request.request().postDataJSON();
+      assert.match(requestId, /^[0-9a-f-]{36}$/);
+      await taskDelay;
+      task = { id: 42, title, description, state: 'backlog', history: [] };
+      return request.fulfill({ status: 201, json: { id: task.id, title } });
+    }
+    if (pathname === '/api/tasks' || pathname === '/api/kanban') {
+      return request.fulfill({ json: { tasks: task ? [task] : [] } });
+    }
+    if (pathname === '/api/kanban/42') return request.fulfill({ json: task });
+    return request.fulfill({ json: {} });
+  });
+
+  await page.goto(origin + '/agents');
+  const header = page.locator('#home-bar');
+  const sort = header.locator('#workspace-sort-trigger');
+  await sort.waitFor();
+  assert.deepEqual(await header.locator('#workspace-actions > :not([hidden])').evaluateAll((items) => items.map((item) => item.id)),
+    ['state-filter-slot', 'workspace-sort-trigger', 'search-trigger', 'notification-trigger', 'kanban-trigger', 'new-agent']);
+  await sort.click();
+  assert.deepEqual(await page.locator('#sheet-body .choice').allTextContents(), ['By Session', 'By Priority']);
+  await page.locator('#sheet-body').getByRole('button', { name: 'By Priority', exact: true }).click();
+  await page.getByRole('button', { name: 'Sort · By Priority', exact: true }).waitFor();
+  assert.deepEqual(agentSortWrites.sort(), ['local', 'peer']);
+  assert.equal(await page.locator('#groups .group-sort').count(), 0);
+
+  const board = page.locator('#kanban-board-dialog');
+  for (const [key, path] of [['2', 'tasks'], ['3', 'sessions'], ['1', 'agents']]) {
+    await page.keyboard.press('Control+' + key);
+    await page.waitForURL((url) => url.pathname.split('/')[1] === path);
+    await header.locator('#kanban-trigger').click();
+    await board.waitFor();
+    assert.equal(new URL(page.url()).pathname.split('/')[1], path);
+    if (path === 'tasks') {
+      await board.getByRole('button', { name: 'Filter by task status · All statuses' }).click();
+      await page.locator('#picker-options').getByRole('button', { name: 'Blocked', exact: true }).click();
+      await board.getByRole('button', { name: 'Filter by task status · Blocked' }).waitFor();
+      assert.equal(await board.locator('.kanban-lane').count(), 1);
+    }
+    await board.locator('#kanban-close').click();
+    await board.waitFor({ state: 'hidden' });
+  }
+
+  await header.locator('#new-agent').click();
+  const menu = page.locator('#sheet-body');
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+3');
+  await page.waitForURL('**/sessions');
+  await header.locator('#new-agent').click();
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Session', 'Window', 'Pane']);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+2');
+  await page.waitForURL('**/tasks');
+  await header.locator('#new-agent').click();
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Task']);
+  assert.ok((await page.locator('#overlay > .sheet').boundingBox()).width < 160);
+  await menu.getByRole('button', { name: 'Task', exact: true }).click();
+  await menu.getByRole('textbox', { name: 'Task title' }).fill('Verify the new toolbar');
+  await menu.getByRole('textbox', { name: 'Task brief' }).fill('Confirm all the creation paths.');
+  await menu.getByRole('button', { name: 'Create task', exact: true }).click();
+  const progress = page.locator('.creation-progress:popover-open');
+  await progress.getByText('Creating task…').waitFor();
+  releaseTask();
+  await progress.waitFor({ state: 'hidden' });
+  await page.waitForURL('**/tasks/42');
+  await page.locator('#task-view').getByText('Confirm all the creation paths.').waitFor();
+  assert.equal(task.state, 'backlog');
+});
 
 test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
@@ -217,7 +525,10 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
           id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
           agents: [first, second], pinnedAgents: [second], sessions: [{
             id: '$2', title: 'Test session', pane: first.pane,
-            windows: [{ id: first.pane.window, index: 1, title: 'Test window', panes: [first.pane] }],
+            windows: [
+              { id: first.pane.window, index: 1, title: 'Test window', panes: [first.pane] },
+              { id: second.pane.window, index: 2, title: 'Other window', panes: [second.pane] },
+            ],
           }],
         }] } });
         if (url.pathname === '/api/history') return route.fulfill({ json: {
@@ -230,14 +541,23 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     };
     const desktop = await testPage({ width: 1440, height: 900 });
     const group = desktop.locator('#groups');
+    const desktopInput = desktop.locator('#chat-input');
     const detail = (page, title) => page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
+    const welcome = desktop.locator('#workspace-welcome img');
+    await welcome.waitFor();
+    const welcomePosition = await welcome.boundingBox();
+    assert.equal(await group.locator('.group-header > h3 button').count(), 0);
     await group.getByText(first.title, { exact: true }).click();
+    assert.equal(await desktopInput.evaluate((field) => field === document.activeElement), true);
+    await desktop.keyboard.insertText('Typed on open');
+    assert.equal(await desktopInput.inputValue(), 'Typed on open');
     const firstPath = new URL(desktop.url()).pathname;
     assert.match(firstPath, /^\/agents\/[a-f0-9-]{36}$/);
     await group.getByText(second.title, { exact: true }).click();
     const secondPath = new URL(desktop.url()).pathname;
     assert.notEqual(secondPath, firstPath);
     assert.ok(!secondPath.includes(second.thread));
+    assert.match(await desktop.locator('#back').getAttribute('aria-label'), /First conversation/);
     second = record('resumed', second.title, 7, second.thread);
     await desktop.reload();
     await detail(desktop, second.title);
@@ -251,23 +571,524 @@ test('page paths restore the same Agent, browser history, and expanded Sessions 
     await desktop.locator('#modules').click();
     await desktop.locator('#sheet-body').getByRole('button', { name: 'Sessions', exact: true }).click();
     assert.equal(new URL(desktop.url()).pathname, '/sessions');
-    await group.getByText('Test session', { exact: true }).click();
+    assert.deepEqual(await welcome.boundingBox(), welcomePosition);
+    const session = group.getByText('Test session', { exact: true });
+    await session.click();
+    assert.equal(await group.locator('.session-window').count(), 2);
+    assert.equal(await group.locator('.pane-row').count(), 0);
+    const window = group.getByRole('button', { name: '1: Test window', exact: true });
+    await window.click();
     await group.locator('.pane-row').waitFor();
+    const firstPane = group.locator('.session-pane .record-copy').first();
+    const horizontal = async (locator) => (await locator.boundingBox()).x;
+    assert.equal(await horizontal(window.locator('.record-copy')) - await horizontal(session), 8);
+    assert.equal(await horizontal(firstPane) - await horizontal(window.locator('.record-copy')), 8);
+    await group.locator('.pane-row').click();
+    assert.equal(await desktop.locator('#back').getAttribute('aria-label'), 'Close details');
     const sessionPath = new URL(desktop.url()).pathname;
     assert.match(sessionPath, /^\/sessions\/[a-f0-9-]{36}$/);
     await desktop.reload();
     await group.locator('.pane-row').waitFor();
     assert.equal(new URL(desktop.url()).pathname, sessionPath);
+    await desktop.locator('#back').click();
+    await welcome.waitFor();
+    assert.equal(await desktop.locator('#back').isVisible(), false);
+    assert.deepEqual(await welcome.boundingBox(), welcomePosition);
+    await desktop.locator('#modules').click();
+    await desktop.locator('#sheet-body').getByRole('button', { name: 'Tasks', exact: true }).click();
+    assert.deepEqual(await welcome.boundingBox(), welcomePosition);
     await desktop.close();
 
     const mobile = await testPage({ width: 390, height: 844 }, true);
     await mobile.locator('#groups').getByText(first.title, { exact: true }).tap();
     await detail(mobile, first.title);
+    assert.equal(await mobile.locator('#chat-input').evaluate((field) => field === document.activeElement), true);
     await mobile.reload();
     await detail(mobile, first.title);
     assert.equal(await mobile.locator('#detail').isVisible(), true);
     assert.equal(await mobile.locator('#list').isVisible(), false);
     await mobile.close();
+  });
+
+test('pinned Sessions share pointer and keyboard sorting while expanded descendants stay with their session', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const sessions = ['Alpha', 'Bravo', 'Unpinned'].map((title, index) => {
+    const pane = { key: '1.2.' + index + '.4', pane: '%' + index, window: '@' + index, session: '$' + index, index: 0 };
+    return { id: pane.session, title, state: 'idle', agentCount: 0, pane,
+      windows: [{ id: pane.window, index: 0, title: title + ' window', panes: [pane] }] };
+  });
+  const ids = sessions.map(({ id }) => id);
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
+    snapshotAvailable: true, sessions, sidebar: { sort: 'grouped', sessionRows: ids, pinnedSessions: ids.slice(0, 2) },
+  } : {});
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/sessions');
+      const pinned = page.locator('.pinned-records');
+      const alpha = pinned.getByRole('button', { name: 'Reorder Alpha', exact: true });
+      await alpha.waitFor();
+      const titles = () => pinned.locator('.session-record .record-copy b').allTextContents();
+      assert.deepEqual(await titles(), ['Alpha', 'Bravo']);
+      assert.equal(await page.locator('.group > .session-record .pin-grip').count(), 0);
+      const rejected = await page.evaluate(() => fetch('/api/pinned-session-order', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node: 'local', source: 'session/1.2/$2', target: 'session/1.2/$0', before: true }),
+      }).then((res) => res.status));
+      assert.equal(rejected, 409);
+      await pinned.locator('.session-record .record-open').filter({ hasText: 'Bravo' }).click();
+      const tree = pinned.locator('.pane-tree');
+      const grip = await alpha.boundingBox();
+      const target = await tree.boundingBox();
+      const start = [Math.round(grip.x + grip.width / 2), Math.round(grip.y + grip.height / 2)];
+      const end = [Math.round(target.x + target.width / 2), Math.round(target.y + target.height / 2)];
+      let release;
+      if (mobile) {
+        const cdp = await page.context().newCDPSession(page);
+        const touch = (type, point) => cdp.send('Input.dispatchTouchEvent', {
+          type, touchPoints: point ? [{ x: point[0], y: point[1] }] : [],
+        });
+        await touch('touchStart', start);
+        await touch('touchMove', end);
+        release = () => touch('touchEnd');
+      } else {
+        await page.mouse.move(...start);
+        await page.mouse.down();
+        await page.mouse.move(...end, { steps: 5 });
+        release = () => page.mouse.up();
+      }
+      assert.equal(await tree.getAttribute('data-pin-drop'), 'after');
+      const saved = () => page.waitForResponse((res) => res.url().endsWith('/api/pinned-session-order') && res.ok());
+      await Promise.all([saved(), release()]);
+      assert.deepEqual(await titles(), ['Bravo', 'Alpha']);
+      assert.equal(await tree.evaluate((element) => element.previousElementSibling.querySelector('b').textContent), 'Bravo');
+      await page.reload();
+      await alpha.waitFor();
+      assert.deepEqual(await titles(), ['Bravo', 'Alpha']);
+      await alpha.focus();
+      await Promise.all([saved(), page.keyboard.press('ArrowUp')]);
+      assert.deepEqual(await titles(), ['Alpha', 'Bravo']);
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Reorder Alpha');
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('closing a pinned Agent never flashes its Terminal fallback', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6' };
+  const agent = { id: 'agent-123456789012345678901234', title: 'Closing agent', kind: 'codex', state: 'idle', pane, canClose: true };
+  const terminal = { id: '@6', title: 'Transient terminal', kind: 'shell', pane };
+  const other = { id: '@7', title: 'Other terminal', kind: 'shell',
+    pane: { ...pane, key: '1.2.5.4', pane: '%5', window: '@7' } };
+  let stage = 'live';
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') {
+      const agents = stage === 'live' ? [agent] : [];
+      const checkpoint = { ...other, title: other.title + ' ' + stage };
+      const pinnedAgents = stage === 'live' ? [agent, checkpoint]
+        : stage === 'closing' ? [terminal, checkpoint] : [checkpoint];
+      return { snapshotAvailable: true, agents, pinnedAgents, sidebar: {} };
+    }
+    assert.equal(method, 'close-target');
+    assert.deepEqual(input, { node: 'local', scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window });
+    stage = 'closing';
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  try {
+    await page.goto(origin);
+    const pinned = page.locator('.pinned-records');
+    const first = pinned.locator('.record-row').filter({ hasText: agent.title });
+    await first.locator('.item-menu').click();
+    const close = page.locator('#overlay').getByRole('button', { name: 'Close Agent', exact: true });
+    await close.click();
+    await close.click();
+    await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
+    assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
+    assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
+    stage = 'closed';
+    await pinned.getByText('Other terminal closed', { exact: true }).waitFor();
+    assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
+  } finally {
+    await page.close();
+  }
+});
+
+test('Session, Window, and Pane close menus confirm and send the scoped target', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6', index: 0, canClose: true, linked: true };
+  const session = { id: '$2', title: 'Close fixture', agentCount: 0, canClose: true, pane,
+    windows: [{ id: '@6', title: 'Shell', index: 0, canClose: true, panes: [pane] }] };
+  const retained = { id: '$3', title: 'Retained fixture', agentCount: 0, canClose: true, closeKey: '1.2.9.4', windows: [] };
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sessions: [session, retained], sidebar: { sessionRows: ['$2', '$3'] } };
+    assert.equal(method, 'close-target');
+    requests.push(input);
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      await page.goto(origin + '/sessions');
+      const tree = page.locator('#groups');
+      const sessionRow = tree.locator('.session-record').filter({ hasText: session.title });
+      await sessionRow.locator('.record-open').click();
+      const menu = page.locator('#overlay');
+      for (const [kind, row, expected] of [
+        ['Window', tree.locator('.session-window'), { session: '$2', window: '@6', linked: true }],
+        ['Session', sessionRow, { session: '$2' }],
+        ['Pane', tree.locator('.session-pane'), {}],
+      ]) {
+        await row.locator('.item-menu').click();
+        const close = menu.getByRole('button', { name: 'Close ' + kind, exact: true });
+        await close.click();
+        if (kind === 'Window') assert.match(await menu.locator('.sheet-copy').innerText(), /stays open in the other Sessions/);
+        const before = requests.length;
+        await menu.getByRole('button', { name: 'Cancel', exact: true }).click();
+        assert.equal(requests.length, before);
+        await row.locator('.item-menu').click();
+        await close.click();
+        const response = page.waitForResponse((res) => res.url().endsWith('/api/close') && res.ok());
+        await close.click();
+        await response;
+        assert.deepEqual(requests.at(-1), { scope: kind.toLowerCase(), node: 'local', pane: pane.key, ...expected });
+      }
+      await tree.locator('.session-record').filter({ hasText: retained.title }).locator('.item-menu').click();
+      const close = menu.getByRole('button', { name: 'Close Session', exact: true });
+      await close.click();
+      const response = page.waitForResponse((res) => res.url().endsWith('/api/close') && res.ok());
+      await close.click();
+      await response;
+      assert.deepEqual(requests.at(-1), { node: 'local', scope: 'session', session: retained.id, pane: retained.closeKey });
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+for (const mobile of [false, true]) {
+  test('task confirmations handle replies, retries, and viewer access on ' + (mobile ? 'mobile' : 'desktop'),
+    { skip: !playwright, timeout: 30_000 }, async (t) => {
+      const { origin, browser } = await fixture(t);
+      const id = '01944000-1111-7777-aaaa-555555555555';
+      const requester = { title: 'Task owner', thread: id };
+      const confirmation = { id, title: 'Check the source', message: 'Can we proceed?', participants: [requester] };
+      const task = { id: 10, state: 'blocked', title: 'Review the task' };
+      const options = {
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+        isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+      };
+      let item = confirmation;
+      let fail = true;
+      const writes = [];
+      const errors = [];
+      async function openPage(viewer) {
+        const page = await browser.newPage(options);
+        page.setDefaultTimeout(5000);
+        page.on('pageerror', (error) => errors.push(error));
+        await page.route('**/api/**', async (route) => {
+          const { pathname } = new URL(route.request().url());
+          if (pathname === '/api/session') {
+            return route.fulfill({ json: viewer ? { authenticated: true, role: 'viewer', nodes: ['local'], viewId: 'fixture-viewer' }
+              : { authenticated: true, loopback: true } });
+          }
+          if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
+            { id: 'local', name: 'Fixture', state: 'online', agents: [] },
+          ] } });
+          if (pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task], next: null } });
+          if (pathname === '/api/kanban/10') return route.fulfill({ json: { ...task, confirmations: [item], confirmationSkip: true } });
+          if (pathname === '/api/kanban/11') return route.fulfill({ json: { ...task, id: 11, title: 'Unrelated', confirmations: [] } });
+          if (pathname === '/api/kanban/12') return route.fulfill({ json: { ...task, id: 12, title: 'Legacy task' } });
+          if (pathname === '/api/kanban/10/confirmations') {
+            const input = route.request().postDataJSON();
+            writes.push(input);
+            if (fail) {
+              fail = false;
+              return route.fulfill({ status: 502, json: { error: 'Could not read or update confirmations.' } });
+            }
+            item = input.skip ? { ...confirmation, skippedAt: 10 }
+              : { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban',
+                awaitingDelivery: input.retry ? [] : [requester] } };
+            return route.fulfill({ json: item });
+          }
+          return route.fulfill({ json: {} });
+        });
+        return page;
+      }
+      const taskSection = (page) => page.getByRole('region', { name: 'Task confirmations' });
+      const page = await openPage(false);
+      const dialog = page.locator('#kanban-task-dialog');
+      const section = taskSection(page);
+      const row = section.locator('.confirmation-item');
+      for (const [taskId, title] of [[11, 'Unrelated'], [12, 'Legacy task']]) {
+        await page.goto(origin + '/kanban/' + taskId);
+        await dialog.getByRole('heading', { name: title }).waitFor();
+        await dialog.getByText('#' + taskId, { exact: true }).waitFor();
+        assert.equal(await section.count(), 0);
+      }
+
+      await page.goto(origin + '/kanban/10');
+      const summary = row.locator('summary');
+      await summary.getByText('Awaiting answer').waitFor();
+      if (mobile) await summary.tap();
+      else await summary.press('Enter');
+      const input = row.getByRole('textbox', { name: 'Your answer' });
+      const send = row.getByRole('button', { name: 'Submit answer' });
+      await input.fill('  Proceed  ');
+      if (mobile) await send.tap();
+      else await send.press('Enter');
+      await section.getByRole('status').getByText('Could not read or update confirmations.').waitFor();
+      assert.equal(await input.inputValue(), '  Proceed  ');
+      if (!mobile) assert.equal(await input.evaluate((element) => document.activeElement === element), true);
+
+      await send.click();
+      await summary.getByText('Awaiting delivery').waitFor();
+      await row.getByText('Answered from Kanban').waitFor();
+      await row.getByText('Proceed', { exact: true }).waitFor();
+      await row.getByRole('button', { name: 'Retry delivery' }).click();
+      await summary.getByText('Answered', { exact: true }).waitFor();
+      assert.equal(await row.getByRole('button', { name: 'Retry delivery' }).count(), 0);
+      assert.equal(await row.getByText('Proceed', { exact: true }).isVisible(), true);
+      assert.deepEqual(writes, [{ id, message: 'Proceed' }, { id, message: 'Proceed' }, { id, retry: true }]);
+
+      await page.reload();
+      await summary.getByText('Answered', { exact: true }).waitFor();
+      await summary.click();
+      await row.getByText('Proceed', { exact: true }).waitFor();
+      assert.equal(await dialog.locator('#kanban-task-body').evaluate((body) => body.scrollWidth <= body.clientWidth), true);
+
+      item = confirmation;
+      await page.reload();
+      await summary.getByText('Awaiting answer').waitFor();
+      await summary.click();
+      await row.getByRole('button', { name: 'Skip', exact: true }).click();
+      await summary.getByText('Skipped', { exact: true }).waitFor();
+      assert.deepEqual(writes.at(-1), { id, skip: true });
+      await page.reload();
+      await summary.getByText('Skipped', { exact: true }).waitFor();
+      assert.equal(await row.getByRole('button', { name: 'Submit answer' }).count(), 0);
+
+      await page.close();
+      const viewer = await openPage(true);
+      const viewerRow = taskSection(viewer).locator('.confirmation-item');
+      const viewerSummary = viewerRow.locator('summary');
+      item = confirmation;
+      await viewer.goto(origin + '/kanban/10');
+      await viewerSummary.getByText('Awaiting answer').waitFor();
+      await viewerSummary.click();
+      assert.equal(await viewerRow.getByRole('textbox', { name: 'Your answer' }).count(), 0);
+      assert.equal(await viewerRow.getByRole('button', { name: 'Submit answer' }).count(), 0);
+      assert.equal(await viewerRow.getByRole('button', { name: 'Skip', exact: true }).count(), 0);
+      item = { ...confirmation, resolution: { from: requester, message: 'Proceed', via: 'kanban', awaitingDelivery: [requester] } };
+      await viewer.reload();
+      await viewerSummary.getByText('Awaiting delivery').waitFor();
+      await viewerSummary.click();
+      await viewerRow.getByText('Proceed', { exact: true }).waitFor();
+      assert.equal(await viewerRow.getByRole('button', { name: 'Retry delivery' }).count(), 0);
+      assert.equal(writes.length, 4);
+      assert.deepEqual(errors, []);
+      await viewer.close();
+    });
+}
+
+test('chat shows message times and one elapsed footer per completed or stopped turn',
+  { skip: !playwright, timeout: 30_000 }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const thread = '01944000-1111-7777-aaaa-555555555555';
+    const agent = { id: 'agent-fixture', title: 'Timing fixture', kind: 'codex', state: 'idle', chat: true, thread,
+      pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+    const time = '2026-12-01T12:04:05.123Z';
+    const messages = [
+      { id: 1, role: 'user', text: 'When did this start?', time },
+      { id: 2, role: 'assistant', text: 'Checking now.', time },
+      { id: 3, role: 'assistant', text: 'Here is the result.', time },
+      { id: 5, role: 'workbench', text: 'Confirmed by the executor.', time, workbench: { kind: 'report', title: 'Verifier' } },
+      { id: 7, role: 'user', text: 'An older message without timing' },
+    ];
+    const turnTimings = [{ id: 4, time: Date.parse(time), durationMs: 134120 }, { id: 6, time: Date.parse(time), durationMs: 820 }];
+    for (const mobile of [false, true]) {
+      const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 },
+        isMobile: mobile, hasTouch: mobile, timezoneId: 'UTC', serviceWorkers: 'block' });
+      page.setDefaultTimeout(6500);
+
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { async writeText(text) {
+          if (window.fixtureClipboardFails) throw new Error('Clipboard unavailable');
+          window.fixtureClipboard = text;
+        } } });
+      });      await page.route('**/api/**', (route) => {
+        switch (new URL(route.request().url()).pathname) {
+          case '/api/session': return route.continue();
+          case '/api/workspace': return route.fulfill({ json: { nodes: [
+            { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] },
+          ] } });
+          case '/api/history': return route.fulfill({ json: { messages, before: null, stopped: [6], turnTimings } });
+          default: return route.fulfill({ json: {} });
+        }
+      });
+      await page.goto(origin + '/agents');
+      await page.locator('#groups .record-copy b').getByText(agent.title, { exact: true }).click();
+      const rows = page.locator('#messages > [data-history-id]');
+      const row = (id) => page.locator('#messages > [data-history-id="' + id + '"]');
+      await row(7).waitFor();
+      assert.deepEqual(await rows.evaluateAll((items) => items.map((item) => item.dataset.historyId)), ['1', '2', '3', '4', '5', '6', '7']);
+      assert.equal(await row(1).locator('time').getAttribute('datetime'), time);
+      assert.equal(await row(5).locator('.message-meta > time').getAttribute('datetime'), time);
+      assert.equal(await row(7).locator('time').count(), 0);
+      assert.match(await row(4).innerText(), /Worked for 2m 14s/);
+      assert.match(await row(6).innerText(), /Stopped\s*Worked for <1s/);
+      assert.equal(await page.locator('#messages .turn-timing').count(), 2);
+      assert.equal(await row(2).locator('time').count(), 0);
+      const overlay = page.locator('#overlay');
+      const drawer = overlay.locator(':scope[data-drawer][open] > .sheet');
+      const toast = page.locator('#toast');
+      async function holdMessage() {
+        await row(2).scrollIntoViewIfNeeded();
+        const { x, y, width, height } = await row(2).boundingBox();
+        const device = await page.context().newCDPSession(page);
+        await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
+        try {
+          await drawer.waitFor();
+          assert.deepEqual(await drawer.evaluate((sheet) => {
+            const { left, right } = sheet.getBoundingClientRect();
+            return [left, innerWidth - right, document.activeElement === sheet];
+          }), [12, 12, true]);
+        } finally {
+          await device.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          await device.detach();
+        }
+      }
+      if (mobile) {
+        await holdMessage();
+        assert.equal(await drawer.evaluate((sheet) => document.activeElement === sheet), true);
+        assert.equal(await drawer.locator('.sheet-row:is(:focus, :active)').count(), 0);
+        assert.equal(await page.locator('#messages.selecting').count(), 0);
+      } else {
+        await row(2).click({ button: 'right' });
+        await page.locator('#overlay:popover-open .message-menu-time').waitFor();
+      }
+      const exact = page.locator('#overlay .message-menu-time');
+      assert.match(await exact.innerText(), /12:04:05\s*PM UTC/);
+      assert.equal(await exact.getAttribute('datetime'), time);
+      if (mobile) {
+        const selection = () => page.evaluate(() => window.getSelection().toString());
+        assert.equal(await selection(), '');
+        const { left, right, centerY } = await exact.evaluate((time) => {
+          const range = document.createRange();
+          range.selectNodeContents(time);
+          const { left, right, top, height } = range.getBoundingClientRect();
+          return { left, right, centerY: top + height / 2 };
+        });
+        await page.mouse.move(left + 1, centerY);
+        await page.mouse.down();
+        await page.mouse.move(right + 1, centerY, { steps: 8 });
+        await page.mouse.up();
+        assert.equal(await selection(), '');
+        await page.keyboard.press('ArrowDown');
+        const reply = page.locator('#overlay').getByRole('button', { name: 'Reply with quote' });
+        assert.equal(await reply.evaluate((button) => document.activeElement === button), true);
+        await reply.tap();
+        await page.locator('#overlay').waitFor({ state: 'hidden' });
+        await page.locator('#draft-quote').getByText('Checking now.').waitFor();
+        await holdMessage();
+      }
+      await overlay.getByRole('button', { name: 'Copy message', exact: true }).click();
+      await toast.getByText('Message copied', { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.');
+      assert.equal(await page.locator('#messages.selecting').count(), 0);
+      if (!mobile) {
+        await toast.locator('#notification-dismiss').click();
+        await row(2).click({ button: 'right' });
+        await overlay.getByRole('button', { name: 'Select messages' }).click();
+        await row(3).locator('.message-pick').check();
+        const selectionReference = await page.evaluate(() => history.state.workbench);
+        const copy = page.locator('#copy-selection');
+        await page.evaluate(() => { window.fixtureClipboardFails = true; });
+        await copy.click();
+        await toast.getByText('Couldn’t copy the selected text.').waitFor();
+        assert.equal(await page.locator('#messages .message-pick:checked').count(), 2);
+        await toast.locator('#notification-dismiss').click();
+        await page.evaluate(() => { window.fixtureClipboardFails = false; });
+        await copy.click();
+        await toast.getByText('2 messages copied', { exact: true }).waitFor();
+        await copy.waitFor({ state: 'hidden' });
+        await page.waitForFunction((reference) => history.state.workbench !== reference, selectionReference);
+        assert.equal(await page.locator('#messages .message-pick:checked').count(), 0);
+        assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.\n\nHere is the result.');
+        assert.equal(await page.locator('#notification-count').isVisible(), false);
+        await page.locator('#notification-trigger').click();
+        assert.equal(await page.locator('#notification-list .notification-row').count(), 0);
+      }
+      await page.close();
+    }
+  });
+
+test('mobile chat reconnects its focused composer after a suspended IME or keyboard dismissal',
+  { skip: !playwright, timeout: 30_000 }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const thread = '01944000-1111-7777-aaaa-555555555555';
+    const agent = { id: 'composer-fixture', title: 'Composer fixture', kind: 'codex', state: 'idle', chat: true, thread,
+      pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+    const page = await browser.newPage({ viewport: { width: 390, height: 850 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.route('**/api/**', (route) => {
+      switch (new URL(route.request().url()).pathname) {
+        case '/api/session': return route.continue();
+        case '/api/workspace': return route.fulfill({ json: { nodes: [
+          { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent] },
+        ] } });
+        case '/api/history': return route.fulfill({ json: { messages: [], before: null } });
+        default: return route.fulfill({ json: {} });
+      }
+    });
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .record-copy b').getByText(agent.title, { exact: true }).tap();
+    const input = page.locator('#chat-input');
+    await input.fill('Keep this draft');
+    await input.evaluate((field) => {
+      field.addEventListener('blur', () => { field.dataset.blurs = String(Number(field.dataset.blurs || 0) + 1); });
+      field.dispatchEvent(new CompositionEvent('compositionstart'));
+    });
+    await input.tap();
+    assert.equal(await input.getAttribute('data-blurs'), null, 'an active composition can keep its focus');
+
+    await input.evaluate((field) => {
+      // The browser can restore the page before ending the old IME session.
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      field.setSelectionRange(0, 4, 'forward');
+      field.addEventListener('mousedown', (event) => event.preventDefault(), { once: true });
+    });
+    await input.tap();
+    assert.deepEqual(await input.evaluate((field) => [document.activeElement === field, field.dataset.blurs,
+      field.value, field.selectionStart, field.selectionEnd]), [true, '1', 'Keep this draft', 0, 4]);
+
+    await input.evaluate((field) => {
+      const viewport = window.visualViewport;
+      for (const height of [window.innerHeight - 270, window.innerHeight]) {
+        Object.defineProperty(viewport, 'height', { configurable: true, value: height });
+        viewport.dispatchEvent(new Event('resize'));
+      }
+      delete viewport.height;
+      field.setSelectionRange(field.value.length, field.value.length);
+    });
+    await input.tap();
+    assert.equal(await input.getAttribute('data-blurs'), '2', 'dismissed keyboard can be reopened on the next tap');
+    await page.keyboard.insertText(' now');
+    const draft = await input.inputValue();
+    assert.match(draft, /now/);
+    await page.reload();
+    await input.waitFor();
+    assert.equal(await input.inputValue(), draft);
+    await page.close();
   });
 
 test('chat activity shows both lists and refresh inserts late history in recorded order',
@@ -380,7 +1201,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await reopenWhileRefreshing(card);
     await card.click();
     await queue.getByText('Queued separately').waitFor();
-    assert.equal(await activity.locator('.chat-activity-heading').count(), 2);
+    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 2);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
     await pending.getByRole('button', { name: 'Submit answer' }).click();
@@ -429,6 +1250,171 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     assert.deepEqual(errors, []);
   });
 
+test('original confirmation messages load older context and Back restores the same open confirmation', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const id = '01944000-1111-7777-aaaa-555555555555';
+  const thread = '01944000-1111-7777-aaaa-555555555556';
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' };
+  const agent = { id: 'requester', title: 'Build requester', kind: 'codex', state: 'idle', pane, chat: true,
+    thread, confirmationThread: thread, confirmationCount: 1, direction: 'scope' };
+  const confirmation = { id, title: 'Approve scope', message: 'Use the wider scope?', participants: [{ title: agent.title, thread }],
+    createdAt: Date.parse('2026-01-01T12:00:03Z'), taskId: 10 };
+  const task = { id: 10, title: 'Review scope', state: 'blocked', confirmations: [confirmation],
+    owner: { direction: agent.direction, name: 'Scope' } };
+  let listedConfirmation = confirmation;
+  let showReceipt = true;
+  let showAnnouncement = true;
+  const message = (id, role, text, time, extras) => ({ id, role, text, time: '2026-01-01T12:' + time + 'Z', ...extras });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } });
+    if (url.pathname === '/api/history') return route.fulfill({ json: url.searchParams.has('before')
+      ? { before: null, messages: [
+        message(3, 'user', 'The original scope question', '00:00'),
+        message(4, 'assistant', 'I will review the draft and packaging artifacts.', '00:02',
+          { tools: [{ id: 5, name: 'exec', state: 'finished', confirmationRequestAt: confirmation.createdAt,
+            ...(showReceipt ? { confirmationRequests: [id] } : { invocation: confirmation.title + '\n' + confirmation.message }) }] }),
+        message(6, 'assistant', showAnnouncement ? 'Please choose an option in confirmation ' + id + '.' : 'Waiting for the decision', '00:04'),
+      ] } : { before: 100, messages: [message(100, 'assistant', 'Later discussion\n\n'.repeat(45), '30:00')] } });
+    if (url.pathname === '/api/confirmations') return route.fulfill({ json: { items: [listedConfirmation] } });
+    if (url.pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task] } });
+    if (url.pathname === '/api/kanban/10') return route.fulfill({ json: task });
+    return route.fulfill({ json: {} });
+  });
+  const activity = page.locator('.chat-activity-panel');
+  const kanban = page.locator('#kanban-task-dialog');
+  const openAndReturn = async (panel, useBrowserBack, sourceId) => {
+    const summary = panel.locator('.confirmation-item summary');
+    await summary.getByText(confirmation.title).waitFor();
+    if (await panel.locator('.confirmation-item').getAttribute('open') === null) await summary.click();
+    const draft = panel.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Draft answer to keep');
+    await panel.getByRole('button', { name: 'Open original message', exact: true }).click();
+    await panel.waitFor({ state: 'hidden' });
+    const original = page.locator('[data-history-id="' + sourceId + '"]');
+    const request = original.locator('.confirmation-context-card');
+    await request.getByRole('heading', { name: confirmation.title }).waitFor();
+    assert.equal(await request.getByText(confirmation.message, { exact: true }).isVisible(), true);
+    assert.equal(await request.evaluate((element) => document.activeElement === element), true);
+    await request.getByRole('button', { name: 'Open task #10', exact: true }).click();
+    await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await kanban.locator('#kanban-task-close').click();
+    await kanban.waitFor({ state: 'hidden' });
+    if (!showAnnouncement) assert.equal(await original.locator('.message-tools[open]').count(), 1);
+    assert.equal(await page.locator('.confirmation-context-card').count(), 1);
+    assert.equal(await page.locator('#messages').getByText('The original scope question').count(), 1);
+    assert.equal(await original.evaluate((element) => {
+      const area = document.querySelector('#history').getBoundingClientRect();
+      const row = element.getBoundingClientRect();
+      return row.bottom > area.top && row.top < area.bottom;
+    }), true);
+    if (useBrowserBack) await page.goBack();
+    else await page.getByRole('button', { name: 'Back to Confirmations', exact: true }).click();
+    await panel.waitFor();
+    assert.equal(await page.locator('.confirmation-context-card').count(), 0);
+    assert.equal(await panel.locator('.confirmation-item').getAttribute('open'), '');
+    assert.equal(await draft.inputValue(), 'Draft answer to keep');
+  };
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-activity').click();
+    await activity.locator('.confirmation-item summary').getByText(confirmation.title).click();
+    const draft = activity.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Preserved across the task modal');
+    await activity.getByRole('button', { name: 'Open task #10', exact: true }).click();
+    await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await kanban.locator('#kanban-task-close').click();
+    await draft.waitFor();
+    assert.equal(await draft.inputValue(), 'Preserved across the task modal');
+    await openAndReturn(activity, false, 6);
+    listedConfirmation = { ...confirmation, taskId: undefined, title: '#10 Approve scope' };
+    await page.reload();
+    await page.locator('#chat-activity').click();
+    await activity.locator('.confirmation-item summary').getByText(listedConfirmation.title).click();
+    await activity.getByRole('button', { name: 'Open task #10', exact: true }).click();
+    await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
+    await kanban.locator('#kanban-task-close').click();
+    await activity.getByRole('button', { name: 'Open original message', exact: true }).waitFor();
+    assert.equal(await page.locator('#kanban-task-dialog').isVisible(), false);
+
+    showReceipt = false;
+    showAnnouncement = false;
+    await page.goto(origin + '/kanban/10');
+    await openAndReturn(kanban, true, 4);
+    assert.equal(new URL(page.url()).pathname, '/kanban/10');
+  } finally {
+    await page.close();
+  }
+});
+
+test('Conversation activity tracks live blocked Executors and opens their terminal', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = (id, parent) => ({
+    key: '1.2.3.' + id, pane: '%' + id, window: '@' + id, session: '$2', direction: 'build',
+    ...(parent && { directionParent: '%' + parent }),
+  });
+  const owner = { id: 'owner', title: 'Build direction', kind: 'codex', state: 'idle', pane: pane(4),
+    direction: 'build', expert: true, chat: true, thread: '01944000-1111-7777-aaaa-555555555555' };
+  const executor = { id: 'executor', title: 'Compile Executor', kind: 'codex', pane: pane(5, 4), chat: true,
+    direction: 'build', directionMemberKind: 'subowner', thread: '01944000-1111-7777-aaaa-555555555556' };
+  const other = { ...executor, id: 'other', title: 'Unrelated Executor', state: 'blocked', direction: 'elsewhere',
+    pane: { ...pane(6), session: '$6', direction: 'elsewhere' } };
+  const session = { id: '$2', title: owner.title, windows: [{ panes: [owner.pane, executor.pane] }] };
+  let blocked = true;
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatQueue: true,
+      agents: [owner, { ...executor, state: blocked ? 'blocked' : 'idle',
+        ...(blocked && { blockedReason: 'hook_review' }) }, other], sessions: [session],
+    }] } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [{ id: 1, role: 'user', text: 'Build it.' }] } });
+    if (pathname === '/api/chat-queue') return route.fulfill({ json: { thread: owner.thread, items: [] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(owner.title, { exact: true }).click();
+    const trigger = page.locator('#chat-activity');
+    const prompt = page.getByRole('button', { name: 'Compile Executor Blocked · Hook review' });
+    await trigger.click();
+    await page.getByRole('heading', { name: /Executors need attention/ }).waitFor();
+    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await page.locator('#messages').getByText('Build it.').count(), 1);
+    assert.equal(await page.locator('#messages').getByText('Compile Executor').count(), 0);
+    assert.equal(await page.locator('.chat-activity-panel').getByText(other.title).count(), 0);
+    await prompt.click();
+    await page.locator('#agent-terminal-target').getByText(executor.title).waitFor();
+    await page.locator('#agent-terminal-back').click();
+    await page.locator('#agent-terminal').waitFor({ state: 'hidden' });
+    assert.equal(await trigger.evaluate((element) => element === document.activeElement), true);
+    await trigger.click();
+    await prompt.waitFor();
+    blocked = false;
+    await prompt.waitFor({ state: 'hidden' });
+    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity');
+    blocked = true;
+    await prompt.waitFor();
+    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await prompt.count(), 1);
+  } finally {
+    await page.close();
+  }
+});
+
 test('workspace search groups records and opens Kanban tasks from every page', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -456,7 +1442,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
       if (pathname === '/api/kanban/index') {
         indexReads++;
-        return route.fulfill({ json: { tasks: [task] } });
+        return route.fulfill({ json: { tasks: new URL(route.request().url()).searchParams.has('node') ? [] : [task] } });
       }
       if (pathname === '/api/kanban') return route.fulfill({ json: { tasks: [], next: null } });
       if (pathname === '/api/kanban/18') return route.fulfill({ json: { ...task, description: 'Ship the changes' } });
@@ -466,8 +1452,8 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       const resultList = page.locator('#workspace-search-results');
       const input = page.locator('#workspace-search input');
       const trigger = page.locator('#search-trigger');
-      const card = page.locator('#kanban-task-dialog');
-      for (const view of ['agents', 'sessions', 'kanban']) {
+      const card = page.locator('#task-view');
+      for (const view of ['agents', 'sessions', 'tasks']) {
         await page.goto(origin + '/' + view);
         await trigger.click();
         await input.fill('release');
@@ -484,9 +1470,9 @@ test('workspace search groups records and opens Kanban tasks from every page', {
         assert.match(await resultList.locator('[aria-selected="true"]').innerText(), /Release checklist/);
         if (mobile) await resultList.getByText(task.title, { exact: true }).tap();
         else await input.press('Enter');
-        await card.getByText(task.title, { exact: true }).waitFor();
+        await page.locator('#task-view-title').getByText(task.title, { exact: true }).waitFor();
         await card.getByText('Ship the changes').waitFor();
-        assert.equal(new URL(page.url()).pathname, '/kanban/18');
+        assert.equal(new URL(page.url()).pathname, '/tasks/18');
       }
       assert.equal(indexReads, 3);
 
@@ -521,19 +1507,1222 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       await page.locator('#modules').click();
       await page.locator('#machine').click();
       await page.locator('#sheet-body').getByText('Remote machine', { exact: true }).click();
+      const scopedIndex = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === '/api/kanban/index' && url.searchParams.get('node') === 'remote';
+      });
       await trigger.click();
+      await scopedIndex;
       await input.fill('release');
       await resultList.getByText('Release remote agent', { exact: true }).waitFor();
       assert.equal(await resultList.getByText('Release agent', { exact: true }).count(), 0);
       assert.equal(await resultList.getByRole('group', { name: 'Tasks', exact: true }).count(), 0);
-      assert.equal(indexReads, 4);
+      assert.equal(indexReads, 5);
     } finally {
       await page.close();
     }
   }
 });
 
-test('pending confirmations stay before the direction disclosure and keep pinned grips aligned', {
+for (const mobile of [false, true]) {
+  test('shared Tasks use machine scope and resolve assignees and requesters on ' + (mobile ? 'mobile' : 'desktop'), {
+    skip: !playwright, timeout: 50_000,
+  }, async (t) => {
+    const { origin, browser } = await fixture(t);
+    const id = (suffix) => '01944000-1111-7777-aaaa-55555555555' + suffix;
+    const direction = id(1), executorThread = id(2);
+    const agent = (number, thread, props = {}) => ({
+      id: 'agent-' + number, title: 'Same Agent', kind: 'codex', chat: true, state: 'idle',
+      direction, thread, confirmationThread: thread, ...props,
+      pane: { key: '1.2.3.' + number, session: '$2', window: '@3', pane: '%' + number },
+    });
+    const localOwner = agent(1, id(3), { expert: true });
+    const localRequester = agent(2, executorThread);
+    const owner = agent(3, id(4), { expert: true });
+    const executor = agent(4, executorThread, { direction: id(5), confirmationCount: 3 });
+    const alias = agent(5, id(6), { threadAlias: executorThread });
+    const nodes = [
+      { id: 'local', name: 'Fixture', agents: [localOwner, localRequester] },
+      { id: 'owner-node', name: 'Coordination', agents: [owner] },
+      { id: 'executor-node', name: 'Compute', agents: [executor, alias] },
+    ].map((node) => ({ ...node, state: 'online', snapshotAvailable: true }));
+    const requester = { thread: executorThread, title: 'Same Agent' };
+    const confirmation = (confirmationId, title) => ({
+      id: confirmationId, title, message: 'Please verify the input.', taskId: 21, participants: [requester],
+    });
+    const remoteRequest = { ...confirmation(id(7), 'Remote request'), node: 'executor-node' };
+    const localRequest = confirmation(id(8), 'Legacy request');
+    const sharedActivity = { ...confirmation(id(9), 'Shared remote activity'), sharedTask: true };
+    const legacyActivity = confirmation(id('a'), 'Legacy remote activity');
+    const incompleteActivity = { ...confirmation(id('b'), '#21 Older request'), sharedTask: true, taskId: undefined };
+    const crossTask = {
+      id: 21, title: 'Release cross-machine', state: 'blocked', node: 'executor-node',
+      owner: { direction, name: 'Same Agent', node: 'owner-node' },
+      executor: { thread: executorThread, title: 'Same Agent', node: 'executor-node' },
+      delivery: { queuedAt: null },
+    };
+    const oldTask = { id: 22, title: 'Release legacy local', state: 'blocked', owner: { direction, name: 'Same Agent' } };
+    const unassigned = { id: 23, title: 'Release unassigned', state: 'blocked', node: null };
+    const ownerTask = { id: 24, title: 'Release coordination', state: 'blocked', node: 'owner-node' };
+    const tasks = [crossTask, oldTask, unassigned, ownerTask];
+    const writes = [];
+    const reads = [];
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    page.setDefaultTimeout(6500);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error));
+    await page.route('**/api/**', (request) => {
+      const url = new URL(request.request().url());
+      const node = url.searchParams.get('node');
+      if (url.pathname === '/api/session') return request.continue();
+      if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes } });
+      if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks, sort: 'number-desc' } });
+      if (['/api/kanban', '/api/kanban/index'].includes(url.pathname)) {
+        reads.push([url.pathname, node]);
+        const visible = tasks.filter(({ node: taskNode = 'local' }) => !node || taskNode === null || taskNode === node);
+        const results = url.pathname === '/api/kanban/index'
+          ? visible.map(({ id, title, state }) => ({ id, title, state })) : visible;
+        return request.fulfill({ json: { tasks: results, next: null } });
+      }
+      if (url.pathname === '/api/kanban/21') return request.fulfill({ json: { ...crossTask, confirmations: [remoteRequest, localRequest] } });
+      if (url.pathname === '/api/kanban/22') return request.fulfill({ json: oldTask });
+      if (url.pathname === '/api/kanban/21/confirmations') {
+        writes.push(request.request().postDataJSON());
+        return request.fulfill({ json: { ...confirmation(id(7), 'Remote request'),
+          resolution: { from: requester, message: 'Approved', via: 'kanban', awaitingDelivery: [] } } });
+      }
+      if (url.pathname === '/api/confirmations') {
+        return request.fulfill({ json: { items: node === 'executor-node'
+          ? [sharedActivity, legacyActivity, incompleteActivity] : [] } });
+      }
+      if (url.pathname === '/api/history') return request.fulfill({ json: { messages: [] } });
+      return request.fulfill({ json: {} });
+    });
+    const taskRows = page.locator('#task-rows');
+    const board = page.locator('#kanban-board-dialog');
+    const detail = page.locator('#task-view');
+    const searchResults = page.locator('#workspace-search-results');
+    const chooseMachine = async (name) => {
+      await page.locator('#modules').click();
+      await page.locator('#machine').click();
+      await page.locator('#sheet-body').getByText(name, { exact: true }).click();
+    };
+    const openAgent = async (node, target, action) => {
+      const history = page.waitForRequest((request) => {
+        const url = new URL(request.url());
+        return url.pathname === '/api/history' && url.searchParams.get('node') === node
+          && url.searchParams.get('agent') === target.id && url.searchParams.get('thread') === target.thread;
+      });
+      await action();
+      await history;
+      await page.locator('#detail-name').getByText(target.title, { exact: true }).waitFor();
+    };
+    try {
+      await page.goto(origin + '/tasks');
+      for (const task of tasks) await taskRows.getByText(task.title, { exact: true }).waitFor();
+      await taskRows.locator('[data-task="21"]').getByText(/Awaiting delivery/).waitFor();
+      await page.locator('#kanban-trigger').click();
+      await board.locator('.kanban-scope').getByText('All machines', { exact: true }).waitFor();
+      await board.getByText(oldTask.title, { exact: true }).waitFor();
+      assert.ok(reads.some(([path, node]) => path === '/api/kanban' && node === null));
+      await page.locator('#kanban-close').click();
+
+      await chooseMachine('Compute');
+      await taskRows.getByText(unassigned.title, { exact: true }).waitFor();
+      assert.equal(await taskRows.getByText(oldTask.title, { exact: true }).count(), 0);
+      assert.equal(await taskRows.getByText(ownerTask.title, { exact: true }).count(), 0);
+      await page.locator('#kanban-trigger').click();
+      await board.locator('.kanban-scope').getByText('Compute', { exact: true }).waitFor();
+      await board.getByText(unassigned.title, { exact: true }).waitFor();
+      const card = board.locator('.kanban-card').filter({ hasText: crossTask.title });
+      await card.getByText('Awaiting delivery', { exact: true }).waitFor();
+      assert.equal(await board.getByText(oldTask.title, { exact: true }).count(), 0);
+      assert.ok(reads.some(([path, node]) => path === '/api/kanban' && node === 'executor-node'));
+      const ownerHref = await card.getByRole('link', { name: 'Open Owner Same Agent · Coordination' }).getAttribute('href');
+      const executorHref = await card.getByRole('link', { name: 'Open Executor Same Agent · Compute' }).getAttribute('href');
+      assert.equal(new URL(ownerHref, origin).searchParams.get('node'), 'owner-node');
+      assert.equal(new URL(executorHref, origin).searchParams.get('node'), 'executor-node');
+      await page.locator('#kanban-close').click();
+
+      await page.locator('#search-trigger').click();
+      await page.locator('#workspace-search input').fill('release');
+      await searchResults.getByText(unassigned.title, { exact: true }).waitFor();
+      assert.equal(await searchResults.getByText(oldTask.title, { exact: true }).count(), 0);
+      assert.ok(reads.some(([path, node]) => path === '/api/kanban/index' && node === 'executor-node'));
+      await searchResults.getByText(crossTask.title, { exact: true }).click();
+      await detail.getByText('Awaiting delivery', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).pathname, '/tasks/21');
+      const executorLink = detail.getByRole('link', { name: 'Open Executor Same Agent · Compute' });
+      await openAgent('executor-node', executor, () => executorLink.click());
+      await page.locator('#chat-activity').click();
+      const activity = page.locator('.chat-activity-panel');
+      const sharedRow = activity.locator('.confirmation-item').filter({ hasText: sharedActivity.title });
+      await sharedRow.locator('summary').click();
+      await sharedRow.getByRole('button', { name: 'Open task #21', exact: true }).click();
+      const taskDialog = page.locator('#kanban-task-dialog');
+      await taskDialog.getByRole('heading', { name: crossTask.title, exact: true }).waitFor();
+      await page.locator('#kanban-task-close').click();
+
+      for (const item of [legacyActivity, incompleteActivity]) {
+        const row = activity.locator('.confirmation-item').filter({ hasText: item.title });
+        await row.locator('summary').click();
+        assert.equal(await row.getByRole('button', { name: 'Open task #21', exact: true }).count(), 0);
+      }
+      const legacyRow = activity.locator('.confirmation-item').filter({ hasText: legacyActivity.title });
+      await legacyRow.getByRole('button', { name: 'Open original message' }).click();
+      const requestContext = page.locator('.confirmation-context-card');
+      await requestContext.getByText(legacyActivity.title, { exact: true }).waitFor();
+      assert.equal(await requestContext.getByRole('button', { name: 'Open task #21', exact: true }).count(), 0);
+
+      await openAgent('owner-node', owner, () => page.goto(origin + ownerHref));
+      await openAgent('executor-node', executor, () => page.goto(origin + executorHref));
+
+      await page.goto(origin + '/tasks/22');
+      const legacyLink = detail.getByRole('link', { name: 'Open Owner Same Agent', exact: true });
+      assert.equal(new URL(await legacyLink.getAttribute('href'), origin).searchParams.has('node'), false);
+      await openAgent('local', localOwner, () => legacyLink.click());
+
+      await page.goto(origin + '/tasks/21');
+      const remoteItem = detail.locator('.confirmation-item').filter({ hasText: 'Remote request' });
+      await remoteItem.locator('summary').click();
+      await remoteItem.getByRole('textbox', { name: 'Your answer' }).fill('Approved');
+      await remoteItem.getByRole('button', { name: 'Submit answer' }).click();
+      await remoteItem.getByText('Answered from Kanban').waitFor();
+      assert.deepEqual(writes, [{ id: id(7), message: 'Approved' }]);
+      await openAgent('executor-node', executor, () => remoteItem.getByRole('button', { name: 'Open original message' }).click());
+      await page.locator('.confirmation-context-card').getByText('Remote request', { exact: true }).waitFor();
+      await page.locator('.confirmation-context-card').getByRole('button', { name: 'Open task #21', exact: true }).waitFor();
+      await page.goBack();
+      await detail.locator('.confirmation-item[open]').getByText('Remote request', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).pathname, '/tasks/21');
+      const legacyItem = detail.locator('.confirmation-item').filter({ hasText: 'Legacy request' });
+      await legacyItem.locator('summary').click();
+      await openAgent('local', localRequester, () => legacyItem.getByRole('button', { name: 'Open original message' }).click());
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+test('Direction and Subdirection expand launch fields inline with independent saved configurations', {
+  skip: !playwright, timeout: 40_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = '01944000-1111-7777-aaaa-555555555555';
+  const pane = { key: '1.2.4.5', session: '$2', window: '@3', pane: '%4', direction, windowIndex: 1, index: 0 };
+  const managed = { id: '$2', title: 'Managed fixture', pane, windows: [] };
+  const node = {
+    id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+    agentSessionCreation: true, directionSubdirectionCreation: true,
+    sidebar: { launchProfiles: true, launchTool: 'codex', directionLaunch: true },
+    sessions: [managed], agents: [],
+  };
+  const lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: false };
+  const lastAgent = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'xhigh', no_fast: true };
+  const expectedExecutor = { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' };
+  const providers = [
+    { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true },
+    { id: 'claude', name: 'Claude Code', managed: true,
+      models: [{ id: 'sonnet', label: 'Sonnet', efforts: ['low', 'high'] }] },
+    { id: 'antigravity', name: 'Antigravity', managed: true,
+      models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
+  ];
+  const writes = [];
+  const createdPane = { ...pane, key: '1.2.5.6', session: '$3', window: '@5', pane: '%6', directionExpert: true };
+  const title = 'A new direction';
+  let publish = false;
+  const options = { providers, lastDirection, lastAgent, models: [{ id: 'gpt-6.2-sol', label: 'gpt-6.2-sol', efforts: ['high', 'xhigh', 'ultra'] },
+    { id: 'gpt-6-luna', label: 'gpt-6-luna', efforts: ['low', 'max'] }] };
+  const installRoutes = (page) => page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') {
+      const machines = publish ? { ...node, sessions: [...node.sessions, { id: '$3', title, pane: createdPane, windows: [] }],
+        agents: [{ id: 'new-owner', title, kind: 'codex', chat: true, state: 'idle', pane: createdPane }] } : node;
+      return route.fulfill({ json: { nodes: [machines] } });
+    }
+    if (pathname === '/api/agent-launch-options') return route.fulfill({ json: options });
+    if (['/api/agents', '/api/subdirections'].includes(pathname)) {
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({ status: 201, json: pathname === '/api/agents' ? { pane: createdPane } : {} });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  await installRoutes(page);
+  const sheet = page.locator('#sheet-body');
+  const editor = sheet.locator('.launch-profile-editor');
+  const choose = sheet.getByRole('button', { name: 'Choose configuration…', exact: true });
+  const pick = async (name, value) => {
+    await editor.getByRole('button', { name }).click();
+    await page.locator('#picker-options').getByRole('button', { name: value, exact: true }).click();
+  };
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#new-agent').click();
+    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
+    await sheet.getByRole('button', { name: 'Direction', exact: true }).click();
+    await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
+    assert.equal(await choose.locator('svg').count(), 1);
+    assert.equal(await choose.textContent(), '');
+    await choose.click();
+    await editor.locator('button[aria-label^="Model"]').waitFor();
+    assert.equal(await editor.evaluate((el) => el.closest('dialog').id), 'overlay');
+    assert.equal(await choose.getAttribute('aria-expanded'), 'true');
+    assert.equal(await editor.locator('select, datalist').count(), 0);
+    await pick(/^Model · /, 'Custom model');
+    await editor.getByRole('textbox', { name: 'Custom model' }).fill('my-codex-model');
+    assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · CLI default for this model' }).isDisabled(), true);
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    assert.equal(await choose.getAttribute('aria-expanded'), 'false');
+    await sheet.getByText(/Custom · Codex · my-codex-model · YOLO/).waitFor();
+    await sheet.getByRole('button', { name: 'Use last configuration' }).click();
+    await choose.click();
+    await pick(/^Model · /, 'gpt-6-luna');
+    await editor.getByRole('button', { name: 'Reasoning effort · CLI default' }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'low', 'max']);
+    await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
+    await editor.getByRole('button', { name: 'Reasoning effort · max' }).press('Escape');
+    await editor.waitFor({ state: 'hidden' });
+    await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
+
+    await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
+    await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
+    const progress = page.locator('.creation-progress:popover-open');
+    await progress.getByText('Starting Agent on Fixture…').waitFor();
+    assert.equal((await page.locator('#groups').textContent()).includes(title), false);
+    publish = true;
+    await page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
+    await progress.waitFor({ state: 'hidden' });
+    assert.deepEqual(writes[0], { node: 'local', newSession: title, role: 'direction', profile: lastDirection });
+
+    await page.locator('#new-agent').click();
+    await sheet.getByRole('button', { name: 'Subdirection', exact: true }).click();
+    await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
+    await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
+    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Fast off/).waitFor();
+    await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
+    await choose.click();
+    await editor.getByRole('button', { name: /^Model · / }).waitFor();
+    const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
+    assert.equal(await submit.isDisabled(), true);
+    await pick(/^CLI · /, 'Claude Code');
+    await pick(/^Model · /, 'Sonnet');
+    assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
+    await pick(/^Reasoning effort · /, 'high');
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    const response = page.waitForResponse('**/api/subdirections');
+    await submit.click();
+    await response;
+    assert.deepEqual(writes[1], { node: 'local', session: '$2', direction, name: 'A new executor', profile: expectedExecutor });
+  } finally {
+    await page.close();
+  }
+
+  for (const { width, height, expected } of [{ width: 390, height: 844, expected: 'bottom' },
+    { width: 800, height: 1024, expected: 'centered' }]) {
+    const touch = await browser.newPage({ viewport: { width, height }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+    touch.setDefaultTimeout(6000);
+    try {
+      await installRoutes(touch);
+      await touch.goto(origin + '/agents');
+      await touch.locator('#new-agent').tap();
+      const parent = touch.locator('#overlay[open][data-presentation="' + expected + '"]');
+      await parent.getByRole('button', { name: 'Direction', exact: true }).tap();
+      await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
+      const form = parent.locator('.launch-profile-editor');
+      await form.waitFor();
+      const bounds = await parent.locator('.sheet').first().boundingBox();
+      if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
+      else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
+      await form.getByRole('button', { name: /^Model · / }).tap();
+      const picker = touch.locator('#picker-dialog[open][data-presentation="' + expected + '"]');
+      await picker.getByRole('button', { name: 'CLI default', exact: true }).tap();
+      assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
+      await form.getByRole('button', { name: 'Use this configuration' }).tap();
+      await parent.getByText(/Custom · Codex · CLI default/).waitFor();
+    } finally { await touch.close(); }
+  }
+});
+
+test('a standalone CLI in a new Session window uses its own model and effort catalog', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const anchor = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5', windowName: 'Shell', index: 0 };
+  const created = { ...anchor, key: '1.2.8.17', pane: '%8', window: '@9', windowName: 'Claude Code' };
+  const models = [
+    { id: 'sonnet', label: 'Sonnet', efforts: ['low', 'medium', 'high'], loadPercent: 156 },
+    { id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] },
+  ];
+  let launched;
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sidebar: { launchProfiles: true },
+      sessions: [{ id: anchor.session, title: 'Launch tools', pane: anchor, agentCount: 0,
+        windows: (launched ? [anchor, created] : [anchor]).map((pane, index) => ({ id: pane.window, title: pane.windowName, panes: [pane], index })) }],
+      agents: [],
+    }] } });
+    if (url.pathname === '/api/agent-launch-options') {
+      assert.equal(url.searchParams.get('target'), 'agent');
+      return route.fulfill({ json: { providers: [
+        { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
+        { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
+      ] } });
+    }
+    if (url.pathname === '/api/agents') {
+      launched = route.request().postDataJSON();
+      return route.fulfill({ status: 201, json: { pane: created } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  const select = async (scope, control, option) => {
+    await scope.getByRole('button', { name: control }).click();
+    await page.locator('#picker-options').getByRole('button', { name: option, exact: true }).click();
+  };
+  try {
+    await page.goto(origin + '/sessions');
+    await page.locator('#new-agent').click();
+    const form = page.locator('#sheet-body');
+    await form.getByRole('button', { name: 'Window', exact: true }).click();
+    await select(form, 'Open in window · Terminal', 'Agent');
+    await form.getByText(/Defaults · Codex · CLI default/).waitFor();
+    await form.getByRole('button', { name: 'Choose configuration…' }).click();
+    const editor = form.locator('.launch-profile-editor');
+    await select(editor, 'CLI · Codex', 'Claude Code');
+    assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
+    assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
+    await select(editor, 'Model · CLI default', 'Opus');
+    await select(editor, 'Reasoning effort · CLI default', 'max');
+    await select(editor, 'Model · Opus', 'Sonnet Load 156%');
+    await editor.getByRole('button', { name: 'Reasoning effort · CLI default' }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'low', 'medium', 'high']);
+    await page.locator('#picker-options').getByRole('button', { name: 'high', exact: true }).click();
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await form.getByRole('button', { name: 'Create Window', exact: true }).click();
+    await page.locator('#term').waitFor();
+    assert.equal(await page.locator('#terminal-pane').evaluate((button) => button.value), created.key);
+    assert.deepEqual(launched, { node: 'local', session: anchor.session, pane: anchor.key,
+      profile: { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' } });
+  } finally { await page.close(); }
+});
+
+test('a created Terminal opens the authoritative pane once its Session appears', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const pane = { key: '1.2.3.14', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, owned: true };
+  const shell = { id: pane.session, title: 'Fixture terminal', pane, agentCount: 0,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  let publish = false;
+  let writes = 0;
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, terminalSessionCreation: true,
+      sessions: publish ? [shell] : [], agents: [],
+    }] } });
+    if (pathname === '/api/sessions') {
+      writes++;
+      assert.deepEqual(route.request().postDataJSON(), { node: 'local', name: shell.title });
+      return route.fulfill({ status: 201, json: pane });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/sessions');
+    await page.locator('#new-agent').click();
+    const form = page.locator('#sheet-body');
+    await form.getByRole('button', { name: 'Session', exact: true }).click();
+    await form.getByRole('textbox', { name: 'Session name' }).fill(shell.title);
+    await form.getByRole('button', { name: 'Create Session', exact: true }).click();
+    const progress = page.locator('.creation-progress:popover-open');
+    await progress.getByText('Create Session…').waitFor();
+    assert.equal(await page.locator('#term').isVisible(), false);
+    assert.equal((await page.locator('#groups').textContent()).includes(shell.title), false);
+    publish = true;
+    await page.locator('#detail-name').getByText(shell.title, { exact: true }).waitFor();
+    await page.locator('#term').waitFor();
+    assert.equal(await page.locator('#terminal-pane').evaluate((button) => button.value), pane.key);
+    await progress.waitFor({ state: 'hidden' });
+    assert.equal(writes, 1);
+  } finally { await page.close(); }
+});
+
+test('the Web terminal leaves cursor position replies to tmux and still sends keyboard input', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5500);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 80, rows: 24 };
+  const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const input = [];
+  const typed = Promise.withResolvers();
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.onMessage((message) => {
+      const packet = JSON.parse(message);
+      if (packet.type === 'input') {
+        input.push(packet.data);
+        if (packet.data === 'x') typed.resolve();
+      }
+      if (packet.type === 'take') {
+        socket.send(JSON.stringify({ writable: true }));
+        socket.send(JSON.stringify({ data: Buffer.from('\x1b[').toString('base64') }));
+        socket.send(JSON.stringify({ data: Buffer.from('6nProbe rendered').toString('base64') }));
+      }
+    });
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+  });
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [], agents: [agent],
+    }] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-provider-terminal').click();
+    await page.getByRole('button', { name: 'Enable input' }).click();
+    await page.locator('#term-screen').getByText('Probe rendered', { exact: true }).waitFor();
+    await page.locator('#term-screen .xterm-helper-textarea').press('x');
+    await typed.promise;
+    assert.deepEqual(input, ['x']);
+  } finally { await page.close(); }
+});
+
+test('the Codex composer waits for native input and the detail header opens Terminal', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'codex-starting', kind: 'codex', title: 'Starting Codex', pane, state: 'idle', chat: true };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(7000);
+    let ready = false;
+    const firstRead = Promise.withResolvers();
+    const writes = [];
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      assert.equal(new URL(socket.url()).searchParams.get('pane'), pane.key);
+      socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+    });
+    await page.route('**/api/**', async (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+      }] } });
+      if (pathname === '/api/chat-settings') {
+        await route.fulfill({ json: { inputReady: ready } });
+        firstRead.resolve();
+        return;
+      }
+      if (pathname === '/api/prompt') {
+        writes.push(route.request().postDataJSON().text);
+        return route.fulfill({ json: { submittedAt: Date.now() } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const chatPath = new URL(page.url()).pathname;
+      const header = page.locator('#detail > header');
+      const opener = header.getByRole('button', { name: 'Open terminal', exact: true });
+      const dialog = page.locator('#agent-terminal[open]');
+      const input = page.locator('#chat-input');
+      const send = page.locator('#send');
+      await opener.waitFor();
+      assert.equal(await opener.evaluate((button) => button.nextElementSibling?.id), 'chat-menu');
+      const terminalPosition = await opener.boundingBox();
+      const menuPosition = await header.locator('#chat-menu').boundingBox();
+      assert.ok(terminalPosition.x + terminalPosition.width <= menuPosition.x);
+      assert.equal(terminalPosition.y, menuPosition.y);
+      assert.equal(await page.locator('#composer-label #chat-provider-terminal').count(), 0);
+      await input.fill('Saved while initializing');
+      await firstRead.promise;
+      assert.equal(await send.isDisabled(), true);
+      await input.press('Enter');
+      assert.deepEqual(writes, []);
+      await opener.click();
+      await dialog.waitFor();
+      ready = true;
+      await page.locator('#agent-terminal-back').click();
+      await dialog.waitFor({ state: 'hidden' });
+      assert.equal(new URL(page.url()).pathname, chatPath);
+      assert.equal(await opener.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await input.inputValue(), 'Saved while initializing');
+      await send.click();
+      await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+      assert.deepEqual(writes, ['Saved while initializing']);
+    } finally { await page.close(); }
+  }
+});
+
+test('the composer explains the paused-goal decision and preserves a draft when returning from Terminal', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+  page.setDefaultTimeout(7000);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const agent = { id: 'codex-goal', kind: 'codex', title: 'Goal fixture', pane, state: 'idle', chat: true, thread,
+    chatFeatures: { goal: true } };
+  let goal = { status: 'paused', objective: 'Check the current conversation' };
+  let pending = true;
+  const writes = [];
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    if (path === '/api/chat-settings') {
+      assert.equal(new URL(route.request().url()).searchParams.get('thread'), thread);
+      return route.fulfill({ json: { inputBlock: pending ? 'goal_resume' : null, inputReady: !pending, goal } });
+    }
+    if (path === '/api/prompt') {
+      writes.push(route.request().postDataJSON().text);
+      return route.fulfill({ json: { submittedAt: Date.now() } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
+    await page.locator('#chat-status').getByText('Blocked', { exact: true }).waitFor();
+    await page.locator('#chat-blocked-message').getByText(/resume a paused goal/).waitFor();
+    await page.locator('#chat-goal-status').getByText('Goal · Paused', { exact: true }).waitFor();
+    assert.equal(await page.locator('#chat-goal-objective').textContent(), goal.objective);
+    assert.ok((await page.locator('#chat-goal').boundingBox()).y < (await page.locator('#chat-input').boundingBox()).y);
+    const input = page.locator('#chat-input');
+    const send = page.locator('#send');
+    await input.fill('Keep the draft');
+    assert.equal(await send.isDisabled(), true);
+    assert.deepEqual(writes, []);
+    await page.locator('#chat-open-terminal').tap();
+    await page.locator('#agent-terminal[open]').waitFor();
+    pending = false;
+    goal = { ...goal, status: 'active' };
+    await page.locator('#agent-terminal-back').tap();
+    await page.locator('#chat-status').getByText('Idle', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Keep the draft');
+    await send.tap();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+    assert.deepEqual(writes, ['Keep the draft']);
+    await page.locator('#chat-goal-status').getByText('Goal · Active', { exact: true }).waitFor();
+    goal = null;
+    await page.locator('#chat-goal').waitFor({ state: 'hidden' });
+  } finally { await page.close(); }
+});
+
+test('a working Codex conversation explains tmux copy mode and recovers its draft', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1200, height: 800 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(7000);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', inMode: true };
+  const agent = { id: 'codex-copy-mode', kind: 'codex', title: 'Copy mode fixture',
+    state: 'working', chat: true, thread: '01944000-1111-7777-aaaa-555555555555', pane };
+  const writes = [];
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    assert.equal(new URL(socket.url()).searchParams.get('pane'), pane.key);
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: true }));
+  });
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !pane.inMode } });
+    if (path === '/api/prompt') {
+      writes.push(route.request().postDataJSON().text);
+      return route.fulfill({ json: { submittedAt: Date.now() } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-status').getByText('Working', { exact: true }).waitFor();
+    await page.locator('#chat-blocked-message').getByText(/Exit the tmux terminal mode/).waitFor();
+    const input = page.locator('#chat-input');
+    await input.fill('Send after leaving copy mode');
+    assert.equal(await page.locator('#send').isDisabled(), true);
+    assert.equal(await page.locator('#stop-agent').isVisible(), false);
+    await input.press('Enter');
+    assert.deepEqual(writes, []);
+
+    await page.locator('#chat-open-terminal').click();
+    await page.locator('#agent-terminal[open]').waitFor();
+    pane.inMode = false;
+    await page.locator('#agent-terminal-back').click();
+    await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
+    assert.equal(await input.inputValue(), 'Send after leaving copy mode');
+    await page.locator('#send').click();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+    assert.deepEqual(writes, ['Send after leaving copy mode']);
+  } finally { await page.close(); }
+});
+
+test('conversation settings follow provider capabilities and use the same controls', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const agent = { id: 'fixture', kind: 'fixture-cli', title: 'Provider settings', state: 'idle', chat: true,
+    conversation: 'terminal', chatFeatures: { model: true, permission: true, speed: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const models = [{ id: 'example', label: 'Example', efforts: ['standard', 'max'],
+    defaultEffort: 'standard', effortLabelKey: 'modelMode', loadPercent: 156 },
+  { id: 'another', label: 'Another', efforts: [], loadPercent: 0 }, { id: 'fallback', label: 'Fallback', efforts: [] }];
+  const profiles = [{ id: 'default', mode: 'default', labelKey: 'permission_providerDefault' },
+    { id: 'plan', mode: 'plan', labelKey: 'permission_plan' }];
+  const status = { inputReady: true, model: 'example', label: 'Example', effort: 'standard',
+    permission: profiles[0], speedModes: ['standard', 'fast'], speed: 'standard' };
+  const writes = [];
+  let catalogReads = 0;
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname, searchParams } = new URL(request.url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+    }] } });
+    if (request.method() === 'POST') {
+      const body = request.postDataJSON();
+      writes.push([pathname, body.effort || body.permission || body.action]);
+      if (pathname === '/api/chat-settings') { status.effort = body.effort; return route.fulfill({ json: { model: body.model, effort: body.effort } }); }
+      if (pathname === '/api/chat-permission') status.permission = profiles[1];
+      if (pathname === '/api/chat-speed') { status.speed = 'fast'; return route.fulfill({ json: { model: 'example', speed: 'fast' } }); }
+      return route.fulfill({ json: {} });
+    }
+    if (pathname === '/api/chat-settings') {
+      if (searchParams.has('summary')) return route.fulfill({ json: status });
+      if (++catalogReads === 1) return route.fulfill({ json: { ...status, models: [] } });
+      if (catalogReads === 2) return route.fulfill({ status: 502, json: { error: 'Model probe timed out.' } });
+      return route.fulfill({ json: { ...status, models } });
+    }
+    if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#chat-settings').click();
+    const form = page.locator('#sheet-body');
+    await form.getByText('Model options are unavailable in this conversation.').waitFor();
+    await form.getByRole('button', { name: 'Retry', exact: true }).click();
+    await form.getByText('Model probe timed out.').waitFor();
+    await form.getByRole('button', { name: 'Retry', exact: true }).click();
+    await form.getByRole('button', { name: 'Model · example', exact: true }).click();
+    const picker = page.locator('#picker-options');
+    await picker.getByRole('button', { name: 'another Load 0%', exact: true }).waitFor();
+    await picker.getByRole('button', { name: 'fallback', exact: true }).waitFor();
+    await picker.getByRole('button', { name: 'example Load 156%', exact: true }).click();
+    await form.getByRole('button', { name: 'Context mode · standard' }).click();
+    await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
+    await form.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#chat-settings-label').getByText('example · max', { exact: true }).waitFor();
+    await page.locator('#chat-permission').click();
+    await form.getByRole('button', { name: 'Permissions · Provider default' }).click();
+    await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
+    await form.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#chat-permission-label').getByText('Plan', { exact: true }).waitFor();
+    const speed = page.locator('#chat-speed');
+    assert.equal(await speed.getAttribute('aria-keyshortcuts'), null);
+    await speed.press('Shift+Enter');
+    await page.locator('#chat-settings-label').getByText('example · max · fast', { exact: true }).waitFor();
+    assert.deepEqual(writes, [['/api/chat-settings', 'max'], ['/api/chat-permission', 'plan'], ['/api/chat-speed', 'toggle']]);
+  } finally { await page.close(); }
+});
+
+test('terminal-backed conversations retry or delete failed prompts without requesting Codex controls', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', windowName: 'Claude Code' };
+  const agent = { id: 'native-claude', kind: 'claude', title: 'Claude terminal', pane, state: 'idle', chat: true, conversation: 'terminal' };
+  const writes = [];
+  const unexpected = [];
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+      agents: [agent], pinnedAgents: [agent], imagePrompts: true, chatSpeed: true, chatQueue: true,
+    }] } });
+    if (pathname === '/api/prompt') {
+      writes.push(route.request().postDataJSON());
+      return writes.length === 1 || writes.at(-1).text.startsWith('Discard') ? route.fulfill({ status: 409, json: {
+        error: 'Finish the draft in the Agent terminal before sending this message.', code: 'agent_terminal_draft',
+      } }) : route.fulfill({ json: { submittedAt: Date.now() } });
+    }
+    if (pathname.startsWith('/api/chat-') || pathname.startsWith('/api/history')) unexpected.push(pathname);
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await page.locator('#messages').getByText(/Replies and existing history/).waitFor();
+    for (const id of ['#chat-settings', '#chat-permission', '#chat-speed', '#stop-agent']) {
+      assert.equal(await page.locator(id).isVisible(), false);
+    }
+    const input = page.locator('#chat-input');
+    await input.fill('Send from Workbench');
+    await page.locator('#send').click();
+    await page.locator('#chat-error').getByText(/Finish the draft/).waitFor();
+    assert.equal(await page.locator('#chat-draft-terminal').isVisible(), true);
+    const measured = await page.locator('#chat-draft-terminal').evaluate((action) => {
+      const label = document.getElementById('chat-error');
+      const size = (element) => getComputedStyle(element).fontSize;
+      return [size(action) === size(label), action.offsetHeight < 25,
+        Math.abs(action.getBoundingClientRect().top - label.getBoundingClientRect().top) < 4];
+    });
+    assert.deepEqual(measured, [true, true, true]);
+    assert.equal(await input.inputValue(), 'Send from Workbench');
+    const failed = page.locator('#outgoing-messages [data-delivery-state="failed"]');
+    await failed.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Send from Workbench').waitFor();
+    assert.equal(writes[0].requestId, writes[1].requestId);
+    assert.deepEqual(writes[1], { node: 'local', agent: agent.id, pane: pane.key, thread: null,
+      text: 'Send from Workbench', requestId: writes[0].requestId });
+    for (const edited of [false, true]) {
+      const text = 'Discard ' + (edited ? 'with edits' : 'with restored draft');
+      await input.fill(text);
+      await page.locator('#send').click();
+      const remove = failed.getByRole('button', { name: 'Delete', exact: true });
+      await remove.waitFor();
+      assert.equal(await input.inputValue(), text);
+      if (edited) await input.fill('Keep this independent draft');
+      await remove.click();
+      await failed.waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#chat-delivery-error').isVisible(), false);
+      assert.equal(await input.inputValue(), edited ? 'Keep this independent draft' : '');
+    }
+    assert.equal(writes.length, 4);
+    await page.reload();
+    await page.locator('#detail-name').getByText(agent.title, { exact: true }).waitFor();
+    assert.equal(await failed.count(), 0);
+    assert.equal(await input.inputValue(), 'Keep this independent draft');
+    assert.deepEqual(unexpected, []);
+    await page.locator('#chat-provider-terminal').click();
+    await page.locator('#agent-terminal[open][data-target="local/1.2.3.4"]').waitFor();
+  } finally { await page.close(); }
+});
+
+test('ordinary Sessions switch sibling windows from chat and from the terminal', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = (id, windowIndex, windowName, index = 0) => ({
+    key: '1.2.' + id + '.4', pane: '%' + id, session: '$2', window: '@' + windowIndex,
+    windowIndex, windowName, index, cols: 80, rows: 24,
+  });
+  const claude = { id: 'claude', title: 'Claude conversation', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane: pane(3, 1, 'Claude Code') };
+  const opencode = { ...claude, id: 'opencode', title: 'OpenCode conversation', kind: 'opencode', pane: pane(5, 2, 'OpenCode', 1) };
+  const shell = pane(6, 3, 'Build shell');
+  const windows = [
+    { id: '@1', index: 1, title: 'Claude Code', panes: [claude.pane] },
+    { id: '@2', index: 2, title: 'OpenCode', panes: [pane(4, 2, 'OpenCode'), opencode.pane] },
+    { id: '@3', index: 3, title: 'Build shell', panes: [shell] },
+  ];
+  const session = { id: '$2', title: 'Agent-Showcase', pane: claude.pane, windows };
+  const local = { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, directionSubdirectionCreation: true,
+    agents: [claude, opencode], sessions: [session] };
+  const remote = { ...local, id: 'remote', name: 'Remote', agents: [], sessions: [{ ...session, windows: [{
+    id: '@4', index: 4, title: 'Remote window', panes: [pane(7, 4, 'Remote window')],
+  }] }] };
+  for (const isMobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', isMobile, hasTouch: isMobile,
+      viewport: isMobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+    page.setDefaultTimeout(5500);
+    const watches = [];
+    const control = [];
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error));
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      const url = new URL(socket.url());
+      watches.push([url.searchParams.get('node'), url.searchParams.get('pane')]);
+      socket.onMessage((message) => control.push(JSON.parse(message).type));
+      socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+    });
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [local, remote] } });
+      return route.fulfill({ json: {} });
+    });
+    const click = (element) => isMobile ? element.tap() : element.click();
+    try {
+      await page.goto(origin + '/agents');
+      await click(page.locator('#groups').getByText(claude.title, { exact: true }));
+      const switcher = page.getByRole('button', { name: 'Switch window in Agent-Showcase' });
+      await click(switcher);
+      const choices = page.locator('#overlay .direction-chat-row');
+      assert.equal(await choices.count(), 3);
+      assert.match(await choices.and(page.locator('[aria-current="true"]')).innerText(), /1: Claude Code.*Current window/s);
+      await click(choices.getByText('2: OpenCode', { exact: true }));
+      await page.locator('#detail-name').getByText(opencode.title, { exact: true }).waitFor();
+      const chatUrl = page.url();
+      await click(switcher);
+      await click(choices.getByText('3: Build shell', { exact: true }));
+      const terminal = page.locator('#agent-terminal[open]');
+      await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
+      const picker = terminal.locator('#terminal-pane');
+      assert.match(await picker.innerText(), /3: Build shell/);
+      await click(picker);
+      const options = terminal.locator('#picker-options');
+      assert.equal(await options.locator('button').count(), 4);
+      await click(options.getByRole('button', { name: '2: OpenCode · Pane 1 · %5', exact: true }));
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
+      await page.locator('#term-state').getByText('Viewing', { exact: true }).waitFor();
+      assert.deepEqual(watches, [['local', shell.key], ['local', opencode.pane.key]]);
+      assert.equal(control.includes('take'), false);
+      await click(terminal.locator('#agent-terminal-back'));
+      await terminal.waitFor({ state: 'hidden' });
+      assert.equal(page.url(), chatUrl);
+      assert.equal(await page.locator('#detail-name').innerText(), opencode.title);
+      await page.goForward();
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  }
+});
+
+test('Agent provider icons share one list and detail rendering path', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const providers = [
+    ['codex', 'Codex', 'chatgpt.svg'], ['claude', 'Claude Code', 'claude.svg'],
+    ['opencode', 'OpenCode', 'opencode.svg'], ['traex', 'Trae', 'trae.png'],
+    ['pi', 'Pi', 'pi.svg'], ['antigravity', 'Antigravity', 'antigravity.svg'],
+    ['dsh', 'DeepSeek Harness', 'dsh.svg'],
+  ];
+  const agents = providers.map(([kind, title], index) => ({
+    id: kind, title, kind, state: 'unknown', chat: false, canClose: false,
+    pane: { key: '1.2.' + index + '.4', session: '$2', window: '@3', pane: '%' + index, windowIndex: index, index: 0 },
+  }));
+  const context = await browser.newContext({ viewport: { width: 1260, height: 880 }, serviceWorkers: 'block' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents,
+    }] } });
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups .provider-mark').first().waitFor();
+    await page.waitForFunction((count) => {
+      const marks = [...document.querySelectorAll('#groups .provider-mark')];
+      return marks.length === count && marks.every((mark) => mark.complete && mark.naturalWidth > 0);
+    }, providers.length);
+    for (const [kind, name, file] of providers) {
+      const row = page.locator('#groups .record-row').filter({ has: page.getByText(name, { exact: true }) });
+      const open = row.locator('.record-open');
+      assert.equal(new URL(await row.locator('img').getAttribute('src'), origin).pathname, '/providers/' + file);
+      if (!['pi', 'antigravity', 'dsh'].includes(kind)) continue;
+      assert.ok((await open.innerText()).includes('Status unavailable'));
+      await open.click();
+      const provider = page.locator('#detail-provider');
+      assert.equal(await provider.getAttribute('aria-label'), name);
+      assert.equal(new URL(await provider.locator('img').getAttribute('src'), origin).pathname, '/providers/' + file);
+      assert.equal(await page.locator('#chat-input').isVisible(), false);
+      await row.locator('.item-menu').click();
+      await page.getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await page.locator('#agent-terminal').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('#agent-terminal').waitFor({ state: 'hidden' });
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', windowIndex: 1, index: 0 };
+  const agent = { id: 'build', title: 'Build agent', kind: 'codex', state: 'blocked', pane, chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', blockedReason: 'hook_review' };
+  const messages = workbenchHistoryMessages([
+    { id: 0, role: 'user', text: '[发布结果]\n候选已就绪。' },
+    ...Array.from({ length: 6 }, (_, index) => ({
+      id: index + 1, role: 'user', text: Array.from({ length: 6 }, (_, line) => 'Turn ' + (index + 1) + ' line ' + line).join('\n'),
+    })),
+    { id: 7, role: 'user', text: '[Workbench direction · User assignment]\nCheck the release.' },
+    { id: 8, role: 'user', text: '[Workbench direction · Subagent report · %7]\nChecks complete.' },
+    { id: 9, role: 'user', text: '[Workbench Inbox · 用户补充]\nKeep this in the original direction.' },
+    { id: 10, role: 'user', text: '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]'
+      + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
+      + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
+    { id: 11, role: 'user', text: '[自动巡检 watch-fixture01] Scheduled check found a new result.\nhttps://example.com/check/42\n通知编号 watch-fixture01' },
+    { id: 12, role: 'user', text: '[Workbench direction · Expert scope update · %7] Recheck the result.' },
+    { id: 13, role: 'user', text: '[Workbench 跨方向依赖 · Sample]\nCheck https://example.com/status' },
+    { id: 14, role: 'user', text: '[Workbench direction · 全屏 TUI 切换回执]\nThe switch failed.' },
+  ]);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatQueue: true, agents: [agent],
+    }] } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages, before: null } });
+    if (pathname === '/api/chat-queue') return route.fulfill({ json: { thread: agent.thread, items: [messages.find(({ id }) => id === 9)] } });
+    if (pathname === '/api/confirmations') return route.fulfill({ json: { items: [] } });
+    return route.fulfill({ json: { tasks: [] } });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const chatPath = new URL(page.url()).pathname;
+    const first = page.locator('[data-history-id="1"]');
+    const second = page.locator('[data-history-id="2"]');
+    await first.locator('[data-collapsed]').waitFor();
+    assert.equal(await second.locator('[data-collapsed]').count(), 0);
+    const notice = page.getByRole('article', { name: 'Confirmation answered' });
+    await notice.getByText('Verify #15').waitFor();
+    assert.equal(await notice.locator('.message-content strong').innerText(), 'Yes.');
+    assert.doesNotMatch(await notice.innerText(), /already handled|28ed0471/);
+    const watch = page.getByRole('article', { name: 'Automated check' });
+    assert.equal(await watch.locator('.message-meta strong').innerText(), 'watch-fixture01');
+    assert.equal(await watch.getByRole('link').getAttribute('href'), 'https://example.com/check/42');
+    assert.doesNotMatch(await watch.locator('.message-content').innerText(), /通知编号/);
+    const generic = page.getByRole('article', { name: '发布结果', exact: true });
+    assert.equal(await generic.locator('.message-content').innerText(), '候选已就绪。');
+    const notices = page.locator('#messages .workbench-notice');
+    assert.equal(await notices.count(), 6);
+    assert.deepEqual(await notices.locator('.message-meta svg use').evaluateAll((icons) =>
+      [...new Set(icons.map((icon) => icon.getAttribute('href')))]), ['#icon-bell']);
+    await notices.getByText('Recheck the result.').waitFor();
+    await notices.getByText('The switch failed.').waitFor();
+    assert.equal(await notices.getByRole('link', { name: 'https://example.com/status' }).getAttribute('href'),
+      'https://example.com/status');
+    for (const mode of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: mode });
+      await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, mode);
+      for (const [className, color] of [['confirmation', '--terminal-ansi-5'], ['notice[aria-label="Automated check"]', '--terminal-ansi-6'],
+        ['assignment', '--assignment-line, var(--state-idle)'], ['report', '--report-line, var(--state-done)']]) {
+        assert.equal(await page.locator('.workbench-' + className).evaluate((element, property) => {
+          const { borderInlineStartColor, borderInlineStartWidth } = getComputedStyle(element);
+          const sample = document.createElement('span');
+          element.append(sample);
+          sample.style.color = 'var(' + property + ')';
+          const expected = getComputedStyle(sample).color;
+          sample.remove();
+          return borderInlineStartWidth === '3px' && borderInlineStartColor === expected;
+        }, color), true, className + ' in ' + mode);
+      }
+    }
+    await page.locator('#chat-activity').click();
+    await page.locator('.chat-queue-panel .workbench-notice').getByText('Inbox', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+
+    const search = page.locator('#workspace-search');
+    const input = search.getByRole('combobox');
+    const composer = page.locator('#chat-input');
+    await page.keyboard.press('Control+k');
+    await input.waitFor();
+    await input.pressSequentially('focus message');
+    assert.equal(await search.getByRole('option', { selected: true }).innerText(), 'Focus message input');
+    await input.press('Enter');
+    assert.equal(await composer.evaluate((field) => field === document.activeElement), true);
+    await page.keyboard.type('Keep this draft');
+
+    const invoker = page.locator('#chat-open-terminal');
+    await invoker.press('Enter');
+    const terminal = page.locator('#agent-terminal');
+    await terminal.waitFor();
+    await page.keyboard.press('Control+k');
+    await input.waitFor();
+    assert.equal(await search.getByRole('option', { name: 'Focus message input' }).count(), 0);
+    await input.pressSequentially('close terminal');
+    await input.press('Enter');
+    await terminal.waitFor({ state: 'hidden' });
+    assert.equal(await invoker.evaluate((control) => control === document.activeElement), true);
+    assert.equal(new URL(page.url()).pathname, chatPath);
+    assert.equal(await composer.inputValue(), 'Keep this draft');
+
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    const turns = page.getByRole('spinbutton', { name: 'Recent chat turns to keep expanded' });
+    assert.equal(await turns.inputValue(), '5');
+    assert.equal(await turns.getAttribute('min'), '1');
+    assert.ok((await turns.boundingBox()).width <= 60);
+    await turns.press('ArrowUp');
+    assert.equal(await turns.inputValue(), '6');
+    await turns.press('Tab');
+    await first.locator('[data-collapsed]').waitFor({ state: 'hidden' });
+    await page.reload();
+    await notice.waitFor();
+    assert.equal(await first.locator('[data-collapsed]').count(), 0);
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    assert.equal(await turns.inputValue(), '6');
+    for (const invalid of ['0', '1.5']) {
+      await turns.fill(invalid);
+      await turns.press('Tab');
+      assert.equal(await turns.inputValue(), '6');
+    }
+    await turns.fill('1');
+    await turns.press('ArrowDown');
+    assert.equal(await turns.inputValue(), '1');
+    await turns.fill('2');
+    await turns.press('Tab');
+    assert.equal(await second.locator('[data-collapsed]').count(), 1);
+  } finally {
+    await page.close();
+  }
+});
+
+test('Main nav keeps its update badge until the app is current on mobile and desktop', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'verify', title: 'Verify upgrade', kind: 'codex', state: 'working',
+    pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.addInitScript(() => {
+      const workers = new EventTarget();
+      const controller = { postMessage() {} };
+      workers.controller = controller;
+      workers.register = async () => ({ update: async () => {} });
+      Object.defineProperty(navigator, 'serviceWorker', { value: workers });
+      window.reportFixtureVersion = (version) => workers.dispatchEvent(Object.assign(new Event('message'), {
+        source: controller, data: { type: 'workbench-version', version },
+      }));
+    });
+    let state = 'working';
+    await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [{ ...agent, state }],
+      agentSessionCreation: true, sidebar: { directionLaunch: true },
+    }] } }));
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
+      const upgrade = page.getByRole('button', { name: 'Update Workbench', exact: true });
+      const navigation = page.locator('#modules');
+      const updateBadge = navigation.locator('#navigation-update-badge');
+      const brand = navigation.locator('.brand-mark');
+      const settings = page.getByRole('button', { name: 'Settings', exact: true });
+      const trigger = page.locator('#notification-trigger');
+      const center = page.locator('#notification-center');
+      const list = center.locator('#notification-list');
+      await navigation.click();
+      await page.getByRole('heading', { name: 'Main nav', exact: true }).waitFor();
+      assert.equal(await upgrade.isVisible(), false);
+      await page.keyboard.press('Escape');
+      const version = (hash) => page.evaluate((value) => window.reportFixtureVersion(value), hash);
+      await version('0011223344556677');
+      await version('0011223344556677');
+      await updateBadge.waitFor();
+      const [dot, mark] = await Promise.all([updateBadge.boundingBox(), brand.boundingBox()]);
+      assert.ok(dot.x < mark.x && dot.y < mark.y);
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
+      assert.equal(await trigger.getAttribute('aria-label'), 'Notifications');
+      assert.equal(await page.locator('#notification-count').isVisible(), false);
+      const plus = page.locator('#new-agent');
+      const controls = [page.locator('#search-trigger'), trigger, page.locator('#kanban-trigger'), plus];
+      const bounds = await Promise.all(controls.map((control) => control.boundingBox()));
+      assert.ok(bounds.every(({ x, width }, index) => x >= 0 && x + width <= (bounds[index + 1]?.x || (mobile ? 320 : 1440))));
+      assert.equal(await upgrade.isVisible(), false);
+      await navigation.click();
+      await upgrade.waitFor();
+      assert.ok((await page.locator('#overlay > .sheet').boundingBox()).width <= 250);
+      assert.equal(await upgrade.locator('use').getAttribute('href'), '#icon-upgrade');
+      const [label, updateButton, gear] = await Promise.all([
+        page.getByRole('heading', { name: 'Main nav', exact: true }).boundingBox(),
+        upgrade.boundingBox(), settings.boundingBox(),
+      ]);
+      const labelGap = updateButton.x - (label.x + label.width);
+      assert.ok(labelGap >= 0 && labelGap <= 6);
+      assert.ok(updateButton.x + updateButton.width <= gear.x);
+      assert.equal(updateButton.y, gear.y);
+      assert.equal(await updateBadge.evaluate((badge) => badge.hidden), false);
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
+      await page.locator('#machine').click();
+      assert.equal(await upgrade.isVisible(), false);
+      await page.keyboard.press('Escape');
+      await version('0011223344556677');
+      assert.equal(await updateBadge.isVisible(), true);
+      state = 'done';
+      await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '1');
+      await trigger.click();
+      const rows = list.locator('.notification-row');
+      assert.equal(await rows.count(), 1);
+      assert.match(await rows.first().innerText(), /Verify upgrade/);
+      await version('1122334455667788');
+      await updateBadge.waitFor();
+      assert.equal(await rows.count(), 1);
+      await center.locator('#notification-clear').click();
+      assert.equal(await rows.count(), 0);
+      assert.equal(await page.locator('#notification-count').isVisible(), false);
+      assert.equal(await updateBadge.isVisible(), true);
+      const current = await page.locator('script[type="module"][src^="/app.js"]').evaluate((script) => new URL(script.src).searchParams.get('v'));
+      await version(current);
+      await updateBadge.waitFor({ state: 'hidden' });
+      assert.equal(await navigation.getAttribute('aria-label'), 'Main nav');
+      assert.equal(await rows.count(), 0);
+      await trigger.click();
+      await version('aabbccddeeff1122');
+      await navigation.click();
+      const reloaded = page.waitForEvent('framenavigated', { predicate: (frame) => frame === page.mainFrame() });
+      await upgrade.click();
+      await reloaded;
+      await page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
+      await version('aabbccddeeff1122');
+      await updateBadge.waitFor();
+      await version(current);
+      await updateBadge.waitFor({ state: 'hidden' });
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('pending confirmations share the Agent subtitle with executor counts and keep pinned grips aligned', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -546,26 +2735,40 @@ test('pending confirmations stay before the direction disclosure and keep pinned
     pane: { key: '1.2.3.' + index, pane: '%' + index, session: '$' + index },
     pinOrderKey: 'pane/1.2.3.' + index,
   }));
+  const unpinned = {
+    ...pins[0], id: 'solo', title: 'Solo direction', direction: 'solo', session: 'Solo direction',
+    team: { direction: true, workers: 0, blocked: 0, done: 0 }, confirmationCount: 2,
+    pane: { key: '1.2.3.8', pane: '%8', session: '$8' }, pinOrderKey: 'pane/1.2.3.8',
+  };
   for (const mobile of [false, true]) {
     const page = await browser.newPage({
       viewport: { width: mobile ? 390 : 1440, height: 844 }, hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block',
     });
     try {
       await page.route('**/api/workspace', (route) => route.fulfill({ json: { nodes: [{
-        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: pins, pinnedAgents: pins,
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [...pins, unpinned], pinnedAgents: pins,
       }] } }));
       await page.goto(origin + '/agents');
       const first = page.locator('.pinned-records .record-row').filter({ hasText: pins[0].title });
       const second = page.locator('.pinned-records .record-row').filter({ hasText: pins[1].title });
-      const badge = first.locator('.record-title-group > .confirmation-badge');
-      assert.equal(await badge.innerText(), '1');
-      const marker = await badge.boundingBox();
+      const subtitle = first.locator('.agent-meta');
+      const count = subtitle.locator('.record-confirmation-count');
+      assert.equal(await subtitle.textContent(), 'Owner · 2 executors · 1 to confirm');
+      assert.equal(await second.locator('.agent-meta').textContent(), 'Owner · 2 executors');
+      assert.equal(await page.locator('.record-row').filter({ hasText: unpinned.title })
+        .locator('.agent-meta').textContent(), 'Owner · 2 to confirm');
+      const marker = await count.boundingBox();
+      const line = await subtitle.boundingBox();
+      assert.ok(marker.y >= line.y && marker.y + marker.height <= line.y + line.height);
+      assert.ok(await subtitle.evaluate((element) => element.scrollWidth <= element.clientWidth));
+      assert.notEqual(await count.evaluate((element) => getComputedStyle(element).color),
+        await subtitle.evaluate((element) => getComputedStyle(element).color));
       const arrow = await first.locator('.direction-toggle').boundingBox();
       const firstGrip = await first.locator('.pin-grip').boundingBox();
       const secondGrip = await second.locator('.pin-grip').boundingBox();
       assert.ok(marker.x + marker.width <= arrow.x && arrow.x + arrow.width <= firstGrip.x);
       assert.equal(firstGrip.x, secondGrip.x);
-      assert.equal(await first.locator('.record-actions .confirmation-badge').count(), 0);
+      assert.equal(await first.locator('.record-actions .record-confirmation-count').count(), 0);
     } finally {
       await page.close();
     }

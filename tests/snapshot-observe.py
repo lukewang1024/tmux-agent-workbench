@@ -2,6 +2,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,13 @@ def main():
                     args.extend(["--agent", identity])
                 return subprocess.run(args, env=env, text=True, capture_output=True, timeout=5)
 
+            def close_group(session, pane, window=None, linked=False, key=None):
+                args = [core, "close-group", "--observe", "--session", session,
+                        "--key", key or pane_key(pane)]
+                if window is not None:
+                    args.extend(["--window", window, "--linked", str(linked).lower()])
+                return subprocess.run(args, env=env, text=True, capture_output=True, timeout=8)
+
             pane = tmux("split-window", "-dPF", "#{pane_id}", "-t", first, "exec /bin/sh -i")
             tmux("send-keys", "-t", pane, "-l",
                  "printf '\\n› Ask Codex to do anything\\n'; " + shlex.quote(agent))
@@ -155,7 +163,92 @@ def main():
                 assert (result.returncode == 0) == allowed, result
                 if not allowed:
                     assert "Only idle or done" in result.stderr, result
+                    blocked_window = tmux("display-message", "-p", "-t", pane, "#{window_id}")
+                    result = close_group(session, pane, blocked_window)
+                    assert result.returncode != 0 and "Only idle or done" in result.stderr, result
+                    assert close_group(session, pane).returncode != 0
                 tmux("kill-pane", "-t", pane)
+            spare, shell = tmux("new-session", "-d", "-s", "spare", "-PF",
+                                "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
+            assert close_group(spare, shell, key="1.2.3.4").returncode != 0
+            window_id, extra = tmux("new-window", "-d", "-t", spare, "-PF",
+                                    "#{window_id} #{pane_id}", "exec /bin/sh -i").split()
+            tmux("link-window", "-s", spare + ":" + window_id, "-t", session + ":")
+            assert close_group(spare, extra, window_id).returncode != 0
+            unlinked = close_group(spare, extra, window_id, linked=True)
+            assert unlinked.returncode == 0, unlinked.stderr
+            assert window_id in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
+            assert window_id not in tmux("list-windows", "-t", spare, "-F", "#{window_id}").splitlines()
+            closed_window = close_group(session, extra, window_id)
+            assert closed_window.returncode == 0, closed_window.stderr
+            assert window_id not in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
+            tmux("link-window", "-s", session + ":" + window, "-t", spare + ":")
+            closed_session = close_group(spare, shell)
+            assert closed_session.returncode == 0, closed_session.stderr
+            assert spare not in tmux("list-sessions", "-F", "#{session_id}").splitlines()
+            assert window in tmux("list-windows", "-t", session, "-F", "#{window_id}").splitlines()
+            retained, dead = tmux("new-session", "-d", "-s", "retained", "-PF",
+                                  "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
+            tmux("set-option", "-wt", dead, "remain-on-exit", "on")
+            tmux("send-keys", "-t", dead, "exit", "Enter")
+            for _ in range(40):
+                if tmux("display-message", "-p", "-t", dead, "#{pane_dead}") == "1":
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("the exited pane was not retained")
+            closed = close_group(retained, dead)
+            assert closed.returncode == 0, closed.stderr
+            assert retained not in tmux("list-sessions", "-F", "#{session_id}").splitlines()
+            native_panes = {}
+            for command, kind in (("pi", "pi"), ("agy", "antigravity")):
+                executable = root / command
+                shutil.copyfile(agent, executable)
+                executable.chmod(0o700)
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, str(executable))
+                native_panes[pane] = kind
+            claude = root / "claude/versions/2.1.241"
+            claude.parent.mkdir(parents=True)
+            shutil.copyfile(agent, claude)
+            claude.chmod(0o700)
+            launcher = root / "native-bin/claude"
+            launcher.parent.mkdir()
+            launcher.symlink_to(claude)
+            pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, str(launcher))
+            native_panes[pane] = "claude"
+            node = shutil.which("node")
+            if node:
+                script = root / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+                script.parent.mkdir(parents=True)
+                script.write_text("setInterval(() => {}, 1000);")
+                npm_bin = root / "npm/bin/pi"
+                npm_bin.parent.mkdir(parents=True)
+                npm_bin.symlink_to(script)
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(npm_bin))
+                native_panes[pane] = "pi"
+                unrelated = root / "pi.js"
+                unrelated.write_text("setInterval(() => {}, 1000);")
+                titled = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, "-e",
+                              "process.title = 'pi'; setInterval(() => {}, 1000);")
+                native_panes[titled] = "pi"
+                ignored = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(unrelated))
+            for _ in range(40):
+                view = observe("--sidebar")
+                rows = {row["target"]["pane_id"]: row for row in view["agents"]}
+                if native_panes.keys() <= rows.keys():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError(view)
+            if node:
+                assert ignored not in rows, rows
+            sidebar_ids = {row.get("id") for row in view["sidebar"]["agentRows"]}
+            for pane, kind in native_panes.items():
+                row = rows[pane]
+                assert row["kind"] == kind and row["instance_id"] in sidebar_ids, row
+                if kind in {"pi", "antigravity"}:
+                    assert row["display_state"] == "unknown", row
+                    assert close(pane, row["instance_id"]).returncode != 0
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
             print("PASS read-only inventory and guarded close target exact live tmux panes")

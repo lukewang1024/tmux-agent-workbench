@@ -64,18 +64,20 @@ pub(crate) fn accepts_terminal_input(agent: &AgentProcess) -> bool {
 }
 
 fn interactive_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
-    !args.iter().skip(1).any(|arg| {
-        let arg = arg.to_string_lossy();
-        match kind {
-            AgentKind::Codex | AgentKind::Trae => {
-                matches!(arg.as_ref(), "exec" | "app-server" | "mcp-server")
+    !kind.observation_only()
+        && !args.iter().skip(1).any(|arg| {
+            let arg = arg.to_string_lossy();
+            match kind {
+                AgentKind::Codex | AgentKind::Trae => {
+                    matches!(arg.as_ref(), "exec" | "app-server" | "mcp-server")
+                }
+                AgentKind::Claude => {
+                    matches!(arg.as_ref(), "-p" | "--print") || arg.starts_with("--print=")
+                }
+                AgentKind::Opencode => matches!(arg.as_ref(), "run" | "serve" | "web"),
+                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Dsh => false,
             }
-            AgentKind::Claude => {
-                matches!(arg.as_ref(), "-p" | "--print") || arg.starts_with("--print=")
-            }
-            AgentKind::Opencode => matches!(arg.as_ref(), "run" | "serve" | "web"),
-        }
-    })
+        })
 }
 
 fn foreground_ids(rows: &str) -> HashSet<u32> {
@@ -300,6 +302,8 @@ fn agent_aliases() -> HashMap<String, AgentKind> {
         ("trae".into(), AgentKind::Trae),
         ("traex".into(), AgentKind::Trae),
         ("opencode".into(), AgentKind::Opencode),
+        ("pi".into(), AgentKind::Pi),
+        ("agy".into(), AgentKind::Antigravity),
     ])
 }
 
@@ -513,20 +517,66 @@ fn process_candidate_precedes(candidate: (usize, u64, u32), current: (usize, u64
 
 fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<AgentKind> {
     let name = process.name();
-    let exe_name = process.exe().and_then(Path::file_name).unwrap_or(name);
+    let executable = process.exe();
+    let exe_name = executable.and_then(Path::file_name).unwrap_or(name);
+    let args = process.cmd();
     identify_token(exe_name, aliases).or_else(|| {
+        // The native Claude installer points the launcher at a versioned binary.
+        if args.first().and_then(|arg| Path::new(arg).file_name()) == Some(OsStr::new("claude"))
+            && executable.is_some_and(is_versioned_claude)
+        {
+            return aliases.get("claude").copied();
+        }
         let runtime = exe_name.to_string_lossy().to_ascii_lowercase();
         let runtime = runtime.strip_suffix(".exe").unwrap_or(&runtime);
+        if runtime == "node"
+            && (crate::dsh::is_web_process(args) || crate::dsh::is_workbench_process(args))
+        {
+            return Some(AgentKind::Dsh);
+        }
+        if runtime == "node" && crate::dsh::is_antigravity_workbench_process(args) {
+            return Some(AgentKind::Antigravity);
+        }
         if !matches!(runtime, "node" | "bun" | "deno") {
             return None;
         }
-        process.cmd().iter().find_map(|arg| {
-            identify_token(
+        // Pi can replace Node's argv with its own title after startup.
+        if (name == "pi" && args.first().is_some_and(|arg| arg == "pi"))
+            || args
+                .get(1)
+                .is_some_and(|script| is_pi_script(Path::new(script)))
+        {
+            return aliases.get("pi").copied();
+        }
+        args.iter().find_map(|arg| {
+            let kind = identify_token(
                 Path::new(arg).file_name().unwrap_or(arg.as_os_str()),
                 aliases,
-            )
+            )?;
+            (!kind.observation_only()).then_some(kind)
         })
     })
+}
+
+fn is_versioned_claude(executable: &Path) -> bool {
+    executable
+        .parent()
+        .is_some_and(|dir| dir.ends_with("claude/versions"))
+        && executable
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|version| semver::Version::parse(version).is_ok())
+}
+
+fn is_pi_script(script: &Path) -> bool {
+    let belongs_to_pi = |script: &Path| {
+        script.ends_with("pi-coding-agent/dist/cli.js")
+            || script.ends_with("pi-coding-agent/dist/bundle/cli.js")
+    };
+    belongs_to_pi(script)
+        || (script.is_absolute()
+            && script.file_name().is_some_and(|name| name == "pi")
+            && script.canonicalize().is_ok_and(|path| belongs_to_pi(&path)))
 }
 
 fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option<AgentKind> {
@@ -535,7 +585,12 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
         .strip_suffix(".exe")
         .or_else(|| value.strip_suffix(".js"))
         .unwrap_or(&value);
-    aliases.get(stem).copied()
+    // DSH recognition requires its package entry and Web profile, regardless
+    // of any manifest alias configured for the unrelated dsh executable.
+    aliases
+        .get(stem)
+        .copied()
+        .filter(|kind| *kind != AgentKind::Dsh)
 }
 
 #[cfg(test)]

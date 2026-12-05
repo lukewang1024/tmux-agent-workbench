@@ -13,6 +13,9 @@ pub(crate) fn installed(kind: AgentKind, cwd: &str, name: &str) -> bool {
 }
 
 fn roots(kind: AgentKind, cwd: &str) -> Vec<PathBuf> {
+    if kind.observation_only() {
+        return vec![];
+    }
     let Some(home) = dirs::home_dir() else {
         return vec![];
     };
@@ -29,6 +32,7 @@ fn roots(kind: AgentKind, cwd: &str) -> Vec<PathBuf> {
                     roots.push(dir.join(subdir));
                 }
             }
+            AgentKind::Pi | AgentKind::Antigravity | AgentKind::Dsh => {}
         }
         if dir.join(".git").exists() {
             break;
@@ -62,6 +66,7 @@ fn roots(kind: AgentKind, cwd: &str) -> Vec<PathBuf> {
                 home.join(".agents/skills"),
             ]);
         }
+        AgentKind::Pi | AgentKind::Antigravity | AgentKind::Dsh => {}
     }
     roots
 }
@@ -77,6 +82,9 @@ fn discover(kind: AgentKind, roots: &[PathBuf]) -> Vec<(&'static str, char, Stri
                 AgentKind::Codex | AgentKind::Trae => format!("${name}"),
                 AgentKind::Claude => format!("/{name}"),
                 AgentKind::Opencode => format!("Use the {name} skill."),
+                AgentKind::Pi | AgentKind::Antigravity | AgentKind::Dsh => {
+                    return None;
+                }
             };
             Some((name, key, input))
         })

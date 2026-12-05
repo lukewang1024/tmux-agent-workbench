@@ -8,17 +8,22 @@ const maxBuckets = 8192;
 const auditSize = 5 * 1024 * 1024;
 const writes = new Set([
   'prompt', 'interrupt', 'chat-settings', 'chat-permission', 'chat-command', 'chat-speed',
-  'panes', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
-  'pins', 'pinned-agent-order', 'sidebar-sort', 'usage', 'file-preview', 'push', 'logout',
+  'panes', 'sessions', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
+  'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
+  'usage', 'file-preview', 'push', 'logout',
   'passkeys', 'passkeys/invitations', 'passkeys/access',
 ]);
 const reads = new Set(['history-image', 'history-tool-result', 'passkeys']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';
+  if (path === '/node/tasks' && method === 'POST') return 'node.tasks';
   if (method === 'POST' && /^\/api\/auth\/(?:register\/(?:options|finish)|login\/(?:options|finish)|browser\/start)$/.test(path)) {
     return path.slice(5).replaceAll('/', '.');
   }
+  if (method === 'POST' && /^\/api\/tasks\/[0-9]+\/pin$/.test(path)) return 'http.tasks.pin';
+  if (method === 'DELETE' && /^\/api\/tasks\/[0-9]+$/.test(path)) return 'http.tasks.delete';
+  if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/confirmations$/.test(path)) return 'http.kanban.confirmations';
   const name = path.slice(5);
   if (!path.startsWith('/api/')) return null;
   return ((method === 'GET' && reads.has(name)) || (['POST', 'DELETE'].includes(method) && writes.has(name)))

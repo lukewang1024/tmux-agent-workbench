@@ -1,0 +1,518 @@
+//! The gateway owns the board. Connectors forward authenticated local CLI
+//! identities and accept only addressed deliveries to their live Agents.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Route {
+    Gateway,
+    Connector,
+}
+
+fn marker(paths: &Paths) -> PathBuf {
+    paths.state_dir.join("kanban").join("shared-route.json")
+}
+
+fn bridge_socket(paths: &Paths) -> PathBuf {
+    let key = format!(
+        "{:x}",
+        Sha256::digest(paths.state_dir.as_os_str().as_encoded_bytes())
+    );
+    paths
+        .runtime_dir
+        .join(format!("kanban-{}.sock", &key[..16]))
+}
+
+pub fn bridge_info(paths: &Paths) -> Value {
+    json!({ "socket": bridge_socket(paths), "marker": marker(paths) })
+}
+
+fn route(paths: &Paths) -> Result<Option<Route>, String> {
+    state_file::read(&marker(paths))
+}
+
+pub(super) fn is_connector(paths: &Paths) -> Result<bool, String> {
+    Ok(route(paths)? == Some(Route::Connector))
+}
+
+pub(super) fn valid_node(node: &str) -> bool {
+    let mut name = node.bytes();
+    node.len() <= 63
+        && node != "all"
+        && name.next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && name.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+}
+
+pub(super) fn target_node<'a>(
+    requested: Option<&'a str>,
+    actor: &'a Actor,
+) -> Result<Option<&'a str>, String> {
+    let node = requested.or(actor.node.as_deref());
+    if node.is_some_and(|node| !valid_node(node)) {
+        return Err("invalid task machine".into());
+    }
+    Ok(node.filter(|&node| node != "local"))
+}
+
+pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, String> {
+    let requested = match command {
+        Command::Assign { node, .. }
+        | Command::Delegate { node, .. }
+        | Command::Executors { node } => node.as_deref(),
+        _ => None,
+    };
+    if requested.is_some_and(|node| !valid_node(node)) {
+        return Err("invalid task machine".into());
+    }
+    match route(paths)? {
+        Some(Route::Connector) => Ok(true),
+        Some(Route::Gateway) => Ok(requested.is_some_and(|node| node != "local")
+            || matches!(command, Command::Directions) && bridge_socket(paths).exists()),
+        None if requested.is_some_and(|node| node != "local") => {
+            Err("enable the shared Tasks gateway before choosing another machine".into())
+        }
+        None => Ok(false),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Inputs {
+    pub owner: Option<Owner>,
+    pub executor: Option<Executor>,
+    pub node: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Request {
+    Run {
+        actor: Actor,
+        command: Command,
+        owner: Option<Owner>,
+        executor: Option<Executor>,
+    },
+    Confirm {
+        actor: Actor,
+        task: u64,
+    },
+    Directions,
+    Owner {
+        direction: Uuid,
+    },
+    Executors,
+    Executor {
+        pane: String,
+        direction: Option<Uuid>,
+    },
+    Confirmations {
+        task: u64,
+    },
+    AnswerConfirmation {
+        task: u64,
+        id: Uuid,
+        message: Option<String>,
+        #[serde(default)]
+        skip: bool,
+    },
+    Pending,
+    Queue {
+        notice: Notice,
+    },
+    Ack {
+        task: u64,
+        key: Uuid,
+    },
+}
+
+impl Request {
+    pub fn command(actor: Actor, command: Command) -> Self {
+        Self::Run {
+            actor,
+            command,
+            owner: None,
+            executor: None,
+        }
+    }
+
+    pub fn confirmation(actor: Actor, task: u64) -> Self {
+        Self::Confirm { actor, task }
+    }
+}
+
+#[derive(Deserialize)]
+struct Response {
+    result: Option<Value>,
+    error: Option<String>,
+}
+
+pub(super) fn proxy(paths: &Paths, request: Request) -> Result<Value, String> {
+    let mut stream = UnixStream::connect(bridge_socket(paths))
+        .map_err(|_| "the shared Tasks connection is unavailable; start the configured Workbench gateway or connector".to_owned())?;
+    let timeout = Some(Duration::from_secs(35));
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|()| stream.set_write_timeout(timeout))
+        .map_err(|error| error.to_string())?;
+    serde_json::to_writer(&stream, &request).map_err(|error| error.to_string())?;
+    stream.write_all(b"\n").map_err(|error| error.to_string())?;
+    let maximum = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    BufReader::new(stream)
+        .take(maximum + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|_| "the shared Tasks request timed out".to_owned())?;
+    if bytes.len() as u64 > maximum || bytes.last() != Some(&b'\n') {
+        return Err("the shared Tasks connection closed without a complete reply".into());
+    }
+    let response: Response =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid reply from the shared Tasks bridge")?;
+    response.result.ok_or_else(|| {
+        response
+            .error
+            .unwrap_or_else(|| "shared Tasks request failed".into())
+    })
+}
+
+pub(super) fn local_owner(server: &ServerIdentity, direction: Uuid) -> Result<Owner, String> {
+    let mut owners = direction::kanban_directions(server)?
+        .into_iter()
+        .filter(|owner| owner.direction == direction);
+    owners
+        .next()
+        .filter(|_| owners.next().is_none())
+        .ok_or("choose a live direction UUID".into())
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Notice {
+    task: u64,
+    key: Uuid,
+    node: String,
+    direction: Uuid,
+    thread: Option<Uuid>,
+    body: String,
+}
+
+pub(super) fn remote_notice(task: &Task) -> Option<Notice> {
+    let delivery = task
+        .delivery
+        .as_ref()
+        .filter(|delivery| delivery.queued_at.is_none())?;
+    let owner = task.owner.as_ref()?;
+    let (node, direction, thread) = match delivery.to {
+        Destination::DirectionOwner => (owner.node.as_ref()?, owner.direction, None),
+        Destination::WindowSubagent => {
+            let executor = task.executor.as_ref()?;
+            (
+                executor.node.as_ref()?,
+                executor.direction.unwrap_or(owner.direction),
+                Some(executor.thread),
+            )
+        }
+    };
+    Some(Notice {
+        task: task.id,
+        key: delivery.key?,
+        node: node.clone(),
+        direction,
+        thread,
+        body: notice_body(task),
+    })
+}
+
+fn ack(paths: &Paths, id: u64, key: Uuid) -> Result<Value, String> {
+    state_file::update(&board_path(paths), |board: &mut State| {
+        let Some(task) = board.tasks.get_mut(&id) else {
+            return Ok(json!({ "recorded": false }));
+        };
+        if remote_notice(task).is_some_and(|notice| notice.key == key) {
+            task.delivery
+                .as_mut()
+                .expect("a pending notice has a delivery")
+                .queued_at = Some(now());
+            return Ok(json!({ "recorded": true }));
+        }
+        Ok(json!({ "recorded": false }))
+    })
+}
+
+fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Value, String> {
+    if !valid_node(&notice.node)
+        || notice.node == "local"
+        || !notice
+            .body
+            .starts_with(&format!("[Workbench Task · {} · revision ", notice.task))
+        || notice.body.len() > 16_384
+        || notice.body.contains('\0')
+    {
+        return Err("invalid shared Tasks delivery".into());
+    }
+    let receipts = paths.state_dir.join("kanban").join("shared-receipts.json");
+    state_file::update(&receipts, |seen: &mut BTreeSet<Uuid>| {
+        if !seen.contains(&notice.key) {
+            let thread = match notice.thread {
+                Some(thread)
+                    if direction::kanban_executor_available(
+                        paths,
+                        server,
+                        notice.direction,
+                        thread,
+                    ) =>
+                {
+                    thread
+                }
+                Some(_) => return Err("the assigned Executor is unavailable".into()),
+                None => direction::kanban_owner_thread(paths, server, notice.direction)?,
+            };
+            direction::queue(&thread.to_string(), &notice.body)?;
+            seen.insert(notice.key);
+        }
+        Ok(json!({ "queued": true }))
+    })
+}
+
+fn validate_actor(actor: &Actor) -> Result<(), String> {
+    if let Some(node) = actor.node.as_deref()
+        && (!valid_node(node)
+            || node == "local"
+            || matches!(actor.role, ActorRole::Inbox | ActorRole::Retrospective))
+    {
+        return Err("this role is not available from a paired machine".into());
+    }
+    if actor.node.is_some()
+        && matches!(actor.role, ActorRole::Owner | ActorRole::Worker)
+        && (actor.direction.is_none() || actor.thread.is_none())
+    {
+        return Err("the remote actor needs a verified direction and thread".into());
+    }
+    Ok(())
+}
+
+pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
+    let request: Request = serde_json::from_str(input).map_err(|error| error.to_string())?;
+    let server = ServerIdentity::discover();
+    let tmux = || server.as_ref().map_err(|error| error.to_string());
+    match request {
+        Request::Run {
+            actor,
+            command,
+            owner,
+            executor,
+        } => {
+            validate_actor(&actor)?;
+            if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
+                return Err("invalid task page size".into());
+            }
+            run_as(
+                paths,
+                command,
+                actor,
+                server.as_ref().ok(),
+                Inputs {
+                    owner,
+                    executor,
+                    node: None,
+                },
+            )
+        }
+        Request::Confirm { actor, task } => {
+            validate_actor(&actor)?;
+            authorize_confirmation(paths, task, &actor)?;
+            Ok(json!({ "allowed": true }))
+        }
+        Request::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
+        Request::Owner { direction } => Ok(json!(local_owner(tmux()?, direction)?)),
+        Request::Executors => {
+            Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
+        }
+        Request::Executor { pane, direction } => Ok(json!(direction::verified_kanban_executor(
+            paths,
+            tmux()?,
+            direction,
+            &pane
+        )?)),
+        Request::Confirmations { task } => {
+            let items = crate::confirmations::Board::new(paths, tmux()?)
+                .for_task(task, None)?
+                .into_iter()
+                .filter(|item| item.shared_task)
+                .collect::<Vec<_>>();
+            Ok(json!({ "items": items }))
+        }
+        Request::AnswerConfirmation {
+            task,
+            id,
+            message,
+            skip,
+        } => Ok(json!(
+            crate::confirmations::Board::new(paths, tmux()?).answer_shared_task(
+                task,
+                id,
+                message.as_deref(),
+                skip
+            )?
+        )),
+        Request::Pending => {
+            let board: State = state_file::read(&board_path(paths))?;
+            let deliveries: Vec<_> = board.tasks.values().filter_map(remote_notice).collect();
+            Ok(json!({ "deliveries": deliveries }))
+        }
+        Request::Queue { notice } => receive(paths, tmux()?, notice),
+        Request::Ack { task, key } => ack(paths, task, key),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_board_checks_the_assigned_machine_and_retries_the_same_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let paths = Paths {
+            state_dir: root.join("state"),
+            config_dir: root.join("config"),
+            cache_dir: root.join("cache"),
+            runtime_dir: root.join("run"),
+        };
+        let id = create_operator_task(
+            &paths,
+            "Remote task",
+            "Verify on another machine",
+            Uuid::new_v4(),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let owner_dir = Uuid::new_v4();
+        let executor_dir = Uuid::new_v4();
+        let thread = Uuid::new_v4();
+        let inbox = json!({"role":"inbox","title":"Inbox"});
+        let owner = json!({"role":"owner","node":"owner-host","direction":owner_dir,"thread":Uuid::new_v4(),"title":"Owner"});
+        let worker = json!({"role":"worker","node":"executor-host","direction":executor_dir,"thread":thread,"title":"Executor"});
+        let command = |value: Value| run_bridge(&paths, &value.to_string());
+        let run = |actor: &Value, action: Value| {
+            command(json!({"mode":"run","actor":actor,"command":action}))
+        };
+        let show = json!({"command":"show","id":id});
+        let pending = || command(json!({"mode":"pending"})).unwrap()["deliveries"].clone();
+
+        let task = command(json!({
+            "mode":"run", "actor":inbox,
+            "command":{"command":"assign","id":id,"revision":1,"direction":owner_dir,"node":"owner-host"},
+            "owner":{"node":"owner-host","direction":owner_dir,"name":"Remote direction"}
+        })).unwrap();
+        assert_eq!(task["id"], id);
+        assert_eq!(task["revision"], 2);
+        assert_eq!(task["state"], "todo");
+        let root_notice = pending();
+        assert_eq!(root_notice[0]["node"], "owner-host");
+        assert_eq!(pending(), root_notice);
+
+        let mut impostor = owner.clone();
+        impostor["node"] = json!("executor-host");
+        assert!(run(&impostor, show.clone()).is_err());
+        assert!(run(&worker, show.clone()).is_err());
+        assert!(
+            command(json!({"mode":"ack","task":id,"key":root_notice[0]["key"]})).unwrap()["recorded"]
+                == true
+        );
+
+        let task = command(json!({
+            "mode":"run", "actor":owner,
+            "command":{"command":"delegate","id":id,"revision":2,"pane":"%5","node":"executor-host"},
+            "executor":{"node":"executor-host","direction":executor_dir,"thread":thread,"title":"Executor"}
+        })).unwrap();
+        assert_eq!(task["revision"], 3);
+        let executor_notice = pending();
+        assert_eq!(executor_notice[0]["node"], "executor-host");
+        assert_eq!(executor_notice[0]["thread"], thread.to_string());
+        assert_eq!(
+            command(json!({"mode":"ack","task":id,"key":root_notice[0]["key"]})).unwrap()["recorded"],
+            false
+        );
+        assert_eq!(pending(), executor_notice);
+        assert_eq!(
+            command(json!({"mode":"ack","task":id,"key":executor_notice[0]["key"]})).unwrap()["recorded"],
+            true
+        );
+        assert_eq!(pending(), json!([]));
+
+        assert_eq!(
+            run(&worker, show.clone()).unwrap()["executor"]["thread"],
+            thread.to_string()
+        );
+        assert!(command(json!({"mode":"confirm","actor":worker,"task":id})).is_ok());
+        let mut wrong_worker = worker.clone();
+        wrong_worker["node"] = json!("owner-host");
+        assert!(command(json!({"mode":"confirm","actor":wrong_worker,"task":id})).is_err());
+        let progress = json!({"command":"update","id":id,"revision":3,"state":"in-progress"});
+        assert!(run(&wrong_worker, progress.clone()).is_err());
+        assert_eq!(run(&worker, progress.clone()).unwrap()["revision"], 4);
+        assert!(
+            run(&worker, progress)
+                .unwrap_err()
+                .contains("current revision")
+        );
+        let review = run(
+            &worker,
+            json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified"}),
+        )
+        .unwrap();
+        assert_eq!(review["state"], "review");
+        assert_eq!(pending()[0]["node"], "owner-host");
+        assert_eq!(
+            run(
+                &owner,
+                json!({"command":"update","id":id,"revision":5,"state":"done","note":"Accepted"})
+            )
+            .unwrap()["state"],
+            "done"
+        );
+        assert_eq!(pending(), json!([]));
+        assert_eq!(
+            read_operator(&paths, Some(id), None, None, None).unwrap()["revision"],
+            6
+        );
+        assert_eq!(
+            read_operator(&paths, None, None, None, Some("executor-host".into())).unwrap()["tasks"]
+                [0]["id"],
+            id
+        );
+        assert_eq!(
+            read_operator(&paths, None, None, None, Some("owner-host".into())).unwrap()["tasks"],
+            json!([])
+        );
+
+        let direct = json!({
+            "mode":"run", "actor":owner,
+            "command":{"command":"create","title":"Owner intake","description":"Check the result","source":"own:1","executor":"%5"},
+            "owner":{"node":"owner-host","direction":owner_dir,"name":"Remote direction"},
+            "executor":{"node":"owner-host","direction":owner_dir,"thread":thread,"title":"Executor"}
+        });
+        let mut invalid = direct.clone();
+        invalid["executor"]["node"] = json!("executor-host");
+        assert!(command(invalid).is_err());
+        let mut invalid = direct.clone();
+        invalid["owner"]["direction"] = json!(executor_dir);
+        assert!(command(invalid).is_err());
+        let own_task = command(direct.clone()).unwrap();
+        assert_eq!(own_task["state"], "todo");
+        assert_eq!(own_task["owner"]["direction"], owner_dir.to_string());
+        assert_eq!(own_task["executor"]["thread"], thread.to_string());
+        assert_eq!(command(direct).unwrap(), own_task);
+        let own_notice = pending();
+        assert_eq!(own_notice.as_array().unwrap().len(), 1);
+        assert_eq!(own_notice[0]["thread"], thread.to_string());
+        command(json!({"mode":"ack","task":own_task["id"],"key":own_notice[0]["key"]})).unwrap();
+    }
+}

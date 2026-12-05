@@ -1,32 +1,53 @@
 import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+
+export function taskHref(id) { return id ? '/tasks/' + id : '/tasks'; }
 
 export function kanbanTaskHref(id) {
   return '/kanban/' + id;
 }
 
 function assigneeHref(owner, executor) {
-  return '/?' + new URLSearchParams({ direction: owner.direction, ...(executor && { executor: executor.thread }) });
+  const node = taskAssigneeNode(owner, executor);
+  return '/?' + new URLSearchParams({
+    direction: owner.direction,
+    ...(executor && { executor: executor.thread }),
+    ...(node !== 'local' && { node }),
+  });
 }
 
-const states = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
+export function taskAssigneeNode(owner, executor) { return (executor || owner)?.node ?? 'local'; }
+
+export function taskInMachine({ node = 'local' }, scope) {
+  return scope === 'all' || node === null || node === scope;
+}
+
+export function taskDeliveryPending(task) { return Boolean(task.delivery && !task.delivery.queuedAt); }
+
+export const taskStates = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];
 const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', 'done'];
 
 export function kanbanAssignee(agents, owner, executor) {
   if (!owner?.direction || (executor && !executor.thread)) return null;
-  const matches = agents.filter((agent) => agent.direction === owner.direction && agent.pane?.key
-    && !agent.exited && !agent.stale && (executor
-      ? agent.thread === executor.thread || agent.threadAlias === executor.thread
-      : isDirectionOwner(agent)));
+  const live = agents.filter((agent) => agent.pane?.key && !agent.exited && !agent.stale);
+  let matches = live.filter((agent) => executor ? agent.thread === executor.thread
+    : agent.direction === owner.direction && isDirectionOwner(agent));
+  if (!matches.length && executor && !executor.node && taskAssigneeNode(owner) === 'local') {
+    // Older local tasks can predate the Agent's canonical thread ID.
+    matches = live.filter((agent) => agent.direction === owner.direction && agent.threadAlias === executor.thread);
+  }
   return matches.length === 1 ? matches[0] : null;
 }
 
-function assignee(task, t, openAssignee, executor) {
+function assignee(task, t, openAssignee, machineName, executor) {
   const label = executor ? executor.title : task.owner.name;
+  const node = taskAssigneeNode(task.owner, executor);
+  const display = node === 'local' ? label : label + ' · ' + machineName(node);
   let feedback;
   const action = make('a', 'kanban-assignee report-author-link');
   action.href = assigneeHref(task.owner, executor);
-  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', label));
+  action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', display));
   action.addEventListener('click', async (event) => {
     event.stopPropagation();
     if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -45,13 +66,13 @@ function assignee(task, t, openAssignee, executor) {
     }
   });
   action.setAttribute('aria-label', t('openAgentRole', {
-    name: label, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
+    name: display, role: agentRoleLabel(t, executor ? AgentRole.Executor : AgentRole.Owner),
   }));
   return action;
 }
 
-function stateLabel(t, state) {
-  return t(states.includes(state) ? 'kanbanState_' + state : 'unknownStatus');
+export function taskStateLabel(t, state) {
+  return t(taskStates.includes(state) ? 'kanbanState_' + state : 'unknownStatus');
 }
 
 function taskSource(source) {
@@ -76,9 +97,13 @@ function taskTime(timestamp, formatTime) {
   return time;
 }
 
-export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, formatTime, setTitle }) {
+export function kanbanTaskDetails(id, {
+  t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
+}) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
+  let confirmations;
+  let confirmationId;
 
   function activity(entry, label, showStatus = false, skipNote = false) {
     const item = make('div', 'kanban-event');
@@ -87,18 +112,18 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
     if (entry.actor) meta.append(make('span', '', entry.actor));
     const time = taskTime(entry.at, formatTime);
     if (time) meta.append(time);
-    if (showStatus) meta.append(make('span', '', stateLabel(t, entry.state)));
+    if (showStatus) meta.append(make('span', '', taskStateLabel(t, entry.state)));
     item.append(meta);
     if (entry.note && !skipNote) item.append(renderText(entry.note));
     return item;
   }
 
   function render(task) {
-    const state = make('span', 'kanban-task-state', stateLabel(t, task.state));
+    const state = make('span', 'kanban-task-state', taskStateLabel(t, task.state));
     state.dataset.state = task.state;
     const header = make('div', 'kanban-task-meta');
     const permalink = make('a', 'kanban-task-id', '#' + task.id);
-    permalink.href = kanbanTaskHref(task.id);
+    permalink.href = href(task.id);
     permalink.setAttribute('aria-label', t('kanbanOpenTask', { id: task.id }));
     header.append(permalink, state);
     const grid = make('div', 'kanban-task-layout');
@@ -112,12 +137,14 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
       fields.append(field);
     };
 
-    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee) : t('kanbanUnassigned'));
-    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, task.executor));
-    if (task.source) addField(t('kanbanSource'), taskSource(task.source));
+    addField(agentRoleLabel(t, AgentRole.Owner), task.owner ? assignee(task, t, openAssignee, machineName) : t('kanbanUnassigned'));
+    if (task.owner && task.executor) addField(agentRoleLabel(t, AgentRole.Executor), assignee(task, t, openAssignee, machineName, task.executor));
+    if (task.source && !/^workbench-web:[0-9a-f-]{36}$/i.test(task.source)) addField(t('kanbanSource'), taskSource(task.source));
     if (task.retrospective) addField(t('kanbanRetrospective'), '#' + task.retrospective);
     if (task.delivery) {
-      const delivery = make('span', 'kanban-task-delivery', t(task.delivery.queuedAt ? 'kanbanNoticeQueued' : 'kanbanNoticePending'));
+      const pending = taskDeliveryPending(task);
+      const delivery = make('span', 'kanban-task-delivery', t(pending ? 'kanbanNoticePending' : 'kanbanNoticeQueued'));
+      delivery.toggleAttribute('data-pending', pending);
       const time = taskTime(task.delivery.queuedAt, formatTime);
       if (time) delivery.append(time);
       addField(t('kanbanDelivery'), delivery);
@@ -134,6 +161,15 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
       const brief = make('section', 'kanban-task-section');
       brief.append(make('h3', '', t('kanbanDescription')), renderText(task.description));
       main.append(brief);
+    }
+    if (Array.isArray(task.confirmations) && task.confirmations.length) {
+      const section = make('section', 'kanban-task-section');
+      const heading = make('h3', '', t('kanbanConfirmations'));
+      section.setAttribute('aria-label', heading.textContent);
+      confirmations = confirmationBoard({ t, items: task.confirmations,
+        update: updateConfirmation, openAgent: openRequester, canSkip: () => task.confirmationSkip === true });
+      section.append(heading, confirmations.panel);
+      main.append(section);
     }
     if (history.length) {
       const timeline = make('section', 'kanban-task-section');
@@ -153,37 +189,37 @@ export function kanbanTaskDetails(id, { t, readTask, openAssignee, renderText, f
     }
     grid.append(main, fields);
     panel.replaceChildren(header, grid);
+    if (confirmationId) confirmations?.focus(confirmationId);
   }
 
-  async function open() {
+  async function open(initialTask) {
     const loading = make('p', 'sheet-note', t('kanbanLoading'));
     loading.setAttribute('role', 'status');
     panel.replaceChildren(loading);
     try {
-      const task = await readTask(id);
+      const task = initialTask || await readTask(id);
       if (!panel.isConnected) return;
       setTitle(task.title);
       render(task);
     } catch {
       const error = make('p', 'sheet-note', t('kanbanTaskError'));
       error.setAttribute('role', 'status');
-      panel.replaceChildren(error, button(t('refresh'), 'secondary', open));
+      panel.replaceChildren(error, button(t('refresh'), 'secondary', () => open()));
     }
   }
-  return { panel, open };
+  return { panel, open, focusConfirmation(id) {
+    confirmationId = id;
+    if (confirmations?.panel.isConnected) confirmations.focus(id);
+  } };
 }
 
-export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssignee, previewText }) {
+export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machineName, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
-  const filter = make('select');
-  filter.setAttribute('aria-label', t('kanbanStatus'));
-  const label = (state) => stateLabel(t, state);
-  for (const [value, text] of [['', t('kanbanAll')], ...states.map((state) => [state, label(state)])]) {
-    const option = make('option', '', text);
-    option.value = value;
-    filter.append(option);
-  }
+  const filter = make('button', 'picker-button');
+  const label = (state) => taskStateLabel(t, state);
+  setPicker(filter, t('kanbanStatus'), [{ value: '', label: t('kanbanAll') },
+    ...taskStates.map((state) => ({ value: state, label: label(state) }))], '', reset);
   const refresh = button(t('refresh'), 'secondary', () => reset());
   const columns = make('div', 'kanban-columns');
   columns.tabIndex = 0;
@@ -199,10 +235,11 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
   footer.append(feedback, more);
   const emptyBoard = make('p', 'kanban-board-empty sheet-note', t('kanbanEmpty'));
   emptyBoard.hidden = true;
-  toolbar.append(make('span', 'kanban-scope', t('kanbanLocal')), filter, refresh);
+  const scopeLabel = make('span', 'kanban-scope', scopeName());
+  toolbar.append(scopeLabel, filter, refresh);
   const navigation = make('nav', 'kanban-lane-navigation');
   navigation.setAttribute('aria-label', t('kanbanStatus'));
-  const dots = states.map((state) => {
+  const dots = taskStates.map((state) => {
     const dot = button('', 'kanban-lane-dot row-action', () => jumpTo(state));
     dot.setAttribute('aria-label', label(state));
     navigation.append(dot);
@@ -237,8 +274,8 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
     card.append(trigger);
     if (task.owner) {
       const links = make('div', 'kanban-owner');
-      links.append(assignee(task, t, openAssignee));
-      if (task.executor) links.append(assignee(task, t, openAssignee, task.executor));
+      links.append(assignee(task, t, openAssignee, machineName));
+      if (task.executor) links.append(assignee(task, t, openAssignee, machineName, task.executor));
       card.append(links);
     }
     const update = task.latestUpdate;
@@ -246,7 +283,8 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
       : task.executionPause === 'executor-unavailable'
         ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
     const text = previewText(update?.text || task.preview || '');
-    if (paused || text || (task.delivery && !task.delivery.queuedAt)) {
+    const pending = taskDeliveryPending(task);
+    if (paused || text || pending) {
       const preview = make('div', 'kanban-card-preview');
       if (paused) preview.append(make('b', 'kanban-preview-label', t(paused)));
       if (text) {
@@ -258,8 +296,10 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
         }
         preview.append(make('p', '', text));
       }
-      if (task.delivery && !task.delivery.queuedAt) {
-        preview.append(make('span', 'kanban-preview-label', t('kanbanNoticePending')));
+      if (pending) {
+        const delivery = make('span', 'kanban-task-delivery', t('kanbanNoticePending'));
+        delivery.dataset.pending = '';
+        preview.append(delivery);
       }
       card.append(preview);
     }
@@ -307,7 +347,7 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
 
   function activate(state) {
     current = state;
-    for (const [index, key] of states.entries()) {
+    for (const [index, key] of taskStates.entries()) {
       const lane = lanes.get(key)?.lane;
       if (lane) lane.inert = key !== state;
       if (key === state) dots[index].setAttribute('aria-current', 'true');
@@ -325,10 +365,10 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
 
   function updateVisibleLanes() {
     const populated = (state) => lanes.get(state).items.childElementCount > 0;
-    const next = states.filter((state) => showEmpty || populated(state) || pages.get(state)?.error);
+    const next = taskStates.filter((state) => showEmpty || populated(state) || pages.get(state)?.error);
     const changed = next.length !== visible.length || next.some((state, index) => state !== visible[index]);
     visible = next;
-    for (const [index, state] of states.entries()) {
+    for (const [index, state] of taskStates.entries()) {
       const shown = visible.includes(state);
       lanes.get(state).lane.hidden = !shown;
       dots[index].hidden = !shown;
@@ -383,7 +423,7 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
     emptyBoard.hidden = true;
     navigation.hidden = true;
     columns.replaceChildren();
-    for (const state of !paging && filter.value ? [filter.value] : states) {
+    for (const state of !paging && filter.value ? [filter.value] : taskStates) {
       const lane = make('section', 'kanban-lane');
       lane.dataset.state = state;
       const items = make('div', 'kanban-cards');
@@ -405,9 +445,12 @@ export function kanbanBoard({ t, paged, showEmpty, readPage, openTask, openAssig
     const state = visible[Math.round(columns.scrollLeft / columns.clientWidth)];
     if (state && state !== current) activate(state);
   }, { passive: true });
-  filter.addEventListener('change', reset);
-  return { panel, reset, setShowEmpty(value) {
-    showEmpty = value;
-    if (paged() && !preparing && !boardError) updateVisibleLanes();
-  } };
+  return {
+    panel, reset,
+    updateScopeName() { scopeLabel.textContent = scopeName(); },
+    setShowEmpty(value) {
+      showEmpty = value;
+      if (paged() && !preparing && !boardError) updateVisibleLanes();
+    },
+  };
 }

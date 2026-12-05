@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { Auth } from '../auth.mjs';
+import { nodeProtocol, runConnector } from '../connector.mjs';
+import { startServer } from '../server.mjs';
+import { requirePeerTaskCall, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
+import { Failure, Store } from '../state.mjs';
+import { LocalNode } from '../tmux.mjs';
+
+async function scratch(t) {
+  const path = await mkdtemp(join(tmpdir(), 'wb-task-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+
+function socketRequest(path, ...chunks) {
+  return new Promise((resolve, reject) => {
+    const client = createConnection(path, () => {
+      for (const chunk of chunks) client.write(chunk);
+      client.end();
+    });
+    client.setTimeout(4000, () => client.destroy(new Error('Bridge read timed out.')));
+    client.setEncoding('utf8');
+    let reply = '';
+    client.on('data', (chunk) => { reply += chunk; });
+    client.on('end', () => {
+      assert.equal(reply.split('\n').length, 2);
+      resolve(JSON.parse(reply));
+    });
+    client.on('error', reject);
+  });
+}
+
+async function eventually(check) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const result = await check();
+    if (result) return result;
+    await delay(30);
+  }
+  assert.fail('Expected state change.');
+}
+
+test('the private bridge uses one bounded JSON line and leaves the marker on shutdown', async (t) => {
+  const path = await scratch(t);
+  const socket = join(path, 'bridge.sock');
+  const marker = join(path, 'bridge.json');
+  const local = { kanbanBridgeInfo: async () => ({ socket, marker }) };
+  let requests = 0;
+  const bridge = await startTaskBridge(local, 'gateway', (input) => {
+    requests++;
+    if (input === 'fail') throw new Failure(400, 'Fixture Core error.');
+    return input.length ?? input;
+  });
+  try {
+    assert.equal((await stat(socket)).mode & 0o777, 0o600);
+    assert.equal((await stat(marker)).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(await readFile(marker)), 'gateway');
+    await assert.rejects(startTaskBridge(local, 'connector', () => null), { code: 'EADDRINUSE' });
+    assert.deepEqual(await socketRequest(socket, '{"a":', '1}\n{"a":2}\n'), { result: { a: 1 } });
+    const max = JSON.stringify('x'.repeat(taskRequestLimit - 2));
+    assert.deepEqual(await socketRequest(socket, max + '\n'), { result: taskRequestLimit - 2 });
+    assert.match((await socketRequest(socket, max + ' \n')).error, /too large/);
+    assert.match((await socketRequest(socket, '{"a":1}')).error, /JSON line/);
+    assert.match((await socketRequest(socket, 'not-json\n')).error, /Invalid shared task JSON/);
+    assert.deepEqual(await socketRequest(socket, '"fail"\n'), { error: 'Fixture Core error.' });
+    assert.equal(requests, 3);
+  } finally {
+    await bridge.close();
+  }
+  await assert.rejects(stat(socket), { code: 'ENOENT' });
+  assert.equal(JSON.parse(await readFile(marker)), 'gateway');
+});
+
+test('LocalNode sends JSON on Core stdin with the configured tmux socket and surfaces Core errors', async (t) => {
+  const path = await scratch(t);
+  const core = join(path, 'core');
+  await writeFile(core, `#!/bin/sh
+case "$1" in
+  web-kanban-bridge-info) printf '{"socket":"%s","marker":"/fixture/marker.json"}\\n' "$TMUX_AGENT_WORKBENCH_TMUX_SOCKET" ;;
+  web-kanban-call)
+    IFS= read -r input
+    case "$input" in
+      *reject*) printf 'tmux-agent-workbench: fixture Core error\\n' >&2; exit 1 ;;
+      *) printf '%s\\n' "$input" ;;
+    esac
+    ;;
+esac
+`, { mode: 0o700 });
+  const node = new LocalNode({ core, socket: join(path, 'tmux.sock') });
+  assert.deepEqual(await node.kanbanBridgeInfo(), { socket: node.socket, marker: '/fixture/marker.json' });
+  const input = { mode: 'assign', name: 'a "quoted" value\nwith a new line' };
+  assert.deepEqual(await node.kanbanCall(input), input);
+  await assert.rejects(node.kanbanCall({ mode: 'reject' }), { message: 'fixture Core error' });
+});
+
+test('gateway and connector bind paired identity, discover targets and deliver on reconnect', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'other'));
+  const gatewayPath = join(path, 'gateway.sock');
+  const connectorPath = join(path, 'connector.sock');
+  const connectorMarker = join(path, 'connector.json');
+  const calls = [];
+  const remoteCalls = [];
+  const pending = [];
+  let queueFailures = 1;
+  const local = {
+    cleanup() {},
+    close() {},
+    kanbanBridgeInfo: async () => ({ socket: gatewayPath, marker: join(path, 'gateway.json') }),
+    async kanbanCall(input) {
+      switch (input.mode) {
+        case 'pending': return { deliveries: [...pending] };
+        case 'ack':
+          calls.push(input);
+          pending.splice(pending.findIndex(({ key }) => key === input.key), 1);
+          return { acked: true };
+        case 'directions': return { directions: [{ direction: 'local-id', name: 'Gateway' }] };
+        case 'owner': return { direction: input.direction, name: 'Gateway', node: 'spoofed' };
+        case 'executor':
+          calls.push(input);
+          return { thread: 'l-thread', title: 'Gateway Worker', direction: 'local-id' };
+        default:
+          calls.push(input);
+          if (input.command?.command === 'update') {
+            pending.push({ task: 1, key: 'review:1:3', node: 'other', direction: 'remote-id', body: 'Review' });
+          }
+          return { accepted: true };
+      }
+    },
+  };
+  const remote = {
+    cleanup() {},
+    close() {},
+    kanbanBridgeInfo: async () => ({ socket: connectorPath, marker: connectorMarker }),
+    async kanbanCall(input) {
+      remoteCalls.push(input);
+      switch (input.mode) {
+        case 'directions': return { directions: [{ direction: 'remote-id', name: 'Peer', node: 'spoofed' }] };
+        case 'executors': return { executors: [{ direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', pane: '%3' }] };
+        case 'owner': return { direction: input.direction, name: 'Peer', node: 'spoofed' };
+        case 'executor': return { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'spoofed' };
+        case 'queue':
+          if (queueFailures-- > 0) throw new Failure(409, 'Target is temporarily unavailable.');
+          return { queued: true };
+        default: throw new Error('Unexpected Core operation ' + input.mode);
+      }
+    },
+  };
+  const server = await startServer({
+    local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: 'http://localhost',
+  });
+  config.gateway = 'http://127.0.0.1:' + server.address.port;
+  const actor = { role: 'owner', title: 'Fixture owner', direction: 'remote-id', node: 'spoofed' };
+  const run = (socket, command, fields = {}) => socketRequest(socket, JSON.stringify({ mode: 'run', actor, command, ...fields }) + '\n');
+  const post = (input, extraHeaders = {}) => fetch(config.gateway + '/node/tasks', {
+    method: 'POST',
+    headers: {
+      'x-workbench-node': config.id, 'x-workbench-protocol': nodeProtocol,
+      authorization: 'Bearer ' + config.credential, 'content-type': 'application/json', ...extraHeaders,
+    },
+    body: JSON.stringify(input),
+  });
+  const controller = new AbortController();
+  let connection;
+  try {
+    for (const mode of ['run', 'confirm', 'pending', 'ack']) assert.throws(() => requirePeerTaskCall({ mode }), /Unsupported/);
+    assert.throws(() => requirePeerTaskCall({ mode: 'queue', notice: { node: 'spoofed' } }, 'other'), /another node/);
+    const confirm = { mode: 'confirm', actor, task: 1 };
+    assert.equal((await post(confirm, { origin: '' })).status, 403);
+    assert.equal((await post(confirm, { 'x-workbench-protocol': 'wrong' })).status, 401);
+    assert.equal((await post(confirm, { authorization: 'Bearer wrong' })).status, 401);
+    assert.equal((await post({ mode: 'pending', actor })).status, 400);
+    assert.deepEqual(await (await post(confirm)).json(), { result: { accepted: true } });
+    assert.equal(calls.at(-1).actor.node, 'other');
+
+    assert.match((await run(gatewayPath, { command: 'assign', direction: 'remote-id', node: 'other' })).error, /offline/);
+    assert.deepEqual(await run(gatewayPath, { command: 'update' }), { result: { accepted: true } });
+    assert.equal(calls.at(-1).actor.node, undefined);
+    assert.equal(pending.length, 1);
+    connection = runConnector(config, remote, controller.signal, { sharedTasks: true });
+    const directions = await eventually(async () => {
+      const { result } = await run(gatewayPath, { command: 'directions' });
+      return result?.directions.length === 2 && result.directions;
+    });
+    assert.deepEqual(directions, [
+      { direction: 'local-id', name: 'Gateway', node: 'local' }, { direction: 'remote-id', name: 'Peer', node: 'other' },
+    ]);
+    assert.equal(JSON.parse(await readFile(connectorMarker)), 'connector');
+    await eventually(() => remoteCalls.some(({ mode }) => mode === 'queue'));
+    assert.equal(pending.length, 1);
+    assert.deepEqual(await run(connectorPath, { command: 'assign', direction: 'remote-id' }, {
+      owner: { direction: 'fake', name: 'fake' },
+    }), { result: { accepted: true } });
+    const assignment = calls.find(({ command }) => command?.command === 'assign');
+    assert.equal(assignment.actor.node, 'other');
+    assert.deepEqual(assignment.owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
+    await eventually(() => pending.length === 0);
+    assert.equal(remoteCalls.filter(({ mode }) => mode === 'queue').length, 2);
+    assert.equal(calls.filter(({ mode }) => mode === 'ack').length, 1);
+
+    const own = { command: 'create', title: 'Direct intake', description: 'Verify the direction', node: 'local' };
+    assert.deepEqual(await run(connectorPath, own, { owner: { direction: 'fake', name: 'fake' } }),
+      { result: { accepted: true } });
+    assert.deepEqual(calls.at(-1).owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
+    assert.equal(calls.at(-1).executor, undefined);
+    assert.deepEqual(await run(connectorPath, { ...own, executor: '%3' }), { result: { accepted: true } });
+    assert.deepEqual(remoteCalls.at(-1), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(calls.at(-1).executor, { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
+
+    const sameNode = await run(connectorPath, { command: 'delegate', pane: '%3', direction: 'ignored' });
+    assert.deepEqual(sameNode, { result: { accepted: true } });
+    assert.deepEqual(remoteCalls.find(({ mode }) => mode === 'executor'), { mode: 'executor', pane: '%3', direction: 'remote-id' });
+    assert.deepEqual(calls.at(-1).executor,
+      { direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', node: 'other' });
+    await run(connectorPath, { command: 'delegate', pane: '%4', node: 'local' });
+    assert.deepEqual(calls.at(-2), { mode: 'executor', pane: '%4' });
+    assert.deepEqual(calls.at(-1).executor, { direction: 'local-id', thread: 'l-thread', title: 'Gateway Worker' });
+    assert.deepEqual((await run(gatewayPath, { command: 'executors', node: 'other' })).result.executors, [
+      { node: 'other', direction: 'remote-id', thread: 'r-thread', title: 'Peer Worker', pane: '%3' },
+    ]);
+    store.revokeNode('other');
+    assert.equal((await post(confirm)).status, 401);
+  } finally {
+    controller.abort();
+    try { await connection; } finally { await server.close(); }
+  }
+  await assert.rejects(stat(connectorPath), { code: 'ENOENT' });
+  assert.equal(JSON.parse(await readFile(connectorMarker)), 'connector');
+});
+
+test('Web task APIs scope queues by node and route linked confirmations to their assigned node', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'peer'));
+  store.enroll(store.issue('node', 'unassigned'));
+  const origin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'owner' },
+    { id: 'local', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'peer', grant: { role: 'operator', nodes: ['peer'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['peer'] } },
+    { id: 'unassigned', grant: { role: 'operator', nodes: ['unassigned'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const localItem = { id: '01944000-1111-7777-aaaa-555555555555', taskId: 10, title: 'Local confirmation' };
+  const remoteItem = { id: '01944000-1111-7777-aaaa-444444444444', taskId: 10, title: 'Peer confirmation' };
+  const unrelated = { id: '01944000-1111-7777-aaaa-333333333333', taskId: 11, title: 'Unrelated confirmation' };
+  const task = { id: 10, title: 'Mixed task', state: 'blocked', owner: { direction: 'first' },
+    executor: { node: 'peer', thread: 'executor' }, confirmations: [localItem] };
+  const remoteTask = { id: 9, title: 'Peer task', state: 'todo', owner: { node: 'peer', direction: 'second' } };
+  const local = new LocalNode({ socket: '/fixture/tmux.sock' });
+  const localArgs = [];
+  local.coreCommand = async (args) => {
+    switch (args[0]) {
+      case 'web-kanban-bridge-info': return JSON.stringify({ socket: join(path, 'gw.sock'), marker: join(path, 'gw.json') });
+      case 'web-kanban-call': return JSON.stringify({ deliveries: [] });
+      case 'web-kanban':
+        localArgs.push(args);
+        if (args.includes('--id')) return JSON.stringify(args[2] === '10' ? task : remoteTask);
+        return JSON.stringify(args.includes('--before')
+          ? { tasks: [remoteTask], next: null } : { tasks: [task], next: 10 });
+      case 'web-confirmations':
+        if (args[1] === 'skip' && args[2] === '--help') return 'Usage: tmux-agent-workbench web-confirmations skip --thread <THREAD>';
+        localArgs.push(args);
+        if (args[5] === localItem.id) return JSON.stringify({ ...localItem, updated: 'local' });
+        throw Object.assign(new Error(), { stderr: 'confirmation was not found for this task\n' });
+      default: throw new Error('Unexpected Core call ' + args[0]);
+    }
+  };
+  const peerArgs = [];
+  const peer = new LocalNode({ socket: '/fixture/other-tmux.sock' });
+  peer.coreCommand = async (args, options) => {
+    if (args[0] === 'web-kanban-bridge-info') return JSON.stringify({ socket: join(path, 'peer.sock'), marker: join(path, 'peer.json') });
+    assert.deepEqual(args, ['web-kanban-call']);
+    const input = JSON.parse(options.input);
+    if (input.mode === 'confirmations') {
+      assert.deepEqual(input, { mode: 'confirmations', task: 10 });
+      return JSON.stringify({ items: [{ ...remoteItem, node: 'spoofed' }, unrelated] });
+    }
+    assert.equal(input.mode, 'answer-confirmation');
+    assert.equal(input.task, 10);
+    assert.equal(input.id.toLowerCase(), remoteItem.id);
+    peerArgs.push(input);
+    if (input.message === 'Stale answer') {
+      throw Object.assign(new Error(), { stderr: 'this confirmation has already been answered\n' });
+    }
+    return JSON.stringify({ ...remoteItem, updated: input.message ? 'resolve' : input.skip ? 'skip' : 'retry' });
+  };
+  const server = await startServer({ local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin });
+  config.gateway = 'http://127.0.0.1:' + server.address.port;
+  const get = (path, principal = 'owner') => fetch(config.gateway + '/api/kanban' + path, {
+    headers: { Cookie: cookies.get(principal) },
+  });
+  const post = (id, fields, principal = 'owner') => fetch(config.gateway + '/api/kanban/' + id + '/confirmations', {
+    method: 'POST', headers: { Cookie: cookies.get(principal), Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(fields),
+  });
+  const controller = new AbortController();
+  const connection = runConnector(config, peer, controller.signal, { sharedTasks: true });
+  try {
+    await eventually(async () => {
+      const data = await (await get('/10')).json();
+      return data.confirmations?.length === 2;
+    });
+    assert.equal((await get('?node=peer', 'local')).status, 403);
+    assert.equal((await get('?node=unknown')).status, 403);
+    assert.equal((await get('/index?node=peer', 'unassigned')).status, 403);
+    assert.equal((await get('', 'peer')).status, 403);
+    assert.equal((await get('?node=peer&state=blocked&before=20', 'peer')).status, 200);
+    assert.deepEqual(localArgs.at(-1), ['web-kanban', '--state', 'blocked', '--before', '20', '--node=peer']);
+    assert.equal((await get('', 'local')).status, 200);
+    assert.deepEqual(localArgs.at(-1), ['web-kanban', '--node=local']);
+    assert.equal((await get('')).status, 200);
+    assert.deepEqual(localArgs.at(-1), ['web-kanban']);
+    assert.deepEqual(await (await get('/index?node=peer', 'viewer')).json(), {
+      tasks: [task, remoteTask].map(({ id, title, state }) => ({ id, title, state })),
+    });
+    assert.deepEqual(localArgs.slice(-2), [
+      ['web-kanban', '--node=peer'], ['web-kanban', '--before', '10', '--node=peer'],
+    ]);
+    const tagged = { ...remoteItem, node: 'peer' };
+    assert.deepEqual((await (await get('/10')).json()).confirmations, [localItem, tagged]);
+    assert.deepEqual((await (await get('/10', 'local')).json()).confirmations, [localItem]);
+    assert.deepEqual((await (await get('/10', 'peer')).json()).confirmations, [tagged]);
+    assert.equal((await get('/10', 'unassigned')).status, 403);
+    assert.equal((await get('/9', 'local')).status, 403);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'viewer')).status, 403);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true }, 'local')).status, 404);
+    assert.equal((await post(10, { id: unrelated.id, skip: true }, 'peer')).status, 404);
+    assert.equal((await post(10, { id: remoteItem.id, node: 'peer', skip: true })).status, 400);
+    assert.deepEqual(peerArgs, []);
+    assert.deepEqual(await (await post(10, { id: localItem.id, message: 'Local answer' })).json(),
+      { ...localItem, updated: 'local' });
+    assert.deepEqual(await (await post(10, { id: remoteItem.id.toUpperCase(), message: 'Peer answer' }, 'peer')).json(),
+      { ...tagged, updated: 'resolve' });
+    assert.deepEqual(await (await post(10, { id: remoteItem.id, retry: true }, 'peer')).json(),
+      { ...tagged, updated: 'retry' });
+    assert.deepEqual(await (await post(10, { id: remoteItem.id, skip: true })).json(),
+      { ...tagged, updated: 'skip' });
+    assert.equal((await post(10, { id: remoteItem.id, message: 'Stale answer' }, 'peer')).status, 409);
+    assert.equal(peerArgs[0].message, 'Peer answer');
+    controller.abort();
+    await connection;
+    assert.deepEqual((await (await get('/10')).json()).confirmations, [localItem]);
+    assert.equal((await post(10, { id: remoteItem.id, skip: true })).status, 503);
+    assert.equal((await get('?node=peer', 'peer')).status, 200);
+  } finally {
+    controller.abort();
+    try { await connection; } finally { await server.close(); }
+  }
+});

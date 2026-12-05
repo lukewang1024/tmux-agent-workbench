@@ -8,7 +8,10 @@ Global agent instructions need only point to that command; keep the rules here.
 
 A managed direction has one expert in its first tmux window. Its other agents
 stay in the same session. When working in a managed direction, keep the task
-there and send progress to the expert with `tmux-agent-workbench direction report`.
+there and send one concise closing report to the owner with
+`tmux-agent-workbench direction report`. Workbench delivers the latest report
+when the executor finishes its turn. Keep routine progress in the task card
+or executor conversation, and use Confirmations for human decisions.
 Open the work of a specific subagent directly when the user asks.
 
 ## Automatic direction splits for unmanaged sessions
@@ -147,6 +150,21 @@ one with `kanban show ID`. For an assigned card, use the current revision
 when updating progress or recording a result. Run `kanban --help` for the
 commands for Inbox intake, direction dispatch, execution, and retrospective.
 Use the task card for progress and delivery evidence.
+
+Users can bring work directly to Inbox, an Owner, or an Executor. Look for a
+matching card before registering work with a distinct deliverable or acceptance
+check. Update the original card for follow-ups. Keep discussion and status
+questions in the conversation. Inbox creates and assigns cards to direction
+owners for requests the user gives directly to Inbox. An Owner who receives
+work in their direction reuses its card or runs `kanban create` for their own
+direction. Add `--executor %PANE` to assign it to one of that direction's
+Executors. An Executor brings separate requests to their direction Owner.
+Owners give instructions with `direction assign` or the task card. Executors
+report results through the card or `direction report`.
+
+Give each Executor one active task at a time. The Owner can coordinate several
+tasks in parallel using separate Executors. Before reusing an Executor for new
+work, close its current assignment or explicitly reassign that task.
 
 ## Tools, commands, and task cleanup
 

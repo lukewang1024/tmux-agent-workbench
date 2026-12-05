@@ -1,5 +1,6 @@
 import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, executorCountLabel } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
-import { button, glyph, make, restoreFocusOnFrame } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 
 function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
   if (item.sessionRecord) {
@@ -7,17 +8,15 @@ function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
   }
   if (role === AgentRole.Owner) {
     const count = item.team?.workers;
-    const owner = agentRoleLabel(t, role);
-    return Number.isSafeInteger(count) && count > 0
-      ? t('agentOwnerWithCount', { owner, executors: executorCountLabel(t, count) })
-      : owner;
+    const executors = Number.isSafeInteger(count) && count > 0 ? executorCountLabel(t, count) : '';
+    return [agentRoleLabel(t, role), executors].filter(Boolean).join(' · ');
   }
   const label = agentRoleLabel(t, role) || item.worker?.title || kindName;
   if (pinnedSection && role === AgentRole.Executor && item.session) return [label, item.session].join(' · ');
   return [label, sidebar?.sort !== 'grouped' ? item.session : ''].filter(Boolean).join(' · ');
 }
 
-function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
+function disclosure(item, { t, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
   const session = item.sessionRecord;
   if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
 
@@ -33,80 +32,44 @@ function disclosure(item, { t, focusKey, sessionExpanded, teamExpanded, toggleSe
   control.setAttribute('aria-label', label);
   control.setAttribute('aria-expanded', String(expanded));
   control.dataset.listItemFocus = focusId;
-  if (focusKey === focusId) restoreFocusOnFrame(control);
   return control;
 }
 
 export function agentListItem(item, options) {
-  const { t, key, current, focusKey, sidebar, icon, state, color, pinned, pinnedSection, pinnedMember, open, mountMenu } = options;
+  const { t, key, current, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu } = options;
   const role = agentRole(item);
-  const container = make('div', 'record-row');
-  container.classList.toggle('worker-row', Boolean(item.worker));
-  container.classList.toggle('direction-member-row', Boolean(item.worker?.direction && !pinnedSection));
-  container.classList.toggle('expert-row', role === AgentRole.Owner);
-  container.classList.toggle('session-record', Boolean(item.sessionRecord));
-  container.style.setProperty('--state-color', color);
-
-  const row = button('', 'agent-row', open);
-  row.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
-  row.dataset.record = key;
-  row.dataset.listItemFocus = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
-  if (current) row.setAttribute('aria-current', 'true');
-  if (focusKey === row.dataset.listItemFocus) restoreFocusOnFrame(row);
-
-  const copy = make('span', 'record-copy');
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
-  copy.append(make('b', '', title), make('span', 'agent-meta', subtitle(item, role, options)));
-  if (item.exited) copy.append(make('span', 'agent-meta', t('agentExited')));
-  row.append(icon, copy);
-
-  const primary = make('div', 'record-title-group');
-  primary.append(row);
+  const meta = make('span', 'agent-meta', subtitle(item, role, options));
   if (item.confirmationCount > 0) {
-    const count = make('span', 'confirmation-badge', String(item.confirmationCount));
-    count.dataset.tooltip = t('confirmationCount', { count: item.confirmationCount });
-    count.setAttribute('aria-hidden', 'true');
-    primary.append(count);
-    row.append(make('span', 'sr-only', count.dataset.tooltip));
+    if (meta.textContent) meta.append(' · ');
+    meta.append(make('span', 'record-confirmation-count', t('confirmationCount', { count: item.confirmationCount })));
   }
-  const toggle = disclosure(item, options, row.dataset.listItemFocus + '/toggle');
-  if (toggle && item.sessionRecord) row.setAttribute('aria-expanded', String(options.sessionExpanded));
-  if (toggle && item.sessionRecord) container.append(toggle);
-  if (toggle && item.team?.direction) primary.append(toggle);
-  container.append(primary);
-  if (toggle && !item.sessionRecord && !item.team?.direction) container.append(toggle);
-
-  const actions = make('div', 'record-actions');
-  if (options.reorderable) {
-    const grip = make('button', 'row-action pin-grip');
-    grip.type = 'button';
-    grip.setAttribute('aria-label', t('reorderPinnedAgent', { agent: title }));
-    grip.setAttribute('aria-description', t('reorderPinnedAgentKeys'));
-    grip.dataset.listItemFocus = row.dataset.listItemFocus + '/grip';
-    grip.append(glyph('grip'));
-    actions.append(grip);
-    if (focusKey === grip.dataset.listItemFocus) restoreFocusOnFrame(grip);
-  }
-  if (pinned && !pinnedSection && !pinnedMember) {
-    const pin = glyph('pin');
-    pin.classList.add('pin-marker');
-    actions.append(pin);
-    row.append(make('span', 'sr-only', t('pinned')));
-  }
-  const badge = make('span', 'record-state');
-  badge.dataset.tooltip = state;
-  badge.setAttribute('aria-hidden', 'true');
-  badge.append(make('span', 'state-dot'));
-  actions.append(badge);
-  row.append(make('span', 'sr-only', state));
-  container.append(actions);
-
+  const focusId = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
+  const toggle = disclosure(item, options, focusId + '/toggle');
   const canPin = sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
   const hasAgent = !item.sessionRecord && item.pane && item.kind !== 'shell';
-  if (canPin || hasAgent) mountMenu(container, actions);
-  container.addEventListener('click', (event) => {
-    if (!event.target.closest('button')) open();
+  const row = recordListItem({
+    className: [
+      item.worker && 'worker-row',
+      item.worker?.direction && !pinnedSection && 'direction-member-row',
+      role === AgentRole.Owner && 'expert-row',
+      item.sessionRecord && 'session-record',
+    ].filter(Boolean).join(' '),
+    openClass: 'agent-row',
+    title, subtitle: meta, detail: item.exited && t('agentExited'), icon, open, current,
+    state: { label: state, color }, focusId,
+    expanded: item.sessionRecord && toggle ? options.sessionExpanded : undefined,
+    disclosure: toggle && {
+      control: toggle,
+      position: item.sessionRecord || item.team?.direction ? 'title' : 'after-title',
+    },
+    grip: options.reorderable && {
+      label: item.sessionRecord ? t('reorderPinnedSession', { session: title }) : t('reorderPinnedAgent', { agent: title }),
+      description: t(item.sessionRecord ? 'reorderPinnedSessionKeys' : 'reorderPinnedAgentKeys'),
+    },
+    menu: canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean') ? mountMenu : null,
   });
-  return container;
+  row.querySelector('.record-open').dataset.record = key;
+  return row;
 }

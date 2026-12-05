@@ -99,6 +99,10 @@ fi
 # Maintenance must initialize it and release its lock if the client vanished.
 responsive_runtime=$test_root/long-runtime-parent-that-the-core-may-not-create/runtime
 [ ! -e "$responsive_runtime" ]
+# A server-side session-window-changed hook has no client to maintain.
+XDG_RUNTIME_DIR="$responsive_runtime" PATH="$responsive_mock_bin:$PATH" \
+  "$repo/bin/workbench-responsive-maintain" "$repo/tests/fixtures/fake-responsive-core" ""
+[ ! -e "$responsive_runtime" ]
 XDG_RUNTIME_DIR="$responsive_runtime" PATH="$responsive_mock_bin:$PATH" \
   "$repo/bin/workbench-responsive-maintain" "$repo/tests/fixtures/fake-responsive-core" /dev/pts/missing
 [ -d "$responsive_runtime" ]
@@ -282,13 +286,13 @@ tmux -S "$socket" list-keys -T prefix -N | grep 'open Workbench menu$' | grep -E
 tmux -S "$socket" list-keys -T prefix -N | grep 'mark pane$' | grep 'M-m' >/dev/null
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_menu_range)" = wb_workbench ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_menu_visible)" = 1 ]
-[ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_kanban_range)" = wb_kanban ]
+[ -z "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_kanban_range)" ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_quick_agent_range)" = wb_quick_agent ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_quick_agent_visible)" = 1 ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_extract_range)" = wb_extract_url ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_action_workbench_extract_visible)" = 1 ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_status_left_accent_order)" = session ]
-[ "$(tmux -S "$socket" show-option -gqv @adaptive_status_left_neutral_order)" = 'action:workbench_menu action:workbench_kanban action:workbench_quick_agent' ]
+[ "$(tmux -S "$socket" show-option -gqv @adaptive_status_left_neutral_order)" = 'action:workbench_menu action:workbench_quick_agent' ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_status_right_accent_order)" = context ]
 [ "$(tmux -S "$socket" show-option -gqv @adaptive_status_right_neutral_order)" = 'action:workbench_extract cpu time date battery host' ]
 [ "$(tmux -S "$socket" show-option -gqv @workbench_plugin_dir)" = "$repo" ]

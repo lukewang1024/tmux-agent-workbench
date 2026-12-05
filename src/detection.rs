@@ -163,7 +163,11 @@ impl Detector {
             } else {
                 self.panes
                     .values()
-                    .filter(|pane| self.agents.contains_key(&pane.root_pid))
+                    .filter(|pane| {
+                        self.agents
+                            .get(&pane.root_pid)
+                            .is_some_and(|process| !manifests.get(process.kind).rules.is_empty())
+                    })
                     .filter(|pane| {
                         self.attached_sessions.contains(&pane.target.session_id)
                             || stale_panes.contains(&pane.target.pane_id)
@@ -366,6 +370,12 @@ impl Detector {
             let Some(process) = self.agents.get(&pane.root_pid).cloned() else {
                 continue;
             };
+            if manifests.get(process.kind).rules.is_empty() {
+                if let Some(instance) = self.pane_instances.get(&pane.target.pane_id) {
+                    self.machine.set_visibility(instance, pane.visible, now_ms);
+                }
+                continue;
+            }
             let due = (quiet
                 && batch
                     .as_ref()
@@ -877,6 +887,22 @@ impl Detector {
             let Some(agent) = agents.get(&pane.root_pid) else {
                 continue;
             };
+            if manifests.get(agent.kind).rules.is_empty() {
+                let snapshot = self.publish_observation(
+                    pane,
+                    agent.clone(),
+                    CachedClassification {
+                        state: BaseState::Unknown,
+                        reason_category: None,
+                        rule_id: None,
+                        evidence: None,
+                        strong_visible_signal: false,
+                    },
+                    now_ms,
+                );
+                self.machine.mark_capture_success(&snapshot.instance_id);
+                continue;
+            }
             let replaced = self
                 .pane_instances
                 .get(&pane.target.pane_id)
@@ -1138,7 +1164,7 @@ impl Detector {
                 if meaningful_window_label(&pane.target.window_name) {
                     pane.target.window_name.clone()
                 } else {
-                    kind_label(kind).to_owned()
+                    kind.display_name().to_owned()
                 }
             });
         let reason_category = cached.reason_category.or_else(|| {
@@ -1345,15 +1371,6 @@ fn validate_metadata(report: &MetadataReport) -> Result<(), String> {
         return Err("reason_hint must be a category identifier".into());
     }
     Ok(())
-}
-
-fn kind_label(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Codex => "Codex",
-        AgentKind::Claude => "Claude",
-        AgentKind::Trae => "Trae",
-        AgentKind::Opencode => "OpenCode",
-    }
 }
 
 // Live dialogs distinguish automatic review from user input, even with a stale Trae spinner.

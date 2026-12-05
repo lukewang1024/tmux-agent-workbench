@@ -14,6 +14,11 @@ persists prompt text by default. See the durable
 [v2 specification](docs/attention-v2.md) and
 [implementation status](docs/attention-v2-status.md).
 
+Pi and Antigravity CLI (`agy`) also appear in the native and Web Agents lists
+when running in tmux. They can be opened in the terminal. Built-in discovery
+reports an unknown activity state for these providers. Managed launch, lifecycle
+hooks, and structured Web chat require separate provider support.
+
 ## What it is / why
 
 A direction often has several tasks in flight. Workbench gives each task a
@@ -76,7 +81,7 @@ can also run the [Workbench CLI](#commands) on its host.
 | Conversation and message actions | Use the Agent's native CLI. There is no Sidebar transcript or composer. | Codex history, attachment and quote replies, queued messages, assignment and report links, Stop, and supported model, speed and permission controls. | Both let you continue the live conversation. Queue inspection and message actions are candidates for tmux popups. Structured history and controls require support from the Agent CLI. |
 | Workspace and task setup | Create a repository-backed task with isolated worktrees; open task-scoped Git and editor tools. | Create tmux sessions and launch Agents; open terminals and workspace previews. | A Web task/worktree setup flow could wrap the existing CLI. |
 | Workspace links and previews | Open paths with the editor or Git tools, or extract and open links from the terminal. | Inline file, Markdown, image, diagram and supported web previews. | Both can reach the artifact. Rendered previews depend on the browser; tmux can hand off to a suitable viewer. |
-| Task Kanban | Status-bar popup with lanes and task details. CLI commands handle assignment and updates. | Board with lanes, card details, latest updates and links to cards and assignees. | Same persisted board on the gateway host. Assignee jumps can be added to the tmux popup. Both use the CLI to change cards; the PWA does not aggregate paired machines' boards. |
+| Tasks | Choose Tasks in the Sidebar header for status filters, sorting, pins and task details. Open the Kanban popup from any Sidebar view. | Tasks uses the shared sidebar with filters, sorting and a Kanban button, plus a task detail pane. Card details include latest updates and links to assignees. | On the gateway host, both read the same board, pins and sort preference. With shared Tasks enabled, paired agents assign and update the gateway board through their CLI, and the PWA can link to assignees on those machines. |
 | Confirmations | Read requests and record decisions through `direction confirmations` in the terminal. | Browse and answer from the conversation header on supported machines. | Shared persisted requests and answers. A tmux confirmation panel is missing. |
 | Completion notifications | Daemon delivers native desktop, overlay or sound alerts where configured; click-to-focus depends on the client. | In-app completion notices plus opt-in [background notifications](docs/workbench-web.md#get-background-completion-notifications) that open the conversation. | Both surface Done. System alerts depend on the desktop adapter or browser support and per-device authorization. |
 | Multiple machines and device access | One server per attached client; SSH connects to another host. | Paired machines in one view, with browser access and installation on supported devices. | The Sidebar has no multi-host transport. The PWA needs a reachable gateway and a live connector to act on a paired host. |
@@ -426,8 +431,9 @@ Experts and subagents can see the current roster with
 with `direction spawn --title '<task title>' --message '…'` or give an existing
 subagent a new title and assignment with
 `direction assign --pane %123 --title '<task title>' --message '…'`.
-A subagent can send a progress report with `direction report --message '…'`.
-Message delivery uses the live recipient's Codex thread.
+A subagent can leave a closing report with `direction report --message '…'`.
+Workbench keeps the latest draft per executor and delivers it to the live
+Owner's Codex thread when that executor's turn finishes.
 
 For a decision a user needs to make, use
 `tmux-agent-workbench direction confirmations request --title 'Decision' --message 'Context and question'`.
@@ -797,22 +803,38 @@ connect multiple machines. The Web module uses Passkeys and can be installed
 on Android from localhost over an SSH tunnel or from an HTTPS reverse proxy.
 See [Workbench Web setup](docs/workbench-web.md).
 
-### Local task Kanban
+### Workbench task Kanban
 
-`tmux-agent-workbench kanban list` reads the shared board for this machine.
-Open **Kanban** in Workbench Web's main navigation or click the Kanban icon
-between the Workbench menu and **+** in the tmux status bar to view the same board.
+`tmux-agent-workbench kanban list` reads the local board on a standalone
+installation or the gateway board when the CLI is running on a shared Tasks
+connector.
+Choose **Tasks** in Workbench Web's main navigation or in the tmux Sidebar
+header. Both show the same pinned tasks and use the same sort preference.
+Sort by task number or status priority, and use the status filters to narrow the list. In Web,
+select a task to open its detail pane. In tmux, select it to open a detail
+popup. The Kanban button at the top of each main view opens the board. In tmux,
+`Shift+K` in the Sidebar also opens it.
 The Inbox owner sees the whole board, a direction owner sees that direction's
 cards, and a Window Subagent sees its assignments. Use `kanban show ID` to
 read the task, history, and current revision. `kanban list --state review`
 filters a column.
 
-1. Inbox runs `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`
-   followed by `kanban assign ID --revision REV --direction UUID`.
-   Get the UUID from `kanban directions`. Use `direction create --name NAME`
-   if the request needs a new direction. Omit `--source` when the request has
-   no stable source key.
-2. The direction owner can work directly or run
+Bring cross-direction intake to Inbox in its conversation. Bring work for a
+known direction to its Owner or Executor. The Owner reuses a matching card
+or creates one for their direction. Executors update their assigned card and
+bring separate requests to the Owner. Owners give instructions in the
+direction or on the card. Executors report their results through the card or
+`direction report`. Each Executor has one active task at a time.
+
+1. For a request brought to Inbox, run
+   `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`,
+   then `kanban assign ID --revision REV --direction UUID`. Find the UUID with
+   `kanban directions`. For a request brought to a direction Owner, the same
+   `kanban create` command sets the current direction as the Owner and puts
+   the card in Todo. Add `--executor %123` to assign it to an Executor in
+   that direction and deliver the task notification. Use a stable `--source`
+   to deduplicate retries within the direction.
+2. To delegate an existing card, the direction owner can run
    `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
    Use `kanban update ID --revision REV --state in-progress` when execution
    begins. A blocker or a submission for review also needs a `--note`.
@@ -825,9 +847,31 @@ filters a column.
    and records a batch with `kanban retrospective --task ID --task ID --summary 'Lessons'`.
    `kanban retrospectives` shows the recorded batches.
 
-Commands emit JSON. Only the Inbox owner can create and assign cards. Only
-current task owners can write progress, and only the direction owner can
-close a card. Each state-changing command checks the revision it was given.
+Commands emit JSON. Inbox assigns backlog cards across directions. A direction
+Owner creates cards for their own direction. Current task owners can write
+progress, and the direction Owner closes the card. Each state-changing command checks the revision it was given.
+
+#### Shared Tasks across paired machines
+
+Use `--shared-tasks` when starting `tmux-agent-workbench web serve` on the machine
+that owns the board. Use the same flag with `tmux-agent-workbench web node run`
+on each upgraded, paired connector. The gateway stores the existing board and
+keeps task numbers and URLs. Run Inbox and Retrospective on this gateway.
+
+- Inbox can discover paired directions with `kanban directions` and assign a
+  card with `kanban assign ID --revision REV --direction UUID --node MACHINE`.
+- An owner can find independent Executors with `kanban executors --node MACHINE`
+  and delegate with `kanban delegate ID --revision REV --pane %123 --node MACHINE`.
+  The machine name comes from Workbench pairing. The pane is resolved on that
+  machine and the saved assignment uses the Executor's verified thread.
+- Owners and Executors use the same `kanban show` and `kanban update` commands
+  on their machines. On a shared connector, those commands require the live
+  gateway. The gateway host's tmux Sidebar and popup use the gateway board.
+  A task-linked confirmation requested by either assignee can be
+  opened and answered from the shared card while its machine is online.
+- Existing cards and their history remain available on the gateway during a
+  disconnect. A committed assignment remains pending until its destination
+  accepts delivery. The gateway retries when the connector comes back.
 
 ### Client-aware SSH from Termux
 
