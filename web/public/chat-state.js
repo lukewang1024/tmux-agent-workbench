@@ -143,6 +143,17 @@ export function workbenchMessageSender(row, recipient, agents) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+function settingParts({ model, effort, label, permission, permissionLabelKey }) {
+  return {
+    model: model ? { model, ...(effort !== undefined && { effort }), ...(label !== undefined && { label }) } : undefined,
+    permission: permission ? { permission, ...(permissionLabelKey !== undefined && { permissionLabelKey }) } : undefined,
+  };
+}
+
+function queuedSettings(model, permission) {
+  if (model || permission) return { model, permission, payload: { ...model, ...permission } };
+}
+
 export class ChatState {
   #storage;
   #drafts = new Map();
@@ -187,7 +198,10 @@ export class ChatState {
         let value;
         try { value = JSON.parse(storage.getItem(key)); } catch { continue; }
         if (key.startsWith(settingsPrefix)) {
-          if (value?.model || value?.permission) this.#pendingSettings.set(key.slice(settingsPrefix.length), value);
+          if (value?.model || value?.permission) {
+            const { model, permission } = settingParts(value);
+            this.#pendingSettings.set(key.slice(settingsPrefix.length), queuedSettings(model, permission));
+          }
           continue;
         }
         if (typeof value?.text !== 'string') continue;
@@ -216,18 +230,26 @@ export class ChatState {
   draftImages(key) { return this.#drafts.get(key)?.images || []; }
   draftQuote(key) { return this.#drafts.get(key)?.quote; }
 
-  saveDraft(key, text, retry, images = this.draftImages(key), quote = this.draftQuote(key)) {
-    if (text || images.length || quote) {
-      this.#drafts.set(key, { text, retry, ...(images.length && { images }), ...(quote && { quote }) });
-    }
+  draftVersion(key) { return this.#drafts.get(key); }
+
+  #setDraft(key, draft) {
+    if (draft) this.#drafts.set(key, draft);
     else this.#drafts.delete(key);
-    this.#persist(draftPrefix + key, this.#drafts.get(key));
+    this.#persist(draftPrefix + key, draft);
+  }
+
+  saveDraft(key, text, retry, images = this.draftImages(key), quote = this.draftQuote(key)) {
+    const draft = text || images.length || quote ? {
+      text, retry, ...(images.length && { images }), ...(quote && { quote }),
+    } : undefined;
+    this.#setDraft(key, draft);
   }
 
   clearDraft(key) { this.saveDraft(key, '', undefined, [], null); }
 
   settings(key) {
-    return { pending: this.#pendingSettings.get(key), model: this.#models.get(key), permission: this.#permissions.get(key) };
+    const pendingVersion = this.#pendingSettings.get(key) ?? null;
+    return { pending: pendingVersion?.payload, pendingVersion, model: this.#models.get(key), permission: this.#permissions.get(key) };
   }
 
   observeModel(key, model) { this.#models.set(key, model); }
@@ -237,30 +259,29 @@ export class ChatState {
     if (permission?.mode) this.#permissions.set(key, permission);
   }
 
-  #setPending(key, settings) {
-    if (settings.model || settings.permission) this.#pendingSettings.set(key, settings);
+  #setPending(key, pending) {
+    if (pending) this.#pendingSettings.set(key, pending);
     else this.#pendingSettings.delete(key);
-    this.#persist(settingsPrefix + key, this.#pendingSettings.get(key));
+    this.#persist(settingsPrefix + key, pending?.payload);
   }
 
   queueSettings(key, changes) {
-    this.#setPending(key, { ...this.#pendingSettings.get(key), ...changes });
+    const current = this.#pendingSettings.get(key);
+    const { model, permission } = settingParts(changes);
+    this.#setPending(key, queuedSettings(model ?? current?.model, permission ?? current?.permission));
   }
 
-  applySettings(key, { model, effort, label, permission }) {
-    const pending = { ...this.#pendingSettings.get(key) };
+  applySettings(key, { model, effort, label, permission }, pendingVersion = this.#pendingSettings.get(key)) {
+    const pending = this.#pendingSettings.get(key);
+    let pendingModel = pending?.model;
+    let pendingPermission = pending?.permission;
     if (model) {
       const current = this.#models.get(key);
       this.observeModel(key, { model, effort, label, speed: current?.model === model ? current.speed : undefined });
-      delete pending.model;
-      delete pending.effort;
-      delete pending.label;
+      if (pendingModel === pendingVersion?.model) pendingModel = undefined;
     }
-    if (permission) {
-      delete pending.permission;
-      delete pending.permissionLabelKey;
-    }
-    this.#setPending(key, pending);
+    if (permission && pendingPermission === pendingVersion?.permission) pendingPermission = undefined;
+    this.#setPending(key, queuedSettings(pendingModel, pendingPermission));
   }
 
   promote(previous, key) {
@@ -273,12 +294,12 @@ export class ChatState {
     const pending = this.#pendingSettings.get(previous);
     if (pending) {
       const existing = this.#pendingSettings.get(key);
-      this.#setPending(key, existing ? { ...pending, ...existing } : pending);
-      this.#setPending(previous, {});
+      this.#setPending(key, existing ? queuedSettings(existing.model ?? pending.model, existing.permission ?? pending.permission) : pending);
+      this.#setPending(previous, undefined);
     }
     const draft = this.#drafts.get(previous);
     if (draft) {
-      if (!this.#drafts.has(key)) this.saveDraft(key, draft.text, draft.retry, draft.images, draft.quote);
+      if (!this.#drafts.has(key)) this.#setDraft(key, draft);
       this.clearDraft(previous);
     }
     const queue = this.#deliveries.get(previous);
