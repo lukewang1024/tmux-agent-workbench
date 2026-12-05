@@ -41,7 +41,7 @@ export function mountTaskList(root, {
         if (account === generation) onError(error.message);
       } finally {
         if (account === generation) {
-          await refresh(true);
+          await refresh(true, { renderRows: false });
           if (account === generation) {
             pendingOrder = null;
             render();
@@ -127,7 +127,7 @@ export function mountTaskList(root, {
     restoreFocus();
   }
 
-  function refresh(force = false) {
+  function refresh(force = false, { renderRows = true } = {}) {
     if (request && !force) return;
     if (!rows && !request) root.replaceChildren(make('p', 'empty', t('kanbanLoading')));
     const operation = read();
@@ -142,7 +142,7 @@ export function mountTaskList(root, {
       }
       if (JSON.stringify(tasks) === JSON.stringify(rows)) return;
       rows = tasks;
-      render();
+      if (renderRows) render();
       onTasks?.(tasks);
     }).catch(() => {
       if (request === operation && !rows) {

@@ -229,15 +229,19 @@ test('Tasks header filters independently, shares pin state, and restores a detai
     { id: 12, title: 'Completed delivery', state: 'done', pinned: true },
     { id: 11, title: 'Continue work', state: 'in-progress', pinned: false },
   ];
-  await page.route('**/api/**', (request) => {
+  const confirmMove = Promise.withResolvers();
+  let waitForMove = false;
+  await page.route('**/api/**', async (request) => {
     const url = new URL(request.request().url());
     if (url.pathname === '/api/session') return request.continue();
     if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [] } });
     if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks } });
     if (url.pathname === '/api/tasks/pin-order') {
       const { source, target, before } = request.request().postDataJSON();
+      if (waitForMove) await confirmMove.promise;
       const [task] = tasks.splice(tasks.findIndex(({ id }) => id === Number(source)), 1);
       tasks.splice(tasks.findIndex(({ id }) => id === Number(target)) + Number(!before), 0, task);
+      if (waitForMove) tasks.find(({ id }) => id === 12).title = 'Completed delivery (confirmed)';
       return request.fulfill({ json: {} });
     }
     if (url.pathname === '/api/tasks/13/pin') {
@@ -290,10 +294,20 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   await page.reload();
   await completed.waitFor();
   assert.deepEqual(await taskIds(), ['12', '13', '11']);
+  waitForMove = true;
   await reviewGrip.focus();
-  await Promise.all([page.waitForResponse('**/api/tasks/pin-order'), page.keyboard.press('ArrowUp')]);
+  const gripFocused = () => page.evaluate(() =>
+    document.activeElement?.matches('[data-task="13"] .pin-grip'));
+  try {
+    await Promise.all([page.waitForRequest('**/api/tasks/pin-order'), page.keyboard.press('ArrowUp')]);
+    assert.deepEqual(await taskIds(), ['13', '12', '11']);
+    assert.equal(await gripFocused(), true);
+  } finally {
+    confirmMove.resolve();
+  }
+  await completed.getByText('Completed delivery (confirmed)').waitFor();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
-  assert.equal(await reviewGrip.evaluate((grip) => document.activeElement === grip), true);
+  assert.equal(await gripFocused(), true);
   const header = list.locator('#home-bar');
   const filterSlot = header.locator('#state-filter-slot');
   const filter = filterSlot.locator('[data-filter="review"]:visible');

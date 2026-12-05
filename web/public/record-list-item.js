@@ -7,7 +7,9 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
   const focused = invoker || document.activeElement;
   const key = root.contains(focused) ? focused.dataset.listItemFocus : undefined;
   return () => {
-    if (!key || (document.activeElement !== document.body && !invoker)) return;
+    if (!key || focused.isConnected) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
     const control = root.querySelector('[data-list-item-focus="' + CSS.escape(key) + '"]') || fallback;
     control?.focus({ preventScroll: true });
   };
