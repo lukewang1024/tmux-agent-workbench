@@ -2437,6 +2437,19 @@ test('gateway serves matching languages for the app shell, manifest, assistant t
         assert.ok(worker.includes('/' + module));
         assert.equal((await fetch(address + '/' + module + '?v=' + version)).status, 200);
       }
+      const modules = new Map([['/app.js', script]]);
+      for (const [importer, source] of modules) {
+        for (const [, name, query] of source.matchAll(/(?:\bfrom\s*|^\s*import\s*)['"]\.\/([\w/-]+\.js)([^'"]*)['"]/gm)) {
+          const asset = '/' + name;
+          assert.equal(query, '?v=' + version, importer + ' imports ' + name);
+          assert.ok(worker.includes(JSON.stringify(asset)), asset + ' must be in the application shell');
+          if (modules.has(asset)) continue;
+          const response = await fetch(address + asset + query);
+          assert.equal(response.status, 200, asset);
+          assert.match(response.headers.get('content-type'), /^text\/javascript\b/, asset);
+          modules.set(asset, await response.text());
+        }
+      }
       const panel = await fetch(address + '/link-panel.js?v=' + version).then((response) => response.text());
       assert.ok(panel.includes('./dom.js?v=' + version));
       assert.ok(panel.includes('./link-preview.js?v=' + version));
