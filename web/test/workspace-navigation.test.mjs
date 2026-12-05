@@ -2033,6 +2033,45 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   } finally { await page.close(); }
 });
 
+test('a short watched terminal fills the unused area with its theme background', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 40, rows: 8 };
+  const agent = { id: 'fixture', title: 'Short terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  for (const mobile of [false, true]) {
+    const theme = mobile ? 'dark' : 'light';
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      hasTouch: mobile, isMobile: mobile, colorScheme: theme, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({
+      initial: Buffer.from('Short shell').toString('base64'), cols: pane.cols, rows: pane.rows, writable: false,
+    })));
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [], agents: [agent],
+    }] } }));
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await page.locator('#chat-provider-terminal').click();
+      await page.locator('#term-screen').getByText('Short shell', { exact: true }).waitFor();
+      const surface = await page.locator('#term-screen').evaluate((panel) => {
+        const viewport = panel.querySelector('.xterm-viewport');
+        const grid = panel.querySelector('.xterm-screen');
+        return {
+          spareHeight: viewport.getBoundingClientRect().bottom - grid.getBoundingClientRect().bottom,
+          background: getComputedStyle(viewport).backgroundColor,
+          themedBackground: getComputedStyle(panel.closest('.terminal')).backgroundColor,
+        };
+      });
+      assert.ok(surface.spareHeight > 30, 'the watched grid must be shorter than the viewport');
+      assert.equal(surface.background, surface.themedBackground);
+    } finally { await page.close(); }
+  }
+});
+
 test('the Codex composer waits for native input and the detail header opens Terminal', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
