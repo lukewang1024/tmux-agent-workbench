@@ -11,9 +11,9 @@ const writes = new Set([
   'panes', 'sessions', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
   'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
   'usage', 'file-preview', 'push', 'logout',
-  'passkeys', 'passkeys/invitations', 'passkeys/access',
+  'passkeys', 'passkeys/invitations', 'passkeys/access', 'branding',
 ]);
-const reads = new Set(['history-image', 'history-tool-result', 'passkeys']);
+const reads = new Set(['history-image', 'history-tool-result', 'passkeys', 'branding']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';
@@ -26,7 +26,7 @@ export function auditRoute(path, method) {
   if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/confirmations$/.test(path)) return 'http.kanban.confirmations';
   const name = path.slice(5);
   if (!path.startsWith('/api/')) return null;
-  return ((method === 'GET' && reads.has(name)) || (['POST', 'DELETE'].includes(method) && writes.has(name)))
+  return ((method === 'GET' && reads.has(name)) || (['POST', 'PUT', 'DELETE'].includes(method) && writes.has(name)))
     ? 'http.' + name.replaceAll('/', '.') : null;
 }
 

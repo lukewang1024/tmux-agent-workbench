@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import { isIP } from 'node:net';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { readAndroidDoc } from './android-docs.mjs';
@@ -20,15 +21,17 @@ import { placePin } from './public/pin-order.js';
 import { workspacePathPattern } from './public/workspace-route.js';
 import { readReaderSource } from './reader-source.mjs';
 import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.mjs';
-import { Failure, hash, parseOrigin } from './state.mjs';
+import { Failure, hash, parseOrigin, readJson, writeJson } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 import { taskConfirmationAction } from './tmux.mjs';
 import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
+import { makeInstanceIcon } from './instance-icon.mjs';
+import { profiles } from './instances.mjs';
 import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
@@ -43,6 +46,11 @@ const catalogMutations = new Set([
   'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
+
+function htmlText(value) {
+  return value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
+}
+
 const assets = new Map([
   ['/', ['public/index.html', 'text/html; charset=utf-8']],
   [browserSignIn, ['public/browser-sign-in.html', 'text/html; charset=utf-8']],
@@ -117,7 +125,7 @@ async function body(req, limit = 64 * 1024) {
   }
 }
 
-async function cachedAssets(locale, palettes) {
+async function cachedAssets(locale, palettes, app) {
   const loaded = new Map();
   for (const [path, [file, type]] of assets) {
     const data = await readFile(new URL(file, import.meta.url));
@@ -125,7 +133,15 @@ async function cachedAssets(locale, palettes) {
   }
   const { language, messages } = locale;
   const index = loaded.get('/');
-  index.data = Buffer.from(renderDocument(index.data.toString(), locale)
+  let document = renderDocument(index.data.toString(), locale);
+  if (app.name) {
+    const name = htmlText(app.name);
+    document = document
+      .replace('<title>Workbench Web</title>', '<title>' + name + '</title>')
+      .replace('<h2 id="app-welcome-name">Workbench Web</h2>', '<h2 id="app-welcome-name">' + name + '</h2>')
+      .replace('<span id="app-brand-name">Workbench Web</span>', '<span id="app-brand-name">' + name + '</span>');
+  }
+  index.data = Buffer.from(document
     .replaceAll('WORKBENCH_THEME_LIGHT', sidebarPalettes.light.paper)
     .replaceAll('WORKBENCH_THEME_DARK', sidebarPalettes.dark.paper));
   const signIn = loaded.get(browserSignIn);
@@ -147,11 +163,27 @@ async function cachedAssets(locale, palettes) {
   const manifestData = {
     ...JSON.parse(manifest.data.toString()), lang: language, description: messages.description,
   };
+  if (app.name) {
+    manifestData.id = app.id;
+    manifestData.name = app.name;
+    manifestData.short_name = app.name.length > 24 ? app.name.slice(0, 23).trimEnd() + '…' : app.name;
+  }
+  if (app.color) {
+    const revision = app.color.slice(1).toLowerCase();
+    manifestData.icons = manifestData.icons.map((icon) => ({
+      ...icon, src: new URL(icon.src, 'http://workbench.invalid').pathname + '?brand=' + revision,
+    }));
+    loaded.set('/icon-192.png', { type: 'image/png', data: makeInstanceIcon(app.color, 192) });
+    loaded.set('/icon-512.png', { type: 'image/png', data: makeInstanceIcon(app.color, 512) });
+  }
   manifest.data = Buffer.from(JSON.stringify(manifestData));
   for (const [mode, { paper }] of Object.entries(sidebarPalettes)) {
     loaded.set('/manifest-' + mode + '.webmanifest', {
       type: manifest.type,
-      data: Buffer.from(JSON.stringify({ ...manifestData, theme_color: paper, background_color: paper })),
+      data: Buffer.from(JSON.stringify({ ...manifestData,
+        theme_color: paper,
+        background_color: paper,
+      })),
     });
   }
   const fingerprint = createHash('sha256');
@@ -177,6 +209,7 @@ function acceptsLoopback(req, origin, hosts, requireOrigin = false) {
 }
 
 export async function startServer({ local, localName, store, listen, origin, cert, key, fabric = [], terminalTheme,
+  appName, appId = '/', iconColor, appProfile,
   pushRequest, loopbackAuth = true, trustedProxy = false, sharedTasks = false }) {
   const url = parseOrigin(origin);
   const isLoopbackOrigin = loopbackHosts.includes(url.hostname);
@@ -195,9 +228,42 @@ export async function startServer({ local, localName, store, listen, origin, cer
   if (Boolean(cert) !== Boolean(key)) {
     throw new Failure(400, 'Provide both TLS files or neither.');
   }
+  if (appName !== undefined && (typeof appName !== 'string' || !appName.trim() || appName.length > 60)) {
+    throw new Failure(400, 'Use a PWA name between 1 and 60 characters.');
+  }
+  if (typeof appId !== 'string' || !appId.startsWith('/') || appId.startsWith('//') || appId.includes('..') || /[?#\\]/.test(appId)) {
+    throw new Failure(400, 'Use a PWA ID path such as /personal-workbench.');
+  }
+  if (iconColor !== undefined && !/^#[0-9a-fA-F]{6}$/.test(iconColor)) throw new Failure(400, 'Use a six-digit hex icon color.');
 
   const locale = await loadLocale();
-  const staticFiles = await cachedAssets(locale, await terminalPalettes(terminalTheme));
+  const appTheme = await terminalPalettes(terminalTheme);
+  const brandPath = join(store.directory, 'app-branding.json');
+  const defaultColor = iconColor?.toUpperCase() || profiles.blue.color;
+  const defaultProfile = appProfile || Object.keys(profiles).find((key) => profiles[key].color === defaultColor) || 'custom';
+  const savedBrand = readJson(brandPath);
+  let branding = {
+    name: typeof savedBrand?.name === 'string' && savedBrand.name.trim() && savedBrand.name.length <= 60
+      ? savedBrand.name.trim() : appName?.trim() || 'Workbench Web',
+    profile: typeof savedBrand?.profile === 'string' && (savedBrand.profile === 'custom' || Object.hasOwn(profiles, savedBrand.profile))
+      ? savedBrand.profile : defaultProfile,
+    color: typeof savedBrand?.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(savedBrand.color)
+      ? savedBrand.color.toUpperCase() : defaultColor,
+  };
+  if (branding.profile !== 'custom' && profiles[branding.profile]?.color !== branding.color) {
+    branding = { name: appName?.trim() || 'Workbench Web', profile: defaultProfile, color: defaultColor };
+  }
+  const hasSavedBrand = Boolean(savedBrand && typeof savedBrand.name === 'string');
+  const brandEnabled = hasSavedBrand || appName !== undefined || appProfile !== undefined || iconColor !== undefined;
+  const staticFiles = await cachedAssets(locale, appTheme, {
+    name: brandEnabled ? branding.name : undefined, id: appId, color: branding.color,
+  });
+  async function applyBranding(next) {
+    const updated = await cachedAssets(locale, appTheme, { name: next.name, id: appId, color: next.color });
+    writeJson(brandPath, next);
+    branding = next;
+    for (const [path, file] of updated) staticFiles.set(path, file);
+  }
   const auth = new Auth(store, url);
   const localSession = Symbol('loopback session');
   const limits = new IngressLimits();
@@ -478,6 +544,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       } else if (path === diagramScript || path === diagramLibrary) {
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       }
+      if (path.startsWith('/manifest') || path === '/icon-192.png' || path === '/icon-512.png') {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      }
       res.writeHead(200, { 'content-type': file.type, 'content-length': file.data.length });
       return res.end(file.data);
     }
@@ -540,6 +609,27 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
     const session = authorized(req, loopback);
     if (session !== localSession) limits.consume('http.credential', actor(session), 900);
+    if (path === '/api/branding' && method === 'GET') return json(res, { ...branding, appId });
+    if (path === '/api/branding' && method === 'PUT') {
+      requireOwner(session);
+      const input = await body(req);
+      if (Object.keys(input).some((key) => !['name', 'profile', 'color'].includes(key))) {
+        throw new Failure(400, 'Only the app name and icon color can be changed here.');
+      }
+      const name = typeof input.name === 'string' ? input.name.trim() : '';
+      if (!name || name.length > 60) throw new Failure(400, 'Use an app name between 1 and 60 characters.');
+      if (typeof input.profile !== 'string') throw new Failure(400, 'Choose an icon color profile.');
+      const color = input.profile === 'custom' ? input.color : profiles[input.profile]?.color;
+      if (typeof color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(color)) {
+        throw new Failure(400, 'Choose a preset profile or a six-digit hex icon color.');
+      }
+      const next = { name, profile: input.profile, color: color.toUpperCase() };
+      if (next.profile !== 'custom' && profiles[next.profile]?.color !== next.color) {
+        throw new Failure(400, 'The selected profile and icon color do not match.');
+      }
+      await applyBranding(next);
+      return json(res, { ...branding, appId });
+    }
     if (path === '/api/android-doc' && method === 'GET') {
       const article = await readAndroidDoc(request.searchParams.get('path'));
       res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });

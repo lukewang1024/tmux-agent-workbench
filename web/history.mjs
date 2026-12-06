@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { link, mkdir, open, readFile, readdir, readlink, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, open, readFile, readdir, readlink, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -90,6 +91,18 @@ async function openRollouts(pids) {
 }
 
 async function startTimes(pids) {
+  if (process.platform === 'android') {
+    const times = new Map();
+    await Promise.all(pids.map(async (pid) => {
+      const stat = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
+      const commEnd = stat.lastIndexOf(')');
+      if (commEnd < 0) return;
+      // Match the core's Android fingerprint. Field 3 follows the command name.
+      const ticks = Number(stat.slice(commEnd + 1).trim().split(/\s+/)[19]);
+      if (Number.isSafeInteger(ticks) && ticks > 0) times.set(pid, ticks);
+    }));
+    return times;
+  }
   const { stdout } = await run('/bin/ps', ['-o', 'pid=,lstart=', '-p', pids.join(',')], {
     env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 1500,
   }).catch(() => ({ stdout: '' }));
@@ -392,7 +405,14 @@ async function saveImageReceipt(path, receipt) {
   const temporary = path + '.' + secret();
   try {
     await writeFile(temporary, JSON.stringify(receipt), { mode: 0o600, flag: 'wx' });
-    await link(temporary, path);
+    try {
+      await link(temporary, path);
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV'].includes(error.code)) throw error;
+      // Android's app-private filesystems can deny hard links. COPYFILE_EXCL
+      // keeps the no-overwrite behavior for that platform fallback.
+      await copyFile(temporary, path, fsConstants.COPYFILE_EXCL);
+    }
   } finally { await unlink(temporary).catch(() => {}); }
   return () => unlink(path).catch(() => {});
 }

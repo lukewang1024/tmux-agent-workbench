@@ -106,16 +106,28 @@ case $command_name in
   attach) need_core; exec "$core" client attach "$@" ;;
   client) need_core; exec "$core" client "$@" ;;
   web)
-    command -v node >/dev/null 2>&1 || {
+    node_command=${TMUX_AGENT_WORKBENCH_NODE:-}
+    if [ -z "$node_command" ]; then
+      if command -v node >/dev/null 2>&1; then
+        node_command=$(command -v node)
+      elif command -v nodejs >/dev/null 2>&1; then
+        node_command=$(command -v nodejs)
+      elif [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/bin/node" ]; then
+        node_command=$PREFIX/bin/node
+      elif [ -x /data/data/com.termux/files/usr/bin/node ]; then
+        node_command=/data/data/com.termux/files/usr/bin/node
+      fi
+    fi
+    [ -n "$node_command" ] && [ -x "$node_command" ] || {
       echo 'tmux-agent-workbench web requires Node.js 22 or later' >&2
       exit 127
     }
-    node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' || {
+    "$node_command" -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' || {
       echo 'tmux-agent-workbench web requires Node.js 22 or later' >&2
       exit 1
     }
     WORKBENCH_WEB_CORE=$core WORKBENCH_WEB_USAGE=$plugin_dir/bin/workbench-codex-limits \
-      exec node "$plugin_dir/web/cli.mjs" "$@"
+      exec "$node_command" "$plugin_dir/web/cli.mjs" "$@"
     ;;
   sidebar) need_core; exec "$core" sidebar "$@" ;;
   popup)

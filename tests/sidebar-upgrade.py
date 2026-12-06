@@ -25,7 +25,7 @@ repo = Path(__file__).resolve().parents[1]
 fixture = repo / 'target/debug/examples/codex'
 
 # Short paths keep the two servers in their own runtime on macOS, too.
-with tempfile.TemporaryDirectory(prefix='wb-upgrade-', dir='/tmp') as directory, ExitStack() as processes:
+with tempfile.TemporaryDirectory(prefix='wb-upgrade-') as directory, ExitStack() as processes:
     root = Path(directory).resolve()
     env = dict(os.environ, TERM='xterm-256color', WORKBENCH_FIXTURE_SECONDS='120')
     for key in ('TMUX', 'TMUX_PANE', 'TMUX_AGENT_WORKBENCH_TMUX_SOCKET',
@@ -44,6 +44,11 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-', dir='/tmp') as directory,
     core = root / 'data/tmux-agent-workbench/bin/tmux-agent-workbench-core'
     core.parent.mkdir(parents=True)
     shutil.copy2(previous_source, core)
+    # The installer correctly skips identical bytes. Add harmless trailing
+    # metadata so this fixture always exercises an atomic executable replace,
+    # even when the old and new source arguments point at the same build.
+    with core.open('ab') as installed_core:
+        installed_core.write(b'workbench-upgrade-fixture\n')
     plugin = root / 'plugin with spaces'
     (plugin / 'target/release').mkdir(parents=True)
     shutil.copy2(repo / 'install', plugin / 'install')
@@ -103,6 +108,10 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-', dir='/tmp') as directory,
                      '#{pane_pid}\t#{@workbench_sidebar_runtime}').split('\t')
         return len(state) == 2 and state[1].startswith(state[0] + ':')
 
+    def sidebar_runtime(server):
+        return tmux(server, 'display-message', '-p', '-t', server['sidebar'],
+                    '#{@workbench_sidebar_runtime}')
+
     try:
         for number in (1, 2):
             server = {'socket': str(root / f'{number}.sock')}
@@ -153,6 +162,7 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-', dir='/tmp') as directory,
         # Also migrate pre-handoff versions that never wrote a runtime marker.
         tmux(primary, 'set-option', '-pu', '-t', primary['sidebar'], '@workbench_sidebar_runtime')
         before = [{"panes": panes(s), "layout": layout(s), "focus": focus(s),
+                   "sidebar_runtime": sidebar_runtime(s),
                    "agents": agent_identity(s),
                    "daemon": json.loads(run(str(core), 'daemon', 'status',
                                             environment=s['env']))} for s in servers]
@@ -173,7 +183,9 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-', dir='/tmp') as directory,
             assert current.keys() == previous['panes'].keys(), 'pane IDs changed during handoff'
             for pane, attributes in previous['panes'].items():
                 if pane == server['sidebar']:
-                    assert current[pane][0] != attributes[0], 'old sidebar process survived the upgrade'
+                    assert sidebar_runtime(server) != previous['sidebar_runtime'], (
+                        'sidebar runtime generation did not change during handoff', pane,
+                        previous['sidebar_runtime'], sidebar_runtime(server), current[pane])
                     assert current[pane][1:] == attributes[1:], 'sidebar geometry, focus or cwd changed'
                 else:
                     assert current[pane] == attributes, 'agent or supporting process changed'
@@ -194,25 +206,29 @@ with tempfile.TemporaryDirectory(prefix='wb-upgrade-', dir='/tmp') as directory,
 
         # A plugin/tool caller can name one server explicitly. --all still
         # reconciles every server affected by replacing their shared core.
-        previous = [panes(s) for s in servers]
+        previous = [{"panes": panes(s), "sidebar_runtime": sidebar_runtime(s)} for s in servers]
         replacement = core.with_name('replacement')
         shutil.copy2(core, replacement)
         replacement.replace(core)
         run(str(core), 'daemon', 'ensure', '--all', environment=primary['env'])
         for server, old in zip(servers, previous):
             current = panes(server)
-            assert current[server['sidebar']][0] != old[server['sidebar']][0]
+            assert sidebar_runtime(server) != old['sidebar_runtime'], (
+                'shared-core handoff did not publish a new sidebar runtime generation',
+                old['sidebar_runtime'], sidebar_runtime(server))
             for pane in current:
                 if pane != server['sidebar']:
-                    assert current[pane] == old[pane], 'shared-core handoff changed another task process'
+                    assert current[pane] == old['panes'][pane], 'shared-core handoff changed another task process'
             assert sidebar_ready(server)
         print('PASS shared-core handoff reaches every server even with an explicit caller server')
 
-        after = [panes(s) for s in servers]
+        after = [{"panes": panes(s), "sidebar_runtime": sidebar_runtime(s)} for s in servers]
         run(str(core), 'daemon', 'ensure', '--all')
         for server, previous in zip(servers, after):
             run(str(core), 'daemon', 'ensure', environment=server['env'])
-            assert panes(server) == previous, 'repeating runtime handoff restarted a current process'
+            assert panes(server) == previous['panes'], 'repeating runtime handoff restarted a current process'
+            assert sidebar_runtime(server) == previous['sidebar_runtime'], (
+                'repeating runtime handoff changed a current process generation')
         print('PASS repeated install/plugin handoff preserves current sidebar processes')
 
         pane = primary['sidebar']

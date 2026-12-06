@@ -48,6 +48,7 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 160, 0, 0))
     client = None
+    runtime_directory = None
 
     def tmux(*args):
         return subprocess.check_output(['tmux', '-S', socket, *args], env=env, text=True).rstrip('\n')
@@ -70,16 +71,15 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
                 and not any(line.strip().endswith('Priority task') for line in lines[6:]))
 
     def initial_shared_frame_ready():
-        runtime = Path(env['XDG_RUNTIME_DIR']) / 'tmux-agent-workbench'
-        if len(os.fsencode(runtime)) > 70:
-            runtime = Path('/tmp') / f'tmux-agent-workbench-{os.getuid()}'
+        if runtime_directory is None:
+            return False
         server_key = hashlib.sha256(os.fsencode(os.path.realpath(socket))).hexdigest()[:16]
         request = {'protocol_version': 1, 'id': 'sidebar-startup', 'method': 'snapshot.get',
                    'params': {'include_surface': True}}
         try:
             with socket_module.socket(socket_module.AF_UNIX) as conn:
                 conn.settimeout(2)
-                conn.connect(str(runtime / f'daemon-{server_key}.sock'))
+                conn.connect(str(runtime_directory / f'daemon-{server_key}.sock'))
                 conn.sendall(json.dumps(request).encode() + b'\n')
                 response = json.loads(conn.makefile('rb').readline())
             result = response.get('result') or {}
@@ -124,6 +124,13 @@ with tempfile.TemporaryDirectory(prefix='wb-sidebar-focus-') as root, ExitStack(
         for window in (target_window, shell_window):
             tmux('set-option', '-w', '-t', window, '@agent_focus', '1')
         processes.enter_context(running_daemon(core, env))
+        runtime_report = subprocess.run([core, 'doctor'], env=env, capture_output=True,
+                                        text=True, timeout=8, check=False)
+        runtime_line = next((line for line in runtime_report.stdout.splitlines()
+                             if line.startswith('ok: runtime path ')), None)
+        assert runtime_line is not None, (runtime_report.returncode, runtime_report.stdout,
+                                          runtime_report.stderr)
+        runtime_directory = Path(runtime_line.split(' ', 3)[3])
         # Leave enough room for the view, pinned count, state filters, and
         # controls together; narrower widths are exercised by sidebar-mouse.
         sidebar = tmux('split-window', '-b', '-h', '-l', '54', '-t', 'z-source',

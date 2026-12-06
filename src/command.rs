@@ -43,7 +43,7 @@ pub fn new(program: &str) -> Command {
     Command::new(program)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn resolve_in_path(
     program: &str,
     path: &std::ffi::OsStr,
@@ -76,7 +76,7 @@ fn resolve_in_path(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::fs;

@@ -1,5 +1,6 @@
 """Restore a task title after the real CLI exits, with its shell left alive."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,13 +18,21 @@ from daemon_fixture import running_daemon
 binary, fixture = [str(Path(arg).resolve()) for arg in sys.argv[1:]]
 shell_prompt = '__workbench_title_test_ready__'
 
-with tempfile.TemporaryDirectory(prefix='workbench-title-exit-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='workbench-title-exit-') as root:
     socket = root+'/tmux.sock'
     env = dict(os.environ, TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket,
                XDG_CONFIG_HOME=root+'/config', XDG_STATE_HOME=root+'/state',
                XDG_CACHE_HOME=root+'/cache', XDG_DATA_HOME=root+'/data',
                XDG_RUNTIME_DIR=root, TMUX=socket+',0,0')
     detached = {key: value for key, value in env.items() if key not in ('TMUX', 'TMUX_PANE')}
+    runtime_report = subprocess.run([binary, 'doctor'], env=detached, capture_output=True,
+                                    text=True, timeout=8, check=False)
+    runtime_line = next((line for line in runtime_report.stdout.splitlines()
+                         if line.startswith('ok: runtime path ')), None)
+    assert runtime_line is not None, (runtime_report.returncode, runtime_report.stdout,
+                                      runtime_report.stderr)
+    runtime_directory = Path(runtime_line.split(' ', 3)[3])
+    server_key = hashlib.sha256(os.fsencode(os.path.realpath(socket))).hexdigest()[:16]
 
     def tmux(*args):
         return subprocess.check_output(['tmux', '-u', '-S', socket, *args],
@@ -101,10 +110,9 @@ with tempfile.TemporaryDirectory(prefix='workbench-title-exit-', dir='/tmp') as 
                  'title/options were not restored for '+agent['window'])
 
     def lock_file(agent):
-        files = list(Path(root, 'tmux-agent-workbench').glob(
-            'task-title-*-'+agent['window'][1:]+'.lock'))
-        assert len(files) == 1, files
-        return files[0]
+        path = runtime_directory / f'task-title-{server_key}-{agent["window"][1:]}.lock'
+        assert path.is_file(), (path, list(runtime_directory.glob(f'task-title-*-{agent["window"][1:]}.lock')))
+        return path
 
     try:
         tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'exit-tests',

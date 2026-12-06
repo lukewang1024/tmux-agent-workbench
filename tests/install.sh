@@ -4,7 +4,7 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 sh "$repo/tests/core-selection.sh"
 test_root=$(mktemp -d "${TMPDIR:-/tmp}/workbench-install-test.XXXXXX")
-installer_runtime_root=$(mktemp -d /tmp/wb-install-run.XXXXXX)
+installer_runtime_root=$(mktemp -d "${TMPDIR:-/tmp}/wb-install-run.XXXXXX")
 installer_cargo_home=${CARGO_HOME:-$HOME/.cargo}
 installer_rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 
@@ -30,6 +30,19 @@ mkdir -p "$HOME" "$test_root/bin"
 "$repo/install" "$test_root/bin" --no-git >/dev/null
 test -x "$test_root/bin/tmux-agent-workbench"
 "$test_root/bin/tmux-agent-workbench" --version | grep 'tmux-agent-workbench' >/dev/null
+installed_core="$XDG_DATA_HOME/tmux-agent-workbench/bin/tmux-agent-workbench-core"
+install_version=$(sed -n 's/^version *= *"\([^"]*\)"/\1/p' "$repo/Cargo.toml" | head -1)
+cat > "$test_root/stale-core" <<SH
+#!/bin/sh
+case \$1 in
+  --version) printf '%s\\n' 'tmux-agent-workbench $install_version' ;;
+  *) exit 2 ;;
+esac
+SH
+chmod +x "$test_root/stale-core"
+cp "$test_root/stale-core" "$installed_core"
+"$repo/install" "$test_root/bin" --no-git >/dev/null
+"$installed_core" web-kanban-bridge-info --help >/dev/null
 test -L "$test_root/bin/mux-agent"
 # Agent instructions stay owned by the plugin and are readable before tmux starts.
 "$test_root/bin/tmux-agent-workbench" conventions > "$test_root/conventions.md"

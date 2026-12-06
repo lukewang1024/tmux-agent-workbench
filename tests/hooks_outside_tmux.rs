@@ -46,7 +46,7 @@ fn run_hook_with_tmux(root: &std::path::Path, agent: &str, event: &str, stale_tm
 
 #[test]
 fn global_hooks_succeed_without_tmux_or_daemon_for_every_agent() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     for agent in ["codex", "claude", "trae", "opencode"] {
         for event in [
             "SessionStart",
@@ -70,7 +70,7 @@ fn detached_codex_hook_tolerates_unmatched_pane_and_still_delivers_when_matched(
         ("trae", true, false),
         ("trae", true, true),
     ] {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let runtime = temp.path().join("tmux-agent-workbench");
         std::fs::create_dir(&runtime).unwrap();
         let listener = UnixListener::bind(runtime.join("daemon-test.sock")).unwrap();
@@ -93,7 +93,7 @@ fn detached_codex_hook_tolerates_unmatched_pane_and_still_delivers_when_matched(
 
 #[test]
 fn trae_native_child_does_not_report_its_parent_pane() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("tmux-agent-workbench");
     std::fs::create_dir(&runtime).unwrap();
     let listener = UnixListener::bind(runtime.join("daemon-test.sock")).unwrap();
@@ -123,7 +123,7 @@ fn trae_native_child_does_not_report_its_parent_pane() {
 #[test]
 fn trae_and_opencode_do_not_bind_an_unverified_shared_backend_by_cwd() {
     for agent in ["trae", "opencode"] {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let runtime = temp.path().join("tmux-agent-workbench");
         std::fs::create_dir(&runtime).unwrap();
         let listener = UnixListener::bind(runtime.join("daemon-test.sock")).unwrap();
@@ -153,7 +153,7 @@ fn trae_and_opencode_do_not_bind_an_unverified_shared_backend_by_cwd() {
 
 #[test]
 fn trae_install_uses_cli_home_and_preserves_existing_hooks() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let trae_home = temp.path().join("trae");
     let cli_home = temp.path().join("custom-cli");
     std::fs::create_dir_all(&cli_home).unwrap();
@@ -187,7 +187,7 @@ fn trae_install_uses_cli_home_and_preserves_existing_hooks() {
 
 #[test]
 fn large_tool_result_is_consumed_but_only_lifecycle_metadata_is_forwarded() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("tmux-agent-workbench");
     std::fs::create_dir(&runtime).unwrap();
     let listener = UnixListener::bind(runtime.join("daemon-large.sock")).unwrap();

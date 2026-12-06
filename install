@@ -133,6 +133,19 @@ install_attention_binary() {
     return 1
   fi
 
+  attention_source="$PLUGIN_DIR/target/release/tmux-agent-workbench"
+  if [ -x "$attention_source" ] &&
+     [ "$("$attention_source" --version 2>/dev/null | awk '{print $2}')" = "$attention_version" ]; then
+    # A source build can add commands without changing the release version.
+    # Prefer the checkout's matching binary over an older installed binary
+    # with the same version string.
+    if [ ! -x "$attention_destination" ] || ! cmp -s "$attention_source" "$attention_destination"; then
+      install_attention_file "$attention_source"
+      echo "installed local release binary $attention_destination"
+    fi
+    return 0
+  fi
+
   if [ "${TMUX_AGENT_WORKBENCH_INSTALL_SOURCE:-0}" != 1 ] &&
      [ -x "$attention_destination" ] &&
      [ "$($attention_destination --version 2>/dev/null | awk '{print $2}')" = "$attention_version" ]; then
@@ -140,12 +153,6 @@ install_attention_binary() {
   fi
 
   attention_installed=0
-  if [ -x "$PLUGIN_DIR/target/release/tmux-agent-workbench" ] &&
-     [ "$("$PLUGIN_DIR/target/release/tmux-agent-workbench" --version 2>/dev/null | awk '{print $2}')" = "$attention_version" ]; then
-    install_attention_file "$PLUGIN_DIR/target/release/tmux-agent-workbench"
-    attention_installed=1
-    echo "installed local release binary $attention_destination"
-  fi
   if [ "$attention_installed" -eq 0 ] &&
      [ "${TMUX_AGENT_WORKBENCH_INSTALL_SOURCE:-0}" != 1 ] &&
      [ -n "$attention_target" ] && command -v curl >/dev/null 2>&1; then

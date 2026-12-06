@@ -33,6 +33,7 @@ import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION
 import { authenticatePasskey, browserSignInLauncher } from './passkey-auth.js?v=WORKBENCH_CACHE_VERSION';
 import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
+import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
@@ -254,6 +255,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
 const workspaceDetail = mountWorkspaceDetail(byId('detail'), { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
+const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   onToggle(state) {
     if (route === 'kanban') {
@@ -311,6 +313,7 @@ const appSettings = mountSettings(settingsDialog, {
   },
   onOpen() {
     configureSettings();
+    brandingSettings.refresh();
     if (localAccess) loadUsage();
     if (!byId('settings-account').hidden && accessRole === 'owner') loadKeys();
     pushSettings.refresh();
@@ -1942,10 +1945,16 @@ function paintComposer() {
   }
   paintDraftQuote(key);
   const features = activeFeatures();
-  const { inputBlock, inputReady } = activeChatStatus() || {};
+  const { inputBlock, inputReady, error: statusError, loading: statusLoading } = view.status || {};
+  const statusNotice = byId('chat-status-error');
+  const statusMessage = byId('chat-status-error-message');
+  const errorText = statusError ? t('chatStatusLoadFailed', { error: statusError }) : '';
+  statusNotice.hidden = !statusError;
+  if (statusMessage.textContent !== errorText) statusMessage.textContent = errorText;
+  byId('chat-status-retry').disabled = statusLoading || disconnected;
   const terminalInMode = active.pane.inMode;
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
-  const ready = !inputBlock && (!checksComposerReadiness() || inputReady === true)
+  const ready = !inputBlock && (!checksComposerReadiness() || (inputReady === true && !statusError))
     && writableStates.includes(active.state) && !terminalInMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
@@ -2106,10 +2115,12 @@ function refreshChatStatus(force = false) {
   if (!force && previous && (previous.loading || previous.until > Date.now())) return;
   const observed = { ...previous, loading: true };
   view.status = observed;
+  if (observed.error) paintComposer();
   const current = () => chatSession.view === view && view.status === observed;
   api(pathWith('/api/chat-settings', { ...chatQuery(target), summary: '1' }))
     .then((settings) => {
       if (!current()) return;
+      delete observed.error;
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
       if (Object.hasOwn(settings, 'goal')) observed.goal = settings.goal;
       if (typeof settings.modelWritable === 'boolean') observed.modelWritable = settings.modelWritable;
@@ -2118,7 +2129,9 @@ function refreshChatStatus(force = false) {
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
-    .catch(() => {})
+    .catch((error) => {
+      if (current() && error.name !== 'AbortError') observed.error = error.message || t('requestFailed');
+    })
     .finally(() => {
       observed.loading = false;
       observed.until = Date.now() + (checkReadiness && observed.inputReady !== true ? 1_000 : 5_000);
@@ -4710,6 +4723,7 @@ chatForm.addEventListener('submit', (event) => { event.preventDefault(); send();
 byId('cancel-quote').addEventListener('click', () => setDraftQuote(null));
 byId('detail-direction').addEventListener('click', showConversationSwitcher);
 byId('stop-agent').addEventListener('click', stopAgent);
+byId('chat-status-retry').addEventListener('click', () => refreshChatStatus(true));
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });

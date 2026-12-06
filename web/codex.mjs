@@ -229,7 +229,7 @@ export function codexRuntimeSettings(settings) {
 export async function codexLaunchPermission(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   let args;
-  if (process.platform === 'linux') {
+  if (process.platform === 'linux' || process.platform === 'android') {
     args = (await readFile('/proc/' + pid + '/cmdline', 'utf8').catch(() => '')).split('\0');
   } else if (process.platform === 'darwin') {
     const { stdout } = await run('/bin/ps', ['-ww', '-o', 'command=', '-p', String(pid)], {

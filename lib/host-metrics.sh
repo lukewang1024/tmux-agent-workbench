@@ -29,8 +29,10 @@ else
   metrics_fallback="#(sh '$metrics_shell_dir/bin/workbench-host-metrics-status')"
   metrics_cached='#{?#{==:#{@workbench-host-metrics-mode},full},#{@workbench_cached_metrics_full},#{?#{==:#{@workbench-host-metrics-mode},standard},#{@workbench_cached_metrics_standard},#{@workbench_cached_metrics_compact}}}'
   # Use representative content for layout so per-window probes never sample metrics.
-  probe_compact='󰻠 100% 󰍛 100%'
-  probe_standard="$probe_compact 󰋊 100%"
+  # This value is expanded through nested tmux conditionals and then #{E:...}.
+  # Escape percent signs for each format pass so the final width probe keeps %.
+  probe_compact='󰻠 100%%%%%%%% 󰍛 100%%%%%%%%'
+  probe_standard="$probe_compact 󰋊 100%%%%%%%%"
   probe_full="$probe_standard 󰕒 999.99MB/s 󰇚 999.99MB/s"
   tmux set-option -g @adaptive_cpu_compact_width_probe '󰻠 100%'
   tmux set-option -g @adaptive_cpu_width_probe \

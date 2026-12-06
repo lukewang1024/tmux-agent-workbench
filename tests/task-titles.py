@@ -1,6 +1,7 @@
 """Verify title hooks and ownership against an isolated, real tmux server."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from daemon_fixture import running_daemon
 
 binary, fixture = map(lambda value: str(Path(value).resolve()), sys.argv[1:])
 
-with tempfile.TemporaryDirectory(prefix='workbench-titles-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='workbench-titles-') as root:
     socket = root + '/tmux.sock'
     env = dict(os.environ, TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket,
                XDG_CONFIG_HOME=root+'/config', XDG_STATE_HOME=root+'/state',
@@ -24,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-', dir='/tmp') as root
                TMUX=socket+',0,0', CODEX_HOME=root+'/codex')
     detached_env = {key: value for key, value in env.items()
                     if key not in ('TMUX', 'TMUX_PANE', 'TMUX_AGENT_WORKBENCH_TMUX_SOCKET')}
+    runtime_directory = None
     config_dir = Path(env['XDG_CONFIG_HOME'], 'tmux-agent-workbench')
     config_dir.mkdir(parents=True)
     # This suite verifies naming. Desktop delivery has separate coverage and
@@ -136,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-', dir='/tmp') as root
             snapshot = json.loads(core('snapshot', '--json').stdout)
             tracked = [item for item in snapshot['agents'] if item['target']['pane_id'] == agent['pane']]
             queued = {}
-            for path in Path(root, 'tmux-agent-workbench').glob('spool-*/**/*.json'):
+            for path in runtime_directory.glob('spool-*/**/*.json'):
                 try:
                     queued[str(path.relative_to(root))] = path.read_text()[:1500]
                 except OSError:
@@ -191,6 +193,12 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-', dir='/tmp') as root
                           '-n', 'User inspection', '-P', '-F', '#{pane_id}', 'sleep', '300')
         tmux('set-option', '-g', 'automatic-rename', 'off')
         with running_daemon(binary, env):
+            runtime_report = core('doctor', check=False)
+            runtime_line = next((line for line in runtime_report.stdout.splitlines()
+                                 if line.startswith('ok: runtime path ')), None)
+            assert runtime_line is not None, (runtime_report.returncode, runtime_report.stdout,
+                                              runtime_report.stderr)
+            runtime_directory = Path(runtime_line.split(' ', 3)[3])
             repair = spawn()
             startup = wait_hook_context(repair, 'SessionStart')
             assert startup.get('hookSpecificOutput', {}).get('hookEventName') == 'SessionStart', (
@@ -245,7 +253,9 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-', dir='/tmp') as root
             assert hook(repair, 'PostToolUse') == {}, 'no repeated tool-result reminder'
             assert hook(repair, 'Stop', stop_hook_active=True) == {}
             window_id = tmux('display-message', '-p', '-t', repair['pane'], '#{window_id}')[1:]
-            lock_path, = Path(root, 'tmux-agent-workbench').glob(f'task-title-*-{window_id}.lock')
+            server_key = hashlib.sha256(os.fsencode(os.path.realpath(socket))).hexdigest()[:16]
+            lock_path = runtime_directory / f'task-title-{server_key}-{window_id}.lock'
+            assert lock_path.is_file(), lock_path
             with lock_path.open('r+') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 assert hook(repair, 'Stop') == {}, 'a busy naming lock must let work proceed'
@@ -301,7 +311,7 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-', dir='/tmp') as root
                         assert 'permission mechanism' in denied.stderr, denied.stderr
                         assert 'cannot uniquely verify' not in denied.stderr
                         assert name(access) == 'zsh'
-                    daemon_only = sandbox_title(access, allowed=root+'/tmux-agent-workbench')
+                    daemon_only = sandbox_title(access, allowed=str(runtime_directory))
                     assert 'socket access denied' in daemon_only.stderr, daemon_only.stderr
                     assert name(access) == 'zsh'
                     approved = sandbox_title(access, allowed=root)

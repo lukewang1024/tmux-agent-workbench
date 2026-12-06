@@ -561,6 +561,21 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
         {
             return aliases.get("agy").copied();
         }
+        // Termux and Android expose multicall utilities such as coreutils or
+        // toybox as applets. The executable path names the dispatcher while
+        // argv[0] retains the selected command.
+        if matches!(
+            exe_name.to_string_lossy().as_ref(),
+            "coreutils" | "busybox" | "toybox"
+        ) {
+            if let Some(kind) = args
+                .first()
+                .and_then(|argument| Path::new(argument).file_name())
+                .and_then(|name| identify_token(name, aliases))
+            {
+                return Some(kind);
+            }
+        }
         // The native Claude installer points the launcher at a versioned binary.
         if args.first().and_then(|arg| Path::new(arg).file_name()) == Some(OsStr::new("claude"))
             && executable.is_some_and(is_versioned_claude)
@@ -800,7 +815,12 @@ mod tests {
         child.wait().unwrap();
         let agent = found.get(&pid).expect("native agent identity is retained");
         assert_eq!(agent.fingerprint.pid, pid);
-        assert!(agent.fingerprint.executable.ends_with("sleep"));
+        assert!(
+            agent.fingerprint.executable.ends_with("sleep")
+                || ["coreutils", "busybox", "toybox"]
+                    .iter()
+                    .any(|name| agent.fingerprint.executable.ends_with(name))
+        );
         assert!(
             !tree
                 .system

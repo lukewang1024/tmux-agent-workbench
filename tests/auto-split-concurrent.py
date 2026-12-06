@@ -16,7 +16,7 @@ from daemon_fixture import running_daemon
 
 binary, fixture = (str(Path(arg).resolve()) for arg in sys.argv[1:3])
 daemon_binary = str(Path(sys.argv[3]).resolve()) if len(sys.argv) > 3 else binary
-with tempfile.TemporaryDirectory(prefix='wb-split-race-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='wb-split-race-') as root:
     socket = root + '/tmux.sock'
     env = dict(os.environ, TERM='xterm-256color', TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket,
                TMUX_AGENT_WORKBENCH_BIN=binary, XDG_RUNTIME_DIR=root,

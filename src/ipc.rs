@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn accepted_nonblocking_socket_delivers_a_complete_large_response() {
         use std::os::fd::AsRawFd;
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("ipc.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let client = std::thread::spawn(move || {

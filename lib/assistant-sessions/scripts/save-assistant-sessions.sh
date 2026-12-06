@@ -409,7 +409,8 @@ register_omp_session_id() {
 #
 # Linux reads /proc/PID/stat directly with the shell's `read` builtin — no
 # fork/exec, matching read_process_env() and ~30x cheaper than spawning ps.
-# macOS/BSD have no /proc, so fall back to elapsed time (`ps -o etime=`) there.
+# If Android restricts /proc/stat, or on macOS/BSD with no /proc, fall back to
+# elapsed time (`ps -o etime=`) instead of losing the stale-lock check.
 # (The old `ps -o etimes=` used everywhere was a GNU keyword BSD ps rejects, so
 # it silently produced nothing on macOS — see issue #49.)
 get_process_start_epoch() {
@@ -434,26 +435,30 @@ get_process_start_epoch() {
 
 		# Boot time (epoch) from /proc/stat; clock ticks/sec from getconf.
 		local btime="" line
-		while IFS= read -r line; do
-			case "$line" in
-			'btime '*)
-				btime="${line#btime }"
-				break
-				;;
-			esac
-		done </proc/stat
+		if [ -r /proc/stat ]; then
+			{
+				while IFS= read -r line; do
+					case "$line" in
+					'btime '*)
+						btime="${line#btime }"
+						break
+						;;
+					esac
+				 done
+			} 2>/dev/null </proc/stat
+		fi
 		case "$btime" in
-		'' | *[!0-9]*) return 0 ;;
+		'' | *[!0-9]*) ;;
+		*)
+			local hz
+			hz=$(getconf CLK_TCK 2>/dev/null)
+			case "$hz" in
+			'' | *[!0-9]*) hz=100 ;;
+			esac
+			echo "$((btime + starttime / hz))"
+			return 0
+			;;
 		esac
-
-		local hz
-		hz=$(getconf CLK_TCK 2>/dev/null)
-		case "$hz" in
-		'' | *[!0-9]*) hz=100 ;;
-		esac
-
-		echo "$((btime + starttime / hz))"
-		return 0
 	fi
 
 	# Non-Linux (macOS/BSD): no /proc. Derive the start from *elapsed* time
@@ -462,11 +467,15 @@ get_process_start_epoch() {
 	# timezone, DST-repeated-hour, or locale ambiguity. Absolute /bin paths so a
 	# PATH with Homebrew coreutils ahead of /bin can't shadow the system ps/date
 	# with GNU builds (see issue #49 review).
-	local etime seconds
-	etime=$(/bin/ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ') || return 0
+	local etime seconds ps_bin date_bin
+	ps_bin=/bin/ps
+	[ -x "$ps_bin" ] || ps_bin=$(command -v ps 2>/dev/null) || return 0
+	date_bin=/bin/date
+	[ -x "$date_bin" ] || date_bin=$(command -v date 2>/dev/null) || return 0
+	etime=$("$ps_bin" -o etime= -p "$pid" 2>/dev/null | tr -d ' ') || return 0
 	seconds=$(_etime_to_seconds "$etime")
 	[ -n "$seconds" ] || return 0
-	echo "$(($(/bin/date +%s) - seconds))"
+	echo "$(($("$date_bin" +%s) - seconds))"
 }
 
 # Convert a BSD `ps -o etime=` elapsed time ("[[dd-]hh:]mm:ss") to whole seconds,

@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
-import { chromium } from 'playwright';
 import { ChatSession } from '../public/chat-session.js';
 import { ChatState } from '../public/chat-state.js';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
+
+const require = createRequire(import.meta.url);
+let chromium;
+if (process.platform !== 'android') try { ({ chromium } = require('playwright')); } catch (error) {
+  if (error.code !== 'MODULE_NOT_FOUND') throw error;
+}
+
+function browserTest(name, options, callback) {
+  test(name, { ...options, skip: options.skip ?? (!chromium && 'Playwright is unavailable on this platform') }, callback);
+}
 
 const agent = (id, thread, extra = {}) => ({
   id, title: id.toUpperCase(), kind: 'claude', thread, state: 'idle', chat: true, conversation: 'terminal',
@@ -106,14 +116,18 @@ async function fixture(t, mobile, initialAgents) {
     const { pathname, searchParams } = new URL(request.url());
     if (pathname === '/api/session') return route.fulfill({ json: { authenticated: scenario.authenticated, loopback: true } });
     if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [
-      { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: scenario.agents },
+      { id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: scenario.chatInputReadiness, agents: scenario.agents },
     ] } });
     if (pathname === '/api/history') return route.fulfill({ json: { messages: [], stopped: [], before: null } });
     if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles: permissions } });
     if (pathname === '/api/chat-commands') return route.fulfill({ json: { suggestions: [] } });
     if (pathname === model && request.method() === 'GET') {
       const body = { model: scenario.modelForThread(searchParams.get('thread')), models, permission: permissions[0] };
-      if (searchParams.has('summary') && scenario.holdSummary) await scenario.holdSummary.promise;
+      if (searchParams.has('summary')) {
+        if (scenario.holdSummary) await scenario.holdSummary.promise;
+        if (scenario.summaryError) return route.fulfill({ status: 409, json: { error: scenario.summaryError } });
+        body.inputReady = true;
+      }
       return route.fulfill({ json: body });
     }
     if (![prompt, command, model, permission].includes(pathname)) return route.fulfill({ json: {} });
@@ -174,7 +188,7 @@ async function fixture(t, mobile, initialAgents) {
 
 for (const mobile of [false, true]) {
   const viewport = mobile ? 'mobile' : 'desktop';
-  test(viewport + ' serializes a conversation and lets another send while its prompt is still pending', { timeout: 30_000 }, async (t) => {
+  browserTest(viewport + ' serializes a conversation and lets another send while its prompt is still pending', { timeout: 30_000 }, async (t) => {
     const a = agent('alpha', 'thread-a');
     const b = agent('beta', 'thread-b', { chatFeatures: { commands: true } });
     const chat = await fixture(t, mobile, [a, b]);
@@ -210,7 +224,7 @@ for (const mobile of [false, true]) {
       [[prompt, 'alpha'], [prompt, 'beta'], [command, 'beta']]);
   });
 
-  test(viewport + ' discards a prior thread’s model response and preserves newer queued settings', { timeout: 30_000 }, async (t) => {
+  browserTest(viewport + ' discards a prior thread’s model response and preserves newer queued settings', { timeout: 30_000 }, async (t) => {
     const a = agent('alpha', 'old-thread', { chatFeatures: { model: true } });
     const chat = await fixture(t, mobile, [a]);
     const { page, send } = chat;
@@ -247,7 +261,7 @@ for (const mobile of [false, true]) {
     } finally { holdSummary.resolve(); }
   });
 
-  test(viewport + ' protects a replacement pane’s queued permission from an old receipt', { timeout: 30_000 }, async (t) => {
+  browserTest(viewport + ' protects a replacement pane’s queued permission from an old receipt', { timeout: 30_000 }, async (t) => {
     const a = agent('alpha', 'same-thread', { chatFeatures: { permission: true } });
     const chat = await fixture(t, mobile, [a]);
     const { page, send } = chat;
@@ -269,7 +283,7 @@ for (const mobile of [false, true]) {
     assert.equal((await chat.pendingSettings('same-thread')).permission, 'plan');
   });
 
-  test(viewport + ' migrates a pending delivery with a temporary conversation key', { timeout: 30_000 }, async (t) => {
+  browserTest(viewport + ' migrates a pending delivery with a temporary conversation key', { timeout: 30_000 }, async (t) => {
     const a = agent('alpha', null);
     const chat = await fixture(t, mobile, [a]);
     const { page, input, send } = chat;
@@ -295,7 +309,7 @@ for (const mobile of [false, true]) {
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Draft to keep').waitFor();
   });
 
-  test(viewport + ' drops a late response across account reset while a new delivery is in flight', { timeout: 30_000 }, async (t) => {
+  browserTest(viewport + ' drops a late response across account reset while a new delivery is in flight', { timeout: 30_000 }, async (t) => {
     const chat = await fixture(t, mobile, [agent('alpha', 'thread')]);
     const { page, input, send } = chat;
     const old = chat.hold(prompt);
@@ -325,7 +339,23 @@ for (const mobile of [false, true]) {
   });
 }
 
-test('retry keeps the original settings payload and preserves a newer selection', { timeout: 30_000 }, async (t) => {
+browserTest('shows conversation status errors and preserves the draft on retry', { timeout: 30_000 }, async (t) => {
+  const chat = await fixture(t, false, [agent('alpha', 'thread')]);
+  chat.update({ chatInputReadiness: true, summaryError: 'The Agent is no longer running.' });
+  await chat.open('ALPHA');
+  const notice = chat.page.locator('#chat-status-error');
+  await notice.getByText('Could not load conversation status. The Agent is no longer running.').waitFor();
+  assert.equal(await chat.send.isDisabled(), true);
+  await chat.input.fill('Keep this draft');
+  chat.update({ summaryError: null });
+  await notice.getByRole('button', { name: 'Retry', exact: true }).click();
+  await notice.waitFor({ state: 'hidden' });
+  await chat.writable();
+  assert.equal(await chat.input.inputValue(), 'Keep this draft');
+  assert.deepEqual(chat.requests, []);
+});
+
+browserTest('retry keeps the original settings payload and preserves a newer selection', { timeout: 30_000 }, async (t) => {
   const chat = await fixture(t, false, [
     agent('alpha', 'thread', { state: 'working', chatFeatures: { model: true, sendWhileWorking: true } }),
   ]);

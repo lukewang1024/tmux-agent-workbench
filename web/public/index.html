@@ -184,6 +184,10 @@
                   <span id="chat-error" class="message-error" role="status"></span>
                   <button id="chat-draft-terminal" type="button" class="chat-error-action" hidden>{{openTerminal}}</button>
                 </div>
+                <div id="chat-status-error" class="notice chat-blocked chat-status-error" hidden>
+                  <span id="chat-status-error-message" role="status" class="message-error"></span>
+                  <button id="chat-status-retry" type="button" class="secondary">{{retrySend}}</button>
+                </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
                   <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
@@ -280,8 +284,8 @@
             <div id="task-view-body" class="scrollable"></div>
           </section>
           <div class="detail-empty workspace-welcome" id="workspace-welcome" hidden>
-            <img src="/icon-192.png?v=WORKBENCH_CACHE_VERSION" width="80" height="80" alt="">
-            <h2>Workbench Web</h2>
+            <img id="app-welcome-icon" src="/icon-192.png?v=WORKBENCH_CACHE_VERSION" width="80" height="80" alt="">
+            <h2 id="app-welcome-name">Workbench Web</h2>
             <p>{{workbenchBuild}} <code>WORKBENCH_CACHE_VERSION</code></p>
           </div>
         </section>
@@ -311,7 +315,7 @@
       </div>
       <section class="screen login" id="login">
         <div class="login-inner">
-          <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Workbench Web</span>
+          <span class="brand"><span class="brand-mark" aria-hidden="true"></span><span id="app-brand-name">Workbench Web</span></span>
           <h1 id="login-heading" tabindex="-1">{{signInTitle}}</h1>
           <p>{{signInDescription}}</p>
           <p id="login-error" class="message-error" role="alert" hidden></p>
@@ -365,6 +369,24 @@
               <span>{{kanbanShowEmptyLanes}}</span>
               <input id="kanban-empty-lanes" type="checkbox">
             </label>
+          </section>
+          <section class="settings-section" id="app-branding-section" aria-labelledby="app-branding-heading" hidden>
+            <h3 id="app-branding-heading">{{appBranding}}</h3>
+            <p class="sheet-note">{{appBrandingHelp}}</p>
+            <div class="brand-preview">
+              <img id="brand-preview-icon" src="/icon-192.png" width="64" height="64" alt="">
+              <div><b id="brand-preview-name"></b><small>{{brandPreview}}</small></div>
+            </div>
+            <label class="brand-name-field"><span>{{appName}}</span>
+              <input id="brand-name" maxlength="60" autocomplete="off" required>
+            </label>
+            <div class="brand-profiles" id="brand-profiles" role="group" aria-label="{{brandIconColor}}"></div>
+            <label class="preference-row brand-custom-color"><span>{{brandCustomColor}}</span>
+              <input id="brand-color" type="color" aria-label="{{brandCustomColor}}">
+            </label>
+            <button class="secondary brand-save" id="brand-save" type="button">{{brandSave}}</button>
+            <p class="quota-note" id="brand-status" role="status"></p>
+            <p class="quota-note">{{brandInstalledUpdate}}</p>
           </section>
           <section class="settings-section" aria-labelledby="push-heading">
             <h3 id="push-heading">{{backgroundNotifications}}</h3>

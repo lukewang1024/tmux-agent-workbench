@@ -29,7 +29,7 @@ class ClientOpenUrl(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         binary = Path(os.environ.get("WORKBENCH_TEST_BINARY", str(repo / "target/debug/tmux-agent-workbench")))
         for case in ("termux", "desktop", "wsl", "denied", "hung"):
-            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="wo-", dir="/tmp") as directory:
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="wo-") as directory:
                 root = Path(directory)
                 ssh = root / "ssh"
                 ssh.write_text("#!" + sys.executable + "\n" + FAKE_SSH)

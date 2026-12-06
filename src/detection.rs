@@ -1441,7 +1441,7 @@ mod tests {
         }
         let directory = tempfile::Builder::new()
             .prefix("wb-target-cache-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .unwrap();
         let socket = directory.path().join("tmux.sock");
         struct ServerCleanup(std::path::PathBuf);

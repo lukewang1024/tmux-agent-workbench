@@ -84,7 +84,7 @@ impl Paths {
         if env::var_os("XDG_RUNTIME_DIR").is_none() && self.runtime_dir == bounded_runtime_dir(uid)
         {
             let mut add_root = |root: &Path| {
-                let directory = root.join("tmux-agent-workbench");
+                let directory = bounded_runtime_dir_from_root(root, uid);
                 if root.is_absolute() && owned_directory(&directory, uid) {
                     directories.insert(directory);
                 }
@@ -236,10 +236,55 @@ pub(crate) fn permission_denied_message(message: &str) -> bool {
 fn bounded_runtime_dir(uid: u32) -> PathBuf {
     let preferred = canonical_runtime_dir(uid);
     // Leave room for `/daemon-<16 hex>.sock` in macOS's 104-byte sun_path.
-    if preferred.as_os_str().as_encoded_bytes().len() > 70 {
-        PathBuf::from("/tmp").join(format!("tmux-agent-workbench-{uid}"))
+    if preferred.as_os_str().as_encoded_bytes().len() <= 70 {
+        return preferred;
+    }
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.exists() || owned_directory(path, uid))
+        .or_else(|| {
+            (preferred
+                .file_name()
+                .is_some_and(|name| name == "tmux-agent-workbench"))
+            .then(|| preferred.parent().map(Path::to_path_buf))
+            .flatten()
+        });
+    if let Some(runtime) = runtime {
+        let fallback = runtime.join(format!("wb-{uid}"));
+        if fallback.as_os_str().as_encoded_bytes().len() <= 70 {
+            return fallback;
+        }
+    }
+    fallback_runtime_dir(uid)
+}
+
+fn bounded_runtime_dir_from_root(root: &Path, uid: u32) -> PathBuf {
+    let preferred = root.join("tmux-agent-workbench");
+    if preferred.as_os_str().as_encoded_bytes().len() <= 70 {
+        return preferred;
+    }
+    let fallback = root.join(format!("wb-{uid}"));
+    if fallback.as_os_str().as_encoded_bytes().len() <= 70 {
+        return fallback;
+    }
+    fallback_runtime_dir(uid)
+}
+
+fn fallback_runtime_dir(uid: u32) -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(prefix) = env::var_os("PREFIX") {
+        let termux = PathBuf::from(prefix)
+            .join("tmp")
+            .join(format!("tmux-agent-workbench-{uid}"));
+        if termux.as_os_str().as_encoded_bytes().len() <= 70 {
+            return termux;
+        }
+    }
+    let temporary = env::temp_dir().join(format!("tmux-agent-workbench-{uid}"));
+    if temporary.as_os_str().as_encoded_bytes().len() <= 70 {
+        temporary
     } else {
-        preferred
+        PathBuf::from("/tmp").join(format!("tmux-agent-workbench-{uid}"))
     }
 }
 
@@ -328,6 +373,16 @@ fn set_mode_0700(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_runtime_root_uses_the_same_short_directory_as_the_server() {
+        let uid = unsafe { libc::geteuid() };
+        let root = PathBuf::from("/tmp").join("x".repeat(50));
+        assert_eq!(
+            bounded_runtime_dir_from_root(&root, uid),
+            root.join(format!("wb-{uid}"))
+        );
+    }
 
     #[test]
     fn runtime_directory_is_private_and_uid_scoped() {
