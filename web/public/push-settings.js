@@ -98,6 +98,15 @@ export function mountPushSettings(root, { api, t, worker }) {
         enabled = false;
         if (subscription && await subscription.unsubscribe().catch(() => false)) subscription = null;
       } else {
+        if (Notification.permission === 'default') {
+          status.textContent = t('pushPermissionRequest');
+          const permission = await Notification.requestPermission();
+          if (request !== revision) return;
+          if (permission !== 'granted') {
+            status.textContent = permission === 'denied' ? t('pushBlocked') : t('pushPermissionDismissed');
+            return;
+          }
+        }
         const id = device() || crypto.randomUUID();
         localStorage.setItem(keyName, id);
         const applicationServerKey = vapidBytes(publicKey);

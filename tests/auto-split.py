@@ -22,7 +22,7 @@ incoming_trae = '--incoming-trae' in sys.argv[3:]
 incoming_opencode = '--incoming-opencode' in sys.argv[3:]
 assert sum((incoming_claude, incoming_trae, incoming_opencode)) <= 1
 repo = Path(__file__).resolve().parents[1]
-with tempfile.TemporaryDirectory(prefix='wb-auto-split-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='wb-auto-split-') as root:
     socket = root + '/tmux.sock'
     env = dict(os.environ, TERM='xterm-256color', TMUX=socket + ',0,0',
                TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket, CODEX_HOME=root + '/codex',

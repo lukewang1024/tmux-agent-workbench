@@ -16,7 +16,7 @@ from daemon_fixture import running_daemon
 
 binary = Path(sys.argv[1]).resolve()
 old_binary = Path(os.environ.get('WORKBENCH_TEST_ROLLING_DAEMON', str(binary))).resolve()
-with tempfile.TemporaryDirectory(prefix='wb-rolling-', dir='/tmp') as directory:
+with tempfile.TemporaryDirectory(prefix='wb-rolling-') as directory:
     root = Path(directory)
     socket = str(root / 'tmux.sock')
     client_binary = root / 'new-client'

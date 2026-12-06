@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from daemon_fixture import running_daemon
 
 
 binary, fixture = (str(Path(arg).resolve()) for arg in sys.argv[1:])
-with tempfile.TemporaryDirectory(prefix='wb-session-projections-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='wb-session-projections-') as root:
     socket = root + '/tmux.sock'
     env = dict(os.environ, TERM='xterm-256color', TMUX=socket + ',0,0',
                TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket, CODEX_HOME=root + '/codex')
@@ -146,7 +147,16 @@ with tempfile.TemporaryDirectory(prefix='wb-session-projections-', dir='/tmp') a
             wait(lambda: converged(manual, '统一名称 Alpha', 'Cached provider'),
                  'CLI name survives provider metadata')
             window = tmux('display-message', '-p', '-t', main, '#{window_id}')[1:]
-            lock, = Path(env['XDG_RUNTIME_DIR'], 'tmux-agent-workbench').glob(f'task-title-*-{window}.lock')
+            runtime_report = core('doctor', check=False)
+            runtime_line = next((line for line in runtime_report.stdout.splitlines()
+                                 if line.startswith('ok: runtime path ')), None)
+            assert runtime_line is not None, (runtime_report.returncode, runtime_report.stdout,
+                                              runtime_report.stderr)
+            runtime_dir = Path(runtime_line.split(' ', 3)[3])
+            server_key = hashlib.sha256(os.fsencode(os.path.realpath(socket))).hexdigest()[:16]
+            lock = runtime_dir / f'task-title-{server_key}-{window}.lock'
+            assert lock.is_file(), (runtime_dir, server_key, window,
+                                    list(runtime_dir.glob(f'task-title-*-{window}.lock')))
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with lock.open('r+') as held:
                     fcntl.flock(held, fcntl.LOCK_EX)

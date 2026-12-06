@@ -9,6 +9,7 @@ const files = ['/', '/app.js', ...WORKBENCH_BROWSER_MODULES, '/reset.css', '/sty
   '/vendor/readability.js', '/vendor/highlight.js', '/vendor/panzoom.js'];
 const shell = new Set(files);
 const workspacePath = new RegExp('WORKBENCH_WORKSPACE_PATH');
+const liveBranding = new Set(['/manifest.webmanifest', '/manifest-light.webmanifest', '/manifest-dark.webmanifest', '/icon-192.png', '/icon-512.png']);
 const appPage = (path) => path === '/' || workspacePath.test(path);
 
 self.addEventListener('install', (event) => {
@@ -32,6 +33,15 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET' || url.origin !== location.origin || (!navigation && !shell.has(url.pathname))) return;
   if (!navigation && url.search && url.search !== '?v=' + version) return;
   event.respondWith(caches.open(cacheName).then(async (cache) => {
+    if (!navigation && liveBranding.has(url.pathname)) {
+      try {
+        const response = await fetch(request);
+        if (response.ok) await cache.put(url.pathname, response.clone());
+        return response;
+      } catch {
+        return cache.match(url.pathname) || Response.error();
+      }
+    }
     if (navigation) {
       try {
         const response = await fetch(request, { signal: AbortSignal.timeout(2500) });

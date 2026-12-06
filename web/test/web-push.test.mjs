@@ -108,14 +108,22 @@ test('the service worker displays the optional summary in the native notificatio
   ]);
 });
 
-test('the service worker serves cached navigation paths and routes notifications to an open workspace', async () => {
-  const origin = 'https://workbench.example';
+test('the service worker serves cached navigation paths and keeps notification clicks on this PWA origin', async () => {
+  const origin = 'http://127.0.0.1:7081';
   const handlers = new Map();
   const messages = [];
   const seen = [];
+  const focused = [];
+  const sibling = { url: 'http://127.0.0.1:7080/agents',
+    async focus() { focused.push('7080'); return this; }, postMessage() { assert.fail('must not message sibling PWA'); } };
   const client = { url: origin + '/agents/11111111-2222-3333-4444-555555555555',
-    async focus() { return this; }, postMessage(value) { messages.push(value.href); } };
-  const self = { location: { origin }, clients: { matchAll: async () => [client] },
+    async focus() { focused.push('7081'); return this; }, postMessage(value) { messages.push(value.href); } };
+  let windows = [sibling, client];
+  const opened = [];
+  const self = { location: { origin }, clients: {
+    matchAll: async () => windows,
+    openWindow: async (url) => opened.push(url),
+  },
     addEventListener(event, handler) { handlers.set(event, handler); } };
   const script = await readFile(new URL('../public/sw.js', import.meta.url), 'utf8');
   runInNewContext(script.replace("'WORKBENCH_WORKSPACE_PATH'", () => JSON.stringify(workspacePathPattern.source)), {
@@ -136,6 +144,13 @@ test('the service worker serves cached navigation paths and routes notifications
     notification: { data: { href }, close() {} }, waitUntil: resolve,
   }));
   assert.deepEqual(messages, [href]);
+  assert.deepEqual(focused, ['7081']);
+
+  windows = [sibling];
+  await new Promise((resolve) => handlers.get('notificationclick')({
+    notification: { data: { href }, close() {} }, waitUntil: resolve,
+  }));
+  assert.deepEqual(opened, [new URL(href, origin).href]);
 });
 
 test('gateway sends encrypted Done push independently of browser requests and keeps subscriptions private', async (t) => {

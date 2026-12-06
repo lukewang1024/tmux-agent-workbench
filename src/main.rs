@@ -11,6 +11,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use fs2::FileExt;
 use tmux_agent_workbench::config::Config;
 use tmux_agent_workbench::daemon;
 use tmux_agent_workbench::ipc::{Request, acknowledge_attention, call, exchange};
@@ -1664,31 +1665,46 @@ fn load_or_create_device_id(
     directory: &std::path::Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
     fs::create_dir_all(directory)?;
+    let lock_path = directory.join(".device-id.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)?;
+    lock.lock_exclusive()?;
     let path = directory.join("device-id");
-    if !path.exists() {
-        let value = uuid::Uuid::new_v4().to_string();
-        let temporary = directory.join(format!(".device-id-{value}"));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            use std::io::Write;
-            writeln!(file, "{value}")?;
-            // Publish a complete identity atomically. Concurrent first connects
-            // all read the winner; none observes a partially written UUID.
-            match fs::hard_link(&temporary, &path) {
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                result => result,
-            }
-        })();
-        let _ = fs::remove_file(temporary);
-        result?;
-    }
-    let value = fs::read_to_string(path)?;
-    uuid::Uuid::parse_str(value.trim()).map_err(|_| "invalid stored device id")?;
-    Ok(value.trim().into())
+    let result = (|| -> Result<String, Box<dyn std::error::Error>> {
+        if !path.exists() {
+            let value = uuid::Uuid::new_v4().to_string();
+            let temporary = directory.join(format!(".device-id-{value}"));
+            let create = (|| -> std::io::Result<()> {
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&temporary)?;
+                use std::io::Write;
+                writeln!(file, "{value}")?;
+                // Publish a complete identity atomically. Concurrent first connects
+                // all read the winner; none observes a partially written UUID.
+                match fs::hard_link(&temporary, &path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        fs::rename(&temporary, &path)
+                    }
+                    result => result,
+                }
+            })();
+            let _ = fs::remove_file(temporary);
+            create?;
+        }
+        let value = fs::read_to_string(path)?;
+        uuid::Uuid::parse_str(value.trim()).map_err(|_| "invalid stored device id")?;
+        Ok(value.trim().into())
+    })();
+    FileExt::unlock(&lock)?;
+    result
 }
 
 fn validate_safe_name(value: &str, label: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -3590,7 +3606,7 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert!(ids.iter().all(|id| id == &ids[0]));
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
     #[test]

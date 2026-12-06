@@ -974,7 +974,7 @@ mod tests {
         }
         let dir = tempfile::Builder::new()
             .prefix("wb-probe-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .unwrap();
         let socket = dir.path().join("tmux.sock");
         struct ServerCleanup(std::path::PathBuf);

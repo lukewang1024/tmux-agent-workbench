@@ -1671,7 +1671,7 @@ mod focus_tests {
         }
         let dir = tempfile::Builder::new()
             .prefix("wb-window-status-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .unwrap();
         let socket = dir.path().join("tmux.sock");
         struct ServerCleanup(PathBuf);

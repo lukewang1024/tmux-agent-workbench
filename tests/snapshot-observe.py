@@ -12,7 +12,7 @@ from pathlib import Path
 
 def main():
     core, agent = (str(Path(path).resolve()) for path in sys.argv[1:])
-    with tempfile.TemporaryDirectory(prefix="wb-observe-", dir="/tmp") as temporary:
+    with tempfile.TemporaryDirectory(prefix="wb-observe-") as temporary:
         root = Path(temporary)
         socket = str(root / "tmux.sock")
         runtime = root / "runtime"

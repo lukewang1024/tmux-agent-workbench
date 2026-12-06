@@ -7811,7 +7811,7 @@ mod tests {
 
     #[test]
     fn initial_sidebar_frame_does_not_wait_for_a_slow_daemon() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
@@ -7836,7 +7836,7 @@ mod tests {
 
     #[test]
     fn sidebar_retries_missing_shared_data_and_stops_after_recovery() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
@@ -7876,7 +7876,7 @@ mod tests {
 
     #[test]
     fn interactive_refresh_does_not_wait_for_a_slow_background_reply() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let (first_tx, first_rx) = std::sync::mpsc::channel();

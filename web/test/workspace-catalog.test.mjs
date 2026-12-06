@@ -18,7 +18,7 @@ const catalog = (title) => ({ snapshotAvailable: true, agents: [{ id: title, tit
 const withScope = (...ids) => () => (id) => ids.includes(id);
 const require = createRequire(import.meta.url);
 let playwright;
-try { playwright = require('playwright'); } catch (error) {
+if (process.platform !== 'android') try { playwright = require('playwright'); } catch (error) {
   if (error.code !== 'MODULE_NOT_FOUND') throw error;
 }
 

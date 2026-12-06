@@ -87,7 +87,7 @@ process.exit(result.status === null ? 125 : result.status);
 def main():
     core = str(Path(sys.argv[1]).resolve())
     plugin = Path(__file__).resolve().parents[1] / 'workbench.tmux'
-    with tempfile.TemporaryDirectory(prefix='wb-dir-team-', dir='/tmp') as temporary:
+    with tempfile.TemporaryDirectory(prefix='wb-dir-team-') as temporary:
         root = Path(temporary)
         socket = str(root / 'tmux.sock')
         runtime = root / 'runtime'

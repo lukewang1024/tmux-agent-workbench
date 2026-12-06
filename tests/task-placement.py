@@ -15,7 +15,7 @@ from daemon_fixture import running_daemon
 
 
 binary, fixture = (str(Path(arg).resolve()) for arg in sys.argv[1:])
-with tempfile.TemporaryDirectory(prefix='wb-task-placement-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='wb-task-placement-') as root:
     root = str(Path(root).resolve())
     socket = root + '/tmux.sock'
     env = dict(os.environ, TERM='xterm-256color', TMUX=socket + ',0,0',
@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix='wb-task-placement-', dir='/tmp') as roo
             before = at(second)
             process = live(second)['process']
             key = tmux('display-message', '-p', '-t', second,
-                       '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}')
+                       '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}').replace('%', '')
             move = ['web-move-agent', '--pane', second, '--key', key, '--agent', live(second)['instance_id'],
                     '--source', before[0], '--destination', destination, '--direction', direction]
             for option, stale in [('--agent', 'agent-stale'), ('--key', key + '.1'),
@@ -234,7 +234,15 @@ with tempfile.TemporaryDirectory(prefix='wb-task-placement-', dir='/tmp') as roo
             tmux('set-option', '-p', '-t', second, '@agent_team_role', 'worker')
             assert core(*move, check=False).returncode and at(second) == before
             tmux('set-option', '-pu', '-t', second, '@agent_team_role')
-            assert json.loads(core(*move).stdout) == {'pane': second, 'session': destination}
+            moved = core(*move, check=False)
+            assert moved.returncode == 0, (move, moved.stderr, before, at(second),
+                                           tmux('display-message', '-p', '-t', second,
+                                                '#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}'),
+                                           tmux('list-panes', '-t', before[2], '-F',
+                                                '#{pane_id}|#{pane_pid}|#{pane_dead}|#{@pane_role}|#{@agent_team}|#{@agent_team_role}|#{@workbench_direction_subowner}|#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}'),
+                                           tmux('display-message', '-p', '-t', destination,
+                                                '#{session_id}|#{@workbench_direction}'))
+            assert json.loads(moved.stdout) == {'pane': second, 'session': destination}
             wait(lambda: live(second)['target']['session_id'] == destination, 'published manual move')
             assert at(second)[2:] == before[2:] and live(second)['process'] == process
             assert live(second)['hook_session_id'] == sessions[second]

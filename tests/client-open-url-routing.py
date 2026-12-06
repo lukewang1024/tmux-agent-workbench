@@ -15,7 +15,7 @@ from daemon_fixture import running_daemon
 
 
 core = str(Path(sys.argv[1]).resolve())
-with tempfile.TemporaryDirectory(prefix="wo-route-", dir="/tmp") as directory:
+with tempfile.TemporaryDirectory(prefix="wo-route-") as directory:
     root = Path(directory)
     socket = str(root / "tmux.sock")
     env = dict(os.environ, TERM="xterm-256color", TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket)

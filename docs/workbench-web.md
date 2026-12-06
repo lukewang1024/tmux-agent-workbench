@@ -107,6 +107,44 @@ module requires Node.js 22 or newer and the dependencies in its lockfile.
     npm ci --omit=dev --prefix web
     tmux-agent-workbench web serve --name my-devbox
 
+### Named PWA instances
+
+Use setup to create a separate installable app for personal, work, or another
+purpose. The wizard asks for the purpose and a stable instance ID, then chooses
+a free localhost port and creates separate XDG config and state directories.
+The app name and its blue, green, amber, violet or custom icon color are changed
+later from **Settings → App name and icon**. The install ID remains stable, so
+the browser keeps this PWA separate from other Workbench instances.
+
+    tmux-agent-workbench web setup
+    tmux-agent-workbench web start personal-workbench
+
+For scripts or services, provide the purpose and instance ID as options:
+
+    tmux-agent-workbench web setup --purpose work \
+      --instance work --socket /absolute/path/to/tmux.sock
+    tmux-agent-workbench web start work
+
+Use `tmux-agent-workbench web list` to inspect configured instances and
+`tmux-agent-workbench web profiles` to list colors. An instance's state is
+isolated automatically. Instances use the current tmux server by default; pass
+an explicit `--socket` during setup when an instance should control a different
+tmux server. `web start INSTANCE` can also be selected by setting
+`TMUX_AGENT_WORKBENCH_WEB_INSTANCE` in a service environment. The PWA name and
+ID can be overridden at startup with `TMUX_AGENT_WORKBENCH_WEB_APP_NAME` and
+`TMUX_AGENT_WORKBENCH_WEB_APP_ID`.
+
+Each instance keeps its own manifest ID even when two instances share a browser
+origin. The selected color appears in the generated 192 px and 512 px icons.
+Changing an installed app's name or icon updates its manifest. The browser may
+ask you to review the identity change before applying it to the installed PWA.
+
+On Termux, install Node.js 22 or newer and run `npm ci --omit=dev --prefix web`
+from the checkout. Services sometimes start with a smaller `PATH` than an
+interactive shell; the launcher checks `$PREFIX/bin/node` automatically. To
+choose a particular Node executable explicitly, set
+`TMUX_AGENT_WORKBENCH_NODE=/absolute/path/to/node` in the service environment.
+
 Run the service as the user who owns the tmux server. To choose a specific
 server, pass its absolute Unix socket to --socket. Inside tmux, get the current
 path with tmux display-message -p '#{socket_path}'.

@@ -4,11 +4,17 @@ import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import { defaultState, Failure, nodeName, parseOrigin, readJson, Store, writeJson } from './state.mjs';
+import { listInstances, loadInstance, profiles, setupInstance } from './instances.mjs';
 import { LocalNode } from './tmux.mjs';
 import { AccessAudit } from './ingress.mjs';
 
 const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
-  + '  serve [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
+  + '  setup                          Configure a named, isolated PWA instance\n'
+  + '       [--purpose personal|work|other] [--instance ID] [--port PORT] [--socket PATH]\n'
+  + '       App name and icon color can be changed later in Settings.\n'
+  + '  start [INSTANCE]               Start an instance created by setup\n'
+  + '  list                           List configured Web instances\n'
+  + '  serve [--config PATH] [--origin URL] [--listen 127.0.0.1:PORT] [--name NAME] [--socket PATH]\n'
   + '        [--cert PATH --key PATH] [--fabric-node NAME=EXECUTOR] [--observe-snapshot]\n'
   + '        [--loopback-auth auto|off] [--trusted-proxy] [--shared-tasks]\n'
   + '  invite --origin URL              Create a one-time Passkey enrollment link\n'
@@ -29,6 +35,9 @@ function configuration(args) {
       origin: { type: 'string' }, listen: { type: 'string' }, name: { type: 'string' },
       socket: { type: 'string' }, cert: { type: 'string' }, key: { type: 'string' },
       state: { type: 'string' }, gateway: { type: 'string' },
+      config: { type: 'string' }, instance: { type: 'string' }, purpose: { type: 'string' },
+      'app-name': { type: 'string' }, 'app-id': { type: 'string' }, profile: { type: 'string' },
+      color: { type: 'string' }, port: { type: 'string' }, force: { type: 'boolean' },
       'fabric-node': { type: 'string', multiple: true },
       'observe-snapshot': { type: 'boolean' }, 'trusted-proxy': { type: 'boolean' },
       'shared-tasks': { type: 'boolean' },
@@ -79,27 +88,79 @@ async function main() {
     return;
   }
   const { values, positionals } = configuration(args);
-  const state = values.state || defaultState;
+
+  if (verb === 'setup' && positionals.length === 0) {
+    const { config, path } = await setupInstance(values);
+    process.stdout.write('Created ' + config.appName + ' (' + config.instance + ', ' + config.profile + ', ' + config.color + ').\n'
+      + 'Config: ' + path + '\nState:  ' + config.state + '\nStart:  tmux-agent-workbench web start ' + config.instance + '\n');
+    return;
+  }
+  if (verb === 'list' && positionals.length === 0) {
+    const instances = await listInstances();
+    if (!instances.length) {
+      process.stdout.write('No Web instances yet. Run tmux-agent-workbench web setup.\n');
+      return;
+    }
+    for (const item of instances) process.stdout.write(item.instance + '\t' + item.purpose + '\t' + item.appName
+      + '\t' + item.profile + ' ' + item.color + '\t' + item.listen + '\n');
+    return;
+  }
+
+  let configured = {};
+  let effectiveValues = values;
+  if ((verb === 'start' || verb === 'serve') && (values.config || verb === 'start')) {
+    const instance = values.config || positionals[0] || values.instance || process.env.TMUX_AGENT_WORKBENCH_WEB_INSTANCE;
+    if (!instance) throw new Error('Choose an instance: tmux-agent-workbench web start INSTANCE.');
+    if (positionals.length > (verb === 'start' && !values.config ? 1 : 0)) throw new Error(usage);
+    const loaded = await loadInstance(instance);
+    configured = {
+      origin: loaded.config.origin,
+      listen: loaded.config.listen,
+      state: loaded.config.state,
+      socket: loaded.config.socket,
+      'app-name': loaded.config.appName,
+      'app-id': loaded.config.appId,
+      profile: loaded.config.profile,
+      color: loaded.config.color,
+    };
+    effectiveValues = { ...configured, ...values };
+  } else if (verb === 'start') {
+    throw new Error(usage);
+  } else if (verb === 'serve' && positionals.length) {
+    throw new Error(usage);
+  }
+
+  if (verb === 'profiles' && positionals.length === 0) {
+    for (const [key, value] of Object.entries(profiles)) process.stdout.write(key + '\t' + value.label + '\t' + value.color + '\n');
+    process.stdout.write('custom\tCustom color\tChoose with --color #RRGGBB\n');
+    return;
+  }
+
+  const state = effectiveValues.state || defaultState;
   const store = new Store(state);
   const connector = join(state, 'connector.json');
 
-  if (verb === 'serve' && positionals.length === 0) {
+  if ((verb === 'serve' || verb === 'start') && positionals.length <= 1) {
     const { startServer } = await import('./server.mjs');
-    const fabric = (values['fabric-node'] || []).map((entry) => {
+    const fabric = (effectiveValues['fabric-node'] || []).map((entry) => {
       const [name, executor, ...rest] = entry.split('=');
       if (!executor || rest.length) throw new Failure(400, 'Use --fabric-node NAME=EXECUTOR.');
       return [nodeName(name), executor];
     });
-    const origin = values.origin || 'http://localhost:7080';
-    const loopbackAuth = values['loopback-auth'] ?? 'auto';
+    const origin = effectiveValues.origin || 'http://localhost:7080';
+    const loopbackAuth = effectiveValues['loopback-auth'] ?? 'auto';
     if (!['auto', 'off'].includes(loopbackAuth)) throw new Failure(400, 'Use --loopback-auth auto or off.');
     const signal = stopSignal();
     const service = await startServer({
-      local: local(values), localName: values.name || hostname(), store,
-      listen: values.listen || '127.0.0.1:7080', origin, cert: values.cert, key: values.key, fabric,
+      local: local(effectiveValues), localName: effectiveValues.name || hostname(), store,
+      listen: effectiveValues.listen || '127.0.0.1:7080', origin, cert: effectiveValues.cert, key: effectiveValues.key, fabric,
       terminalTheme: process.env.WORKBENCH_WEB_TERMINAL_THEME,
-      loopbackAuth: loopbackAuth === 'auto', trustedProxy: values['trusted-proxy'] === true,
-      sharedTasks: values['shared-tasks'] === true,
+      loopbackAuth: loopbackAuth === 'auto', trustedProxy: effectiveValues['trusted-proxy'] === true,
+      sharedTasks: effectiveValues['shared-tasks'] === true,
+      appName: effectiveValues['app-name'] || process.env.TMUX_AGENT_WORKBENCH_WEB_APP_NAME,
+      appId: effectiveValues['app-id'] || process.env.TMUX_AGENT_WORKBENCH_WEB_APP_ID,
+      iconColor: effectiveValues.color || process.env.TMUX_AGENT_WORKBENCH_WEB_COLOR,
+      appProfile: effectiveValues.profile,
     });
     process.stderr.write('Workbench Web listening on ' + service.address.address + ':' + service.address.port + ' for ' + origin + '\n');
     if (!signal.aborted) await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));

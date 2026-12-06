@@ -11,7 +11,7 @@ import { Store } from '../state.mjs';
 
 const require = createRequire(import.meta.url);
 let playwright;
-try { playwright = require('playwright'); } catch (error) {
+if (process.platform !== 'android') try { playwright = require('playwright'); } catch (error) {
   if (error.code !== 'MODULE_NOT_FOUND') throw error;
 }
 

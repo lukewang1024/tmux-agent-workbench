@@ -19,7 +19,7 @@ from daemon_fixture import running_daemon
 
 core = str(Path(sys.argv[1]).resolve())
 fixture = str(Path(__file__).resolve().parents[1] / 'target/debug/examples/codex')
-with tempfile.TemporaryDirectory(prefix='wb-assistant-pin-', dir='/tmp') as root:
+with tempfile.TemporaryDirectory(prefix='wb-assistant-pin-') as root:
     socket = root + '/tmux.sock'
     env = dict(os.environ, TERM='xterm-256color', TMUX_AGENT_WORKBENCH_TMUX_SOCKET=socket,
                TMUX_AGENT_WORKBENCH_LANGUAGE='en', WORKBENCH_FIXTURE_SECONDS='120')

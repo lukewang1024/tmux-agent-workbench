@@ -1591,7 +1591,7 @@ mod tests {
         }
         let dir = tempfile::Builder::new()
             .prefix("wb-title-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .unwrap();
         let socket = dir.path().join("tmux.sock");
         struct ServerCleanup(std::path::PathBuf);
@@ -1660,13 +1660,26 @@ mod tests {
             executable: String::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_process = None;
         let identity = loop {
             reaper.exited(&probe);
             if let Some(process) = reaper.system.process(Pid::from_u32(child.id())) {
+                last_process = Some((
+                    process.name().to_owned(),
+                    process.exe().map(Path::to_path_buf),
+                    process.cmd().to_vec(),
+                    crate::process::process_started_at(process),
+                    process.status(),
+                ));
                 if let Some(path) = process.exe() {
                     // The fork/exec metadata may still describe the parent.
                     // Wait for the final executable before fingerprinting it.
-                    if path.file_name() == Some(std::ffi::OsStr::new("sleep"))
+                    if (process.name() == std::ffi::OsStr::new("sleep")
+                        || process
+                            .cmd()
+                            .first()
+                            .and_then(|arg| std::path::Path::new(arg).file_name())
+                            == Some(std::ffi::OsStr::new("sleep")))
                         && crate::process::process_started_at(process) != 0
                         && process.status() != sysinfo::ProcessStatus::Zombie
                     {
@@ -1695,7 +1708,11 @@ mod tests {
         // Reap before assertions so a failed test cannot leave a child behind.
         let _ = child.kill();
         child.wait().unwrap();
-        assert_eq!(observations, Some((true, true, true)), "{identity:?}");
+        assert_eq!(
+            observations,
+            Some((true, true, true)),
+            "{identity:?}; last process: {last_process:?}"
+        );
         assert!(reaper.exited(identity.as_ref().unwrap()));
     }
 

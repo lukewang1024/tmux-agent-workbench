@@ -56,6 +56,7 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
     size = [40, 20]
     popup_size = [0, 0, False]
     painted = bytearray()
+    runtime_directory = None
 
     def tmux(*args):
         return subprocess.check_output(['tmux', '-S', socket, *args], env=env, text=True).rstrip('\n')
@@ -82,16 +83,15 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
     def shared_sidebar_snapshot():
         # The popup reads the core's paired sidebar snapshot, which can lag
         # behind tmux session creation.
-        runtime = Path(env['XDG_RUNTIME_DIR']) / 'tmux-agent-workbench'
-        if len(os.fsencode(runtime)) > 70:
-            runtime = Path('/tmp') / f'tmux-agent-workbench-{os.getuid()}'
+        if runtime_directory is None:
+            return {}
         server_key = hashlib.sha256(os.fsencode(os.path.realpath(socket))).hexdigest()[:16]
         request = {'protocol_version': 1, 'id': 'switcher-agents', 'method': 'snapshot.get',
                    'params': {'include_surface': True}}
         try:
             with socket_module.socket(socket_module.AF_UNIX) as conn:
                 conn.settimeout(2)
-                conn.connect(str(runtime / f'daemon-{server_key}.sock'))
+                conn.connect(str(runtime_directory / f'daemon-{server_key}.sock'))
                 conn.sendall(json.dumps(request).encode() + b'\n')
                 response = json.loads(conn.makefile('rb').readline())
             result = response.get('result') or {}
@@ -330,6 +330,13 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
                 agent_pane = tmux('display-message', '-p', '-t', window, '#{pane_id}')
         other = tmux('new-session', '-d', '-s', 'other', '-n', 'other-agent-window', '-P', '-F', '#{pane_id}', shlex.quote(fixture))
         resources.enter_context(running_daemon(core, env))
+        runtime_report = subprocess.run([core, 'doctor'], env=env, capture_output=True,
+                                        text=True, timeout=8, check=False)
+        runtime_line = next((line for line in runtime_report.stdout.splitlines()
+                             if line.startswith('ok: runtime path ')), None)
+        assert runtime_line is not None, (runtime_report.returncode, runtime_report.stdout,
+                                          runtime_report.stderr)
+        runtime_directory = Path(runtime_line.split(' ', 3)[3])
         for fd in (slave, other_slave):
             clients.append(subprocess.Popen(['tmux', '-S', socket, 'attach-session', '-t', 'source'],
                                             env=env, stdin=fd, stdout=fd, stderr=fd))
