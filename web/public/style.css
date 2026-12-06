@@ -627,9 +627,18 @@ a.kanban-task-source { color: var(--accent); }
 .composer-send .glyph { width: 18px; height: 18px; stroke-width: 2; }
 .composer-send:focus-visible { outline-color: var(--focus); }
 .composer-send:disabled { background: var(--quiet); color: var(--muted); opacity: 1; }
-.composer-goal:not([hidden]) { display: flex; align-items: baseline; gap: 7px; min-width: 0; margin: 0 0 5px 3px; color: var(--muted); font-size: 11px; }
+.composer-goal {
+  display: flex; align-items: center; gap: 7px; min-inline-size: 0; min-block-size: 26px;
+  margin-block-end: 2px; padding: 2px 4px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--muted); font-size: 11px; text-align: start;
+}
 #chat-goal-status { flex: none; color: var(--goal-status, var(--muted)); }
 #chat-goal-objective { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-goal > .glyph { flex: none; inline-size: 12px; block-size: 12px; }
+.goal-detail {
+  max-block-size: 65dvh; overflow: auto; overscroll-behavior: contain; margin: 0;
+  font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .composer-goal[data-status="active"] { --goal-status: var(--state-working); }
 .composer-goal[data-status="complete"] { --goal-status: var(--state-done); }
 .composer-goal:is([data-status="blocked"], [data-status="usageLimited"], [data-status="budgetLimited"]) { --goal-status: var(--state-blocked); }
@@ -1141,6 +1150,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (hover: hover) and (pointer: fine) {
+  .composer-goal:hover { background: var(--hover); }
   .direction-rows:not(:hover, :has(:focus-visible)) > .record-row > .record-title-group > .direction-toggle { opacity: 0; pointer-events: none; }
   .direction-switch:hover { background: var(--wash); }
   .tool-detail-trigger:hover { background: var(--quiet); }
@@ -1186,6 +1196,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay[data-presentation="centered"][open] > .sheet { min-width: min(380px, calc(100% - 24px)); width: min(440px, calc(100% - 24px)); border-radius: 15px; }
 .overlay[data-presentation="centered"][open] > .sheet::before { display: none; }
 @media (pointer: coarse) {
+  .composer-goal { min-block-size: 36px; }
   .overlay:is([data-presentation="bottom"], [data-presentation="centered"]) :is(.workspace-form button, .sheet-row) { min-height: 44px; }
 }
 .overlay[data-position] { padding: calc(var(--toolbar-height) + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); }

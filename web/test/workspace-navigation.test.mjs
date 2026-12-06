@@ -2254,6 +2254,73 @@ test('the composer explains the paused-goal decision and preserves a draft when 
   } finally { await page.close(); }
 });
 
+test('a Goal preview opens the full objective on desktop and touch screens', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const agents = [
+    { id: 'first', title: 'Blocked Goal', thread, pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } },
+    { id: 'second', title: 'Other conversation', thread: '01944000-1111-7777-aaaa-555555555556',
+      pane: { key: '1.2.4.5', pane: '%4', window: '@3', session: '$6' } },
+  ].map((agent) => ({ ...agent, kind: 'codex', state: 'idle', chat: true, chatFeatures: { goal: true } }));
+  const objective = ['Check the deployment', '', ...Array(55).fill('Verify the state before continuing.'),
+    '<mark>Preserve the complete objective</mark>', 'End of the Goal'].join('\n');
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(7000);
+    await page.route('**/api/**', (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/api/session') return route.continue();
+      if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents,
+      }] } });
+      if (url.pathname === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+      if (url.pathname === '/api/chat-settings') return route.fulfill({ json: {
+        goal: url.searchParams.get('thread') === thread ? { status: 'blocked', objective } : null,
+      } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      const first = page.locator('#groups').getByText(agents[0].title, { exact: true });
+      if (mobile) await first.tap(); else await first.click();
+      const draft = page.locator('#chat-input');
+      await draft.fill('Keep this draft');
+      if (mobile) await draft.blur();
+      const trigger = page.getByRole('button', { name: 'Goal · Blocked' });
+      const preview = trigger.locator('#chat-goal-objective');
+      assert.equal(await preview.evaluate((element) => element.scrollWidth > element.clientWidth), true);
+      if (mobile) await trigger.tap(); else await trigger.click();
+      const dialog = page.getByRole('dialog', { name: 'Goal · Blocked' });
+      const details = dialog.locator('#chat-goal-detail');
+      await dialog.waitFor();
+      assert.equal(await dialog.getAttribute('data-presentation'), mobile ? 'bottom' : 'centered');
+      assert.equal(await details.textContent(), objective);
+      assert.equal(await details.locator('mark').count(), 0);
+      assert.ok(await details.evaluate((element) => {
+        element.scrollTop = element.scrollHeight;
+        return element.scrollTop > 0 && element.scrollWidth === element.clientWidth
+          && getComputedStyle(element).whiteSpace === 'pre-wrap';
+      }));
+      const close = dialog.getByRole('button', { name: 'Close dialog', exact: true });
+      if (mobile) await close.tap(); else await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.evaluate((element) => element === document.activeElement), true);
+      assert.equal(await draft.inputValue(), 'Keep this draft');
+
+      if (mobile) await trigger.tap(); else await trigger.press('Enter');
+      await dialog.waitFor();
+      await page.goBack();
+      await dialog.waitFor({ state: 'hidden' });
+      const other = page.locator('#groups').getByText(agents[1].title, { exact: true });
+      if (mobile) await other.tap(); else await other.click();
+      await page.locator('#chat-goal').waitFor({ state: 'hidden' });
+    } finally { await page.close(); }
+  }
+});
+
 test('a working Codex conversation explains tmux copy mode and recovers its draft', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {

@@ -196,10 +196,12 @@
                   </div>
                 </div>
                 <div class="suggestions scrollable" id="chat-suggestions" role="listbox" aria-label="{{chatSuggestions}}" hidden></div>
-                <div class="composer-goal" id="chat-goal" hidden>
+                <button class="composer-goal" id="chat-goal" type="button" aria-labelledby="chat-goal-status"
+                        aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false" hidden>
                   <span id="chat-goal-status" role="status"></span>
                   <span id="chat-goal-objective"></span>
-                </div>
+                  <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
+                </button>
                 <div class="composer-label" id="composer-label">
                   <span class="composer-state">
                     <span class="dot" aria-hidden="true"></span><span id="chat-status" role="status"></span>
