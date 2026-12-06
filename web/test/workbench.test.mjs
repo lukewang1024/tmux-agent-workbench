@@ -1643,10 +1643,16 @@ test('an empty live Codex Pane accepts the first prompt and enforces the thread 
   const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{pane_id}', 'exec /bin/sh -i');
   const session = tmux('display-message', '-p', '-t', pane, '#{session_id}');
   const pid = Number(tmux('display-message', '-p', '-t', pane, '#{pane_pid}'));
-  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
-    encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
-  }).trim();
-  let started_at_ticks = Date.parse(started + ' UTC') / 1000;
+  let started_at_ticks;
+  if (process.platform === 'android') {
+    const stat = await readFile('/proc/' + pid + '/stat', 'utf8');
+    started_at_ticks = Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]);
+  } else {
+    const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    }).trim();
+    started_at_ticks = Date.parse(started + ' UTC') / 1000;
+  }
   let thread = null;
   let kind = 'codex';
   const node = new LocalNode({ socket });

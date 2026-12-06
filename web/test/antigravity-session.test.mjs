@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -49,6 +49,10 @@ async function fixtureProcess(t, env) {
     child.kill();
     await exited;
   });
+  if (process.platform === 'android') {
+    const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
+    return { pid: child.pid, started_at_ticks: Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]) };
+  }
   const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], { env, encoding: 'utf8' });
   return { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 };
 }
