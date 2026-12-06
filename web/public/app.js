@@ -1747,6 +1747,7 @@ function syncChatView() {
   status('chat-error');
   byId('command-result').hidden = true;
   hideSuggestions();
+  paintChatGoal();
   if (settingsEditor) {
     if (mainSheet.isOpen && settingsEditor.form.isConnected) {
       pickerSheet.close();
@@ -2066,14 +2067,33 @@ const goalLabels = {
 
 function paintChatGoal(goal) {
   const row = byId('chat-goal');
-  row.hidden = !activeFeatures().goal || !goal || !Object.hasOwn(goalLabels, goal.status);
-  if (row.hidden) return;
+  const detailsOpen = mainSheet.isOpen && mainSheet.invoker === row;
+  row.hidden = !goal || !activeFeatures().goal || !Object.hasOwn(goalLabels, goal.status);
+  if (row.hidden) {
+    if (detailsOpen) mainSheet.close();
+    return;
+  }
   row.dataset.status = goal.status;
   const status = byId('chat-goal-status');
   const label = t('goal') + ' · ' + t(goalLabels[goal.status]);
   if (status.textContent !== label) status.textContent = label;
   const objective = byId('chat-goal-objective');
   if (objective.textContent !== goal.objective) objective.textContent = goal.objective;
+  if (detailsOpen) {
+    const title = byId('sheet-title');
+    const detail = byId('chat-goal-detail');
+    if (title.textContent !== label) title.textContent = label;
+    if (detail.textContent !== goal.objective) detail.textContent = goal.objective;
+  }
+}
+
+function showChatGoal({ currentTarget }) {
+  if (currentTarget.hidden || disconnected) return;
+  const detail = make('p', 'goal-detail scrollable', byId('chat-goal-objective').textContent);
+  detail.id = 'chat-goal-detail';
+  detail.tabIndex = 0;
+  currentTarget.focus({ preventScroll: true });
+  showSheet(byId('chat-goal-status').textContent, [detail], { trigger: currentTarget, adaptive: true });
 }
 
 function refreshChatStatus(force = false) {
@@ -4503,6 +4523,7 @@ window.addEventListener('storage', ({ key, newValue }) => {
 
 byId('modules').addEventListener('click', switchModule);
 byId('machine').addEventListener('click', switchMachine);
+byId('chat-goal').addEventListener('click', showChatGoal);
 function restoreBoardLocation(url) {
   if (url.searchParams.get('board') === '1' || route === 'kanban' && /^\/kanban\/?$/.test(url.pathname)) {
     showKanbanBoard();
