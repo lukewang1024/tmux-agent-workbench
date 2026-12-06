@@ -1099,14 +1099,30 @@ const closeLabels = {
   session: ['closeSession', 'confirmSessionClose'],
 };
 
-function confirmClose(title, machine, payload) {
+function agentCloseWarning({ node, agent, pane }) {
+  const machine = machines.find((machine) => machine.id === node);
+  const record = !machine?.catalogStale && [...(machine?.agents || []), ...(machine?.pinnedAgents || [])]
+    .find((item) => item.id === agent && item.pane?.key === pane);
+  if (record?.state === 'idle') return null;
+  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked', done: 'closeAgentDone' };
+  return t(warnings[record?.state] || 'closeAgentChecking');
+}
+
+function confirmClose(title, machine, payload, risk = null) {
   const agent = payload.scope === 'agent';
   const group = payload.scope === 'window' || payload.scope === 'session';
   const [action, warning] = closeLabels[payload.scope];
   const label = t(action);
   const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
-  const submit = button(label, 'secondary danger', async () => {
+  const submit = button(risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
+    if (agent && !risk) {
+      const warning = agentCloseWarning(payload);
+      if (warning) {
+        confirmClose(title, machine, payload, warning);
+        return;
+      }
+    }
     submit.disabled = true;
     if (group) {
       try {
@@ -1152,8 +1168,8 @@ function confirmClose(title, machine, payload) {
   });
   form.append(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
-  const copy = make('p', 'sheet-copy', t(payload.linked ? 'confirmLinkedWindowClose' : warning));
-  showSheet(label, [target, copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
+  const copy = make('p', 'sheet-copy', risk || t(payload.linked ? 'confirmLinkedWindowClose' : warning));
+  showSheet(risk ? t('confirmAgentCloseAgain') : label, [target, copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
   cancel.focus();
 }
 

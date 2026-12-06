@@ -9,7 +9,9 @@ use crate::model::{
     AgentKind, AgentSnapshot, BaseState, DisplayState, HookHealth, Snapshot, StateSource,
 };
 use crate::paths::Paths;
-use crate::process::{AgentProcess, ProcessSource, ProcessTree, accepts_terminal_input};
+use crate::process::{
+    AgentProcess, ProcessSource, ProcessTree, can_close_foreground, is_live_agent,
+};
 use crate::server::ServerIdentity;
 use crate::sidebar::shell_quote;
 use crate::tmux::{Tmux, TmuxSource, valid_pane_id};
@@ -36,7 +38,8 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    /// Recheck the pane identity and the agent state on the machine that owns them.
+    /// An explicit Agent close targets one process. Closing its pane or a containing
+    /// group additionally checks for active work.
     fn validate(&self, paths: &Paths, tmux: &Tmux, observe: bool) -> Result<Option<AgentProcess>> {
         let live = read_pane(tmux, self.pane)?;
         if live.key != self.key {
@@ -48,30 +51,24 @@ impl Target<'_> {
         let agent = tree
             .agents_for_roots(&[live.root], &aliases)
             .remove(&live.root);
+        if let Some(id) = self.agent {
+            return match agent {
+                Some(agent)
+                    if crate::state_machine::instance_id(self.pane, &agent.fingerprint) == id =>
+                {
+                    Ok(Some(agent))
+                }
+                _ => Err(CHANGED.into()),
+            };
+        }
         if !tree.only_agent_in_pane(live.root, &aliases, agent.as_ref()) {
             return Err(UNVERIFIED.into());
         }
-        if self.agent.is_some_and(|id| {
-            agent.as_ref().is_none_or(|agent| {
-                crate::state_machine::instance_id(self.pane, &agent.fingerprint) != id
-            })
-        }) {
-            return Err(CHANGED.into());
-        }
         let mut hook_idle = false;
         let mut startup_review = false;
+        let mut account_blocked = false;
         if !observe {
-            let value = call(
-                &paths.socket_for_server(&tmux.server().key),
-                &Request::new("snapshot.get", serde_json::Value::Null),
-                Duration::from_millis(500),
-            )
-            .map_err(|_| UNVERIFIED)?;
-            let snapshot: Snapshot = serde_json::from_value(value)?;
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-            if now.saturating_sub(snapshot.observed_at_unix_ms) > 5000 {
-                return Err(UNVERIFIED.into());
-            }
+            let snapshot = recent_snapshot(paths, tmux)?;
             let rows: Vec<_> = snapshot
                 .agents
                 .iter()
@@ -83,6 +80,8 @@ impl Target<'_> {
                     if agent_closable(row) && row.process.as_ref() == Some(&live.fingerprint) =>
                 {
                     startup_review = row.needs_hook_review();
+                    account_blocked = row.base_state == BaseState::Blocked
+                        && account_blocker(row.reason_category.as_deref());
                     hook_idle = !startup_review
                         && row.state_source == StateSource::Hook
                         && row.hook_health == HookHealth::Healthy;
@@ -101,23 +100,25 @@ impl Target<'_> {
             let screen =
                 manifests.classify_pane(tmux, agent.kind, self.pane, &content, &title.title);
             let visible_startup_review = agent.kind == AgentKind::Codex && screen.is_hook_review();
+            let visible_account_block = screen.state == BaseState::Blocked
+                && screen.strong_visible_signal
+                && !screen.skip_state_update
+                && account_blocker(screen.reason_category.as_deref());
             let visible_prompt = screen.state == BaseState::Idle
                 && screen.strong_visible_signal
                 && !screen.skip_state_update
                 && content.lines().any(|line| !line.trim().is_empty());
             let closable_screen = if visible_startup_review {
                 observe || startup_review
+            } else if visible_account_block {
+                observe || account_blocked
             } else {
                 !startup_review
+                    && !account_blocked
                     && !matches!(screen.state, BaseState::Working | BaseState::Blocked)
                     && (hook_idle || visible_prompt)
             };
-            if !closable_screen
-                || !tree
-                    .interactive_foreground_roots(&[(live.root, agent.clone())].into())
-                    .contains(&live.root)
-                || !accepts_terminal_input(agent)
-            {
+            if !closable_screen || !can_close_foreground(agent) {
                 return Err(UNVERIFIED.into());
             }
         }
@@ -134,10 +135,7 @@ impl Target<'_> {
         if self.agent.is_some() {
             let agent = agent.ok_or(CHANGED)?;
             let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
-            if pid <= 0
-                || !accepts_terminal_input(&agent)
-                || read_pane(tmux, self.pane)?.key != self.key
-            {
+            if pid <= 0 || read_pane(tmux, self.pane)?.key != self.key || !is_live_agent(&agent) {
                 return Err(CHANGED.into());
             }
             // The process fingerprint belongs to the confirmed live pane.
@@ -170,23 +168,64 @@ impl Target<'_> {
     }
 
     fn confirm(&self, paths: &Paths, server: &ServerIdentity, client: &str) -> Result<()> {
-        self.validate(paths, &Tmux::new(server.clone()), false)?;
-        let prompt = if self.agent.is_some() {
+        let tmux = Tmux::new(server.clone());
+        let live = self.validate(paths, &tmux, false)?;
+        let action = if self.agent.is_some() {
             tr("Close agent", "关闭智能体")
         } else {
             tr("Close pane", "关闭窗格")
         };
+        if !self.confirm_menu(client, action, action, None)? {
+            return Ok(());
+        }
+        if let (Some(id), Some(agent)) = (self.agent, live) {
+            let state = recent_snapshot(paths, &tmux)
+                .ok()
+                .and_then(|snapshot| {
+                    snapshot.agents.into_iter().find(|row| {
+                        row.target.pane_id == self.pane
+                            && row.instance_id == id
+                            && row.process.as_ref() == Some(&agent.fingerprint)
+                            && agent_has_close_target(row)
+                    })
+                })
+                .map_or(DisplayState::Unknown, |row| row.display_state);
+            if let Some(warning) = close_warning(state)
+                && !self.confirm_menu(
+                    client,
+                    tr("Confirm Agent close", "再次确认关闭智能体"),
+                    tr("Close anyway", "仍要关闭"),
+                    Some(warning),
+                )?
+            {
+                return Ok(());
+            }
+        }
+        self.execute(paths, server, false)
+    }
+
+    fn confirm_menu(
+        &self,
+        client: &str,
+        title: &str,
+        action: &str,
+        warning: Option<&str>,
+    ) -> Result<bool> {
         let menu = Menu {
-            title: format!("{prompt} {}?", self.pane),
+            title: format!("{title} {}?", self.pane),
             items: [
                 ("cancel", tr("Cancel", "取消"), "n"),
-                ("confirm", prompt, "y"),
+                ("confirm", action, "y"),
             ]
             .into_iter()
             .map(|(id, label, key)| Item {
                 id: id.into(),
                 label: label.into(),
-                subtitle: None,
+                subtitle: if id == "confirm" {
+                    warning.map(str::to_owned)
+                } else {
+                    None
+                },
                 key: key.into(),
                 command: String::new(),
                 enabled: true,
@@ -196,12 +235,9 @@ impl Target<'_> {
             searchable: false,
             prompt: None,
             copy_key: None,
-            wrap_items: false,
+            wrap_items: warning.is_some(),
         };
-        if select(&menu, self.pane, client, 0)?.is_some_and(|choice| choice.index == 1) {
-            self.execute(paths, server, false)?;
-        }
-        Ok(())
+        Ok(select(&menu, self.pane, client, 0)?.is_some_and(|choice| choice.index == 1))
     }
 
     fn native_args(&self, client: &str) -> Vec<String> {
@@ -452,11 +488,56 @@ pub fn close_group(
     }
 }
 
+fn recent_snapshot(paths: &Paths, tmux: &Tmux) -> Result<Snapshot> {
+    let value = call(
+        &paths.socket_for_server(&tmux.server().key),
+        &Request::new("snapshot.get", serde_json::Value::Null),
+        Duration::from_millis(500),
+    )
+    .map_err(|_| UNVERIFIED)?;
+    let snapshot: Snapshot = serde_json::from_value(value)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    if now.saturating_sub(snapshot.observed_at_unix_ms) > 5000 {
+        return Err(UNVERIFIED.into());
+    }
+    Ok(snapshot)
+}
+
+fn close_warning(state: DisplayState) -> Option<&'static str> {
+    match state {
+        DisplayState::Idle => None,
+        DisplayState::Working => Some(tr(
+            "Closing interrupts the current work.",
+            "关闭会中断正在进行的工作。",
+        )),
+        DisplayState::Blocked => Some(tr(
+            "Closing ends the Agent with an unresolved prompt or error.",
+            "关闭会结束还有待处理提示或错误的智能体。",
+        )),
+        DisplayState::Done => Some(tr(
+            "Closing removes the Agent from the active list. Review its result before closing.",
+            "关闭会从列表移除智能体，建议先查看本轮结果。",
+        )),
+        DisplayState::Unknown => Some(tr(
+            "The current state is unverified. Closing may interrupt work.",
+            "尚未确认智能体状态，关闭可能会中断工作。",
+        )),
+    }
+}
+
+fn account_blocker(reason: Option<&str>) -> bool {
+    matches!(reason, Some("authentication" | "account_ineligible"))
+}
+
+pub(crate) fn agent_has_close_target(agent: &AgentSnapshot) -> bool {
+    !agent.exited && !agent.stale && agent.process.is_some()
+}
+
 pub(crate) fn agent_closable(agent: &AgentSnapshot) -> bool {
-    !agent.exited
-        && !agent.stale
-        && agent.process.is_some()
+    agent_has_close_target(agent)
         && (agent.needs_hook_review()
+            || agent.base_state == BaseState::Blocked
+                && account_blocker(agent.reason_category.as_deref())
             || agent.base_state == BaseState::Idle
                 && matches!(agent.display_state, DisplayState::Idle | DisplayState::Done))
 }

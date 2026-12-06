@@ -98,9 +98,14 @@ function needsHookReview(agent) {
   return agent.kind === 'codex' && agent.display_state === 'blocked' && agent.rule_id === 'codex-hook-review';
 }
 
-function closableAgent(agent) {
-  return !agent.exited && !agent.stale && Boolean(agent.process)
-    && (needsHookReview(agent) || agent.base_state === 'idle' && closeStates.includes(agent.display_state));
+function hasAgentCloseTarget(agent) {
+  return !agent.exited && !agent.stale && Boolean(agent.process);
+}
+
+function canCloseAgentPane(agent) {
+  return hasAgentCloseTarget(agent) && (needsHookReview(agent)
+      || agent.base_state === 'blocked' && ['authentication', 'account_ineligible'].includes(agent.reason_category)
+      || agent.base_state === 'idle' && closeStates.includes(agent.display_state));
 }
 
 function matchesThread(agent, thread) {
@@ -323,7 +328,7 @@ export class LocalNode {
     const sidebar = data?.sidebar;
     const byPane = new Map(raw.map((pane) => [pane.pane, pane]));
     const byLocation = new Map(raw.map((pane) => [pane.session + '/' + pane.pane, pane]));
-    const protectedPanes = new Set((data?.agents || []).filter((agent) => !agent.exited && !closableAgent(agent))
+    const protectedPanes = new Set((data?.agents || []).filter((agent) => !agent.exited && !canCloseAgentPane(agent))
       .map((agent) => agent.target.pane_id));
     const sessionWindows = new Map();
     for (const pane of raw) {
@@ -380,7 +385,7 @@ export class LocalNode {
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(hookThread && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : ['authentication', 'account_ineligible'].includes(agent.reason_category) && { blockedReason: agent.reason_category }),
-        exited: agent.exited, stale: agent.stale, canClose: closableAgent(agent), thread,
+        exited: agent.exited, stale: agent.stale, canClose: hasAgentCloseTarget(agent), thread,
         structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
         ...(adapter && { chatFeatures: adapter.features }),

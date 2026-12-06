@@ -110,9 +110,8 @@ def main():
             assert close(pane, key="1.2.3.4").returncode != 0
             for title in ("⠋ Working", "Action Required"):
                 tmux("select-pane", "-t", pane, "-T", title)
-                for identity in (target, None):
-                    refused = close(pane, identity)
-                    assert refused.returncode != 0 and "Only idle or done" in refused.stderr, refused
+                refused = close(pane)
+                assert refused.returncode != 0 and "Only idle or done" in refused.stderr, refused
             tmux("select-pane", "-t", pane, "-T", "Idle")
             closed = close(pane, target)
             assert closed.returncode == 0, closed.stderr
@@ -159,7 +158,7 @@ def main():
                     assert "Hooks need review" in viewport and not any(
                         line.strip() for line in viewport.splitlines()[-40:]
                     ), viewport
-                result = close(pane, row["instance_id"])
+                result = close(pane)
                 assert (result.returncode == 0) == allowed, result
                 if not allowed:
                     assert "Only idle or done" in result.stderr, result
@@ -167,7 +166,8 @@ def main():
                     result = close_group(session, pane, blocked_window)
                     assert result.returncode != 0 and "Only idle or done" in result.stderr, result
                     assert close_group(session, pane).returncode != 0
-                tmux("kill-pane", "-t", pane)
+                    assert close(pane, row["instance_id"]).returncode == 0
+                    tmux("kill-pane", "-t", pane)
             spare, shell = tmux("new-session", "-d", "-s", "spare", "-PF",
                                 "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
             assert close_group(spare, shell, key="1.2.3.4").returncode != 0
@@ -248,9 +248,95 @@ def main():
                 assert row["kind"] == kind and row["instance_id"] in sidebar_ids, row
                 if kind in {"pi", "antigravity"}:
                     assert row["display_state"] == "unknown", row
-                    assert close(pane, row["instance_id"]).returncode != 0
+                    assert close(pane).returncode != 0
+                    assert close(pane, row["instance_id"]).returncode == 0
+            if node:
+                wrapper = root / "codex"
+                wrapper.write_text(
+                    "const {spawn} = require('node:child_process');\n"
+                    "const child = spawn(process.argv[2], [], {detached: true, stdio: 'ignore'});\n"
+                    "child.once('spawn', () => console.log('› Ask Codex to do anything'));\n"
+                    "const stop = () => { child.kill(); process.exit(0); };\n"
+                    "process.once('SIGTERM', stop); process.once('SIGHUP', stop);\n"
+                    "setInterval(() => {}, 1000);\n"
+                )
+                group_pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, node, str(wrapper), agent)
+                for _ in range(40):
+                    row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == group_pane), None)
+                    if row and row["display_state"] == "idle":
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(row)
+                refused = close(group_pane)
+                assert refused.returncode != 0 and "Only idle or done" in refused.stderr, refused
+                exact = close(group_pane, row["instance_id"])
+                assert exact.returncode == 0, exact.stderr
+                for _ in range(40):
+                    if not any(item["target"]["pane_id"] == group_pane for item in observe()["agents"]):
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("the confirmed process remained active")
+            opencode = root / "opencode"
+            shutil.copyfile(agent, opencode)
+            opencode.chmod(0o700)
+            editor = "  ┃\n  ┃  Build · Fixture model\n  ╹" + "▀" * 45 + "\n"
+            for command, screen, expected, allowed in (
+                ("opencode", editor, "opencode-framed-composer", True),
+                ("opencode", editor + "  • working · esc interrupt\n", "opencode-working", False),
+                ("pi", "────────────────────\n\n────────────────────\n/tmp/fixture\n"
+                 "↑7.5k 0.0%/200k (auto)      Fixture Model\n", "pi-idle", True),
+                ("agy", "  ⎿ Eligibility check failed: Your current account is not eligible\n",
+                 "agy-ineligible", True),
+                ("agy", "Do you trust the contents of this project?\nYes, I trust this folder\n",
+                 "agy-trust", False),
+            ):
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, "exec /bin/sh -i")
+                terminal = r"\033[2J\033[H" + screen.replace("\n", r"\n")
+                tmux("send-keys", "-t", pane, "-l",
+                     "printf %b " + shlex.quote(terminal) + "; " + shlex.quote(str(root / command)))
+                tmux("send-keys", "-t", pane, "Enter")
+                for _ in range(40):
+                    row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
+                    if row and row.get("rule_id") == expected:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError((expected, row))
+                if command == "agy" and allowed and sys.platform.startswith("linux"):
+                    renamed = (root / command).rename(root / "agy.12345.old")
+                    changed = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
+                    renamed.rename(root / command)
+                    assert changed and changed.get("rule_id") == expected, changed
+                if not allowed:
+                    result = close(pane)
+                    assert result.returncode != 0, (command, expected, result)
+                result = close(pane, row["instance_id"])
+                assert result.returncode == 0, (command, expected, result)
+                tmux("kill-pane", "-t", pane)
             assert not list(runtime.iterdir()), list(runtime.iterdir())
             assert not (root / "state").exists()
+            if node:
+                helper = root / "state/tmux-agent-workbench/dsh-live/terminal.mjs"
+                helper.parent.mkdir(parents=True)
+                helper.write_text("console.log('DeepSeek Harness: no API key for provider\\n\\nDeepSeek >');"
+                                  "setInterval(() => {}, 1000);")
+                entry = root / "node_modules/@deepseek-ai/dsh/lib/bin.js"
+                entry.parent.mkdir(parents=True)
+                entry.touch()
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session,
+                            node, str(helper), str(entry))
+                for _ in range(40):
+                    row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
+                    if row and row.get("rule_id") == "dsh-authentication":
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(row)
+                assert row["kind"] == "dsh" and row["display_state"] == "blocked", row
+                result = close(pane, row["instance_id"])
+                assert result.returncode == 0, result.stderr
             print("PASS read-only inventory and guarded close target exact live tmux panes")
         finally:
             subprocess.run(["tmux", "-S", socket, "kill-server"], env=env, check=False,

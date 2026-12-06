@@ -378,6 +378,35 @@ with tempfile.TemporaryDirectory(prefix='wb-switcher-') as directory, ExitStack(
                      'confirmed close did not remove the selected Pane')
         assert focused(pane=source)
         print('PASS Shift+D confirms an exact Pane in the native switcher', flush=True)
+        checking = root / 'opencode'
+        checking.write_bytes(Path(fixture).read_bytes())
+        checking.chmod(0o700)
+        checking_pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', 'source', str(checking))
+        def check_target():
+            snapshot = json.loads(subprocess.check_output([core, 'snapshot', '--observe', '--json'], env=env, text=True))
+            return next((row for row in snapshot['agents'] if row['target']['pane_id'] == checking_pane), None)
+        wait(lambda: check_target() is not None, 'the checking Agent was not detected')
+        target = check_target()
+        assert target['display_state'] == 'unknown', target
+        key = tmux('display-message', '-p', '-t', checking_pane,
+                   '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}').replace('%', '')
+        for answer in (b'n', b'y'):
+            prepare_popup()
+            popup = subprocess.Popen([core, 'close-target', '--confirm', '--client', client, '--pane', checking_pane,
+                                      '--key', key, '--agent', target['instance_id']], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            popups.append(popup)
+            wait(lambda: any('Close agent' in row for row in screen_rows()), 'missing Agent close confirmation')
+            os.write(master, b'y')
+            wait(lambda: any('Close anyway' in row for row in screen_rows()), 'missing second Agent close confirmation')
+            assert tmux('display-message', '-p', '-t', checking_pane, '#{pane_id}') == checking_pane
+            os.write(master, answer)
+            finish_popup(popup)
+            if answer == b'n':
+                assert check_target()['instance_id'] == target['instance_id']
+            else:
+                wait(lambda: check_target() is None, 'confirmed Checking Agent remained active')
+        print('PASS Checking allows Close Agent after a second native confirmation', flush=True)
         # All bounded navigation panels must receive backdrop clicks, including
         # overview Sidebar and every filtered list. A hover/scroll/drag outside
         # cancels a held action; only a complete outside tap dismisses.

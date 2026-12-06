@@ -1292,6 +1292,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .empty .plain { margin-top: 8px; }
 .terminal-screen { white-space: normal; padding: 5px; min-height: 0; }
 .terminal-screen .xterm { min-height: 100%; }
+.terminal-screen .xterm .xterm-viewport { background-color: var(--terminal); }
 .terminal-screen .xterm-screen { max-width: none; }
 .sheet label > input:not([type="checkbox"]) { width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 8px; }
 .quota-note { font-size: 12px; color: var(--muted); }

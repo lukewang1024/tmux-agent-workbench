@@ -5587,7 +5587,7 @@ fn confirm_agent_close(
     agent: &AgentSnapshot,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let client = current_client()?;
-    if !close_target::agent_closable(agent) {
+    if !close_target::agent_has_close_target(agent) {
         close_target::report(server, &client, close_target::UNVERIFIED);
         return Ok(false);
     }
@@ -5616,7 +5616,12 @@ fn close_menu_item(
     } else {
         tr("Close agent", "关闭智能体")
     };
-    if close_target::agent_closable(agent)
+    let available = if pane {
+        close_target::agent_closable(agent)
+    } else {
+        close_target::agent_has_close_target(agent)
+    };
+    if available
         && let Ok(args) = close_target::confirmation_args(
             &ServerIdentity::discover()?,
             &agent.target.pane_id,

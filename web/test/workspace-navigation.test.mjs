@@ -734,6 +734,59 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
+test('Agent close allows every state and confirms higher-risk stops twice', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
+  const agents = states.map((state, index) => ({ id: 'agent-' + String(index).padStart(24, '0'),
+    title: 'Agent ' + state, state, kind: state === 'unknown' ? 'antigravity' : 'codex', canClose: true,
+    pane: { key: '1.2.' + (3 + index) + '.4', pane: '%' + (3 + index), session: '$2', window: '@6' },
+  }));
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: agents.filter((agent) =>
+      !requests.some((request) => request.agent === agent.id)), sidebar: {} };
+    assert.equal(method, 'close-target');
+    requests.push(input);
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    serviceWorkers: 'block' });
+  try {
+    await page.goto(origin + '/agents');
+    const modal = page.locator('#overlay');
+    const close = modal.getByRole('button', { name: 'Close Agent', exact: true });
+    const closeAnyway = modal.getByRole('button', { name: 'Close anyway', exact: true });
+    for (const current of agents) {
+      const row = page.locator('#groups .record-row').filter({ hasText: current.title });
+      const open = async () => {
+        await row.locator('.item-menu').tap();
+        await close.tap();
+      };
+      const before = requests.length;
+      await open();
+      if (current.state !== 'idle') {
+        await close.tap();
+        await closeAnyway.waitFor();
+        assert.equal(requests.length, before);
+        if (current.state === 'unknown') {
+          assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
+          await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
+          assert.equal(requests.length, before);
+          await open();
+          await close.tap();
+        }
+      }
+      const confirm = current.state === 'idle' ? close : closeAnyway;
+      const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
+      assert.ok(response.ok());
+      assert.equal(requests.length, before + 1);
+      assert.equal(requests.at(-1).agent, current.id);
+      assert.equal(requests.at(-1).pane, current.pane.key);
+    }
+  } finally { await page.close(); }
+});
+
 test('Session, Window, and Pane close menus confirm and send the scoped target', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
@@ -2031,6 +2084,45 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
     await typed.promise;
     assert.deepEqual(input, ['x']);
   } finally { await page.close(); }
+});
+
+test('a short watched terminal fills the unused area with its theme background', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 40, rows: 8 };
+  const agent = { id: 'fixture', title: 'Short terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  for (const mobile of [false, true]) {
+    const theme = mobile ? 'dark' : 'light';
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      hasTouch: mobile, isMobile: mobile, colorScheme: theme, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    await page.routeWebSocket('**/api/terminal?*', (socket) => socket.send(JSON.stringify({
+      initial: Buffer.from('Short shell').toString('base64'), cols: pane.cols, rows: pane.rows, writable: false,
+    })));
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [], agents: [agent],
+    }] } }));
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await page.locator('#chat-provider-terminal').click();
+      await page.locator('#term-screen').getByText('Short shell', { exact: true }).waitFor();
+      const surface = await page.locator('#term-screen').evaluate((panel) => {
+        const viewport = panel.querySelector('.xterm-viewport');
+        const grid = panel.querySelector('.xterm-screen');
+        return {
+          spareHeight: viewport.getBoundingClientRect().bottom - grid.getBoundingClientRect().bottom,
+          background: getComputedStyle(viewport).backgroundColor,
+          themedBackground: getComputedStyle(panel.closest('.terminal')).backgroundColor,
+        };
+      });
+      assert.ok(surface.spareHeight > 30, 'the watched grid must be shorter than the viewport');
+      assert.equal(surface.background, surface.themedBackground);
+    } finally { await page.close(); }
+  }
 });
 
 test('the Codex composer waits for native input and the detail header opens Terminal', {

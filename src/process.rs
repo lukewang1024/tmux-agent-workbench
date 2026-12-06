@@ -44,6 +44,32 @@ fn android_start_ticks(stat: &str) -> Option<u64> {
 
 /// Noninteractive jobs may still contribute status, but cannot accept TUI commands.
 pub(crate) fn accepts_terminal_input(agent: &AgentProcess) -> bool {
+    matches_live_process(agent, |process| {
+        interactive_command(agent.kind, process.cmd())
+    })
+}
+
+pub(crate) fn is_live_agent(agent: &AgentProcess) -> bool {
+    matches_live_process(agent, |_| true)
+}
+
+/// Whole-pane closes also support foreground CLIs whose state is verified from the pane.
+pub(crate) fn can_close_foreground(agent: &AgentProcess) -> bool {
+    foreground_ids_for_pids(&[agent.fingerprint.pid]).contains(&agent.fingerprint.pid)
+        && matches_live_process(agent, |process| match agent.kind {
+            AgentKind::Dsh => crate::dsh::is_workbench_process(process.cmd()),
+            AgentKind::Pi | AgentKind::Antigravity => !process.cmd().iter().skip(1).any(|arg| {
+                let arg = arg.to_string_lossy();
+                matches!(arg.as_ref(), "-p" | "--print" | "--prompt" | "--mode")
+                    || arg.starts_with("--print=")
+                    || arg.starts_with("--prompt=")
+                    || arg.starts_with("--mode=")
+            }),
+            _ => interactive_command(agent.kind, process.cmd()),
+        })
+}
+
+fn matches_live_process(agent: &AgentProcess, matches: impl FnOnce(&Process) -> bool) -> bool {
     let pid = Pid::from_u32(agent.fingerprint.pid);
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -59,7 +85,7 @@ pub(crate) fn accepts_terminal_input(agent: &AgentProcess) -> bool {
             && process_started_at(process) == agent.fingerprint.started_at_ticks
             && process.exe().unwrap_or_else(|| Path::new(process.name()))
                 == Path::new(&agent.fingerprint.executable)
-            && interactive_command(agent.kind, process.cmd())
+            && matches(process)
     })
 }
 
@@ -97,11 +123,10 @@ fn foreground_ids(rows: &str) -> HashSet<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn foreground_ids_for_agents(agents: &HashMap<u32, AgentProcess>) -> HashSet<u32> {
+fn foreground_ids_for_pids(pids: &[u32]) -> HashSet<u32> {
     let mut foreground = HashSet::new();
     let mut retry = Vec::new();
-    for agent in agents.values() {
-        let pid = agent.fingerprint.pid;
+    for &pid in pids {
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
             continue;
         };
@@ -136,6 +161,11 @@ fn foreground_ids_for_agents(agents: &HashMap<u32, AgentProcess>) -> HashSet<u32
     foreground
 }
 
+#[cfg(not(target_os = "macos"))]
+fn foreground_ids_for_pids(pids: &[u32]) -> HashSet<u32> {
+    foreground_ids_via_ps(pids)
+}
+
 fn foreground_ids_via_ps(pids: &[u32]) -> HashSet<u32> {
     let pids = pids
         .iter()
@@ -160,10 +190,7 @@ impl ProcessTree {
         if agents.is_empty() {
             return HashSet::new();
         }
-        #[cfg(target_os = "macos")]
-        let foreground = foreground_ids_for_agents(agents);
-        #[cfg(not(target_os = "macos"))]
-        let foreground = foreground_ids_via_ps(
+        let foreground = foreground_ids_for_pids(
             &agents
                 .values()
                 .map(|agent| agent.fingerprint.pid)
@@ -521,6 +548,19 @@ fn identify(process: &Process, aliases: &HashMap<String, AgentKind>) -> Option<A
     let exe_name = executable.and_then(Path::file_name).unwrap_or(name);
     let args = process.cmd();
     identify_token(exe_name, aliases).or_else(|| {
+        // The installer preserves the inode of a running AGY when replacing the launcher.
+        if name == "agy"
+            && args.first().and_then(|arg| Path::new(arg).file_name()) == Some(OsStr::new("agy"))
+            && exe_name.to_str().is_some_and(|file| {
+                file.strip_prefix("agy.")
+                    .and_then(|file| file.strip_suffix(".old"))
+                    .is_some_and(|stamp| {
+                        !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+        {
+            return aliases.get("agy").copied();
+        }
         // The native Claude installer points the launcher at a versioned binary.
         if args.first().and_then(|arg| Path::new(arg).file_name()) == Some(OsStr::new("claude"))
             && executable.is_some_and(is_versioned_claude)
