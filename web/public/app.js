@@ -1044,7 +1044,7 @@ function itemMenu(container, open, actions = container) {
   container.classList.add('has-item-menu');
   onHold(container, show, (event) => {
     event.preventDefault();
-    show(event);
+    openContextMenu(event, trigger, (anchor) => open(anchor, trigger));
   }, (pressed) => container.classList.toggle('is-pressed', pressed));
   const trigger = button('', 'row-action item-menu', show);
   trigger.dataset.tooltip = t('itemActions');
@@ -1227,6 +1227,22 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
+  if (item.terminatedAt) {
+    if (!canWrite()) return;
+    const dismiss = choice(t('dismissTerminatedAgent'), '', async () => {
+      closeSheet();
+      try {
+        await api('/api/direction-roster/dismiss', 'POST', {
+          node: machine.id, agent: item.thread || item.id, terminatedAt: item.terminatedAt,
+        });
+        await refresh(true);
+      } catch (error) {
+        toast(error.message);
+      }
+    });
+    actionSheet(title, [dismiss], anchor, trigger);
+    return;
+  }
   if (canWrite() && session && item.pane && machine.state === 'online') {
     const create = choice(t('newTerminal'), '', () => shellSheet(item, trigger));
     create.prepend(glyph('plus'));
@@ -1385,24 +1401,28 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     paintCollection();
     rememberWorkspaceView();
   };
+  function toggleTeam() {
+    if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
+    else expandedTeams.add(teamKey);
+    paintWorkspace();
+  }
   const row = agentListItem(item, {
     t, key, pinnedSection, pinnedMember, reorderable, showHost,
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
     kindName: agentKindName(item.kind),
-    state: item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
+    dismissable: canWrite() && Boolean(item.terminatedAt),
+    state: item.terminatedAt ? t('agentTerminated') : item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
       ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason),
-    color: stateToken(item.state, machine),
+    color: item.terminatedAt ? 'var(--muted)' : stateToken(item.state, machine),
     sessionExpanded: sessions.has(key),
     teamExpanded: expandedTeams.has(teamKey),
-    open: item.sessionRecord ? toggleSession : () => openRecord(item),
+    open: item.terminatedAt ? () => {
+      if (item.team?.workers) toggleTeam();
+    } : item.sessionRecord ? toggleSession : () => openRecord(item),
     toggleSession,
-    toggleTeam() {
-      if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
-      else expandedTeams.add(teamKey);
-      paintWorkspace();
-    },
+    toggleTeam,
     mountMenu: (container, actions) =>
       itemMenu(container, (anchor, trigger) => showRecordMenu(item, machine, pinned, anchor, trigger), actions),
   });
@@ -1410,7 +1430,7 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     row.dataset.pinKey = item.pinOrderKey;
     row.dataset.pinNode = machine.id;
   }
-  if (!item.sessionRecord) {
+  if (!item.sessionRecord && !item.terminatedAt) {
     markMoveDestination(row, machine, machine.sessions?.find((session) => session.id === item.pane?.session));
     if (moveDestinations(item, machine).length) {
       const source = row.querySelector('.agent-row');
@@ -1442,12 +1462,7 @@ function paintDirectionForest(groups, pinnedScroll) {
   function append(container, entry, depth, pinnedSection = false) {
     const { machine, agent, pin, children } = entry;
     const key = machine.id + '/' + agent.id;
-    if (agent.terminatedAt) {
-      const row = make('div', 'record-row terminated-agent');
-      row.append(make('span', 'terminated-agent-title', agent.title),
-        make('span', 'agent-meta', machine.name), make('span', 'terminated-agent-state', t('agentTerminated')));
-      container.append(row);
-    } else {
+    if (!entry.dismissed) {
       const item = withMachine({
         ...agent,
         ...(depth > 0 && !agent.expert && { worker: { direction: true, title: agent.title } }),
@@ -1457,11 +1472,11 @@ function paintDirectionForest(groups, pinnedScroll) {
           done: children.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
         } : undefined,
       }, machine);
-      const reorderable = pinnedSection && canWrite() && machine.state === 'online'
+      const reorderable = !agent.terminatedAt && pinnedSection && canWrite() && machine.state === 'online'
         && Boolean(item.pinOrderKey) && pinCounts.get(machine.id) > 1;
       container.append(recordRow(item, machine, pin !== undefined, { showHost: true, pinnedSection, reorderable }));
     }
-    if (children.length && (agent.terminatedAt || expandedTeams.has(key))) {
+    if (children.length && (entry.dismissed || expandedTeams.has(key))) {
       const branch = make('div', 'direction-branch');
       for (const child of children) append(branch, child, depth + 1);
       container.append(branch);

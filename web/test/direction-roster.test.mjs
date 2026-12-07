@@ -22,7 +22,7 @@ test('a terminated remote Executor survives restart under the task Owner', async
   let roster = new DirectionRoster(path);
   const snapshots = (agents, at, extra) => [node('local', [owner], at), node('remote', agents, at, extra)];
   roster.apply(snapshots([{ ...executor, thread: undefined }], 1_000));
-  const live = roster.apply(snapshots([executor], 2_000));
+  const live = roster.apply(snapshots([executor], 2_000), [assignment]);
   const tree = directionForest(live, [assignment], () => false);
   assert.equal(tree.length, 1);
   assert.equal(tree[0].children[0].agent.thread, executor.thread);
@@ -39,8 +39,13 @@ test('a terminated remote Executor survives restart under the task Owner', async
 
   roster = new DirectionRoster(path);
   const restarted = roster.apply(snapshots([], 11_000, { state: 'offline' }));
-  const archivedTree = directionForest(restarted, [{ ...assignment, active: false }], () => false);
+  const archivedTree = directionForest(restarted, [], () => false);
   assert.equal(archivedTree[0].children[0].agent.terminatedAt, 10_000);
+  assert.equal(roster.dismiss('remote', executor.thread, 9_000, []), false);
+  assert.equal(roster.dismiss('remote', executor.thread, 10_000, []), true);
+  roster = new DirectionRoster(path);
+  const afterDismissal = roster.apply(snapshots([], 11_000, { state: 'offline' }));
+  assert.equal(directionForest(afterDismissal, [assignment], () => false)[0].children.length, 0);
 
   const resumed = roster.apply(snapshots([{ ...executor, id: 'replacement-id' }], 12_000));
   assert.deepEqual(resumed[1].terminatedAgents, []);

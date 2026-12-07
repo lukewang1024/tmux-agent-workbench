@@ -126,11 +126,8 @@ button:disabled { opacity: .51; cursor: default; }
 .record-title-group { display: flex; align-items: center; flex: 1; min-inline-size: 0; }
 .record-title-group:has(> :is(.direction-toggle, .session-toggle)) { flex: 0 1 auto; }
 .record-open { display: flex; align-items: center; gap: 8px; flex: 1; min-inline-size: 0; min-height: 45px; border: 0; background: transparent; text-align: start; padding: 4px 7px; padding-inline-start: calc(7px + var(--record-indent, 0px)); text-decoration: none; color: var(--ink); }
-.direction-branch { padding-inline-start: var(--record-indent-step); }
+.direction-branch { padding-inline-start: 16px; }
 .direction-forest .direction-member-row { --record-indent: 0px; }
-.terminated-agent { gap: .5rem; align-items: center; padding: .6rem .75rem; }
-.terminated-agent-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminated-agent-state { margin-inline-start: auto; color: var(--muted); white-space: nowrap; }
 .direction-member-row { --record-indent: var(--record-indent-step); }
 .record-open > .agent-tag { flex: none; }
 .record-title-group:has(> :is(.direction-toggle, .session-toggle)) .record-open { padding-inline-end: 3px; }

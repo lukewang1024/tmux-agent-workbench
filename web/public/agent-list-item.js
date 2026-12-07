@@ -36,7 +36,7 @@ function disclosure(item, { t, sessionExpanded, teamExpanded, toggleSession, tog
 }
 
 export function agentListItem(item, options) {
-  const { t, key, current, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu } = options;
+  const { t, key, current, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu, dismissable } = options;
   const role = agentRole(item);
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
@@ -70,7 +70,8 @@ export function agentListItem(item, options) {
       label: item.sessionRecord ? t('reorderPinnedSession', { session: title }) : t('reorderPinnedAgent', { agent: title }),
       description: t(item.sessionRecord ? 'reorderPinnedSessionKeys' : 'reorderPinnedAgentKeys'),
     },
-    menu: canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean') ? mountMenu : null,
+    menu: (item.terminatedAt ? dismissable : canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean'))
+      ? mountMenu : null,
   });
   row.querySelector('.record-open').dataset.record = key;
   return row;

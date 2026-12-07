@@ -10,6 +10,7 @@ export function directionForest(machines, assignments, isHidden) {
       .map((agent) => [agent.id, agent]));
     const pinned = new Map((machine.pinnedAgents || []).map((agent, index) => [agent.id, { agent, index }]));
     const order = new Map((machine.sidebar?.agentRows || []).map((agent, index) => [agent.id, index]));
+    const dismissals = new Set((machine.dismissedTerminations || []).map(({ id, at }) => id + '/' + at));
     const active = [...live.values()];
     const threads = new Set(active.map((agent) => agent.thread || agent.id));
     const ended = (machine.terminatedAgents || []).filter((agent) => !threads.has(agent.thread || agent.id));
@@ -24,7 +25,10 @@ export function directionForest(machines, assignments, isHidden) {
     for (const agent of [...active, ...ended]) {
       const pin = pinned.get(agent.id);
       const item = pin ? { ...pin.agent, ...agent, pinOrderKey: pin.agent.pinOrderKey } : agent;
-      const entry = { machine, agent: item, children: [], pin: pin?.index, order: order.get(agent.id) };
+      const entry = {
+        machine, agent: item, children: [], pin: pin?.index ?? agent.rosterPin, order: order.get(agent.id) ?? agent.rosterOrder,
+        dismissed: Boolean(agent.terminatedAt && dismissals.has((agent.thread || agent.id) + '/' + agent.terminatedAt)),
+      };
       entries.push(entry);
       if (agent.direction && agent.expert) {
         const key = machine.id + '/' + agent.direction;
@@ -40,8 +44,9 @@ export function directionForest(machines, assignments, isHidden) {
     const { agent, machine } = entry;
     if (agent.expert) continue;
     const assignment = executorAssignments.get(machine.id + '/' + agent.thread);
-    const assignedOwner = assignment
-      ? owners.get(assignment.ownerNode + '/' + assignment.ownerDirection) : undefined;
+    const assignedOwner = agent.terminatedAt && agent.rosterOwner
+      ? owners.get(agent.rosterOwner.node + '/' + agent.rosterOwner.direction)
+      : assignment ? owners.get(assignment.ownerNode + '/' + assignment.ownerDirection) : undefined;
     const nativeParent = agent.pane?.directionParent || agent.parentPane;
     const parent = assignedOwner || panes.get(machine.id + '/' + nativeParent)
       || owners.get(machine.id + '/' + agent.direction);
@@ -66,11 +71,13 @@ export function directionForest(machines, assignments, isHidden) {
   const sort = (a, b) => priority(a) - priority(b)
     || (a.pin ?? Infinity) - (b.pin ?? Infinity)
     || (a.order ?? Infinity) - (b.order ?? Infinity)
+    || Number(Boolean(b.agent.terminatedAt)) - Number(Boolean(a.agent.terminatedAt))
     || a.agent.title.localeCompare(b.agent.title);
 
   function visible(entry) {
     entry.children = entry.children.sort(sort).filter(visible);
-    return entry.children.length || entry.pin !== undefined || entry.agent.terminatedAt || !isHidden(entry.agent.state);
+    return entry.children.length || (!entry.dismissed
+      && (entry.pin !== undefined || entry.agent.terminatedAt || !isHidden(entry.agent.state)));
   }
   return roots.sort(sort).filter(visible);
 }

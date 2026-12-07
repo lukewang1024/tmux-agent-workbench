@@ -3100,15 +3100,22 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
   t.after(() => page.close());
   const owner = { id: 'owner', title: 'Release direction', direction: 'release', expert: true, kind: 'codex',
     state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
   const executor = { id: 'executor', thread: 'executor-thread', title: 'Remote verification', kind: 'codex', direction: 'peer',
     state: 'done', pane: { key: '1.2.3.4', pane: '%4' } };
   let terminated = false;
+  let dismissed = false;
   await page.route('**/api/**', (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/direction-roster/dismiss') {
+      assert.deepEqual(route.request().postDataJSON(), { node: 'peer', agent: executor.thread, terminatedAt: 5_000 });
+      dismissed = true;
+      return route.fulfill({ json: {} });
+    }
     if (pathname === '/api/workspace') return route.fulfill({ json: {
       sharedTasks: true,
       directionAssignments: [{ ownerNode: 'local', ownerDirection: 'release', executorNode: 'peer',
@@ -3117,6 +3124,7 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
         { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner] },
         { id: 'peer', name: 'Executor machine', state: 'online', snapshotAvailable: true,
           agents: terminated ? [] : [executor],
+          dismissedTerminations: dismissed ? [{ id: executor.thread, at: 5_000 }] : [],
           terminatedAgents: terminated ? [{ ...executor, pane: undefined, terminatedAt: 5_000 }] : [] },
       ],
     } });
@@ -3127,11 +3135,19 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   await tree.getByText(owner.title, { exact: true }).waitFor();
   assert.equal(await page.locator('#groups .group-name').count(), 0);
   await tree.locator('.direction-toggle').click();
+  await page.mouse.move(1, 1);
   const branch = tree.locator('.direction-branch');
   await branch.getByText(executor.title, { exact: true }).waitFor();
   assert.match(await branch.innerText(), /Executor machine/);
+  const originalLeft = (await branch.locator('.agent-row').boundingBox()).x;
+  assert.ok(originalLeft > (await tree.locator('.agent-row').first().boundingBox()).x);
   terminated = true;
-  await branch.getByText('Terminated', { exact: true }).waitFor();
-  assert.equal(await branch.getByText(executor.title, { exact: true }).count(), 1);
-  assert.equal(await branch.getByRole('button').count(), 0);
+  const ended = branch.locator('.record-row').filter({ hasText: executor.title });
+  await ended.locator('[data-tooltip="Terminated"]').waitFor();
+  assert.equal((await ended.locator('.agent-row').boundingBox()).x, originalLeft);
+  assert.match(await ended.innerText(), /Executor machine/);
+  await ended.getByText(executor.title, { exact: true }).click({ button: 'right' });
+  await page.getByText('Dismiss record', { exact: true }).click();
+  await ended.waitFor({ state: 'hidden' });
+  assert.equal(dismissed, true);
 });
