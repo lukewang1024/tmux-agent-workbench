@@ -778,6 +778,9 @@ def main():
                 saved = json.loads(board_path.read_text())['tasks'][task_id]
                 previous_revision = task['revision']
                 task = success(actor(inbox, 'kanban', 'show', task_id))
+                # Delivery payloads are durable internal data. The CLI reports only their status.
+                assert 'Deploy after review' in saved['delivery'].pop('body')
+                saved['delivery'].pop('senderThread', None)
                 assert task == {**saved, 'retrospective': None}
                 assert task['revision'] == previous_revision + 1 and task['history'][-1]['kind'] == 'assigned'
                 assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
@@ -860,6 +863,7 @@ def main():
                 task = success(change(expert, 'update', task, '--note', 'Check the staging configuration'))
                 assert task['state'] == 'blocked'
                 assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
+                assert success(change(owner, 'update', task, '--note', 'Check the staging configuration')) == task
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
                 failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
@@ -885,7 +889,14 @@ def main():
                 assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
                 failure(actor(retrospective, *batch), 'unreviewed card')
                 task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
-                assert [row[2] for row in task_notices] == [root_thread, child_thread] * 4, task_notices
+                assert [row[2] for row in task_notices] == [
+                    root_thread, child_thread, root_thread, root_thread, child_thread,
+                    root_thread, child_thread, root_thread, root_thread, child_thread,
+                ], task_notices
+                assert all('Deploy after review' not in row[4] and
+                           'Do not reply or update the card just to acknowledge this notice.' in row[4]
+                           for row in task_notices[2:-1])
+                assert [row[2] for row in task_notices if 'Check the staging configuration' in row[4]] == [child_thread]
                 assert 'kanban retire' in task_notices[-1][4]
                 own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
                 own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
