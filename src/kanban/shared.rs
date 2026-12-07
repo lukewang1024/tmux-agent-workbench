@@ -203,13 +203,11 @@ pub(super) struct Notice {
     direction: Uuid,
     thread: Option<Uuid>,
     body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_thread: Option<Uuid>,
 }
 
-pub(super) fn remote_notice(task: &Task) -> Option<Notice> {
-    let delivery = task
-        .delivery
-        .as_ref()
-        .filter(|delivery| delivery.queued_at.is_none())?;
+pub(super) fn remote_notice(task: &Task, delivery: &Delivery) -> Option<Notice> {
     let owner = task.owner.as_ref()?;
     let (node, direction, thread) = match delivery.to {
         Destination::DirectionOwner => (owner.node.as_ref()?, owner.direction, None),
@@ -228,7 +226,8 @@ pub(super) fn remote_notice(task: &Task) -> Option<Notice> {
         node: node.clone(),
         direction,
         thread,
-        body: notice_body(task),
+        body: notice_body(task, delivery),
+        sender_thread: delivery.sender_thread,
     })
 }
 
@@ -237,14 +236,10 @@ fn ack(paths: &Paths, id: u64, key: Uuid) -> Result<Value, String> {
         let Some(task) = board.tasks.get_mut(&id) else {
             return Ok(json!({ "recorded": false }));
         };
-        if remote_notice(task).is_some_and(|notice| notice.key == key) {
-            task.delivery
-                .as_mut()
-                .expect("a pending notice has a delivery")
-                .queued_at = Some(now());
-            return Ok(json!({ "recorded": true }));
-        }
-        Ok(json!({ "recorded": false }))
+        let remote = task
+            .pending_notices()
+            .any(|delivery| delivery.key == Some(key) && remote_notice(task, delivery).is_some());
+        Ok(json!({ "recorded": remote && task.mark_queued(Some(key)) }))
     })
 }
 
@@ -276,7 +271,9 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                 Some(_) => return Err("the assigned Executor is unavailable".into()),
                 None => direction::kanban_owner_thread(paths, server, notice.direction)?,
             };
-            direction::queue(&thread.to_string(), &notice.body)?;
+            if notice.sender_thread != Some(thread) {
+                direction::queue(&thread.to_string(), &notice.body)?;
+            }
             seen.insert(notice.key);
         }
         Ok(json!({ "queued": true }))
@@ -369,15 +366,15 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             let deliveries: Vec<_> = board
                 .tasks
                 .values()
-                .filter_map(|task| {
-                    if let Some(notice) = remote_notice(task) {
-                        return Some(json!(notice));
-                    }
-                    let notice = task
-                        .delivery
-                        .as_ref()
-                        .filter(|notice| notice.queued_at.is_none())?;
-                    Some(json!({ "node": "local", "task": task.id, "key": notice.key? }))
+                .flat_map(|task| {
+                    task.pending_notices().filter_map(|delivery| {
+                        match remote_notice(task, delivery) {
+                            Some(notice) => Some(json!(notice)),
+                            None => Some(
+                                json!({ "node": "local", "task": task.id, "key": delivery.key? }),
+                            ),
+                        }
+                    })
                 })
                 .collect();
             Ok(json!({ "deliveries": deliveries }))
@@ -387,16 +384,14 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             let _lock = lock_task(paths, task)?;
             let board: State = state_file::read(&path)?;
             let Some(task) = board.tasks.get(&task).filter(|task| {
-                remote_notice(task).is_none()
-                    && task
-                        .delivery
-                        .as_ref()
-                        .is_some_and(|notice| notice.key == Some(key) && notice.queued_at.is_none())
+                task.pending_notices().any(|delivery| {
+                    delivery.key == Some(key) && remote_notice(task, delivery).is_none()
+                })
             }) else {
                 return Ok(json!({ "queued": false }));
             };
-            let task = dispatch(&path, paths, Some(tmux()?), task.clone())?;
-            Ok(json!({ "queued": task.delivery.is_some_and(|notice| notice.queued_at.is_some()) }))
+            let task = dispatch_notice(&path, paths, Some(tmux()?), task.clone(), Some(key))?;
+            Ok(json!({ "queued": !task.pending_notices().any(|notice| notice.key == Some(key)) }))
         }
         Request::Queue { notice } => receive(paths, tmux()?, notice),
         Request::Ack { task, key } => ack(paths, task, key),
@@ -502,19 +497,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(review["state"], "review");
-        assert_eq!(pending()[0]["node"], "owner-host");
+        let worker_notices = pending();
+        assert_eq!(worker_notices.as_array().unwrap().len(), 2);
+        for (index, item) in worker_notices.as_array().unwrap().iter().enumerate() {
+            assert_eq!(item["node"], "owner-host");
+            assert_eq!(item["sender_thread"], thread.to_string());
+            let body = item["body"].as_str().unwrap();
+            assert!(body.starts_with(&format!("[Workbench Task · {id} · revision {}]", index + 4)));
+            assert!(!body.contains("Verify on another machine"));
+            assert!(!body.contains("Update it with your current revision"));
+            assert!(
+                body.contains("Do not reply or update the card just to acknowledge this notice.")
+            );
+        }
+        assert!(
+            worker_notices[1]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Verified")
+        );
+        let feedback = json!({"command":"update","id":id,"revision":5,"note":"Review follow-up"});
+        assert_eq!(run(&owner, feedback).unwrap()["revision"], 6);
+        let cross_updates = pending();
+        assert_eq!(cross_updates.as_array().unwrap().len(), 3);
+        assert_eq!(cross_updates[0], worker_notices[0]);
+        assert_eq!(cross_updates[1], worker_notices[1]);
+        assert_eq!(cross_updates[2]["node"], "executor-host");
+        assert_eq!(cross_updates[2]["thread"], thread.to_string());
+        assert_eq!(cross_updates[2]["sender_thread"], owner["thread"]);
+        assert!(
+            cross_updates[2]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Review follow-up")
+        );
+        assert_eq!(
+            run(
+                &worker,
+                json!({"command":"update","id":id,"revision":6,"note":"Review follow-up"})
+            )
+            .unwrap()["revision"],
+            6
+        );
+        assert_eq!(
+            run(
+                &worker,
+                json!({"command":"update","id":id,"revision":6,"state":"review"})
+            )
+            .unwrap()["revision"],
+            6
+        );
+        assert_eq!(pending(), cross_updates);
+        assert_eq!(run(&worker, show.clone()).unwrap()["revision"], 6);
+        assert_eq!(pending(), cross_updates);
+        assert_eq!(
+            run(
+                &worker,
+                json!({"command":"update","id":id,"revision":6,"note":"Added independent evidence"})
+            )
+            .unwrap()["revision"],
+            7
+        );
+        let follow_up = pending();
+        assert_eq!(follow_up[3]["node"], "owner-host");
+        assert!(
+            follow_up[3]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Added independent evidence")
+        );
         assert_eq!(
             run(
                 &owner,
-                json!({"command":"update","id":id,"revision":5,"state":"done","note":"Accepted"})
+                json!({"command":"update","id":id,"revision":7,"state":"done","note":"Accepted"})
             )
             .unwrap()["state"],
             "done"
         );
+        let notices = pending();
+        assert_eq!(notices.as_array().unwrap().len(), 5);
+        assert_eq!(notices[4]["node"], "executor-host");
+        assert!(notices[4]["body"].as_str().unwrap().contains("Accepted"));
+        for notice in notices.as_array().unwrap().iter().rev() {
+            let receipt = json!({"mode":"ack","task":id,"key":notice["key"]});
+            assert_eq!(command(receipt.clone()).unwrap()["recorded"], true);
+            assert_eq!(command(receipt).unwrap()["recorded"], false);
+        }
         assert_eq!(pending(), json!([]));
         assert_eq!(
             read_operator(&paths, Some(id), None, None, None).unwrap()["revision"],
-            6
+            8
         );
         assert_eq!(
             read_operator(&paths, None, None, None, Some("executor-host".into())).unwrap()["tasks"]

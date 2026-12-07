@@ -244,7 +244,8 @@ const workspaceNoticeHeader = /^\[Workbench (跨方向依赖 · [^\]\r\n]+|#[1-9
 const confirmationNotice = /^\[Workbench confirmation · Resolved · ([0-9a-f-]+)\]\r?\n([^\r\n]+)\r?\n\r?\nQuestion: ([\s\S]+?)\r?\n\r?\nAnswer: ([\s\S]+?)\r?\n\r?\nApply this answer to the existing work\. If this confirmation ID was already handled, do not repeat the action\.[ \t\r\n]*$/;
 const handoffHeader = /^You are taking over an in-progress coding task from another coding agent\.\r?\n(?:[^\r\n]+\r?\n){5}\r?\n\[workbench context\]\r?\nsource_session: ([^\r\n]*)\r?\nsource_window: ([^\r\n]*)\r?\nsource_pane: %\d+\r?\n(?:[^\r\n]+\r?\n){8}\r?\n\[agent handoff\]\r?\n/;
 const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
-const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
+const kanbanAssignmentFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
+const kanbanUpdateFooter = /\r?\n\r?\nView this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Do not reply or update the card just to acknowledge this notice\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 // Compatibility with earlier plain-text watcher messages.
@@ -286,7 +287,7 @@ export function workbenchHistoryMessages(messages) {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
     const task = kanbanNoticeHeader.exec(message.text);
     if (task) {
-      const footer = kanbanNoticeFooter.exec(message.text);
+      const footer = kanbanUpdateFooter.exec(message.text) || kanbanAssignmentFooter.exec(message.text);
       const id = Number(task[1]);
       const revision = Number(task[2]);
       const title = task[3].trim();

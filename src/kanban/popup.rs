@@ -52,7 +52,7 @@ const STATUSES: [Status; 6] = [
     Status::Done,
 ];
 
-fn label(status: Status) -> &'static str {
+pub(super) fn label(status: Status) -> &'static str {
     match status {
         Status::Backlog => tr("Backlog", "待分派"),
         Status::Todo => tr("To do", "待处理"),

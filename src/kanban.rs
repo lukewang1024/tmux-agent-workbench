@@ -103,7 +103,7 @@ pub enum Command {
         #[arg(long)]
         note: String,
     },
-    /// Retry the latest outstanding assignment or review notification.
+    /// Retry outstanding task notifications.
     Dispatch { id: u64 },
     /// Record a batch retrospective on completed tasks.
     Retrospective {
@@ -178,7 +178,7 @@ pub(crate) struct Executor {
     pub direction: Option<Uuid>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Destination {
     DirectionOwner,
@@ -192,6 +192,10 @@ struct Delivery {
     queued_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_thread: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,6 +219,8 @@ struct Task {
     owner: Option<Owner>,
     executor: Option<Executor>,
     delivery: Option<Delivery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_deliveries: Vec<Delivery>,
     history: Vec<Event>,
 }
 
@@ -346,12 +352,75 @@ impl Task {
         })
     }
 
-    fn notify(&mut self, to: Destination) {
+    fn notify(&mut self, to: Destination, actor: &Actor, body: String) {
+        if let Some(previous) = self
+            .delivery
+            .take()
+            .filter(|notice| notice.queued_at.is_none())
+        {
+            self.pending_deliveries.push(previous);
+        }
         self.delivery = Some(Delivery {
             to,
             queued_at: None,
             key: Some(Uuid::new_v4()),
+            body: Some(body),
+            sender_thread: actor.thread,
         });
+    }
+
+    fn pending_notices(&self) -> impl Iterator<Item = &Delivery> {
+        self.pending_deliveries
+            .iter()
+            .chain(self.delivery.iter())
+            .filter(|notice| notice.queued_at.is_none())
+    }
+
+    fn delivery_status(&self) -> Option<Value> {
+        let notice = self
+            .delivery
+            .as_ref()
+            .filter(|notice| notice.queued_at.is_none())
+            .or_else(|| self.pending_deliveries.last())
+            .or(self.delivery.as_ref())?;
+        let mut value = json!({ "to": notice.to, "queuedAt": notice.queued_at });
+        if let Some(key) = notice.key {
+            value["key"] = json!(key);
+        }
+        Some(value)
+    }
+
+    fn mark_queued(&mut self, key: Option<Uuid>) -> bool {
+        if let Some(notice) = self
+            .delivery
+            .as_mut()
+            .filter(|notice| notice.key == key && notice.queued_at.is_none())
+        {
+            notice.queued_at = Some(now());
+            notice.body = None;
+            return true;
+        }
+        if let Some(index) = self
+            .pending_deliveries
+            .iter()
+            .position(|notice| notice.key == key)
+        {
+            self.pending_deliveries.remove(index);
+            return true;
+        }
+        false
+    }
+
+    fn clear_executor_notices(&mut self) {
+        self.pending_deliveries
+            .retain(|notice| notice.to != Destination::WindowSubagent);
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|notice| notice.to == Destination::WindowSubagent)
+        {
+            self.delivery = None;
+        }
     }
 
     fn retirement_pending(&self) -> bool {
@@ -369,7 +438,8 @@ impl Task {
             );
         }
         self.record(actor, "retirement-requested", None);
-        self.notify(Destination::WindowSubagent);
+        self.clear_executor_notices();
+        self.notify(Destination::WindowSubagent, actor, retirement_notice(self));
         Ok(())
     }
 
@@ -378,7 +448,7 @@ impl Task {
             return Err("only the requested Executor can record this reflection".into());
         }
         self.record(actor, "retired", Some(note));
-        self.delivery = None;
+        self.clear_executor_notices();
         Ok(())
     }
 
@@ -387,7 +457,8 @@ impl Task {
         actor: &Actor,
         state: Option<Status>,
         note: Option<String>,
-    ) -> Result<(), String> {
+        reflect: bool,
+    ) -> Result<bool, String> {
         let primary = self.primary(actor);
         if !primary && !self.secondary(actor) {
             return Err("only this task's current owners may update it".into());
@@ -395,7 +466,8 @@ impl Task {
         if self.state == Status::Done || (state.is_none() && note.is_none()) {
             return Err("choose an update for an open task".into());
         }
-        if let Some(next) = state.filter(|next| *next != self.state) {
+        let previous = self.state;
+        if let Some(next) = state.filter(|next| *next != previous) {
             let execution = !primary;
             let allowed = match (self.state, next) {
                 (
@@ -416,19 +488,30 @@ impl Task {
             }
             let send_back = next == Status::InProgress && !execution;
             self.state = if send_back { Status::Todo } else { next };
-            if matches!(next, Status::Blocked | Status::Review) && !primary {
-                self.notify(Destination::DirectionOwner);
-            } else if send_back {
-                self.notify(Destination::WindowSubagent);
-            } else if next == Status::Done {
-                self.delivery = None;
-            }
-        }
-        if state.is_none() && primary && self.executor.is_some() {
-            self.notify(Destination::WindowSubagent);
+        } else if note.is_none()
+            || self.history.last().is_some_and(|event| {
+                event.kind == "updated" && event.state == previous && event.note == note
+            })
+        {
+            return Ok(false);
         }
         self.record(actor, "updated", note);
-        Ok(())
+        if reflect {
+            self.request_retirement(actor)?;
+        } else if !primary {
+            self.notify(
+                Destination::DirectionOwner,
+                actor,
+                update_notice(self, previous),
+            );
+        } else if self.executor.is_some() {
+            self.notify(
+                Destination::WindowSubagent,
+                actor,
+                update_notice(self, previous),
+            );
+        }
+        Ok(true)
     }
 }
 
@@ -437,7 +520,7 @@ fn edit(
     id: u64,
     expected: u64,
     executor: Option<&Executor>,
-    change: impl FnOnce(&mut Task) -> Result<(), String>,
+    change: impl FnOnce(&mut Task) -> Result<bool, String>,
 ) -> Result<Task, String> {
     state_file::update(path, |board: &mut State| {
         if let Some(executor) = executor {
@@ -447,11 +530,25 @@ fn edit(
         if task.revision != expected {
             return Err("task changed; run kanban show and retry with the current revision".into());
         }
-        change(task)?;
+        // An older installation may have left a pending notice without its own body.
+        // Freeze it before another edit can replace the revision or note it refers to.
+        if task
+            .delivery
+            .as_ref()
+            .is_some_and(|notice| notice.queued_at.is_none() && notice.body.is_none())
+        {
+            let body = legacy_notice(task);
+            let notice = task.delivery.as_mut().expect("checked pending delivery");
+            notice.body = Some(body);
+            notice.key.get_or_insert_with(Uuid::new_v4);
+        }
         task.revision = task
             .revision
             .checked_add(1)
             .ok_or("task revision exhausted")?;
+        if !change(task)? {
+            task.revision = expected;
+        }
         Ok(task.clone())
     })
 }
@@ -471,14 +568,46 @@ fn dispatch(
     server: Option<&ServerIdentity>,
     mut task: Task,
 ) -> Result<Task, String> {
-    let Some(notice) = task
+    let Some(to) = task
         .delivery
         .as_ref()
         .filter(|notice| notice.queued_at.is_none())
+        .map(|notice| notice.to)
     else {
         return Ok(task);
     };
-    if shared::remote_notice(&task).is_some() {
+    let keys: Vec<_> = task
+        .pending_notices()
+        .filter(|notice| notice.to == to)
+        .map(|notice| notice.key)
+        .collect();
+    for key in keys {
+        task = dispatch_notice(path, paths, server, task, key)?;
+        if task.pending_notices().any(|notice| notice.key == key) {
+            break;
+        }
+    }
+    Ok(task)
+}
+
+fn dispatch_notice(
+    path: &Path,
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    task: Task,
+    key: Option<Uuid>,
+) -> Result<Task, String> {
+    let Some(notice) = task.pending_notices().find(|notice| notice.key == key) else {
+        return Ok(task);
+    };
+    if task
+        .pending_notices()
+        .take_while(|older| older.key != key)
+        .any(|older| older.to == notice.to)
+    {
+        return Ok(task);
+    }
+    if shared::remote_notice(&task, notice).is_some() {
         return Ok(task);
     }
     let Some(server) = server else {
@@ -503,29 +632,45 @@ fn dispatch(
     let Some(thread) = thread else {
         return Ok(task);
     };
-    if direction::queue(&thread.to_string(), &notice_body(&task)).is_err() {
+    if notice.sender_thread != Some(thread)
+        && direction::queue(&thread.to_string(), &notice_body(&task, notice)).is_err()
+    {
         return Ok(task);
     }
-    let at = now();
     state_file::update(path, |board: &mut State| {
         let current = board.tasks.get_mut(&task.id).ok_or("task not found")?;
-        current
-            .delivery
-            .as_mut()
-            .ok_or("task has no delivery")?
-            .queued_at = Some(at);
-        task = current.clone();
-        Ok(task)
+        current.mark_queued(key);
+        Ok(current.clone())
     })
 }
 
-fn notice_body(task: &Task) -> String {
+fn notice_body(task: &Task, notice: &Delivery) -> String {
+    notice.body.clone().unwrap_or_else(|| legacy_notice(task))
+}
+
+fn legacy_notice(task: &Task) -> String {
     if task.retirement_pending() {
-        return format!(
-            "[Workbench Task · {} · revision {}]\n{}\n\nThe Owner accepted the result and asked you to reflect and end your Executor session.\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire {} --revision {} --note 'Reflection'. Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.",
-            task.id, task.revision, task.title, task.id, task.revision,
-        );
+        return retirement_notice(task);
     }
+    if task
+        .history
+        .last()
+        .is_some_and(|event| event.kind == "updated")
+    {
+        // Older outboxes did not record which event triggered delivery.
+        return update_notice_message(task, "The task has an update.");
+    }
+    assignment_notice(task)
+}
+
+fn retirement_notice(task: &Task) -> String {
+    format!(
+        "[Workbench Task · {} · revision {}]\n{}\n\nThe Owner accepted the result and asked you to reflect and end your Executor session.\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire {} --revision {} --note 'Reflection'. Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.",
+        task.id, task.revision, task.title, task.id, task.revision,
+    )
+}
+
+fn assignment_notice(task: &Task) -> String {
     let context = task
         .history
         .last()
@@ -534,6 +679,36 @@ fn notice_body(task: &Task) -> String {
     format!(
         "[Workbench Task · {} · revision {}]\n{}\n\n{}\n\n{}\n\nRead this card with tmux-agent-workbench kanban show {}. Update it with your current revision. If you already acted on this notification, do not repeat the action.",
         task.id, task.revision, task.title, task.description, context, task.id,
+    )
+}
+
+fn update_notice(task: &Task, previous: Status) -> String {
+    let note = task
+        .history
+        .last()
+        .and_then(|event| event.note.as_deref())
+        .unwrap_or_default();
+    let state = if task.state != previous {
+        let state = format!(
+            "Status: {} → {}.",
+            popup::label(previous),
+            popup::label(task.state)
+        );
+        if note.is_empty() {
+            state
+        } else {
+            format!("{state}\n\n{note}")
+        }
+    } else {
+        note.to_owned()
+    };
+    update_notice_message(task, &state)
+}
+
+fn update_notice_message(task: &Task, update: &str) -> String {
+    format!(
+        "[Workbench Task · {} · revision {}]\n{}\n\n{}\n\nView this card with tmux-agent-workbench kanban show {}. Do not reply or update the card just to acknowledge this notice.",
+        task.id, task.revision, task.title, update, task.id,
     )
 }
 
@@ -967,6 +1142,7 @@ fn create_task(
             owner: None,
             executor: None,
             delivery: None,
+            pending_deliveries: Vec::new(),
             history: Vec::new(),
         };
         task.record(actor, "created", None);
@@ -975,7 +1151,7 @@ fn create_task(
             if let Some(executor) = executor {
                 task.record(actor, "delegated", Some(executor.title.clone()));
                 task.executor = Some(executor);
-                task.notify(Destination::WindowSubagent);
+                task.notify(Destination::WindowSubagent, actor, assignment_notice(&task));
             }
         }
         board.tasks.insert(id, task.clone());
@@ -994,8 +1170,14 @@ fn run_as(
     let path = board_path(paths);
     let lock = |id: u64| lock_task(paths, id);
     let load = || state_file::read::<State>(&path);
-    let as_json = |value: Task| -> Result<Value, String> {
-        let mut value = serde_json::to_value(value).map_err(|error| error.to_string())?;
+    let as_json = |task: Task| -> Result<Value, String> {
+        let delivery = task.delivery_status();
+        let mut value = serde_json::to_value(task).map_err(|error| error.to_string())?;
+        value["delivery"] = json!(delivery);
+        value
+            .as_object_mut()
+            .expect("serialized task object")
+            .remove("pendingDeliveries");
         value["retrospective"] = Value::Null;
         Ok(value)
     };
@@ -1036,7 +1218,7 @@ fn run_as(
                     });
                     json!({
                         "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
-                        "owner": task.owner, "executor": task.executor, "delivery": task.delivery, "node": task.execution_node(),
+                        "owner": task.owner, "executor": task.executor, "delivery": task.delivery_status(), "node": task.execution_node(),
                         "retrospective": reviewed.get(&task.id), "latestUpdate": update,
                         "executionPause": settle::execution_pause(&task),
                         "preview": update.is_none().then(|| card_preview(&task.description)),
@@ -1167,8 +1349,8 @@ fn run_as(
                 task.state = Status::Todo;
                 task.record(&actor, "assigned", Some(owner.name.clone()));
                 task.owner = Some(owner);
-                task.notify(Destination::DirectionOwner);
-                Ok(())
+                task.notify(Destination::DirectionOwner, &actor, assignment_notice(task));
+                Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
         }
@@ -1206,9 +1388,10 @@ fn run_as(
                 }
                 task.state = Status::Todo;
                 task.record(&actor, "delegated", Some(executor.title.clone()));
+                task.clear_executor_notices();
                 task.executor = Some(executor.clone());
-                task.notify(Destination::WindowSubagent);
-                Ok(())
+                task.notify(Destination::WindowSubagent, &actor, assignment_notice(task));
+                Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
         }
@@ -1227,11 +1410,7 @@ fn run_as(
                 .map(|note| text(&note, 6000, "an update note"))
                 .transpose()?;
             let task = edit(&path, id, revision, None, |task| {
-                task.update(&actor, state, note)?;
-                if reflect {
-                    task.request_retirement(&actor)?;
-                }
-                Ok(())
+                task.update(&actor, state, note, reflect)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
         }
@@ -1239,19 +1418,23 @@ fn run_as(
             let _lock = lock(id)?;
             let note = text(&note, 6000, "a reflection note")?;
             as_json(edit(&path, id, revision, None, |task| {
-                task.retire(&actor, note)
+                task.retire(&actor, note).map(|()| true)
             })?)
         }
         Command::Dispatch { id } => {
             let _lock = lock(id)?;
-            let task = load()?
+            let mut task = load()?
                 .tasks
                 .remove(&id)
                 .filter(|task| {
                     actor.role == ActorRole::Inbox || task.primary(&actor) || task.secondary(&actor)
                 })
                 .ok_or("task not found")?;
-            as_json(dispatch(&path, paths, server, task)?)
+            let keys: Vec<_> = task.pending_notices().map(|notice| notice.key).collect();
+            for key in keys {
+                task = dispatch_notice(&path, paths, server, task, key)?;
+            }
+            as_json(task)
         }
         Command::Retrospective { tasks, summary } => {
             if actor.role != ActorRole::Retrospective {
@@ -1349,17 +1532,22 @@ mod task_list_tests {
         )
         .unwrap();
         assert!(
-            task.update(&owner_actor, Some(Status::InProgress), None)
+            task.update(&owner_actor, Some(Status::InProgress), None, false)
                 .is_err()
         );
         assert!(
-            task.update(&owner_actor, Some(Status::Review), Some("Result".into()))
-                .is_err()
+            task.update(
+                &owner_actor,
+                Some(Status::Review),
+                Some("Result".into()),
+                false
+            )
+            .is_err()
         );
 
         let mut task = edit(&path, task.id, task.revision, Some(&executor), |task| {
             task.executor = Some(executor.clone());
-            Ok(())
+            Ok(true)
         })
         .unwrap();
         let second = create_task(
@@ -1372,7 +1560,7 @@ mod task_list_tests {
         )
         .unwrap();
         let err = edit(&path, second.id, second.revision, Some(&executor), |_| {
-            Ok(())
+            Ok(true)
         })
         .unwrap_err();
         assert!(err.contains("already has active task"));
@@ -1392,22 +1580,24 @@ mod task_list_tests {
             &executor_actor,
             Some(Status::Blocked),
             Some("Need input".into()),
+            false,
         )
         .unwrap();
         assert_eq!(
-            json!(shared::remote_notice(&task).unwrap())["node"],
+            json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "owner-host"
         );
-        task.update(&owner_actor, None, Some("Proceed this way".into()))
+        task.update(&owner_actor, None, Some("Proceed this way".into()), false)
             .unwrap();
         assert_eq!(
-            json!(shared::remote_notice(&task).unwrap())["node"],
+            json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "executor-host"
         );
         task.update(
             &owner_actor,
             Some(Status::InProgress),
             Some("Resume".into()),
+            false,
         )
         .unwrap();
         assert_eq!(task.state, Status::Todo);
@@ -1415,21 +1605,34 @@ mod task_list_tests {
             &executor_actor,
             Some(Status::Review),
             Some("Verified".into()),
+            false,
         )
         .unwrap();
         assert_eq!(
-            json!(shared::remote_notice(&task).unwrap())["node"],
+            json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "owner-host"
         );
         assert!(
-            task.update(&executor_actor, Some(Status::Done), Some("Close".into()))
-                .is_err()
+            task.update(
+                &executor_actor,
+                Some(Status::Done),
+                Some("Close".into()),
+                false
+            )
+            .is_err()
         );
-        task.update(&owner_actor, Some(Status::Done), Some("Accepted".into()))
-            .unwrap();
-        task.request_retirement(&owner_actor).unwrap();
+        task.update(
+            &owner_actor,
+            Some(Status::Done),
+            Some("Accepted".into()),
+            true,
+        )
+        .unwrap();
         assert!(task.retirement_pending());
-        assert!(notice_body(&task).contains(&format!("kanban retire {}", task.id)));
+        assert!(
+            notice_body(&task, task.delivery.as_ref().unwrap())
+                .contains(&format!("kanban retire {}", task.id))
+        );
         assert!(
             task.retire(&owner_actor, "Cannot record for the Executor".into())
                 .is_err()
@@ -1525,6 +1728,7 @@ mod task_list_tests {
                         owner: None,
                         executor: None,
                         delivery: None,
+                        pending_deliveries: Vec::new(),
                         history: Vec::new(),
                     },
                 );

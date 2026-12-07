@@ -2161,8 +2161,14 @@ test('Kanban notifications become task cards while quotations stay as user text'
   const original = { id: 5, role: 'user', text: notice };
   const quoted = { ...original, text: notice + '\n\n这个消息看起来没有渲染成卡片' };
   const wrongId = { ...original, text: notice.replace('show 12', 'show 21') };
-  const [card, crlf, ordinary, invalid] = workbenchHistoryMessages([
-    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId,
+  const update = { ...original, text: [
+    '[Workbench Task · 12 · revision 3]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
+    '本次更新内容。', '',
+    'View this card with tmux-agent-workbench kanban show 12. Do not reply or update the card just to acknowledge this notice.',
+  ].join('\r\n') };
+  const mismatchedUpdate = { ...update, text: update.text.replace('show 12', 'show 21') };
+  const [card, crlf, ordinary, invalid, compact, invalidUpdate] = workbenchHistoryMessages([
+    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId, update, mismatchedUpdate,
   ]);
   const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
   assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
@@ -2170,6 +2176,8 @@ test('Kanban notifications become task cards while quotations stay as user text'
   assert.deepEqual(crlf.workbench, metadata);
   assert.strictEqual(ordinary, quoted);
   assert.strictEqual(invalid, wrongId);
+  assert.deepEqual(compact, { ...update, role: 'workbench', text: '本次更新内容。', workbench: { ...metadata, revision: 3 } });
+  assert.strictEqual(invalidUpdate, mismatchedUpdate);
 });
 
 test('Kanban assignees resolve by direction and thread with same-name Agents', () => {
