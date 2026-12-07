@@ -2173,8 +2173,10 @@ function paintComposer() {
   if (statusMessage.textContent !== errorText) statusMessage.textContent = errorText;
   byId('chat-status-retry').disabled = statusLoading || disconnected;
   const terminalInMode = active.pane.inMode;
+  const checksReadiness = checksComposerReadiness();
+  const hasDraft = Boolean(chatInput.value.trim() || chatState.draftImages(key).length);
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
-  const ready = !inputBlock && (!checksComposerReadiness() || (inputReady === true && !statusError))
+  const ready = !inputBlock && (!checksReadiness || (inputReady === true && !statusError))
     && writableStates.includes(active.state) && !terminalInMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
@@ -2194,17 +2196,21 @@ function paintComposer() {
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
   const explanation = Object.hasOwn(codexInputBlocks, inputBlock) ? codexInputBlocks[inputBlock] : null;
   const alreadyExplained = explanation && failed?.errorCode === explanation.error;
-  byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained));
-  if (terminalInMode || blocked) {
+  const unreadableCodexInput = active.kind === 'codex' && checksReadiness && inputReady === false
+    && !blocked && !statusError && !failed && writableStates.includes(active.state) && hasDraft;
+  byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput);
+  if (terminalInMode || blocked || unreadableCodexInput) {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? 'agentTerminalMode'
+      : unreadableCodexInput ? 'agentCodexInputUnavailable'
       : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
         account_ineligible: 'agentAccountIneligible' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
-  byId('chat-open-terminal').textContent = t(canWrite() && inputBlock !== 'preview_focus' ? 'respondInTerminal' : 'openTerminal');
+  byId('chat-open-terminal').textContent = t(canWrite() && inputBlock !== 'preview_focus' && !unreadableCodexInput
+    ? 'respondInTerminal' : 'openTerminal');
   if (ready || terminalInMode || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
@@ -2213,7 +2219,7 @@ function paintComposer() {
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
   stop.dataset.tooltip = stopLabel;
-  sendButton.hidden = !stop.hidden && !chatInput.value.trim() && !chatState.draftImages(key).length;
+  sendButton.hidden = !stop.hidden && !hasDraft;
   stop.classList.toggle('secondary-stop', !sendButton.hidden);
   const settings = byId('chat-settings');
   settings.hidden = !features.model;
@@ -5055,7 +5061,7 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
 function openActiveTerminal(event) {
   openPaneTerminal(active?.node, active?.pane, {
     takeInput: active?.pane.inMode || active?.state === 'blocked'
-      || Boolean(activeChatStatus()?.inputBlock) || event.currentTarget.id === 'chat-draft-terminal',
+      || Boolean(activeChatStatus()?.inputBlock) || ['chat-open-terminal', 'chat-draft-terminal'].includes(event.currentTarget.id),
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }

@@ -2270,6 +2270,7 @@ test('the Codex composer waits for native input and the detail header opens Term
       await input.fill('Saved while initializing');
       await firstRead.promise;
       assert.equal(await send.isDisabled(), true);
+      await page.locator('#chat-blocked-message').getByText(/Codex message input is unavailable/).waitFor();
       await input.press('Enter');
       assert.deepEqual(writes, []);
       await opener.click();
@@ -2277,6 +2278,7 @@ test('the Codex composer waits for native input and the detail header opens Term
       ready = true;
       await page.locator('#agent-terminal-back').click();
       await dialog.waitFor({ state: 'hidden' });
+      await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
       assert.equal(await opener.evaluate((button) => document.activeElement === button), true);
       assert.equal(await input.inputValue(), 'Saved while initializing');

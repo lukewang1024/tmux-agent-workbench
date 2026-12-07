@@ -1260,11 +1260,12 @@ export class LocalNode {
   async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
-    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}',
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}',
       ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
     const headerEnd = output.indexOf('\n');
-    const [cursor, x, cols, bracketed] = output.slice(0, headerEnd).split('|').map(Number);
-    return { text: output.slice(headerEnd + 1), cursor, x, cols, bracketed: bracketed === 1 };
+    const [cursor, x, cols, bracketed, cursorFlag] = output.slice(0, headerEnd).split('|');
+    return { text: output.slice(headerEnd + 1), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+      bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
   async requireEmptyCodexComposer(pane, command = false) {

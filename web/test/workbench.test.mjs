@@ -125,6 +125,33 @@ test('themed Codex prompts recognize the empty composer without accepting approv
   }
 });
 
+test('the color themed Codex preview shares rows with the transcript and composer', () => {
+  const reset = '\x1b[0m';
+  const divider = '\x1b[2m│';
+  const tab = '\x1b[0;1m\x1b[38;2;206;210;218m\x1b[48;2;86;89;94m preview.txt ×'
+    + reset + ' '.repeat(18) + '\x1b[38;2;141;145;152m +\x1b[39m';
+  const background = '\x1b[48;2;64;67;73m';
+  const placeholder = '\x1b[1m' + background + '›' + reset + background + ' \x1b[2mAsk Codex to do anything' + reset;
+  const dimPrompt = '\x1b[38;2;152;156;163m\x1b[48;2;48;52;58m› Native draft';
+  const reading = ' \x1b[1m↑/↓' + reset + '\x1b[38;2;141;145;152m read · \x1b[1mf3' + reset + ' find · Tab link';
+  const split = (main, controls, mainFooter = '') => [
+    '\x1b[1;2m› Earlier 中文 message' + ' '.repeat(60) + divider + tab,
+    '',
+    main + ' '.repeat(50) + divider.replace('│', '\x1b[49m│') + reset + ' 15 Mock preview line',
+    '  GPT-6.2-Sol default' + ' '.repeat(60) + divider + reset,
+    mainFooter + ' '.repeat(60) + divider + reset + controls,
+  ].join('\n');
+  const ready = { text: split(placeholder, reading, '  ← for agents · ? for shortcuts'), cursor: 2, x: 2, cols: 128, cursorVisible: true };
+  assert.equal(codexInputBlock(codexInputScreen(ready)), null);
+  assert.equal(codexComposer(codexInputScreen(ready)), '');
+  const focused = { ...ready, text: split(dimPrompt, reading), x: 12, cursor: 4, cursorVisible: false };
+  assert.equal(codexInputBlock(codexInputScreen(focused)), 'preview_focus');
+  const searching = { ...focused, text: split(dimPrompt, ' No matches · full transcript · esc cancel'), cursorVisible: true };
+  assert.equal(codexInputBlock(codexInputScreen(searching)), 'preview_focus');
+  const narrow = { ...focused, text: tab + '\n 15 Mock preview line\n' + reading, cols: 88 };
+  assert.equal(codexInputBlock(codexInputScreen(narrow)), 'preview_focus');
+});
+
 test('a centered goal-resume picker blocks input even when the composer is visible behind it', async () => {
   const menu = [
     'Earlier transcript          Resume paused goal?',
