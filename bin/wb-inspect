@@ -13,9 +13,9 @@ dir=$(CDPATH='' cd -- "$(dirname "$self")" && pwd -P)
 . "$dir/../lib/resolve-session.sh"
 . "$dir/../lib/task-context.sh"
 usage() {
-  echo 'usage: tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane]' >&2
-  echo '       tmux-agent-workbench inspect <directory> [--pane] -- <argv...>' >&2
-  echo '       Files default to the editor; --pane opens tools on the right.' >&2
+  echo 'usage: tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane|--web]' >&2
+  echo '       tmux-agent-workbench inspect <directory> [--pane|--web] -- <argv...>' >&2
+  echo '       --web opens a right-side pane and makes it available in the owning Web conversation.' >&2
 }
 quote_arg() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -25,6 +25,7 @@ case ${1:-} in -h|--help) usage; exit 0 ;; esac
 path=$1; shift
 mode=
 pane_mode=0
+web_mode=0
 command_string=
 while [ $# -gt 0 ]; do
   case $1 in
@@ -32,6 +33,7 @@ while [ $# -gt 0 ]; do
     --editor) mode=editor ;;
     --shell) mode=shell ;;
     --pane) pane_mode=1 ;;
+    --web) pane_mode=1; web_mode=1 ;;
     --focus|--force) : ;; # compatibility; an explicit tool request is always honoured
     --)
       shift
@@ -105,6 +107,13 @@ if [ "$pane_mode" = 0 ]; then
   exec tmux "$@" "$command_string"
 fi
 window=$(tmux display-message -p -t "$caller" '#{window_id}')
+if [ "$web_mode" = 1 ]; then
+  web_owner=$(tmux display-message -p -t "$caller" '#{pid}.#{start_time}.#{pane_id}.#{pane_pid}' | tr -d '%')
+  if ! printf '%s\n' "$web_owner" | LC_ALL=C grep -Eq '^[0-9]+(\.[0-9]+){3}$'; then
+    echo 'tmux-agent-workbench inspect: the owning pane could not be identified.' >&2
+    exit 1
+  fi
+fi
 # Rebalance after editor exit, preserving focus and any later manual preset.
 layout_command="$(quote_arg "$dir/workbench-layout") main-vertical"
 exit_command="if [ \"\$(tmux show-option -wqv -t $window @workbench_layout_preset)\" = main-vertical ]; then $layout_command \"\$(tmux display-message -p -t $window '#{pane_id}')\" >/dev/null; fi"
@@ -124,6 +133,10 @@ tmux set-option -p -t "$pane" @pane_role tool
 tmux set-option -p -t "$pane" remain-on-exit off
 # The layout helper keeps the sidebar separate from the main/tool area.
 if ! "$dir/workbench-layout" main-vertical "$caller" >/dev/null; then
+  tmux kill-pane -t "$pane"
+  exit 1
+fi
+if [ "$web_mode" = 1 ] && ! tmux set-option -p -t "$pane" @workbench_web_tool_for "$web_owner"; then
   tmux kill-pane -t "$pane"
   exit 1
 fi

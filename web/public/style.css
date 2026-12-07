@@ -683,6 +683,9 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-bar .control { min-height: 28px; padding: 0 7px; border: 1px solid var(--terminal-line); border-radius: 5px; background: var(--terminal-control); color: var(--terminal-ink); font-size: 11px; font-weight: 650; white-space: nowrap; }
 .terminal-bar .control[aria-pressed="true"] { background: var(--terminal-line); }
 .terminal-state { display: flex; align-items: center; gap: 6px; }
+.interactive-terminal-toggle { color: var(--accent); }
+.interactive-terminal .terminal-state { margin-inline-end: auto; }
+.interactive-terminal-error { margin: 0; }
 .terminal-screen { flex: 1; margin: 0; overflow: auto; padding: 17px 13px; white-space: pre; font: 13px/1.72 var(--mono); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
 .cursor { background: var(--terminal-caret); color: var(--terminal); padding-inline: 2px; }
@@ -1381,7 +1384,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 }
 :root[data-motion="full"] .connection-progress { animation: sending 950ms linear infinite; }
 
-[data-workbench-access="viewer"] :is(#new-agent, #new-shell, #control, #term-form, .keys,
+[data-workbench-access="viewer"] :is(#new-agent, #new-shell, [data-terminal-control], [data-terminal-form], .keys,
   #chat-form, .composer-controls, #usage-refresh) {
   display: none;
 }

@@ -30,7 +30,7 @@ const paneFormat = [
   '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
-  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', 'window_name',
+  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -121,7 +121,8 @@ function promptFingerprint(text, images, settings) {
 
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
-    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
+    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
+    ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
@@ -129,6 +130,7 @@ function paneFrom(line, includeDead = false) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),

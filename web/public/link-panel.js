@@ -5,8 +5,8 @@ import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBEN
 import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, fullScreen, onVisibilityChange,
-  onLayoutChange, onKeydown, onTabMenu, onUnauthorized }) {
+export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
+  fullScreen, onVisibilityChange, onLayoutChange, onKeydown, onTabMenu, onUnauthorized }) {
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
   const openInBrowser = panel.querySelector('#open-link-browser');
@@ -14,6 +14,9 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   const pages = panel.querySelector('#link-pages');
   const empty = panel.querySelector('#link-preview-empty');
   const tabs = new Map();
+  const announcedTerminals = new Set();
+  let terminals = new Map();
+  let terminalOwner = '';
   let selected = '';
   let visible = false;
   let opener;
@@ -29,11 +32,17 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     for (const [key, tab] of tabs) {
       const current = key === selected;
       if (current && !tab.page) {
-        tab.request = new AbortController();
-        const page = createLinkPage(tab.url, tab.source, {
-          t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
-          onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal,
-        });
+        let page;
+        if (tab.source.kind === 'terminal') {
+          tab.terminal = mountTerminal(tab.source.node, tab.source.pane);
+          page = tab.terminal.page;
+        } else {
+          tab.request = new AbortController();
+          page = createLinkPage(tab.url, tab.source, {
+            t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
+            onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal,
+          });
+        }
         page.id = tab.id;
         page.setAttribute('role', 'tabpanel');
         page.setAttribute('aria-labelledby', tab.id + '-tab');
@@ -43,6 +52,8 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       }
       if (tab.page) {
         tab.page.hidden = !current;
+        if (current && visible) tab.terminal?.show();
+        else tab.terminal?.close();
         if (current && tab.source.kind === 'file' && tab.source.line) revealWorkspaceLine(tab.page);
       }
     }
@@ -70,6 +81,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       if (!wasVisible && fullScreen.matches) backButton.focus({ preventScroll: true });
       if (!wasVisible && animate) transition = panel.animate([away, rest], { duration: 145, easing: 'ease-out' });
     } else {
+      for (const tab of tabs.values()) tab.terminal?.close();
       function hide() {
         panel.hidden = true;
         panel.inert = false;
@@ -101,8 +113,12 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     onVisibilityChange(false);
   }
 
-  function openTab(key, label, source, url, trigger) {
+  function addTab(key, label, source, url) {
     if (!tabs.has(key)) tabs.set(key, { id: 'link-preview-' + ++nextId, label, url, source, page: null });
+  }
+
+  function openTab(key, label, source, url, trigger) {
+    addTab(key, label, source, url);
     if (trigger.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) opener = trigger;
     selected = key;
     show();
@@ -140,8 +156,50 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   }
 
   function removePage(tab) {
+    tab?.terminal?.close();
     tab?.request?.abort();
     tab?.page?.remove();
+  }
+
+  function addTerminal(key, source) {
+    addTab(key, t('interactiveTerminalPane', { pane: source.pane.pane }), source);
+    announcedTerminals.add(key);
+  }
+
+  function syncTerminals(node, owner, panes, { autoOpen = false, trigger } = {}) {
+    const context = owner ? node + '/' + owner : '';
+    const changedOwner = context !== terminalOwner;
+    terminalOwner = context;
+    terminals = new Map(panes.map((pane) => ['terminal:' + node + '/' + pane.key, { kind: 'terminal', node, pane }]));
+    let changed = false;
+    for (const [key, tab] of tabs) {
+      if (tab.source.kind !== 'terminal' || terminals.has(key)) continue;
+      removePage(tab);
+      tabs.delete(key);
+      changed = true;
+    }
+    if (selected && !tabs.has(selected)) selected = [...tabs.keys()].at(-1) || '';
+    const incoming = autoOpen ? [...terminals].filter(([key]) => !announcedTerminals.has(key)) : [];
+    if (incoming.length) {
+      for (const [key, source] of incoming) addTerminal(key, source);
+      if (!visible || !selected) selected = incoming[0][0];
+      if (!visible && trigger && !trigger.hidden) opener = trigger;
+      show();
+    } else if (changed) {
+      renderTabs();
+      if (!selected) {
+        if (changedOwner) restore(false);
+        else close();
+      }
+    }
+  }
+
+  function openTerminals(trigger) {
+    const first = terminals.entries().next().value;
+    if (!first) return;
+    for (const [key, source] of terminals) addTerminal(key, source);
+    const [key, source] = terminals.has(selected) ? [selected, terminals.get(selected)] : first;
+    openTab(key, tabs.get(key).label, source, undefined, trigger);
   }
 
   function closeTab(url) {
@@ -171,6 +229,12 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   });
   return {
     get isOpen() { return visible; },
+    get hasActiveTerminal() { return visible && tabs.get(selected)?.source.kind === 'terminal'; },
+    syncTerminals,
+    openTerminals,
+    resumeTerminals() {
+      if (visible) tabs.get(selected)?.terminal?.resume();
+    },
     openLink,
     openDiagram(text, trigger) {
       return openTab('diagram:' + text, t('mermaidDiagram'), { kind: 'diagram', text }, undefined, trigger);
@@ -181,6 +245,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     restore,
     updateAppearance(themeChanged) {
       if (themeChanged) refreshDiagramFigures(pages);
+      if (themeChanged) for (const tab of tabs.values()) tab.terminal?.updateTheme();
       for (const frame of pages.querySelectorAll('iframe.link-frame[srcdoc]')) {
         syncFrameAppearance(frame.contentDocument);
         if (themeChanged && frame.contentDocument) refreshDiagramFigures(frame.contentDocument);
@@ -190,6 +255,9 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       restore(false);
       for (const tab of tabs.values()) removePage(tab);
       tabs.clear();
+      announcedTerminals.clear();
+      terminals.clear();
+      terminalOwner = '';
       selected = '';
       renderTabs();
       opener = null;

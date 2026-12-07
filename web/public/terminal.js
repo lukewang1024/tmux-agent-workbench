@@ -29,10 +29,10 @@ export class TerminalView {
 
   constructor(root, options) {
     this.#options = options;
-    this.#screen = root.querySelector('#term-screen');
-    this.#status = root.querySelector('#term-state');
-    this.#control = root.querySelector('#control');
-    this.#form = root.querySelector('#term-form');
+    this.#screen = root.querySelector('[data-terminal-screen]');
+    this.#status = root.querySelector('[data-terminal-state]');
+    this.#control = root.querySelector('[data-terminal-control]');
+    this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
     const keyBar = root.querySelector('.keys');
     this.#keys = Array.from(keyBar.querySelectorAll('[data-key]'));
@@ -83,6 +83,7 @@ export class TerminalView {
     xterm.attachCustomKeyEventHandler((event) => !(event.ctrlKey && event.shiftKey && /^c$/i.test(event.key)));
     current.observer = new ResizeObserver(() => this.#fit(current));
     current.observer.observe(this.#screen);
+    this.#paint('connecting');
     this.resume();
   }
 
@@ -212,4 +213,36 @@ export class TerminalView {
       this.#paint('inputEnabled');
     } else this.#sendKeys(terminalKeys[key]);
   }
+}
+
+export function mountInteractiveTerminal(template, options, node, pane) {
+  const page = template.cloneNode(true);
+  page.removeAttribute('id');
+  // The side panel reuses the terminal controls with its own accessible tab.
+  page.querySelector('#terminal-pane').remove();
+  for (const item of page.querySelectorAll('[id]')) item.removeAttribute('id');
+  page.classList.add('link-page', 'interactive-terminal');
+  const input = page.querySelector('[data-terminal-form] input');
+  input.type = 'password';
+  input.setAttribute('aria-label', options.translate('hiddenTerminalInput'));
+  input.placeholder = options.translate('hiddenTerminalInput');
+  const error = page.ownerDocument.createElement('p');
+  error.className = 'message-error interactive-terminal-error';
+  error.setAttribute('role', 'status');
+  error.hidden = true;
+  page.prepend(error);
+  const view = new TerminalView(page, { ...options, reportError(message) {
+    error.textContent = message;
+    error.hidden = false;
+  } });
+  let shown = false;
+  return { page, show() {
+    if (shown) return;
+    shown = true;
+    error.hidden = true;
+    view.open(node, pane);
+  }, close() {
+    shown = false;
+    view.close();
+  }, resume: () => view.resume(), updateTheme: () => view.updateTheme() };
 }

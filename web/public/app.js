@@ -41,7 +41,7 @@ import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
-import { TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
+import { mountInteractiveTerminal, TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
@@ -240,6 +240,8 @@ let composingPrompt = false;
 const stopRequests = new Map();
 let settingsEditor = null;
 const terminalPanel = byId('term');
+const interactiveTerminalTemplate = terminalPanel.cloneNode(true);
+const interactiveTerminalButton = byId('open-interactive-terminal');
 const terminalDialog = byId('agent-terminal');
 const terminalBack = byId('agent-terminal-back');
 let terminalInvoker;
@@ -261,9 +263,13 @@ const linkPanel = mountLinkPanel(linkPanelElement, byId('toggle-link-panel'), {
     if (!handleCloseView(event) && event.key === 'Escape') handleChatEscape(event);
   },
   onTabMenu: linkActions.openTab,
+  mountTerminal: (node, pane) => mountInteractiveTerminal(interactiveTerminalTemplate, {
+    translate: t, mobile, available: () => !disconnected, requirePasskey,
+  }, node, pane),
   readFile: (target, path, options) => api('/api/file-preview', 'POST', { ...target, path, ...options }),
   downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
 });
+interactiveTerminalButton.addEventListener('click', () => linkPanel.openTerminals(interactiveTerminalButton));
 const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
@@ -316,8 +322,8 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
     },
     {
       key: 'close-terminal', label: 'commandCloseTerminal', icon: 'terminal',
-      available: () => terminalDialog.open,
-      run: back,
+      available: () => terminalDialog.open || linkPanel.hasActiveTerminal,
+      run: () => terminalDialog.open ? back() : linkPanel.closeCurrentTab(),
     },
   ],
   openRecord: openSearchResult,
@@ -525,6 +531,7 @@ function connectionChanged({ reachable, session }) {
     invalidateComposerFocus();
     refresh(true).then(() => {
       terminalView.resume();
+      linkPanel.resumeTerminals();
       if (route === 'agents' && supportsChat() && (opened || !mobile.matches)) loadHistory();
     });
   }
@@ -799,6 +806,7 @@ function paint(workspaceOptions) {
     paintPalette();
     hideAgentTerminal();
     terminalView.close();
+    linkPanel.syncTerminals(null, null, []);
     paintHeader();
     if (taskView) {
       active = null;
@@ -1975,8 +1983,26 @@ function syncChatView() {
   return Boolean(view);
 }
 
+function paintInteractiveTerminals() {
+  const owner = route === 'agents' && (opened || !mobile.matches) && !active?.stale && !active?.exited ? active?.pane : null;
+  const machine = owner && machines.find(({ id }) => id === active.node);
+  const agentWindow = machine?.sessions?.find(({ id }) => id === owner.session)?.windows?.find(({ id }) => id === owner.window);
+  const panes = (agentWindow?.panes || []).filter((pane) => pane.toolFor === owner.key && !pane.dead);
+  interactiveTerminalButton.hidden = !panes.length;
+  linkPanel.syncTerminals(machine?.id, owner?.key, panes);
+  if (!panes.length || mobile.matches || terminalDialog.open || machine.state !== 'online' || machine.catalogStale) return;
+  // Commit the conversation's navigation first so this panel belongs to it.
+  const record = active;
+  queueMicrotask(() => {
+    if (active === record && route === 'agents') {
+      linkPanel.syncTerminals(machine.id, owner.key, panes, { autoOpen: true, trigger: interactiveTerminalButton });
+    }
+  });
+}
+
 function paintDetail() {
   const newChat = syncChatView();
+  paintInteractiveTerminals();
   workspaceDetail.show(Boolean(active));
   byId('new-shell').hidden = route !== 'sessions' || !opened || !active?.pane;
   byId('toggle-link-panel').hidden = route !== 'agents' || !active;
@@ -4944,7 +4970,7 @@ document.addEventListener('keydown', (event) => {
   if (handleCloseView(event)) return;
   if (event.defaultPrevented || event.repeat || !signedIn || disconnected || terminalDialog.open
       || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
-      || workspaceSearch.isOpen || appSettings.isOpen || event.target.closest?.('.terminal-screen')) return;
+      || workspaceSearch.isOpen || appSettings.isOpen || event.target.closest?.('.terminal-screen, .interactive-terminal')) return;
   const match = Object.entries(moduleShortcuts).find(([, shortcut]) => shortcut.matches(event));
   if (!match || (match[0] === 'kanban' && !localAccess)) return;
   event.preventDefault();
@@ -4952,7 +4978,8 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (terminalDialog.open || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
+  if (event.defaultPrevented || event.target.closest?.('.interactive-terminal') || terminalDialog.open || route !== 'agents'
+      || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
   if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
   if (handleChatEscape(event)) return;
   if (chatSession.transcript?.selected && !event.repeat && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c'

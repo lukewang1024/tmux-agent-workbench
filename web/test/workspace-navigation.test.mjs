@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
+import { LocalNode } from '../tmux.mjs';
 
 const require = createRequire(import.meta.url);
 let playwright;
@@ -2675,6 +2680,113 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     await page.locator('#chat-provider-terminal').click();
     await page.locator('#agent-terminal[open][data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
+});
+
+test('an interactive inspect pane opens in its own conversation and accepts hidden input through real tmux', {
+  skip: !playwright, timeout: 40_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-web-inspect-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  try {
+    const owner = await tmux('-f', '/dev/null', 'new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'sandbox',
+      '-x', '160', '-y', '40', '/bin/sh');
+    const sibling = await tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=sandbox', '/bin/sh');
+    await tmux('select-window', '-t', sibling);
+    const session = await tmux('display-message', '-p', '-t', owner, '#{session_id}');
+    const server = await tmux('display-message', '-p', '-t', owner, '#{pid}');
+    const local = new LocalNode({ socket });
+    const agents = await Promise.all([owner, sibling].map(async (pane, index) => ({
+      instance_id: 'fixture-' + index, label: index ? 'Sibling conversation' : 'Tool owner',
+      kind: 'codex', display_state: 'idle', base_state: 'idle', hook_session_id: randomUUID(),
+      target: { pane_id: pane, session_id: session, session_name: 'Sandbox',
+        window_id: await tmux('display-message', '-p', '-t', pane, '#{window_id}') },
+    })));
+    local.snapshot = async () => ({ agents, sessions: [
+      { session_id: session, session_name: 'Sandbox', last_active_pane_id: owner, rollup_state: 'idle', agent_count: 2 },
+    ] });
+    local.supportsSubdirectionCreation = local.supportsAgentMove = local.supportsGroupClose = local.supportsConfirmationSkip = async () => false;
+    local.confirmationCounts = async () => null;
+    const request = local.request.bind(local);
+    local.request = (method, args) => ['catalog', 'open', 'read', 'input', 'close'].includes(method)
+      ? request(method, args) : method === 'history' ? { messages: [] } : {};
+    const { origin, browser } = await fixture(t, undefined, { local });
+    const open = async (page, label) => page.locator('#groups').getByText(label, { exact: true }).click();
+    const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
+    const phone = await browser.newPage({
+      serviceWorkers: 'block', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    });
+    for (const page of [desktop, phone]) {
+      page.setDefaultTimeout(6500);
+      await page.goto(origin + '/agents');
+      await open(page, 'Tool owner');
+    }
+    await desktop.locator('#chat-input').focus();
+    const receipt = join(directory, 'receipt');
+    const testInput = 'fixture-sensitive-input';
+    const script = [
+      'trap "stty echo" EXIT',
+      'stty -echo',
+      'printf "Password: "',
+      'IFS= read -r answer',
+      'stty echo',
+      'test "$answer" = "$1" || exit 1',
+      'printf accepted > "$2"',
+      'printf "\\r\\nAccepted. Press Enter to close.\\n"',
+      'IFS= read -r unused',
+    ].join('; ');
+    const inspect = fileURLToPath(new URL('../../bin/wb-inspect', import.meta.url));
+    const { stdout } = await run(inspect, [directory, '--web', '--', '/bin/sh', '-c', script, 'fixture', testInput, receipt],
+      { env: { ...process.env, TMUX: socket + ',' + server + ',0', TMUX_PANE: owner }, timeout: 6000 });
+    const paneId = stdout.trim();
+    const ownerKey = (await local.panes()).find(({ pane }) => pane === owner).key;
+    const tool = (await local.panes()).find(({ pane }) => pane === paneId);
+    assert.equal(tool.toolFor, ownerKey);
+    assert.equal(tool.window, agents[0].target.window_id);
+    assert.ok(tool.index > 0);
+    const toolPanel = (page) => page.locator('#link-panel .interactive-terminal');
+    const screen = (page) => toolPanel(page).locator('.terminal-screen');
+    await screen(desktop).getByText('Password:', { exact: false }).waitFor();
+    assert.ok(await desktop.locator('#chat').isVisible());
+    assert.ok(await desktop.locator('#chat-input').evaluate((input) => input === document.activeElement));
+    await desktop.locator('#close-link-panel').click();
+    await desktop.locator('#link-panel').waitFor({ state: 'hidden' });
+    assert.ok((await local.panes()).some(({ pane }) => pane === paneId));
+    await phone.getByRole('button', { name: 'Interactive terminal', exact: true }).waitFor();
+    assert.equal(await phone.locator('#link-panel').isVisible(), false);
+    await open(desktop, 'Sibling conversation');
+    assert.equal(await toolPanel(desktop).count(), 0);
+    assert.equal(await desktop.getByRole('button', { name: 'Interactive terminal', exact: true }).isVisible(), false);
+    await open(desktop, 'Tool owner');
+    await desktop.getByRole('button', { name: 'Interactive terminal', exact: true }).click();
+    await screen(desktop).getByText('Password:', { exact: false }).waitFor();
+    await phone.getByRole('button', { name: 'Interactive terminal', exact: true }).tap();
+    await screen(phone).getByText('Password:', { exact: false }).waitFor();
+    await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
+    const input = toolPanel(phone).getByLabel('Type hidden terminal input');
+    await input.waitFor();
+    assert.equal(await input.getAttribute('type'), 'password');
+    await input.fill(testInput);
+    await input.press('Enter');
+    await screen(phone).getByText('Accepted. Press Enter to close.', { exact: false }).waitFor();
+    await screen(desktop).getByText('Accepted. Press Enter to close.', { exact: false }).waitFor();
+    assert.equal(await readFile(receipt, 'utf8'), 'accepted');
+    assert.equal((await tmux('capture-pane', '-pt', paneId)).includes(testInput), false);
+    assert.equal((await tmux('capture-pane', '-pt', owner)).includes(testInput), false);
+    assert.equal(await input.inputValue(), '');
+    assert.equal((await phone.locator('#messages').innerText()).includes(testInput), false);
+    assert.equal(await phone.evaluate((value) => JSON.stringify(localStorage).includes(value), testInput), false);
+    await input.press('Enter');
+    await phone.getByRole('button', { name: 'Interactive terminal', exact: true }).waitFor({ state: 'hidden' });
+    await toolPanel(phone).waitFor({ state: 'detached' });
+    await toolPanel(desktop).waitFor({ state: 'detached' });
+    assert.equal((await local.panes()).some(({ pane }) => pane === paneId), false);
+    assert.ok((await local.panes()).some(({ key }) => key === ownerKey));
+  } finally {
+    await tmux('kill-server').catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('ordinary Sessions switch sibling windows from chat and from the terminal', {

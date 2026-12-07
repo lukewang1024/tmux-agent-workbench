@@ -183,6 +183,7 @@ tmux-agent-workbench inspect <own-checkout> --pane -- lazygit
 tmux-agent-workbench inspect <own-checkout> --pane -- less build.log
 tmux-agent-workbench inspect <own-checkout> --pane -- <interactive-command> [args...]
 tmux-agent-workbench inspect <own-checkout> --shell --pane
+tmux-agent-workbench inspect <own-checkout> --web -- <interactive-script> [args...]
 ```
 
 Use the default popup for a quick interaction. Choose `--pane` for human input,
@@ -192,6 +193,12 @@ human input, use the returned pane ID to identify or focus the waiting pane
 wait before proceeding with dependent work. Keep the pane open while input is
 pending. Pass the command and each argument separately after `--`; use an
 explicit `sh -c '...'` when shell syntax is required.
+
+Use `--web` when the user is in Workbench Web. It starts the command in the
+same tmux split and displays it in the owning chat's right panel. On a phone,
+tell the user to open Interactive terminal from the chat header. For a secret
+prompt, disable terminal echo in the script and let the user type into the
+terminal after enabling input.
 
 Popups and tool panes close when their command exits. Close any task-owned
 resources once their use is finished; preserve the user's pre-existing panes.
