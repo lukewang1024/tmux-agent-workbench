@@ -1,4 +1,4 @@
-export function directionForest(machines, assignments, isHidden, sortMode) {
+export function directionForest(machines, assignments, isHidden, sortMode, { separatePins = true } = {}) {
   const ranks = { blocked: 4, done: 3, working: 2, idle: 1 };
   const entries = [];
   const owners = new Map();
@@ -48,7 +48,7 @@ export function directionForest(machines, assignments, isHidden, sortMode) {
   for (const entry of entries) {
     const { agent, machine } = entry;
     // Pinned rows stay accessible in the rack even when their Owner is collapsed.
-    if (agent.expert || entry.pin !== undefined) continue;
+    if (agent.expert || (separatePins && entry.pin !== undefined)) continue;
     const assignment = executorAssignments.get(machine.id + '/' + agent.thread);
     const assignedOwner = agent.terminatedAt && agent.rosterOwner
       ? owners.get(agent.rosterOwner.node + '/' + agent.rosterOwner.direction)

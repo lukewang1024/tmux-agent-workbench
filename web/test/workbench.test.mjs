@@ -628,6 +628,15 @@ test('Codex history is tied to an exact rollout and only returns visible text', 
   assert.equal(earlier.messages.at(4).text, 'Quoted example:\n' + goal);
   assert.equal(earlier.before, null);
   await assert.rejects(history.page('../wrong'), { status: 409 });
+
+  const node = new LocalNode({});
+  node.historySourcesPath = join(directory, 'history-sources.json');
+  node.history = new History(directory);
+  node.catalog = async () => ({ agents: [] });
+  await assert.rejects(node.request('history', { agent: 'exited', thread: session }), { status: 404 });
+  const archived = await node.request('history', { thread: session, archivedKind: 'codex', before: latest.before });
+  assert.deepEqual(archived.messages, earlier.messages);
+
 });
 
 test('Workbench direction messages project readable reports and preserve ordinary prompts', () => {

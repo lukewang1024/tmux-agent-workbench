@@ -17,7 +17,7 @@ import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
-import { closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
+import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
 import { mountLinkPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
@@ -1266,22 +1266,98 @@ function showMoveDestinations(item, machine, title, anchor, trigger) {
   if (actions.length) actionSheet(t('moveAgentTo', { agent: title }), actions, anchor, trigger);
 }
 
+function stoppedDescendantCount(item, machine) {
+  const root = directionForest(machines, directionAssignments, () => false, undefined, { separatePins: false })
+    .find((entry) => entry.machine.id === machine.id && entry.agent.id === item.id);
+  const descendants = [...(root?.children || [])];
+  for (const entry of descendants) {
+    if (!entry.agent.terminatedAt) return 0;
+    descendants.push(...entry.children);
+  }
+  return descendants.filter(({ dismissed }) => !dismissed).length;
+}
+
+async function dismissTerminated(item, machine, cascade) {
+  closeSheet();
+  try {
+    await api('/api/direction-roster/dismiss', 'POST', {
+      node: machine.id, agent: item.thread || item.id, terminatedAt: item.terminatedAt,
+      ...(cascade && { cascade }),
+    });
+    await refresh(true);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function openTerminatedHistory(item, trigger) {
+  const transcript = make('div', 'archived-transcript');
+  const status = make('p', 'sheet-copy');
+  status.setAttribute('role', 'status');
+  const context = { node: item.node, agent: item.thread, thread: item.thread, terminatedAt: item.terminatedAt };
+  let before;
+  const older = button(t('olderArchivedMessages'), 'secondary', load);
+  older.hidden = true;
+  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), status, older, transcript], { trigger });
+  void load();
+
+  async function load() {
+    if (!item.thread) {
+      status.textContent = t('noReadableHistory');
+      return;
+    }
+    status.textContent = t('readingHistory');
+    older.disabled = true;
+    try {
+      const page = await api(pathWith('/api/history', {
+        ...context, ...(before && { before }),
+      }));
+      if (!transcript.isConnected) return;
+      const rows = page.messages.map((message) => {
+        const { role, text, time, images, id, tools } = normalizeHistoryMessage(message);
+        const row = make('article', 'archived-message');
+        const heading = make('div', 'subheading', role === 'user' ? t('archivedUser') : t('archivedAgent'));
+        const clock = messageClock(time);
+        if (clock) heading.append(' · ', clock);
+        const content = make('div', 'markdown');
+        renderMarkdownContent(content, markdown.render(text || ''), t);
+        row.append(heading, content);
+        for (let index = 0; Number.isSafeInteger(images) && index < Math.min(images, 32); index++) {
+          const image = make('img', 'chat-image');
+          image.alt = t('attachImages');
+          image.src = pathWith('/api/history-image', { ...context, message: id, index });
+          row.append(bindMarkdownImage(image, t));
+        }
+        paintMessageTools(row, tools, t, language, toolDetails, context);
+        return row;
+      });
+      transcript.prepend(...rows);
+      before = Number.isSafeInteger(page.before) && page.before > 0 && (!before || page.before < before) ? page.before : null;
+      older.hidden = !before;
+      status.textContent = transcript.childElementCount ? '' : t('noMessages');
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      older.disabled = false;
+    }
+  }
+}
+
 function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
   if (item.terminatedAt) {
     if (!canWrite()) return;
-    const dismiss = choice(t('dismissTerminatedAgent'), '', async () => {
-      closeSheet();
-      try {
-        await api('/api/direction-roster/dismiss', 'POST', {
-          node: machine.id, agent: item.thread || item.id, terminatedAt: item.terminatedAt,
-        });
-        await refresh(true);
-      } catch (error) {
-        toast(error.message);
-      }
+    const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
+    const dismiss = choice(t('dismissTerminatedAgent'), '', () => {
+      if (!count) return dismissTerminated(item, machine);
+      const heading = t('dismissTerminatedDirection');
+      const buttons = make('div', 'confirm-actions');
+      const submit = button(heading, 'secondary danger', () => dismissTerminated(item, machine, count));
+      buttons.append(button(t('cancel'), 'secondary', closeSheet),
+        button(t('dismissOwnerOnly'), 'secondary', () => dismissTerminated(item, machine)), submit);
+      showSheet(heading, [make('p', 'sheet-copy', t('confirmDismissTerminatedDirection', { agent: title, count })), buttons], { trigger });
     });
     actionSheet(title, [dismiss], anchor, trigger);
     return;
@@ -1461,9 +1537,8 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     color: item.terminatedAt ? 'var(--muted)' : stateToken(item.state, machine),
     sessionExpanded: sessions.has(key),
     teamExpanded: expandedTeams.has(teamKey),
-    open: item.terminatedAt ? () => {
-      if (item.team?.workers) toggleTeam();
-    } : item.sessionRecord ? toggleSession : () => openRecord(item),
+    open: item.terminatedAt ? () => openTerminatedHistory(item, row.querySelector('.record-open'))
+      : item.sessionRecord ? toggleSession : () => openRecord(item),
     toggleSession,
     toggleTeam,
     mountMenu: (container, actions) =>

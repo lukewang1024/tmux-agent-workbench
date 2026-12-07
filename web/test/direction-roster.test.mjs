@@ -76,3 +76,22 @@ test('pinned Executors and pin-only records remain visible in their saved order'
     assert.deepEqual(tree.map(({ agent, pin }) => [agent.id, pin]), [[pinnedOnly.id, 0], [executor.id, 1]]);
   }
 });
+
+test('dismissing a stopped Owner validates the whole direction before writing dismissals', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'wb-direction-dismiss-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const roster = new DirectionRoster(path);
+  const stopped = (agent, when) => ({ ...agent, exited: true, terminatedAt: when });
+  roster.apply([node('local', [owner], 1000), node('remote', [executor], 1000)], [assignment]);
+  roster.apply([node('local', [stopped(owner, 2000)], 2000), node('remote', [executor], 2000)], [assignment]);
+  assert.equal(roster.dismiss('local', owner.thread, 2000, [assignment], { cascade: 1 }), false);
+  const snapshots = [node('local', [stopped(owner, 2000)], 3000), node('remote', [stopped(executor, 3000)], 3000)];
+  roster.apply(snapshots, [assignment]);
+  assert.throws(() => roster.dismiss('local', owner.thread, 2000, [assignment], {
+    cascade: 1, authorize(id) { if (id === 'remote') throw new Error('forbidden'); },
+  }), /forbidden/);
+  assert.deepEqual(roster.apply(snapshots, [assignment]).map((machine) => machine.dismissedTerminations), [[], []]);
+  assert.equal(roster.dismiss('local', owner.thread, 2000, [assignment], { cascade: 1 }), true);
+  assert.deepEqual(new DirectionRoster(path).apply(snapshots, [assignment]).map((machine) =>
+    machine.dismissedTerminations.map(({ id }) => id)), [[owner.thread], [executor.thread]]);
+});
