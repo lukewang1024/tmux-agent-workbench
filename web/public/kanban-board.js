@@ -19,10 +19,6 @@ function assigneeHref(owner, executor) {
 
 export function taskAssigneeNode(owner, executor) { return (executor || owner)?.node ?? 'local'; }
 
-export function taskInMachine({ node = 'local' }, scope) {
-  return scope === 'all' || node === null || node === scope;
-}
-
 export function taskDeliveryPending(task) { return Boolean(task.delivery && !task.delivery.queuedAt); }
 
 export const taskStates = ['backlog', 'todo', 'in-progress', 'blocked', 'review', 'done'];

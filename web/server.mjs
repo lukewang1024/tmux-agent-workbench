@@ -809,12 +809,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }, filter));
     }
     if (path === '/api/kanban/index' && method === 'GET') {
+      const hidden = new Set(request.searchParams.getAll('hideMachine').slice(0, 64));
       const filter = kanbanFilter(session, request.searchParams.get('node'));
       const cards = [];
       let before;
       for (;;) {
         const page = await readKanban(req, session, { before }, filter);
-        for (const { id, title, state } of page.tasks) cards.push({ id, title, state });
+        for (const { id, title, state, node = 'local' } of page.tasks) {
+          if (node === null || !hidden.has(node)) cards.push({ id, title, state });
+        }
         if (page.next == null) return json(res, { tasks: cards });
         if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) {
           throw new Failure(502, 'Could not read the task board.');

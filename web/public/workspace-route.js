@@ -4,7 +4,7 @@ const referencePattern = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 export const workspacePathPattern = new RegExp('^/(?:(agents|sessions)(?:/(' + referencePattern
   + '))?|(kanban|tasks)(?:/([1-9]\\d{0,15}))?)/?$');
 const prefix = 'workbench.navigation-v1/';
-const machineKey = prefix + 'machine';
+const viewOptionsKey = prefix + 'options';
 
 export function parseWorkspacePath(path) {
   const match = workspacePathPattern.exec(path);
@@ -32,16 +32,16 @@ export function writeWorkspaceView(reference, access, view) {
   } catch {}
 }
 
-export function readWorkspaceMachine(access) {
+export function readWorkspaceOptions(access) {
   try {
-    const selected = JSON.parse(sessionStorage.getItem(machineKey));
-    if (selected?.access === access && typeof selected.machine === 'string') return selected.machine;
+    const saved = JSON.parse(sessionStorage.getItem(viewOptionsKey));
+    if (saved?.access === access) return saved.options || {};
   } catch {}
-  return 'all';
+  return {};
 }
 
-export function writeWorkspaceMachine(access, machine) {
-  try { sessionStorage.setItem(machineKey, JSON.stringify({ access, machine })); } catch {}
+export function writeWorkspaceOptions(access, options) {
+  try { sessionStorage.setItem(viewOptionsKey, JSON.stringify({ access, options })); } catch {}
 }
 
 export function clearWorkspaceViews() {

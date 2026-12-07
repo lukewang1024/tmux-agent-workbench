@@ -66,7 +66,7 @@ export class DirectionRoster {
             node: node.id, id: agent.id, thread: agent.thread, title: agent.title,
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
-            session: agent.session, fixedPin: agent.fixedPin,
+            session: agent.session, fixedPin: agent.fixedPin, state: agent.state,
             rosterOrder: orders.get(agent.id), rosterPin: pins.get(agent.id),
             ...(assignment && { rosterOwner: { node: assignment.ownerNode, direction: assignment.ownerDirection } }),
           };

@@ -1,4 +1,5 @@
-export function directionForest(machines, assignments, isHidden) {
+export function directionForest(machines, assignments, isHidden, sortMode) {
+  const ranks = { blocked: 4, done: 3, working: 2, idle: 1 };
   const entries = [];
   const owners = new Map();
   const panes = new Map();
@@ -68,8 +69,11 @@ export function directionForest(machines, assignments, isHidden) {
   }
   const priority = ({ agent, pin }) => agent.fixedPin && agent.session === 'Inbox' ? 0
     : agent.fixedPin && agent.session === 'Retrospective' ? 1 : pin !== undefined ? 2 : 3;
+  const rank = ({ agent, children }) => children.reduce((max, child) => Math.max(max, rank(child)), ranks[agent.state] || 0);
   const sort = (a, b) => priority(a) - priority(b)
     || (a.pin ?? Infinity) - (b.pin ?? Infinity)
+    || (sortMode === 'prioritized' ? rank(b) - rank(a)
+      : (a.agent.session || '').localeCompare(b.agent.session || ''))
     || (a.order ?? Infinity) - (b.order ?? Infinity)
     || Number(Boolean(b.agent.terminatedAt)) - Number(Boolean(a.agent.terminatedAt))
     || a.agent.title.localeCompare(b.agent.title);
