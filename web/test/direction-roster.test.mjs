@@ -63,3 +63,16 @@ test('a same-node subdirection retains its tmux parent and cyclic relationships 
   const cycle = directionForest([node('local', [{ ...parent, pane: { pane: '%2', directionParent: '%3' } }, child], 1)], [], () => false);
   assert.equal(cycle.length, 2);
 });
+
+test('pinned Executors and pin-only records remain visible in their saved order', () => {
+  const pinnedOnly = { id: 'standalone-pin', title: 'Terminal', state: 'unknown' };
+  const pinnedExecutor = { ...executor, pinOrderKey: 'executor-pin' };
+  const machines = [
+    node('local', [owner], 1),
+    node('remote', [executor], 1, { pinnedAgents: [pinnedOnly, pinnedExecutor] }),
+  ];
+  for (const scope of [machines, machines.slice(1)]) {
+    const tree = directionForest(scope, [assignment], () => true, 'prioritized');
+    assert.deepEqual(tree.map(({ agent, pin }) => [agent.id, pin]), [[pinnedOnly.id, 0], [executor.id, 1]]);
+  }
+});
