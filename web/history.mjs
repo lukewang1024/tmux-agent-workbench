@@ -253,6 +253,9 @@ const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n
 const legacyWatchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
 const bracketHeader = /^\[([^\[\]\r\n]{1,160})\][ \t]*\r?\n/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
+const agentMessageHeader = '[Workbench message] ';
+const taskMessageTypes = new Set(['task.assigned', 'task.updated', 'task.retirement-requested']);
+const senderRoles = new Set(['inbox', 'owner', 'executor', 'agent', 'operator']);
 
 function parseMetadata(text) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -261,6 +264,43 @@ function parseMetadata(text) {
 function reportTitle(title) {
   if (typeof title !== 'string') return undefined;
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
+}
+
+function agentMessage(message, thread) {
+  const line = message.text.indexOf('\n', agentMessageHeader.length);
+  if (line < 0) return message;
+  const header = parseMetadata(message.text.slice(agentMessageHeader.length, line));
+  const text = message.text.slice(line + 1);
+  if (header?.version !== 1 || !hasThread(header.recipient?.thread)
+      || (thread && thread !== header.recipient.thread)
+      || !senderRoles.has(header.sender?.role) || !text.trim()) return message;
+  const { id: messageId, type, sender, recipient } = header;
+  const metadata = { messageId, type };
+  const project = (workbench) => ({ ...message, role: 'workbench', text, workbench: { ...metadata, ...workbench } });
+
+  if (type === 'confirmation.resolved') {
+    const { confirmation: id, question } = header;
+    const title = reportTitle(header.title);
+    return hasThread(id) && messageId === `${id}:${recipient.thread}` && title
+      && typeof question === 'string' && question.trim()
+      ? project({ kind: 'confirmation', id, title, question }) : message;
+  }
+  if (!hasThread(messageId)) return message;
+  if (taskMessageTypes.has(type)) {
+    const { id, revision, title: rawTitle } = header.task || {};
+    const title = reportTitle(rawTitle);
+    return Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(revision) && revision > 0 && title
+      ? project({ kind: 'task', id, revision, title }) : message;
+  }
+  if (type !== 'direction.assigned' && type !== 'direction.reported') return message;
+  if (typeof sender.pane !== 'string' || !/^%\d+$/.test(sender.pane)
+      || !hasThread(sender.direction) || sender.direction !== recipient.direction
+      || sender.role !== (type === 'direction.assigned' ? 'owner' : 'executor')) return message;
+  return project({
+    kind: type === 'direction.assigned' ? 'assignment' : 'report',
+    pane: sender.pane, title: reportTitle(sender.title),
+    ...(hasThread(sender.thread) && { senderThread: sender.thread }),
+  });
 }
 
 function bracketedNotice(message) {
@@ -282,10 +322,11 @@ function bracketedNotice(message) {
     : message;
 }
 
-export function workbenchHistoryMessages(messages) {
+export function workbenchHistoryMessages(messages, { thread } = {}) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
+    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread);
     const task = kanbanNoticeHeader.exec(message.text);
     if (task) {
       const id = Number(task[1]);

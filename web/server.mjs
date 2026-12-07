@@ -1048,7 +1048,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         const text = stripGoalContext(message.text);
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
-      const timeline = workbenchHistoryMessages(messages).filter(({ workbench }) => workbench?.kind !== 'status');
+      const timeline = workbenchHistoryMessages(messages, { thread }).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { ...page, messages: timeline });
     }
     if (path === '/api/chat-queue' && method === 'GET') {
@@ -1058,7 +1058,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (queue.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
       const items = workbenchHistoryMessages(queue.items.map((item) => ({
         ...item, role: 'user', text: stripGoalContext(item.text),
-      }))).filter(({ workbench }) => workbench?.kind !== 'status');
+      })), { thread }).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { thread, items });
     }
     if (path === '/api/confirmations' && method === 'GET') {

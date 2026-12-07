@@ -160,6 +160,15 @@ test('gateway and connector bind paired identity, discover targets and deliver o
   const calls = [];
   const remoteCalls = [];
   const pending = [];
+  const delivery = {
+    task: 1, key: 'e4bc7ace-6fbe-43ef-a695-f48de4008776', node: 'other', direction: 'remote-id',
+    body: '[Workbench Task · 1 · revision 3]\nReview',
+    envelope: {
+      version: 1, id: 'e4bc7ace-6fbe-43ef-a695-f48de4008776', type: 'task.updated',
+      sender: { role: 'executor', title: 'Gateway Worker' }, recipient: { node: 'other', direction: 'remote-id' },
+      task: { id: 1, revision: 3, title: 'Review' }, body: '**Ready for review.**',
+    },
+  };
   let queueFailures = 1;
   const local = {
     cleanup() {},
@@ -180,7 +189,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
         default:
           calls.push(input);
           if (input.command?.command === 'update') {
-            pending.push({ task: 1, key: 'review:1:3', node: 'other', direction: 'remote-id', body: 'Review' });
+            pending.push(delivery);
           }
           return { accepted: true };
       }
@@ -253,7 +262,8 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     assert.equal(assignment.actor.node, 'other');
     assert.deepEqual(assignment.owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
     await eventually(() => pending.length === 0);
-    assert.equal(remoteCalls.filter(({ mode }) => mode === 'queue').length, 2);
+    assert.deepEqual(remoteCalls.filter(({ mode }) => mode === 'queue').map(({ notice }) => notice),
+      [delivery, delivery]);
     assert.equal(calls.filter(({ mode }) => mode === 'ack').length, 1);
 
     const own = { command: 'create', title: 'Direct intake', description: 'Verify the direction', node: 'local' };

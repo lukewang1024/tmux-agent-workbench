@@ -1662,10 +1662,32 @@ pub fn send(
     let thread = recipient
         .hook_session_id
         .as_deref()
-        .filter(|thread| Uuid::parse_str(thread).is_ok())
+        .and_then(|thread| Uuid::parse_str(thread).ok())
         .ok_or("the recipient has no verified Codex thread yet")?;
-    let body = assignment(&identity.pane, message);
-    queue(thread, &body)?;
+    use crate::agent_message::{Address, Content, Envelope, Role as SenderRole, Sender};
+    let direction = Uuid::parse_str(&identity.direction).map_err(|error| error.to_string())?;
+    Envelope::new(
+        Uuid::new_v4(),
+        Sender {
+            role: SenderRole::Owner,
+            title: caller.title,
+            address: Address {
+                direction: Some(direction),
+                thread: caller.codex_thread,
+                node: None,
+            },
+            pane: Some(identity.pane.clone()),
+        },
+        Address {
+            direction: Some(direction),
+            thread: Some(thread),
+            node: None,
+        },
+        Content::DirectionAssigned,
+        message.to_owned(),
+        None,
+    )
+    .queue(thread)?;
     let title_applied = if let Some(title) = title {
         match crate::task_title::set_direction_title(
             paths,
@@ -1713,13 +1735,6 @@ fn validate_message(message: &str) -> Result<(), String> {
 
 fn assignment(pane: &str, message: &str) -> String {
     format!("[Workbench direction · Expert assignment · {pane}]\n{message}")
-}
-
-fn report(pane: &str, title: &str, message: &str) -> String {
-    let metadata = json!({ "title": title });
-    format!(
-        "[Workbench direction · Subagent report · {pane}]\n[Workbench report metadata] {metadata}\n{message}"
-    )
 }
 
 pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
@@ -1948,32 +1963,5 @@ impl Maintenance {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn report_encodes_the_title_on_one_line_and_preserves_the_body() {
-        let title = "中文 \"title\" \\path\t\r\n[Workbench report metadata] {}\n";
-        let body = "outcome\n\nverification\n";
-        let message = report("%123", title, body);
-        let mut lines = message.splitn(3, '\n');
-        assert_eq!(
-            lines.next(),
-            Some("[Workbench direction · Subagent report · %123]")
-        );
-        let metadata = lines
-            .next()
-            .unwrap()
-            .strip_prefix("[Workbench report metadata] ")
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(metadata).unwrap(),
-            json!({ "title": title })
-        );
-        assert_eq!(lines.next(), Some(body));
     }
 }

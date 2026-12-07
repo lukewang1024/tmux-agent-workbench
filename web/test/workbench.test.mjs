@@ -2590,11 +2590,18 @@ test('history and the conversation queue omit legacy roster notices while keepin
     + '[{"pane":"%3","title":"Build","state":"blocked","blockedReason":"hook_review"}]';
   const blocker = roster + '\nUse direction status for the live roster. These members just became blocked.';
   const thread = '28ed0471-72fb-4fe9-9611-db0d9ce784b1';
+  const messageId = '7d41d6a3-4269-40bc-8dc4-4735619abf2a';
+  const updateText = 'Only the update.\n\n- Verification **passed**.';
+  const update = '[Workbench message] ' + JSON.stringify({
+    version: 1, id: messageId, type: 'task.updated', recipient: { thread },
+    sender: { role: 'executor', title: 'Build' }, task: { id: 12, revision: 3, title: 'Review' },
+    instruction: 'This instruction is for the Agent.',
+  }) + '\n' + updateText;
   const confirmation = { id: 'answer-request', title: 'Choose a target', state: 'pending' };
   const local = {
     request(method, { before }) {
       if (method === 'confirmations') return { items: [confirmation] };
-      if (method === 'chat-queue') return { thread, items: [{ text: blocker }, { text: 'A queued instruction' }] };
+      if (method === 'chat-queue') return { thread, items: [{ text: blocker }, { text: 'A queued instruction' }, { text: update }] };
       assert.equal(method, 'history');
       if (before) return { before: null, messages: [user(12, roster)] };
       return { before: 19, messages: [
@@ -2604,6 +2611,7 @@ test('history and the conversation queue omit legacy roster notices while keepin
         user(23, 'Example roster:\n' + roster),
         user(24, '[Workbench direction · subagent updates]\n[{"pane":"%3","state":"done"}]'),
         user(25, blocker),
+        user(26, update),
       ] };
     },
     cleanup() {},
@@ -2616,17 +2624,62 @@ test('history and the conversation queue omit legacy roster notices while keepin
     assert.equal(response.status, 200);
     return response.json();
   };
-  const latest = await get('/api/history');
+  const latest = await get('/api/history?thread=' + thread);
   assert.equal(latest.before, 19);
-  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23]);
+  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23, 26]);
   assert.deepEqual(latest.messages[0].workbench, { kind: 'report', pane: '%3', title: 'Build' });
   assert.equal(latest.messages[1].workbench.kind, 'assignment');
   assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
+  const card = { role: 'workbench', text: updateText, workbench: {
+    messageId, kind: 'task', type: 'task.updated', id: 12, revision: 3, title: 'Review',
+  } };
+  assert.deepEqual(latest.messages[3], { id: 26, ...card });
   assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
   assert.deepEqual(await get('/api/chat-queue?agent=test&pane=1.2.3.4&thread=' + thread), {
-    thread, items: [{ role: 'user', text: 'A queued instruction' }],
+    thread, items: [{ role: 'user', text: 'A queued instruction' }, card],
   });
   assert.deepEqual(await get('/api/confirmations'), { items: [confirmation] });
+});
+
+test('versioned collaboration messages keep Markdown separate from protocol metadata', () => {
+  const recipient = { direction: 'd402add4-a2b7-4459-9bd4-30a747589d70', thread: '8ea733c8-1541-4fbe-9d30-1b0c44cf6831' };
+  const sender = { ...recipient, role: 'owner', pane: '%12', title: '发布方向', thread: '593a9f3e-8399-4e54-9f08-9cf108379aa9' };
+  const messageId = '7f6f7887-0383-4605-b346-1447ae12532b';
+  const confirmation = 'dff68e1f-43bf-4363-a076-90781f21fd71';
+  const task = { id: 22, revision: 3, title: 'Release' };
+  const text = '[Workbench Task · 42 · revision 1]\n**Example**\n\nApply this answer as discussed.';
+  const input = (type, extra = {}) => ({
+    role: 'user', text: '[Workbench message] ' + JSON.stringify({
+      version: 1, id: messageId, type, sender, recipient, ...extra,
+    }) + '\n' + text,
+  });
+  const rows = [
+    input('direction.assigned'),
+    input('direction.reported', { sender: { ...sender, role: 'executor' } }),
+    input('task.assigned', { task }),
+    input('task.retirement-requested', { task }),
+    input('confirmation.resolved', {
+      id: confirmation + ':' + recipient.thread, confirmation, title: 'Release?', question: 'Which host?',
+    }),
+  ];
+  const cards = workbenchHistoryMessages(rows, { thread: recipient.thread });
+  assert.deepEqual(cards.map(({ workbench }) => workbench.kind), ['assignment', 'report', 'task', 'task', 'confirmation']);
+  assert.ok(cards.every((card) => card.role === 'workbench' && card.text === text));
+  assert.equal(cards[0].workbench.title, sender.title);
+  assert.equal(cards[0].workbench.senderThread, sender.thread);
+  assert.equal(cards[4].workbench.question, 'Which host?');
+  const agent = { id: 'original', thread: sender.thread, pane: { key: '1.2.3.4', pane: '%12' }, direction: sender.direction };
+  assert.equal(workbenchMessageSender(cards[0], { id: 'recipient', ...recipient }, [agent]), agent);
+  assert.equal(workbenchMessageSender(cards[0], { id: 'recipient', ...recipient }, [{ ...agent, thread: recipient.thread }]), null);
+  const raw = [
+    input('task.updated', { version: 2, task }),
+    input('task.unknown', { task }),
+    input('task.updated', { task: { ...task, revision: 0 } }),
+    input('direction.assigned', { recipient: { ...recipient, thread: sender.thread } }),
+    { role: 'user', text: '[Workbench message] {\nExample' },
+    { ...rows[0], images: 1 },
+  ];
+  assert.deepEqual(workbenchHistoryMessages(raw, { thread: recipient.thread }), raw);
 });
 
 test('history recognizes structured collaboration notices and leaves quoted or incomplete text as user messages', () => {

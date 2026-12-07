@@ -341,6 +341,7 @@ mod tests {
             key: None,
             body: None,
             sender_thread: None,
+            envelope: None,
         });
         let board = State {
             tasks: [

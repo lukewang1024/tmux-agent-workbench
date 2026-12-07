@@ -3236,9 +3236,13 @@ test('chat commands work from the keyboard, history preferences persist, and not
     { id: 7, role: 'user', text: '[Workbench direction · User assignment]\nCheck the release.' },
     { id: 8, role: 'user', text: '[Workbench direction · Subagent report · %7]\nChecks complete.' },
     { id: 9, role: 'user', text: '[Workbench Inbox · 用户补充]\nKeep this in the original direction.' },
-    { id: 10, role: 'user', text: '[Workbench confirmation · Resolved · 28ed0471-72fb-4fe9-9611-db0d9ce784b1]'
-      + '\nVerify #15\n\nQuestion: Can we proceed?\n\nAnswer: **Yes.**\n\n'
-      + 'Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.' },
+    { id: 10, role: 'user', text: '[Workbench message] ' + JSON.stringify({
+      version: 1, id: '28ed0471-72fb-4fe9-9611-db0d9ce784b1:' + agent.thread,
+      type: 'confirmation.resolved', sender: { role: 'operator', title: 'Workbench operator' },
+      recipient: { thread: agent.thread }, confirmation: '28ed0471-72fb-4fe9-9611-db0d9ce784b1',
+      title: 'Verify #15', question: 'Can we proceed?', taskId: 15,
+      instruction: 'Apply this answer once. If already handled, do not repeat the action.',
+    }) + '\n**Yes.**' },
     { id: 11, role: 'user', text: '[自动巡检 watch-fixture01] Scheduled check found a new result.\nhttps://example.com/check/42\n通知编号 watch-fixture01' },
     { id: 12, role: 'user', text: '[Workbench direction · Expert scope update · %7] Recheck the result.' },
     { id: 13, role: 'user', text: '[Workbench 跨方向依赖 · Sample]\nCheck https://example.com/status' },

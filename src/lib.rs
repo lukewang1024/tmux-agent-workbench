@@ -1,3 +1,4 @@
+mod agent_message;
 pub mod attachment;
 pub mod auto_split;
 pub mod checkpoint;

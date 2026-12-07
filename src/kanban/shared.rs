@@ -231,6 +231,8 @@ pub(super) struct Notice {
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sender_thread: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope: Option<agent_message::Envelope>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     handoff: bool,
 }
@@ -425,6 +427,7 @@ fn handoff(
                 thread: recipient,
                 body: body.clone(),
                 sender_thread: None,
+                envelope: None,
                 handoff: true,
             });
         }
@@ -659,6 +662,7 @@ fn record_executor_transfer(
         thread,
         body: body.clone(),
         sender_thread: None,
+        envelope: None,
         handoff: true,
     })
     .collect();
@@ -698,27 +702,17 @@ fn ack_handoff(paths: &Paths, key: Uuid) -> Result<Value, String> {
 }
 
 pub(super) fn remote_notice(task: &Task, delivery: &Delivery) -> Option<Notice> {
-    let owner = task.owner.as_ref()?;
-    let (node, direction, thread) = match delivery.to {
-        Destination::DirectionOwner => (owner.node.as_ref()?, owner.direction, None),
-        Destination::WindowSubagent => {
-            let executor = task.executor.as_ref()?;
-            (
-                executor.node.as_ref()?,
-                executor.direction.unwrap_or(owner.direction),
-                Some(executor.thread),
-            )
-        }
-    };
+    let address = task.notice_address(delivery.to)?;
     Some(Notice {
         task: task.id,
         key: delivery.key?,
-        node: node.clone(),
-        direction,
-        thread,
+        node: address.node?,
+        direction: address.direction?,
+        thread: address.thread,
         body: notice_body(task, delivery),
         sender_thread: delivery.sender_thread,
         handoff: false,
+        envelope: delivery.envelope.clone(),
     })
 }
 
@@ -735,6 +729,23 @@ fn ack(paths: &Paths, id: u64, key: Uuid) -> Result<Value, String> {
 }
 
 fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Value, String> {
+    let invalid_envelope = notice.envelope.as_ref().is_some_and(|envelope| {
+        let header = &envelope.header;
+        let address = &header.recipient;
+        notice.handoff
+            || header.version != agent_message::VERSION
+            || header.id != notice.key.to_string()
+            || header.content.task().is_none_or(|task| {
+                task.id != notice.task || task.revision == 0 || task.title.trim().is_empty()
+            })
+            || header.sender.address.thread != notice.sender_thread
+            || address.node.as_deref() != Some(notice.node.as_str())
+            || address.direction != Some(notice.direction)
+            || address.thread != notice.thread
+            || envelope.body.len() > 16_384
+            || envelope.body.trim().is_empty()
+            || envelope.body.contains('\0')
+    });
     let header_ok = if notice.handoff {
         notice.body.starts_with("[Workbench Executor handoff")
     } else {
@@ -745,6 +756,7 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
     if !valid_node(&notice.node)
         || (notice.node == "local" && !notice.handoff)
         || !header_ok
+        || invalid_envelope
         || notice.body.len() > 16_384
         || notice.body.contains('\0')
     {
@@ -769,6 +781,12 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
             };
             if notice.handoff {
                 direction::queue_verified(paths, server, thread, &notice.body)?;
+            } else if let Some(envelope) = &notice.envelope {
+                if envelope.header.sender.address.thread != Some(thread)
+                    || envelope.header.sender.address.node.as_deref() != Some(notice.node.as_str())
+                {
+                    envelope.queue(thread)?;
+                }
             } else if notice.sender_thread != Some(thread) {
                 direction::queue(&thread.to_string(), &notice.body)?;
             }
@@ -1325,6 +1343,12 @@ mod tests {
         assert_eq!(task["state"], "todo");
         let root_notice = pending();
         assert_eq!(root_notice[0]["node"], "owner-host");
+        assert_eq!(root_notice[0]["envelope"]["id"], root_notice[0]["key"]);
+        assert_eq!(root_notice[0]["envelope"]["type"], "task.assigned");
+        assert_eq!(
+            root_notice[0]["envelope"]["recipient"]["direction"],
+            owner_dir.to_string()
+        );
         assert_eq!(pending(), root_notice);
 
         let mut impostor = owner.clone();
@@ -1383,6 +1407,20 @@ mod tests {
         for (index, item) in worker_notices.as_array().unwrap().iter().enumerate() {
             assert_eq!(item["node"], "owner-host");
             assert_eq!(item["sender_thread"], thread.to_string());
+            let envelope = &item["envelope"];
+            assert_eq!(envelope["id"], item["key"]);
+            assert_eq!(envelope["version"], agent_message::VERSION);
+            assert_eq!(envelope["type"], "task.updated");
+            assert_eq!(envelope["sender"]["node"], "executor-host");
+            assert_eq!(envelope["sender"]["thread"], thread.to_string());
+            assert_eq!(envelope["recipient"]["node"], "owner-host");
+            assert_eq!(envelope["task"]["revision"], index + 4);
+            assert!(
+                !envelope["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Verify on another machine")
+            );
             let body = item["body"].as_str().unwrap();
             assert!(body.starts_with(&format!("[Workbench Task · {id} · revision {}]", index + 4)));
             assert!(!body.contains("Verify on another machine"));

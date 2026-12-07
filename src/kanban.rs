@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{direction, paths::Paths, server::ServerIdentity, state_file};
+use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
 mod popup;
 mod settle;
@@ -157,6 +157,26 @@ impl Actor {
             node: None,
         }
     }
+
+    fn message_sender(&self) -> agent_message::Sender {
+        let role = match self.role {
+            ActorRole::Inbox => agent_message::Role::Inbox,
+            ActorRole::Owner => agent_message::Role::Owner,
+            ActorRole::Worker => agent_message::Role::Executor,
+            ActorRole::Retrospective => agent_message::Role::Agent,
+            ActorRole::Observer => agent_message::Role::Operator,
+        };
+        agent_message::Sender {
+            role,
+            title: self.title.clone(),
+            address: agent_message::Address {
+                node: self.node.clone(),
+                direction: self.direction,
+                thread: self.thread,
+            },
+            pane: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,6 +217,14 @@ struct Delivery {
     body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sender_thread: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope: Option<agent_message::Envelope>,
+}
+
+enum NoticeKind {
+    Assignment,
+    Update(Status),
+    Retirement,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -355,7 +383,31 @@ impl Task {
         })
     }
 
-    fn notify(&mut self, to: Destination, actor: &Actor, body: String) {
+    fn notice_address(&self, to: Destination) -> Option<agent_message::Address> {
+        let owner = self.owner.as_ref()?;
+        Some(match to {
+            Destination::DirectionOwner => agent_message::Address {
+                node: owner.node.clone(),
+                direction: Some(owner.direction),
+                thread: None,
+            },
+            Destination::WindowSubagent => {
+                let executor = self.executor.as_ref()?;
+                agent_message::Address {
+                    node: executor.node.clone(),
+                    direction: Some(executor.direction.unwrap_or(owner.direction)),
+                    thread: Some(executor.thread),
+                }
+            }
+        })
+    }
+
+    fn notify(&mut self, to: Destination, actor: &Actor, kind: NoticeKind) {
+        let address = self
+            .notice_address(to)
+            .expect("notice targets a verified assignee");
+        let key = Uuid::new_v4();
+        let (envelope, legacy_body) = task_notice(self, kind, key, actor, address);
         if let Some(previous) = self
             .delivery
             .take()
@@ -366,9 +418,10 @@ impl Task {
         self.delivery = Some(Delivery {
             to,
             queued_at: None,
-            key: Some(Uuid::new_v4()),
-            body: Some(body),
+            key: Some(key),
+            body: Some(legacy_body),
             sender_thread: actor.thread,
+            envelope: Some(envelope),
         });
     }
 
@@ -401,6 +454,7 @@ impl Task {
         {
             notice.queued_at = Some(now());
             notice.body = None;
+            notice.envelope = None;
             return true;
         }
         if let Some(index) = self
@@ -442,7 +496,7 @@ impl Task {
         }
         self.record(actor, "retirement-requested", None);
         self.clear_executor_notices();
-        self.notify(Destination::WindowSubagent, actor, retirement_notice(self));
+        self.notify(Destination::WindowSubagent, actor, NoticeKind::Retirement);
         Ok(())
     }
 
@@ -505,13 +559,13 @@ impl Task {
             self.notify(
                 Destination::DirectionOwner,
                 actor,
-                update_notice(self, previous),
+                NoticeKind::Update(previous),
             );
         } else if self.executor.is_some() {
             self.notify(
                 Destination::WindowSubagent,
                 actor,
-                update_notice(self, previous),
+                NoticeKind::Update(previous),
             );
         }
         Ok(true)
@@ -635,9 +689,23 @@ fn dispatch_notice(
     let Some(thread) = thread else {
         return Ok(task);
     };
-    if notice.sender_thread != Some(thread)
-        && direction::queue(&thread.to_string(), &notice_body(&task, notice)).is_err()
-    {
+    let result = if let Some(envelope) = &notice.envelope {
+        if task.notice_address(notice.to).as_ref() != Some(&envelope.header.recipient) {
+            return Err("the task message no longer matches its assignee".into());
+        }
+        if envelope.header.sender.address.thread == Some(thread)
+            && envelope.header.sender.address.node.is_none()
+        {
+            Ok(())
+        } else {
+            envelope.queue(thread)
+        }
+    } else if notice.sender_thread == Some(thread) {
+        Ok(())
+    } else {
+        direction::queue(&thread.to_string(), &notice_body(&task, notice))
+    };
+    if result.is_err() {
         return Ok(task);
     }
     state_file::update(path, |board: &mut State| {
@@ -653,7 +721,7 @@ fn notice_body(task: &Task, notice: &Delivery) -> String {
 
 fn legacy_notice(task: &Task) -> String {
     if task.retirement_pending() {
-        return retirement_notice(task);
+        return legacy_task_text(task, RETIREMENT_TEXT, &retirement_instruction(task), "\n");
     }
     if task
         .history
@@ -661,37 +729,107 @@ fn legacy_notice(task: &Task) -> String {
         .is_some_and(|event| event.kind == "updated")
     {
         // Older outboxes did not record which event triggered delivery.
-        return update_notice_message(task, "The task has an update.");
+        return legacy_task_text(
+            task,
+            "The task has an update.",
+            &update_instruction(task.id),
+            "\n\n",
+        );
     }
-    assignment_notice(task)
-}
-
-fn retirement_notice(task: &Task) -> String {
-    format!(
-        "[Workbench Task · {} · revision {}]\n{}\n\nThe Owner accepted the result and asked you to reflect and end your Executor session.\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire {} --revision {} --note 'Reflection'. Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.",
-        task.id, task.revision, task.title, task.id, task.revision,
+    legacy_task_text(
+        task,
+        &assignment_text(task),
+        &assignment_instruction(task.id),
+        "\n\n",
     )
 }
 
-fn assignment_notice(task: &Task) -> String {
+fn task_notice(
+    task: &Task,
+    kind: NoticeKind,
+    key: Uuid,
+    actor: &Actor,
+    address: agent_message::Address,
+) -> (agent_message::Envelope, String) {
+    use agent_message::Content;
+    let reference = agent_message::TaskRef {
+        id: task.id,
+        revision: task.revision,
+        title: task.title.clone(),
+    };
+    let (content, body, instruction, separator) = match kind {
+        NoticeKind::Assignment => (
+            Content::TaskAssigned { task: reference },
+            assignment_text(task),
+            assignment_instruction(task.id),
+            "\n\n",
+        ),
+        NoticeKind::Update(previous) => (
+            Content::TaskUpdated { task: reference },
+            task_update_text(task, previous),
+            update_instruction(task.id),
+            "\n\n",
+        ),
+        NoticeKind::Retirement => (
+            Content::TaskRetirementRequested { task: reference },
+            RETIREMENT_TEXT.to_owned(),
+            retirement_instruction(task),
+            "\n",
+        ),
+    };
+    let legacy = legacy_task_text(task, &body, &instruction, separator);
+    (
+        agent_message::Envelope::new(
+            key,
+            actor.message_sender(),
+            address,
+            content,
+            body,
+            Some(instruction),
+        ),
+        legacy,
+    )
+}
+
+const RETIREMENT_TEXT: &str =
+    "The Owner accepted the result and asked you to reflect and end your Executor session.";
+
+fn retirement_instruction(task: &Task) -> String {
+    format!(
+        "Record lessons and unresolved follow-up with tmux-agent-workbench kanban retire {} --revision {} --note 'Reflection'. Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.",
+        task.id, task.revision
+    )
+}
+
+fn legacy_task_text(task: &Task, body: &str, instruction: &str, separator: &str) -> String {
+    format!(
+        "[Workbench Task · {} · revision {}]\n{}\n\n{body}{separator}{instruction}",
+        task.id, task.revision, task.title,
+    )
+}
+
+fn assignment_text(task: &Task) -> String {
     let context = task
         .history
         .last()
         .and_then(|event| event.note.as_deref())
         .unwrap_or_default();
+    format!("{}\n\n{context}", task.description)
+}
+
+fn assignment_instruction(id: u64) -> String {
     format!(
-        "[Workbench Task · {} · revision {}]\n{}\n\n{}\n\n{}\n\nRead this card with tmux-agent-workbench kanban show {}. Update it with your current revision. If you already acted on this notification, do not repeat the action.",
-        task.id, task.revision, task.title, task.description, context, task.id,
+        "Read this card with tmux-agent-workbench kanban show {id}. Update it with your current revision. If you already acted on this notification, do not repeat the action."
     )
 }
 
-fn update_notice(task: &Task, previous: Status) -> String {
+fn task_update_text(task: &Task, previous: Status) -> String {
     let note = task
         .history
         .last()
         .and_then(|event| event.note.as_deref())
         .unwrap_or_default();
-    let state = if task.state != previous {
+    if task.state != previous {
         let state = format!(
             "Status: {} → {}.",
             popup::label(previous),
@@ -704,14 +842,12 @@ fn update_notice(task: &Task, previous: Status) -> String {
         }
     } else {
         note.to_owned()
-    };
-    update_notice_message(task, &state)
+    }
 }
 
-fn update_notice_message(task: &Task, update: &str) -> String {
+fn update_instruction(id: u64) -> String {
     format!(
-        "[Workbench Task · {} · revision {}]\n{}\n\n{}\n\nView this card with tmux-agent-workbench kanban show {}. Do not reply or update the card just to acknowledge this notice.",
-        task.id, task.revision, task.title, update, task.id,
+        "View this card with tmux-agent-workbench kanban show {id}. Do not reply or update the card just to acknowledge this notice."
     )
 }
 
@@ -1180,7 +1316,7 @@ fn create_task(
             if let Some(executor) = executor {
                 task.record(actor, "delegated", Some(executor.title.clone()));
                 task.executor = Some(executor);
-                task.notify(Destination::WindowSubagent, actor, assignment_notice(&task));
+                task.notify(Destination::WindowSubagent, actor, NoticeKind::Assignment);
             }
         }
         board.tasks.insert(id, task.clone());
@@ -1378,7 +1514,7 @@ fn run_as(
                 task.state = Status::Todo;
                 task.record(&actor, "assigned", Some(owner.name.clone()));
                 task.owner = Some(owner);
-                task.notify(Destination::DirectionOwner, &actor, assignment_notice(task));
+                task.notify(Destination::DirectionOwner, &actor, NoticeKind::Assignment);
                 Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
@@ -1419,7 +1555,7 @@ fn run_as(
                 task.record(&actor, "delegated", Some(executor.title.clone()));
                 task.clear_executor_notices();
                 task.executor = Some(executor.clone());
-                task.notify(Destination::WindowSubagent, &actor, assignment_notice(task));
+                task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
                 Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
