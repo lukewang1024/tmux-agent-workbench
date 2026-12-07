@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
@@ -336,6 +337,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const remote = new Map();
   const tasks = sharedTasks ? new SharedTasks(local, node, () => remote.keys()) : null;
   const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
+  const closingTargets = new Set();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -499,6 +501,80 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!inventory.has(id)) inventory.set(id, { id, name: id, state: 'pending', fabric: discovered.get(executor) || 'unknown' });
     }
     return [{ id: 'local', name: localName, state: 'online' }, ...inventory.values()];
+  }
+
+  async function planDirectionClose(req, session, target, catalog, owner) {
+    const assignments = directionRoster
+      ? await local.directionAssignments?.() || [] : [];
+    const related = owner.expert ? assignments.filter(({ ownerNode, ownerDirection }) =>
+      ownerNode === target.node && ownerDirection === owner.direction) : [];
+    const peers = new Map();
+    for (const { executorNode, terminatedAt } of related) {
+      if (executorNode !== target.node) peers.set(executorNode, peers.get(executorNode) || !terminatedAt);
+    }
+    const snapshot = (id, records) => ({
+      ...records, id, state: 'online', catalogObservedAt: Date.now(),
+    });
+    const nodes = [snapshot(target.node, catalog), ...await Promise.all([...peers].map(async ([id, needsLive]) => {
+      grantNode(session, id, true);
+      if (!needsLive && !catalogNode(id)) return { id, state: 'offline' };
+      const records = await requestNode(req, session, id, 'catalog', { fresh: true }, true);
+      if (!records.snapshotAvailable) throw new Failure(503, 'An Executor’s machine is unavailable. Try again when it is online.');
+      return snapshot(id, records);
+    }))];
+    const current = directionRoster?.apply(nodes, assignments) || nodes;
+    const plan = directionClosePlan(current, related, target.node, owner);
+    for (const member of [...plan.executors, ...plan.stopped]) grantNode(session, member.node, true);
+    return plan;
+  }
+
+  async function closeWorkspaceTarget(req, session, input) {
+    const { previewDirection, directionConfirmation, ...target } = input;
+    grantNode(session, target.node, true);
+    if (!directionRoster && !previewDirection && !directionConfirmation) {
+      return requestNode(req, session, target.node, 'close-target', target, true);
+    }
+    if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
+        || (previewDirection !== undefined && previewDirection !== true)
+        || (directionConfirmation !== undefined && (typeof directionConfirmation !== 'string'
+          || !/^[0-9a-f]{64}$/.test(directionConfirmation)))) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    const key = target.node + '/' + target.pane;
+    if (closingTargets.has(key)) throw new Failure(409, 'This target is already closing.');
+    if (!previewDirection) closingTargets.add(key);
+    try {
+      const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+      const agents = agentsClosedBy(catalog, target);
+      const owner = directionCloseRoot(agents, target.scope);
+      if (owner && target.scope === 'session') {
+        const group = catalog.sessions?.find(({ id }) => id === target.session);
+        if (!group?.canClose || (group.closeKey || group.pane?.key) !== target.pane) {
+          throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+        }
+      }
+      const plan = owner && await planDirectionClose(req, session, target, catalog, owner);
+      if ((previewDirection || directionConfirmation) && !plan) {
+        throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+      }
+      if (previewDirection) return { executorCount: plan.executors.length, token: plan.token };
+      if ((directionConfirmation || plan?.executors.length) && directionConfirmation !== plan?.token) {
+        throw new Failure(409, 'The direction changed. Open Close direction again to confirm its Executors.');
+      }
+      const alreadyCovered = new Set(agents.map(({ id }) => id));
+      for (const { node, agent } of plan?.executors || []) {
+        if (node === target.node && alreadyCovered.has(agent.id)) continue;
+        await requestNode(req, session, node, 'close-target',
+          { node, scope: 'agent', agent: agent.id, pane: agent.pane.key }, true);
+        directionRoster?.recordClose(node, [agent]);
+      }
+      const result = await requestNode(req, session, target.node, 'close-target', target, true);
+      directionRoster?.recordClose(target.node, agents.length || target.scope !== 'agent' ? agents : [{ id: target.agent }]);
+      for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
+      return result;
+    } finally {
+      if (!previewDirection) closingTargets.delete(key);
+    }
   }
 
   async function completionCatalogs(after, pending) {
@@ -948,13 +1024,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const { node: id, name } = await body(req);
       return json(res, await requestNode(req, session, id, 'create-session', { name }, true), 201);
     }
+    if (path === '/api/close' && method === 'POST') {
+      return json(res, await closeWorkspaceTarget(req, session, await body(req)));
+    }
     const operation = {
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
       '/api/subdirections': 'add-subdirection',
       '/api/move-agent': 'move-agent',
-      '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
       '/api/confirmations': 'resolve-confirmation',
     }[path];

@@ -1,4 +1,4 @@
-import { directionForest } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
+import { directionDescendants, directionForest } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
@@ -530,12 +530,13 @@ function pathWith(path, query) {
   return path + '?' + new URLSearchParams(query);
 }
 
-function showSheet(title, contents, { navigation = false, ...options } = {}) {
+function showSheet(title, contents, { navigation = false, wide = false, ...options } = {}) {
   workspaceSearch.close();
   pickerSheet.close();
   byId('sheet-title').textContent = title;
   byId('close').hidden = navigation;
   byId('navigation-actions').hidden = !navigation;
+  byId('overlay').toggleAttribute('data-wide', wide);
   byId('sheet-body').replaceChildren(...contents);
   mainSheet.open(options);
 }
@@ -1158,25 +1159,37 @@ function agentCloseWarning({ node, agent, pane }) {
   return t(warnings[record?.state] || 'closeAgentChecking');
 }
 
-function confirmClose(title, machine, payload, risk = null) {
+function confirmClose(title, machine, payload, { direction = false, risk = null, plan = null } = {}) {
   const agent = payload.scope === 'agent';
   const group = payload.scope === 'window' || payload.scope === 'session';
   const [action, warning] = closeLabels[payload.scope];
-  const label = t(action);
+  const label = t(direction && agent ? 'closeDirection' : action);
+  const executorCount = plan?.executorCount || 0;
   const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
-  const submit = button(risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
-    if (agent && !risk) {
+  const submit = button(executorCount ? t('closeDirectionAndExecutors') : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
+    submit.disabled = true;
+    let confirmed = plan;
+    if (direction && !confirmed) {
+      try { confirmed = await api('/api/close', 'POST', { ...payload, previewDirection: true }); }
+      catch (error) { submit.disabled = false; toast(error.message); return; }
+      if (!mainSheet.isOpen || !form.isConnected) return;
+      const warning = agent ? agentCloseWarning(payload) : null;
+      if (confirmed.executorCount || warning) {
+        confirmClose(title, machine, payload, { direction, risk: warning, plan: confirmed });
+        return;
+      }
+    } else if (agent && !risk && !confirmed) {
       const warning = agentCloseWarning(payload);
       if (warning) {
-        confirmClose(title, machine, payload, warning);
+        confirmClose(title, machine, payload, { risk: warning });
         return;
       }
     }
-    submit.disabled = true;
+    const request = confirmed ? { ...payload, directionConfirmation: confirmed.token } : payload;
     if (group) {
       try {
-        await api('/api/close', 'POST', payload);
+        await api('/api/close', 'POST', request);
         if (form.isConnected) closeSheet();
         await refresh(true);
         if (route === 'sessions' && document.activeElement === document.body) focus('list-heading');
@@ -1200,7 +1213,7 @@ function confirmClose(title, machine, payload, risk = null) {
       save('replaceState');
     }
     const revision = viewRevision;
-    const change = changeWorkspace('close', payload, { confirmed() {
+    const change = changeWorkspace('close', request, { confirmed() {
       if (!agent) {
         for (const [record, pane] of selectedPane) {
           if (record.startsWith(payload.node + '/') && pane === payload.pane) selectedPane.delete(record);
@@ -1218,15 +1231,18 @@ function confirmClose(title, machine, payload, risk = null) {
   });
   form.append(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
-  const copy = make('p', 'sheet-copy', risk || t(payload.linked ? 'confirmLinkedWindowClose' : warning));
-  showSheet(risk ? t('confirmAgentCloseAgain') : label, [target, copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
+  const copy = [];
+  if (executorCount) copy.push(make('p', 'sheet-copy', t('confirmCloseExecutors', { count: executorCount })));
+  if (risk || !executorCount) copy.push(make('p', 'sheet-copy', risk || t(payload.linked ? 'confirmLinkedWindowClose' : warning)));
+  showSheet(executorCount ? t('confirmDirectionCloseAgain') : risk ? t('confirmAgentCloseAgain') : label,
+    [target, ...copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
   cancel.focus();
 }
 
-function closeChoice(title, machine, payload, allowed, exited = false) {
-  const row = choice(t(closeLabels[payload.scope][0]),
+function closeChoice(title, machine, payload, allowed, exited = false, direction = false) {
+  const row = choice(t(direction && payload.scope === 'agent' ? 'closeDirection' : closeLabels[payload.scope][0]),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
-    () => confirmClose(title, machine, payload));
+    () => confirmClose(title, machine, payload, { direction }));
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
@@ -1268,13 +1284,8 @@ function showMoveDestinations(item, machine, title, anchor, trigger) {
 }
 
 function stoppedDescendantCount(item, machine) {
-  const root = directionForest(machines, directionAssignments, () => false, undefined, { separatePins: false })
-    .find((entry) => entry.machine.id === machine.id && entry.agent.id === item.id);
-  const descendants = [...(root?.children || [])];
-  for (const entry of descendants) {
-    if (!entry.agent.terminatedAt) return 0;
-    descendants.push(...entry.children);
-  }
+  const descendants = directionDescendants(machines, directionAssignments, machine.id, item.id);
+  if (descendants.some(({ agent }) => !agent.terminatedAt)) return 0;
   return descendants.filter(({ dismissed }) => !dismissed).length;
 }
 
@@ -1299,7 +1310,7 @@ function openTerminatedHistory(item, trigger) {
   let before;
   const older = button(t('olderArchivedMessages'), 'secondary', load);
   older.hidden = true;
-  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), status, older, transcript], { trigger });
+  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), status, older, transcript], { trigger, wide: true });
   void load();
 
   async function load() {
@@ -1351,15 +1362,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   if (item.terminatedAt) {
     if (!canWrite()) return;
     const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
-    const dismiss = choice(t('dismissTerminatedAgent'), '', () => {
-      if (!count) return dismissTerminated(item, machine);
-      const heading = t('dismissTerminatedDirection');
-      const buttons = make('div', 'confirm-actions');
-      const submit = button(heading, 'secondary danger', () => dismissTerminated(item, machine, count));
-      buttons.append(button(t('cancel'), 'secondary', closeSheet),
-        button(t('dismissOwnerOnly'), 'secondary', () => dismissTerminated(item, machine)), submit);
-      showSheet(heading, [make('p', 'sheet-copy', t('confirmDismissTerminatedDirection', { agent: title, count })), buttons], { trigger });
-    });
+    const dismiss = choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count));
     actionSheet(title, [dismiss], anchor, trigger);
     return;
   }
@@ -1371,7 +1374,9 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const closeKey = item.closeKey || item.pane?.key;
   if (canWrite() && session && closeKey && machine.state === 'online' && typeof item.canClose === 'boolean') {
     const payload = { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
-    actions.push(closeChoice(title, machine.name, payload, item.canClose));
+    const direction = machine.agents?.some((agent) => !agent.exited && !agent.stale && Boolean(agent.direction)
+      && isDirectionOwner(agent) && agent.pane?.session === item.id && !agent.pane.linked);
+    actions.push(closeChoice(title, machine.name, payload, item.canClose, false, direction));
   }
   if (!session && item.pane && !item.exited) {
     const terminal = choice(t('openTerminal'), '', () =>
@@ -1401,7 +1406,8 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
       actions.push(move);
     }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
-    actions.push(closeChoice(title, machine.name, payload, item.canClose, item.exited));
+    const direction = Boolean(item.direction && (isDirectionOwner(item) || item.directionMemberKind === DirectionMemberKind.SubdirectionOwner));
+    actions.push(closeChoice(title, machine.name, payload, item.canClose, item.exited, direction));
   }
   if (actions.length) actionSheet(title, actions, anchor, trigger);
 }

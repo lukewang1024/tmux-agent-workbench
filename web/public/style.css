@@ -1401,6 +1401,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   width: auto;
 }
 
+#overlay[data-wide][open] > .sheet { width: min(780px, calc(100% - 32px)); }
 .archived-transcript { min-width: 0; }
 .archived-message { padding-block: 10px; overflow-wrap: anywhere; }
 .archived-message + .archived-message { border-top: 1px solid var(--line); }

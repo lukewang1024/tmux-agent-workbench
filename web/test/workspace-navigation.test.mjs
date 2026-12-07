@@ -15,7 +15,7 @@ if (process.platform !== 'android') try { playwright = require('playwright'); } 
   if (error.code !== 'MODULE_NOT_FOUND') throw error;
 }
 
-async function fixture(t, request = () => ({})) {
+async function fixture(t, request = () => ({}), options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-workspace-navigation-'));
   let gateway;
   let browser;
@@ -35,11 +35,14 @@ async function fixture(t, request = () => ({})) {
     });
   });
   const origin = 'http://localhost:' + port;
-  const local = { cleanup() {}, close() {}, request };
+  const local = { cleanup() {}, close() {}, request, ...(options.sharedTasks && {
+    kanbanBridgeInfo: () => ({ socket: join(directory, 'tasks.sock'), marker: join(directory, 'tasks.json') }),
+    kanbanCall: () => ({ deliveries: [] }),
+  }) };
   const previousLocale = process.env.LOCALE;
   process.env.LOCALE = 'en-US';
   try {
-    gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory), origin, listen: '127.0.0.1:' + port });
+    gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory), origin, listen: '127.0.0.1:' + port, ...options });
   } finally {
     if (previousLocale === undefined) delete process.env.LOCALE;
     else process.env.LOCALE = previousLocale;
@@ -786,6 +789,91 @@ test('Agent close allows every state and confirms higher-risk stops twice', {
       assert.equal(requests.at(-1).pane, current.pane.key);
     }
   } finally { await page.close(); }
+});
+
+test('closing a direction confirms its current Executors and hides only manually closed records', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const agent = (index, title, owner = false, direction = 'direction') => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert: owner,
+    state: 'idle', kind: 'codex', canClose: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
+  });
+  const owner = agent(3, 'Release direction', true);
+  const first = agent(4, 'Pinned executor');
+  const second = agent(5, 'Second executor');
+  const newExecutor = agent(6, 'New executor');
+  const stopped = agent(7, 'Stopped executor');
+  const otherOwner = agent(8, 'Other owner', true, 'other-direction');
+  const otherStopped = agent(9, 'Other stopped record', false, 'other-direction');
+  const remaining = [owner, first, second, stopped, otherOwner, otherStopped];
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: remaining,
+      pinnedAgents: remaining.includes(first) ? [first] : [], sidebar: {} };
+    assert.equal(method, 'close-target');
+    const index = remaining.findIndex((item) => item.id === input.agent);
+    assert.notEqual(index, -1);
+    requests.push(input.agent);
+    remaining[index] = { ...remaining[index], exited: true, terminatedAt: Date.now() };
+    return {};
+  }, { sharedTasks: true });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  t.after(() => page.close());
+  const sheet = page.locator('#overlay');
+  const row = (title) => page.locator('#groups .record-row').filter({ hasText: title });
+  const close = (name) => sheet.getByRole('button', { name, exact: true });
+  const startClose = async (title) => {
+    await row(title).locator('.item-menu').click();
+    await close('Close direction').click();
+    await close('Close direction').click();
+  };
+  const loaded = page.waitForResponse('**/api/workspace');
+  await page.goto(origin + '/agents');
+  const workspace = await loaded;
+  assert.equal(workspace.status(), 200, await workspace.text());
+  await row(owner.title).waitFor();
+  remaining[remaining.indexOf(stopped)] = { ...stopped, exited: true, terminatedAt: 1000 };
+  remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
+  await startClose(owner.title);
+  await sheet.getByText(/2 Executors that are still running/).waitFor();
+  await close('Cancel').click();
+  assert.deepEqual(requests, []);
+  assert.equal(await row(owner.title).isVisible(), true);
+  assert.equal(await row('Pinned executor').isVisible(), true);
+
+  await startClose(owner.title);
+  await sheet.getByText(/2 Executors that are still running/).waitFor();
+  remaining.push(newExecutor);
+  const changed = page.waitForResponse((response) => response.url().endsWith('/api/close') && response.status() === 409);
+  await close('Close direction and Executors').click();
+  await changed;
+  await row(owner.title).waitFor();
+  assert.deepEqual(requests, []);
+
+  await startClose(owner.title);
+  await sheet.getByText(/3 Executors that are still running/).waitFor();
+  await close('Close direction and Executors').click();
+  await row(owner.title).waitFor({ state: 'hidden' });
+  await row('Pinned executor').waitFor({ state: 'hidden' });
+  assert.deepEqual(new Set(requests.slice(0, -1)), new Set([first.id, second.id, newExecutor.id]));
+  assert.equal(requests.at(-1), owner.id);
+  await page.reload();
+  await row('Other owner').waitFor();
+  for (const item of [owner, first, second, newExecutor, stopped]) assert.equal(await row(item.title).count(), 0);
+
+  // Closing the remaining Owner dismisses its already-stopped Executor on the first confirmation.
+  const lastClosed = page.waitForResponse((response) => response.url().endsWith('/api/close')
+    && response.ok() && response.request().postDataJSON().directionConfirmation);
+  await startClose(otherOwner.title);
+  await lastClosed;
+  await row('Other owner').waitFor({ state: 'hidden' });
+  assert.equal(requests.at(-1), otherOwner.id);
+  assert.equal(await sheet.getByText(/Executors that are still running/).count(), 0);
+  const reloaded = page.waitForResponse('**/api/workspace');
+  await page.reload();
+  await reloaded;
+  await page.locator('#groups').getByText('No agents in the selected states.').waitFor();
 });
 
 test('Session, Window, and Pane close menus confirm and send the scoped target', {
@@ -3177,7 +3265,7 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
 });
 
-test('stopped direction history is read-only and group dismissal requires confirmation', {
+test('stopped direction history is read-only and stopped records are dismissed together', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -3221,6 +3309,7 @@ test('stopped direction history is read-only and group dismissal requires confir
   const sheet = page.locator('#overlay');
   await row.click();
   await sheet.getByText('Read-only history', { exact: true }).waitFor();
+  assert.ok((await sheet.locator('.sheet').boundingBox()).width > 650);
   await sheet.getByText('Final conclusions', { exact: true }).waitFor();
   await sheet.getByRole('button', { name: 'Load older messages' }).click();
   await sheet.getByText('Initial analysis', { exact: true }).waitFor();
@@ -3228,16 +3317,8 @@ test('stopped direction history is read-only and group dismissal requires confir
     ['Initial analysis\n', 'Final conclusions\n']);
   assert.equal(await sheet.getByRole('textbox').count(), 0);
   await page.keyboard.press('Escape');
-  const openConfirmation = async () => {
-    await row.click({ button: 'right' });
-    await sheet.getByText('Dismiss record', { exact: true }).click();
-    await sheet.getByText(/and its 1 stopped descendants/).waitFor();
-  };
-  await openConfirmation();
-  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click();
-  assert.equal(dismissed, false);
-  await openConfirmation();
-  await sheet.getByRole('button', { name: 'Dismiss direction and Executors', exact: true }).click();
+  await row.click({ button: 'right' });
+  await sheet.getByText('Dismiss record', { exact: true }).click();
   await row.waitFor({ state: 'hidden' });
   assert.equal(dismissed, true);
 });
