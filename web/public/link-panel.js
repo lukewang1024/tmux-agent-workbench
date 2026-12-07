@@ -31,7 +31,8 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       if (current && !tab.page) {
         tab.request = new AbortController();
         const page = createLinkPage(tab.url, tab.source, {
-          t, markdown, fileMarkdown, readFile, downloadFile, openLink, onEscape, onUnauthorized, label: tab.label, signal: tab.request.signal,
+          t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
+          onEscape, onUnauthorized, label: tab.label, signal: tab.request.signal,
         });
         page.id = tab.id;
         page.setAttribute('role', 'tabpanel');
@@ -123,6 +124,13 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     }
     const label = link.textContent.trim() || local?.path.split('/').at(-1) || url?.hostname;
     return openTab(key, label, source, url, link);
+  }
+
+  function openArchiveEntry(source, entry, trigger, line = null) {
+    const { target, path, archiveVersion } = source;
+    const key = JSON.stringify([target.node, target.pane, target.thread, path, archiveVersion, entry, line]);
+    openTab(key, entry.split('/').at(-1), { kind: 'file', target, path, archiveVersion, entry, line }, null, trigger);
+    tabBar.focusCurrent();
   }
 
   function selectTab(url) {

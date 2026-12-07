@@ -48,7 +48,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
         if (vertical) closePicker();
         selectTab(key);
       });
-      title.dataset.tooltip = tab.url?.href || tab.source.path || '';
+      title.dataset.tooltip = tab.url?.href || tab.source.entry || tab.source.path || '';
       title.dataset.tooltipOverflow = '';
       if (vertical) {
         title.setAttribute('aria-current', String(current));

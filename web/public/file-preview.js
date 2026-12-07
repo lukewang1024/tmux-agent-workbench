@@ -1,4 +1,4 @@
-import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, embeddedImageURL, prepareEmbeddedImage } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -7,7 +7,7 @@ const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'
 const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
 const sourceAliases = { jsonl: 'json', bashrc: 'bash', zshrc: 'bash' };
 const embeddedRaster = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
-const maxHtmlImages = 24;
+const maxPreviewImages = 24;
 
 export function renderMarkdownAtLine(markdown, text, line) {
   if (!line || line > text.split(/\r\n|\r|\n/).length) return markdown.render(text);
@@ -77,7 +77,10 @@ function workspaceImages(article, fragment, base, { source, readFile, t }) {
       continue;
     }
     const local = workspaceLink(href);
-    if (!local) { image.replaceWith(image.alt); continue; }
+    if (!local || source.entry && (local.path.startsWith('/') || pending.length >= maxPreviewImages)) {
+      image.replaceWith(image.alt);
+      continue;
+    }
     const url = new URL(encodePath(local.path), base);
     image.removeAttribute('src');
     pending.push({ image, preview: bindMarkdownImage(image, t), path: decodeURIComponent(url.pathname) });
@@ -87,7 +90,7 @@ function workspaceImages(article, fragment, base, { source, readFile, t }) {
     for (const { image, preview, path } of pending) {
       if (!article.isConnected) return;
       try {
-        const file = await readFile(source.target, path);
+        const file = await (source.entry ? readArchiveMember(source, readFile, path.slice(1)) : readFile(source.target, path));
         if (!article.isConnected) return;
         if (imageTypes.has(file.mime)) image.src = 'data:' + file.mime + ';base64,' + file.content;
         else preview.replaceWith(image.alt);
@@ -102,6 +105,16 @@ function htmlImageReference(href) {
   if (/^[a-z][a-z\d+.-]*:|^[\\/]/i.test(href)) return null;
   try { return decodeURIComponent(href.split(/[?#]/, 1)[0]) || null; }
   catch { return null; }
+}
+
+function entryPath(path, base) {
+  return decodeURIComponent(new URL(encodePath(path), base).pathname.slice(1));
+}
+
+async function readArchiveMember(source, readFile, entry) {
+  const file = await readFile(source.target, source.path, { archiveEntry: entry, archiveVersion: source.archiveVersion });
+  if (file.entry === entry) return file;
+  throw new Error('The node did not return the requested archive entry.');
 }
 
 async function renderHtmlFile(text, file, source, { readFile, signal }) {
@@ -130,14 +143,16 @@ async function renderHtmlFile(text, file, source, { readFile, signal }) {
     if (embeddedRaster.test(href)) continue;
     image.removeAttribute('src');
     const ref = htmlImageReference(href);
-    if (!ref || (!images.has(ref) && images.size >= maxHtmlImages)) continue;
+    if (!ref || (!images.has(ref) && images.size >= maxPreviewImages)) continue;
     if (!images.has(ref)) images.set(ref, []);
     images.get(ref).push(image);
   }
   await Promise.all([...images].map(async ([ref, elements]) => {
     if (signal?.aborted) return;
     try {
-      const image = await readFile(source.target, file.path, ref);
+      const image = await (source.entry
+        ? readArchiveMember(source, readFile, entryPath(ref, 'file:///' + encodePath(source.entry)))
+        : readFile(source.target, file.path, { htmlImage: ref }));
       if (!imageTypes.has(image.mime) || signal?.aborted) return;
       for (const element of elements) element.src = 'data:' + image.mime + ';base64,' + image.content;
     } catch { /* Keep the document and the image's alternative text available. */ }
@@ -153,7 +168,7 @@ async function renderHtmlFile(text, file, source, { readFile, signal }) {
   return frame;
 }
 
-function renderArchive({ entries, truncated }, t) {
+function renderArchive({ entries, truncated, version }, source, { t, openArchiveEntry }) {
   const tree = new Map();
   for (const path of entries) {
     const folder = path.endsWith('/');
@@ -162,7 +177,7 @@ function renderArchive({ entries, truncated }, t) {
     for (const [index, name] of segments.entries()) {
       const directory = index < segments.length - 1 || folder;
       const key = directory ? name + '/' : name;
-      if (!children.has(key)) children.set(key, { name, children: directory ? new Map() : null });
+      if (!children.has(key)) children.set(key, { name, path, children: directory ? new Map() : null });
       children = children.get(key).children;
     }
   }
@@ -171,7 +186,7 @@ function renderArchive({ entries, truncated }, t) {
     const items = make('ul', 'archive-tree');
     const sorted = [...entries.values()].sort((a, b) =>
       Number(Boolean(b.children)) - Number(Boolean(a.children)) || a.name.localeCompare(b.name, undefined, { numeric: true }));
-    for (const { name, children } of sorted) {
+    for (const { name, path, children } of sorted) {
       const item = make('li');
       if (children) {
         const folder = make('details');
@@ -191,6 +206,10 @@ function renderArchive({ entries, truncated }, t) {
           }
         }
         item.append(folder);
+      } else if (version) {
+        item.append(button(name, 'archive-tree-file', ({ currentTarget }) => {
+          openArchiveEntry({ ...source, archiveVersion: version }, path, currentTarget);
+        }));
       } else item.append(make('div', 'archive-tree-file', name));
       items.append(item);
     }
@@ -207,7 +226,7 @@ function renderArchive({ entries, truncated }, t) {
 
 export function renderWorkspaceFile(file, source, options) {
   const { fileMarkdown, openLink, readFile, t } = options;
-  if (file.archive) return renderArchive(file.archive, t);
+  if (file.archive) return renderArchive(file.archive, source, options);
   if (imageTypes.has(file.mime)) {
     const image = make('img', 'workspace-file-image');
     image.alt = file.name;
@@ -234,11 +253,19 @@ export function renderWorkspaceFile(file, source, options) {
       block.classList.add('workspace-markdown-line');
       block.dataset.fileLinePending = '';
     }
-    const base = 'file://' + encodePath(file.path);
+    const base = source.entry ? 'file:///' + encodePath(source.entry) : 'file://' + encodePath(file.path);
     workspaceImages(article, template.content, base, { source, readFile, t });
+    const archiveLinks = new WeakMap();
     for (const link of template.content.querySelectorAll('a[href]')) {
       const href = link.getAttribute('href');
       const local = workspaceLink(href);
+      if (source.entry && local) {
+        if (local.path.startsWith('/')) { link.removeAttribute('href'); continue; }
+        archiveLinks.set(link, { entry: entryPath(local.path, base), line: local.line });
+        link.setAttribute('href', '#');
+        continue;
+      }
+      if (source.entry && !/^(?:https?:|mailto:)/i.test(href)) { link.removeAttribute('href'); continue; }
       try {
         const target = new URL(local ? encodePath(local.path) : href, base);
         if (local?.line) target.hash = 'L' + local.line;
@@ -250,8 +277,14 @@ export function renderWorkspaceFile(file, source, options) {
     renderMarkdownDiagrams(template.content, t);
     article.append(template.content);
     article.addEventListener('click', (event) => {
-      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       const link = event.target.closest('a[href]');
+      const archived = archiveLinks.get(link);
+      if (archived) {
+        event.preventDefault();
+        options.openArchiveEntry(source, archived.entry, link, archived.line);
+        return;
+      }
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       if (link && openLink(link, source.target)) event.preventDefault();
     });
     return article;

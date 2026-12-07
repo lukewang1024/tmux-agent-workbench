@@ -235,7 +235,8 @@ test('archive previews list nested files and empty directories without returning
   const zip = Buffer.from('UEsDBBQAAAgAAJhzh13DdgvxBgAAAAYAAAAUAAAA5oql5ZGKL2RhdGEvZmlsZS50eHRzYW1wbGVQSwMEFAAACAAAmHOHXQAAAAAAAAAAAAAAAA0AAADmiqXlkYovZW1wdHkvUEsBAhQDFAAACAAAmHOHXcN2C/EGAAAABgAAABQAAAAAAAAAAAAAAIABAAAAAOaKpeWRii9kYXRhL2ZpbGUudHh0UEsBAhQDFAAACAAAmHOHXQAAAAAAAAAAAAAAAA0AAAAAAAAAAAAQAP1BOAAAAOaKpeWRii9lbXB0eS9QSwUGAAAAAAIAAgB9AAAAYwAAAAAA', 'base64');
   await writeFile(join(directory, 'report.zip'), zip);
   const preview = await readWorkspaceFile('report.zip', directory);
-  assert.deepEqual(preview.archive, { entries: ['报告/data/file.txt', '报告/empty/'], truncated: false });
+  assert.deepEqual(preview.archive.entries, ['报告/data/file.txt', '报告/empty/']);
+  assert.equal(preview.archive.truncated, false);
   assert.equal(preview.content, undefined);
   const download = await readWorkspaceFile('report.zip', directory, { download: { offset: 0 } });
   assert.deepEqual(Buffer.from(download.content, 'base64'), zip);
@@ -245,12 +246,45 @@ test('archive previews list nested files and empty directories without returning
   pack.entry({ name: '报告/empty', type: 'directory' });
   pack.finalize();
   const bytes = Buffer.concat(await Array.fromAsync(pack));
-  for (const [name, contents] of [['report.tar', bytes], ['report.tar.gz', gzipSync(bytes)]]) {
-    await writeFile(join(directory, name), contents);
-    assert.deepEqual((await readWorkspaceFile(name, directory)).archive, preview.archive);
+  for (const [name, contents] of [['report.zip', zip], ['report.tar', bytes], ['report.tar.gz', gzipSync(bytes)]]) {
+    if (name !== 'report.zip') await writeFile(join(directory, name), contents);
+    const { archive } = await readWorkspaceFile(name, directory);
+    assert.deepEqual(archive.entries, preview.archive.entries);
+    assert.equal(archive.truncated, false);
+    const member = { archiveEntry: '报告/data/file.txt', archiveVersion: archive.version };
+    const file = await readWorkspaceFile(name, directory, member);
+    assert.equal(file.entry, member.archiveEntry);
+    assert.equal(file.mime, 'text/plain');
+    assert.equal(Buffer.from(file.content, 'base64').toString(), 'sample');
+    await assert.rejects(readWorkspaceFile(name, directory, { ...member, archiveEntry: 'absent' }),
+      { status: 404, code: 'archive_entry_missing' });
+    await assert.rejects(readWorkspaceFile(name, directory, { ...member, archiveEntry: '../plain.txt' }), { status: 400 });
+    await assert.rejects(readWorkspaceFile(name, directory, { ...member, archiveVersion: 'previous-archive' }),
+      { status: 409, code: 'archive_changed' });
   }
   await writeFile(join(directory, 'damaged.zip'), zip.subarray(0, 10));
   await assert.rejects(readWorkspaceFile('damaged.zip', directory), { status: 415, code: 'file_preview_unsupported' });
+});
+
+test('archive previews read only bounded regular entries inside the authorized archive', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-archive-member-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archivePath = join(directory, 'report.tar');
+  const workspace = join(directory, 'workspace');
+  await mkdir(workspace);
+  const pack = tar.pack();
+  pack.entry({ name: 'folder/shortcut.md', type: 'symlink', linkname: '/outside.md' });
+  pack.entry({ name: 'folder/large.txt' }, Buffer.alloc(768 * 1024 + 1, 'X'));
+  pack.entry({ name: 'folder/note.md' }, '# Markdown');
+  pack.finalize();
+  await writeFile(archivePath, Buffer.concat(await Array.fromAsync(pack)));
+  const { archive } = await readWorkspaceFile(archivePath, directory);
+  const member = { archiveEntry: 'folder/note.md', archiveVersion: archive.version };
+  await assert.rejects(readWorkspaceFile(archivePath, workspace, member), { status: 403, code: 'file_preview_outside' });
+  assert.equal((await readWorkspaceFile(archivePath, directory, member)).mime, 'text/markdown');
+  await assert.rejects(readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/shortcut.md' }),
+    { status: 415, code: 'file_preview_unsupported' });
+  await assert.rejects(readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/large.txt' }), { status: 413 });
 });
 
 test('archive listing is bounded by entry count and encoded reply size', async (t) => {

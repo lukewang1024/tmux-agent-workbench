@@ -150,13 +150,26 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
         session = 'revoked';
         return json(route, {});
       case '/api/file-preview': {
-        const { path, htmlImage } = request.postDataJSON();
+        const { path, htmlImage, archiveEntry, archiveVersion } = request.postDataJSON();
         returned.add(path);
         if (path === '/fixture/damaged.zip') {
           return json(route, { code: 'file_preview_unsupported', error: 'Unsupported file.' }, 415);
         }
         if (path === '/fixture/archive.zip') {
-          return json(route, { name: 'archive.zip', archive: { entries: ['project/reports/result.txt', 'project/README.md', 'project/empty/'] } });
+          if (archiveEntry) {
+            assert.equal(archiveVersion, 'archive-v1');
+            const name = archiveEntry.split('/').at(-1);
+            const files = {
+              'project/README.md': ['text/markdown', Buffer.from('# Archive README\n\n![Archive image](reports/chart.png)')],
+              'project/reports/chart.png': ['image/png', localImage],
+              'project/reports/result.txt': ['text/plain', Buffer.from('Archive result')],
+            };
+            const [mime, bytes] = files[archiveEntry];
+            return json(route, { path, name, entry: archiveEntry, mime, content: bytes.toString('base64') });
+          }
+          return json(route, { name: 'archive.zip', archive: {
+            version: 'archive-v1', entries: ['project/reports/result.txt', 'project/reports/chart.png', 'project/README.md', 'project/empty/'],
+          } });
         }
         if (path === '/fixture/report/index.html') {
           if (htmlImage === './local image.png') return json(route, { mime: 'image/png', content: image });
@@ -345,7 +358,7 @@ test('workspace HTML renders in an isolated frame with its local images', { skip
   } finally { await harness.context.close(); }
 });
 
-test('archive directories expand in the link panel, alongside the download action', { skip: !playwright, timeout: 25_000 }, async (t) => {
+test('archive directories expand and open files in the link panel, alongside the download action', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const harness = await browserFixture(browser, origin);
   const { page, errors } = await harness.page();
@@ -353,12 +366,20 @@ test('archive directories expand in the link panel, alongside the download actio
     await openChat(page, origin);
     await page.locator('#messages').getByRole('link', { name: 'Workspace ZIP' }).click();
     const directory = page.getByRole('region', { name: 'Archive contents' });
-    await directory.getByText('README.md', { exact: true }).waitFor();
-    assert.equal(await directory.getByText('result.txt', { exact: true }).isVisible(), false);
-    await directory.locator('summary').getByText('reports', { exact: true }).click();
-    await directory.getByText('result.txt', { exact: true }).waitFor();
-    await directory.locator('summary').getByText('reports', { exact: true }).click();
-    await directory.getByText('result.txt', { exact: true }).waitFor({ state: 'hidden' });
+    await directory.getByRole('button', { name: 'README.md' }).press('Enter');
+    await page.getByRole('heading', { name: 'Archive README' }).waitFor();
+    await readyImage(page.getByAltText('Archive image'));
+    await page.getByRole('button', { name: 'Close README.md' }).click();
+    const result = directory.getByRole('button', { name: 'result.txt' });
+    assert.equal(await result.isVisible(), false);
+    const folder = directory.locator('summary').getByText('reports', { exact: true });
+    await folder.click();
+    await result.click();
+    await page.locator('#link-pages .workspace-file-text').getByText('Archive result').waitFor();
+    await page.getByRole('button', { name: 'Close result.txt' }).click();
+    assert.equal(await result.isVisible(), true);
+    await folder.click();
+    await result.waitFor({ state: 'hidden' });
     await page.locator('#link-pages').getByRole('button', { name: 'Download file' }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await harness.context.close(); }

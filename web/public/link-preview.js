@@ -123,7 +123,7 @@ function fileDownloadPanel(source, options, message) {
   const feedback = element('p', '', hint);
   feedback.hidden = !hint;
   const actions = element('div', 'link-preview-actions');
-  const download = action(t('downloadFile'), async () => {
+  const download = action(t(source.entry ? 'downloadArchive' : 'downloadFile'), async () => {
     download.disabled = true;
     feedback.hidden = false;
     feedback.textContent = t('fileDownloading');
@@ -388,7 +388,9 @@ export function createLinkPage(url, source, options) {
     page.append(status);
     loadContent(status, async () => {
       try {
-        const file = await options.readFile(source.target, source.path);
+        const { entry, archiveVersion } = source;
+        const file = await options.readFile(source.target, source.path, entry ? { archiveEntry: entry, archiveVersion } : undefined);
+        if (entry && file.entry !== entry) throw new PreviewError('filePreviewUpdateNode');
         const content = await renderWorkspaceFile(file, source, options);
         if (content instanceof HTMLIFrameElement) {
           page.classList.remove('link-document', 'scrollable');
@@ -402,7 +404,10 @@ export function createLinkPage(url, source, options) {
           const message = error.status === 413 ? 'filePreviewTooLarge' : 'filePreviewUnsupported';
           return [fileDownloadPanel(source, options, message)];
         }
+        if (error instanceof PreviewError) throw error;
         const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
+          : error.code === 'archive_changed' ? 'archiveEntryChanged'
+          : error.code === 'archive_entry_missing' ? 'archiveEntryMissing'
           : error.code === 'file_preview_outside' ? 'filePreviewOutside'
           : error.code === 'file_preview_access_denied' ? 'filePreviewAccessDenied'
           : { 403: 'filePreviewRestricted', 404: 'filePreviewMissing', 413: 'filePreviewTooLarge', 415: 'filePreviewUnsupported' }[error.status];

@@ -668,8 +668,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const download = path === '/api/file-download';
       const file = await requestNode(req, session, input.node, download ? 'file-download' : 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
-        ...(download ? { offset: input.offset ?? 0, version: input.version }
-          : (input.htmlImage !== undefined && { htmlImage: input.htmlImage })),
+        ...(download ? { offset: input.offset ?? 0, version: input.version } : {
+          ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
+          ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
+        }),
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);

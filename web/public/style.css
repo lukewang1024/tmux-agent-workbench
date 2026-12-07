@@ -959,7 +959,14 @@ button { touch-action: manipulation; }
 .archive-tree summary .glyph:first-child { color: var(--muted); }
 .archive-tree details[open] > summary .glyph:first-child { rotate: 90deg; }
 .archive-tree-file { padding-inline-start: 20px; }
-@media (pointer: coarse) { .archive-tree summary { min-block-size: 38px; } }
+.archive-tree button.archive-tree-file {
+  display: block; inline-size: 100%; padding-inline-end: 6px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--accent); text-align: start; overflow-wrap: anywhere;
+}
+@media (hover: hover) and (pointer: fine) {
+  .archive-tree button.archive-tree-file:hover { background: var(--hover); }
+}
+@media (pointer: coarse) { .archive-tree :is(summary, .archive-tree-file) { min-block-size: 38px; } }
 .link-preview-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 8px; }
 .link-preview-actions a { display: inline-flex; align-items: center; text-decoration: none; }
 .link-load-button { min-height: 34px; padding-inline: 10px; font-size: 12px; }

@@ -1726,16 +1726,17 @@ export class LocalNode {
     return cwd;
   }
 
-  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage, download }) {
+  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage, archiveEntry, archiveVersion, download }) {
     const cwd = await this.codexDirectory(entry);
-    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace, htmlImage, download });
+    const options = { htmlImage, archiveEntry, archiveVersion, download };
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { ...options, allowOutsideWorkspace });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
       entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots, htmlImage, download });
+    return readWorkspaceFile(path, cwd, { ...options, repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
   async codexCapabilities(entry, { kind }) {
