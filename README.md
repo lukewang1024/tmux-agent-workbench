@@ -1168,7 +1168,7 @@ to this public API and are retained for compatibility through 2.1.
   prompt, identify or focus the returned pane so the user can type there.
   `tmux-agent-workbench inspect . --web -- ./verify.sh` runs the script in a
   tmux pane and shows the same pane in the current Web conversation's right
-  panel. On a phone, open **Interactive terminal** in the conversation header.
+  panel. On a phone, open the right panel from the conversation header.
   Enable input before typing. For secrets, use a script that disables terminal
   echo while reading the input.
   Panes use `main-vertical`: the main pane stays on the left and supporting panes

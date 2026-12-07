@@ -1558,9 +1558,9 @@ test('Conversation activity tracks live blocked Executors and opens their termin
     assert.equal(await page.locator('#messages').getByText('Compile Executor').count(), 0);
     assert.equal(await page.locator('.chat-activity-panel').getByText(other.title).count(), 0);
     await prompt.click();
-    await page.locator('#agent-terminal-target').getByText(executor.title).waitFor();
-    await page.locator('#agent-terminal-back').click();
-    await page.locator('#agent-terminal').waitFor({ state: 'hidden' });
+    await page.locator('#link-panel').getByRole('tab', { name: executor.title }).waitFor();
+    await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+    await page.locator('#link-panel .side-terminal').waitFor({ state: 'hidden' });
     assert.equal(await trigger.evaluate((element) => element === document.activeElement), true);
     await trigger.click();
     await prompt.waitFor();
@@ -2176,8 +2176,8 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-provider-terminal').click();
     await page.getByRole('button', { name: 'Enable input' }).click();
-    await page.locator('#term-screen').getByText('Probe rendered', { exact: true }).waitFor();
-    await page.locator('#term-screen .xterm-helper-textarea').press('x');
+    await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
+    await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
     await typed.promise;
     assert.deepEqual(input, ['x']);
   } finally { await page.close(); }
@@ -2206,8 +2206,9 @@ test('a short watched terminal fills the unused area with its theme background',
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
       await page.locator('#chat-provider-terminal').click();
-      await page.locator('#term-screen').getByText('Short shell', { exact: true }).waitFor();
-      const surface = await page.locator('#term-screen').evaluate((panel) => {
+      const screen = page.locator('#link-panel .terminal-screen');
+      await screen.getByText('Short shell', { exact: true }).waitFor();
+      const surface = await screen.evaluate((panel) => {
         const viewport = panel.querySelector('.xterm-viewport');
         const grid = panel.querySelector('.xterm-screen');
         return {
@@ -2262,7 +2263,7 @@ test('the Codex composer waits for native input and the detail header opens Term
       const chatPath = new URL(page.url()).pathname;
       const header = page.locator('#detail > header');
       const opener = header.getByRole('button', { name: 'Open terminal', exact: true });
-      const dialog = page.locator('#agent-terminal[open]');
+      const dialog = page.locator('#link-panel .side-terminal');
       const input = page.locator('#chat-input');
       const send = page.locator('#send');
       await opener.waitFor();
@@ -2281,7 +2282,7 @@ test('the Codex composer waits for native input and the detail header opens Term
       await opener.click();
       await dialog.waitFor();
       ready = true;
-      await page.locator('#agent-terminal-back').click();
+      await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await dialog.waitFor({ state: 'hidden' });
       await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
@@ -2338,10 +2339,10 @@ test('the composer explains the paused-goal decision and preserves a draft when 
     assert.equal(await send.isDisabled(), true);
     assert.deepEqual(writes, []);
     await page.locator('#chat-open-terminal').tap();
-    await page.locator('#agent-terminal[open]').waitFor();
+    await page.locator('#link-panel .side-terminal').waitFor();
     pending = false;
     goal = { ...goal, status: 'active' };
-    await page.locator('#agent-terminal-back').tap();
+    await page.locator('#close-link-panel:visible, #back-link-panel:visible').tap();
     await page.locator('#chat-status').getByText('Idle', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Keep the draft');
     await send.tap();
@@ -2403,9 +2404,9 @@ test('the composer explains file preview focus, including a focus change during 
       assert.equal(await send.isDisabled(), true);
       assert.deepEqual(delivered, []);
       await page.locator(mobile ? '#chat-draft-terminal' : '#chat-open-terminal').click();
-      await page.locator('#agent-terminal[open]').waitFor();
+      await page.locator('#link-panel .side-terminal').waitFor();
       focused = false;
-      await page.locator('#agent-terminal-back').click();
+      await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       assert.equal(await input.inputValue(), draft);
       await send.click();
       await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
@@ -2522,9 +2523,9 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
     assert.deepEqual(writes, []);
 
     await page.locator('#chat-open-terminal').click();
-    await page.locator('#agent-terminal[open]').waitFor();
+    await page.locator('#link-panel .side-terminal').waitFor();
     pane.inMode = false;
-    await page.locator('#agent-terminal-back').click();
+    await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
     await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
     assert.equal(await input.inputValue(), 'Send after leaving copy mode');
     await page.locator('#send').click();
@@ -2678,7 +2679,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     assert.equal(await input.inputValue(), 'Keep this independent draft');
     assert.deepEqual(unexpected, []);
     await page.locator('#chat-provider-terminal').click();
-    await page.locator('#agent-terminal[open][data-target="local/1.2.3.4"]').waitFor();
+    await page.locator('#link-panel .side-terminal[data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
 });
 
@@ -2745,7 +2746,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     assert.equal(tool.toolFor, ownerKey);
     assert.equal(tool.window, agents[0].target.window_id);
     assert.ok(tool.index > 0);
-    const toolPanel = (page) => page.locator('#link-panel .interactive-terminal');
+    const toolPanel = (page) => page.locator('#link-panel .side-terminal[data-tool]');
     const screen = (page) => toolPanel(page).locator('.terminal-screen');
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     assert.ok(await desktop.locator('#chat').isVisible());
@@ -2753,15 +2754,15 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await desktop.locator('#close-link-panel').click();
     await desktop.locator('#link-panel').waitFor({ state: 'hidden' });
     assert.ok((await local.panes()).some(({ pane }) => pane === paneId));
-    await phone.getByRole('button', { name: 'Interactive terminal', exact: true }).waitFor();
+    await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor();
     assert.equal(await phone.locator('#link-panel').isVisible(), false);
     await open(desktop, 'Sibling conversation');
     assert.equal(await toolPanel(desktop).count(), 0);
-    assert.equal(await desktop.getByRole('button', { name: 'Interactive terminal', exact: true }).isVisible(), false);
+    assert.equal(await desktop.locator('#toggle-link-panel[data-tool-pending]').isVisible(), false);
     await open(desktop, 'Tool owner');
-    await desktop.getByRole('button', { name: 'Interactive terminal', exact: true }).click();
+    await desktop.locator('#toggle-link-panel').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
-    await phone.getByRole('button', { name: 'Interactive terminal', exact: true }).tap();
+    await phone.locator('#toggle-link-panel').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
@@ -2778,7 +2779,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     assert.equal((await phone.locator('#messages').innerText()).includes(testInput), false);
     assert.equal(await phone.evaluate((value) => JSON.stringify(localStorage).includes(value), testInput), false);
     await input.press('Enter');
-    await phone.getByRole('button', { name: 'Interactive terminal', exact: true }).waitFor({ state: 'hidden' });
+    await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor({ state: 'hidden' });
     await toolPanel(phone).waitFor({ state: 'detached' });
     await toolPanel(desktop).waitFor({ state: 'detached' });
     assert.equal((await local.panes()).some(({ pane }) => pane === paneId), false);
@@ -2846,19 +2847,20 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       const chatUrl = page.url();
       await click(switcher);
       await click(choices.getByText('3: Build shell', { exact: true }));
-      const terminal = page.locator('#agent-terminal[open]');
+      const terminal = page.locator('#link-panel .side-terminal');
       await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
-      const picker = terminal.locator('#terminal-pane');
+      const picker = terminal.locator('.terminal-bar .picker-button');
       assert.match(await picker.innerText(), /3: Build shell/);
       await click(picker);
-      const options = terminal.locator('#picker-options');
+      const options = page.locator('#picker-options');
+      await options.getByRole('button', { name: '2: OpenCode · Pane 1 · %5', exact: true }).waitFor();
       assert.equal(await options.locator('button').count(), 4);
       await click(options.getByRole('button', { name: '2: OpenCode · Pane 1 · %5', exact: true }));
       await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
-      await page.locator('#term-state').getByText('Viewing', { exact: true }).waitFor();
+      await terminal.locator('[data-terminal-state]').getByText('Viewing', { exact: true }).waitFor();
       assert.deepEqual(watches, [['local', shell.key], ['local', opencode.pane.key]]);
       assert.equal(control.includes('take'), false);
-      await click(terminal.locator('#agent-terminal-back'));
+      await click(page.locator('#close-link-panel:visible, #back-link-panel:visible'));
       await terminal.waitFor({ state: 'hidden' });
       assert.equal(page.url(), chatUrl);
       assert.equal(await page.locator('#detail-name').innerText(), opencode.title);
@@ -2914,9 +2916,9 @@ test('Agent provider icons share one list and detail rendering path', {
       assert.equal(await page.locator('#chat-input').isVisible(), false);
       await row.locator('.item-menu').click();
       await page.getByRole('button', { name: 'Open terminal', exact: true }).click();
-      await page.locator('#agent-terminal').waitFor();
+      await page.locator('#link-panel .side-terminal').waitFor();
       await page.keyboard.press('Escape');
-      await page.locator('#agent-terminal').waitFor({ state: 'hidden' });
+      await page.locator('#link-panel .side-terminal').waitFor({ state: 'hidden' });
     }
   } finally {
     await context.close();
@@ -3075,14 +3077,16 @@ test('chat commands work from the keyboard, history preferences persist, and not
 
     const invoker = page.locator('#chat-open-terminal');
     await invoker.press('Enter');
-    const terminal = page.locator('#agent-terminal');
+    const terminal = page.locator('#link-panel .side-terminal');
     await terminal.waitFor();
     await page.keyboard.press('ControlOrMeta+k');
     await input.waitFor();
-    assert.equal(await search.getByRole('option', { name: 'Focus message input' }).count(), 0);
+    assert.equal(await search.getByRole('option', { name: 'Focus message input' }).count(), 1);
     await input.pressSequentially('close terminal');
     await input.press('Enter');
     await terminal.waitFor({ state: 'hidden' });
+    await page.locator('#link-panel').waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement?.id === 'chat-open-terminal');
     assert.equal(await invoker.evaluate((control) => control === document.activeElement), true);
     assert.equal(new URL(page.url()).pathname, chatPath);
     assert.equal(await composer.inputValue(), 'Keep this draft');

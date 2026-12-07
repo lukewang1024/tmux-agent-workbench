@@ -112,7 +112,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       selected = current;
       const label = tabs.get(current)?.label || '';
       triggerLabel.textContent = label;
-      trigger.setAttribute('aria-label', t('linkTabs') + ' · ' + label);
+      trigger.setAttribute('aria-label', t('rightPanelTabs') + ' · ' + label);
       strip.replaceChildren(...rows(false));
       fit();
       picker.replaceChildren(...(pickerOpen() ? rows(true) : []));

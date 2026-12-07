@@ -215,19 +215,24 @@ export class TerminalView {
   }
 }
 
-export function mountInteractiveTerminal(template, options, node, pane) {
+export function mountSideTerminal(template, options, { node, pane, tool }) {
   const page = template.cloneNode(true);
   page.removeAttribute('id');
   // The side panel reuses the terminal controls with its own accessible tab.
-  page.querySelector('#terminal-pane').remove();
+  const picker = page.querySelector('#terminal-pane');
+  if (tool) picker.remove();
   for (const item of page.querySelectorAll('[id]')) item.removeAttribute('id');
-  page.classList.add('link-page', 'interactive-terminal');
+  page.classList.add('link-page', 'side-terminal');
+  page.dataset.target = node + '/' + pane.key;
+  if (tool) page.dataset.tool = '';
   const input = page.querySelector('[data-terminal-form] input');
-  input.type = 'password';
-  input.setAttribute('aria-label', options.translate('hiddenTerminalInput'));
-  input.placeholder = options.translate('hiddenTerminalInput');
+  if (tool) {
+    input.type = 'password';
+    input.setAttribute('aria-label', options.translate('hiddenTerminalInput'));
+    input.placeholder = options.translate('hiddenTerminalInput');
+  }
   const error = page.ownerDocument.createElement('p');
-  error.className = 'message-error interactive-terminal-error';
+  error.className = 'message-error side-terminal-error';
   error.setAttribute('role', 'status');
   error.hidden = true;
   page.prepend(error);
@@ -236,13 +241,15 @@ export function mountInteractiveTerminal(template, options, node, pane) {
     error.hidden = false;
   } });
   let shown = false;
-  return { page, show() {
+  return { page, picker: tool ? null : picker, takeInput: () => view.takeInput(), show() {
     if (shown) return;
     shown = true;
     error.hidden = true;
     view.open(node, pane);
   }, close() {
+    if (!shown) return;
     shown = false;
     view.close();
+    if (!tool) options.onClose();
   }, resume: () => view.resume(), updateTheme: () => view.updateTheme() };
 }

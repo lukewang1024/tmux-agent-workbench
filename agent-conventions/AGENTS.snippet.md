@@ -196,7 +196,7 @@ explicit `sh -c '...'` when shell syntax is required.
 
 Use `--web` when the user is in Workbench Web. It starts the command in the
 same tmux split and displays it in the owning chat's right panel. On a phone,
-tell the user to open Interactive terminal from the chat header. For a secret
+tell the user to open the right panel from the chat header. For a secret
 prompt, disable terminal echo in the script and let the user type into the
 terminal after enabling input.
 

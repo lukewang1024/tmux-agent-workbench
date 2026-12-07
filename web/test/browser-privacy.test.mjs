@@ -369,10 +369,20 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
   const panel = page.locator('#link-panel');
   const chat = page.locator('#chat');
   const input = page.locator('#chat-input');
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+  });
   try {
     await openChat(page, origin);
     await input.fill('Keep typing later');
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
+    await page.locator('#chat-provider-terminal').click();
+    await panel.locator('.side-terminal').waitFor();
+    assert.equal(await panel.getByRole('tab').count(), 2);
+    assert.equal(await chat.isVisible(), true);
+    await page.keyboard.press('Meta+w');
+    await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+    assert.equal(await panel.locator('.side-terminal').count(), 0);
     await links.getByRole('link', { name: 'Workspace HTML', exact: true }).click();
     const html = panel.frameLocator('iframe[title="index.html"]');
     await html.getByRole('link', { name: 'Conclusion' }).focus();

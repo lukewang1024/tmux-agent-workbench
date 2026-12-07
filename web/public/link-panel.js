@@ -5,8 +5,8 @@ import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBEN
 import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
-  fullScreen, onVisibilityChange, onLayoutChange, onKeydown, onTabMenu, onUnauthorized }) {
+export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
+  fullScreen, onVisibilityChange, onTerminalChange, onLayoutChange, onKeydown, onTabMenu, onUnauthorized }) {
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
   const openInBrowser = panel.querySelector('#open-link-browser');
@@ -15,13 +15,21 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   const empty = panel.querySelector('#link-preview-empty');
   const tabs = new Map();
   const announcedTerminals = new Set();
-  let terminals = new Map();
+  let tools = new Map();
   let terminalOwner = '';
   let selected = '';
   let visible = false;
   let opener;
   let transition;
   let nextId = 0;
+
+  function paintToggle() {
+    toggle.setAttribute('aria-expanded', String(visible));
+    toggle.toggleAttribute('data-tool-pending', tools.size > 0);
+    const label = t(visible ? 'closeRightPanel' : tools.size ? 'openRightPanelWithTerminal' : 'openRightPanel');
+    toggle.dataset.tooltip = label;
+    toggle.setAttribute('aria-label', label);
+  }
 
   function renderTabs() {
     empty.hidden = tabs.size !== 0;
@@ -31,10 +39,10 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     else openInBrowser.removeAttribute('href');
     for (const [key, tab] of tabs) {
       const current = key === selected;
-      if (current && !tab.page) {
+      if (current && visible && !tab.page) {
         let page;
         if (tab.source.kind === 'terminal') {
-          tab.terminal = mountTerminal(tab.source.node, tab.source.pane);
+          tab.terminal = mountTerminal(tab.source);
           page = tab.terminal.page;
         } else {
           tab.request = new AbortController();
@@ -68,9 +76,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     transition = undefined;
     panel.inert = false;
     if (!visible) tabBar.closePicker();
-    toggle.setAttribute('aria-expanded', String(visible));
-    toggle.dataset.tooltip = t(visible ? 'closeLinkPreview' : 'openLinkPreview');
-    toggle.setAttribute('aria-label', toggle.dataset.tooltip);
+    paintToggle();
     const animate = document.documentElement.dataset.motion === 'full';
     const rest = { opacity: 1, transform: 'translateX(0)' };
     const away = { opacity: 0, transform: 'translateX(8px)' };
@@ -105,6 +111,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   function show() {
     if (!visible) onVisibilityChange(true);
     restore(true);
+    rememberTerminal();
   }
 
   function close() {
@@ -119,7 +126,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
 
   function openTab(key, label, source, url, trigger) {
     addTab(key, label, source, url);
-    if (trigger.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) opener = trigger;
+    if (trigger?.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) opener = trigger;
     selected = key;
     show();
     tabBar.focusCurrent();
@@ -152,7 +159,14 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   function selectTab(url) {
     selected = url;
     renderTabs();
+    rememberTerminal();
     tabBar.focusCurrent();
+  }
+
+  function rememberTerminal() {
+    const source = tabs.get(selected)?.source;
+    onTerminalChange(source?.kind === 'terminal' && !source.tool
+      ? { node: source.node, pane: source.pane.key, title: tabs.get(selected).label } : undefined);
   }
 
   function removePage(tab) {
@@ -166,40 +180,51 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     announcedTerminals.add(key);
   }
 
-  function syncTerminals(node, owner, panes, { autoOpen = false, trigger } = {}) {
-    const context = owner ? node + '/' + owner : '';
+  function syncTerminals(context, node, panes, { autoOpen = false } = {}) {
     const changedOwner = context !== terminalOwner;
     terminalOwner = context;
-    terminals = new Map(panes.map((pane) => ['terminal:' + node + '/' + pane.key, { kind: 'terminal', node, pane }]));
+    tools = new Map(panes.map((pane) => ['tool:' + node + '/' + pane.key, { kind: 'terminal', node, pane, tool: true }]));
+    paintToggle();
     let changed = false;
     for (const [key, tab] of tabs) {
-      if (tab.source.kind !== 'terminal' || terminals.has(key)) continue;
+      if (tab.source.kind !== 'terminal' || (tab.source.tool ? tools.has(key) : !changedOwner)) continue;
       removePage(tab);
       tabs.delete(key);
       changed = true;
     }
     if (selected && !tabs.has(selected)) selected = [...tabs.keys()].at(-1) || '';
-    const incoming = autoOpen ? [...terminals].filter(([key]) => !announcedTerminals.has(key)) : [];
+    const incoming = [...tools].filter(([key]) => !announcedTerminals.has(key));
     if (incoming.length) {
       for (const [key, source] of incoming) addTerminal(key, source);
       if (!visible || !selected) selected = incoming[0][0];
-      if (!visible && trigger && !trigger.hidden) opener = trigger;
-      show();
+      if (!visible && autoOpen) {
+        opener = toggle;
+        show();
+      } else renderTabs();
     } else if (changed) {
       renderTabs();
       if (!selected) {
         if (changedOwner) restore(false);
         else close();
-      }
-    }
+      } else if (visible) rememberTerminal();
+    } else if (visible) tabs.get(selected)?.terminal?.refreshPicker?.();
   }
 
-  function openTerminals(trigger) {
-    const first = terminals.entries().next().value;
-    if (!first) return;
-    for (const [key, source] of terminals) addTerminal(key, source);
-    const [key, source] = terminals.has(selected) ? [selected, terminals.get(selected)] : first;
-    openTab(key, tabs.get(key).label, source, undefined, trigger);
+  function openTerminal(node, pane, { context, label, trigger, takeInput = false, restoring = false } = {}) {
+    if (context !== terminalOwner) syncTerminals(context, null, []);
+    const key = 'agent:' + node + '/' + pane.session;
+    const old = tabs.get(key);
+    if (old && old.source.pane.key !== pane.key) {
+      removePage(old);
+      tabs.delete(key);
+    }
+    const source = { kind: 'terminal', node, pane };
+    if (restoring) {
+      addTab(key, label, source);
+      selected = key;
+      restore(true);
+    } else openTab(key, label, source, undefined, trigger);
+    if (takeInput) tabs.get(key)?.terminal?.takeInput();
   }
 
   function closeTab(url) {
@@ -218,7 +243,11 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
   toggle.addEventListener('click', () => {
     opener = toggle;
     if (visible) close();
-    else show();
+    else {
+      for (const [key, source] of tools) addTerminal(key, source);
+      if (!selected) selected = tools.keys().next().value || '';
+      show();
+    }
   });
   bindBackButton(backButton, close);
   closeButton.addEventListener('click', close);
@@ -231,7 +260,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     get isOpen() { return visible; },
     get hasActiveTerminal() { return visible && tabs.get(selected)?.source.kind === 'terminal'; },
     syncTerminals,
-    openTerminals,
+    openTerminal,
     resumeTerminals() {
       if (visible) tabs.get(selected)?.terminal?.resume();
     },
@@ -256,7 +285,8 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       for (const tab of tabs.values()) removePage(tab);
       tabs.clear();
       announcedTerminals.clear();
-      terminals.clear();
+      tools.clear();
+      paintToggle();
       terminalOwner = '';
       selected = '';
       renderTabs();
