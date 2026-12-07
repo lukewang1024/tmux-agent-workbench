@@ -870,8 +870,12 @@ def main():
                 assert task['state'] == 'in-progress'
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'Verification attached'))
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
-                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified'))
+                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified', '--reflect'))
                 assert task['state'] == 'done'
+                assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
+                failure(change(expert, 'retire', task, '--note', 'Not the Executor'), 'requested Executor')
+                task = success(change(owner, 'retire', task, '--note', 'Keep the verification artifact'))
+                assert task['history'][-1]['kind'] == 'retired' and task['delivery'] is None
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'][0]['id'] == int(task_id)
                 batch = ['kanban', 'retrospective', '--task', task_id, '--summary', 'Keep revision checks.']
                 failure(actor(expert, *batch), 'only the Retrospective')
@@ -881,15 +885,16 @@ def main():
                 assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
                 failure(actor(retrospective, *batch), 'unreviewed card')
                 task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
-                assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread, child_thread, root_thread], task_notices
+                assert [row[2] for row in task_notices] == [root_thread, child_thread] * 4, task_notices
+                assert 'kanban retire' in task_notices[-1][4]
                 own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
                 own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
                                      env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
                 assert own['delivery']['queuedAt'] is None
                 own = success(actor(inbox, 'kanban', 'dispatch', str(own['id'])))
                 assert own['delivery']['queuedAt']
-                own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
-                assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
+                failure(change(expert, 'update', own, '--state', 'review', '--note', 'ready'), 'outside your ownership')
+                assert success(actor(expert, 'kanban', 'show', str(own['id'])))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
 
