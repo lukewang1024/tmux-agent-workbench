@@ -311,6 +311,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }
 
+  async function historyArchive(session, id, { agent, thread, terminatedAt }) {
+    if (terminatedAt === null) return {};
+    grantNode(session, id);
+    const at = Number(terminatedAt);
+    if (!Number.isSafeInteger(at) || at < 1 || !hasThread(thread) || agent !== thread) {
+      throw new Failure(400, 'Invalid archived history target.');
+    }
+    const archived = directionRoster?.terminated(id, agent, at)
+      || directionRoster?.terminated(id, agent, at, await local.directionAssignments?.().catch(() => []) || []);
+    if (!archived || archived.thread !== thread) throw new Failure(404, 'Archived history is unavailable.');
+    return { archivedKind: archived.kind };
+  }
+
   function requireOwner(session) {
     if (access(session).role !== 'owner') throw new Failure(403, 'An owner passkey is required.');
   }
@@ -737,14 +750,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, result);
     }
     if (path === '/api/direction-roster/dismiss' && method === 'POST' && directionRoster) {
-      const { node: id, agent, terminatedAt } = await body(req);
-      if (typeof agent !== 'string' || !agent || agent.length > 128 || !Number.isSafeInteger(terminatedAt) || terminatedAt <= 0) {
+      const { node: id, agent, terminatedAt, cascade } = await body(req);
+      if (typeof agent !== 'string' || !agent || agent.length > 128 || !Number.isSafeInteger(terminatedAt) || terminatedAt <= 0
+          || (cascade !== undefined && (!Number.isSafeInteger(cascade) || cascade < 1))) {
         throw new Failure(400, 'Invalid terminated Agent.');
       }
       grantNode(session, id, true);
       const assignments = await local.directionAssignments?.().catch(() => []) || [];
       grantNode(session, id, true);
-      if (!directionRoster.dismiss(id, agent, terminatedAt, assignments)) {
+      if (!directionRoster.dismiss(id, agent, terminatedAt, assignments, {
+        cascade, authorize: (nodeId) => grantNode(session, nodeId, true),
+      })) {
         throw new Failure(409, 'The terminated Agent record changed.');
       }
       return json(res, {});
@@ -841,7 +857,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const id = request.searchParams.get('node') || 'local';
       const before = Number(request.searchParams.get('before'));
       const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
-      const page = await requestNode(req, session, id, 'history', { agent, before, thread });
+      const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt') });
+      const page = await requestNode(req, session, id, 'history', { agent, before, thread, ...archive });
       // Older connectors can still include goal context in their history pages.
       const messages = page.messages.flatMap((message) => {
         if (message.role !== 'user') return [message];
@@ -869,7 +886,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
-      const image = await requestNode(req, session, request.searchParams.get('node') || 'local', 'history-image', args);
+      const id = request.searchParams.get('node') || 'local';
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const image = await requestNode(req, session, id, 'history-image', { ...args, ...archive });
       if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mime)) throw new Failure(404, 'Image is unavailable.');
       const content = Buffer.from(image.content, 'base64');
       res.writeHead(200, { 'content-type': image.mime, 'content-length': content.length });
@@ -877,7 +896,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/history-tool-result' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'call', 'result'].map((key) => [key, request.searchParams.get(key)]));
-      return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', 'history-tool-result', args));
+      const id = request.searchParams.get('node') || 'local';
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      return json(res, await requestNode(req, session, id, 'history-tool-result', { ...args, ...archive }));
     }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));

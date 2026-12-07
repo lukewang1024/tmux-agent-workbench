@@ -3173,3 +3173,68 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   assert.equal(await peer.getAttribute('aria-pressed'), 'false');
   await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
 });
+
+test('stopped direction history is read-only and group dismissal requires confirmation', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  t.after(() => page.close());
+  const owner = { id: 'owner', thread: 'owner-thread', title: 'Stopped owner', direction: 'release', expert: true,
+    kind: 'codex', terminatedAt: 5000 };
+  const worker = { id: 'worker', thread: 'worker-thread', title: 'Stopped worker', kind: 'codex',
+    direction: 'remote-direction', terminatedAt: 6000 };
+  let dismissed = false;
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/history') {
+      assert.equal(url.searchParams.get('terminatedAt'), '5000');
+      assert.equal(url.searchParams.get('thread'), owner.thread);
+      const older = url.searchParams.has('before');
+      return route.fulfill({ json: { before: older ? null : 11,
+        messages: [{ id: older ? 3 : 14, role: 'assistant', text: older ? 'Initial analysis' : 'Final conclusions' }] } });
+    }
+    if (url.pathname === '/api/direction-roster/dismiss') {
+      assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.thread, terminatedAt: 5000, cascade: 1 });
+      dismissed = true;
+      return route.fulfill({ json: {} });
+    }
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: {
+      sharedTasks: true,
+      directionAssignments: [{ ownerNode: 'local', ownerDirection: 'release', executorNode: 'peer',
+        executorThread: worker.thread }],
+      nodes: [owner, worker].map((item, index) => ({
+        id: index ? 'peer' : 'local', name: index ? 'Peer' : 'Gateway', state: 'online',
+        snapshotAvailable: true, agents: [], terminatedAgents: [item],
+        dismissedTerminations: dismissed ? [{ id: item.thread, at: item.terminatedAt }] : [],
+      })),
+    } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/agents');
+  const row = page.locator('#groups').getByText(owner.title, { exact: true });
+  const sheet = page.locator('#overlay');
+  await row.click();
+  await sheet.getByText('Read-only history', { exact: true }).waitFor();
+  await sheet.getByText('Final conclusions', { exact: true }).waitFor();
+  await sheet.getByRole('button', { name: 'Load older messages' }).click();
+  await sheet.getByText('Initial analysis', { exact: true }).waitFor();
+  assert.deepEqual(await sheet.locator('.archived-message .markdown').allTextContents(),
+    ['Initial analysis\n', 'Final conclusions\n']);
+  assert.equal(await sheet.getByRole('textbox').count(), 0);
+  await page.keyboard.press('Escape');
+  const openConfirmation = async () => {
+    await row.click({ button: 'right' });
+    await sheet.getByText('Dismiss record', { exact: true }).click();
+    await sheet.getByText(/and its 1 stopped descendants/).waitFor();
+  };
+  await openConfirmation();
+  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(dismissed, false);
+  await openConfirmation();
+  await sheet.getByRole('button', { name: 'Dismiss direction and Executors', exact: true }).click();
+  await row.waitFor({ state: 'hidden' });
+  assert.equal(dismissed, true);
+});

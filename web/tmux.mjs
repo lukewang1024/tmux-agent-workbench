@@ -2,6 +2,7 @@ import { DirectionMemberKind, LaunchRole, directionMemberKind, isDirectionOwner 
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdirSync } from 'node:fs';
 import { readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
@@ -16,7 +17,7 @@ import { CoreCapabilities, coreSnapshot, unknownCoreCommand, unsupportedNodeOper
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
-import { Failure, nodeName, secret, workbenchState } from './state.mjs';
+import { Failure, nodeName, readJson, secret, workbenchState, writeJson } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
 import { codexCommands, codexComposer, codexInputBlock, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
@@ -201,6 +202,8 @@ export class LocalNode {
   constructor({ socket, core, usage, observeSnapshot = false }) {
     this.socket = socket || process.env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET || process.env.TMUX?.split(',')[0];
     this.core = core || 'tmux-agent-workbench';
+    const socketId = createHash('sha256').update(this.socket || '').digest('hex').slice(0, 16);
+    this.historySourcesPath = join(workbenchState, 'direction-history-' + socketId + '.json');
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.env = { ...process.env };
@@ -443,6 +446,11 @@ export class LocalNode {
       if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
       if (session?.required && !source) agent.chat = false;
     }
+    const sources = agents.flatMap((agent) => {
+      const source = this.agentHistories.get(agent);
+      return agent.direction && hasThread(agent.thread) && source ? [[agent.thread, { kind: agent.kind, source }]] : [];
+    });
+    if (sources.length) this.rememberHistorySources(sources);
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
@@ -789,6 +797,29 @@ export class LocalNode {
       return { pane: null };
     }
     return { pane: created };
+  }
+
+  rememberHistorySources(sources) {
+    const index = readJson(this.historySourcesPath, {});
+    const updates = sources.filter(([id, entry]) => JSON.stringify(index[id]) !== JSON.stringify(entry));
+    if (!updates.length) return;
+    mkdirSync(workbenchState, { recursive: true, mode: 0o700 });
+    writeJson(this.historySourcesPath, { ...index, ...Object.fromEntries(updates) });
+  }
+
+  archivedSource(thread, kind) {
+    if (!hasThread(thread)) throw new Failure(404, 'Archived history is unavailable.');
+    const indexed = readJson(this.historySourcesPath, {})[thread];
+    if (indexed?.kind === kind) return indexed.source;
+    if (kind !== 'codex') throw new Failure(404, 'Archived history is unavailable.');
+    return {};
+  }
+
+  async archivedTranscript(thread, before, kind) {
+    const source = this.archivedSource(thread, kind);
+    const adapter = conversationAdapter(kind)?.session;
+    if (adapter?.page) return adapter.page(source, before > 0 ? before : undefined);
+    return this.history.page(thread, before, source);
   }
 
   async transcript(agentId, before, thread) {
@@ -2050,7 +2081,9 @@ export class LocalNode {
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
-      case 'history': return this.transcript(args.agent, args.before, args.thread);
+      case 'history': return args.archivedKind
+        ? this.archivedTranscript(args.thread, args.before, args.archivedKind)
+        : this.transcript(args.agent, args.before, args.thread);
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
@@ -2090,7 +2123,13 @@ export class LocalNode {
     }
   }
 
-  async transcriptImage({ agent, thread, message, index }) {
+  async transcriptImage({ agent, thread, message, index, archivedKind }) {
+    if (archivedKind) {
+      const source = this.archivedSource(thread, archivedKind);
+      const adapter = conversationAdapter(archivedKind)?.session;
+      if (adapter?.image) return adapter.image(source, Number(message), Number(index));
+      return this.history.image(thread, Number(message), Number(index), source.filename, source.format);
+    }
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
     const source = this.agentHistories.get(entry);
@@ -2100,7 +2139,11 @@ export class LocalNode {
     return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format);
   }
 
-  async transcriptToolResult({ agent, thread, call, result }) {
+  async transcriptToolResult({ agent, thread, call, result, archivedKind }) {
+    if (archivedKind) {
+      const source = this.archivedSource(thread, archivedKind);
+      return this.history.toolResult(thread, Number(call), Number(result), source.filename);
+    }
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
     return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentHistories.get(entry)?.filename);

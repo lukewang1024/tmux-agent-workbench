@@ -1,3 +1,4 @@
+import { directionForest } from './public/direction-forest.js';
 import { join } from 'node:path';
 import { readJson, writeJson } from './state.mjs';
 
@@ -15,12 +16,46 @@ export class DirectionRoster {
     this.#dismissals = readJson(this.dismissalsPath, []);
   }
 
-  dismiss(node, id, at, assignments) {
+  terminated(node, id, at, assignments = []) {
     const member = this.#members.find((member) => member.node === node && identity(member) === id);
-    if (member?.terminatedAt !== at && !assignments.some((entry) =>
-      entry.executorNode === node && entry.executorThread === id && entry.terminatedAt === at)) return false;
-    if (!this.#dismissals.some((entry) => entry.node === node && entry.id === id && entry.at === at)) {
-      const updated = [...this.#dismissals, { node, id, at }];
+    if (member) return member.terminatedAt === at ? member : null;
+    const assignment = assignments.find((entry) => entry.executorNode === node
+      && entry.executorThread === id && entry.terminatedAt === at);
+    return assignment && { node, id, thread: id, kind: 'codex', terminatedAt: at };
+  }
+
+  dismiss(node, id, at, assignments, { cascade, authorize = () => {} } = {}) {
+    const owner = this.terminated(node, id, at, assignments);
+    if (!owner) return false;
+    const targets = [{ node, id, at }];
+    if (cascade) {
+      if (!owner.expert) return false;
+      const machines = new Map();
+      for (const { rosterPin, ...member } of this.#members) {
+        if (!machines.has(member.node)) {
+          machines.set(member.node, { id: member.node, agents: [], terminatedAgents: [] });
+        }
+        machines.get(member.node)[member.terminatedAt ? 'terminatedAgents' : 'agents'].push(member);
+      }
+      for (const { executorNode } of assignments) {
+        if (!machines.has(executorNode)) machines.set(executorNode, { id: executorNode });
+      }
+      const root = directionForest([...machines.values()], assignments, () => false)
+        .find(({ machine, agent }) => machine.id === node && identity(agent) === id);
+      if (!root) return false;
+      const pending = [...root.children];
+      for (const { agent, machine, children } of pending) {
+        if (!agent.terminatedAt) return false;
+        targets.push({ node: machine.id, id: identity(agent), at: agent.terminatedAt });
+        pending.push(...children);
+      }
+    }
+    for (const target of targets) authorize(target.node);
+    const additions = targets.filter((target) => !this.#dismissals.some((entry) =>
+      entry.node === target.node && entry.id === target.id && entry.at === target.at));
+    if (cascade && additions.filter((entry) => entry.node !== node || entry.id !== id).length !== cascade) return false;
+    if (additions.length) {
+      const updated = [...this.#dismissals, ...additions];
       writeJson(this.dismissalsPath, updated);
       this.#dismissals = updated;
     }

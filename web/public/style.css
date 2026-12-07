@@ -1378,3 +1378,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .access-machines input[type="checkbox"] {
   width: auto;
 }
+
+.archived-transcript { min-width: 0; }
+.archived-message { padding-block: 10px; overflow-wrap: anywhere; }
+.archived-message + .archived-message { border-top: 1px solid var(--line); }
