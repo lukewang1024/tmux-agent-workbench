@@ -15,7 +15,7 @@ import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBE
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
-import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindTextareaEnter, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
@@ -1956,7 +1956,7 @@ function syncChatView() {
   const visible = route === 'agents' && supportsChat() && active?.pane?.key && (opened || !mobile.matches);
   const view = chatSession.select(conversationKey(), visible ? chatTarget() : null);
   if (previous === view) return false;
-  composingPrompt = nativeComposerLineBreak = false;
+  composingPrompt = false;
   status('chat-error');
   byId('command-result').hidden = true;
   hideSuggestions();
@@ -4619,7 +4619,7 @@ function signedOut() {
   refreshing++;
   syncing = false;
   agentDrag = highlightedDirection = undefined;
-  composingPrompt = nativeComposerLineBreak = false;
+  composingPrompt = false;
   settingsEditor = openChatActivity = null;
   confirmationBoards.clear();
   kanbanTaskView = null;
@@ -5063,13 +5063,12 @@ byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 chatTerminalButton.addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
-let nativeComposerLineBreak = false;
+const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);
 chatInput.addEventListener('input', (event) => {
   const view = chatSession.view;
   if (!view) return;
-  const pinBottom = nativeComposerLineBreak && event.inputType === 'insertLineBreak'
+  const pinBottom = composerUsesNativeLineBreak() && event.inputType === 'insertLineBreak'
     && chatInput.selectionEnd === chatInput.value.length;
-  nativeComposerLineBreak = false;
   suggestionPreview = undefined;
   chatState.saveDraft(view.key, chatInput.value);
   paintComposer();
@@ -5089,7 +5088,6 @@ chatInput.addEventListener('input', (event) => {
 chatInput.addEventListener('focus', updateSuggestions);
 chatInput.addEventListener('blur', () => {
   composingPrompt = false;
-  nativeComposerLineBreak = false;
   hideSuggestions();
 });
 chatInput.addEventListener('compositionstart', () => { composingPrompt = true; hideSuggestions(); });
@@ -5105,20 +5103,6 @@ function submitComposer() {
 
 chatInput.addEventListener('keydown', (event) => {
   if (event.isComposing || composingPrompt || event.keyCode === 229) return;
-  if (event.key === 'Enter') {
-    if (event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      // Let the editor insert the newline so it reveals the caret and preserves undo.
-      nativeComposerLineBreak = true;
-      setTimeout(() => { nativeComposerLineBreak = false; });
-      return;
-    }
-    event.preventDefault();
-    if (event.ctrlKey || event.altKey || event.metaKey) {
-      chatInput.setRangeText('\n', chatInput.selectionStart, chatInput.selectionEnd, 'end');
-      chatInput.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak' }));
-    } else if (!event.repeat) submitComposer();
-    return;
-  }
   if (byId('chat-suggestions').hidden) return;
   if (event.key === 'Escape') {
     event.preventDefault();
@@ -5146,13 +5130,6 @@ chatInput.addEventListener('keydown', (event) => {
     chatInput.setAttribute('aria-activedescendant', selected.id);
     selected.scrollIntoView({ block: 'nearest' });
   }
-});
-chatInput.addEventListener('beforeinput', (event) => {
-  // Some on-screen keyboards send an editing event without an Enter keydown.
-  if (event.inputType !== 'insertLineBreak' || !event.cancelable || event.isComposing || composingPrompt) return;
-  if (nativeComposerLineBreak) return;
-  event.preventDefault();
-  submitComposer();
 });
 byId('close').addEventListener('click', closeSheet);
 byId('settings-trigger').addEventListener('click', () => appSettings.open(byId('modules')));

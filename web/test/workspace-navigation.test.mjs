@@ -1004,11 +1004,25 @@ for (const mobile of [false, true]) {
       else await summary.press('Enter');
       const input = row.getByRole('textbox', { name: 'Your answer' });
       const send = row.getByRole('button', { name: 'Submit answer' });
-      await input.fill('  Proceed  ');
-      if (mobile) await send.tap();
-      else await send.press('Enter');
+      await input.fill('  Proceed');
+      await input.dispatchEvent('compositionstart');
+      await input.dispatchEvent('keydown', { key: 'Enter', isComposing: true, cancelable: true });
+      await input.dispatchEvent('compositionend');
+      const modifiers = mobile ? ['Shift'] : ['Control', 'Alt', 'Meta', 'Shift'];
+      for (const modifier of modifiers) await input.press(modifier + '+Enter');
+      await input.pressSequentially('with changes  ');
+      const message = 'Proceed' + '\n'.repeat(modifiers.length) + 'with changes';
+      assert.equal(await input.inputValue(), '  ' + message + '  ');
+      assert.deepEqual(writes, []);
+      if (mobile) {
+        const nativeEdit = await input.evaluate((element) => element.dispatchEvent(new InputEvent('beforeinput', {
+          inputType: 'insertLineBreak', cancelable: true,
+        })));
+        assert.equal(nativeEdit, false);
+      }
+      else await input.press('Enter');
       await section.getByRole('status').getByText('Could not read or update confirmations.').waitFor();
-      assert.equal(await input.inputValue(), '  Proceed  ');
+      assert.equal(await input.inputValue(), '  ' + message + '  ');
       if (!mobile) assert.equal(await input.evaluate((element) => document.activeElement === element), true);
 
       await send.click();
@@ -1019,7 +1033,7 @@ for (const mobile of [false, true]) {
       await summary.getByText('Answered', { exact: true }).waitFor();
       assert.equal(await row.getByRole('button', { name: 'Retry delivery' }).count(), 0);
       assert.equal(await row.getByText('Proceed', { exact: true }).isVisible(), true);
-      assert.deepEqual(writes, [{ id, message: 'Proceed' }, { id, message: 'Proceed' }, { id, retry: true }]);
+      assert.deepEqual(writes, [{ id, message }, { id, message }, { id, retry: true }]);
 
       await page.reload();
       await summary.getByText('Answered', { exact: true }).waitFor();
@@ -1365,7 +1379,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 2);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
-    await pending.getByRole('button', { name: 'Submit answer' }).click();
+    await pending.getByRole('textbox').press('Enter');
     const refreshed = page.waitForResponse((response) => isConfirmationRead(response.request()) && !confirmations.length);
     await pending.getByRole('button', { name: 'Retry delivery' }).click();
     const empty = pending.getByText('Nothing needs confirmation.');
