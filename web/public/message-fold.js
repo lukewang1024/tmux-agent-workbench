@@ -3,7 +3,7 @@ import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 const userLimits = { threshold: 3, previewLines: 3 };
 const reportLimits = { threshold: 1, previewLines: 1 };
 const assistantLimits = { threshold: 12, previewLines: 6 };
-const workbenchNotices = new Set(['confirmation', 'inbox', 'directionNotice', 'workspaceNotice', 'terminalNotice', 'handoff']);
+const workbenchNotices = new Set(['task', 'confirmation', 'inbox', 'directionNotice', 'workspaceNotice', 'terminalNotice', 'handoff']);
 export const defaultUnfoldedTurns = 5;
 
 export function* historicalMessageLimits(rows, unfoldedTurns = defaultUnfoldedTurns) {

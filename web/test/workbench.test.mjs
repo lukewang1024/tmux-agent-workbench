@@ -578,16 +578,17 @@ test('history folding keeps five user turns open by default and honors a custom 
   append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
     report(80, '%1', 'Renamed'), message(90, 'workbench', { kind: 'status' }));
   assert.deepEqual(limits(), []);
-  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'), message(30, 'user'));
+  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'),
+    message(25, 'workbench', { kind: 'task' }), message(30, 'user'));
   assert.deepEqual(limits(), []);
   append(message(100, 'user'), message(110, 'assistant'), report(120, '%1'), report(130, null));
   assert.deepEqual(limits(), []);
   append(message(140, 'user'), message(145, 'assistant'), report(146, '%1'), report(147, '%1'));
-  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1]]);
+  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1], [25, 3, 3]]);
   append(message(2, 'user'), message(5, 'assistant'), message(150, 'workbench', { kind: 'assignment' }));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1]]);
+  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [25, 3, 3]]);
   append(message(160, 'user'));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [30, 3, 3], [50, 12, 6],
+  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [25, 3, 3], [30, 3, 3], [50, 12, 6],
     [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
   assert.deepEqual([...historicalMessageLimits(rows)].map(([id]) => id), [2, 5]);
   assert.deepEqual(limits(7), []);
