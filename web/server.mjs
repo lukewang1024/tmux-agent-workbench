@@ -1175,6 +1175,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
+    if (shutdown) { socket.destroy(); return; }
     let request;
     try { request = new URL(req.url, url); } catch { socket.destroy(); return; }
     const relay = request.pathname === '/node/control';
@@ -1241,23 +1242,41 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }, 10_000);
 
+  let bridge;
+  let shutdown;
+  function close() {
+    return shutdown ??= stop();
+  }
+
+  async function stop() {
+    const stopped = new Promise((resolve) => server.close(resolve));
+    // Request timeouts cover reading the request, not waiting for its handler.
+    const deadline = setTimeout(() => server.closeAllConnections(), 5000).unref();
+    try {
+      tasks?.stop();
+      push.close();
+      clearInterval(tick);
+      for (const connection of peers.clients) connection.terminate();
+      for (const connection of browser.clients) connection.terminate();
+      peers.close();
+      browser.close();
+      local.close();
+      await Promise.all([stopped, bridge?.close()]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
-  let bridge;
   if (tasks) {
     try {
       bridge = await startTaskBridge(local, 'gateway', (input) => tasks.run(input));
       tasks.start();
     } catch (error) {
-      tasks.stop();
-      clearInterval(tick);
-      for (const peer of remote.values()) peer.socket.terminate();
-      peers.close();
-      browser.close();
-      local.close();
-      await new Promise((resolve) => server.close(resolve));
+      await close();
       throw error;
     }
   }
@@ -1275,17 +1294,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }));
   return {
     address: server.address(),
-    async close() {
-      tasks?.stop();
-      if (bridge) await bridge.close();
-      push.close();
-      clearInterval(tick);
-      for (const client of browserSockets) client.socket.terminate();
-      for (const peer of remote.values()) peer.socket.terminate();
-      peers.close();
-      browser.close();
-      local.close();
-      await new Promise((resolve) => server.close(resolve));
-    },
+    close,
   };
 }

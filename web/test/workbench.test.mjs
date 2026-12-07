@@ -2760,6 +2760,60 @@ test('gateway protects data and accepts an outbound node handshake only after en
   }
 });
 
+test('a gateway restart drains HTTP and restores both paired nodes without reconnecting them manually', { timeout: 25_000 }, async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('owner').split(';')[0];
+  const requests = Array.from({ length: 2 }, () => ({ entered: Promise.withResolvers(), response: Promise.withResolvers() }));
+  let submitted = 0;
+  const local = { cleanup() {}, close() {}, request(method) {
+    if (method !== 'usage') return { snapshotAvailable: true, agents: [] };
+    const request = requests[submitted++];
+    request.entered.resolve();
+    return request.response.promise;
+  } };
+  const start = (port) => startServer({ store, local, localName: 'gateway', origin, listen: '127.0.0.1:' + port });
+  let gateway = await start(0);
+  const { port } = gateway.address;
+  const address = 'http://127.0.0.1:' + port;
+  const controller = new AbortController();
+  const peers = ['laptop', 'devbox'];
+  const connections = peers.map((id) => runConnector({ ...store.enroll(store.issue('node', id)), gateway: address },
+    { ...local, request: () => ({ snapshotAvailable: true, agents: [] }) }, controller.signal));
+  t.after(async () => {
+    for (const request of requests) request.response.resolve({});
+    controller.abort();
+    await Promise.all([...connections, gateway.close()]);
+  });
+
+  const get = (path) => fetch(address + path, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(8000) });
+  const waitForSnapshots = async () => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const { nodes } = await (await get('/api/workspace')).json();
+      if (peers.every((id) => nodes.some((node) => node.id === id && node.state === 'online' && node.snapshotAvailable))) return;
+      await delay(50);
+    }
+    assert.fail('The paired nodes did not restore their snapshots.');
+  };
+  await waitForSnapshots();
+  const fast = get('/api/usage');
+  await requests[0].entered.promise;
+  const stalled = get('/api/usage').catch((error) => error);
+  await requests[1].entered.promise;
+  const shutdown = gateway.close();
+  requests[0].response.resolve({ usage: 'finished' });
+  assert.deepEqual(await (await fast).json(), { usage: 'finished' });
+  // Keep the slow handler pending until shutdown returns. A client-side timeout
+  // would give a false pass, so the final request assertion checks its cause.
+  await Promise.race([shutdown, delay(6500, null, { ref: false }).then(() => assert.fail('Shutdown waited on a stalled request.'))]);
+  assert.equal((await stalled).cause?.code, 'UND_ERR_SOCKET');
+  assert.equal(gateway.close(), shutdown);
+  gateway = await start(port);
+  await waitForSnapshots();
+});
+
 test('paired history returns complete records within the wire budget and keeps the node online', async (t) => {
   const store = new Store(await scratch(t));
   const local = { request: () => ({ agents: [] }), cleanup() {}, close() {} };
