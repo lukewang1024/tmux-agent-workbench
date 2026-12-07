@@ -145,6 +145,7 @@ const agentSortOptions = {
 };
 
 const moduleShortcuts = Object.fromEntries(Object.keys(labels).map((name, index) => [name, primaryShortcut(String(index + 1))]));
+const closeViewShortcut = primaryShortcut('w');
 const states = ['blocked', 'done', 'working', 'idle'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
@@ -251,15 +252,19 @@ const terminalView = new TerminalView(terminalPanel, {
 });
 let suppressHoldClick = false;
 const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast });
-const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), {
+const linkPanelElement = byId('link-panel');
+const detailElement = byId('detail');
+const linkPanel = mountLinkPanel(linkPanelElement, byId('toggle-link-panel'), {
   t, markdown, fileMarkdown, getMode: () => linkMode, onVisibilityChange: updateLinkHistory, onUnauthorized: requirePasskey,
   fullScreen: mobile, onLayoutChange: workspaceLayout.refresh,
-  onEscape: handleChatEscape,
+  onKeydown(event) {
+    if (!handleCloseView(event) && event.key === 'Escape') handleChatEscape(event);
+  },
   onTabMenu: linkActions.openTab,
   readFile: (target, path, options) => api('/api/file-preview', 'POST', { ...target, path, ...options }),
   downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
 });
-const workspaceDetail = mountWorkspaceDetail(byId('detail'), { back, close: closeWorkspaceDetail });
+const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
@@ -4905,7 +4910,25 @@ function handleChatEscape(event) {
   return true;
 }
 
+function handleCloseView(event) {
+  if (event.defaultPrevented || !signedIn || route !== 'agents' || !closeViewShortcut.matches(event)
+      || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
+      || workspaceSearch.isOpen || appSettings.isOpen || document.querySelector('dialog[open]')) return false;
+  if (event.repeat) {
+    event.preventDefault();
+    return true;
+  }
+  const focused = document.activeElement;
+  const preview = linkPanel.isOpen && linkPanelElement.contains(focused);
+  if (!preview && (!active || !detailElement.contains(focused))) return false;
+  event.preventDefault();
+  if (preview) linkPanel.closeCurrentTab();
+  else closeWorkspaceDetail();
+  return true;
+}
+
 document.addEventListener('keydown', (event) => {
+  if (handleCloseView(event)) return;
   if (event.defaultPrevented || event.repeat || !signedIn || disconnected || terminalDialog.open
       || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
       || workspaceSearch.isOpen || appSettings.isOpen || event.target.closest?.('.terminal-screen')) return;

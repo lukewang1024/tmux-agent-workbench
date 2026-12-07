@@ -348,12 +348,59 @@ test('workspace HTML renders in an isolated frame with its local images', { skip
     await heading.waitFor();
     assert.equal(await heading.evaluate((node) => getComputedStyle(node).color), 'rgb(10, 20, 30)');
     await readyImage(frame.getByRole('img', { name: 'Report attachment' }));
-    assert.equal(await iframe.evaluate((node) => node.contentDocument), null);
+    assert.equal(await iframe.evaluate((node) => node.sandbox.contains('allow-scripts')), false);
     assert.equal(await frame.locator('script').count(), 0);
     assert.equal(await frame.getByRole('img', { name: 'External image' }).getAttribute('src'), null);
     await frame.getByRole('link', { name: 'Conclusion' }).click();
     assert.equal(await frame.locator('body').evaluate(() => location.hash), '#conclusion');
     assert.deepEqual(harness.external, []);
+    assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
+
+test('Command-W closes the focused preview tab or chat view and keeps the chat draft', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  await harness.context.addInitScript(() => {
+    if (window === window.top) Object.defineProperty(navigator, 'userAgentData', { value: { platform: 'macOS' } });
+  });
+  const { page, errors } = await harness.page();
+  const links = page.locator('#messages');
+  const panel = page.locator('#link-panel');
+  const chat = page.locator('#chat');
+  const input = page.locator('#chat-input');
+  try {
+    await openChat(page, origin);
+    await input.fill('Keep typing later');
+    await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
+    await links.getByRole('link', { name: 'Workspace HTML', exact: true }).click();
+    const html = panel.frameLocator('iframe[title="index.html"]');
+    await html.getByRole('link', { name: 'Conclusion' }).focus();
+    await page.keyboard.press('Meta+w');
+    await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+    assert.equal(await panel.locator('iframe[title="index.html"]').count(), 0);
+    await chat.waitFor();
+
+    await links.getByRole('link', { name: 'Reader article', exact: true }).click();
+    const reader = panel.frameLocator('iframe[title="Reader article"]');
+    await reader.locator('main').focus();
+    await page.keyboard.press('Meta+w');
+    await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+    assert.equal(await panel.locator('iframe[title="Reader article"]').count(), 0);
+
+    await panel.getByRole('tabpanel').focus();
+    await page.keyboard.press('Meta+w');
+    await panel.waitFor({ state: 'hidden' });
+    await chat.waitFor();
+
+    await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
+    await input.focus();
+    await page.keyboard.press('Meta+w');
+    await chat.waitFor({ state: 'hidden' });
+    await panel.waitFor({ state: 'hidden' });
+    await page.locator('#workspace-welcome').waitFor();
+    await openChat(page, origin);
+    assert.equal(await input.inputValue(), 'Keep typing later');
     assert.deepEqual(errors, []);
   } finally { await harness.context.close(); }
 });

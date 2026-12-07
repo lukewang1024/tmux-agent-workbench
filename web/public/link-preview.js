@@ -204,7 +204,7 @@ export function syncFrameAppearance(frameDocument) {
   root.dataset.motion = document.documentElement.dataset.motion;
 }
 
-function renderContentFrame(page, { label, onEscape }, render) {
+function renderContentFrame(page, { label, onKeydown }, render) {
   // The parent builds the preview and owns its interactions. The frame runs no scripts.
   const frame = linkFrame(label, 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
   frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -223,9 +223,7 @@ function renderContentFrame(page, { label, onEscape }, render) {
     style.rel = 'stylesheet';
     style.href = new URL('./style.css?v=WORKBENCH_CACHE_VERSION', import.meta.url).href;
     frameDocument.head.append(policy, style);
-    frameDocument.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') onEscape(event);
-    });
+    frameDocument.addEventListener('keydown', onKeydown);
     render(content);
   }, { once: true });
   page.append(frame);

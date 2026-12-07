@@ -117,7 +117,7 @@ async function readArchiveMember(source, readFile, entry) {
   throw new Error('The node did not return the requested archive entry.');
 }
 
-async function renderHtmlFile(text, file, source, { readFile, signal }) {
+async function renderHtmlFile(text, file, source, { readFile, signal, onKeydown }) {
   const template = make('template');
   template.innerHTML = text;
   const content = template.content;
@@ -160,7 +160,9 @@ async function renderHtmlFile(text, file, source, { readFile, signal }) {
   const frame = make('iframe', 'link-frame');
   frame.title = file.name;
   frame.referrerPolicy = 'no-referrer';
-  frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+  // The parent handles navigation shortcuts. The sandbox never runs file scripts.
+  frame.setAttribute('sandbox', 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+  frame.addEventListener('load', () => frame.contentDocument?.addEventListener('keydown', onKeydown), { once: true });
   frame.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width, initial-scale=1">'
     + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'

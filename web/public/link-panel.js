@@ -6,7 +6,7 @@ import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, fullScreen, onVisibilityChange,
-  onLayoutChange, onEscape, onTabMenu, onUnauthorized }) {
+  onLayoutChange, onKeydown, onTabMenu, onUnauthorized }) {
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
   const openInBrowser = panel.querySelector('#open-link-browser');
@@ -32,7 +32,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
         tab.request = new AbortController();
         const page = createLinkPage(tab.url, tab.source, {
           t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
-          onEscape, onUnauthorized, label: tab.label, signal: tab.request.signal,
+          onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal,
         });
         page.id = tab.id;
         page.setAttribute('role', 'tabpanel');
@@ -106,6 +106,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     if (trigger.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) opener = trigger;
     selected = key;
     show();
+    tabBar.focusCurrent();
     return true;
   }
 
@@ -130,7 +131,6 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
     const { target, path, archiveVersion } = source;
     const key = JSON.stringify([target.node, target.pane, target.thread, path, archiveVersion, entry, line]);
     openTab(key, entry.split('/').at(-1), { kind: 'file', target, path, archiveVersion, entry, line }, null, trigger);
-    tabBar.focusCurrent();
   }
 
   function selectTab(url) {
@@ -176,6 +176,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       return openTab('diagram:' + text, t('mermaidDiagram'), { kind: 'diagram', text }, undefined, trigger);
     },
     close,
+    closeCurrentTab() { if (selected) closeTab(selected); else close(); },
     closeTabPicker: tabBar.closePicker,
     restore,
     updateAppearance(themeChanged) {
