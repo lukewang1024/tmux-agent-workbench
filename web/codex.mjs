@@ -141,7 +141,25 @@ export function codexFullAccessConfirmation(screen) {
     && /enter select\s*·\s*esc back\s*$/m.test(text);
 }
 
-export function codexInputBlock({ text, cursor }) {
+export function codexInputScreen(screen) {
+  const rows = screen.text.trimEnd().split('\n');
+  const header = rows[0];
+  const divider = /^( +)\x1b\[(?:0;)?2m│/u.exec(header);
+  // Codex underlines the selected file tab while chatting and reverses it when the preview has focus.
+  const tab = /\x1b\[(?:0;)?1;([47])m [^\x1b]*×\x1b\[[0-9;]*m.*\+ *$/u.exec(header);
+  if (!tab || (!divider && tab.index !== 0)) return screen;
+  const split = /\x1b\[(?:0;)?2m│/u;
+  const footer = plain(divider ? rows.at(-1).split(split).at(-1) : rows.at(-1)).trimStart();
+  if (!/^(?:↑\/↓ read · f3 find|.*find · full transcript · esc cancel|v mark · enter\/q close)/u.test(footer)) return screen;
+  // Narrow layouts give the preview the entire screen. Its active tab still uses reverse video.
+  if (tab[1] === '7') return { ...screen, previewFocused: true };
+  if (!divider) return screen;
+  // Parse the left composer and status without the file contents sharing those rows.
+  return { ...screen, cols: divider[1].length, text: rows.map((row) => row.split(split)[0]).join('\n') };
+}
+
+export function codexInputBlock({ text, cursor, previewFocused }) {
+  if (previewFocused) return 'preview_focus';
   const rows = text.split('\n').map(plain);
   if (!/^\s*enter select\s*·\s*esc back\s*$/.test(rows[cursor] || '')) return null;
   const menu = rows.slice(Math.max(0, cursor - 9), cursor).join('\n');

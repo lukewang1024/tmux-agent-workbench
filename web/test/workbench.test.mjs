@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
-import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
@@ -143,6 +143,37 @@ test('a centered goal-resume picker blocks input even when the composer is visib
   node.codexScreen = async () => screen;
   await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_goal_resume_required' });
   node.codexScreen = async () => ({ ...screen, cursor: 7, x: 2 });
+  await node.requireEmptyCodexComposer({ pane: '%1' });
+});
+
+test('Codex blocks input only while its file preview has focus', async () => {
+  const divider = '\x1b[2m│\x1b[0m';
+  const tab = (style) => '\x1b[0;1;' + style + 'm preview.txt ×\x1b[0m           +';
+  const footer = ' \x1b[1m↑/↓\x1b[0m read · \x1b[1mf3\x1b[0m find · Tab link';
+  const split = (style, composer, controls = footer) => [
+    ' '.repeat(80) + divider.slice(0, -4) + tab(style),
+    ' '.repeat(80) + divider + ' 1 preview contents',
+    composer + '  ' + divider + ' 2 more file contents',
+    ' '.repeat(80) + divider + controls,
+  ].join('\n') + '\n';
+  const focused = { text: split(7, '\x1b[2m›\x1b[0m'), cursor: 3, x: 79, cols: 123 };
+  assert.equal(codexInputBlock(codexInputScreen(focused)), 'preview_focus');
+  for (const controls of [' Type to find · full transcript · esc cancel', ' v mark · enter/q close']) {
+    assert.equal(codexInputBlock(codexInputScreen({ ...focused, text: split(7, '›', controls) })), 'preview_focus');
+  }
+  const narrow = { text: tab(7).replace('\x1b[0;1;', '\x1b[1;') + '\n 1 preview contents\n' + footer, cursor: 2, x: 65, cols: 88 };
+  assert.equal(codexInputBlock(codexInputScreen(narrow)), 'preview_focus');
+  const chat = { ...focused, text: split(4, codexPlaceholder), cursor: 2, x: 2 };
+  assert.equal(codexInputBlock(codexInputScreen(chat)), null);
+  assert.equal(codexComposer(codexInputScreen(chat)), '');
+  assert.equal(codexComposer(codexInputScreen({ ...chat, text: split(4, codexPrompt + 'Local draft') })), 'Local draft');
+  const otherPane = { ...focused, text: split(7, '›', ' esc back · ^x - hide pane') };
+  assert.equal(codexInputBlock(codexInputScreen(otherPane)), null);
+
+  const node = new LocalNode({});
+  node.agentScreen = async () => focused;
+  await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_preview_focused' });
+  node.agentScreen = async () => chat;
   await node.requireEmptyCodexComposer({ pane: '%1' });
 });
 

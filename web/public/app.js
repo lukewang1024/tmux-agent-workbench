@@ -2147,6 +2147,12 @@ function checksComposerReadiness() {
   return machines.some((node) => node.id === active?.node && node.chatInputReadiness);
 }
 
+const codexInputBlocks = {
+  goal_resume: { label: 'agentGoalResume', error: 'codex_goal_resume_required' },
+  preview_focus: { label: 'agentCodexPreviewFocus', error: 'codex_preview_focused' },
+};
+const codexInputBlockErrors = Object.values(codexInputBlocks).map(({ error }) => error);
+
 function paintComposer() {
   const view = chatSession.view;
   if (!view) return;
@@ -2186,19 +2192,19 @@ function paintComposer() {
   if (display.textContent !== label) display.textContent = label;
   const blocked = state === 'blocked';
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
-  const alreadyExplained = inputBlock === 'goal_resume' && failed?.errorCode === 'codex_goal_resume_required';
+  const explanation = Object.hasOwn(codexInputBlocks, inputBlock) ? codexInputBlocks[inputBlock] : null;
+  const alreadyExplained = explanation && failed?.errorCode === explanation.error;
   byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained));
   if (terminalInMode || blocked) {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? 'agentTerminalMode'
-      : inputBlock === 'goal_resume' ? 'agentGoalResume'
-      : ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
+      : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
         account_ineligible: 'agentAccountIneligible' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
-  byId('chat-open-terminal').textContent = t(canWrite() ? 'respondInTerminal' : 'openTerminal');
+  byId('chat-open-terminal').textContent = t(canWrite() && inputBlock !== 'preview_focus' ? 'respondInTerminal' : 'openTerminal');
   if (ready || terminalInMode || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
@@ -3807,7 +3813,8 @@ function paintOutgoing() {
   const failed = entries.findLast((entry) => entry.state === 'failed');
   status('chat-error', failed?.error);
   byId('chat-delivery-error').hidden = !failed;
-  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable', 'codex_goal_resume_required', 'agent_terminal_draft', 'agent_composer_unavailable'].includes(failed?.errorCode);
+  byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable',
+    'agent_terminal_draft', 'agent_composer_unavailable', ...codexInputBlockErrors].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -4018,7 +4025,7 @@ async function send(text = chatInput.value, retry = null) {
   } catch (error) {
     if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code)) return;
     if (chatSession.isCurrent(operation)) {
-      if (error.code === 'codex_goal_resume_required') refreshChatStatus(true);
+      if (codexInputBlockErrors.includes(error.code)) refreshChatStatus(true);
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();

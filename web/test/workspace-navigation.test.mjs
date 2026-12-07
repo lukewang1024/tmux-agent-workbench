@@ -2346,6 +2346,67 @@ test('the composer explains the paused-goal decision and preserves a draft when 
   } finally { await page.close(); }
 });
 
+test('the composer explains file preview focus, including a focus change during send', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'codex-preview', kind: 'codex', title: 'Preview fixture', pane, state: 'idle', chat: true };
+  const draft = 'Send this after returning to chat';
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(7000);
+    let focused = !mobile;
+    let rejectSend = mobile;
+    const delivered = [];
+    await page.route('**/api/**', (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent],
+      }] } });
+      if (path === '/api/chat-settings') return route.fulfill({ json: { inputBlock: focused ? 'preview_focus' : null, inputReady: !focused } });
+      if (path === '/api/prompt') {
+        if (rejectSend) {
+          focused = true;
+          rejectSend = false;
+          return route.fulfill({ status: 409, json: { code: 'codex_preview_focused', error: 'The Codex file preview had focus.' } });
+        }
+        delivered.push(route.request().postDataJSON().text);
+        return route.fulfill({ json: { submittedAt: Date.now() } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const input = page.locator('#chat-input');
+      const send = page.locator('#send');
+      await input.fill(draft);
+      if (mobile) {
+        await send.click();
+        await page.locator('#chat-error').getByText(/file preview had focus/).waitFor();
+        await page.locator('#chat-status').getByText('Blocked', { exact: true }).waitFor();
+        assert.equal(await page.locator('#chat-blocked').isHidden(), true);
+      } else {
+        await page.locator('#chat-blocked-message').getByText(/file preview has focus.*Left Arrow/).waitFor();
+        await input.press('Enter');
+      }
+      assert.equal(await send.isDisabled(), true);
+      assert.deepEqual(delivered, []);
+      await page.locator(mobile ? '#chat-draft-terminal' : '#chat-open-terminal').click();
+      await page.locator('#agent-terminal[open]').waitFor();
+      focused = false;
+      await page.locator('#agent-terminal-back').click();
+      assert.equal(await input.inputValue(), draft);
+      await send.click();
+      await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+      assert.deepEqual(delivered, [draft]);
+    } finally { await page.close(); }
+  }
+});
+
 test('a Goal preview opens the full objective on desktop and touch screens', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

@@ -19,7 +19,7 @@ import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-contr
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, readJson, secret, workbenchState, writeJson } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
-import { codexCommands, codexComposer, codexInputBlock, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
+import { codexCommands, codexComposer, codexInputBlock, codexInputScreen, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
 
 const run = promisify(execFile);
@@ -1254,7 +1254,7 @@ export class LocalNode {
   }
 
   async codexScreen(pane) {
-    return this.agentScreen(pane, 'Leave tmux copy mode before changing the model.');
+    return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
   }
 
   async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
@@ -1269,7 +1269,11 @@ export class LocalNode {
 
   async requireEmptyCodexComposer(pane, command = false) {
     const screen = await this.codexScreen(pane);
-    if (codexInputBlock(screen) === 'goal_resume') {
+    const block = codexInputBlock(screen);
+    if (block === 'preview_focus') {
+      throw new Failure(409, 'The Codex file preview had focus. In the terminal, press Ctrl+X, then Left Arrow to return to the message input.', 'codex_preview_focused');
+    }
+    if (block === 'goal_resume') {
       throw new Failure(409, 'Choose whether to resume the paused goal in the Codex terminal before sending.', 'codex_goal_resume_required');
     }
     const draft = codexComposer(screen);
