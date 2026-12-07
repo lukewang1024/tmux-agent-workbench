@@ -921,7 +921,7 @@ def main():
                 events = [row for row in queue_records() if row[4].startswith(f"[Workbench Task · {assigned['id']} ·")]
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
-                print('PASS direction Owners create directly for themselves or a verified Executor without Inbox delivery')
+                print('PASS direction Owners queue work for delegation or assign a verified Executor without Inbox delivery')
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_quick_agent')
@@ -953,13 +953,9 @@ def main():
                     os.write(master, b'\x1b[<0;2;30m')
                     expect_screen('待分派', '待处理', '进行中')
                     os.write(master, b'\x1b[C' * 5)
-                    expect_screen('已完成', 'No delegation')
+                    expect_screen('已完成', 'Kanban fixture')
                     os.write(master, b'\r')
-                    expect_screen('Direct task')
-                    os.write(master, b'\x1b')
-                    expect_screen('Esc 关闭')
-                    os.write(master, b'\x1b[B\r')
-                    expect_screen('确认事项', '已答复', 'fixture.')
+                    expect_screen('Deploy after review', '确认事项', '已答复', 'fixture.')
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
                 print('PASS real tmux legacy Kanban shortcut opens a horizontally scrollable board and task detail')
