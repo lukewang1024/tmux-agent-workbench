@@ -577,6 +577,7 @@
     "prioritized": "By Priority",
     "sortMachineFailed": "Could not sort {machine}. {error}",
     "teamWorkers": "{executors}, {blocked} blocked, {done} done",
+    "dismissTerminatedAgent": "Dismiss record",
     "agentTerminated": "Terminated",
     "agentExited": "Exited",
     "noAgents": "No agents yet.",

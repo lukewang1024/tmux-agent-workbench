@@ -725,16 +725,29 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return (id) => canRead(grant, id);
       }, { observe: Boolean(directionRoster) });
       if (directionRoster) {
-        result.nodes = directionRoster.apply(result.nodes).map(({ catalogObservedAt, ...machine }) => machine);
-        const visible = new Set(result.nodes.map(({ id }) => id));
         const assignments = await local.directionAssignments?.().catch(() => []) || [];
+        result.nodes = result.nodes.filter(({ id }) => canRead(access(session), id));
+        result.nodes = directionRoster.apply(result.nodes, assignments).map(({ catalogObservedAt, ...machine }) => machine);
+        const visible = new Set(result.nodes.map(({ id }) => id));
         result.sharedTasks = true;
         result.directionAssignments = assignments.filter(({ ownerNode, executorNode }) =>
           visible.has(ownerNode) && visible.has(executorNode)
           && canRead(access(session), ownerNode) && canRead(access(session), executorNode));
-        result.nodes = result.nodes.filter(({ id }) => canRead(access(session), id));
       }
       return json(res, result);
+    }
+    if (path === '/api/direction-roster/dismiss' && method === 'POST' && directionRoster) {
+      const { node: id, agent, terminatedAt } = await body(req);
+      if (typeof agent !== 'string' || !agent || agent.length > 128 || !Number.isSafeInteger(terminatedAt) || terminatedAt <= 0) {
+        throw new Failure(400, 'Invalid terminated Agent.');
+      }
+      grantNode(session, id, true);
+      const assignments = await local.directionAssignments?.().catch(() => []) || [];
+      grantNode(session, id, true);
+      if (!directionRoster.dismiss(id, agent, terminatedAt, assignments)) {
+        throw new Failure(409, 'The terminated Agent record changed.');
+      }
+      return json(res, {});
     }
     const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];
     if (pinScope && method === 'POST') {

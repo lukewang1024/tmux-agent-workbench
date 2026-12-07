@@ -6,13 +6,30 @@ const identity = (agent) => agent.thread || agent.rosterThread || agent.id;
 export class DirectionRoster {
   #missing = new Map();
   #members;
+  #dismissals;
 
   constructor(directory) {
     this.path = join(directory, 'direction-roster.json');
     this.#members = readJson(this.path, []);
+    this.dismissalsPath = join(directory, 'direction-dismissals.json');
+    this.#dismissals = readJson(this.dismissalsPath, []);
   }
 
-  apply(nodes) {
+  dismiss(node, id, at, assignments) {
+    const member = this.#members.find((member) => member.node === node && identity(member) === id);
+    if (member?.terminatedAt !== at && !assignments.some((entry) =>
+      entry.executorNode === node && entry.executorThread === id && entry.terminatedAt === at)) return false;
+    if (!this.#dismissals.some((entry) => entry.node === node && entry.id === id && entry.at === at)) {
+      const updated = [...this.#dismissals, { node, id, at }];
+      writeJson(this.dismissalsPath, updated);
+      this.#dismissals = updated;
+    }
+    return true;
+  }
+
+  apply(nodes, assignments = []) {
+    const visible = new Set(nodes.map(({ id }) => id));
+    const ownership = new Map(assignments.map((entry) => [entry.executorNode + '/' + entry.executorThread, entry]));
     let changed = false;
     const output = nodes.map((node) => {
       const members = this.#members.filter((member) => member.node === node.id);
@@ -20,6 +37,8 @@ export class DirectionRoster {
       const unbound = new Map(members.filter((member) => !member.thread).map((member) => [member.id, member]));
       const observed = new Set();
       if (node.state === 'online' && node.snapshotAvailable && !node.catalogStale) {
+        const orders = new Map(node.sidebar?.agentRows?.map(({ id }, index) => [id, index]));
+        const pins = new Map(node.pinnedAgents?.map(({ id }, index) => [id, index]));
         for (const agent of node.agents || []) {
           if (agent.stale) continue;
           const id = identity(agent);
@@ -42,10 +61,14 @@ export class DirectionRoster {
             if (records.delete(id)) changed = true;
             continue;
           }
+          const assignment = ownership.get(node.id + '/' + agent.thread);
           const member = {
             node: node.id, id: agent.id, thread: agent.thread, title: agent.title,
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
+            session: agent.session, fixedPin: agent.fixedPin,
+            rosterOrder: orders.get(agent.id), rosterPin: pins.get(agent.id),
+            ...(assignment && { rosterOwner: { node: assignment.ownerNode, direction: assignment.ownerDirection } }),
           };
           if (JSON.stringify(records.get(id)) !== JSON.stringify(member)) {
             records.set(id, member);
@@ -73,7 +96,11 @@ export class DirectionRoster {
       this.#members = [...this.#members.filter((member) => member.node !== node.id), ...records.values()];
       return {
         ...node,
-        terminatedAgents: [...records.values()].filter(({ terminatedAt }) => terminatedAt),
+        dismissedTerminations: this.#dismissals.filter((entry) => entry.node === node.id),
+        terminatedAgents: [...records.values()].filter(({ terminatedAt }) => terminatedAt)
+          .map(({ rosterOwner, ...record }) => ({
+            ...record, ...(rosterOwner && visible.has(rosterOwner.node) && { rosterOwner }),
+          })),
       };
     });
     if (changed) writeJson(this.path, this.#members);
