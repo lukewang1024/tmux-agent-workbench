@@ -123,6 +123,10 @@ pub(super) enum Request {
         skip: bool,
     },
     Pending,
+    RetryLocal {
+        task: u64,
+        key: Uuid,
+    },
     Queue {
         notice: Notice,
     },
@@ -362,8 +366,37 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
         )),
         Request::Pending => {
             let board: State = state_file::read(&board_path(paths))?;
-            let deliveries: Vec<_> = board.tasks.values().filter_map(remote_notice).collect();
+            let deliveries: Vec<_> = board
+                .tasks
+                .values()
+                .filter_map(|task| {
+                    if let Some(notice) = remote_notice(task) {
+                        return Some(json!(notice));
+                    }
+                    let notice = task
+                        .delivery
+                        .as_ref()
+                        .filter(|notice| notice.queued_at.is_none())?;
+                    Some(json!({ "node": "local", "task": task.id, "key": notice.key? }))
+                })
+                .collect();
             Ok(json!({ "deliveries": deliveries }))
+        }
+        Request::RetryLocal { task, key } => {
+            let path = board_path(paths);
+            let _lock = lock_task(paths, task)?;
+            let board: State = state_file::read(&path)?;
+            let Some(task) = board.tasks.get(&task).filter(|task| {
+                remote_notice(task).is_none()
+                    && task
+                        .delivery
+                        .as_ref()
+                        .is_some_and(|notice| notice.key == Some(key) && notice.queued_at.is_none())
+            }) else {
+                return Ok(json!({ "queued": false }));
+            };
+            let task = dispatch(&path, paths, Some(tmux()?), task.clone())?;
+            Ok(json!({ "queued": task.delivery.is_some_and(|notice| notice.queued_at.is_some()) }))
         }
         Request::Queue { notice } => receive(paths, tmux()?, notice),
         Request::Ack { task, key } => ack(paths, task, key),

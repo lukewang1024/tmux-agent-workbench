@@ -3094,3 +3094,44 @@ test('an open Kanban detail refreshes confirmations with the same task revision 
   await page.clock.fastForward(13000);
   assert.equal(reads, closedAt);
 });
+
+test('shared Tasks presents one Agents tree and keeps a terminated remote Executor under its Owner', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  t.after(() => page.close());
+  const owner = { id: 'owner', title: 'Release direction', direction: 'release', expert: true, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
+  const executor = { id: 'executor', thread: 'executor-thread', title: 'Remote verification', kind: 'codex', direction: 'peer',
+    state: 'done', pane: { key: '1.2.3.4', pane: '%4' } };
+  let terminated = false;
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: {
+      sharedTasks: true,
+      directionAssignments: [{ ownerNode: 'local', ownerDirection: 'release', executorNode: 'peer',
+        executorThread: executor.thread, active: !terminated }],
+      nodes: [
+        { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner] },
+        { id: 'peer', name: 'Executor machine', state: 'online', snapshotAvailable: true,
+          agents: terminated ? [] : [executor],
+          terminatedAgents: terminated ? [{ ...executor, pane: undefined, terminatedAt: 5_000 }] : [] },
+      ],
+    } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/agents');
+  const tree = page.locator('#groups .direction-forest');
+  await tree.getByText(owner.title, { exact: true }).waitFor();
+  assert.equal(await page.locator('#groups .group-name').count(), 0);
+  await tree.locator('.direction-toggle').click();
+  const branch = tree.locator('.direction-branch');
+  await branch.getByText(executor.title, { exact: true }).waitFor();
+  assert.match(await branch.innerText(), /Executor machine/);
+  terminated = true;
+  await branch.getByText('Terminated', { exact: true }).waitFor();
+  assert.equal(await branch.getByText(executor.title, { exact: true }).count(), 1);
+  assert.equal(await branch.getByRole('button').count(), 0);
+});

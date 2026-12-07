@@ -40,7 +40,9 @@ export function agentListItem(item, options) {
   const role = agentRole(item);
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
-  const meta = make('span', 'agent-meta', subtitle(item, role, options));
+  const meta = make('span', 'agent-meta', [
+    subtitle(item, role, options), options.showHost && item.host,
+  ].filter(Boolean).join(' · '));
   if (item.confirmationCount > 0) {
     if (meta.textContent) meta.append(' · ');
     meta.append(make('span', 'record-confirmation-count', t('confirmationCount', { count: item.confirmationCount })));

@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix='workbench-titles-') as root:
     config_dir.mkdir(parents=True)
     # This suite verifies naming. Desktop delivery has separate coverage and
     # must not open notification overlays on the runner while hooks are tested.
-    (config_dir / 'config.toml').write_text('[notifications]\nenabled = false\n')
+    (config_dir / 'config.toml').write_text('[notifications]\nenabled = false\nsound = false\n')
     claude = root + '/claude'
     shutil.copyfile(fixture, claude)
     os.chmod(claude, 0o700)

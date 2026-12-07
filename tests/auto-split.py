@@ -48,13 +48,13 @@ with tempfile.TemporaryDirectory(prefix='wb-auto-split-') as root:
     env['PATH'] = str(bin_dir) + os.pathsep + env['PATH']
     config = Path(env['XDG_CONFIG_HOME'], 'tmux-agent-workbench')
     config.mkdir(parents=True)
-    (config / 'config.toml').write_text('[notifications]\nenabled = false\n[auto_split]\nenabled = true\n')
+    (config / 'config.toml').write_text('[notifications]\nenabled = false\nsound = false\n[auto_split]\nenabled = true\n')
     daemon_env = env.copy()
     if legacy_daemon:
         daemon_env['XDG_CONFIG_HOME'] = root + '/daemon-config'
         daemon_config = Path(daemon_env['XDG_CONFIG_HOME'], 'tmux-agent-workbench')
         daemon_config.mkdir(parents=True)
-        (daemon_config / 'config.toml').write_text('[notifications]\nenabled = false\n')
+        (daemon_config / 'config.toml').write_text('[notifications]\nenabled = false\nsound = false\n')
 
     def tmux(*args):
         return subprocess.check_output(['tmux', '-u', '-S', socket, *args], env=env,

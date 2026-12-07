@@ -7,6 +7,7 @@ import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
+import { DirectionRoster } from './direction-roster.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
@@ -32,7 +33,7 @@ import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './wor
 
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
@@ -321,6 +322,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
   const tasks = sharedTasks ? new SharedTasks(local, node, () => remote.keys()) : null;
+  const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -721,7 +723,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const result = await catalogs.read(request.searchParams.getAll('hide').slice(0, 4), () => {
         const grant = access(session);
         return (id) => canRead(grant, id);
-      });
+      }, { observe: Boolean(directionRoster) });
+      if (directionRoster) {
+        result.nodes = directionRoster.apply(result.nodes).map(({ catalogObservedAt, ...machine }) => machine);
+        const visible = new Set(result.nodes.map(({ id }) => id));
+        const assignments = await local.directionAssignments?.().catch(() => []) || [];
+        result.sharedTasks = true;
+        result.directionAssignments = assignments.filter(({ ownerNode, executorNode }) =>
+          visible.has(ownerNode) && visible.has(executorNode)
+          && canRead(access(session), ownerNode) && canRead(access(session), executorNode));
+        result.nodes = result.nodes.filter(({ id }) => canRead(access(session), id));
+      }
       return json(res, result);
     }
     const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];

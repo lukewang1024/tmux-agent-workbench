@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='wb-session-projections-') as root:
     env['XDG_RUNTIME_DIR'] = root
     config = Path(env['XDG_CONFIG_HOME'], 'tmux-agent-workbench')
     config.mkdir(parents=True)
-    (config / 'config.toml').write_text('[notifications]\nenabled = false\n')
+    (config / 'config.toml').write_text('[notifications]\nenabled = false\nsound = false\n')
 
     def tmux(*args):
         return subprocess.check_output(['tmux', '-S', socket, *args], env=env,

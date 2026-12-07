@@ -142,7 +142,7 @@ export class WorkspaceCatalog {
     return refresh.visible;
   }
 
-  async read(requested, readRange) {
+  async read(requested, readRange, { observe = false } = {}) {
     const hidden = states.filter((state) => requested.includes(state));
     const key = hidden.join(',');
     const canRead = readRange();
@@ -165,7 +165,7 @@ export class WorkspaceCatalog {
       const age = good ? this.now() - good.at : Infinity;
       // A regular refresh can outlast the HTTP wait. The previous successful
       // snapshot remains recent until its age, a failure, or a write says otherwise.
-      if (age < freshFor && entry.latest === good.payload) return { ...good.payload, ...info };
+      if (age < freshFor && entry.latest === good.payload) return { ...good.payload, ...info, ...(observe && { catalogObservedAt: good.at }) };
       if (age < retainFor) return { ...good.payload, ...info, catalogStale: true };
       const unavailable = entry?.latest?.snapshotAvailable === false ? entry.latest : undefined;
       return { ...unavailable, ...info, snapshotAvailable: false };

@@ -235,6 +235,8 @@ enum Command {
     #[command(hide = true)]
     WebTasks,
     #[command(hide = true)]
+    WebDirectionAssignments,
+    #[command(hide = true)]
     WebTaskCreate {
         #[arg(long)]
         title: String,
@@ -1946,6 +1948,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             | Command::KanbanPopup { .. }
             | Command::WebKanban { .. }
             | Command::WebTasks
+            | Command::WebDirectionAssignments
     ) {
         Paths::discover_read_only()?
     } else {
@@ -2285,6 +2288,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 tmux_agent_workbench::kanban::run_bridge(&paths, &input)?
+            );
+        }
+        Command::WebDirectionAssignments => {
+            println!(
+                "{}",
+                tmux_agent_workbench::kanban::direction_assignments(&paths)?
             );
         }
         Command::WebTasks => {

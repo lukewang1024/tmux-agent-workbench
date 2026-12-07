@@ -20,8 +20,10 @@ Route requests involving another subdirection through
 the direction owner.
 
 When the subdirection is complete, run `agent-team direction complete` and
-leave the window open so the user can review and decide when to close it.
-Review each pane worker's result before stopping its pane.
+leave the window open for review. If the direction Owner asks you to reflect
+and end the session, record lessons and any unresolved follow-up with
+`kanban retire ID --revision REV --note 'Reflection'` before ending your own session. Review each pane worker's result before stopping
+its pane.
 
 Work on one task at a time. When the user gives you a follow-up for your
 current task, update its card. If the request has a separate deliverable or
@@ -32,7 +34,9 @@ the new task for you after the current assignment closes, or assign another Exec
 If you receive a Workbench Task, open it with
 `tmux-agent-workbench kanban show ID`. Use its current revision with
 `kanban update` to record progress, blockers and results. Submit finished
-work as `review` with a note for the direction owner.
+work as `review` with evidence. Mark blockers as `blocked` with the next
+required action. Both updates notify the Owner recorded on the shared card,
+including when that Owner runs on another machine.
 
 Before ending a turn on a Kanban card, use `kanban update` to submit it for
 review with evidence or mark it blocked with the next required action.

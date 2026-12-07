@@ -103,7 +103,7 @@ def main():
         config = root / 'config/tmux-agent-workbench'
         config.mkdir(parents=True)
         (config / 'config.toml').write_text(
-            '[notifications]\nenabled = false\n'
+            '[notifications]\nenabled = false\nsound = false\n'
             '[auto_split]\nenabled = true\nthreshold = 2\nstrategy = "semantic"\n'
         )
         environment = {
@@ -856,6 +856,10 @@ def main():
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))
                 failure(change(owner, 'update', stale, '--note', 'old write'), 'current revision')
                 task = success(change(owner, 'update', task, '--state', 'blocked', '--note', 'waiting on input'))
+                assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
+                task = success(change(expert, 'update', task, '--note', 'Check the staging configuration'))
+                assert task['state'] == 'blocked'
+                assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
                 failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
@@ -866,8 +870,12 @@ def main():
                 assert task['state'] == 'in-progress'
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'Verification attached'))
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
-                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified'))
+                task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified', '--reflect'))
                 assert task['state'] == 'done'
+                assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
+                failure(change(expert, 'retire', task, '--note', 'Not the Executor'), 'requested Executor')
+                task = success(change(owner, 'retire', task, '--note', 'Keep the verification artifact'))
+                assert task['history'][-1]['kind'] == 'retired' and task['delivery'] is None
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'][0]['id'] == int(task_id)
                 batch = ['kanban', 'retrospective', '--task', task_id, '--summary', 'Keep revision checks.']
                 failure(actor(expert, *batch), 'only the Retrospective')
@@ -877,15 +885,16 @@ def main():
                 assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
                 failure(actor(retrospective, *batch), 'unreviewed card')
                 task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
-                assert [row[2] for row in task_notices] == [root_thread, child_thread, root_thread, child_thread, root_thread], task_notices
+                assert [row[2] for row in task_notices] == [root_thread, child_thread] * 4, task_notices
+                assert 'kanban retire' in task_notices[-1][4]
                 own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
                 own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
                                      env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
                 assert own['delivery']['queuedAt'] is None
                 own = success(actor(inbox, 'kanban', 'dispatch', str(own['id'])))
                 assert own['delivery']['queuedAt']
-                own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
-                assert success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))['executor'] is None
+                failure(change(expert, 'update', own, '--state', 'review', '--note', 'ready'), 'outside your ownership')
+                assert success(actor(expert, 'kanban', 'show', str(own['id'])))['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
 
@@ -893,6 +902,7 @@ def main():
                 assert direct['id'] != int(task_id), 'Inbox and Owner use separate source namespaces'
                 assert direct['owner']['direction'] == primary['direction'] and direct['state'] == 'todo'
                 assert direct['executor'] is None and direct['delivery'] is None
+                failure(change(expert, 'update', direct, '--state', 'in-progress'), 'outside your ownership')
                 assert success(actor(expert, *create)) == direct
                 failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'only the Inbox')
                 failure(actor(inbox, *create, '--executor', owner), 'only a task')
@@ -907,10 +917,11 @@ def main():
                 assigned = success(actor(expert, *delegated_create))
                 assert assigned['delivery']['to'] == 'window-subagent' and assigned['delivery']['queuedAt']
                 assert success(actor(expert, *delegated_create)) == assigned
+                failure(change(expert, 'delegate', direct, '--pane', owner), 'already has active task')
                 events = [row for row in queue_records() if row[4].startswith(f"[Workbench Task · {assigned['id']} ·")]
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
-                print('PASS direction Owners create directly for themselves or a verified Executor without Inbox delivery')
+                print('PASS direction Owners queue work for delegation or assign a verified Executor without Inbox delivery')
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_quick_agent')
@@ -942,13 +953,9 @@ def main():
                     os.write(master, b'\x1b[<0;2;30m')
                     expect_screen('待分派', '待处理', '进行中')
                     os.write(master, b'\x1b[C' * 5)
-                    expect_screen('已完成', 'No delegation')
+                    expect_screen('已完成', 'Kanban fixture')
                     os.write(master, b'\r')
-                    expect_screen('Direct task')
-                    os.write(master, b'\x1b')
-                    expect_screen('Esc 关闭')
-                    os.write(master, b'\x1b[B\r')
-                    expect_screen('确认事项', '已答复', 'fixture.')
+                    expect_screen('Deploy after review', '确认事项', '已答复', 'fixture.')
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
                 print('PASS real tmux legacy Kanban shortcut opens a horizontally scrollable board and task detail')

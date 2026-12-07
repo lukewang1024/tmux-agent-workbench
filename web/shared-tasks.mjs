@@ -247,6 +247,10 @@ export class SharedTasks {
         for (const notice of batch) {
           if (this.#stopped) break;
           try {
+            if (notice.node === 'local') {
+              await this.local.kanbanCall({ mode: 'retry-local', task: notice.task, key: notice.key });
+              continue;
+            }
             const result = await this.#call(targetNode(notice.node), { mode: 'queue', notice });
             if (result?.queued !== true) continue;
             await this.local.kanbanCall({ mode: 'ack', task: notice.task, key: notice.key });
