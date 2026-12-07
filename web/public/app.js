@@ -3850,7 +3850,7 @@ function insertHistoryRows(container, rows) {
 }
 
 function syncMessageFolds(target) {
-  const historical = new Map(historicalMessageLimits(target.rows, unfoldedTurns));
+  const historical = new Map(historicalMessageLimits(target.rows, target.workbench, unfoldedTurns));
   for (const [id, fold] of target.folds) fold?.setHistorical(historical.has(id));
   const newFolds = [];
   for (const [id, limits] of historical) {

@@ -2811,7 +2811,7 @@ test('Agent provider icons share one list and detail rendering path', {
   }
 });
 
-test('consecutive Workbench task cards fold older bodies and keep their task links available', {
+test('a burst of mixed Workbench cards folds older bodies and keeps task links available', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -2819,9 +2819,10 @@ test('consecutive Workbench task cards fold older bodies and keep their task lin
     thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
   const task = (id, title, text) => ({ id, role: 'workbench', text, workbench: { kind: 'task', id, revision: 2, title } });
   const longBody = 'First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\n**Last detail.**';
+  const card = (id, kind, details) => ({ id, role: 'workbench', text: longBody, workbench: { kind, ...details } });
   for (const mobile of [false, true]) {
     const messages = [task(1, 'Old task', longBody), task(2, 'Short task', 'Short update.'),
-      ...[3, 4, 5].map((id) => task(id, 'Task ' + id, longBody))];
+      card(3, 'report'), card(4, 'assignment'), card(5, 'watch', { title: 'Check status' })];
     const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
       isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(6500);
@@ -2843,7 +2844,8 @@ test('consecutive Workbench task cards fold older bodies and keep their task lin
       const full = fold.locator('.message-fold-full');
       await page.locator('article[data-history-id="5"]').waitFor();
       assert.equal(await fold.count(), 0);
-      messages.push(task(6, 'New task', longBody), task(7, 'Most recent task', longBody));
+      messages.push(card(6, 'confirmation'), card(7, 'workspaceNotice'), card(8, 'terminalNotice'),
+        card(9, 'inbox'), task(10, 'Most recent task', longBody));
       await old.getByRole('button', { name: 'Show more' }).waitFor();
       assert.equal(await full.evaluate((body) => {
         const style = getComputedStyle(body);
@@ -2851,6 +2853,8 @@ test('consecutive Workbench task cards fold older bodies and keep their task lin
       }), true);
       assert.deepEqual(await page.locator('.workbench-task [data-collapsed]').evaluateAll((folds) =>
         folds.map((fold) => fold.closest('article').dataset.historyId)), ['1']);
+      assert.deepEqual(await page.locator('.workbench-message [data-collapsed]').evaluateAll((folds) =>
+        folds.map((fold) => fold.closest('article').dataset.historyId)), ['1', '3', '4', '5']);
       await old.getByRole('link', { name: 'Old task' }).click();
       const details = page.locator('#kanban-task-dialog[open]');
       await details.getByText('Task details').waitFor();
@@ -2907,7 +2911,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
     const first = page.locator('[data-history-id="1"]');
     const second = page.locator('[data-history-id="2"]');
     await first.locator('[data-collapsed]').waitFor();
-    assert.equal(await second.locator('[data-collapsed]').count(), 0);
+    assert.equal(await second.locator('[data-collapsed]').count(), 1);
     const notice = page.getByRole('article', { name: 'Confirmation answered' });
     await notice.getByText('Verify #15').waitFor();
     assert.equal(await notice.locator('.message-content strong').innerText(), 'Yes.');
@@ -2979,6 +2983,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.ok((await turns.boundingBox()).width <= 60);
     await turns.press('ArrowUp');
     assert.equal(await turns.inputValue(), '6');
+    await turns.fill('14');
     await turns.press('Tab');
     await first.locator('[data-collapsed]').waitFor({ state: 'hidden' });
     await page.reload();
@@ -2986,11 +2991,11 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.equal(await first.locator('[data-collapsed]').count(), 0);
     await page.locator('#modules').click();
     await page.locator('#settings-trigger').click();
-    assert.equal(await turns.inputValue(), '6');
+    assert.equal(await turns.inputValue(), '14');
     for (const invalid of ['0', '1.5']) {
       await turns.fill(invalid);
       await turns.press('Tab');
-      assert.equal(await turns.inputValue(), '6');
+      assert.equal(await turns.inputValue(), '14');
     }
     await turns.fill('1');
     await turns.press('ArrowDown');

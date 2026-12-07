@@ -567,33 +567,33 @@ test('assignment and report links resolve only the live sender with the right ow
   assert.equal(sender('assignment', member, { pane: '%2' }, [other]), null);
 });
 
-test('user messages and task notices share the configured history folding boundary across pages', () => {
+test('user messages and rendered cards share the history folding boundary across pages', () => {
   const message = (id, role, workbench) => ({ id, role, workbench });
-  const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });
+  const bracket = { ...message(40, 'user', { kind: 'bracketNotice', title: 'Note', headerLength: 7 }), text: '[Note]\nDetails' };
   const rows = new Map();
-  const append = (...page) => page.forEach((row) => rows.set(row.id, row));
-  const limits = (turns = 3) => [...historicalMessageLimits(rows, turns)]
+  const cards = new Map();
+  const append = (...page) => {
+    for (const row of page) {
+      rows.set(row.id, row);
+      const card = workbenchMessage(row, null, [], roleText);
+      if (card) cards.set(row.id, card);
+    }
+  };
+  const limits = (turns) => [...historicalMessageLimits(rows, cards, turns)]
     .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
     .sort(([left], [right]) => left - right);
-  append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
-    report(80, '%1', 'Renamed'), message(90, 'workbench', { kind: 'status' }));
+  append(message(50, 'user'), message(60, 'workbench', { kind: 'report' }),
+    message(70, 'workbench', { kind: 'task', id: 7, title: 'Task' }),
+    message(75, 'assistant'), message(90, 'workbench', { kind: 'status' }));
   assert.deepEqual(limits(), []);
-  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'),
-    message(25, 'workbench', { kind: 'task' }), message(30, 'user'));
-  assert.deepEqual(limits(), []);
-  append(message(100, 'user'), message(110, 'assistant'), report(120, '%1'), report(130, null));
-  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1]]);
-  append(message(140, 'user'), message(145, 'assistant'), report(146, '%1'), report(147, '%1'));
-  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1], [25, 3, 3]]);
-  append(message(2, 'user'), message(5, 'assistant'), message(150, 'workbench', { kind: 'assignment' }));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [25, 3, 3]]);
-  append(message(160, 'user'));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [25, 3, 3], [30, 3, 3], [50, 12, 6],
-    [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
-  assert.deepEqual([...historicalMessageLimits(rows)].map(([id]) => id).sort((left, right) => left - right), [2, 5, 10, 15, 20]);
+  append(message(20, 'user'), message(25, 'assistant'), message(30, 'workbench', { kind: 'assignment' }), bracket);
+  assert.deepEqual(limits(), [[20, 3, 3], [25, 12, 6]]);
+  assert.deepEqual(limits(3), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3]]);
+  assert.deepEqual(limits(1), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3], [50, 3, 3], [60, 1, 1]]);
   assert.deepEqual(limits(7), []);
-  assert.ok(limits(1).some(([id]) => id === 140));
-  assert.ok(!limits(1).some(([id]) => id === 160));
+  append(message(95, 'workbench', { kind: 'watch', title: 'Run' }),
+    message(96, 'workbench', { kind: 'confirmation' }), message(97, 'workbench', { kind: 'inbox' }));
+  assert.deepEqual(limits(3).slice(-3), [[60, 1, 1], [70, 3, 3], [75, 12, 6]]);
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
