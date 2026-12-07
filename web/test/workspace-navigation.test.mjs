@@ -2811,7 +2811,7 @@ test('Agent provider icons share one list and detail rendering path', {
   }
 });
 
-test('historical Workbench task cards fold their body and keep the task link available', {
+test('consecutive Workbench task cards fold older bodies and keep their task links available', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -2819,10 +2819,9 @@ test('historical Workbench task cards fold their body and keep the task link ava
     thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
   const task = (id, title, text) => ({ id, role: 'workbench', text, workbench: { kind: 'task', id, revision: 2, title } });
   const longBody = 'First paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\n**Last detail.**';
-  const messages = [task(1, 'Old task', longBody), task(2, 'Short task', 'Short update.'),
-    ...[3, 4, 5, 6, 7].map((id) => ({ id, role: 'user', text: 'User turn ' + id })),
-    task(8, 'Recent task', longBody)];
   for (const mobile of [false, true]) {
+    const messages = [task(1, 'Old task', longBody), task(2, 'Short task', 'Short update.'),
+      ...[3, 4, 5].map((id) => task(id, 'Task ' + id, longBody))];
     const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
       isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(6500);
@@ -2842,12 +2841,16 @@ test('historical Workbench task cards fold their body and keep the task link ava
       const old = page.locator('article[data-history-id="1"]');
       const fold = old.locator('.message-fold');
       const full = fold.locator('.message-fold-full');
+      await page.locator('article[data-history-id="5"]').waitFor();
+      assert.equal(await fold.count(), 0);
+      messages.push(task(6, 'New task', longBody), task(7, 'Most recent task', longBody));
       await old.getByRole('button', { name: 'Show more' }).waitFor();
       assert.equal(await full.evaluate((body) => {
         const style = getComputedStyle(body);
         return body.inert && Math.abs(body.getBoundingClientRect().height - 3 * parseFloat(style.lineHeight)) < 0.1;
       }), true);
-      assert.equal(await page.locator('[data-history-id="2"] [data-collapsed], [data-history-id="8"] [data-collapsed]').count(), 0);
+      assert.deepEqual(await page.locator('.workbench-task [data-collapsed]').evaluateAll((folds) =>
+        folds.map((fold) => fold.closest('article').dataset.historyId)), ['1']);
       await old.getByRole('link', { name: 'Old task' }).click();
       const details = page.locator('#kanban-task-dialog[open]');
       await details.getByText('Task details').waitFor();

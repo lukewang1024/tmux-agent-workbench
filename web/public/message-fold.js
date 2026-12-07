@@ -8,10 +8,12 @@ export const defaultUnfoldedTurns = 5;
 
 export function* historicalMessageLimits(rows, unfoldedTurns = defaultUnfoldedTurns) {
   // Older pages can arrive after the newest page, so use message order.
-  const users = [];
-  for (const { id, role } of rows.values()) if (role === 'user') users.push(id);
-  if (users.length < unfoldedTurns) return;
-  const boundary = users.sort((left, right) => right - left)[unfoldedTurns - 1];
+  const turns = [];
+  for (const { id, role, workbench } of rows.values()) {
+    if (role === 'user' || (role === 'workbench' && workbench?.kind === 'task')) turns.push(id);
+  }
+  if (turns.length < unfoldedTurns) return;
+  const boundary = turns.sort((left, right) => right - left)[unfoldedTurns - 1];
 
   for (const row of rows.values()) {
     if (row.id >= boundary) continue;
