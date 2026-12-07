@@ -81,16 +81,15 @@
         <b id="module-label">{{agents}}</b><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
-        <div class="state-filter-slot" id="state-filter-slot" data-compact hidden>
-          <div class="state-filters" id="state-filters" role="group" aria-label="{{agentStates}}"></div>
+        <div class="state-filter-slot" id="state-filter-slot" hidden>
           <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
-            aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{agentStates}}" data-tooltip="{{agentStates}}">
+            aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{filters}}" data-tooltip="{{filters}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
           </button>
-          <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{agentStates}}"></div>
+          <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{filters}}"></div>
         </div>
         <button class="row-action workspace-sort-trigger" id="workspace-sort-trigger" type="button" hidden
-          aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{sortSidebar}}">
+          aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{viewOptions}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-sort-desc"></use></svg>
         </button>
         <button class="row-action search-trigger" id="search-trigger" type="button" aria-controls="workspace-search"
@@ -445,10 +444,6 @@
           </div>
           <button class="plain icon" type="button" id="close" aria-label="{{close}}" autofocus><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
           <div class="navigation-actions" id="navigation-actions" hidden>
-            <button class="machine-trigger" id="machine" type="button" aria-haspopup="dialog" data-tooltip-overflow="b">
-              <svg class="glyph machine-mark" aria-hidden="true"><use href="#icon-machines"></use></svg>
-              <b id="scope"></b><svg class="glyph machine-caret" aria-hidden="true"><use href="#icon-down"></use></svg>
-            </button>
             <button class="plain icon" type="button" id="settings-trigger" aria-label="{{settings}}" data-tooltip="{{settings}}"
                     aria-haspopup="dialog" aria-controls="settings-dialog">
               <svg class="glyph" aria-hidden="true"><use href="#icon-settings"></use></svg>

@@ -1,4 +1,5 @@
-export function directionForest(machines, assignments, isHidden) {
+export function directionForest(machines, assignments, isHidden, sortMode) {
+  const ranks = { blocked: 4, done: 3, working: 2, idle: 1 };
   const entries = [];
   const owners = new Map();
   const panes = new Map();
@@ -17,12 +18,16 @@ export function directionForest(machines, assignments, isHidden) {
     for (const agent of ended) threads.add(agent.thread || agent.id);
     for (const assignment of assignments) {
       if (assignment.executorNode !== machine.id || !assignment.terminatedAt || threads.has(assignment.executorThread)) continue;
+      threads.add(assignment.executorThread);
       ended.push({
         id: assignment.executorThread, thread: assignment.executorThread, title: assignment.executorTitle,
         direction: assignment.executorDirection, kind: 'codex', terminatedAt: assignment.terminatedAt,
       });
     }
-    for (const agent of [...active, ...ended]) {
+    const represented = new Set([...active, ...ended].map(({ id }) => id));
+    const pinnedOnly = [...pinned.values()].map(({ agent }) => agent).filter((agent) =>
+      !represented.has(agent.id) && !threads.has(agent.thread || agent.id));
+    for (const agent of [...active, ...ended, ...pinnedOnly]) {
       const pin = pinned.get(agent.id);
       const item = pin ? { ...pin.agent, ...agent, pinOrderKey: pin.agent.pinOrderKey } : agent;
       const entry = {
@@ -42,7 +47,8 @@ export function directionForest(machines, assignments, isHidden) {
   const parents = new Map();
   for (const entry of entries) {
     const { agent, machine } = entry;
-    if (agent.expert) continue;
+    // Pinned rows stay accessible in the rack even when their Owner is collapsed.
+    if (agent.expert || entry.pin !== undefined) continue;
     const assignment = executorAssignments.get(machine.id + '/' + agent.thread);
     const assignedOwner = agent.terminatedAt && agent.rosterOwner
       ? owners.get(agent.rosterOwner.node + '/' + agent.rosterOwner.direction)
@@ -68,8 +74,11 @@ export function directionForest(machines, assignments, isHidden) {
   }
   const priority = ({ agent, pin }) => agent.fixedPin && agent.session === 'Inbox' ? 0
     : agent.fixedPin && agent.session === 'Retrospective' ? 1 : pin !== undefined ? 2 : 3;
+  const rank = ({ agent, children }) => children.reduce((max, child) => Math.max(max, rank(child)), ranks[agent.state] || 0);
   const sort = (a, b) => priority(a) - priority(b)
     || (a.pin ?? Infinity) - (b.pin ?? Infinity)
+    || (sortMode === 'prioritized' ? rank(b) - rank(a)
+      : (a.agent.session || '').localeCompare(b.agent.session || ''))
     || (a.order ?? Infinity) - (b.order ?? Infinity)
     || Number(Boolean(b.agent.terminatedAt)) - Number(Boolean(a.agent.terminatedAt))
     || a.agent.title.localeCompare(b.agent.title);

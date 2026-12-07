@@ -792,7 +792,7 @@ button { touch-action: manipulation; }
   padding-inline: max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-left));
   background: var(--surface);
 }
-.module-trigger, .machine-trigger {
+.module-trigger {
   display: flex;
   align-items: center;
   min-width: 0;
@@ -805,10 +805,10 @@ button { touch-action: manipulation; }
 .module-trigger { border: 0; background: transparent; padding-left: 1px; }
 .module-trigger b { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 15px; letter-spacing: -.022em; }
 .module-trigger .brand-mark { position: relative; width: 22px; height: 22px; flex: none; }
-.module-trigger .glyph, .machine-trigger .glyph, .sheet-row > .glyph { width: 16px; height: 16px; color: var(--muted); }
+.module-trigger .glyph, .sheet-row > .glyph { width: 16px; height: 16px; color: var(--muted); }
 .module-trigger .glyph { flex: none; }
 .workspace-actions { --toolbar-control-size: 30px; display: flex; justify-content: flex-end; align-items: center; min-width: 0; gap: 5px; }
-.workspace-actions :is(.new-agent, .notification-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger, .workspace-sort-trigger) {
+.workspace-actions :is(.new-agent, .notification-trigger, .state-filter-trigger, .search-trigger, .kanban-trigger, .workspace-sort-trigger) {
   min-block-size: var(--toolbar-control-size);
   block-size: var(--toolbar-control-size);
   border: 1px solid var(--line);
@@ -821,10 +821,6 @@ button { touch-action: manipulation; }
 .sheet-head :is(.sheet-title-group, .navigation-actions) .icon .glyph { width: 17px; height: 17px; }
 #update-trigger { color: var(--accent); }
 .sheet-head:has(.navigation-actions[hidden]) #update-trigger { display: none; }
-.machine-trigger { max-width: 135px; min-width: 0; border: 1px solid var(--line); background: var(--paper); font-size: 12px; }
-.machine-trigger b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.machine-trigger .glyph { flex: none; width: 12px; height: 12px; }
-.machine-trigger .machine-mark { width: 15px; height: 15px; }
 .search-trigger { flex: none; min-inline-size: var(--toolbar-control-size); padding: 0; }
 .new-agent { display: inline-grid; place-items: center; flex: none; width: var(--toolbar-control-size); padding: 0; color: var(--accent); }
 .new-agent .glyph { width: 17px; height: 17px; }
@@ -904,7 +900,6 @@ button { touch-action: manipulation; }
   .module-trigger .glyph { display: none; }
   .workspace-actions { --toolbar-control-size: 28px; gap: 3px; }
   .state-filters { gap: 2px; }
-  .filter-chip { min-width: 24px; padding-inline: 2px; }
 }
 .link-panel { grid-area: preview; display: flex; flex-direction: column; min-width: 0; min-height: 0; padding-block-end: env(safe-area-inset-bottom); background: var(--paper); }
 .link-bar { display: flex; align-items: center; gap: 4px; min-width: 0; padding-inline: 5px; background: var(--surface); }
@@ -1006,19 +1001,15 @@ button { touch-action: manipulation; }
 #open-link-browser { text-decoration: none; }
 .screen, .panel, .list-content { min-width: 0; }
 .state-filter-slot { position: relative; flex: none; }
-.state-filter-slot[data-compact] { overflow: clip; overflow-clip-margin: 4px; }
-.state-filters { display: flex; inline-size: max-content; gap: 3px; }
-.state-filter-slot[data-compact] .state-filters { position: absolute; inset: 0 0 auto auto; visibility: hidden; }
-.state-filter-slot:not([data-compact]) .state-filter-trigger { display: none; }
 .state-filter-trigger { inline-size: var(--toolbar-control-size); min-inline-size: var(--toolbar-control-size); }
 .workspace-actions .state-filter-trigger:is([data-filtered], [aria-expanded="true"]) {
   border-color: var(--accent); background: var(--active); color: var(--accent);
 }
-.filter-chip { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 27px; padding: 0 4px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.workspace-actions .filter-chip[aria-pressed="false"] { background: var(--quiet); opacity: .57; }
-.filter-chip .state-dot { width: 7px; height: 7px; }
+.view-option-section .subheading { margin: 8px 7px 2px; }
+.filter-section + .filter-section { border-top: 1px solid var(--line); }
+.filter-section .subheading { margin: 8px 7px 2px; }
 .state-filter-popover {
-  --filter-max: min(204px, calc(100vw - 16px));
+  --filter-max: min(288px, calc(100vw - 16px));
   --filter-end: clamp(8px, calc(100vw - var(--filter-anchor)), calc(100vw - var(--filter-max) - 8px));
   position: fixed;
   inset: var(--filter-top) var(--filter-end) auto auto;
@@ -1198,7 +1189,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .panel-separator:hover { background: var(--focus); box-shadow: 0 0 0 1px var(--focus); outline: none; }
   .filter-option:hover { background: var(--hover); }
   .report-author-link:hover { text-decoration-color: currentColor; }
-  .module-trigger:hover, .machine-trigger:hover, .new-agent:not(:disabled):hover, .filter-chip:hover, .plain:hover, .back-button:hover, .row-action:not(.item-menu):hover { background: var(--control-hover); }
+  .module-trigger:hover, .new-agent:not(:disabled):hover, .plain:hover, .back-button:hover, .row-action:not(.item-menu):hover { background: var(--control-hover); }
   .record-row:hover { background: var(--hover); }
   .record-row:has(.record-open[aria-current="true"]):hover { background: var(--active); }
   button.settings-row:hover, .sheet-row:hover, button.notification-row:hover, .search-result:hover { background: var(--hover); }
@@ -1206,7 +1197,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   .terminal-bar .picker-button:hover { background: var(--terminal-control); }
   .primary:hover { background: var(--primary-hover); }
   .composer-send:not(:disabled):hover { background: var(--send-hover); }
-  .workspace-actions :is(.new-agent, .notification-trigger, .filter-chip, .state-filter-trigger, .search-trigger, .kanban-trigger, .workspace-sort-trigger):not(:disabled):hover { background: var(--control-hover); }
+  .workspace-actions :is(.new-agent, .notification-trigger, .state-filter-trigger, .search-trigger, .kanban-trigger, .workspace-sort-trigger):not(:disabled):hover { background: var(--control-hover); }
 }
 .has-item-menu:is(.is-pressed, :has(> .item-menu[aria-expanded="true"])) { background: var(--active); }
 :root[data-motion="full"] .overlay[open]:not([data-position="anchored"]) > .sheet { animation: sheet-in 160ms ease-out; }

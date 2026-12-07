@@ -94,7 +94,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await page.locator('#groups').getByText('Working agent', { exact: true }).waitFor();
     const filterSlot = page.locator('#workspace-actions #state-filter-slot');
     const filterTrigger = filterSlot.locator('#state-filter-trigger');
-    if (await filterTrigger.isVisible()) await filterTrigger.tap();
+    await filterTrigger.tap();
     const filter = filterSlot.locator('[data-filter="working"]:visible');
     assert.equal(await filter.getAttribute('aria-pressed'), 'true');
     const filtered = page.waitForRequest((request) => new URL(request.url()).searchParams.get('hide') === 'working');
@@ -109,8 +109,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
       rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
     const gear = page.locator('#overlay .sheet-head #settings-trigger');
     await gear.waitFor();
-    const machine = page.locator('#overlay .sheet-head #machine');
-    assert.ok((await machine.boundingBox()).x < (await gear.boundingBox()).x);
+    assert.equal(await page.locator('#overlay .sheet-head #machine').count(), 0);
     assert.equal(await page.locator('#overlay #close').isVisible(), false);
     assert.equal(await menu.locator('button').count(), 3);
     await page.touchscreen.tap(380, 800);
@@ -121,9 +120,9 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     assert.equal(await page.locator('#module-label').textContent(), 'Tasks');
     const openBoard = page.locator('#home-bar #kanban-trigger');
     const closeBoard = page.locator('#kanban-close');
-    await filterSlot.locator('.state-filters[aria-label="Task status"]').waitFor({ state: 'attached' });
+    await filterTrigger.tap();
+    await filterSlot.getByRole('group', { name: 'Task status', exact: true }).waitFor();
     assert.equal(await filterSlot.locator('[data-filter="working"]').count(), 0);
-    if (await filterTrigger.isVisible()) await filterTrigger.tap();
     const review = filterSlot.locator('[data-filter="review"]:visible');
     await review.tap();
     assert.equal(await review.getAttribute('aria-pressed'), 'false');
@@ -188,16 +187,15 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await page.locator('#kanban-task-close').tap();
     await page.waitForURL('**/tasks?board=1');
     await closeBoard.tap();
-    await page.locator('#modules').tap();
-    await machine.tap();
-    await menu.locator('.sheet-row').filter({ hasText: 'Fixture' }).tap();
-    await openBoard.tap();
+    await filterTrigger.tap();
+    await filterSlot.getByRole('group', { name: 'Machines', exact: true })
+      .getByRole('button', { name: 'Fixture', exact: true }).tap();
+    await filterTrigger.tap();
     await page.reload();
-    await activeLane('blocked').waitFor();
-    await closeBoard.tap();
-    await page.locator('#modules').tap();
-    assert.equal(await machine.locator('#scope').textContent(), 'Fixture');
-    await page.keyboard.press('Escape');
+    await filterTrigger.tap();
+    assert.equal(await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).getAttribute('aria-pressed'), 'false');
+    await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).tap();
+    await filterTrigger.tap();
 
     tasks = [{ id: 7, state: 'review', title: 'Review only' }];
     await page.locator('#modules').tap();
@@ -215,7 +213,9 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await closeBoard.tap();
     await page.locator('#modules').tap();
     await menu.getByRole('button', { name: 'Sessions', exact: true }).tap();
-    assert.equal(await filterSlot.isVisible(), false);
+    await filterTrigger.tap();
+    await filterSlot.getByRole('group', { name: 'Session states', exact: true }).waitFor();
+    await filterSlot.getByRole('group', { name: 'Machines', exact: true }).waitFor();
     assert.deepEqual(errors, []);
   });
 
@@ -315,10 +315,10 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   const search = header.locator('#search-trigger');
   assert.ok((await filterSlot.boundingBox()).x < (await search.boundingBox()).x);
   assert.ok((await search.boundingBox()).x < (await board.boundingBox()).x);
+  await filterSlot.locator('#state-filter-trigger').click();
   await filter.click();
   assert.deepEqual(await taskIds(), ['12', '11']);
   await page.setViewportSize({ width: 1024, height: 850 });
-  await filterSlot.locator('#state-filter-trigger').click();
   await filter.click();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
   await page.keyboard.press('Escape');
@@ -405,13 +405,13 @@ test('Tasks shares the resizable Workspace sidebar and follows Core sort receipt
     const selected = choices.locator('[aria-current="true"]');
     assert.equal(await selected.count(), 1);
     await choices.getByRole('button', { name: label, exact: true }).click();
-    await trigger.and(page.getByRole('button', { name: 'Sort tasks · ' + label, exact: true })).waitFor();
+    await trigger.and(page.getByRole('button', { name: 'View options · ' + label, exact: true })).waitFor();
     assert.deepEqual(await visibleIds(), orders[mode]);
   }
   assert.deepEqual(changes, ['number-asc', 'priority', 'number-desc']);
 
   sort = 'priority';
-  await trigger.and(page.getByRole('button', { name: 'Sort tasks · Status priority', exact: true })).waitFor();
+  await trigger.and(page.getByRole('button', { name: 'View options · Status priority', exact: true })).waitFor();
   assert.deepEqual(await visibleIds(), orders.priority);
   await page.reload();
   await sidebar.locator('[data-task="6"]').waitFor();
@@ -470,15 +470,16 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   assert.deepEqual(await header.locator('#workspace-actions > :not([hidden])').evaluateAll((items) => items.map((item) => item.id)),
     ['state-filter-slot', 'workspace-sort-trigger', 'search-trigger', 'notification-trigger', 'kanban-trigger', 'new-agent']);
   await sort.click();
-  assert.deepEqual(await page.locator('#sheet-body .choice').allTextContents(), ['By Session', 'By Priority']);
+  assert.deepEqual(await page.getByRole('group', { name: 'Sort', exact: true }).locator('.choice').allTextContents(), ['By Session', 'By Priority']);
+  assert.deepEqual(await page.getByRole('group', { name: 'Tree layout', exact: true }).locator('.choice').allTextContents(), ['One tree across machines', 'Separate tree for each machine']);
   await page.locator('#sheet-body').getByRole('button', { name: 'By Priority', exact: true }).click();
-  await page.getByRole('button', { name: 'Sort · By Priority', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'View options · By Priority', exact: true }).waitFor();
   assert.deepEqual(agentSortWrites.sort(), ['local', 'peer']);
   assert.equal(await page.locator('#groups .group-sort').count(), 0);
 
   const board = page.locator('#kanban-board-dialog');
   for (const [key, path] of [['2', 'tasks'], ['3', 'sessions'], ['1', 'agents']]) {
-    await page.keyboard.press('Control+' + key);
+    await page.keyboard.press('ControlOrMeta+' + key);
     await page.waitForURL((url) => url.pathname.split('/')[1] === path);
     await header.locator('#kanban-trigger').click();
     await board.waitFor();
@@ -497,12 +498,12 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   const menu = page.locator('#sheet-body');
   assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
   await page.keyboard.press('Escape');
-  await page.keyboard.press('Control+3');
+  await page.keyboard.press('ControlOrMeta+3');
   await page.waitForURL('**/sessions');
   await header.locator('#new-agent').click();
   assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Session', 'Window', 'Pane']);
   await page.keyboard.press('Escape');
-  await page.keyboard.press('Control+2');
+  await page.keyboard.press('ControlOrMeta+2');
   await page.waitForURL('**/tasks');
   await header.locator('#new-agent').click();
   assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Task']);
@@ -1571,9 +1572,9 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(indexReads, 4);
 
-      await page.locator('#modules').click();
-      await page.locator('#machine').click();
-      await page.locator('#sheet-body').getByText('Remote machine', { exact: true }).click();
+      await page.locator('#state-filter-trigger').click();
+      await page.locator('#state-filter-popover').getByRole('button', { name: 'Fixture', exact: true }).click();
+      await page.locator('#state-filter-trigger').click();
       const scopedIndex = page.waitForResponse((response) => {
         const url = new URL(response.url());
         return url.pathname === '/api/kanban/index' && url.searchParams.get('node') === 'remote';
@@ -1673,9 +1674,12 @@ for (const mobile of [false, true]) {
     const detail = page.locator('#task-view');
     const searchResults = page.locator('#workspace-search-results');
     const chooseMachine = async (name) => {
-      await page.locator('#modules').click();
-      await page.locator('#machine').click();
-      await page.locator('#sheet-body').getByText(name, { exact: true }).click();
+      await page.locator('#state-filter-trigger').click();
+      const machines = page.locator('#state-filter-popover').getByRole('group', { name: 'Machines', exact: true });
+      for (const machine of nodes.filter((item) => item.name !== name)) {
+        await machines.getByRole('button', { name: machine.name, exact: true }).click();
+      }
+      await page.locator('#state-filter-trigger').click();
     };
     const openAgent = async (node, target, action) => {
       const history = page.waitForRequest((request) => {
@@ -2741,7 +2745,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
     const search = page.locator('#workspace-search');
     const input = search.getByRole('combobox');
     const composer = page.locator('#chat-input');
-    await page.keyboard.press('Control+k');
+    await page.keyboard.press('ControlOrMeta+k');
     await input.waitFor();
     await input.pressSequentially('focus message');
     assert.equal(await search.getByRole('option', { selected: true }).innerText(), 'Focus message input');
@@ -2753,7 +2757,7 @@ test('chat commands work from the keyboard, history preferences persist, and not
     await invoker.press('Enter');
     const terminal = page.locator('#agent-terminal');
     await terminal.waitFor();
-    await page.keyboard.press('Control+k');
+    await page.keyboard.press('ControlOrMeta+k');
     await input.waitFor();
     assert.equal(await search.getByRole('option', { name: 'Focus message input' }).count(), 0);
     await input.pressSequentially('close terminal');
@@ -2863,7 +2867,8 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       assert.equal(updateButton.y, gear.y);
       assert.equal(await updateBadge.evaluate((badge) => badge.hidden), false);
       assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
-      await page.locator('#machine').click();
+      await page.keyboard.press('Escape');
+      await page.locator('#state-filter-trigger').click();
       assert.equal(await upgrade.isVisible(), false);
       await page.keyboard.press('Escape');
       await version('0011223344556677');
@@ -3150,4 +3155,21 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   await page.getByText('Dismiss record', { exact: true }).click();
   await ended.waitFor({ state: 'hidden' });
   assert.equal(dismissed, true);
+
+  const viewOptions = page.getByRole('button', { name: 'View options', exact: true });
+  await viewOptions.click();
+  const layout = page.getByRole('group', { name: 'Tree layout', exact: true });
+  await layout.getByText('Separate tree for each machine', { exact: true }).click();
+  await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor();
+  await page.reload();
+  await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor();
+
+  const filters = page.getByRole('button', { name: 'Filters', exact: true });
+  await filters.click();
+  const machines = page.getByRole('group', { name: 'Machines', exact: true });
+  const peer = machines.getByRole('button', { name: 'Executor machine', exact: true });
+  assert.equal(await peer.getAttribute('aria-pressed'), 'true');
+  await peer.click();
+  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
+  await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
 });

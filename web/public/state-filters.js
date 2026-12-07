@@ -1,18 +1,13 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountStateFilters(root, { onToggle }) {
-  const toolbar = root.parentElement;
-  const strip = root.querySelector('.state-filters');
   const trigger = root.querySelector('.state-filter-trigger');
   const popover = root.querySelector('.state-filter-popover');
-  const fixedControls = [...toolbar.children].filter((control) => control !== root);
-  const isOpen = () => popover.matches(':popover-open');
-  let label;
-  let inlineControls = new Map();
-  let menuControls = new Map();
+  let signature;
+  let controls = new Map();
 
   function close() {
-    if (isOpen()) popover.hidePopover();
+    if (popover.matches(':popover-open')) popover.hidePopover();
   }
 
   function place() {
@@ -21,92 +16,63 @@ export function mountStateFilters(root, { onToggle }) {
     popover.style.setProperty('--filter-top', bottom + 5 + 'px');
   }
 
-  function fit() {
-    if (root.hidden || !toolbar.clientWidth) { close(); return; }
-    const gap = parseFloat(getComputedStyle(toolbar).columnGap) || 0;
-    const occupied = fixedControls.reduce((total, control) => {
-      const width = control.offsetWidth;
-      return total + (width ? width + gap : 0);
-    }, 0);
-    const compact = toolbar.clientWidth < strip.offsetWidth + occupied;
-    const focus = document.activeElement;
-    const changed = compact !== root.hasAttribute('data-compact');
-    root.toggleAttribute('data-compact', compact);
-    if (compact) {
-      if (isOpen()) place();
-      if (changed && strip.contains(focus)) trigger.focus({ preventScroll: true });
-    } else {
-      close();
-      if (changed && (focus === trigger || popover.contains(focus))) {
-        const control = inlineControls.get(focus.dataset.filter) || inlineControls.values().next().value;
-        control?.button.focus({ preventScroll: true });
-      }
-    }
-  }
-
-  function controls(container, entries, inMenu) {
-    container.replaceChildren();
-    const result = new Map();
-    for (const { state, name } of entries) {
-      const toggle = button('', inMenu ? 'filter-option' : 'filter-chip', () => onToggle(state));
-      const dot = make('span', 'state-dot');
-      const count = make('b', 'filter-count');
-      toggle.dataset.filter = state;
-      if (!inMenu) toggle.dataset.tooltip = name;
-      dot.setAttribute('aria-hidden', 'true');
-      toggle.append(dot);
-      if (inMenu) toggle.append(make('span', 'filter-name', name));
-      toggle.append(count);
-      if (inMenu) toggle.append(glyph('check'));
-      container.append(toggle);
-      result.set(state, { button: toggle, dot, count });
-    }
-    return result;
-  }
-
   popover.addEventListener('beforetoggle', ({ newState }) => { if (newState === 'open') place(); });
   popover.addEventListener('toggle', ({ newState }) => {
     trigger.setAttribute('aria-expanded', String(newState === 'open'));
   });
-  const observer = new ResizeObserver(fit);
-  observer.observe(toolbar);
-  observer.observe(strip);
-  for (const control of fixedControls) observer.observe(control);
+  new ResizeObserver(() => { if (popover.matches(':popover-open')) place(); }).observe(trigger.parentElement.parentElement);
   return {
     close,
     reset() {
       close();
-      label = undefined;
-      inlineControls.clear();
-      menuControls.clear();
-      strip.replaceChildren();
+      signature = undefined;
+      controls.clear();
       popover.replaceChildren();
       trigger.removeAttribute('data-filtered');
     },
     setVisible(visible) {
       root.hidden = !visible;
-      fit();
+      if (!visible) close();
     },
-    render(groupLabel, entries) {
-      if (label !== groupLabel) {
-        close();
-        label = groupLabel;
-        for (const element of [strip, trigger, popover]) element.setAttribute('aria-label', label);
-        trigger.dataset.tooltip = label;
-        inlineControls = controls(strip, entries, false);
-        menuControls = controls(popover, entries, true);
+    render(groups) {
+      const next = JSON.stringify(groups.map(({ key, label, entries }) => [key, label,
+        entries.map(({ state, name }) => [state, name])]));
+      if (signature !== next) {
+        signature = next;
+        const active = document.activeElement?.dataset.filterKey;
+        controls = new Map();
+        popover.replaceChildren();
+        for (const { key, label, entries } of groups) {
+          const section = make('div', 'filter-section');
+          section.setAttribute('role', 'group');
+          section.setAttribute('aria-label', label);
+          section.append(make('div', 'subheading', label));
+          for (const { state, name } of entries) {
+            const id = key + '/' + state;
+            const toggle = button('', 'filter-option', () => onToggle(key, state));
+            const dot = make('span', 'state-dot');
+            const count = make('b', 'filter-count');
+            toggle.dataset.filter = state;
+            toggle.dataset.filterKey = id;
+            dot.setAttribute('aria-hidden', 'true');
+            toggle.append(dot, make('span', 'filter-name', name), count, glyph('check'));
+            section.append(toggle);
+            controls.set(id, { toggle, dot, count });
+          }
+          popover.append(section);
+        }
+        controls.get(active)?.toggle.focus({ preventScroll: true });
       }
-      trigger.toggleAttribute('data-filtered', entries.some(({ enabled }) => !enabled));
-      for (const { state, name, count, color, enabled } of entries) {
-        for (const group of [inlineControls, menuControls]) {
-          const control = group.get(state);
-          if (control.count.textContent !== String(count)) control.count.textContent = count;
+      trigger.toggleAttribute('data-filtered', groups.some(({ entries }) => entries.some(({ enabled }) => !enabled)));
+      for (const { key, entries } of groups) {
+        for (const { state, name, count, color, enabled } of entries) {
+          const control = controls.get(key + '/' + state);
+          control.count.textContent = count ?? '';
           control.dot.style.setProperty('--state-color', color);
-          control.button.setAttribute('aria-label', name + ', ' + count);
-          control.button.setAttribute('aria-pressed', String(enabled));
+          control.toggle.setAttribute('aria-label', count == null ? name : name + ', ' + count);
+          control.toggle.setAttribute('aria-pressed', String(enabled));
         }
       }
-      fit();
     },
   };
 }
