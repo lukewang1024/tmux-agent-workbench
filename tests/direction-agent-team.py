@@ -103,7 +103,7 @@ def main():
         config = root / 'config/tmux-agent-workbench'
         config.mkdir(parents=True)
         (config / 'config.toml').write_text(
-            '[notifications]\nenabled = false\n'
+            '[notifications]\nenabled = false\nsound = false\n'
             '[auto_split]\nenabled = true\nthreshold = 2\nstrategy = "semantic"\n'
         )
         environment = {
@@ -856,6 +856,10 @@ def main():
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))
                 failure(change(owner, 'update', stale, '--note', 'old write'), 'current revision')
                 task = success(change(owner, 'update', task, '--state', 'blocked', '--note', 'waiting on input'))
+                assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
+                task = success(change(expert, 'update', task, '--note', 'Check the staging configuration'))
+                assert task['state'] == 'blocked'
+                assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
                 failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
@@ -893,6 +897,7 @@ def main():
                 assert direct['id'] != int(task_id), 'Inbox and Owner use separate source namespaces'
                 assert direct['owner']['direction'] == primary['direction'] and direct['state'] == 'todo'
                 assert direct['executor'] is None and direct['delivery'] is None
+                failure(change(expert, 'update', direct, '--state', 'in-progress'), 'outside your ownership')
                 assert success(actor(expert, *create)) == direct
                 failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'only the Inbox')
                 failure(actor(inbox, *create, '--executor', owner), 'only a task')
@@ -907,6 +912,7 @@ def main():
                 assigned = success(actor(expert, *delegated_create))
                 assert assigned['delivery']['to'] == 'window-subagent' and assigned['delivery']['queuedAt']
                 assert success(actor(expert, *delegated_create)) == assigned
+                failure(change(expert, 'delegate', direct, '--pane', owner), 'already has active task')
                 events = [row for row in queue_records() if row[4].startswith(f"[Workbench Task · {assigned['id']} ·")]
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')

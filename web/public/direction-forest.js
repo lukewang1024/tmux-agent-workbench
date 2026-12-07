@@ -1,0 +1,76 @@
+export function directionForest(machines, assignments, isHidden) {
+  const entries = [];
+  const owners = new Map();
+  const panes = new Map();
+  const executorAssignments = new Map(assignments.map((entry) =>
+    [entry.executorNode + '/' + entry.executorThread, entry]));
+  for (const machine of machines) {
+    const live = new Map((machine.agents || [])
+      .filter((agent) => !agent.exited)
+      .map((agent) => [agent.id, agent]));
+    const pinned = new Map((machine.pinnedAgents || []).map((agent, index) => [agent.id, { agent, index }]));
+    const order = new Map((machine.sidebar?.agentRows || []).map((agent, index) => [agent.id, index]));
+    const active = [...live.values()];
+    const threads = new Set(active.map((agent) => agent.thread || agent.id));
+    const ended = (machine.terminatedAgents || []).filter((agent) => !threads.has(agent.thread || agent.id));
+    for (const agent of ended) threads.add(agent.thread || agent.id);
+    for (const assignment of assignments) {
+      if (assignment.executorNode !== machine.id || !assignment.terminatedAt || threads.has(assignment.executorThread)) continue;
+      ended.push({
+        id: assignment.executorThread, thread: assignment.executorThread, title: assignment.executorTitle,
+        direction: assignment.executorDirection, kind: 'codex', terminatedAt: assignment.terminatedAt,
+      });
+    }
+    for (const agent of [...active, ...ended]) {
+      const pin = pinned.get(agent.id);
+      const item = pin ? { ...pin.agent, ...agent, pinOrderKey: pin.agent.pinOrderKey } : agent;
+      const entry = { machine, agent: item, children: [], pin: pin?.index, order: order.get(agent.id) };
+      entries.push(entry);
+      if (agent.direction && agent.expert) {
+        const key = machine.id + '/' + agent.direction;
+        if (!owners.has(key)) owners.set(key, entry);
+      }
+      const pane = agent.pane?.pane || agent.paneId;
+      if (pane && !panes.has(machine.id + '/' + pane)) panes.set(machine.id + '/' + pane, entry);
+    }
+  }
+
+  const parents = new Map();
+  for (const entry of entries) {
+    const { agent, machine } = entry;
+    if (agent.expert) continue;
+    const assignment = executorAssignments.get(machine.id + '/' + agent.thread);
+    const assignedOwner = assignment
+      ? owners.get(assignment.ownerNode + '/' + assignment.ownerDirection) : undefined;
+    const nativeParent = agent.pane?.directionParent || agent.parentPane;
+    const parent = assignedOwner || panes.get(machine.id + '/' + nativeParent)
+      || owners.get(machine.id + '/' + agent.direction);
+    if (parent && parent !== entry) parents.set(entry, parent);
+  }
+
+  const roots = [];
+  for (const entry of entries) {
+    const parent = parents.get(entry);
+    // A malformed pane relationship cannot hide its members or recurse forever.
+    const ancestors = new Set([entry]);
+    let ancestor = parent;
+    while (ancestor && !ancestors.has(ancestor)) {
+      ancestors.add(ancestor);
+      ancestor = parents.get(ancestor);
+    }
+    if (parent && !ancestor) parent.children.push(entry);
+    else roots.push(entry);
+  }
+  const priority = ({ agent, pin }) => agent.fixedPin && agent.session === 'Inbox' ? 0
+    : agent.fixedPin && agent.session === 'Retrospective' ? 1 : pin !== undefined ? 2 : 3;
+  const sort = (a, b) => priority(a) - priority(b)
+    || (a.pin ?? Infinity) - (b.pin ?? Infinity)
+    || (a.order ?? Infinity) - (b.order ?? Infinity)
+    || a.agent.title.localeCompare(b.agent.title);
+
+  function visible(entry) {
+    entry.children = entry.children.sort(sort).filter(visible);
+    return entry.children.length || entry.pin !== undefined || entry.agent.terminatedAt || !isHidden(entry.agent.state);
+  }
+  return roots.sort(sort).filter(visible);
+}

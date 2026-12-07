@@ -386,6 +386,10 @@ export class LocalNode {
         ...(hookThread && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : ['authentication', 'account_ineligible'].includes(agent.reason_category) && { blockedReason: agent.reason_category }),
         exited: agent.exited, stale: agent.stale, canClose: hasAgentCloseTarget(agent), thread,
+        ...(agent.exited && {
+          ...(hasThread(agent.hook_session_id) && { rosterThread: agent.hook_session_id }),
+          terminatedAt: agent.exited_at_unix_ms,
+        }),
         structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
         ...(adapter && { chatFeatures: adapter.features }),
@@ -944,6 +948,10 @@ export class LocalNode {
       if (/(?:^|: )task not found\s*$/.test(error.stderr || '')) throw new Failure(404, 'Task not found.');
       throw new Failure(502, 'Could not delete the task.');
     }
+  }
+
+  async directionAssignments() {
+    return JSON.parse(await this.coreCommand(['web-direction-assignments'], { useTmux: false }));
   }
 
   async kanban({ id, state, before, node }) {

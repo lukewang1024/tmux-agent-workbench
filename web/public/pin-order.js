@@ -59,7 +59,8 @@ export function mountPinOrder(root, { onMove, onCancel }) {
     const rack = row?.closest('.pinned-records');
     if (!rack) return;
     grip.setPointerCapture(event.pointerId);
-    const items = [...rack.querySelectorAll('[data-pin-key]')];
+    const items = [...rack.querySelectorAll('[data-pin-key]')]
+      .filter((item) => item.dataset.pinNode === row.dataset.pinNode);
     drag = { pointer: event.pointerId, row, rack, items, x: event.clientX, y: event.clientY };
   });
   root.addEventListener('pointermove', (event) => {
@@ -82,7 +83,8 @@ export function mountPinOrder(root, { onMove, onCancel }) {
     if (!event.target.matches('.pin-grip') || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
     const row = event.target.closest('[data-pin-key]');
     const rack = row.closest('.pinned-records');
-    const items = [...rack.querySelectorAll('[data-pin-key]')];
+    const items = [...rack.querySelectorAll('[data-pin-key]')]
+      .filter((item) => item.dataset.pinNode === row.dataset.pinNode);
     const before = event.key === 'ArrowUp';
     const target = items[items.indexOf(row) + (before ? -1 : 1)];
     event.preventDefault();

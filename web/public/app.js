@@ -1,3 +1,4 @@
+import { directionForest } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
@@ -181,6 +182,8 @@ let authGeneration = 0;
 let sessionRequests = new AbortController();
 let route = 'login';
 let scope = 'all';
+let sharedDirections = false;
+let directionAssignments = [];
 let opened = false;
 let viewRevision = 0;
 let machines = [];
@@ -1371,7 +1374,7 @@ const pinOrder = mountPinOrder(agentGroups, {
   },
 });
 
-function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember = false, reorderable = false } = {}) {
+function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember = false, reorderable = false, showHost = false } = {}) {
   const key = recordKey(item);
   const teamKey = machine.id + '/' + item.id;
   const sessions = pinnedSection ? expandedPinnedSessions : expandedSessions;
@@ -1383,7 +1386,7 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     rememberWorkspaceView();
   };
   const row = agentListItem(item, {
-    t, key, pinnedSection, pinnedMember, reorderable,
+    t, key, pinnedSection, pinnedMember, reorderable, showHost,
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
@@ -1424,6 +1427,60 @@ function appendDirectionRows(container) {
   return rows;
 }
 
+function paintDirectionForest(groups, pinnedScroll) {
+  const tree = make('div', 'direction-forest');
+  const scoped = scopedMachines().map((machine) => {
+    const edit = pendingPinOrder.get('agents/' + machine.id);
+    return edit ? { ...machine, pinnedAgents: placePin(machine.pinnedAgents || [], edit) } : machine;
+  });
+  const forest = directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state));
+  const pinnedRoots = forest.filter(({ pin }) => pin !== undefined);
+  const pinCounts = new Map();
+  for (const { machine, agent } of pinnedRoots) {
+    if (agent.pinOrderKey) pinCounts.set(machine.id, (pinCounts.get(machine.id) || 0) + 1);
+  }
+  function append(container, entry, depth, pinnedSection = false) {
+    const { machine, agent, pin, children } = entry;
+    const key = machine.id + '/' + agent.id;
+    if (agent.terminatedAt) {
+      const row = make('div', 'record-row terminated-agent');
+      row.append(make('span', 'terminated-agent-title', agent.title),
+        make('span', 'agent-meta', machine.name), make('span', 'terminated-agent-state', t('agentTerminated')));
+      container.append(row);
+    } else {
+      const item = withMachine({
+        ...agent,
+        ...(depth > 0 && !agent.expert && { worker: { direction: true, title: agent.title } }),
+        team: children.length ? {
+          direction: true, workers: children.length,
+          blocked: children.filter(({ agent }) => agent.state === 'blocked').length,
+          done: children.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
+        } : undefined,
+      }, machine);
+      const reorderable = pinnedSection && canWrite() && machine.state === 'online'
+        && Boolean(item.pinOrderKey) && pinCounts.get(machine.id) > 1;
+      container.append(recordRow(item, machine, pin !== undefined, { showHost: true, pinnedSection, reorderable }));
+    }
+    if (children.length && (agent.terminatedAt || expandedTeams.has(key))) {
+      const branch = make('div', 'direction-branch');
+      for (const child of children) append(branch, child, depth + 1);
+      container.append(branch);
+    }
+  }
+  if (pinnedRoots.length) {
+    const rack = make('div', 'pinned-records scrollable');
+    rack.dataset.pinnedFor = 'agents/all';
+    rack.append(make('h4', 'subheading', t('pinned')));
+    for (const entry of pinnedRoots) append(rack, entry, 0, true);
+    tree.append(rack);
+  }
+  for (const entry of forest) if (entry.pin === undefined) append(tree, entry, 0);
+  if (!forest.length) tree.append(make('div', 'empty', t(machines.length ? 'noMatchingAgents' : 'loadingWorkspace')));
+  groups.append(tree);
+  const rack = tree.querySelector('.pinned-records');
+  if (rack && pinnedScroll.has('agents/all')) rack.scrollTop = pinnedScroll.get('agents/all');
+}
+
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
   // Preserve the source element during a drag, even when the catalog refreshes.
@@ -1435,6 +1492,11 @@ function paintCollection() {
     if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
   }
   groups.replaceChildren();
+  if (route === 'agents' && sharedDirections) {
+    paintDirectionForest(groups, pinnedScroll);
+    restoreFocus();
+    return;
+  }
 
   let teamCountWidth = 2;
   for (const machine of scopedMachines()) {
@@ -4213,6 +4275,8 @@ async function refresh(force = false) {
     if (fingerprint !== overview || force || settled) {
       promoteChats(result.nodes.filter(({ catalogStale }) => !catalogStale));
       notifications.observeAgents(result.nodes);
+      sharedDirections = result.sharedTasks === true;
+      directionAssignments = result.directionAssignments || [];
       overview = fingerprint;
       paintWorkspaceCatalog();
     }

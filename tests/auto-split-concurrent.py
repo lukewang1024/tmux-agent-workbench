@@ -33,11 +33,11 @@ with tempfile.TemporaryDirectory(prefix='wb-split-race-') as root:
     env['PATH'] = str(bin_dir) + os.pathsep + env['PATH']
     config = Path(env['XDG_CONFIG_HOME']) / 'tmux-agent-workbench'
     config.mkdir(parents=True)
-    (config / 'config.toml').write_text('[notifications]\nenabled = false\n[auto_split]\nenabled = true\n')
+    (config / 'config.toml').write_text('[notifications]\nenabled = false\nsound = false\n[auto_split]\nenabled = true\n')
     daemon_env = dict(env, XDG_CONFIG_HOME=root + '/old-daemon-config')
     old_config = Path(daemon_env['XDG_CONFIG_HOME']) / 'tmux-agent-workbench'
     old_config.mkdir(parents=True)
-    (old_config / 'config.toml').write_text('[notifications]\nenabled = false\n')
+    (old_config / 'config.toml').write_text('[notifications]\nenabled = false\nsound = false\n')
 
     def tmux(*args):
         return subprocess.check_output(['tmux', '-u', '-S', socket, *args], env=env,

@@ -90,6 +90,18 @@ pub enum Command {
         state: Option<Status>,
         #[arg(long)]
         note: Option<String>,
+        /// On acceptance, ask the Executor to record lessons and end its session.
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reflect: bool,
+    },
+    /// Record the assigned Executor's reflection before ending its session.
+    Retire {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        note: String,
     },
     /// Retry the latest outstanding assignment or review notification.
     Dispatch { id: u64 },
@@ -224,6 +236,23 @@ struct State {
 }
 
 impl State {
+    fn ensure_executor_available(
+        &self,
+        executor: &Executor,
+        task_id: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(task) = self.tasks.values().find(|task| {
+            Some(task.id) != task_id
+                && (task.state != Status::Done || task.retirement_pending())
+                && task.executor.as_ref().is_some_and(|assigned| {
+                    assigned.thread == executor.thread && assigned.node == executor.node
+                })
+        }) {
+            return Err(format!("this Executor already has active task {}", task.id));
+        }
+        Ok(())
+    }
+
     fn reviews(&self) -> BTreeMap<u64, u64> {
         self.retrospectives
             .iter()
@@ -325,6 +354,34 @@ impl Task {
         });
     }
 
+    fn retirement_pending(&self) -> bool {
+        self.history
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind.as_str(), "retirement-requested" | "retired"))
+            .is_some_and(|event| event.kind == "retirement-requested")
+    }
+
+    fn request_retirement(&mut self, actor: &Actor) -> Result<(), String> {
+        if !self.primary(actor) || self.state != Status::Done || self.executor.is_none() {
+            return Err(
+                "only the Owner can request reflection when accepting assigned work".into(),
+            );
+        }
+        self.record(actor, "retirement-requested", None);
+        self.notify(Destination::WindowSubagent);
+        Ok(())
+    }
+
+    fn retire(&mut self, actor: &Actor, note: String) -> Result<(), String> {
+        if !self.secondary(actor) || !self.retirement_pending() {
+            return Err("only the requested Executor can record this reflection".into());
+        }
+        self.record(actor, "retired", Some(note));
+        self.delivery = None;
+        Ok(())
+    }
+
     fn update(
         &mut self,
         actor: &Actor,
@@ -339,13 +396,16 @@ impl Task {
             return Err("choose an update for an open task".into());
         }
         if let Some(next) = state.filter(|next| *next != self.state) {
-            let execution = !primary || self.executor.is_none();
+            let execution = !primary;
             let allowed = match (self.state, next) {
                 (
                     Status::Todo | Status::InProgress | Status::Blocked,
                     Status::InProgress | Status::Blocked | Status::Review,
-                ) => execution,
-                (Status::Review, Status::Done | Status::InProgress) => primary,
+                ) if execution => true,
+                (Status::Review, Status::Done) => primary,
+                (Status::Blocked | Status::Review, Status::InProgress) if primary => {
+                    self.executor.is_some() && note.is_some()
+                }
                 _ => false,
             };
             if !allowed {
@@ -356,13 +416,16 @@ impl Task {
             }
             let send_back = next == Status::InProgress && !execution;
             self.state = if send_back { Status::Todo } else { next };
-            if next == Status::Review && !primary {
+            if matches!(next, Status::Blocked | Status::Review) && !primary {
                 self.notify(Destination::DirectionOwner);
             } else if send_back {
                 self.notify(Destination::WindowSubagent);
             } else if next == Status::Done {
                 self.delivery = None;
             }
+        }
+        if state.is_none() && primary && self.executor.is_some() {
+            self.notify(Destination::WindowSubagent);
         }
         self.record(actor, "updated", note);
         Ok(())
@@ -373,9 +436,13 @@ fn edit(
     path: &Path,
     id: u64,
     expected: u64,
+    executor: Option<&Executor>,
     change: impl FnOnce(&mut Task) -> Result<(), String>,
 ) -> Result<Task, String> {
     state_file::update(path, |board: &mut State| {
+        if let Some(executor) = executor {
+            board.ensure_executor_available(executor, Some(id))?;
+        }
         let task = board.tasks.get_mut(&id).ok_or("task not found")?;
         if task.revision != expected {
             return Err("task changed; run kanban show and retry with the current revision".into());
@@ -387,6 +454,15 @@ fn edit(
             .ok_or("task revision exhausted")?;
         Ok(task.clone())
     })
+}
+
+fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+    state_file::lock(
+        &paths
+            .state_dir
+            .join("kanban")
+            .join(format!("task-{id}.lock")),
+    )
 }
 
 fn dispatch(
@@ -444,6 +520,12 @@ fn dispatch(
 }
 
 fn notice_body(task: &Task) -> String {
+    if task.retirement_pending() {
+        return format!(
+            "[Workbench Task · {} · revision {}]\n{}\n\nThe Owner accepted the result and asked you to reflect and end your Executor session.\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire {} --revision {} --note 'Reflection'. Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.",
+            task.id, task.revision, task.title, task.id, task.revision,
+        );
+    }
     let context = task
         .history
         .last()
@@ -589,6 +671,52 @@ pub fn set_task_sort(paths: &Paths, sort: TaskSort) -> Result<(), String> {
         *saved = sort;
         Ok(())
     })
+}
+
+pub fn direction_assignments(paths: &Paths) -> Result<Value, String> {
+    let board = state_file::read::<State>(&board_path(paths))?;
+    let mut assignments = BTreeMap::new();
+    for task in board.tasks.values().rev() {
+        let Some((owner, executor)) = task.owner.as_ref().zip(task.executor.as_ref()) else {
+            continue;
+        };
+        let executor_node = executor.node.as_deref().unwrap_or("local");
+        let key = (executor_node, executor.thread);
+        let active = task.state != Status::Done || task.retirement_pending();
+        let terminated_at = task
+            .history
+            .iter()
+            .rev()
+            .find(|event| event.kind == "retired")
+            .map(|event| event.at);
+        if !assignments
+            .get(&key)
+            .is_some_and(|(previous_active, _)| *previous_active || !active)
+        {
+            assignments.insert(
+                key,
+                (
+                    active,
+                    json!({
+                        "ownerNode": owner.node.as_deref().unwrap_or("local"),
+                        "ownerDirection": owner.direction,
+                        "executorNode": executor_node,
+                        "executorThread": executor.thread,
+                        "executorTitle": executor.title,
+                        "executorDirection": executor.direction.unwrap_or(owner.direction),
+                        "terminatedAt": terminated_at,
+                        "active": active,
+                    }),
+                ),
+            );
+        }
+    }
+    Ok(json!(
+        assignments
+            .into_values()
+            .map(|(_, assignment)| assignment)
+            .collect::<Vec<_>>()
+    ))
 }
 
 pub fn task_summaries(paths: &Paths) -> Result<(TaskSort, Vec<TaskSummary>), String> {
@@ -813,6 +941,9 @@ fn create_task(
             }
             return Err(format!("source key already belongs to task {}", prior.id));
         }
+        if let Some((_, Some(executor))) = &assignment {
+            board.ensure_executor_available(executor, None)?;
+        }
         let id = board
             .tasks
             .keys()
@@ -860,9 +991,8 @@ fn run_as(
     inputs: shared::Inputs,
 ) -> Result<Value, String> {
     let tmux = || server.ok_or_else(|| "select a Workbench tmux server".to_owned());
-    let directory = paths.state_dir.join("kanban");
     let path = board_path(paths);
-    let lock = |id: u64| state_file::lock(&directory.join(format!("task-{id}.lock")));
+    let lock = |id: u64| lock_task(paths, id);
     let load = || state_file::read::<State>(&path);
     let as_json = |value: Task| -> Result<Value, String> {
         let mut value = serde_json::to_value(value).map_err(|error| error.to_string())?;
@@ -1030,7 +1160,7 @@ fn run_as(
                 shared::local_owner(tmux()?, direction)?
             };
             owner.session.clear();
-            let task = edit(&path, id, revision, |task| {
+            let task = edit(&path, id, revision, None, |task| {
                 if task.state != Status::Backlog {
                     return Err("this task already has a direction owner".into());
                 }
@@ -1070,13 +1200,13 @@ fn run_as(
                 }
                 direction::kanban_executor(paths, tmux()?, owner.direction, &pane)?
             };
-            let task = edit(&path, id, revision, |task| {
+            let task = edit(&path, id, revision, Some(&executor), |task| {
                 if task.state == Status::Done {
                     return Err("this task is complete".into());
                 }
                 task.state = Status::Todo;
                 task.record(&actor, "delegated", Some(executor.title.clone()));
-                task.executor = Some(executor);
+                task.executor = Some(executor.clone());
                 task.notify(Destination::WindowSubagent);
                 Ok(())
             })?;
@@ -1087,13 +1217,30 @@ fn run_as(
             revision,
             state,
             note,
+            reflect,
         } => {
+            if reflect && state != Some(Status::Done) {
+                return Err("request reflection when closing a task with --state done".into());
+            }
             let _lock = lock(id)?;
             let note = note
                 .map(|note| text(&note, 6000, "an update note"))
                 .transpose()?;
-            let task = edit(&path, id, revision, |task| task.update(&actor, state, note))?;
+            let task = edit(&path, id, revision, None, |task| {
+                task.update(&actor, state, note)?;
+                if reflect {
+                    task.request_retirement(&actor)?;
+                }
+                Ok(())
+            })?;
             as_json(dispatch(&path, paths, server, task)?)
+        }
+        Command::Retire { id, revision, note } => {
+            let _lock = lock(id)?;
+            let note = text(&note, 6000, "a reflection note")?;
+            as_json(edit(&path, id, revision, None, |task| {
+                task.retire(&actor, note)
+            })?)
         }
         Command::Dispatch { id } => {
             let _lock = lock(id)?;
@@ -1158,6 +1305,161 @@ fn run_as(
 #[cfg(test)]
 mod task_list_tests {
     use super::*;
+
+    #[test]
+    fn executor_reports_and_owner_feedback_route_to_the_assigned_machines() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.json");
+        let direction = Uuid::new_v4();
+        let executor_direction = Uuid::new_v4();
+        let owner = Owner {
+            direction,
+            name: "Owner".into(),
+            session: String::new(),
+            node: Some("owner-host".into()),
+        };
+        let owner_actor = Actor {
+            role: ActorRole::Owner,
+            title: owner.name.clone(),
+            direction: Some(direction),
+            thread: Some(Uuid::new_v4()),
+            node: owner.node.clone(),
+        };
+        let executor = Executor {
+            direction: Some(executor_direction),
+            thread: Uuid::new_v4(),
+            title: "Executor".into(),
+            node: Some("executor-host".into()),
+        };
+        let executor_actor = Actor {
+            role: ActorRole::Worker,
+            title: executor.title.clone(),
+            direction: executor.direction,
+            thread: Some(executor.thread),
+            node: executor.node.clone(),
+        };
+
+        let mut task = create_task(
+            &path,
+            &owner_actor,
+            "First",
+            "Details",
+            None,
+            Some((owner.clone(), None)),
+        )
+        .unwrap();
+        assert!(
+            task.update(&owner_actor, Some(Status::InProgress), None)
+                .is_err()
+        );
+        assert!(
+            task.update(&owner_actor, Some(Status::Review), Some("Result".into()))
+                .is_err()
+        );
+
+        let mut task = edit(&path, task.id, task.revision, Some(&executor), |task| {
+            task.executor = Some(executor.clone());
+            Ok(())
+        })
+        .unwrap();
+        let second = create_task(
+            &path,
+            &owner_actor,
+            "Second",
+            "Details",
+            None,
+            Some((owner.clone(), None)),
+        )
+        .unwrap();
+        let err = edit(&path, second.id, second.revision, Some(&executor), |_| {
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("already has active task"));
+        assert!(
+            create_task(
+                &path,
+                &owner_actor,
+                "Third",
+                "Details",
+                None,
+                Some((owner.clone(), Some(executor.clone()))),
+            )
+            .is_err()
+        );
+
+        task.update(
+            &executor_actor,
+            Some(Status::Blocked),
+            Some("Need input".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(shared::remote_notice(&task).unwrap())["node"],
+            "owner-host"
+        );
+        task.update(&owner_actor, None, Some("Proceed this way".into()))
+            .unwrap();
+        assert_eq!(
+            json!(shared::remote_notice(&task).unwrap())["node"],
+            "executor-host"
+        );
+        task.update(
+            &owner_actor,
+            Some(Status::InProgress),
+            Some("Resume".into()),
+        )
+        .unwrap();
+        assert_eq!(task.state, Status::Todo);
+        task.update(
+            &executor_actor,
+            Some(Status::Review),
+            Some("Verified".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(shared::remote_notice(&task).unwrap())["node"],
+            "owner-host"
+        );
+        assert!(
+            task.update(&executor_actor, Some(Status::Done), Some("Close".into()))
+                .is_err()
+        );
+        task.update(&owner_actor, Some(Status::Done), Some("Accepted".into()))
+            .unwrap();
+        task.request_retirement(&owner_actor).unwrap();
+        assert!(task.retirement_pending());
+        assert!(notice_body(&task).contains(&format!("kanban retire {}", task.id)));
+        assert!(
+            task.retire(&owner_actor, "Cannot record for the Executor".into())
+                .is_err()
+        );
+        state_file::update(&path, |board: &mut State| {
+            board.tasks.insert(task.id, task.clone());
+            assert!(board.ensure_executor_available(&executor, None).is_err());
+            Ok(())
+        })
+        .unwrap();
+        task.retire(&executor_actor, "Record the verification command.".into())
+            .unwrap();
+        assert!(!task.retirement_pending());
+        state_file::update(&path, |board: &mut State| {
+            board.tasks.insert(task.id, task);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            create_task(
+                &path,
+                &owner_actor,
+                "Third",
+                "Details",
+                None,
+                Some((owner, Some(executor))),
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn deleting_a_task_keeps_its_number_reserved_and_hides_it_everywhere() {

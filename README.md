@@ -829,18 +829,27 @@ direction or on the card. Executors report their results through the card or
 1. For a request brought to Inbox, run
    `kanban create --title 'Title' --description 'Goal and acceptance' --source REQUEST_KEY`,
    then `kanban assign ID --revision REV --direction UUID`. Find the UUID with
-   `kanban directions`. For a request brought to a direction Owner, the same
-   `kanban create` command sets the current direction as the Owner and puts
-   the card in Todo. Add `--executor %123` to assign it to an Executor in
-   that direction and deliver the task notification. Use a stable `--source`
+   `kanban directions`. If no direction fits, create a direction on the
+   chosen machine and wait for its Owner to appear in `kanban directions`.
+   For a request brought to a direction Owner, `kanban create` sets the
+   current direction as the Owner and puts the card in Todo. Add
+   `--executor %123` to create and assign the card in one step. A Todo
+   card without an Executor is waiting for delegation. Use a stable `--source`
    to deduplicate retries within the direction.
 2. To delegate an existing card, the direction owner can run
    `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
    Use `kanban update ID --revision REV --state in-progress` when execution
-   begins. A blocker or a submission for review also needs a `--note`.
-3. The direction owner reviews the result and closes it with
-   `kanban update ID --revision REV --state done --note 'Verification'`.
-   Use `--state in-progress` from review to request more work. A missing
+   begins. A blocker or a submission for review needs a `--note` and
+   notifies the Owner. An Executor can hold one open assignment, including
+   while blocked or awaiting review.
+3. The direction owner gives guidance with
+   `kanban update ID --revision REV --note 'Guidance'`. This notifies the
+   assigned Executor. Use `--state in-progress` with a note to return blocked
+   work or a review to the Executor's Todo. Close accepted work with
+   `kanban update ID --revision REV --state done --note 'Verification'`. Add
+   `--reflect` when the Executor should reflect and exit. The Executor
+   records its reflection with `kanban retire ID --revision REV --note 'Reflection'`
+   and ends its own session. A missing
    `delivery.queuedAt` on a non-null delivery is a pending notification.
    Use `kanban dispatch ID` to retry it.
 4. Retrospective reads `kanban list --unreviewed`, opens the completed cards,
@@ -857,6 +866,10 @@ Use `--shared-tasks` when starting `tmux-agent-workbench web serve` on the machi
 that owns the board. Use the same flag with `tmux-agent-workbench web node run`
 on each upgraded, paired connector. The gateway stores the existing board and
 keeps task numbers and URLs. Run Inbox and Retrospective on this gateway.
+In Agents, the gateway shows one direction tree. Each Agent shows its machine,
+and a paired Executor appears under the Owner of its task. An Executor that
+ends its session remains in that group as Terminated. Sessions still show
+each machine's tmux sessions.
 
 - Inbox can discover paired directions with `kanban directions` and assign a
   card with `kanban assign ID --revision REV --direction UUID --node MACHINE`.

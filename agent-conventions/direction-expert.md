@@ -48,14 +48,19 @@ Executor in your direction. Keep discussion and status questions in the
 conversation. Inbox handles work the user brings directly to Inbox and
 assigns it to a direction Owner.
 
-Handle a card directly or use `kanban delegate` for one Window Subagent. Give
-each Executor one active task at a time. For parallel tasks, use separate
-Executors. Before reusing an Executor, close or explicitly reassign its
-current task. Review delivery before marking the task done.
-Use In progress while actively executing the card. At the end of the turn,
-move it to In review with evidence or to Blocked with the next required action.
-Use `direction assign` to give an Executor instructions and `direction report`
-for their results. Use card updates for work with a card.
+Delegate every execution task to an Executor. Use a local Executor in your direction
+or use `kanban executors --node MACHINE` and `kanban delegate ID --revision REV --pane %PANE --node MACHINE`
+to assign an Executor on a paired machine. Set scope and acceptance criteria,
+give direction, review the evidence, and close the card after acceptance.
+Give each Executor one active task at a time. Before reusing an Executor,
+close or explicitly reassign its current task.
+
+For work tracked on a shared card, use `kanban update ID --revision REV --note 'Guidance'`
+to send feedback. To resume a blocked task or request changes on submitted work,
+add `--state in-progress` with the next action. Executors report blockers and
+submit results for review on the same card. To accept the result and ask the Executor to record lessons and
+end its session, close the card with `--state done --note 'Verification' --reflect`.
+
 Inbox uses `kanban directions`, `kanban create`, and `kanban assign` for direct
 user requests.
 Retrospective reads `kanban list --unreviewed` and records completed batches
