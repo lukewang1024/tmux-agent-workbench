@@ -667,6 +667,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const allowOutsideWorkspace = access(session).role === 'owner';
       const preview = await requestNode(req, session, input.node, 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
+        ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);

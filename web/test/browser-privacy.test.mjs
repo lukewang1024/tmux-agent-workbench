@@ -32,6 +32,7 @@ const conversation = [
   '![Untrusted same-origin path](/outside-attachment.png)',
   '<iframe src="' + tracker + '/raw-frame"></iframe>',
   '[Workspace Markdown](file:///fixture/note.md)',
+  '[Workspace HTML](file:///fixture/report/index.html)',
   '[External Markdown](https://github.com/owner/repo/blob/main/docs/privacy.md)',
   '[Reader article](https://web.dev/articles/privacy)',
   '[External page](' + tracker + '/frame)',
@@ -41,6 +42,10 @@ const markdownFile = [
   '![File image](' + tracker + '/file.png)',
   '![Workspace attachment](./local.png)',
 ].join('\n\n');
+const htmlFile = `<!doctype html><html><head><style>h1{color:rgb(10, 20, 30)}</style></head><body>
+<h1>Workspace report</h1><img src="./local%20image.png" alt="Report attachment">
+<img src="${tracker}/report.png" alt="External image"><script type="text/plain">Internal document data</script>
+<a href="#conclusion">Conclusion</a><h2 id="conclusion">Summary</h2></body></html>`;
 const article = '<article><h1>Reader article</h1><p>' + 'Reader content and accompanying images. '.repeat(15) +
   '</p><p><picture><source srcset="' + tracker + '/source.png"><img alt="Reader image" src="' + tracker +
   '/reader.png" srcset="' + tracker + '/srcset.png"></picture><iframe src="' + tracker + '/reader-frame"></iframe></p></article>';
@@ -142,8 +147,13 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
         session = 'revoked';
         return json(route, {});
       case '/api/file-preview': {
-        const { path } = request.postDataJSON();
+        const { path, htmlImage } = request.postDataJSON();
         returned.add(path);
+        if (path === '/fixture/report/index.html') {
+          if (htmlImage === './local image.png') return json(route, { mime: 'image/png', content: image });
+          assert.equal(htmlImage, undefined);
+          return json(route, { mime: 'text/html', content: Buffer.from(htmlFile).toString('base64'), name: 'index.html', path });
+        }
         return path.endsWith('/note.md')
           ? json(route, { mime: 'text/markdown', content: Buffer.from(markdownFile).toString('base64'), name: 'note.md', path })
           : json(route, { mime: 'image/png', content: image, name: 'local.png', path });
@@ -295,6 +305,29 @@ async function assertCleared(page) {
   }), chatPrefix), { text: false, hidden: false, input: '', attachments: 0, keys: [], preference: 'balanced',
     history: null, navigationKeys: [], path: '/' });
 }
+
+test('workspace HTML renders in an isolated frame with its local images', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  try {
+    await openChat(page, origin);
+    await page.locator('#messages').getByRole('link', { name: 'Workspace HTML' }).click();
+    const iframe = page.locator('#link-pages iframe');
+    const frame = iframe.contentFrame();
+    const heading = frame.getByRole('heading', { name: 'Workspace report' });
+    await heading.waitFor();
+    assert.equal(await heading.evaluate((node) => getComputedStyle(node).color), 'rgb(10, 20, 30)');
+    await readyImage(frame.getByRole('img', { name: 'Report attachment' }));
+    assert.equal(await iframe.evaluate((node) => node.contentDocument), null);
+    assert.equal(await frame.locator('script').count(), 0);
+    assert.equal(await frame.getByRole('img', { name: 'External image' }).getAttribute('src'), null);
+    await frame.getByRole('link', { name: 'Conclusion' }).click();
+    assert.equal(await frame.locator('body').evaluate(() => location.hash), '#conclusion');
+    assert.deepEqual(harness.external, []);
+    assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
 
 test('browser keeps drafts across refresh and outages, and clears every signed-in tab at revocation', { skip: !playwright, timeout: 35_000 }, async (t) => {
   const { browser, origin } = await fixture(t);

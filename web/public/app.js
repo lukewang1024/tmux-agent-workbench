@@ -256,7 +256,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
   fullScreen: mobile, onLayoutChange: workspaceLayout.refresh,
   onEscape: handleChatEscape,
   onTabMenu: linkActions.openTab,
-  readFile: (target, path) => api('/api/file-preview', 'POST', { ...target, path }),
+  readFile: (target, path, htmlImage) => api('/api/file-preview', 'POST', { ...target, path, htmlImage }),
 });
 const workspaceDetail = mountWorkspaceDetail(byId('detail'), { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });

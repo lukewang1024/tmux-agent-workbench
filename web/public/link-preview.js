@@ -330,7 +330,11 @@ export function createLinkPage(url, source, options) {
     loadContent(status, async () => {
       try {
         const file = await options.readFile(source.target, source.path);
-        const content = renderWorkspaceFile(file, source, options);
+        const content = await renderWorkspaceFile(file, source, options);
+        if (content instanceof HTMLIFrameElement) {
+          page.classList.remove('link-document', 'scrollable');
+          page.classList.add('link-framed');
+        }
         if (source.line) revealWorkspaceLine(page);
         return [content];
       } catch (error) {

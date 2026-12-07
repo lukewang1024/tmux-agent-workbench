@@ -201,6 +201,32 @@ test('file previews read bounded content from the selected workspace and reject 
   await assert.rejects(readWorkspaceFile('missing.txt', cwd, owner), { status: 404 });
 });
 
+test('HTML preview images stay within the authorized document directory', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'wb-html-preview-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const report = join(workspace, 'report');
+  await mkdir(join(report, 'images'), { recursive: true });
+  await writeFile(join(report, 'index.HTML'), '<!doctype html><h1>Report</h1>');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC', 'base64');
+  await writeFile(join(report, 'images', 'local.png'), png);
+  await writeFile(join(workspace, 'elsewhere.png'), png);
+  await symlink(join(workspace, 'elsewhere.png'), join(report, 'linked.png'));
+
+  const index = join('report', 'index.HTML');
+  assert.equal((await readWorkspaceFile(index, workspace)).mime, 'text/html');
+  const image = await readWorkspaceFile(index, workspace, { htmlImage: './images/local.png' });
+  assert.equal(image.mime, 'image/png');
+  assert.deepEqual(Buffer.from(image.content, 'base64'), png);
+  for (const htmlImage of ['../elsewhere.png', 'linked.png']) {
+    await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage, allowOutsideWorkspace: true }),
+      { status: 403, code: 'file_preview_outside' });
+  }
+  await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage: 'index.HTML' }), { status: 415 });
+  await assert.rejects(readWorkspaceFile(join(workspace, index), report, {
+    htmlImage: join(report, 'images', 'local.png'),
+  }), { status: 400 });
+});
+
 test('MDN documentation links map to the corresponding public Markdown source', () => {
   const mdn = 'https://developer.mozilla.org';
   const raw = 'https://raw.githubusercontent.com/mdn/';

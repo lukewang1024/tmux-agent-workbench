@@ -6,6 +6,8 @@ import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WO
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
 const sourceAliases = { jsonl: 'json', bashrc: 'bash', zshrc: 'bash' };
+const embeddedRaster = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
+const maxHtmlImages = 24;
 
 export function renderMarkdownAtLine(markdown, text, line) {
   if (!line || line > text.split(/\r\n|\r|\n/).length) return markdown.render(text);
@@ -96,7 +98,63 @@ function workspaceImages(article, fragment, base, { source, readFile, t }) {
   });
 }
 
-export function renderWorkspaceFile(file, source, { fileMarkdown, openLink, readFile, t }) {
+function htmlImageReference(href) {
+  if (/^[a-z][a-z\d+.-]*:|^[\\/]/i.test(href)) return null;
+  try { return decodeURIComponent(href.split(/[?#]/, 1)[0]) || null; }
+  catch { return null; }
+}
+
+async function renderHtmlFile(text, file, source, { readFile, signal }) {
+  const template = make('template');
+  template.innerHTML = text;
+  const content = template.content;
+  for (const node of content.querySelectorAll('base, meta, link, script, iframe, frame, object, embed, portal')) node.remove();
+  for (const node of content.querySelectorAll('[srcset]')) node.removeAttribute('srcset');
+  for (const link of content.querySelectorAll('a, area')) {
+    const href = link.getAttribute('href')?.trim();
+    link.removeAttribute('href');
+    link.removeAttribute('xlink:href');
+    link.removeAttribute('target');
+    link.removeAttribute('ping');
+    link.removeAttribute('download');
+    if (href?.startsWith('#')) link.setAttribute('href', 'about:srcdoc' + href);
+    if (/^https?:\/\//i.test(href || '')) {
+      link.setAttribute('href', href);
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+    }
+  }
+  const images = new Map();
+  for (const image of content.querySelectorAll('img[src]')) {
+    const href = image.getAttribute('src').trim();
+    if (embeddedRaster.test(href)) continue;
+    image.removeAttribute('src');
+    const ref = htmlImageReference(href);
+    if (!ref || (!images.has(ref) && images.size >= maxHtmlImages)) continue;
+    if (!images.has(ref)) images.set(ref, []);
+    images.get(ref).push(image);
+  }
+  await Promise.all([...images].map(async ([ref, elements]) => {
+    if (signal?.aborted) return;
+    try {
+      const image = await readFile(source.target, file.path, ref);
+      if (!imageTypes.has(image.mime) || signal?.aborted) return;
+      for (const element of elements) element.src = 'data:' + image.mime + ';base64,' + image.content;
+    } catch { /* Keep the document and the image's alternative text available. */ }
+  }));
+  const frame = make('iframe', 'link-frame');
+  frame.title = file.name;
+  frame.referrerPolicy = 'no-referrer';
+  frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+  frame.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
+    + '</head><body>' + template.innerHTML + '</body></html>';
+  return frame;
+}
+
+export function renderWorkspaceFile(file, source, options) {
+  const { fileMarkdown, openLink, readFile, t } = options;
   if (imageTypes.has(file.mime)) {
     const image = make('img', 'workspace-file-image');
     image.alt = file.name;
@@ -104,6 +162,7 @@ export function renderWorkspaceFile(file, source, { fileMarkdown, openLink, read
     return image;
   }
   const text = new TextDecoder().decode(Uint8Array.from(atob(file.content), (character) => character.charCodeAt(0)));
+  if (!source.line && file.mime === 'text/html') return renderHtmlFile(text, file, source, options);
   if (!source.line && /\.(?:mmd|mermaid)$/i.test(file.name)) return diagramFigure(text, t);
   if (file.mime === 'text/markdown') {
     const article = make('article', 'message-content');
