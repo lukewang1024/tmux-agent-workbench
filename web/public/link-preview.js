@@ -84,6 +84,61 @@ function statusBlock() {
   return status;
 }
 
+async function downloadWorkspaceFile(source, { downloadFile, signal }) {
+  const chunks = [];
+  let offset = 0;
+  let expected;
+  do {
+    const part = await downloadFile(source.target, source.path, offset, expected?.version);
+    if (signal.aborted) return;
+    expected ??= { size: part.size, version: part.version, name: part.name };
+    if (!Number.isSafeInteger(part.size) || part.size < 0 || part.size !== expected.size
+        || typeof part.version !== 'string' || !part.version || part.version !== expected.version
+        || typeof part.name !== 'string' || !part.name || part.name !== expected.name
+        || typeof part.content !== 'string') throw new Error('Invalid file download response.');
+    const bytes = Uint8Array.from(atob(part.content), (character) => character.charCodeAt(0));
+    if (offset + bytes.length > expected.size || (!bytes.length && offset < expected.size)) {
+      throw new Error('Incomplete file download.');
+    }
+    chunks.push(bytes);
+    offset += bytes.length;
+  } while (offset < expected.size);
+
+  const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }));
+  try {
+    const link = element('a');
+    link.href = url;
+    link.download = expected.name;
+    link.click();
+  } finally {
+    // Let the browser consume the Blob URL after dispatching the download.
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+}
+
+function fileDownloadFallback(source, options, message) {
+  const { t, signal } = options;
+  const status = statusBlock();
+  const feedback = element('p', '', t(message));
+  const actions = element('div', 'link-preview-actions');
+  const download = action(t('downloadFile'), async () => {
+    download.disabled = true;
+    feedback.textContent = t('fileDownloading');
+    try {
+      await downloadWorkspaceFile(source, options);
+      feedback.textContent = t(message);
+    } catch (error) {
+      if (signal.aborted) return;
+      const key = error.code === 'unsupported_node_operation' || error.message === 'Unknown node operation.'
+        ? 'fileDownloadUpdateNode' : error.status === 413 ? 'fileDownloadTooLarge' : 'fileDownloadFailed';
+      feedback.textContent = t(key);
+    } finally { download.disabled = false; }
+  });
+  actions.append(download);
+  status.append(feedback, actions);
+  return status;
+}
+
 function diffFile(file, t) {
   const details = element('details', 'link-diff-file');
   const summary = element('summary');
@@ -338,6 +393,10 @@ export function createLinkPage(url, source, options) {
         if (source.line) revealWorkspaceLine(page);
         return [content];
       } catch (error) {
+        if (error.status === 413 || error.code === 'file_preview_unsupported') {
+          const message = error.status === 413 ? 'filePreviewTooLarge' : 'filePreviewUnsupported';
+          return [fileDownloadFallback(source, options, message)];
+        }
         const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
           : error.code === 'file_preview_outside' ? 'filePreviewOutside'
           : error.code === 'file_preview_access_denied' ? 'filePreviewAccessDenied'

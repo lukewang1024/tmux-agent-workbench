@@ -5,6 +5,7 @@ import { Failure } from './state.mjs';
 
 // Base64 stays within the registered node connection's reply limit.
 const maxBytes = 768 * 1024;
+const maxDownloadBytes = 64 * 1024 * 1024;
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const htmlExtension = /\.html?$/i;
 
@@ -26,7 +27,9 @@ function fileType(filename, bytes) {
   try {
     if (bytes.includes(0)) throw new Error();
     new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch { throw new Failure(415, 'Preview supports UTF-8 text and PNG, JPEG, GIF, or WebP images.'); }
+  } catch {
+    throw new Failure(415, 'Preview supports UTF-8 text and PNG, JPEG, GIF, or WebP images.', 'file_preview_unsupported');
+  }
   if (htmlExtension.test(filename)) return 'text/html';
   return /\.(?:md|markdown)$/i.test(filename) ? 'text/markdown' : 'text/plain';
 }
@@ -35,9 +38,19 @@ function validPath(path) {
   return typeof path === 'string' && path.length > 0 && path.length <= 8192 && !/[\x00-\x1f\x7f]/.test(path);
 }
 
-export async function readWorkspaceFile(path, cwd, { repository = cwd, additionalRoots = [], allowOutsideWorkspace = false, htmlImage } = {}) {
+function fileVersion({ dev, ino, size, mtimeMs, ctimeMs }) {
+  return [dev, ino, size, mtimeMs, ctimeMs].join(':');
+}
+
+export async function readWorkspaceFile(path, cwd, {
+  repository = cwd, additionalRoots = [], allowOutsideWorkspace = false, htmlImage, download,
+} = {}) {
   if (!validPath(path) || htmlImage !== undefined && (!validPath(htmlImage) || isAbsolute(htmlImage))) {
     throw new Failure(400, 'Invalid file path.');
+  }
+  if (download && (!Number.isSafeInteger(download.offset) || download.offset < 0
+      || (download.offset > 0 && (typeof download.version !== 'string' || !download.version || download.version.length > 256)))) {
+    throw new Failure(400, 'Invalid file download position.');
   }
   const outside = () => new Failure(403, 'This file is outside the Agent workspace.', 'file_preview_outside');
   const missing = () => new Failure(404, 'The linked file is unavailable on the Agent machine.');
@@ -68,19 +81,28 @@ export async function readWorkspaceFile(path, cwd, { repository = cwd, additiona
     try {
       const initial = await file.stat();
       if (!initial.isFile()) throw new Failure(415, 'Preview requires a regular file.');
-      if (initial.size > maxBytes) throw new Failure(413, 'The linked file is too large to preview.');
+      if (download && initial.size > maxDownloadBytes) throw new Failure(413, 'This file exceeds the 64 MiB download limit.');
+      if (!download && initial.size > maxBytes) throw new Failure(413, 'The linked file is too large to preview.');
       const current = await realpath(requested);
       if (!allowed(current)) throw outside();
       const target = await stat(current);
       if (target.dev !== initial.dev || target.ino !== initial.ino) throw missing();
-      const buffer = Buffer.alloc(initial.size + 1);
+      const version = download ? fileVersion(initial) : null;
+      const offset = download?.offset ?? 0;
+      const changed = () => new Failure(409, 'The linked file changed. Try opening it again.');
+      if (download && (offset > initial.size || (offset > 0 && download.version !== version))) throw changed();
+      const buffer = Buffer.alloc(download ? Math.min(maxBytes, initial.size - offset) : initial.size + 1);
       let read = 0;
       while (read < buffer.length) {
-        const { bytesRead } = await file.read(buffer, read, buffer.length - read, read);
+        const { bytesRead } = await file.read(buffer, read, buffer.length - read, offset + read);
         if (!bytesRead) break;
         read += bytesRead;
       }
-      if (read > initial.size) throw new Failure(409, 'The linked file changed. Try opening it again.');
+      if (download) {
+        if (read !== buffer.length || fileVersion(await file.stat()) !== version) throw changed();
+        return { name: basename(current), size: initial.size, version, content: buffer.toString('base64') };
+      }
+      if (read > initial.size) throw changed();
       const bytes = buffer.subarray(0, read);
       const mime = htmlImage === undefined ? fileType(current, bytes) : imageType(bytes);
       if (!mime) throw new Failure(415, 'HTML preview requires a supported raster image.');

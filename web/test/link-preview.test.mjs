@@ -227,6 +227,37 @@ test('HTML preview images stay within the authorized document directory', async 
   }), { status: 400 });
 });
 
+test('unsupported files download in bounded chunks with the same path and identity checks', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-file-download-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const workspace = join(directory, 'work');
+  await mkdir(workspace);
+  const name = '报告.zip';
+  const path = join(workspace, name);
+  const bytes = Buffer.alloc(800 * 1024, 0x35);
+  bytes.write('PK\x03\x04\x00', 0, 'binary');
+  await writeFile(path, bytes);
+  await assert.rejects(readWorkspaceFile(name, workspace), { status: 413 });
+  const first = await readWorkspaceFile(name, workspace, { download: { offset: 0 } });
+  const beginning = Buffer.from(first.content, 'base64');
+  assert.equal(first.name, name);
+  assert.equal(first.size, bytes.length);
+  assert.ok(beginning.length < bytes.length);
+  const download = { offset: beginning.length, version: first.version };
+  const next = await readWorkspaceFile(name, workspace, { download });
+  assert.equal(next.version, first.version);
+  assert.deepEqual(Buffer.concat([beginning, Buffer.from(next.content, 'base64')]), bytes);
+
+  await writeFile(path, bytes.subarray(0, 6));
+  await assert.rejects(readWorkspaceFile(name, workspace, { download }), { status: 409 });
+  await assert.rejects(readWorkspaceFile(name, workspace), { status: 415, code: 'file_preview_unsupported' });
+  const outside = join(directory, 'other.zip');
+  await writeFile(outside, bytes.subarray(0, 6));
+  await symlink(outside, join(workspace, 'outside.zip'));
+  await assert.rejects(readWorkspaceFile('outside.zip', workspace, { download: { offset: 0 } }),
+    { status: 403, code: 'file_preview_outside' });
+});
+
 test('MDN documentation links map to the corresponding public Markdown source', () => {
   const mdn = 'https://developer.mozilla.org';
   const raw = 'https://raw.githubusercontent.com/mdn/';

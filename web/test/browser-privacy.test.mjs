@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -19,6 +19,7 @@ const thread = '01944000-1111-7777-aaaa-555555555555';
 const key = 'local/thread/' + thread;
 const chatPrefix = 'workbench-chat-v1/';
 const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC';
+const archive = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);
 const tracker = 'https://privacy.example';
 const agent = {
   id: 'privacy-fixture', title: 'Private conversation', kind: 'codex', state: 'idle', chat: true, thread,
@@ -33,6 +34,7 @@ const conversation = [
   '<iframe src="' + tracker + '/raw-frame"></iframe>',
   '[Workspace Markdown](file:///fixture/note.md)',
   '[Workspace HTML](file:///fixture/report/index.html)',
+  '[Workspace ZIP](file:///fixture/archive.zip)',
   '[External Markdown](https://github.com/owner/repo/blob/main/docs/privacy.md)',
   '[Reader article](https://web.dev/articles/privacy)',
   '[External page](' + tracker + '/frame)',
@@ -149,6 +151,9 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
       case '/api/file-preview': {
         const { path, htmlImage } = request.postDataJSON();
         returned.add(path);
+        if (path === '/fixture/archive.zip') {
+          return json(route, { code: 'file_preview_unsupported', error: 'Unsupported file.' }, 415);
+        }
         if (path === '/fixture/report/index.html') {
           if (htmlImage === './local image.png') return json(route, { mime: 'image/png', content: image });
           assert.equal(htmlImage, undefined);
@@ -157,6 +162,13 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
         return path.endsWith('/note.md')
           ? json(route, { mime: 'text/markdown', content: Buffer.from(markdownFile).toString('base64'), name: 'note.md', path })
           : json(route, { mime: 'image/png', content: image, name: 'local.png', path });
+      }
+      case '/api/file-download': {
+        const { path, offset, version } = request.postDataJSON();
+        assert.equal(path, '/fixture/archive.zip');
+        assert.deepEqual([offset, version], version ? [3, 'archive-v1'] : [0, undefined]);
+        return json(route, { name: '报告.zip', size: archive.length, version: 'archive-v1',
+          content: archive.subarray(offset, offset + 3).toString('base64') });
       }
       case '/api/github-markdown':
         return route.fulfill({ contentType: 'text/plain', body: '![Article image](' + tracker + '/article.png)\n\n<img src="' + tracker + '/raw.png">' });
@@ -324,6 +336,23 @@ test('workspace HTML renders in an isolated frame with its local images', { skip
     assert.equal(await frame.getByRole('img', { name: 'External image' }).getAttribute('src'), null);
     await frame.getByRole('link', { name: 'Conclusion' }).click();
     assert.equal(await frame.locator('body').evaluate(() => location.hash), '#conclusion');
+    assert.deepEqual(harness.external, []);
+    assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
+
+test('file types without a preview can be downloaded from the link panel', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  try {
+    await openChat(page, origin);
+    await page.locator('#messages').getByRole('link', { name: 'Workspace ZIP' }).click();
+    const ready = page.waitForEvent('download');
+    await page.locator('#link-pages').getByRole('button', { name: 'Download file' }).click();
+    const download = await ready;
+    assert.equal(download.suggestedFilename(), '报告.zip');
+    assert.deepEqual(await readFile(await download.path()), archive);
     assert.deepEqual(harness.external, []);
     assert.deepEqual(errors, []);
   } finally { await harness.context.close(); }

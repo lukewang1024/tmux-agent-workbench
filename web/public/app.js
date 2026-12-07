@@ -257,6 +257,7 @@ const linkPanel = mountLinkPanel(byId('link-panel'), byId('toggle-link-panel'), 
   onEscape: handleChatEscape,
   onTabMenu: linkActions.openTab,
   readFile: (target, path, htmlImage) => api('/api/file-preview', 'POST', { ...target, path, htmlImage }),
+  downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
 });
 const workspaceDetail = mountWorkspaceDetail(byId('detail'), { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });

@@ -662,16 +662,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end(markdown);
     }
-    if (path === '/api/file-preview' && method === 'POST') {
+    if ((path === '/api/file-preview' || path === '/api/file-download') && method === 'POST') {
       const input = await body(req);
       const allowOutsideWorkspace = access(session).role === 'owner';
-      const preview = await requestNode(req, session, input.node, 'file-preview', {
+      const download = path === '/api/file-download';
+      const file = await requestNode(req, session, input.node, download ? 'file-download' : 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
-        ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
+        ...(download ? { offset: input.offset ?? 0, version: input.version }
+          : (input.htmlImage !== undefined && { htmlImage: input.htmlImage })),
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);
-      return json(res, preview);
+      return json(res, file);
     }
     if (path === '/api/push' || path === '/api/logout') {
       const grant = access(session);

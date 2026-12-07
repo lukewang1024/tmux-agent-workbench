@@ -5,7 +5,7 @@ import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBEN
 import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
-export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, fullScreen, onVisibilityChange,
+export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, fullScreen, onVisibilityChange,
   onLayoutChange, onEscape, onTabMenu, onUnauthorized }) {
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
@@ -31,7 +31,7 @@ export function mountLinkPanel(panel, toggle, { t, markdown, fileMarkdown, getMo
       if (current && !tab.page) {
         tab.request = new AbortController();
         const page = createLinkPage(tab.url, tab.source, {
-          t, markdown, fileMarkdown, readFile, openLink, onEscape, onUnauthorized, label: tab.label, signal: tab.request.signal,
+          t, markdown, fileMarkdown, readFile, downloadFile, openLink, onEscape, onUnauthorized, label: tab.label, signal: tab.request.signal,
         });
         page.id = tab.id;
         page.setAttribute('role', 'tabpanel');

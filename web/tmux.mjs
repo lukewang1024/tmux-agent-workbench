@@ -1726,16 +1726,16 @@ export class LocalNode {
     return cwd;
   }
 
-  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage }) {
+  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage, download }) {
     const cwd = await this.codexDirectory(entry);
-    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace, htmlImage });
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace, htmlImage, download });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
       entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots, htmlImage });
+    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots, htmlImage, download });
   }
 
   async codexCapabilities(entry, { kind }) {
@@ -2098,6 +2098,7 @@ export class LocalNode {
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);
       case 'file-preview': return this.previewFile(args);
+      case 'file-download': return this.previewFile({ ...args, download: { offset: args.offset, version: args.version } });
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
       case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
       case 'interrupt': return this.interrupt(args);
