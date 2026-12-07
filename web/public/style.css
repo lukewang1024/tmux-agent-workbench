@@ -1288,6 +1288,10 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay[data-menu]:popover-open > .sheet { padding: 4px; }
 .overlay[data-menu]:popover-open .sheet-head { display: none; }
 #overlay:has(#navigation-actions:not([hidden])) { --menu-max-width: 248px; }
+#overlay:popover-open:has(#navigation-actions:not([hidden])),
+#overlay[open]:has(#navigation-actions:not([hidden])) > .sheet {
+  min-inline-size: min(224px, calc(100% - 16px));
+}
 .sheet-head:has(#navigation-actions:not([hidden])) .sheet-title-group { flex: none; white-space: nowrap; }
 #overlay:popover-open .sheet-head:has(#navigation-actions:not([hidden])) { display: flex; margin: 0; padding-inline-start: 7px; }
 #overlay:popover-open .sheet-head:has(#navigation-actions:not([hidden])) h2 { font-size: 14px; }

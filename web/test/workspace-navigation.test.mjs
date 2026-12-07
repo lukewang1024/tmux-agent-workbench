@@ -2835,9 +2835,12 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       const trigger = page.locator('#notification-trigger');
       const center = page.locator('#notification-center');
       const list = center.locator('#notification-list');
+      const menu = page.locator('#overlay > .sheet');
       await navigation.click();
       await page.getByRole('heading', { name: 'Main nav', exact: true }).waitFor();
       assert.equal(await upgrade.isVisible(), false);
+      const { width: menuWidth } = await menu.boundingBox();
+      assert.ok(menuWidth >= 224 && menuWidth <= 250);
       await page.keyboard.press('Escape');
       const version = (hash) => page.evaluate((value) => window.reportFixtureVersion(value), hash);
       await version('0011223344556677');
@@ -2855,7 +2858,7 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       assert.equal(await upgrade.isVisible(), false);
       await navigation.click();
       await upgrade.waitFor();
-      assert.ok((await page.locator('#overlay > .sheet').boundingBox()).width <= 250);
+      assert.ok(Math.abs((await menu.boundingBox()).width - menuWidth) < 1);
       assert.equal(await upgrade.locator('use').getAttribute('href'), '#icon-upgrade');
       const [label, updateButton, gear] = await Promise.all([
         page.getByRole('heading', { name: 'Main nav', exact: true }).boundingBox(),
