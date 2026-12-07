@@ -35,6 +35,7 @@ const conversation = [
   '[Workspace Markdown](file:///fixture/note.md)',
   '[Workspace HTML](file:///fixture/report/index.html)',
   '[Workspace ZIP](file:///fixture/archive.zip)',
+  '[Damaged archive](file:///fixture/damaged.zip)',
   '[External Markdown](https://github.com/owner/repo/blob/main/docs/privacy.md)',
   '[Reader article](https://web.dev/articles/privacy)',
   '[External page](' + tracker + '/frame)',
@@ -151,8 +152,11 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
       case '/api/file-preview': {
         const { path, htmlImage } = request.postDataJSON();
         returned.add(path);
-        if (path === '/fixture/archive.zip') {
+        if (path === '/fixture/damaged.zip') {
           return json(route, { code: 'file_preview_unsupported', error: 'Unsupported file.' }, 415);
+        }
+        if (path === '/fixture/archive.zip') {
+          return json(route, { name: 'archive.zip', archive: { entries: ['project/reports/result.txt', 'project/README.md', 'project/empty/'] } });
         }
         if (path === '/fixture/report/index.html') {
           if (htmlImage === './local image.png') return json(route, { mime: 'image/png', content: image });
@@ -165,7 +169,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
       }
       case '/api/file-download': {
         const { path, offset, version } = request.postDataJSON();
-        assert.equal(path, '/fixture/archive.zip');
+        assert.ok(['/fixture/archive.zip', '/fixture/damaged.zip'].includes(path));
         assert.deepEqual([offset, version], version ? [3, 'archive-v1'] : [0, undefined]);
         return json(route, { name: '报告.zip', size: archive.length, version: 'archive-v1',
           content: archive.subarray(offset, offset + 3).toString('base64') });
@@ -341,13 +345,32 @@ test('workspace HTML renders in an isolated frame with its local images', { skip
   } finally { await harness.context.close(); }
 });
 
-test('file types without a preview can be downloaded from the link panel', { skip: !playwright, timeout: 25_000 }, async (t) => {
+test('archive directories expand in the link panel, alongside the download action', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const harness = await browserFixture(browser, origin);
   const { page, errors } = await harness.page();
   try {
     await openChat(page, origin);
     await page.locator('#messages').getByRole('link', { name: 'Workspace ZIP' }).click();
+    const directory = page.getByRole('region', { name: 'Archive contents' });
+    await directory.getByText('README.md', { exact: true }).waitFor();
+    assert.equal(await directory.getByText('result.txt', { exact: true }).isVisible(), false);
+    await directory.locator('summary').getByText('reports', { exact: true }).click();
+    await directory.getByText('result.txt', { exact: true }).waitFor();
+    await directory.locator('summary').getByText('reports', { exact: true }).click();
+    await directory.getByText('result.txt', { exact: true }).waitFor({ state: 'hidden' });
+    await page.locator('#link-pages').getByRole('button', { name: 'Download file' }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
+
+test('file types without a preview can be downloaded from the link panel', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  try {
+    await openChat(page, origin);
+    await page.locator('#messages').getByRole('link', { name: 'Damaged archive' }).click();
     const ready = page.waitForEvent('download');
     await page.locator('#link-pages').getByRole('button', { name: 'Download file' }).click();
     const download = await ready;

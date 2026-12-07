@@ -1,4 +1,4 @@
-import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, embeddedImageURL, prepareEmbeddedImage } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -153,8 +153,61 @@ async function renderHtmlFile(text, file, source, { readFile, signal }) {
   return frame;
 }
 
+function renderArchive({ entries, truncated }, t) {
+  const tree = new Map();
+  for (const path of entries) {
+    const folder = path.endsWith('/');
+    const segments = (folder ? path.slice(0, -1) : path).split('/');
+    let children = tree;
+    for (const [index, name] of segments.entries()) {
+      const directory = index < segments.length - 1 || folder;
+      const key = directory ? name + '/' : name;
+      if (!children.has(key)) children.set(key, { name, children: directory ? new Map() : null });
+      children = children.get(key).children;
+    }
+  }
+
+  function list(entries, root = false) {
+    const items = make('ul', 'archive-tree');
+    const sorted = [...entries.values()].sort((a, b) =>
+      Number(Boolean(b.children)) - Number(Boolean(a.children)) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const { name, children } of sorted) {
+      const item = make('li');
+      if (children) {
+        const folder = make('details');
+        folder.open = root && sorted.length === 1;
+        const label = make('summary');
+        label.append(glyph('next'), glyph('sessions'), make('span', '', name));
+        folder.append(label);
+        if (children.size) {
+          if (folder.open) folder.append(list(children));
+          else {
+            const reveal = () => {
+              if (!folder.open) return;
+              folder.removeEventListener('toggle', reveal);
+              folder.append(list(children));
+            };
+            folder.addEventListener('toggle', reveal);
+          }
+        }
+        item.append(folder);
+      } else item.append(make('div', 'archive-tree-file', name));
+      items.append(item);
+    }
+    return items;
+  }
+
+  const view = make('section', 'archive-preview');
+  view.setAttribute('aria-label', t('archiveContents'));
+  if (tree.size) view.append(list(tree, true));
+  if (truncated) view.append(make('p', 'link-preview-status', t('archivePreviewLimited')));
+  else if (!tree.size) view.append(make('p', 'link-preview-status', t('archiveEmpty')));
+  return view;
+}
+
 export function renderWorkspaceFile(file, source, options) {
   const { fileMarkdown, openLink, readFile, t } = options;
+  if (file.archive) return renderArchive(file.archive, t);
   if (imageTypes.has(file.mime)) {
     const image = make('img', 'workspace-file-image');
     image.alt = file.name;

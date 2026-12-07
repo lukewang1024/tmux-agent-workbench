@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import MarkdownIt from 'markdown-it';
+import tar from 'tar-stream';
 import { readWorkspaceFile } from '../file-preview.mjs';
 import { githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
 import { embeddedImageURL } from '../public/image-viewer.js';
@@ -227,12 +229,58 @@ test('HTML preview images stay within the authorized document directory', async 
   }), { status: 400 });
 });
 
+test('archive previews list nested files and empty directories without returning contents', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-archive-preview-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const zip = Buffer.from('UEsDBBQAAAgAAJhzh13DdgvxBgAAAAYAAAAUAAAA5oql5ZGKL2RhdGEvZmlsZS50eHRzYW1wbGVQSwMEFAAACAAAmHOHXQAAAAAAAAAAAAAAAA0AAADmiqXlkYovZW1wdHkvUEsBAhQDFAAACAAAmHOHXcN2C/EGAAAABgAAABQAAAAAAAAAAAAAAIABAAAAAOaKpeWRii9kYXRhL2ZpbGUudHh0UEsBAhQDFAAACAAAmHOHXQAAAAAAAAAAAAAAAA0AAAAAAAAAAAAQAP1BOAAAAOaKpeWRii9lbXB0eS9QSwUGAAAAAAIAAgB9AAAAYwAAAAAA', 'base64');
+  await writeFile(join(directory, 'report.zip'), zip);
+  const preview = await readWorkspaceFile('report.zip', directory);
+  assert.deepEqual(preview.archive, { entries: ['报告/data/file.txt', '报告/empty/'], truncated: false });
+  assert.equal(preview.content, undefined);
+  const download = await readWorkspaceFile('report.zip', directory, { download: { offset: 0 } });
+  assert.deepEqual(Buffer.from(download.content, 'base64'), zip);
+
+  const pack = tar.pack();
+  pack.entry({ name: '报告/data/file.txt' }, 'sample');
+  pack.entry({ name: '报告/empty', type: 'directory' });
+  pack.finalize();
+  const bytes = Buffer.concat(await Array.fromAsync(pack));
+  for (const [name, contents] of [['report.tar', bytes], ['report.tar.gz', gzipSync(bytes)]]) {
+    await writeFile(join(directory, name), contents);
+    assert.deepEqual((await readWorkspaceFile(name, directory)).archive, preview.archive);
+  }
+  await writeFile(join(directory, 'damaged.zip'), zip.subarray(0, 10));
+  await assert.rejects(readWorkspaceFile('damaged.zip', directory), { status: 415, code: 'file_preview_unsupported' });
+});
+
+test('archive listing is bounded by entry count and encoded reply size', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-archive-limit-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pack = tar.pack();
+  for (let i = 0; i < 1001; i++) pack.entry({ name: 'records/' + i + '.txt' }, 'content');
+  pack.finalize();
+  await writeFile(join(directory, 'large.tgz'), gzipSync(Buffer.concat(await Array.fromAsync(pack))));
+  const { archive } = await readWorkspaceFile('large.tgz', directory);
+  assert.equal(archive.entries.length, 1000);
+  assert.equal(archive.truncated, true);
+
+  const longNames = tar.pack();
+  const folders = ('目录'.repeat(90) + '/').repeat(4);
+  for (let i = 0; i < 250; i++) longNames.entry({ name: folders + i + '.txt' }, 'content');
+  longNames.finalize();
+  await writeFile(join(directory, 'long-names.tar'), Buffer.concat(await Array.fromAsync(longNames)));
+  const reply = (await readWorkspaceFile('long-names.tar', directory)).archive;
+  assert.ok(reply.entries.length > 0 && reply.entries.length < 250);
+  assert.ok(Buffer.byteLength(JSON.stringify(reply.entries)) <= 256 * 1024 + 2);
+  assert.equal(reply.truncated, true);
+});
+
 test('unsupported files download in bounded chunks with the same path and identity checks', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'wb-file-download-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const workspace = join(directory, 'work');
   await mkdir(workspace);
-  const name = '报告.zip';
+  const name = '报告.bin';
   const path = join(workspace, name);
   const bytes = Buffer.alloc(800 * 1024, 0x35);
   bytes.write('PK\x03\x04\x00', 0, 'binary');

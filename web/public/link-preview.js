@@ -116,17 +116,21 @@ async function downloadWorkspaceFile(source, { downloadFile, signal }) {
   }
 }
 
-function fileDownloadFallback(source, options, message) {
+function fileDownloadPanel(source, options, message) {
   const { t, signal } = options;
   const status = statusBlock();
-  const feedback = element('p', '', t(message));
+  const hint = message ? t(message) : '';
+  const feedback = element('p', '', hint);
+  feedback.hidden = !hint;
   const actions = element('div', 'link-preview-actions');
   const download = action(t('downloadFile'), async () => {
     download.disabled = true;
+    feedback.hidden = false;
     feedback.textContent = t('fileDownloading');
     try {
       await downloadWorkspaceFile(source, options);
-      feedback.textContent = t(message);
+      feedback.textContent = hint;
+      feedback.hidden = !hint;
     } catch (error) {
       if (signal.aborted) return;
       const key = error.code === 'unsupported_node_operation' || error.message === 'Unknown node operation.'
@@ -391,11 +395,12 @@ export function createLinkPage(url, source, options) {
           page.classList.add('link-framed');
         }
         if (source.line) revealWorkspaceLine(page);
+        if (file.archive) return [fileDownloadPanel(source, options), content];
         return [content];
       } catch (error) {
         if (error.status === 413 || error.code === 'file_preview_unsupported') {
           const message = error.status === 413 ? 'filePreviewTooLarge' : 'filePreviewUnsupported';
-          return [fileDownloadFallback(source, options, message)];
+          return [fileDownloadPanel(source, options, message)];
         }
         const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
           : error.code === 'file_preview_outside' ? 'filePreviewOutside'

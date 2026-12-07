@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { archiveFormat, readArchiveDirectory } from './archive-preview.mjs';
 import { Failure } from './state.mjs';
 
 // Base64 stays within the registered node connection's reply limit.
@@ -81,8 +82,9 @@ export async function readWorkspaceFile(path, cwd, {
     try {
       const initial = await file.stat();
       if (!initial.isFile()) throw new Failure(415, 'Preview requires a regular file.');
+      const format = !download && htmlImage === undefined ? archiveFormat(canonical) : undefined;
       if (download && initial.size > maxDownloadBytes) throw new Failure(413, 'This file exceeds the 64 MiB download limit.');
-      if (!download && initial.size > maxBytes) throw new Failure(413, 'The linked file is too large to preview.');
+      if (!download && !format && initial.size > maxBytes) throw new Failure(413, 'The linked file is too large to preview.');
       const current = await realpath(requested);
       if (!allowed(current)) throw outside();
       const target = await stat(current);
@@ -90,6 +92,11 @@ export async function readWorkspaceFile(path, cwd, {
       const version = download ? fileVersion(initial) : null;
       const offset = download?.offset ?? 0;
       const changed = () => new Failure(409, 'The linked file changed. Try opening it again.');
+      if (format) {
+        const archive = await readArchiveDirectory(file, format);
+        if (fileVersion(await file.stat()) !== fileVersion(initial)) throw changed();
+        return { path: current, name: basename(current), archive };
+      }
       if (download && (offset > initial.size || (offset > 0 && download.version !== version))) throw changed();
       const buffer = Buffer.alloc(download ? Math.min(maxBytes, initial.size - offset) : initial.size + 1);
       let read = 0;
