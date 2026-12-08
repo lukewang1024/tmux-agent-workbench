@@ -541,7 +541,7 @@
     "launchAutoApproval": "自动审批",
     "launchFast": "快速",
     "launchUltraFast": "超快",
-    "launchSavedStandard": "标准（已保存）",
+    "launchDefaultSpeed": "默认",
     "launchForceOff": "关闭快速模式",
     "loadingAgentLaunchOptions": "正在加载启动选项…",
     "launchScene_daily": "日常开发",

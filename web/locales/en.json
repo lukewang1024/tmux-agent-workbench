@@ -550,7 +550,7 @@
     "launchAutoApproval": "Auto approval",
     "launchFast": "Fast",
     "launchUltraFast": "Ultra Fast",
-    "launchSavedStandard": "Standard (saved)",
+    "launchDefaultSpeed": "Default",
     "launchForceOff": "Fast off",
     "loadingAgentLaunchOptions": "Loading launch options…",
     "launchScene_daily": "Daily development",

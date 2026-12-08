@@ -1991,7 +1991,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   const expectedExecutor = { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' };
   const providers = [
     { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true, explicitLaunchSpeed: true },
-    { id: 'claude', name: 'Claude Code', managed: true,
+    { id: 'claude', name: 'Claude Code', managed: true, controls: ['speed'],
       models: [{ id: 'sonnet', label: 'Sonnet', efforts: ['low', 'high'] }] },
     { id: 'antigravity', name: 'Antigravity', managed: true,
       models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
@@ -2057,6 +2057,12 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await editor.getByRole('button', { name: 'Reasoning effort · max' }).press('Escape');
     await editor.waitFor({ state: 'hidden' });
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
+    await choose.click();
+    await editor.getByRole('button', { name: 'Speed · Ultra Fast' }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Default', 'Fast', 'Ultra Fast']);
+    await page.locator('#picker-options').getByRole('button', { name: 'Default', exact: true }).click();
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await sheet.getByText(/Custom · Codex · gpt-6.2-sol · high · YOLO · Default/).waitFor();
 
     await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
     await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
@@ -2066,20 +2072,26 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     publish = true;
     await page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
     await progress.waitFor({ state: 'hidden' });
-    assert.deepEqual(writes[0], { node: 'local', newSession: title, role: 'direction', profile: lastDirection });
+    assert.deepEqual(writes[0], { node: 'local', newSession: title, role: 'direction',
+      profile: { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: true } });
 
     await page.locator('#new-agent').click();
     await sheet.getByRole('button', { name: 'Subdirection', exact: true }).click();
     await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
     await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
-    await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Standard \(saved\)/).waitFor();
+    await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Default/).waitFor();
     await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
     await choose.click();
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
     const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
     assert.equal(await submit.isDisabled(), true);
+    await pick(/^CLI · /, 'Antigravity');
+    assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
+    await pick(/^CLI · /, 'Codex');
+    assert.equal(await editor.getByRole('button', { name: 'Speed · Default', exact: true }).isVisible(), true);
     await pick(/^CLI · /, 'Claude Code');
+    assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
     await pick(/^Model · /, 'Sonnet');
     assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
     await pick(/^Reasoning effort · /, 'high');
@@ -2092,6 +2104,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await page.close();
   }
 
+  options.lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol' };
   for (const { width, height, expected } of [{ width: 390, height: 844, expected: 'bottom' },
     { width: 800, height: 1024, expected: 'centered' }]) {
     const touch = await browser.newPage({ viewport: { width, height }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
@@ -2105,6 +2118,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
+      await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
@@ -2179,7 +2193,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     const speed = editor.getByRole('button', { name: /^Speed · / });
     assert.equal(await speed.getAttribute('aria-label'), 'Speed · Fast');
     await speed.click();
-    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Fast', 'Ultra Fast']);
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Default', 'Fast', 'Ultra Fast']);
     await page.locator('#picker-options').getByRole('button', { name: 'Ultra Fast', exact: true }).click();
     await select(editor, 'Model · CLI default', 'Custom model');
     await editor.getByRole('textbox', { name: 'Custom model' }).fill('fixture-codex');
