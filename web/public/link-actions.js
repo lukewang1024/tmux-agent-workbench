@@ -21,13 +21,13 @@ export function createLinkActions({ t, showMenu, closeMenu, notify }) {
   function open(event) {
     const link = event.target.closest('a[data-link-actions]');
     if (!link) return false;
-    return menu(event, link, linkAddress(link));
+    const address = linkAddress(link);
+    if (!address) return false;
+    menu(event, link, t('linkActions'), linkItems(address));
+    return true;
   }
 
-  function menu(event, trigger, address) {
-    if (!address) return false;
-    event.preventDefault();
-    event.stopPropagation();
+  function linkItems(address) {
     const copy = button('', 'sheet-row', async () => {
       closeMenu();
       try {
@@ -48,16 +48,31 @@ export function createLinkActions({ t, showMenu, closeMenu, notify }) {
       browser.addEventListener('click', () => setTimeout(closeMenu, 0));
       actions.push(browser);
     }
-    openContextMenu(event, trigger, (anchor) => showMenu(t('linkActions'), actions, anchor, trigger, { drawer: !anchor }));
-    return true;
+    return actions;
+  }
+
+  function menu(event, trigger, title, actions) {
+    event.preventDefault();
+    event.stopPropagation();
+    openContextMenu(event, trigger, (anchor) => showMenu(title, actions, anchor, trigger));
   }
 
   return {
     prepare, open,
-    openTab(event, tab, trigger) {
-      if (tab.url) return menu(event, trigger, { text: tab.url.href, browser: tab.url.href });
-      if (tab.source.kind === 'file' && tab.source.href) return menu(event, trigger, { text: tab.source.href });
-      return false;
+    openTab(event, tab, trigger, actions) {
+      const items = [];
+      for (const [label, action] of Object.entries(actions)) {
+        if (!action) continue;
+        const row = button('', 'sheet-row', () => {
+          closeMenu();
+          action();
+        });
+        row.append(glyph('close'), make('span', 'choice', t(label)));
+        items.push(row);
+      }
+      if (tab.url) items.push(...linkItems({ text: tab.url.href, browser: tab.url.href }));
+      else if (tab.source.kind === 'file' && tab.source.href) items.push(...linkItems({ text: tab.source.href }));
+      menu(event, trigger, tab.label, items);
     },
   };
 }

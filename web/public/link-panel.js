@@ -10,7 +10,8 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   const backButton = panel.querySelector('#back-link-panel');
   const closeButton = panel.querySelector('#close-link-panel');
   const openInBrowser = panel.querySelector('#open-link-browser');
-  const tabBar = mountLinkTabs(panel.querySelector('.link-tab-slot'), { t, selectTab, closeTab, onTabMenu });
+  const tabSlot = panel.querySelector('.link-tab-slot');
+  const tabBar = mountLinkTabs(tabSlot, { t, selectTab, closeTab, onTabMenu: showTabMenu });
   const pages = panel.querySelector('#link-pages');
   const empty = panel.querySelector('#link-preview-empty');
   const tabs = new Map();
@@ -227,17 +228,48 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     if (takeInput) tabs.get(key)?.terminal?.takeInput();
   }
 
-  function closeTab(url) {
-    const keys = [...tabs.keys()];
-    const index = keys.indexOf(url);
-    removePage(tabs.get(url));
-    tabs.delete(url);
-    if (selected === url) selected = keys[index + 1] || keys[index - 1] || '';
-    if (selected) selectTab(selected);
-    else {
-      renderTabs();
+  function closeTabs(keys, { preserveFocus = false } = {}) {
+    const order = [...tabs.keys()];
+    const index = order.indexOf(selected);
+    const hadTabFocus = tabSlot.contains(document.activeElement);
+    for (const key of keys) {
+      removePage(tabs.get(key));
+      tabs.delete(key);
+    }
+    if (tabs.size === order.length) return;
+    const selectionChanged = !tabs.has(selected);
+    if (selectionChanged) {
+      selected = order.slice(index + 1).find((key) => tabs.has(key))
+        ?? order.slice(0, index).findLast((key) => tabs.has(key)) ?? '';
+    }
+    renderTabs();
+    if (selected) {
+      rememberTerminal();
+      if (selectionChanged || !preserveFocus || hadTabFocus) tabBar.focusCurrent();
+    } else {
       close();
     }
+  }
+
+  function closeTab(key, options) {
+    closeTabs([key], options);
+  }
+
+  function showTabMenu(event, key, trigger) {
+    const tab = tabs.get(key);
+    if (!tab) return;
+    const tabsToRight = () => {
+      const order = [...tabs.keys()];
+      const index = order.indexOf(key);
+      return index < 0 ? [] : order.slice(index + 1);
+    };
+    onTabMenu(event, tab, trigger, {
+      closeTab: () => closeTab(key),
+      closeOtherTabs: tabs.size > 1 ? () => {
+        if (tabs.has(key)) closeTabs([...tabs.keys()].filter((other) => other !== key));
+      } : undefined,
+      closeTabsToRight: tabsToRight().length ? () => closeTabs(tabsToRight()) : undefined,
+    });
   }
 
   toggle.addEventListener('click', () => {

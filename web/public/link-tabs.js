@@ -1,5 +1,16 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+function bindMiddleClose(element, close) {
+  element.addEventListener('mousedown', (event) => {
+    if (event.button === 1) event.preventDefault();
+  });
+  element.addEventListener('auxclick', (event) => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    close();
+  });
+}
+
 export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
   const strip = slot.querySelector('#link-tabs');
   const trigger = slot.querySelector('#link-tab-trigger');
@@ -64,7 +75,8 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       remove.dataset.tooltip = t('closeLinkTab', { page: tab.label });
       remove.setAttribute('aria-label', remove.dataset.tooltip);
       remove.append(glyph('close'));
-      controls.addEventListener('contextmenu', (event) => onTabMenu(event, tab, vertical ? trigger : title));
+      controls.addEventListener('contextmenu', (event) => onTabMenu(event, key, vertical ? trigger : title));
+      bindMiddleClose(controls, () => closeTab(key, { preserveFocus: true }));
       controls.append(title, remove);
       return controls;
     });
@@ -97,9 +109,9 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
     if (open) focusCurrent();
   });
   trigger.addEventListener('contextmenu', (event) => {
-    const tab = tabs.get(selected);
-    if (tab) onTabMenu(event, tab, trigger);
+    if (tabs.has(selected)) onTabMenu(event, selected, trigger);
   });
+  bindMiddleClose(trigger, () => closeTab(selected, { preserveFocus: true }));
   strip.addEventListener('keydown', (event) => move(event, 'ArrowLeft', 'ArrowRight', true));
   picker.addEventListener('keydown', (event) => move(event, 'ArrowUp', 'ArrowDown', false));
   new ResizeObserver(fit).observe(slot);

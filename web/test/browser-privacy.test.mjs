@@ -19,6 +19,7 @@ const thread = '01944000-1111-7777-aaaa-555555555555';
 const key = 'local/thread/' + thread;
 const chatPrefix = 'workbench-chat-v1/';
 const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC';
+const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8"/></svg>');
 const archive = Buffer.from([0x50, 0x4b, 3, 4, 0, 255]);
 const tracker = 'https://privacy.example';
 const agent = {
@@ -44,6 +45,8 @@ const markdownFile = [
   '# File preview',
   '![File image](' + tracker + '/file.png)',
   '![Workspace attachment](./local.png)',
+  '![Workspace diagram](./diagrams/network%20map.svg)',
+  '[Open workspace diagram](./diagrams/network%20map.svg)',
 ].join('\n\n');
 const htmlFile = `<!doctype html><html><head><style>h1{color:rgb(10, 20, 30)}</style></head><body>
 <h1>Workspace report</h1><img src="./local%20image.png" alt="Report attachment">
@@ -160,21 +163,26 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
             assert.equal(archiveVersion, 'archive-v1');
             const name = archiveEntry.split('/').at(-1);
             const files = {
-              'project/README.md': ['text/markdown', Buffer.from('# Archive README\n\n![Archive image](reports/chart.png)')],
+              'project/README.md': ['text/markdown', Buffer.from('# Archive README\n\n![Archive image](reports/chart.png)\n\n![Archive diagram](reports/chart.svg)')],
               'project/reports/chart.png': ['image/png', localImage],
+              'project/reports/chart.svg': ['image/svg+xml', svg],
               'project/reports/result.txt': ['text/plain', Buffer.from('Archive result')],
             };
             const [mime, bytes] = files[archiveEntry];
             return json(route, { path, name, entry: archiveEntry, mime, content: bytes.toString('base64') });
           }
           return json(route, { name: 'archive.zip', archive: {
-            version: 'archive-v1', entries: ['project/reports/result.txt', 'project/reports/chart.png', 'project/README.md', 'project/empty/'],
+            version: 'archive-v1', entries: ['project/reports/result.txt', 'project/reports/chart.png', 'project/reports/chart.svg',
+              'project/README.md', 'project/empty/'],
           } });
         }
         if (path === '/fixture/report/index.html') {
           if (htmlImage === './local image.png') return json(route, { mime: 'image/png', content: image });
           assert.equal(htmlImage, undefined);
           return json(route, { mime: 'text/html', content: Buffer.from(htmlFile).toString('base64'), name: 'index.html', path });
+        }
+        if (path === '/fixture/diagrams/network map.svg') {
+          return json(route, { mime: 'text/plain', content: svg.toString('base64'), name: 'network map.svg', path });
         }
         return path.endsWith('/note.md')
           ? json(route, { mime: 'text/markdown', content: Buffer.from(markdownFile).toString('base64'), name: 'note.md', path })
@@ -254,7 +262,11 @@ test('browser confirms each external image or iframe and keeps local attachments
 
   await page.getByRole('link', { name: 'Workspace Markdown' }).click();
   await readyImage(page.locator('img[alt="Workspace attachment"][src]'));
-  assert.deepEqual([...harness.returned], ['/fixture/note.md', '/fixture/local.png']);
+  const diagram = page.locator('img[alt="Workspace diagram"]');
+  await readyImage(diagram);
+  assert.equal(await diagram.evaluate((image) => image.naturalWidth), 12);
+  assert.match(await diagram.getAttribute('src'), /^data:image\/svg\+xml;base64,/);
+  assert.deepEqual([...harness.returned], ['/fixture/note.md', '/fixture/local.png', '/fixture/diagrams/network map.svg']);
   assert.equal(harness.external.length, 1);
   await page.getByRole('button', { name: 'File image · Load image from privacy.example' }).click();
   await readyImage(page.getByAltText('File image'));
@@ -415,6 +427,74 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
   } finally { await harness.context.close(); }
 });
 
+test('right panel tabs support middle click and scoped tab actions', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  const panel = page.locator('#link-panel');
+  const links = page.locator('#messages');
+  const tabs = panel.locator('#link-tabs .link-tab-title');
+  const tab = (name) => tabs.filter({ hasText: name });
+  const open = (name) => links.getByRole('link', { name, exact: true }).click();
+  const selected = () => panel.locator('#link-tabs [aria-selected="true"]').textContent();
+  const action = (name) => page.getByRole('button', { name, exact: true });
+  try {
+    await page.setViewportSize({ width: 1900, height: 900 });
+    await openChat(page, origin);
+    await open('Workspace Markdown');
+    await panel.getByRole('link', { name: 'Open workspace diagram' }).click();
+    await readyImage(panel.locator('img.workspace-file-image[alt="network map.svg"]'));
+    await open('External Markdown');
+    assert.equal(await selected(), 'External Markdown');
+
+    await panel.locator('iframe[title="External Markdown"]').focus();
+    await tab('Open workspace diagram').click({ button: 'middle' });
+    assert.equal(await tabs.count(), 2);
+    assert.equal(await selected(), 'External Markdown');
+    assert.equal(await page.evaluate(() => document.activeElement.title), 'External Markdown');
+
+    await tab('External Markdown').click({ button: 'right' });
+    await action('Close other tabs').waitFor();
+    assert.equal(await action('Close tabs to the right').count(), 0);
+    await action('Copy link').waitFor();
+    await page.locator('.sheet').getByRole('link', { name: 'Open in browser' }).waitFor();
+    await page.keyboard.press('Escape');
+
+    await tab('Workspace Markdown').click();
+    await panel.getByRole('link', { name: 'Open workspace diagram' }).click();
+    await tab('Workspace Markdown').click({ button: 'middle' });
+    await tab('External Markdown').click({ button: 'middle' });
+    assert.equal(await selected(), 'Open workspace diagram');
+    await open('Workspace Markdown');
+    await open('External Markdown');
+    await tab('Workspace Markdown').click({ button: 'right' });
+    await action('Close tabs to the right').click();
+    assert.deepEqual(await tabs.allTextContents(), ['Open workspace diagram', 'Workspace Markdown']);
+    assert.equal(await selected(), 'Workspace Markdown');
+
+    await tab('Open workspace diagram').click({ button: 'right' });
+    await action('Close other tabs').click();
+    assert.equal(await selected(), 'Open workspace diagram');
+
+    await open('Workspace Markdown');
+    await open('External Markdown');
+    await page.setViewportSize({ width: 1000, height: 900 });
+    const pickerTrigger = panel.locator('#link-tab-trigger');
+    const picker = panel.locator('#link-tab-picker');
+    await pickerTrigger.click();
+    await picker.getByRole('button', { name: 'Workspace Markdown', exact: true }).click({ button: 'middle' });
+    assert.equal(await selected(), 'External Markdown');
+    if (!(await picker.isVisible())) await pickerTrigger.click();
+    await picker.getByRole('button', { name: 'External Markdown', exact: true }).click({ button: 'right' });
+    await action('Close tab').click();
+    assert.deepEqual(await tabs.allTextContents(), ['Open workspace diagram']);
+    await tab('Open workspace diagram').click({ button: 'right' });
+    await action('Close tab').click();
+    await panel.waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
+
 test('archive directories expand and open files in the link panel, alongside the download action', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const harness = await browserFixture(browser, origin);
@@ -426,7 +506,9 @@ test('archive directories expand and open files in the link panel, alongside the
     await directory.getByRole('button', { name: 'README.md' }).press('Enter');
     await page.getByRole('heading', { name: 'Archive README' }).waitFor();
     await readyImage(page.getByAltText('Archive image'));
-    await page.getByRole('button', { name: 'Close README.md' }).click();
+    await readyImage(page.getByAltText('Archive diagram'));
+    await page.getByRole('tab', { name: 'README.md', exact: true }).click({ button: 'right' });
+    await page.getByRole('button', { name: 'Close tab', exact: true }).click();
     const result = directory.getByRole('button', { name: 'result.txt' });
     assert.equal(await result.isVisible(), false);
     const folder = directory.locator('summary').getByText('reports', { exact: true });

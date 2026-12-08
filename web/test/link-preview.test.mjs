@@ -14,6 +14,7 @@ import { previewResponseError } from '../public/link-preview.js';
 import { androidDocURL } from '../android-docs.mjs';
 
 const source = (url) => linkPreviewSource(new URL(url));
+const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8"/></svg>';
 
 test('Markdown image URLs allow HTTPS and embedded raster images', () => {
   const base = 'https://example.org/docs/charts.md';
@@ -181,6 +182,8 @@ test('file previews read bounded content from the selected workspace and reject 
   await symlink(outside, join(shared, 'escape'));
   await writeFile(join(cwd, 'large.txt'), Buffer.alloc(768 * 1024 + 1, 32));
   await writeFile(join(cwd, 'binary'), Buffer.from([0, 1]));
+  await writeFile(join(cwd, 'diagram.SVG'), svg);
+  await writeFile(join(cwd, 'binary.svg'), Buffer.from([0, 1]));
   for (const path of [text, '../read me.md']) {
     const file = await readWorkspaceFile(path, cwd, { repository: workspace });
     assert.equal(file.mime, 'text/markdown');
@@ -200,6 +203,10 @@ test('file previews read bounded content from the selected workspace and reject 
   await assert.rejects(readWorkspaceFile(shared, cwd, owner), { status: 415 });
   await assert.rejects(readWorkspaceFile('large.txt', cwd, owner), { status: 413 });
   await assert.rejects(readWorkspaceFile('binary', cwd, owner), { status: 415 });
+  await assert.rejects(readWorkspaceFile('binary.svg', cwd, owner), { status: 415 });
+  const vector = await readWorkspaceFile('diagram.SVG', cwd, { repository: workspace });
+  assert.equal(vector.mime, 'image/svg+xml');
+  assert.equal(Buffer.from(vector.content, 'base64').toString(), svg);
   await assert.rejects(readWorkspaceFile('missing.txt', cwd, owner), { status: 404 });
 });
 
@@ -211,6 +218,7 @@ test('HTML preview images stay within the authorized document directory', async 
   await writeFile(join(report, 'index.HTML'), '<!doctype html><h1>Report</h1>');
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC', 'base64');
   await writeFile(join(report, 'images', 'local.png'), png);
+  await writeFile(join(report, 'images', 'local.svg'), svg);
   await writeFile(join(workspace, 'elsewhere.png'), png);
   await symlink(join(workspace, 'elsewhere.png'), join(report, 'linked.png'));
 
@@ -224,6 +232,7 @@ test('HTML preview images stay within the authorized document directory', async 
       { status: 403, code: 'file_preview_outside' });
   }
   await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage: 'index.HTML' }), { status: 415 });
+  await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage: './images/local.svg' }), { status: 415 });
   await assert.rejects(readWorkspaceFile(join(workspace, index), report, {
     htmlImage: join(report, 'images', 'local.png'),
   }), { status: 400 });
@@ -276,12 +285,14 @@ test('archive previews read only bounded regular entries inside the authorized a
   pack.entry({ name: 'folder/shortcut.md', type: 'symlink', linkname: '/outside.md' });
   pack.entry({ name: 'folder/large.txt' }, Buffer.alloc(768 * 1024 + 1, 'X'));
   pack.entry({ name: 'folder/note.md' }, '# Markdown');
+  pack.entry({ name: 'folder/diagram.svg' }, svg);
   pack.finalize();
   await writeFile(archivePath, Buffer.concat(await Array.fromAsync(pack)));
   const { archive } = await readWorkspaceFile(archivePath, directory);
   const member = { archiveEntry: 'folder/note.md', archiveVersion: archive.version };
   await assert.rejects(readWorkspaceFile(archivePath, workspace, member), { status: 403, code: 'file_preview_outside' });
   assert.equal((await readWorkspaceFile(archivePath, directory, member)).mime, 'text/markdown');
+  assert.equal((await readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/diagram.svg' })).mime, 'image/svg+xml');
   await assert.rejects(readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/shortcut.md' }),
     { status: 415, code: 'file_preview_unsupported' });
   await assert.rejects(readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/large.txt' }), { status: 413 });

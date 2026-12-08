@@ -3,11 +3,17 @@ import { bindMarkdownImage, embeddedImageURL, prepareEmbeddedImage } from './ima
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
-const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const rasterImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
 const sourceAliases = { jsonl: 'json', bashrc: 'bash', zshrc: 'bash' };
 const embeddedRaster = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
 const maxPreviewImages = 24;
+
+function workspaceImageType(file) {
+  // Older connectors return SVG files as UTF-8 text.
+  if (file.mime === 'image/svg+xml' || (file.mime === 'text/plain' && /\.svg$/i.test(file.name))) return 'image/svg+xml';
+  if (rasterImageTypes.has(file.mime)) return file.mime;
+}
 
 export function renderMarkdownAtLine(markdown, text, line) {
   if (!line || line > text.split(/\r\n|\r|\n/).length) return markdown.render(text);
@@ -92,8 +98,11 @@ function workspaceImages(article, fragment, base, { source, readFile, t }) {
       try {
         const file = await (source.entry ? readArchiveMember(source, readFile, path.slice(1)) : readFile(source.target, path));
         if (!article.isConnected) return;
-        if (imageTypes.has(file.mime)) image.src = 'data:' + file.mime + ';base64,' + file.content;
-        else preview.replaceWith(image.alt);
+        const mime = workspaceImageType(file);
+        if (mime) {
+          image.addEventListener('error', () => preview.replaceWith(image.alt), { once: true });
+          image.src = 'data:' + mime + ';base64,' + file.content;
+        } else preview.replaceWith(image.alt);
       } catch {
         if (article.isConnected) preview.replaceWith(image.alt);
       }
@@ -153,7 +162,7 @@ async function renderHtmlFile(text, file, source, { readFile, signal, onKeydown 
       const image = await (source.entry
         ? readArchiveMember(source, readFile, entryPath(ref, 'file:///' + encodePath(source.entry)))
         : readFile(source.target, file.path, { htmlImage: ref }));
-      if (!imageTypes.has(image.mime) || signal?.aborted) return;
+      if (!rasterImageTypes.has(image.mime) || signal?.aborted) return;
       for (const element of elements) element.src = 'data:' + image.mime + ';base64,' + image.content;
     } catch { /* Keep the document and the image's alternative text available. */ }
   }));
@@ -229,10 +238,11 @@ function renderArchive({ entries, truncated, version }, source, { t, openArchive
 export function renderWorkspaceFile(file, source, options) {
   const { fileMarkdown, openLink, readFile, t } = options;
   if (file.archive) return renderArchive(file.archive, source, options);
-  if (imageTypes.has(file.mime)) {
+  const mime = workspaceImageType(file);
+  if (mime) {
     const image = make('img', 'workspace-file-image');
     image.alt = file.name;
-    image.src = 'data:' + file.mime + ';base64,' + file.content;
+    image.src = 'data:' + mime + ';base64,' + file.content;
     return image;
   }
   const text = new TextDecoder().decode(Uint8Array.from(atob(file.content), (character) => character.charCodeAt(0)));

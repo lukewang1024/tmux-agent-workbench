@@ -31,6 +31,7 @@ function fileType(filename, bytes) {
   } catch {
     throw new Failure(415, 'Preview supports UTF-8 text and PNG, JPEG, GIF, or WebP images.', 'file_preview_unsupported');
   }
+  if (/\.svg$/i.test(filename)) return 'image/svg+xml';
   if (htmlExtension.test(filename)) return 'text/html';
   return /\.(?:md|markdown)$/i.test(filename) ? 'text/markdown' : 'text/plain';
 }
