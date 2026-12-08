@@ -1253,17 +1253,18 @@ function closeChoice(title, machine, payload, allowed, exited = false, direction
 
 function moveDestinations(item, machine) {
   if (!canWrite() || item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
-  const assignment = machine.executorHandoff === 1 && directionAssignments.find((entry) =>
+  const assignment = directionAssignments.find((entry) =>
     entry.active && entry.executorNode === machine.id && entry.executorThread === item.thread
     && entry.executorDirection === item.direction && Number.isSafeInteger(entry.task) && Number.isSafeInteger(entry.revision));
   return machines.flatMap((target) => {
     if (target.state !== 'online') return [];
     return (target.sessions || []).flatMap((session) => {
       if (!session.moveDirection) return [];
-      const physical = target.id === machine.id && session.id !== item.pane.session;
       if (assignment?.ownerNode === target.id && assignment.ownerDirection === session.moveDirection) return [];
+      const physical = target.id === machine.id && session.id !== item.pane.session
+        && (!assignment || assignment.ownerNode === machine.id);
       if (physical) return [{ ...session, node: target.id }];
-      if (!assignment || target.executorHandoff !== 1) return [];
+      if (!assignment || machine.executorHandoff !== 1 || target.executorHandoff !== 1) return [];
       return [{ ...session, node: target.id, machineName: target.name || target.id, assignment }];
     });
   });
@@ -1455,12 +1456,6 @@ function agentTag(kind, fallback = 'terminal') {
   return icon;
 }
 
-function markMoveDestination(element, machine, session) {
-  if (!session?.moveDirection) return;
-  element.dataset.moveNode = machine.id;
-  element.dataset.moveSession = session.id;
-}
-
 function highlightMoveDestination(element) {
   if (element === highlightedDirection) return;
   highlightedDirection?.classList.remove('agent-drop-active');
@@ -1584,7 +1579,13 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     row.dataset.pinNode = machine.id;
   }
   if (!item.sessionRecord && !item.terminatedAt) {
-    markMoveDestination(row, machine, machine.sessions?.find((session) => session.id === item.pane?.session));
+    if (isDirectionOwner(item, item.pane)) {
+      const session = machine.sessions?.find(({ id }) => id === item.pane?.session);
+      if (session?.moveDirection) {
+        row.dataset.moveNode = machine.id;
+        row.dataset.moveSession = session.id;
+      }
+    }
     if (moveDestinations(item, machine).length) {
       const source = row.querySelector('.agent-row');
       source.draggable = true;
@@ -1726,9 +1727,7 @@ function paintCollection() {
     for (const item of rows) {
       if (item.group !== undefined) {
         directionRows = undefined;
-        const heading = make('h4', 'subheading', item.group);
-        markMoveDestination(heading, machine, machine.sessions?.find((session) => session.title === item.group));
-        group.append(heading);
+        group.append(make('h4', 'subheading', item.group));
         continue;
       }
       if (!item.worker) directionRows = item.team?.direction ? appendDirectionRows(group) : undefined;

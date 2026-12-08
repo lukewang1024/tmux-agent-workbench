@@ -385,7 +385,9 @@ test('dragging an Executor retries its card handoff without moving twice', {
       new URL(response.url()).pathname === '/api/move-agent' && response.status() === 200);
     await row.dragTo(drop);
     await accepted;
-    await groups.locator('[data-move-session="$6"]').filter({ hasText: executor.title }).waitFor();
+    await groups.locator('.record-row').filter({ hasText: executor.title }).waitFor();
+    assert.equal(await groups.locator('.record-row').filter({ hasText: executor.title })
+      .getAttribute('data-move-session'), null);
     assert.equal(moves, 1);
     assert.equal(handoffs, 2);
   } finally {
@@ -398,6 +400,7 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
 }, async (t) => {
   const sourceDirection = crypto.randomUUID();
   const targetDirection = crypto.randomUUID();
+  const alternateDirection = crypto.randomUUID();
   const thread = crypto.randomUUID();
   const pane = { pane: '%13', key: '1.2.13.4', session: '$3', window: '@13' };
   const executor = { id: 'agent-012345678901234567890123', title: 'Original executor',
@@ -408,18 +411,27 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
   });
   const catalogFor = (title, direction, agents) => ({ snapshotAvailable: true, executorHandoff: 1,
     sessions: [{ id: '$3', title, moveDirection: direction }], agents: [root(title, direction), ...agents] });
+  const resident = { ...executor, id: 'resident', title: 'Destination executor',
+    thread: crypto.randomUUID(), direction: targetDirection, canMove: false };
+  const alternate = root('Another Owner on the Executor machine', alternateDirection);
+  alternate.pane = { pane: '%7', key: '1.2.7.4', session: '$6', window: '@7' };
   let assignment = { task: 42, revision: 4, active: true, ownerNode: 'peer', ownerDirection: sourceDirection,
     executorNode: 'peer', executorThread: thread, executorDirection: sourceDirection };
   let commits = 0;
   const fixtureOptions = { loopback: true, directionAssignments: async () => [assignment], kanbanCall(input) {
     if (input.mode === 'pending') return { deliveries: [] };
     assert.equal(input.mode, 'transfer-executor');
-    assert.deepEqual(input.transfer, { task: 42, revision: 4, thread,
-      executorNode: 'peer', executorDirection: sourceDirection, ownerNode: 'peer', ownerDirection: sourceDirection,
-      destinationNode: 'destination', destinationDirection: targetDirection });
-    assert.equal(input.destinationName, 'Remote direction');
+    const destination = commits === 0
+      ? { node: 'destination', direction: targetDirection, name: 'Remote direction' }
+      : { node: 'peer', direction: alternateDirection, name: alternate.title };
+    assert.deepEqual(input.transfer, { task: 42, revision: assignment.revision, thread,
+      executorNode: 'peer', executorDirection: sourceDirection,
+      ownerNode: assignment.ownerNode, ownerDirection: assignment.ownerDirection,
+      destinationNode: destination.node, destinationDirection: destination.direction });
+    assert.equal(input.destinationName, destination.name);
     commits++;
-    assignment = { ...assignment, revision: 5, ownerNode: 'destination', ownerDirection: targetDirection };
+    assignment = { ...assignment, revision: assignment.revision + 1,
+      ownerNode: destination.node, ownerDirection: destination.direction };
     return { task: 42 };
   } };
   const { connect, store, workspace, call, browserOrigin } = await fixture(t, (method) =>
@@ -430,7 +442,7 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
     transfer: { task: 42, revision: 4, thread, ownerNode: 'peer', ownerDirection: sourceDirection,
       executorDirection: sourceDirection, requestId: crypto.randomUUID() } };
   const target = () => connect((method, args) => {
-    if (method === 'catalog') return catalogFor('Remote direction', targetDirection, []);
+    if (method === 'catalog') return catalogFor('Remote direction', targetDirection, [resident]);
     assert.equal(method, 'executor-handoff-target');
     assert.deepEqual(args, { direction: targetDirection, session: '$3' });
     return { direction: targetDirection, session: '$3', name: 'Remote direction' };
@@ -441,7 +453,15 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
   firstTarget.close();
   await closed;
   await connect((method, args) => {
-    if (method === 'catalog') return catalogFor('Source direction', sourceDirection, [executor]);
+    if (method === 'catalog') {
+      const source = catalogFor('Source direction', sourceDirection, [executor, alternate]);
+      source.sessions.push({ id: '$6', title: alternate.title, moveDirection: alternateDirection });
+      return source;
+    }
+    if (method === 'executor-handoff-target') {
+      assert.deepEqual(args, { direction: alternateDirection, session: '$6' });
+      return { ...args, name: alternate.title };
+    }
     assert.equal(method, 'executor-handoff-source');
     assert.deepEqual(args, { agent: executor.id, pane: pane.key, thread, direction: sourceDirection, session: '$3' });
     return { pane: '%13', thread, direction: sourceDirection };
@@ -463,14 +483,31 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
     await source.locator('.team-toggle').click();
     const row = page.locator('#groups .agent-row[draggable="true"]').filter({ hasText: executor.title });
     const destination = page.locator('#groups [data-move-node="destination"]').filter({ hasText: 'Remote direction' });
-    const applied = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/move-agent');
-    await row.dragTo(destination);
-    const response = await applied;
-    const resultBody = await response.json();
-    assert.equal(response.status(), 200, JSON.stringify(resultBody));
-    assert.deepEqual(resultBody, { task: 42, pane: '%13', session: '$3', node: 'peer' });
+    await destination.locator('.team-toggle').click();
+    const invalid = page.locator('#groups .record-row').filter({ hasText: resident.title });
+    let writes = 0;
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/move-agent') writes++;
+    });
+    assert.equal(await invalid.getAttribute('data-move-session'), null);
+    await row.dragTo(invalid);
+    assert.equal(writes, 0);
+    const dropOnOwner = async (owner) => {
+      const applied = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/move-agent');
+      await row.dragTo(owner);
+      const response = await applied;
+      const body = await response.json();
+      assert.equal(response.status(), 200, JSON.stringify(body));
+      assert.deepEqual(body, { task: 42, pane: '%13', session: '$3', node: 'peer' });
+    };
+    await dropOnOwner(destination);
     await destination.locator('..').getByText(executor.title, { exact: true }).waitFor();
     assert.equal(commits, 1);
+    const newOwner = page.locator('#groups [data-move-node="peer"][data-move-session="$6"]');
+    await dropOnOwner(newOwner);
+    assert.equal(commits, 2);
+    assert.equal(writes, 2);
+    assert.equal(assignment.ownerDirection, alternateDirection);
     const result = await workspace('owner').then((response) => response.json());
     assert.deepEqual(result.nodes.find(({ id }) => id === 'peer').agents.find(({ id }) => id === executor.id), executor);
   } finally {
