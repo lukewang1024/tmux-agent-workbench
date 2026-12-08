@@ -546,6 +546,7 @@
     "launchFast": "Fast",
     "launchUltraFast": "Ultra Fast",
     "launchSavedStandard": "Standard (saved)",
+    "launchForceOff": "Fast off",
     "loadingAgentLaunchOptions": "Loading launch options…",
     "launchScene_daily": "Daily development",
     "launchScene_hard": "Complex tasks",

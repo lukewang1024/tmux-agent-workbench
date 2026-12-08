@@ -1902,7 +1902,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   const lastAgent = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'xhigh', no_fast: true };
   const expectedExecutor = { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' };
   const providers = [
-    { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true },
+    { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true, explicitLaunchSpeed: true },
     { id: 'claude', name: 'Claude Code', managed: true,
       models: [{ id: 'sonnet', label: 'Sonnet', efforts: ['low', 'high'] }] },
     { id: 'antigravity', name: 'Antigravity', managed: true,
@@ -2040,13 +2040,19 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     { id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] },
   ];
   const providers = [
-    { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [] },
+    { id: 'codex', name: 'Codex', managed: true, controls: ['permission', 'speed'], models: [], explicitLaunchSpeed: true },
     { id: 'opencode', name: 'OpenCode', managed: false, controls: [], modelWritable: false,
       models: [{ id: 'fixture/readonly', label: 'Read-only model' }] },
     { id: 'claude', name: 'Claude Code', managed: false, controls: [], models },
     { id: 'unavailable', name: 'Unavailable CLI', available: false },
   ];
-  const { origin, browser } = await fixture(t, (method) => method === 'launch-options' ? { providers } : {});
+  let legacy = false;
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method !== 'launch-options') return {};
+    if (!legacy) return { providers };
+    return { providers: providers.map(({ explicitLaunchSpeed, ...provider }) => provider),
+      lastAgent: { tool: 'codex', preset: 'single', no_fast: true } };
+  });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(6000);
   let launched;
@@ -2091,6 +2097,7 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     await editor.getByRole('textbox', { name: 'Custom model' }).fill('fixture-codex');
     assert.equal(await speed.getAttribute('aria-label'), 'Speed · Ultra Fast');
     await select(editor, /^Speed · /, 'Fast');
+    await select(editor, 'Model · Custom model', 'CLI default');
     assert.equal(await speed.getAttribute('aria-label'), 'Speed · Fast');
     await editor.getByRole('button', { name: 'CLI · Codex' }).click();
     assert.equal(await page.locator('#picker-options').getByRole('button', { name: 'Unavailable CLI' }).count(), 0);
@@ -2111,6 +2118,21 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     assert.equal(await page.locator('#terminal-pane').evaluate((button) => button.value), created.key);
     assert.deepEqual(launched, { node: 'local', session: anchor.session, pane: anchor.key,
       profile: { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' } });
+    legacy = true;
+    launched = null;
+    await page.goto(origin + '/sessions');
+    await page.locator('#new-agent').click();
+    await form.getByRole('button', { name: 'Window', exact: true }).click();
+    await select(form, 'Open in window · Terminal', 'Agent');
+    await form.getByText(/Last Quick Agent configuration · Codex.*Fast off/).waitFor();
+    await form.getByRole('button', { name: 'Choose configuration…' }).click();
+    await speed.click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['CLI default', 'Fast off']);
+    await page.locator('#picker-options').getByRole('button', { name: 'Fast off', exact: true }).click();
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await form.getByRole('button', { name: 'Create Window', exact: true }).click();
+    await page.locator('#term').waitFor();
+    assert.deepEqual(launched.profile, { tool: 'codex', preset: 'single', yolo: false, no_fast: true });
   } finally { await page.close(); }
 });
 

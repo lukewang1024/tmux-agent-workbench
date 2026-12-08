@@ -3446,6 +3446,9 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
             if tool == Tool::Dsh {
                 provider["customModel"] = false.into();
             }
+            if tool == Tool::Codex {
+                provider["explicitLaunchSpeed"] = true.into();
+            }
             provider
         })
         .collect();

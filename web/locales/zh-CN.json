@@ -537,6 +537,7 @@
     "launchFast": "快速",
     "launchUltraFast": "超快",
     "launchSavedStandard": "标准（已保存）",
+    "launchForceOff": "关闭快速模式",
     "loadingAgentLaunchOptions": "正在加载启动选项…",
     "launchScene_daily": "日常开发",
     "launchScene_hard": "复杂任务",

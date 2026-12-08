@@ -7,6 +7,13 @@ const managedTarget = (target) => target !== 'agent';
 const option = (value, label = value) => ({ value, label });
 const effortOptions = (provider, model) => provider.models.find(({ id }) => id === model)?.efforts || [];
 
+function launchSpeed(settings, provider) {
+  if (!provider.controls.includes('speed')) return {};
+  if (!provider.explicitLaunchSpeed) return { no_fast: settings?.no_fast === true };
+  if (speeds.includes(settings?.speed)) return { speed: settings.speed };
+  return settings?.no_fast === true ? { no_fast: true } : { speed: 'fast' };
+}
+
 function preserveProfile(settings, provider, target) {
   const savedModel = settings?.model || '';
   const model = provider.modelWritable === false
@@ -15,8 +22,7 @@ function preserveProfile(settings, provider, target) {
   return {
     tool: provider.id, preset: 'single', ...(model && { model }), ...(effort && { effort }),
     ...(provider.controls.includes('permission') && { yolo: settings ? settings.yolo === true : managedTarget(target) }),
-    ...(provider.controls.includes('speed') && (speeds.includes(settings?.speed) ? { speed: settings.speed }
-      : settings?.no_fast === true ? { no_fast: true } : { speed: 'fast' })),
+    ...launchSpeed(settings, provider),
   };
 }
 
@@ -62,8 +68,10 @@ export function launchFields({ t, target, load, update, setPicker }) {
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
     const permission = provider.controls.includes('permission')
       && (profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'));
+    const speed = profile.speed ? speedLabel(profile.speed)
+      : profile.no_fast && t(provider.explicitLaunchSpeed ? 'launchSavedStandard' : 'launchForceOff');
     const summary = [provider.name, profile.model || t('launchCliDefault'), profile.effort,
-      permission, profile.speed ? speedLabel(profile.speed) : profile.no_fast && t('launchSavedStandard')].filter(Boolean).join(' · ');
+      permission, speed].filter(Boolean).join(' · ');
     status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary));
   }
 
@@ -182,8 +190,13 @@ export function launchFields({ t, target, load, update, setPicker }) {
       speedField.hidden = !provider.controls.includes('speed');
       setPicker(permission, t('permission'), [option('default', t('launchCliDefault')), option('yolo', 'YOLO')],
         (settings?.yolo ?? managedTarget(target)) ? 'yolo' : 'default');
-      setPicker(speed, t('chatSpeed'), speeds.map((tier) => option(tier, speedLabel(tier))),
-        settings?.speed, undefined, { selectFirst: !settings?.no_fast, placeholder: t('launchSavedStandard') });
+      if (provider.explicitLaunchSpeed) {
+        setPicker(speed, t('chatSpeed'), speeds.map((tier) => option(tier, speedLabel(tier))),
+          settings?.speed, undefined, { selectFirst: !settings?.no_fast, placeholder: t('launchSavedStandard') });
+      } else {
+        setPicker(speed, t('chatSpeed'), [option('default', t('launchCliDefault')), option('off', t('launchForceOff'))],
+          settings?.no_fast ? 'off' : 'default');
+      }
     };
     setPicker(cli, t('launchCLI'), providers.map(({ id, name }) => option(id, name)), profile.tool,
       () => setProviderFields());
@@ -192,7 +205,8 @@ export function launchFields({ t, target, load, update, setPicker }) {
     submit.onclick = () => {
       if (!modelText.reportValidity()) return;
       profile = preserveProfile({ model: selectedModel(), effort: effort.value,
-        yolo: permission.value === 'yolo', speed: speed.value, no_fast: speed.value === '' }, currentProvider(), target);
+        yolo: permission.value === 'yolo', speed: speed.value, no_fast: speed.value === '' || speed.value === 'off' },
+      currentProvider(), target);
       customized = true;
       done();
     };
