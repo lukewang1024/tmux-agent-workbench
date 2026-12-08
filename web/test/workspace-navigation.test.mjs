@@ -2714,6 +2714,61 @@ test('a Goal preview opens the full objective on desktop and touch screens', {
   }
 });
 
+test('recorded skills open in the side panel on demand on desktop and touch', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = { id: 'skills', kind: 'codex', title: 'Skill history', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const reads = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'history-skill') {
+      reads.push(args);
+      return { name: 'example', text: '# Recorded instructions\n\nKeep **this original version**.' };
+    }
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session' || pathname === '/api/history-skill') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+      }] } });
+      if (pathname === '/api/history') return route.fulfill({ json: { before: null, messages: [
+        { id: 10, role: 'user', text: 'Use $example to run the original check.' },
+        { id: 15, role: 'skill', skills: [{ name: 'example', index: 2 }] },
+        { id: 20, role: 'assistant', text: 'Finished.' },
+      ] } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      const before = reads.length;
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const messages = page.locator('#messages');
+      const open = messages.getByRole('button', { name: 'Open instructions for $example' });
+      await open.waitFor();
+      assert.equal(await messages.locator('.human').count(), 1);
+      assert.equal(await messages.getByText('Recorded instructions').count(), 0);
+      assert.equal(reads.length, before);
+      if (mobile) await open.tap(); else await open.press('Enter');
+      const panel = page.locator('#link-panel');
+      await panel.getByRole('heading', { name: 'Recorded instructions' }).waitFor();
+      assert.equal(await panel.locator('strong').innerText(), 'this original version');
+      assert.equal(await messages.getByText('Recorded instructions').count(), 0);
+      assert.deepEqual(reads.slice(before), [{ agent: agent.id, thread: agent.thread, message: '15', index: '2' }]);
+      if (mobile) await panel.locator('#back-link-panel').tap();
+      else await panel.locator('#close-link-panel').click();
+      await panel.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement?.classList.contains('history-skill-link'));
+      await messages.getByText('Use $example to run the original check.').waitFor();
+    } finally { await page.close(); }
+  }
+});
+
 test('a working Codex conversation explains tmux copy mode and recovers its draft', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {

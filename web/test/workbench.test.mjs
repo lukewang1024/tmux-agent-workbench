@@ -723,8 +723,10 @@ test('Codex history hides only the attached selected skill instructions', async 
     message([input(skill)]),
     message([input('Keep text with unaligned metadata.')], [skillKind, 'user.text']),
   ];
-  await writeFile(join(target, 'rollout-date-' + session + '.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
-  const { messages } = await new History(directory).page(session);
+  const filename = join(target, 'rollout-date-' + session + '.jsonl');
+  await writeFile(filename, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const history = new History(directory);
+  const { messages } = await history.page(session);
   assert.deepEqual(messages.map(({ text, images }) => ({ text, images: images || 0 })), [
     { text: prompt, images: 0 },
     { text: 'Keep the rest.', images: 0 },
@@ -733,6 +735,25 @@ test('Codex history hides only the attached selected skill instructions', async 
     { text: skill, images: 0 },
     { text: 'Keep text with unaligned metadata.', images: 0 },
   ]);
+  const { messages: rich } = await history.page(session, undefined, { includeSkills: true });
+  const attached = { name: 'example', index: 0 };
+  assert.deepEqual(rich[1], { role: 'skill', id: rich[1].id, skills: [attached] });
+  assert.deepEqual(rich[2].skills, [attached]);
+  assert.deepEqual(rich[3].skills, [attached]);
+  assert.equal(rich[4].skills, undefined);
+  assert.ok(!JSON.stringify(rich.slice(0, 4)).includes('Hidden instructions'));
+  assert.deepEqual(await history.skill(session, rich[1].id, 0), { name: 'example', text: 'Hidden instructions' });
+  await assert.rejects(history.skill(session, rich[1].id, 1), { status: 404 });
+  await assert.rejects(history.skill(session, rich[4].id, 0), { status: 404 });
+  await assert.rejects(history.skill('01ec2bec-254a-40b3-9e16-e386daa251a2', rich[1].id, 0, filename), { status: 404 });
+
+  const node = new LocalNode({});
+  const agent = { id: 'fixture', thread: session, chat: true, kind: 'codex' };
+  node.history = history;
+  node.catalog = async () => ({ agents: [agent] });
+  const query = { agent: agent.id, thread: session, message: rich[1].id, index: 0 };
+  assert.deepEqual(await node.request('history-skill', query), { name: 'example', text: 'Hidden instructions' });
+  await assert.rejects(node.request('history-skill', { ...query, agent: 'other' }), { status: 404 });
 });
 
 test('Workbench direction messages project readable reports and preserve ordinary prompts', () => {
@@ -2796,6 +2817,7 @@ test('gateway protects data and accepts an outbound node handshake only after en
     assert.equal(gateway.address.address, '127.0.0.1');
     assert.equal((await fetch(address + '/api/workspace')).status, 401);
     assert.equal((await fetch(address + '/api/history-tool-result')).status, 401);
+    assert.equal((await fetch(address + '/api/history-skill')).status, 401);
     const invitationEndpoint = address + '/api/passkeys/invitations';
     for (const [requestOrigin, expected] of [[origin, 401], ['https://untrusted.example', 403]]) {
       for (const endpoint of [invitationEndpoint, address + '/api/close', address + '/api/file-preview']) {
@@ -2837,11 +2859,13 @@ test('gateway protects data and accepts an outbound node handshake only after en
     const fileRequest = { node: 'remote', agent: 'fixture', pane: '1.2.3.4', thread: 'fixture-thread', path: 'example.md' };
     const resultRequest = { agent: 'fixture', thread: 'fixture-thread', call: '123', result: '456' };
     const resultReply = { output: 'fixture command output', exitCode: 0 };
+    const skillRequest = { agent: 'fixture', thread: '01944000-1111-7777-aaaa-555555555555', message: '789', index: '0' };
+    const skillReply = { name: 'example', text: '# Recorded skill instructions' };
     const requests = [];
     const connected = new Promise((resolve) => {
       connector = runConnector(config, { ...local, close: resolve, request(method, args) {
         requests.push({ method, args });
-        return method === 'history-tool-result' ? resultReply : fileReply;
+        return { 'history-tool-result': resultReply, 'history-skill': skillReply, 'file-preview': fileReply }[method];
       } }, controller.signal);
     });
     await delay(130);
@@ -2857,9 +2881,16 @@ test('gateway protects data and accepts an outbound node handshake only after en
     assert.equal(result.status, 200);
     assert.equal(result.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await result.json(), resultReply);
+    const skill = await fetch(address + '/api/history-skill?' + new URLSearchParams({ node, ...skillRequest }), {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(skill.status, 200);
+    assert.equal(skill.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await skill.json(), skillReply);
     assert.deepEqual(requests, [
       { method: 'file-preview', args: { ...expectedArgs, allowOutsideWorkspace: true } },
       { method: 'history-tool-result', args: resultRequest },
+      { method: 'history-skill', args: skillRequest },
     ]);
     controller.abort();
     await connected;

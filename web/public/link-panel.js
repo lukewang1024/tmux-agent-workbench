@@ -297,6 +297,9 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       if (visible) tabs.get(selected)?.terminal?.resume();
     },
     openLink,
+    openSkill(name, endpoint, trigger) {
+      return openTab('skill:' + endpoint, '$' + name, { kind: 'skill', endpoint }, undefined, trigger);
+    },
     openDiagram(text, trigger) {
       return openTab('diagram:' + text, t('mermaidDiagram'), { kind: 'diagram', text }, undefined, trigger);
     },

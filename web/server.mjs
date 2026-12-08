@@ -1041,7 +1041,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const before = Number(request.searchParams.get('before'));
       const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
       const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt') });
-      const page = await requestNode(req, session, id, 'history', { agent, before, thread, ...archive });
+      const includeSkills = request.searchParams.get('includeSkills') === '1';
+      const page = await requestNode(req, session, id, 'history', {
+        agent, before, thread, ...archive, ...(includeSkills && { includeSkills }),
+      });
       // Older connectors can still include goal context in their history pages.
       const messages = page.messages.flatMap((message) => {
         if (message.role !== 'user') return [message];
@@ -1082,6 +1085,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const id = request.searchParams.get('node') || 'local';
       const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
       return json(res, await requestNode(req, session, id, 'history-tool-result', { ...args, ...archive }));
+    }
+    if (path === '/api/history-skill' && method === 'GET') {
+      const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
+      if (!args.agent || !hasThread(args.thread) || !/^[1-9]\d*$/.test(args.message || '')
+          || !/^\d+$/.test(args.index || '')) throw new Failure(400, 'Invalid recorded skill reference.');
+      const id = request.searchParams.get('node') || 'local';
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      return json(res, await requestNode(req, session, id, 'history-skill', { ...args, ...archive }));
     }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));

@@ -439,6 +439,7 @@
     "workbenchDirectionNote": "负责人说明",
     "workbenchConfirmationResolved": "确认已答复",
     "workbenchQuestion": "问题",
+    "openRecordedSkill": "查看 {name} 的说明",
     "workbenchAnswer": "答复",
     "workbenchInboxNotice": "Inbox 通知",
     "workbenchNoticeFrom": "通知来自",

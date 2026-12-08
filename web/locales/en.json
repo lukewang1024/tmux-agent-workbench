@@ -442,6 +442,7 @@
     "workbenchDirectionNote": "Owner note",
     "workbenchConfirmationResolved": "Confirmation answered",
     "workbenchQuestion": "Question",
+    "openRecordedSkill": "Open instructions for {name}",
     "workbenchAnswer": "Answer",
     "workbenchInboxNotice": "Inbox notice",
     "workbenchNoticeFrom": "Notice from",

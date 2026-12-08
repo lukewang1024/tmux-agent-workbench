@@ -869,14 +869,14 @@ export class LocalNode {
     return {};
   }
 
-  async archivedTranscript(thread, before, kind) {
+  async archivedTranscript(thread, before, kind, includeSkills) {
     const source = this.archivedSource(thread, kind);
     const adapter = conversationAdapter(kind)?.session;
     if (adapter?.page) return adapter.page(source, before > 0 ? before : undefined);
-    return this.history.page(thread, before, source);
+    return this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
   }
 
-  async transcript(agentId, before, thread) {
+  async transcript(agentId, before, thread, includeSkills) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agentId && item.chat);
     if (!entry) throw new Failure(404, 'No structured history for this running agent.');
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
@@ -888,7 +888,9 @@ export class LocalNode {
       if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
       const hideInboxBackground = entry.kind === 'codex' && entry.session === 'Inbox'
         && Boolean(entry.direction) && isDirectionOwner(entry);
-      return await this.history.page(entry.thread, before, { ...source, hideInboxBackground });
+      return await this.history.page(entry.thread, before, {
+        ...source, hideInboxBackground, includeSkills: includeSkills && entry.kind === 'codex',
+      });
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
@@ -2145,8 +2147,8 @@ export class LocalNode {
       case 'executor-handoff-source': return this.executorHandoffSource(args);
       case 'executor-handoff-target': return this.executorHandoffTarget(args);
       case 'history': return args.archivedKind
-        ? this.archivedTranscript(args.thread, args.before, args.archivedKind)
-        : this.transcript(args.agent, args.before, args.thread);
+        ? this.archivedTranscript(args.thread, args.before, args.archivedKind, args.includeSkills === true)
+        : this.transcript(args.agent, args.before, args.thread, args.includeSkills === true);
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
@@ -2160,6 +2162,7 @@ export class LocalNode {
       case 'resolve-confirmation': return this.confirmations(args, true);
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);
+      case 'history-skill': return this.transcriptSkill(args);
       case 'file-preview': return this.previewFile(args);
       case 'file-download': return this.previewFile({ ...args, download: { offset: args.offset, version: args.version } });
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
@@ -2211,5 +2214,18 @@ export class LocalNode {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
     return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentHistories.get(entry)?.filename);
+  }
+
+  async transcriptSkill({ agent, thread, message, index, archivedKind }) {
+    if (!hasThread(thread)) throw new Failure(404, 'Recorded skill is unavailable.');
+    if (archivedKind === 'codex') {
+      const source = this.archivedSource(thread, archivedKind);
+      return this.history.skill(thread, Number(message), Number(index), source.filename);
+    }
+    if (archivedKind) throw new Failure(404, 'Recorded skill is unavailable.');
+    const entry = (await this.catalog(true)).agents.find((item) =>
+      item.id === agent && item.chat && item.kind === 'codex' && matchesThread(item, thread));
+    if (!entry?.thread) throw new Failure(404, 'Recorded skill is unavailable.');
+    return this.history.skill(entry.thread, Number(message), Number(index), this.agentHistories.get(entry)?.filename);
   }
 }

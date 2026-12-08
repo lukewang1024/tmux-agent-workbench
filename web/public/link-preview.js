@@ -1,5 +1,5 @@
 import { renderWorkspaceFile, revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
-import { embeddedImageURL, prepareEmbeddedImage } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
+import { embeddedImageURL, prepareEmbeddedImage, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { androidMirrorHost, androidOrigin, githubMarkdownEndpoint } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { diagramFigure, renderMarkdownDiagrams } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { readerArticle } from './reader-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -362,10 +362,29 @@ function renderArticle(page, source, url, { t, markdown, openLink }, readPublic)
 }
 
 export function createLinkPage(url, source, options) {
-  const local = source.kind === 'file' || source.kind === 'diagram';
+  const local = ['file', 'diagram', 'skill'].includes(source.kind);
   const page = element('section', local ? 'link-page link-document scrollable' : 'link-page link-framed');
   if (source.kind === 'diagram') {
     page.append(diagramFigure(source.text, options.t));
+    return page;
+  }
+  if (source.kind === 'skill') {
+    const status = statusBlock();
+    page.append(status);
+    loadContent(status, async () => {
+      const response = await publicContent(source.endpoint, 'application/json', 'application/json', options);
+      const { text } = await response.json();
+      const article = element('article', 'message-content');
+      renderMarkdownContent(article, options.fileMarkdown.render(text), options.t);
+      for (const block of article.querySelectorAll('pre, table')) block.classList.add('scrollable');
+      for (const link of article.querySelectorAll('a[href]')) {
+        if (/^https?:\/\//i.test(link.getAttribute('href'))) {
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+        } else link.removeAttribute('href');
+      }
+      return [article];
+    }, options.t);
     return page;
   }
   if (source.kind === 'iframe') {

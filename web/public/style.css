@@ -402,6 +402,12 @@ a.kanban-task-source { color: var(--accent); }
 .history-progress span { display: block; padding: 2px 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--muted); font-size: 11px; }
 .day { text-align: center; color: var(--muted); font-size: 11px; margin: 4px 0 9px; }
 .message { margin: 0 0 12px; font-size: 14px; line-height: 1.57; }
+.history-skill-links { display: flex; flex-wrap: wrap; gap: 4px; margin-block-end: 8px; }
+.message > .history-skill-links { margin-block: 4px 0; }
+.human > .history-skill-links { justify-content: flex-end; }
+.history-skill-link { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--quiet); color: var(--ink); font: 12px var(--mono); overflow-wrap: anywhere; }
+.history-skill-link .glyph { inline-size: 12px; block-size: 12px; flex: none; color: var(--muted); }
+@media (pointer: coarse) { .history-skill-link { min-height: 36px; } }
 .message-tools { margin-block-start: 4px; color: var(--muted); font-size: 12px; }
 .message-tools summary { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; cursor: pointer; }
 .message-tools summary::-webkit-details-marker { display: none; }

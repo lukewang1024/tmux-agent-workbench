@@ -1371,11 +1371,13 @@ function openTerminatedHistory(item, trigger) {
     older.disabled = true;
     try {
       const page = await api(pathWith('/api/history', {
-        ...context, ...(before && { before }),
+        ...context, includeSkills: '1', ...(before && { before }),
       }));
       if (!transcript.isConnected) return;
       const rows = page.messages.map((message) => {
-        const { role, text, time, images, id, tools } = normalizeHistoryMessage(message);
+        const { role, text, time, images, id, tools, skills } = normalizeHistoryMessage(message);
+        const skillLinks = skills && historySkillLinks(skills, id, context, trigger);
+        if (role === 'skill') return skillLinks;
         const row = make('article', 'archived-message');
         const heading = make('div', 'subheading', role === 'user' ? t('archivedUser') : t('archivedAgent'));
         const clock = messageClock(time);
@@ -1390,9 +1392,10 @@ function openTerminatedHistory(item, trigger) {
           row.append(bindMarkdownImage(image, t));
         }
         paintMessageTools(row, tools, t, language, toolDetails, context);
+        if (skillLinks) row.append(skillLinks);
         return row;
       });
-      transcript.prepend(...rows);
+      transcript.prepend(...rows.filter(Boolean));
       before = Number.isSafeInteger(page.before) && page.before > 0 && (!before || page.before < before) ? page.before : null;
       older.hidden = !before;
       status.textContent = transcript.childElementCount ? '' : t('noMessages');
@@ -2962,7 +2965,7 @@ function loadHistory(older = false) {
   if (older && !target.before) return;
   if (target.loading) return target.loading;
   const { node, agent, thread } = view.target;
-  const query = { node, agent, thread };
+  const query = { node, agent, thread, includeSkills: '1' };
   if (older) query.before = target.before;
   target.loading = readHistory(target, query, older);
   return target.loading;
@@ -3878,6 +3881,24 @@ function messageContent(text, human, images = [], preview, quote) {
   return body;
 }
 
+function historySkillLinks(skills, message, context, archiveTrigger) {
+  const links = make('div', 'history-skill-links');
+  for (const { name, index } of skills) {
+    const label = '$' + name;
+    const control = button(label, 'history-skill-link', (event) => {
+      event.stopPropagation();
+      if (chatSession.transcript?.selected && !context.terminatedAt) return;
+      if (context.terminatedAt) closeSheet();
+      const endpoint = pathWith('/api/history-skill', { ...context, message, index });
+      rightPanel.openSkill(name, endpoint, archiveTrigger || control);
+    });
+    control.setAttribute('aria-label', t('openRecordedSkill', { name: label }));
+    control.append(glyph('next'));
+    links.append(control);
+  }
+  return links;
+}
+
 function followChatLink(event) {
   if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   const link = event.target.closest('a[href]');
@@ -4022,6 +4043,7 @@ function renderHistory(target, added, older) {
   if (target.rows.size === added.length) messages.replaceChildren();
   const machine = machines.find(({ id }) => id === active.node);
   const roster = machine?.agents || [];
+  const context = { node: active.node, agent: active.id, thread: active.thread };
   const rows = added.map((row) => {
     if (row.role === 'stopped' || row.role === 'completed') {
       const notice = make('p', 'turn-timing');
@@ -4033,6 +4055,12 @@ function renderHistory(target, added, older) {
       notice.dataset.historyId = row.id;
       target.elements.set(row.id, notice);
       return notice;
+    }
+    const skills = row.skills && historySkillLinks(row.skills, row.id, context);
+    if (row.role === 'skill') {
+      skills.dataset.historyId = row.id;
+      target.elements.set(row.id, skills);
+      return skills;
     }
     const workbench = workbenchMessage(row, active.direction, roster, t);
     const human = row.role === 'user' && !workbench;
@@ -4105,6 +4133,7 @@ function renderHistory(target, added, older) {
         node: active.node, agent: active.id, thread: active.thread,
       });
     }
+    if (skills) element.append(skills);
     return element;
   });
   insertHistoryRows(messages, rows);

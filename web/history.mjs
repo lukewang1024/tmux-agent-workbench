@@ -17,6 +17,11 @@ const goalContext = /^\s*<codex_internal_context\s+source="(?:user_goal|goal)"\s
 const contextEnd = '</codex_internal_context>';
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
 const maxHistoryImage = 1024 * 1024;
+const selectedSkillKind = 'skills.selected_skill_instructions';
+const selectedSkillHeader = /^<skill>\r?\n<name>([^<>\r\n]{1,160})<\/name>\r?\n<path>[^<>\r\n]+<\/path>\r?\n/;
+const selectedSkillEnd = '\n</skill>';
+// Even text that expands sixfold under JSON escaping fits the paired-node reply.
+const maxSkillDocument = 256 * 1024;
 
 export function hasThread(id) {
   return typeof id === 'string' && idPattern.test(id);
@@ -420,25 +425,44 @@ function imageItems(content, format) {
       && !/^data:/i.test(part.image_url)));
 }
 
-function visibleMessage(row, format) {
+function userContentKinds(content, parts) {
+  const kinds = content.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  return content.role === 'user' && Array.isArray(kinds) && kinds.length === parts.length ? kinds : [];
+}
+
+function selectedSkill(text) {
+  if (typeof text !== 'string') return null;
+  const clean = text.trimEnd();
+  const header = selectedSkillHeader.exec(clean);
+  const name = header?.[1].trim();
+  if (!name || !clean.endsWith(selectedSkillEnd) || /\p{Cc}/u.test(name)) return null;
+  return { name, start: header[0].length, end: clean.length - selectedSkillEnd.length };
+}
+
+function visibleMessage(row, format, includeSkills) {
   const content = row?.payload;
   if (row?.type !== 'response_item' || content?.type !== 'message'
       || !['user', 'assistant'].includes(content.role)) return null;
   const images = imageItems(content, format).length;
   const parts = Array.isArray(content.content) ? content.content : [];
-  const kinds = content.internal_chat_message_metadata_passthrough?.content_item_kinds;
   // Codex records selected skill instructions as user content. Use its
   // per-part provenance so a user-pasted <skill> example stays visible.
-  const userKinds = content.role === 'user' && Array.isArray(kinds) && kinds.length === parts.length ? kinds : [];
+  const userKinds = userContentKinds(content, parts);
+  const skills = includeSkills && parts.flatMap((part, index) => {
+    const skill = userKinds[index] === selectedSkillKind && selectedSkill(part?.text);
+    return skill ? [{ name: skill.name, index }] : [];
+  });
   const text = parts
-    .filter((part, index) => userKinds[index] !== 'skills.selected_skill_instructions'
+    .filter((part, index) => userKinds[index] !== selectedSkillKind
       && ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
     .filter((part) => !/^# AGENTS\.md instructions\b|^<environment_context>|^<permissions instructions>/.test(part))
     .filter((part) => !images || !/^(?:<image(?: name=.+)?>|<\/image>)$/.test(part))
     .join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
-  return text.trim() || images ? { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
-    phase: content.phase, ...(images && { images }), ...(images && format === 'claude' && { imagePlaceholderIds: content.imagePlaceholderIds }) } : null;
+  if (!text.trim() && !images) return skills?.length ? { role: 'skill', skills } : null;
+  return { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
+    phase: content.phase, ...(images && { images }), ...(skills?.length && { skills }),
+    ...(images && format === 'claude' && { imagePlaceholderIds: content.imagePlaceholderIds }) };
 }
 
 function archivedCaption(text, count) {
@@ -784,7 +808,7 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false } = {}) {
+  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false, includeSkills = false } = {}) {
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -835,7 +859,7 @@ export class History {
           last = previous;
           continue;
         }
-        const message = visibleMessage(row, format);
+        const message = visibleMessage(row, format, includeSkills);
         if (pastPage && message?.role === 'assistant') break;
         tools.observe(row, message, offset);
         if (pastPage && message) break;
@@ -894,6 +918,30 @@ export class History {
       if (!mime || bytes.length > maxHistoryImage || bytes.toString('base64') !== content) throw unavailable();
       return { mime, content };
     } finally { await file.close(); }
+  }
+
+  async skill(id, message, index, filename) {
+    const unavailable = () => new Failure(404, 'Recorded skill is unavailable.');
+    if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
+    const file = await open(filename || await this.locate(id), 'r').catch((error) => {
+      if (error.code === 'ENOENT') throw unavailable();
+      throw error;
+    });
+    try {
+      if (await rolloutId(file) !== id) throw unavailable();
+      const row = await rolloutRecord(file, message, (await file.stat()).size);
+      const content = row?.payload;
+      if (row?.type !== 'response_item' || content?.type !== 'message' || !Array.isArray(content.content)
+          || userContentKinds(content, content.content)[index] !== selectedSkillKind) throw unavailable();
+      const raw = content.content[index]?.text;
+      const skill = selectedSkill(raw);
+      if (!skill) throw unavailable();
+      const text = raw.slice(skill.start, skill.end).trimEnd();
+      if (Buffer.byteLength(text) > maxSkillDocument) throw new Failure(413, 'The recorded skill is too large to preview.');
+      return { name: skill.name, text };
+    } finally {
+      await file.close();
+    }
   }
 
   async toolResult(id, callOffset, resultOffset, filename) {
