@@ -586,9 +586,10 @@ mouse. When recommendations exist, the first one is selected on entry. The
 Codex defaults choice remains available regardless of recommendations. Trae
 keeps its daily, hard and batch scenes. All
 tools expose Single/Team and, for Team, Native/tmux choices in the same panel.
-Codex has a Fast control that follows the selected recommendation by default or
-forces Fast off. The preview shows the recommendation's Fast value, the
-explicit override, or the Codex default when no recommendation is available.
+The Codex Speed selector offers Fast and Ultra Fast, with Fast selected by
+default. Changing the recommendation preserves the speed selection.
+Update agent-team to a version that supports `start codex --speed` when
+deploying these Workbench launch options.
 
 The panel previews the selected model and effort from the recommendation cache; it
 does not query a model catalog. Opening Create Agent → Codex prepares the cache
@@ -610,11 +611,11 @@ agent start opencode --team
 Dynamic Codex recommendation rows use numbered shortcuts. Trae scene shortcuts
 remain `d/h/b`; `s/t` selects mode and `n/m` selects Native/tmux. The Codex
 panel's Permission control (`p`) defaults to Auto approval and can persistently
-switch to YOLO. Fast (`f`) follows the selected recommendation by default and
-can persistently force Fast off. Auto approval launches Codex with
+switch to YOLO. Choose Fast with `f` or Ultra Fast with `u`. Workbench saves
+the choice independently of the model. Auto approval launches Codex with
 `--no-yolo --approve-for-me`; YOLO uses `--yolo` alone. Other tools keep their
 existing automatic approval flags.
-Quick Agent repeats the last successful launch's permission and Fast choices.
+Quick Agent repeats the last successful launch's permission and speed choices.
 Single and native Team open one new window; pane Team lets `agent-team` create
 its own window, with no launcher pane left behind. Presentation is chosen at
 launch and never mixed mid-session.
@@ -1152,13 +1153,13 @@ to this public API and are retained for compatibility through 2.1.
 - **`tmux-agent-workbench agent start --managed`** — launches the current task's
   agent (`$WORKBENCH_AGENT`: `claude`, `codex`, `trae`, or `opencode`). New task
   windows launch this automatically. Agent/profile pane metadata supports handoff.
-- **`tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane]`** — opens
+- **`tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane|--web]`** — opens
   one temporary tool, in a popup by default or a supporting pane with `--pane`.
   A file path opens that file in `$VISUAL` / `$EDITOR` (falling back to Neovim or
   Vim); directories default to the Git tool. For example,
   `tmux-agent-workbench inspect ./README.md --pane` previews the file on the right.
   To run a particular tool, use
-  `tmux-agent-workbench inspect <directory> [--pane] -- <argv...>`, for example
+  `tmux-agent-workbench inspect <directory> [--pane|--web] -- <argv...>`, for example
   `tmux-agent-workbench inspect . --pane -- lazygit` or
   `tmux-agent-workbench inspect . --pane -- less build.log`. Arguments after `--`
   are passed literally; use an explicit `sh -c '...'` for shell syntax. This
@@ -1166,6 +1167,11 @@ to this public API and are retained for compatibility through 2.1.
   Use a popup for a quick interaction and a pane for human input, side-by-side
   reading, or temporary log observation and debugging. For a password or login
   prompt, identify or focus the returned pane so the user can type there.
+  `tmux-agent-workbench inspect . --web -- ./verify.sh` runs the script in a
+  tmux pane and shows the same pane in the current Web conversation's right
+  panel. On a phone, open the right panel from the conversation header.
+  Enable input before typing. For secrets, use a script that disables terminal
+  echo while reading the input.
   Panes use `main-vertical`: the main pane stays on the left and supporting panes
   share the right column's height, preserving the sidebar. Exit the tool to close
   its pane and rebalance the remaining tools. A manually changed layout is kept.

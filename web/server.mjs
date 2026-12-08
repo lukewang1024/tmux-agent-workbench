@@ -8,6 +8,9 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { isDirectionOwner } from './public/agent-roles.js';
+import { hasTransferredExecutor } from './public/direction-forest.js';
+import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
@@ -43,7 +46,7 @@ const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
-  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'interrupt', 'kanban-call', 'launch', 'move-agent',
+  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
   'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
@@ -334,8 +337,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
-  const tasks = sharedTasks ? new SharedTasks(local, node, () => remote.keys()) : null;
+  const taskHandoffs = new SharedTasks(local, node, () => remote.keys(), store.directory);
+  const tasks = sharedTasks ? taskHandoffs : null;
+  const movingAgents = new Map();
   const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
+  const closingTargets = new Set();
+  const closingDirections = new Map();
+  const startingHostedExecutors = new Set();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -501,6 +509,172 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return [{ id: 'local', name: localName, state: 'online' }, ...inventory.values()];
   }
 
+  function movesThroughDirection(move, node, owner) {
+    if (!move.transfer) {
+      return move.node === node && (move.source === owner.pane.session || move.direction === owner.direction);
+    }
+    return (move.transfer.ownerNode === node && move.transfer.ownerDirection === owner.direction)
+      || (move.destinationNode === node && move.direction === owner.direction);
+  }
+
+  async function planDirectionClose(req, session, target, catalog, owner, assignments) {
+    const related = owner.expert ? assignments.filter(({ ownerNode, ownerDirection }) =>
+      ownerNode === target.node && ownerDirection === owner.direction) : [];
+    const hosted = new Set(owner.expert ? directionRoster?.hostNodes(target.node, owner.direction) || [] : []);
+    const peers = new Map([...hosted].map((id) => [id, true]));
+    for (const { executorNode, terminatedAt } of related) {
+      if (executorNode !== target.node) peers.set(executorNode, peers.get(executorNode) || !terminatedAt);
+    }
+    const snapshot = (id, records) => ({
+      ...records, id, state: 'online', catalogObservedAt: Date.now(),
+    });
+    const nodes = [snapshot(target.node, catalog), ...await Promise.all([...peers].map(async ([id, needsLive]) => {
+      grantNode(session, id, true);
+      if (!needsLive && !catalogNode(id)) return { id, state: 'offline' };
+      const records = await requestNode(req, session, id, 'catalog', { fresh: true }, true);
+      if (!records.snapshotAvailable) throw new Failure(503, 'An Executor’s machine is unavailable. Try again when it is online.');
+      if (hosted.has(id)) {
+        const observed = new Set(records.agents.filter((agent) => !agent.exited && !agent.stale).map((agent) => agent.pane?.key));
+        const launching = (records.sessions || []).some((entry) => (entry.windows || []).some((window) =>
+          window.panes.some((pane) => pane.directionHostOwner === target.node && pane.direction === owner.direction
+            && pane.directionSubowner && !observed.has(pane.key))));
+        if (launching) throw new Failure(409, 'An Executor is starting. Try again.');
+      }
+      return snapshot(id, records);
+    }))];
+    const current = directionRoster?.apply(nodes, assignments) || nodes;
+    const plan = directionClosePlan(current, assignments, target.node, owner);
+    for (const member of [...plan.executors, ...plan.stopped]) grantNode(session, member.node, true);
+    return plan;
+  }
+
+  async function closeWorkspaceTarget(req, session, input) {
+    const { previewDirection, directionConfirmation, ...target } = input;
+    grantNode(session, target.node, true);
+    if (!directionRoster && !previewDirection && !directionConfirmation) {
+      return requestNode(req, session, target.node, 'close-target', target, true);
+    }
+    if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
+        || (previewDirection !== undefined && previewDirection !== true)
+        || (directionConfirmation !== undefined && (typeof directionConfirmation !== 'string'
+          || !/^[0-9a-f]{64}$/.test(directionConfirmation)))) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    const key = target.node + '/' + target.pane;
+    if (closingTargets.has(key)) throw new Failure(409, 'This target is already closing.');
+    const reserved = [];
+    function reserveClose(node, pane) {
+      const member = node + '/' + pane;
+      if (reserved.includes(member)) return;
+      if (closingTargets.has(member) || movingAgents.has(member)) {
+        throw new Failure(409, 'An Agent is already moving or closing. Try again.');
+      }
+      closingTargets.add(member);
+      reserved.push(member);
+    }
+    if (!previewDirection) reserveClose(target.node, target.pane);
+    try {
+      const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+      const agents = agentsClosedBy(catalog, target);
+      const owner = directionCloseRoot(agents, target.scope);
+      if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
+        throw new Failure(409, 'An Executor is starting. Try again.');
+      }
+      if (!previewDirection) {
+        for (const agent of agents) reserveClose(target.node, agent.pane.key);
+        if (owner) {
+          if ([...movingAgents.values()].some((move) => movesThroughDirection(move, target.node, owner))) {
+            throw new Failure(409, 'An Executor is moving. Try again.');
+          }
+          closingDirections.set(key, { node: target.node, owner });
+        }
+      }
+      const group = target.scope === 'session' || target.scope === 'window';
+      if (group && catalog.snapshotAvailable === false) {
+        throw new Failure(503, 'The Workbench snapshot is unavailable. Try again when it is ready.');
+      }
+      const assignments = directionRoster && (owner || group) ? await local.directionAssignments?.() || [] : [];
+      if (group && hasTransferredExecutor(agents, assignments, target.node)) {
+        throw new Failure(409, 'This tmux target hosts Executors assigned elsewhere. Close the direction from Agents.');
+      }
+      if (owner && target.scope === 'session') {
+        const sessionGroup = catalog.sessions?.find(({ id }) => id === target.session);
+        if (!sessionGroup?.canClose || (sessionGroup.closeKey || sessionGroup.pane?.key) !== target.pane) {
+          throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+        }
+      }
+      const plan = owner && await planDirectionClose(req, session, target, catalog, owner, assignments);
+      if ((previewDirection || directionConfirmation) && !plan) {
+        throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+      }
+      if (previewDirection) return { executorCount: plan.executors.length, token: plan.token };
+      if ((directionConfirmation || plan?.executors.length) && directionConfirmation !== plan?.token) {
+        throw new Failure(409, 'The direction changed. Open Close direction again to confirm its Executors.');
+      }
+      for (const { node, agent } of plan?.executors || []) reserveClose(node, agent.pane.key);
+      const alreadyCovered = new Set(agents.map(({ id }) => id));
+      for (const { node, agent } of plan?.executors || []) {
+        if (node === target.node && alreadyCovered.has(agent.id)) continue;
+        await requestNode(req, session, node, 'close-target',
+          { node, scope: 'agent', agent: agent.id, pane: agent.pane.key }, true);
+        directionRoster?.recordClose(node, [agent]);
+      }
+      const result = await requestNode(req, session, target.node, 'close-target', target, true);
+      directionRoster?.recordClose(target.node, agents.length || target.scope !== 'agent' ? agents : [{ id: target.agent }]);
+      for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
+      if (owner?.expert) directionRoster?.clearHosts(target.node, owner.direction);
+      return result;
+    } finally {
+      for (const member of reserved) closingTargets.delete(member);
+      if (!previewDirection) closingDirections.delete(key);
+    }
+  }
+
+  async function addWorkspaceSubdirection(req, session, input) {
+    const { node: host, owner, name, message, profile, requestId } = input;
+    if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
+    if (owner === undefined) {
+      return requestNode(req, session, host, 'add-subdirection', input, true);
+    }
+    const hosted = host !== owner?.node;
+    if (!owner || !hasThread(owner.direction) || (hosted && (!directionRoster || !hasThread(requestId)))
+        || !/^\$\d+$/.test(owner.session || '') || typeof owner.agent !== 'string' || typeof owner.pane !== 'string') {
+      throw new Failure(400, 'Choose a Workbench direction.');
+    }
+    grantNode(session, host, true);
+    grantNode(session, owner.node, true);
+    const key = owner.node + '/' + owner.direction;
+    if (startingHostedExecutors.has(key) || [...closingDirections.values()].some(({ node, owner: closing }) =>
+      node === owner.node && closing.direction === owner.direction)) {
+      throw new Failure(409, 'The direction is closing or another Executor is starting. Try again.');
+    }
+    startingHostedExecutors.add(key);
+    try {
+      const catalog = await requestNode(req, session, owner.node, 'catalog', { fresh: true }, true);
+      const exact = catalog.snapshotAvailable && catalog.agents?.find((agent) => !agent.exited && !agent.stale
+        && isDirectionOwner(agent) && agent.id === owner.agent && agent.direction === owner.direction
+        && agent.pane?.key === owner.pane && agent.pane.session === owner.session);
+      if (!exact) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      if (!hosted) {
+        return await requestNode(req, session, host, 'add-subdirection', {
+          session: owner.session, direction: owner.direction, name, message, profile,
+        }, true);
+      }
+      const destination = await requestNode(req, session, host, 'catalog', {}, true);
+      if (destination.hostedSubdirectionCreation !== true || !destination.snapshotAvailable) {
+        throw new Failure(503, 'This machine does not support adding subdirections yet.');
+      }
+      grantNode(session, owner.node, true);
+      // Remember the host before dispatch so a lost launch reply cannot hide an Executor from Close direction.
+      directionRoster.registerHost(owner.node, owner.direction, host);
+      return await requestNode(req, session, host, 'add-subdirection', {
+        hostOwner: owner.node, direction: owner.direction, name, message, profile, requestId,
+      }, true);
+    } finally {
+      startingHostedExecutors.delete(key);
+    }
+  }
+
   async function completionCatalogs(after, pending) {
     const results = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => {
       const machine = node(id);
@@ -662,15 +836,20 @@ export async function startServer({ local, localName, store, listen, origin, cer
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end(markdown);
     }
-    if (path === '/api/file-preview' && method === 'POST') {
+    if ((path === '/api/file-preview' || path === '/api/file-download') && method === 'POST') {
       const input = await body(req);
       const allowOutsideWorkspace = access(session).role === 'owner';
-      const preview = await requestNode(req, session, input.node, 'file-preview', {
+      const download = path === '/api/file-download';
+      const file = await requestNode(req, session, input.node, download ? 'file-download' : 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
+        ...(download ? { offset: input.offset ?? 0, version: input.version } : {
+          ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
+          ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
+        }),
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);
-      return json(res, preview);
+      return json(res, file);
     }
     if (path === '/api/push' || path === '/api/logout') {
       const grant = access(session);
@@ -738,11 +917,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return (id) => canRead(grant, id);
       }, { observe: Boolean(directionRoster) });
       if (directionRoster) {
-        const assignments = await local.directionAssignments?.().catch(() => []) || [];
+        const [assignments, handoff] = await Promise.all([
+          local.directionAssignments?.().catch(() => []) ?? [],
+          local.executorHandoffCapabilities?.() ?? {},
+        ]);
         result.nodes = result.nodes.filter(({ id }) => canRead(access(session), id));
         result.nodes = directionRoster.apply(result.nodes, assignments).map(({ catalogObservedAt, ...machine }) => machine);
         const visible = new Set(result.nodes.map(({ id }) => id));
         result.sharedTasks = true;
+        if (handoff.executorPlacements === true) result.executorPlacements = true;
         result.directionAssignments = assignments.filter(({ ownerNode, executorNode }) =>
           visible.has(ownerNode) && visible.has(executorNode)
           && canRead(access(session), ownerNode) && canRead(access(session), executorNode));
@@ -858,14 +1041,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const before = Number(request.searchParams.get('before'));
       const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
       const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt') });
-      const page = await requestNode(req, session, id, 'history', { agent, before, thread, ...archive });
+      const includeSkills = request.searchParams.get('includeSkills') === '1';
+      const page = await requestNode(req, session, id, 'history', {
+        agent, before, thread, ...archive, ...(includeSkills && { includeSkills }),
+      });
       // Older connectors can still include goal context in their history pages.
       const messages = page.messages.flatMap((message) => {
         if (message.role !== 'user') return [message];
         const text = stripGoalContext(message.text);
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
-      const timeline = workbenchHistoryMessages(messages).filter(({ workbench }) => workbench?.kind !== 'status');
+      const timeline = workbenchHistoryMessages(messages, { thread }).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { ...page, messages: timeline });
     }
     if (path === '/api/chat-queue' && method === 'GET') {
@@ -875,7 +1061,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (queue.thread !== thread) throw new Failure(409, 'The active thread changed. Reopen the agent.');
       const items = workbenchHistoryMessages(queue.items.map((item) => ({
         ...item, role: 'user', text: stripGoalContext(item.text),
-      }))).filter(({ workbench }) => workbench?.kind !== 'status');
+      })), { thread }).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { thread, items });
     }
     if (path === '/api/confirmations' && method === 'GET') {
@@ -899,6 +1085,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const id = request.searchParams.get('node') || 'local';
       const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
       return json(res, await requestNode(req, session, id, 'history-tool-result', { ...args, ...archive }));
+    }
+    if (path === '/api/history-skill' && method === 'GET') {
+      const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
+      if (!args.agent || !hasThread(args.thread) || !/^[1-9]\d*$/.test(args.message || '')
+          || !/^\d+$/.test(args.index || '')) throw new Failure(400, 'Invalid recorded skill reference.');
+      const id = request.searchParams.get('node') || 'local';
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      return json(res, await requestNode(req, session, id, 'history-skill', { ...args, ...archive }));
     }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
@@ -943,20 +1137,106 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const { node: id, name } = await body(req);
       return json(res, await requestNode(req, session, id, 'create-session', { name }, true), 201);
     }
+    if (path === '/api/move-agent' && method === 'POST') {
+      const input = await body(req);
+      const id = grantNode(session, input.node, true);
+      const paneKey = id + '/' + input.pane;
+      const key = JSON.stringify([id, input.pane]);
+      if (movingAgents.has(paneKey)) throw new Failure(409, 'This Agent is already moving.');
+      if (closingTargets.has(paneKey) || [...closingDirections.values()]
+        .some(({ node, owner }) => movesThroughDirection(input, node, owner))) {
+        throw new Failure(409, 'This Agent or direction is closing. Try again.');
+      }
+      movingAgents.set(paneKey, input);
+      try {
+        if (input.transfer) {
+          const { task, revision, thread, executorDirection, ownerNode, ownerDirection, requestId } = input.transfer;
+          const minimumRevision = task === null ? 0 : 1;
+          if (!tasks || (task !== null && (!Number.isSafeInteger(task) || task < 1))
+              || !Number.isSafeInteger(revision) || revision < minimumRevision
+              || ![thread, executorDirection, ownerDirection, requestId, input.direction].every(hasThread)) {
+            throw new Failure(400, 'Choose an Executor and a different Workbench Owner.');
+          }
+          if (task === null && (await local.executorHandoffCapabilities?.())?.executorPlacements !== true) {
+            throw new Failure(409, 'Update the Workbench gateway before moving an Executor without a task.');
+          }
+          const destinationNode = grantNode(session, input.destinationNode, true);
+          grantNode(session, ownerNode, true);
+          if (destinationNode === ownerNode && input.direction === ownerDirection) {
+            throw new Failure(409, 'The Executor already belongs to this Owner.');
+          }
+          let executor, owner;
+          try {
+            [executor, owner] = await Promise.all([
+              requestNode(req, session, id, 'executor-handoff-source', {
+                agent: input.agent, pane: input.pane, session: input.source, thread, direction: executorDirection,
+              }, true),
+              requestNode(req, session, destinationNode, 'executor-handoff-target', {
+                direction: input.direction, session: input.destination,
+              }, true),
+            ]);
+          } catch (error) {
+            if (isUnsupportedNodeOperation(error)) throw new Failure(409, 'Update both Workbench nodes before transferring Executors.');
+            throw error;
+          }
+          if (executor?.thread !== thread || executor?.direction !== executorDirection
+              || !/^%\d+$/.test(executor.pane || '') || owner?.direction !== input.direction
+              || owner?.session !== input.destination || typeof owner.name !== 'string' || !owner.name.trim()) {
+            throw new Failure(409, 'The source Executor or destination Owner changed.');
+          }
+          for (const machine of [id, ownerNode, destinationNode]) grantNode(session, machine, true);
+          const boardNode = (name) => name === 'local' ? null : name;
+          const result = await local.kanbanCall({
+            mode: 'transfer-executor', id: requestId, destinationName: owner.name,
+            transfer: { task, revision, thread, executorDirection, ownerDirection,
+              executorNode: boardNode(id), ownerNode: boardNode(ownerNode),
+              destinationNode: boardNode(destinationNode), destinationDirection: owner.direction },
+          });
+          tasks.schedule();
+          return json(res, { task: result.task, pane: executor.pane, session: input.source, node: id });
+        }
+        const pending = taskHandoffs.pendingHandoff(key);
+        if (pending && (pending.agent !== input.agent || pending.source !== input.source
+            || pending.session !== input.destination || pending.receipt.destination !== input.direction)) {
+          throw new Failure(409, 'This Agent has a task handoff in progress.');
+        }
+        const result = pending ?? await requestNode(req, session, id, 'move-agent-with-handoff', input, true);
+        const receipt = pending?.receipt ?? result.handoff;
+        if (receipt) {
+          try {
+            await taskHandoffs.handoff(key, {
+              node: id, agent: input.agent, source: input.source,
+              pane: result.pane, session: result.session, receipt,
+            });
+            taskHandoffs.start();
+            taskHandoffs.schedule();
+          } catch {
+            if (taskHandoffs.handoffStateExists) taskHandoffs.start({ immediate: false });
+            throw new Failure(503, 'The Agent moved but its task handoff is pending.', 'agent-handoff-pending');
+          }
+        }
+        return json(res, { pane: result.pane, session: result.session });
+      } finally {
+        movingAgents.delete(paneKey);
+      }
+    }
+    if (path === '/api/close' && method === 'POST') {
+      return json(res, await closeWorkspaceTarget(req, session, await body(req)));
+    }
+    if (path === '/api/subdirections' && method === 'POST') {
+      return json(res, await addWorkspaceSubdirection(req, session, await body(req)), 201);
+    }
     const operation = {
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
-      '/api/subdirections': 'add-subdirection',
-      '/api/move-agent': 'move-agent',
-      '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
       '/api/confirmations': 'resolve-confirmation',
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
       return json(res, await requestNode(req, session, input.node, operation, input, true),
-        operation === 'launch' || operation === 'add-subdirection' ? 201 : 200);
+        operation === 'launch' ? 201 : 200);
     }
     throw new Failure(404, 'Page not found.');
   }
@@ -1092,6 +1372,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
+    if (shutdown) { socket.destroy(); return; }
     let request;
     try { request = new URL(req.url, url); } catch { socket.destroy(); return; }
     const relay = request.pathname === '/node/control';
@@ -1158,26 +1439,44 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }, 10_000);
 
+  let bridge;
+  let shutdown;
+  function close() {
+    return shutdown ??= stop();
+  }
+
+  async function stop() {
+    const stopped = new Promise((resolve) => server.close(resolve));
+    // Request timeouts cover reading the request, not waiting for its handler.
+    const deadline = setTimeout(() => server.closeAllConnections(), 5000).unref();
+    try {
+      taskHandoffs.stop();
+      push.close();
+      clearInterval(tick);
+      for (const connection of peers.clients) connection.terminate();
+      for (const connection of browser.clients) connection.terminate();
+      peers.close();
+      browser.close();
+      local.close();
+      await Promise.all([stopped, bridge?.close()]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
-  let bridge;
   if (tasks) {
     try {
       bridge = await startTaskBridge(local, 'gateway', (input) => tasks.run(input));
-      tasks.start();
     } catch (error) {
-      tasks.stop();
-      clearInterval(tick);
-      for (const peer of remote.values()) peer.socket.terminate();
-      peers.close();
-      browser.close();
-      local.close();
-      await new Promise((resolve) => server.close(resolve));
+      await close();
       throw error;
     }
   }
+  if (tasks || taskHandoffs.handoffStateExists) taskHandoffs.start();
   push.start(completionCatalogs, () => {
     const recipients = new Map();
     if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
@@ -1192,17 +1491,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }));
   return {
     address: server.address(),
-    async close() {
-      tasks?.stop();
-      if (bridge) await bridge.close();
-      push.close();
-      clearInterval(tick);
-      for (const client of browserSockets) client.socket.terminate();
-      for (const peer of remote.values()) peer.socket.terminate();
-      peers.close();
-      browser.close();
-      local.close();
-      await new Promise((resolve) => server.close(resolve));
-    },
+    close,
   };
 }

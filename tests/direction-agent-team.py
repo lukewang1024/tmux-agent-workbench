@@ -30,7 +30,9 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const root = __dirname;
 const argv = process.argv.slice(2);
 if (argv[0] === 'queue') {
-  if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench Task · ')) {
+  if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench message] ')) {
+    const header = JSON.parse(argv[4].slice('[Workbench message] '.length).split('\n', 1)[0]);
+    if (header.type !== 'task.assigned') throw new Error('Expected a task assignment');
     const parent = process.ppid;
     const command = execFileSync('ps', ['-ww', '-p', String(parent), '-o', 'command='], { encoding: 'utf8' });
     if (!command.trimStart().startsWith(process.env.WB_FIXTURE_DIRECTION_CORE + ' kanban assign ')) {
@@ -202,6 +204,17 @@ def main():
         def queue_records():
             log = root / 'queue.jsonl'
             return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        def parse_message(body):
+            prefix = '[Workbench message] '
+            if not body.startswith(prefix):
+                return {}, body
+            header, text = body[len(prefix):].split('\n', 1)
+            return json.loads(header), text
+
+        def task_notices(task_id):
+            return [row for row in queue_records()
+                    if parse_message(row[4])[0].get('task', {}).get('id') == int(task_id)]
 
         def roster_updates(thread):
             prefix = '[Workbench direction · subagent updates]\n'
@@ -532,7 +545,8 @@ def main():
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True,
                                                     task=menu_task, customize=True)
-                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"', '--yolo']
+                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"',
+                            '--yolo', '-c', 'service_tier="fast"']
                 assert ready(menu_pane)['argv'][:-1] == selected
                 assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][-1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
@@ -666,41 +680,48 @@ def main():
                 member_report = "中文汇报\n\n保留 '内容' 和正文末尾的换行\n"
                 assert success(actor(sibling, 'report', '--message', member_report,
                                      env={'TMUX_PANE': expert})) == staged
-                assert not any(' · Subagent report · ' in row[4] for row in queue_records())
+                def reports():
+                    return [(row[2], *parse_message(row[4])) for row in queue_records()
+                            if parse_message(row[4])[0].get('type') == 'direction.reported']
+
+                assert not reports()
                 failure(actor(expert, 'report', '--message', 'forbidden'), 'only the direction owner')
                 failure(actor(ordinary[0], 'report', '--message', 'forbidden', env={'TMUX_PANE': sibling}),
                         'not in a managed direction')
                 failure(human('report', '--message', 'forbidden'), 'run from a Workbench agent pane')
                 hook(owner, child_thread, 'Stop')
                 hook(sibling, sibling_thread, 'Stop')
-                wait(lambda: len([row for row in queue_records() if ' · Subagent report · ' in row[4]]) >= 2,
+                wait(lambda: len(reports()) >= 2,
                      'completed executors did not deliver their reports')
                 records = queue_records()
                 assert not any('fixture intermediate update' in row[4] for row in records)
                 rejected = [json.loads(line) for line in (root / 'rejected-queue.jsonl').read_text().splitlines()]
-                retry = ['queue', '--thread', child_thread, '--message',
-                         f'[Workbench direction · Expert assignment · {expert}]\n{reopen_message}']
-                rejected_reassignment = ['queue', '--thread', titled_thread, '--message',
-                                         f'[Workbench direction · Expert assignment · {expert}]\nfixture reassignment']
-                assert rejected == [rejected_reassignment, retry], rejected
-                assert records.count(retry) == records.count(rejected_reassignment) == 1, records
+                def assignments(rows):
+                    results = []
+                    for row in rows:
+                        header, body = parse_message(row[4])
+                        if header.get('type') != 'direction.assigned':
+                            continue
+                        assert header['version'] == 1 and header['sender']['pane'] == expert
+                        assert header['sender']['thread'] == root_thread and header['recipient']['thread'] == row[2]
+                        results.append((row[2], body))
+                    return results
+
+                retried = [(titled_thread, 'fixture reassignment'), (child_thread, reopen_message)]
+                assert assignments(rejected) == retried, rejected
+                assert all(assignments(records).count(item) == 1 for item in retried), records
                 for thread, message in [(child_thread, 'fixture parent to owner'),
                                         (sibling_thread, 'fixture parent to member')]:
-                    assert ['queue', '--thread', thread, '--message',
-                            f'[Workbench direction · Expert assignment · {expert}]\n{message}'] in records
+                    assert (thread, message) in assignments(records)
                 owner_title = next(member['title'] for member in success(actor(expert, 'status'))['members']
                                    if member['pane'] == owner)
                 for pane, expected_title, message in [(owner, owner_title, 'fixture owner to parent'),
                                                       (sibling, sibling_title, member_report)]:
-                    header = f'[Workbench direction · Subagent report · {pane}]'
-                    reports = [row[4] for row in records
-                               if row[2] == root_thread and row[4].startswith(header + '\n')]
-                    assert len(reports) == 1, reports
-                    first, metadata, body = reports[0].split('\n', 2)
-                    assert first == header and body == message
-                    prefix = '[Workbench report metadata] '
-                    assert metadata.startswith(prefix)
-                    assert json.loads(metadata[len(prefix):]) == {'title': expected_title}
+                    received = [(header, body) for thread, header, body in reports()
+                                if thread == root_thread and header['sender']['pane'] == pane]
+                    assert len(received) == 1, received
+                    header, body = received[0]
+                    assert header['sender']['title'] == expected_title and body == message
                 assert all(not row[4].endswith('\nforbidden') for row in records)
 
                 ask = ['confirmations', 'request', '--title', 'Choose a scope', '--message', 'May I include the second host?']
@@ -728,6 +749,10 @@ def main():
                 assert closed['id'] == uid and closed['resolution']['awaitingDelivery'] == []
                 deliveries = [row for row in queue_records() if uid in row[4]]
                 assert len(deliveries) == 1 and deliveries[0][2] == root_thread and 'One host only.' in deliveries[0][4]
+                header, answer = parse_message(deliveries[0][4])
+                assert header['id'] == f'{uid}:{root_thread}' and header['confirmation'] == uid
+                assert header['type'] == 'confirmation.resolved' and header['question'] == 'May I include the second host?'
+                assert answer == 'One host only.'
                 failure(actor(expert, 'confirmations', 'resolve', '--id', uid, '--message', 'Overwrite'),
                         'already been answered')
                 reverse = success(actor(sibling, 'confirmations', 'request',
@@ -735,7 +760,12 @@ def main():
                 receipt = run([core, 'web-confirmations', 'resolve', '--thread', root_thread,
                                '--id', reverse, '--message', 'Use staging.'])
                 assert receipt.returncode == 0, receipt.stderr
-                assert sorted(row[2] for row in queue_records() if reverse in row[4]) == sorted([root_thread, sibling_thread])
+                staged_answers = [row for row in queue_records() if reverse in row[4]]
+                assert sorted(row[2] for row in staged_answers) == sorted([root_thread, sibling_thread])
+                for row in staged_answers:
+                    header, answer = parse_message(row[4])
+                    assert header['id'] == f'{reverse}:{row[2]}' and header['sender']['role'] == 'operator'
+                    assert 'thread' not in header['sender'] and answer == 'Use staging.'
                 nested = success(actor(worker, 'confirmations', 'request',
                                        '--title', 'Pane Team decision', '--message', 'Which branch?'))
                 assert [party['thread'] for party in nested['participants']] == [worker_thread, child_thread, root_thread]
@@ -778,13 +808,21 @@ def main():
                 saved = json.loads(board_path.read_text())['tasks'][task_id]
                 previous_revision = task['revision']
                 task = success(actor(inbox, 'kanban', 'show', task_id))
+                # Delivery payloads are durable internal data. The CLI reports only their status.
+                legacy_message = saved['delivery'].pop('body')
+                assert 'Deploy after review' in legacy_message
+                saved['delivery'].pop('senderThread', None)
+                persisted = saved['delivery'].pop('envelope')
                 assert task == {**saved, 'retrospective': None}
                 assert task['revision'] == previous_revision + 1 and task['history'][-1]['kind'] == 'assigned'
                 assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
                 assert task['delivery']['queuedAt'] is None and task['executor'] is None
-                assert not any(row[4].startswith(f'[Workbench Task · {task_id} ·') for row in queue_records())
+                assert not task_notices(task_id)
                 task = success(actor(inbox, 'kanban', 'dispatch', task_id))
                 assert task['delivery']['queuedAt']
+                header, body = parse_message(task_notices(task_id)[0][4])
+                assert header['id'] == persisted['id'] == task['delivery']['key']
+                assert body == persisted['body'] and header['task']['revision'] == task['revision']
                 print('PASS Kanban survives SIGKILL during assignment and retries the saved notification')
                 assert success(actor(expert, 'kanban', 'show', task_id)) == task
                 failure(actor(sibling, 'kanban', 'show', task_id), 'task not found')
@@ -860,6 +898,7 @@ def main():
                 task = success(change(expert, 'update', task, '--note', 'Check the staging configuration'))
                 assert task['state'] == 'blocked'
                 assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
+                assert success(change(owner, 'update', task, '--note', 'Check the staging configuration')) == task
                 task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
                 failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
@@ -884,9 +923,17 @@ def main():
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
                 assert success(actor(expert, 'kanban', 'show', task_id))['retrospective'] == summary['id']
                 failure(actor(retrospective, *batch), 'unreviewed card')
-                task_notices = [row for row in queue_records() if row[4].startswith(f'[Workbench Task · {task_id} ·')]
-                assert [row[2] for row in task_notices] == [root_thread, child_thread] * 4, task_notices
-                assert 'kanban retire' in task_notices[-1][4]
+                notices = task_notices(task_id)
+                assert [row[2] for row in notices] == [
+                    root_thread, child_thread, root_thread, root_thread, child_thread,
+                    root_thread, child_thread, root_thread, root_thread, child_thread,
+                ], notices
+                assert all('Deploy after review' not in row[4] and
+                           'Do not reply or update the card just to acknowledge this notice.' in row[4]
+                           and parse_message(row[4])[0]['type'] == 'task.updated' for row in notices[2:-1])
+                assert [row[2] for row in notices if 'Check the staging configuration' in row[4]] == [child_thread]
+                assert parse_message(notices[-1][4])[0]['type'] == 'task.retirement-requested'
+                assert 'kanban retire' in notices[-1][4]
                 own = success(actor(inbox, 'kanban', 'create', '--title', 'No delegation', '--description', 'Direct task'))
                 own = success(change(inbox, 'assign', own, '--direction', primary['direction'],
                                      env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
@@ -918,10 +965,108 @@ def main():
                 assert assigned['delivery']['to'] == 'window-subagent' and assigned['delivery']['queuedAt']
                 assert success(actor(expert, *delegated_create)) == assigned
                 failure(change(expert, 'delegate', direct, '--pane', owner), 'already has active task')
-                events = [row for row in queue_records() if row[4].startswith(f"[Workbench Task · {assigned['id']} ·")]
+                events = task_notices(assigned['id'])
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
                 print('PASS direction Owners queue work for delegation or assign a verified Executor without Inbox delivery')
+
+                # A connector resolves the live receiver, deduplicates the
+                # gateway's retry, and still accepts a legacy-only notice.
+                def connector_notice(notice, env=None, binary=core):
+                    return result(run([binary, 'web-kanban-call'],
+                                      input=json.dumps({'mode': 'queue', 'notice': notice}) + '\n', env=env))
+
+                peer_id = str(uuid.uuid4())
+                peer = {'task': int(task_id), 'key': peer_id, 'node': 'paired-fixture',
+                        'direction': primary['direction'], 'thread': None, 'body': legacy_message}
+                envelope = {**persisted, 'id': peer_id, 'recipient': {
+                    'node': peer['node'], 'direction': peer['direction'],
+                }}
+                if sender_thread := envelope['sender'].get('thread'):
+                    peer['sender_thread'] = sender_thread
+                tampered = {**envelope, 'recipient': {**envelope['recipient'], 'thread': sibling_thread}}
+                failure(connector_notice({**peer, 'envelope': tampered}), 'invalid shared Tasks delivery')
+                failure(connector_notice({**peer, 'envelope': envelope}, {'WB_FIXTURE_REJECT_QUEUE': '1'}),
+                        'Codex could not queue')
+                assert success(connector_notice({**peer, 'envelope': envelope})) == {'queued': True}
+                assert success(connector_notice({**peer, 'envelope': envelope})) == {'queued': True}
+                assert success(connector_notice(peer)) == {'queued': True}
+                received = [row for row in task_notices(task_id) if parse_message(row[4])[0]['id'] == peer_id]
+                assert len(received) == 1 and received[0][2] == root_thread, received
+                assert success(connector_notice({**peer, 'key': str(uuid.uuid4())})) == {'queued': True}
+                assert len([row for row in queue_records() if row[2] == root_thread and row[4] == legacy_message]) == 1
+                if old_core := os.environ.get('WB_FIXTURE_OLD_CORE'):
+                    old_key = str(uuid.uuid4())
+                    mixed = {**peer, 'key': old_key, 'envelope': {**envelope, 'id': old_key}}
+                    assert success(connector_notice(mixed, binary=old_core)) == {'queued': True}
+                    assert success(connector_notice(mixed)) == {'queued': True}
+                    assert len([row for row in queue_records() if row[2] == root_thread and row[4] == legacy_message]) == 2
+                    assert not any(parse_message(row[4])[0]['id'] == old_key for row in task_notices(task_id))
+                    print('PASS previous Core accepts the new wire payload and shares receipts with the upgraded Core')
+                print('PASS shared task retries deduplicate structured and legacy delivery across connector versions')
+
+                def bridge(request, env=None):
+                    return result(run([core, 'web-kanban-call'], input=json.dumps(request) + '\n', env=env))
+
+                assigned = success(change(owner, 'update', assigned, '--state', 'in-progress'))
+                target = success(result(run([core, 'direction', 'create', '--name', 'Transfer target'])))
+                target_thread = register(target['pane'])
+                target_session = tmux('display-message', '-p', '-t', target['pane'], '#{session_id}')
+                target_direction = tmux('show-option', '-qv', '-t', target_session, '@workbench_direction')
+                assert success(bridge({'mode': 'handoff-owner', 'direction': target_direction}))['session'] == target_session
+                source = success(bridge({'mode': 'handoff-executor', 'pane': owner, 'direction': primary['direction']}))
+                assert source['thread'] == child_thread
+                physical_format = '#{pane_pid}|#{pane_current_path}|#{window_id}|#{session_id}'
+                original = tmux('display-message', '-p', '-t', owner, physical_format)
+                transfer = {'mode': 'transfer-executor', 'id': str(uuid.uuid4()), 'destinationName': 'Transfer target',
+                            'transfer': {'task': assigned['id'], 'revision': assigned['revision'], 'thread': child_thread,
+                                         'executorNode': None, 'executorDirection': primary['direction'],
+                                         'ownerNode': None, 'ownerDirection': primary['direction'],
+                                         'destinationNode': 'paired-fixture', 'destinationDirection': target_direction}}
+                assert success(bridge(transfer)) == {'task': assigned['id']}
+                card = success(actor(owner, 'kanban', 'show', str(assigned['id'])))
+                assert card['state'] == 'in-progress' and card['revision'] == assigned['revision'] + 1
+                assert card['owner']['node'] == 'paired-fixture' and card['owner']['direction'] == target_direction
+                assert card['executor']['thread'] == child_thread and card['executor']['direction'] == primary['direction']
+                pending = success(bridge({'mode': 'pending'}))['deliveries']
+                notices = [notice for notice in pending if notice.get('handoff') and notice['task'] == assigned['id']]
+                for notice, recipient in zip(notices, [root_thread, target_thread, child_thread], strict=True):
+                    queue = {'mode': 'queue', 'notice': notice}
+                    failure(bridge(queue, {'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
+                    assert success(bridge(queue)) == {'queued': True}
+                    assert success(bridge(queue)) == {'queued': True}
+                    assert len([row for row in queue_records() if row[2] == recipient and row[4] == notice['body']]) == 1
+                    success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
+                assert success(bridge(transfer)) == {'task': assigned['id']}
+                assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
+                assert tmux('display-message', '-p', '-t', owner, physical_format) == original
+                print('PASS cross-machine handoff retains the original tmux process and retries three notifications without duplicates')
+
+                source = success(bridge({'mode': 'handoff-executor', 'pane': sibling,
+                                         'direction': primary['direction']}))
+                assert source['thread'] == sibling_thread
+                original = tmux('display-message', '-p', '-t', sibling, physical_format)
+                roster = lambda: json.loads(run([core, 'web-direction-assignments']).stdout)
+                assert not any(entry['executorThread'] == sibling_thread for entry in roster())
+                taskless = {'mode': 'transfer-executor', 'id': str(uuid.uuid4()), 'destinationName': 'Transfer target',
+                            'transfer': {**transfer['transfer'], 'task': None, 'revision': 0, 'thread': sibling_thread}}
+                assert success(bridge(taskless)) == {'task': None}
+                placement, = [entry for entry in roster() if entry['executorThread'] == sibling_thread]
+                assert placement['task'] is None and placement['revision'] == 1
+                assert placement['ownerNode'] == 'paired-fixture' and placement['ownerDirection'] == target_direction
+                assert placement['executorNode'] == 'local' and placement['executorDirection'] == primary['direction']
+                notices = [notice for notice in success(bridge({'mode': 'pending'}))['deliveries'] if notice.get('handoff')]
+                assert success(bridge(taskless)) == {'task': None}
+                for notice, recipient in zip(notices, [root_thread, target_thread, sibling_thread], strict=True):
+                    assert notice['task'] == 0
+                    queue = {'mode': 'queue', 'notice': notice}
+                    assert success(bridge(queue)) == success(bridge(queue)) == {'queued': True}
+                    assert len([row for row in queue_records() if row[2] == recipient and row[4] == notice['body']]) == 1
+                    success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
+                assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
+                assert tmux('display-message', '-p', '-t', sibling, physical_format) == original
+                print('PASS Executor placement without a task persists across Core calls, with the same process and three deduplicated notices')
+
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_quick_agent')

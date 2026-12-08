@@ -19,7 +19,7 @@ import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-contr
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, readJson, secret, workbenchState, writeJson } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
-import { codexCommands, codexComposer, codexInputBlock, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
+import { codexCommands, codexComposer, codexInputBlock, codexInputScreen, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
 
 const run = promisify(execFile);
@@ -30,7 +30,8 @@ const paneFormat = [
   '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
-  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', 'window_name',
+  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
+  '@workbench_direction_host_owner', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -121,7 +122,8 @@ function promptFingerprint(text, images, settings) {
 
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
-    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
+    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
+    directionHostOwner, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
@@ -129,6 +131,7 @@ function paneFrom(line, includeDead = false) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
@@ -139,6 +142,7 @@ function paneFrom(line, includeDead = false) {
       ...(complete === direction && { directionComplete: true }),
       ...(parent !== pane && /^%\d+$/.test(parent) && { directionParent: parent }),
       ...(teamRole === 'worker' && { directionTeamWorker: true }),
+      ...(directionHostOwner && { directionHostOwner }),
     }),
     windowIndex: Number(windowIndex), index: Number(paneIndex), windowName: windowName.join('|'),
   };
@@ -199,13 +203,14 @@ export class LocalNode {
   refreshedUsage = null;
   history = new History();
 
-  constructor({ socket, core, usage, observeSnapshot = false }) {
+  constructor({ socket, core, usage, observeSnapshot = false, sharedTasks = false }) {
     this.socket = socket || process.env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET || process.env.TMUX?.split(',')[0];
     this.core = core || 'tmux-agent-workbench';
     const socketId = createHash('sha256').update(this.socket || '').digest('hex').slice(0, 16);
     this.historySourcesPath = join(workbenchState, 'direction-history-' + socketId + '.json');
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
+    this.sharedTasks = sharedTasks;
     this.env = { ...process.env };
     this.launchCatalog = loadLaunchCatalog(this.env, () => this.models());
     delete this.env.TMUX;
@@ -254,6 +259,9 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
+      if (input.mode === 'transfer-executor' && reason === 'the task or Executor changed; refresh and try again') {
+        throw new Failure(409, 'The task or Executor changed. Refresh the list and try again.');
+      }
       throw new Failure(reason ? 400 : 502, reason || 'Could not complete the shared task operation.');
     } finally {
       if (input.mode === 'answer-confirmation') this.confirmationRead = null;
@@ -294,6 +302,18 @@ export class LocalNode {
     return this.coreCapabilities.supports(['web-move-agent']);
   }
 
+  executorHandoffCapabilities() {
+    if (!this.sharedTasks) return {};
+    if (this.executorHandoffProbe?.until > Date.now()) return this.executorHandoffProbe.task;
+    const task = this.kanbanCall({ mode: 'handoff-capabilities' }).catch(() => ({}));
+    this.executorHandoffProbe = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
+  async supportsExecutorHandoff() {
+    return (await this.executorHandoffCapabilities()).version === 1;
+  }
+
   confirmationCounts() {
     if (this.confirmationRead?.until > Date.now()) return this.confirmationRead.task;
     const receipt = { until: Date.now() + 850 };
@@ -314,7 +334,7 @@ export class LocalNode {
   }
 
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
@@ -322,6 +342,8 @@ export class LocalNode {
       this.confirmationCounts(),
       this.supportsConfirmationSkip(),
       this.supportsGroupClose(),
+      this.supportsExecutorHandoff(),
+      this.coreCapabilities.supports(['direction', 'add-hosted-subdirection']),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
@@ -506,7 +528,9 @@ export class LocalNode {
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       chatInputReadiness: true,
+      ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
+      ...(hostedSubdirections.status === 'fulfilled' && hostedSubdirections.value && { hostedSubdirectionCreation: true }),
       ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
     if (sidebar) {
@@ -683,8 +707,9 @@ export class LocalNode {
     return pane ? { pane } : { pane: null, paneId: result.pane };
   }
 
-  async addSubdirection({ session, direction, name, message, profile }) {
-    if (typeof session !== 'string' || !/^\$\d+$/.test(session) || !hasThread(direction)) {
+  async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId }) {
+    const hosted = hostOwner !== undefined;
+    if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
     name = typeof name === 'string' ? name.trim() : '';
@@ -694,21 +719,28 @@ export class LocalNode {
     if (message !== undefined && (typeof message !== 'string' || Buffer.byteLength(message) > 16_384 || message.includes('\0'))) {
       throw new Failure(400, 'Enter a goal of up to 16 KB without null bytes.');
     }
-    if (!await this.supportsSubdirectionCreation()) {
+    if (!(hosted ? await this.coreCapabilities.supports(['direction', 'add-hosted-subdirection'])
+      : await this.supportsSubdirectionCreation())) {
       throw new Failure(503, 'This machine does not support adding subdirections yet.');
     }
     try {
-      const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
-        .then((value) => value.trim(), () => '');
-      if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      if (!hosted) {
+        const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
+          .then((value) => value.trim(), () => '');
+        if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      } else if (hostOwner !== 'local') {
+        nodeName(hostOwner);
+      }
       const options = await this.launchProfile(profile, 'managed');
-      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name, ...options];
+      const destination = hosted ? ['add-hosted-subdirection', '--owner-node', hostOwner, '--request-id', requestId]
+        : ['add-subdirection', '--session', session];
+      const args = ['direction', ...destination, '--direction', direction, '--name', name, ...options];
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
       try {
         result = JSON.parse(await this.coreCommand(args));
       } catch (error) {
-        if (/the selected Workbench direction changed|the direction no longer exists/.test(error.stderr || '')) {
+        if (/the selected Workbench direction changed|the direction no longer exists|the Executor host belongs|the hosted launch request changed/.test(error.stderr || '')) {
           throw new Failure(409, 'The direction changed. Reopen it and try again.');
         }
         throw new Failure(502, 'Could not add the subdirection. Check the machine before trying again.');
@@ -717,7 +749,8 @@ export class LocalNode {
         throw new Failure(502, 'Workbench did not return a subdirection pane.');
       }
       const panes = await this.panes().catch(() => []);
-      const pane = panes.find((item) => item.pane === result.pane && item.session === session
+      const pane = panes.find((item) => item.pane === result.pane
+        && (hosted ? item.directionHostOwner === hostOwner : item.session === session)
         && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
       return { pane: pane || null, paneId: result.pane };
     } finally {
@@ -725,7 +758,7 @@ export class LocalNode {
     }
   }
 
-  async moveAgent({ agent, pane, source, destination, direction }) {
+  async moveAgent({ agent, pane, source, destination, direction }, handoff = false) {
     const sessionId = (value) => typeof value === 'string' && /^\$\d+$/.test(value);
     if (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)
         || typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)
@@ -733,10 +766,11 @@ export class LocalNode {
       throw new Failure(400, 'Choose an Agent and a different Workbench direction.');
     }
     const target = await this.pane(pane);
-    if (target.session !== source) throw new Failure(409, 'The Agent moved. Refresh the list and try again.');
+    if (target.session !== source && target.session !== destination) throw new Failure(409, 'The Agent moved. Refresh the list and try again.');
     try {
       const result = JSON.parse(await this.coreCommand(['web-move-agent', '--pane', target.pane,
-        '--key', pane, '--agent', agent, '--source', source, '--destination', destination, '--direction', direction]));
+        '--key', pane, '--agent', agent, '--source', source, '--destination', destination, '--direction', direction,
+        ...(handoff ? ['--handoff'] : [])]));
       if (result?.pane !== target.pane || result.session !== destination) throw new Error('Unexpected move receipt.');
       return result;
     } catch (error) {
@@ -747,6 +781,26 @@ export class LocalNode {
     } finally {
       this.recentSnapshot = null;
     }
+  }
+
+  async executorHandoffTarget({ direction, session }) {
+    if (!hasThread(direction) || typeof session !== 'string' || !/^\$\d+$/.test(session)) {
+      throw new Failure(400, 'Choose an existing Workbench direction.');
+    }
+    const owner = await this.kanbanCall({ mode: 'handoff-owner', direction });
+    if (owner.direction !== direction || owner.session !== session) throw new Failure(409, 'The destination direction changed.');
+    return owner;
+  }
+
+  async executorHandoffSource({ agent, pane, session, thread, direction }) {
+    if (!hasThread(thread) || !hasThread(direction)) throw new Failure(400, 'Choose an Executor with a verified thread.');
+    const entry = (await this.catalog(true)).agents.find((item) =>
+      item.id === agent && item.kind === 'codex' && item.canMove && item.thread === thread
+      && item.direction === direction && item.pane?.key === pane && item.pane.session === session);
+    if (!entry) throw new Failure(409, 'The source Executor changed. Refresh the list and try again.');
+    const executor = await this.kanbanCall({ mode: 'handoff-executor', pane: entry.pane.pane, direction });
+    if (executor.thread !== thread || executor.direction !== direction) throw new Failure(409, 'The source Executor changed.');
+    return { pane: entry.pane.pane, thread, direction };
   }
 
   async launchInNewSession(name, options) {
@@ -815,14 +869,14 @@ export class LocalNode {
     return {};
   }
 
-  async archivedTranscript(thread, before, kind) {
+  async archivedTranscript(thread, before, kind, includeSkills) {
     const source = this.archivedSource(thread, kind);
     const adapter = conversationAdapter(kind)?.session;
     if (adapter?.page) return adapter.page(source, before > 0 ? before : undefined);
-    return this.history.page(thread, before, source);
+    return this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
   }
 
-  async transcript(agentId, before, thread) {
+  async transcript(agentId, before, thread, includeSkills) {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agentId && item.chat);
     if (!entry) throw new Failure(404, 'No structured history for this running agent.');
     if (thread && !matchesThread(entry, thread)) throw new Failure(409, 'The active thread changed. Reopen the agent.');
@@ -834,7 +888,9 @@ export class LocalNode {
       if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
       const hideInboxBackground = entry.kind === 'codex' && entry.session === 'Inbox'
         && Boolean(entry.direction) && isDirectionOwner(entry);
-      return await this.history.page(entry.thread, before, { ...source, hideInboxBackground });
+      return await this.history.page(entry.thread, before, {
+        ...source, hideInboxBackground, includeSkills: includeSkills && entry.kind === 'codex',
+      });
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
@@ -1254,22 +1310,27 @@ export class LocalNode {
   }
 
   async codexScreen(pane) {
-    return this.agentScreen(pane, 'Leave tmux copy mode before changing the model.');
+    return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
   }
 
   async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
-    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}',
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}',
       ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
     const headerEnd = output.indexOf('\n');
-    const [cursor, x, cols, bracketed] = output.slice(0, headerEnd).split('|').map(Number);
-    return { text: output.slice(headerEnd + 1), cursor, x, cols, bracketed: bracketed === 1 };
+    const [cursor, x, cols, bracketed, cursorFlag] = output.slice(0, headerEnd).split('|');
+    return { text: output.slice(headerEnd + 1), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+      bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
   async requireEmptyCodexComposer(pane, command = false) {
     const screen = await this.codexScreen(pane);
-    if (codexInputBlock(screen) === 'goal_resume') {
+    const block = codexInputBlock(screen);
+    if (block === 'preview_focus') {
+      throw new Failure(409, 'The Codex file preview had focus. In the terminal, press Ctrl+X, then Left Arrow to return to the message input.', 'codex_preview_focused');
+    }
+    if (block === 'goal_resume') {
       throw new Failure(409, 'Choose whether to resume the paused goal in the Codex terminal before sending.', 'codex_goal_resume_required');
     }
     const draft = codexComposer(screen);
@@ -1726,16 +1787,17 @@ export class LocalNode {
     return cwd;
   }
 
-  async readConversationFile(entry, { path, allowOutsideWorkspace }) {
+  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage, archiveEntry, archiveVersion, download }) {
     const cwd = await this.codexDirectory(entry);
-    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace });
+    const options = { htmlImage, archiveEntry, archiveVersion, download };
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { ...options, allowOutsideWorkspace });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
       entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
+    return readWorkspaceFile(path, cwd, { ...options, repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
   async codexCapabilities(entry, { kind }) {
@@ -2081,9 +2143,12 @@ export class LocalNode {
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
+      case 'move-agent-with-handoff': return this.moveAgent(args, true);
+      case 'executor-handoff-source': return this.executorHandoffSource(args);
+      case 'executor-handoff-target': return this.executorHandoffTarget(args);
       case 'history': return args.archivedKind
-        ? this.archivedTranscript(args.thread, args.before, args.archivedKind)
-        : this.transcript(args.agent, args.before, args.thread);
+        ? this.archivedTranscript(args.thread, args.before, args.archivedKind, args.includeSkills === true)
+        : this.transcript(args.agent, args.before, args.thread, args.includeSkills === true);
       case 'chat-queue': return this.chatQueue(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
@@ -2097,7 +2162,9 @@ export class LocalNode {
       case 'resolve-confirmation': return this.confirmations(args, true);
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);
+      case 'history-skill': return this.transcriptSkill(args);
       case 'file-preview': return this.previewFile(args);
+      case 'file-download': return this.previewFile({ ...args, download: { offset: args.offset, version: args.version } });
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
       case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
       case 'interrupt': return this.interrupt(args);
@@ -2147,5 +2214,18 @@ export class LocalNode {
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
     return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentHistories.get(entry)?.filename);
+  }
+
+  async transcriptSkill({ agent, thread, message, index, archivedKind }) {
+    if (!hasThread(thread)) throw new Failure(404, 'Recorded skill is unavailable.');
+    if (archivedKind === 'codex') {
+      const source = this.archivedSource(thread, archivedKind);
+      return this.history.skill(thread, Number(message), Number(index), source.filename);
+    }
+    if (archivedKind) throw new Failure(404, 'Recorded skill is unavailable.');
+    const entry = (await this.catalog(true)).agents.find((item) =>
+      item.id === agent && item.chat && item.kind === 'codex' && matchesThread(item, thread));
+    if (!entry?.thread) throw new Failure(404, 'Recorded skill is unavailable.');
+    return this.history.skill(entry.thread, Number(message), Number(index), this.agentHistories.get(entry)?.filename);
   }
 }

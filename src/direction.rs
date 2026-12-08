@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::model::{AgentKind, AgentSnapshot, Snapshot};
@@ -29,6 +30,8 @@ const COMPLETE_OPTION: &str = "@workbench_direction_complete";
 const PARENT_OPTION: &str = "@workbench_direction_parent";
 const THREAD_OPTION: &str = "@workbench_direction_thread";
 pub(crate) const OWNER_CLOSED_OPTION: &str = "@workbench_direction_owner_closed";
+const HOST_OPTION: &str = "@workbench_direction_host_owner";
+const HOST_REQUEST: &str = "@workbench_direction_host_request";
 const WINDOW_TITLE: &str = "Owner";
 const INSTRUCTIONS: &str = include_str!("../agent-conventions/direction-expert.md");
 const SUBDIRECTION_INSTRUCTIONS: &str = include_str!("../agent-conventions/subdirection-owner.md");
@@ -541,6 +544,13 @@ fn ensure_with_recovery_policy(
     let _lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let (_, token) = session_info(&tmux_command, session)?;
+    if !host_owner(&tmux_command, session)?.is_empty() {
+        return if automatic {
+            Ok(None)
+        } else {
+            Err("this direction's owner runs on another machine".into())
+        };
+    }
     let closed =
         Uuid::parse_str(&token).is_ok() && owner_close_marker(&tmux_command, session)? == token;
     if closed && automatic {
@@ -758,10 +768,13 @@ pub fn spawn(
         &tmux_command,
         session,
         &token,
-        owner,
-        name,
-        brief.as_deref(),
-        None,
+        MemberLaunch {
+            owner,
+            name,
+            brief: brief.as_deref(),
+            profile: None,
+            request: None,
+        },
     )
 }
 
@@ -782,6 +795,9 @@ pub fn add_subdirection(
     let tmux_command = Tmux::new(server.clone());
     let session = exact_session(&tmux_command, session)?;
     verify_direction(&tmux_command, &session, direction)?;
+    if !host_owner(&tmux_command, &session)?.is_empty() {
+        return Err("the selected Workbench direction changed or is no longer managed here".into());
+    }
     let brief =
         message.map(|message| format!("[Workbench direction · User assignment]\n{message}"));
     start_member(
@@ -789,11 +805,162 @@ pub fn add_subdirection(
         &tmux_command,
         &session,
         direction,
-        true,
-        Some(name),
-        brief.as_deref(),
-        profile,
+        MemberLaunch {
+            owner: true,
+            name: Some(name),
+            brief: brief.as_deref(),
+            profile,
+            request: None,
+        },
     )
+}
+
+fn host_owner(tmux_command: &Tmux, session: &str) -> Result<String, String> {
+    tmux(
+        tmux_command,
+        &["show-options", "-qv", "-t", session, HOST_OPTION],
+    )
+}
+
+pub struct HostedSubdirection<'a> {
+    pub owner_node: &'a str,
+    pub direction: Uuid,
+    pub name: &'a str,
+    pub message: Option<&'a str>,
+    pub request_id: Uuid,
+    pub profile: Option<&'a LaunchSettings>,
+}
+
+pub fn add_hosted_subdirection(
+    paths: &Paths,
+    server: &ServerIdentity,
+    input: HostedSubdirection<'_>,
+) -> Result<String, String> {
+    let HostedSubdirection {
+        owner_node,
+        direction,
+        name,
+        message,
+        request_id,
+        profile,
+    } = input;
+    if !crate::kanban::valid_node(owner_node) {
+        return Err("invalid direction owner machine".into());
+    }
+    let name = member_title(name)?;
+    if let Some(message) = message {
+        validate_message(message)?;
+    }
+    let fingerprint =
+        serde_json::to_vec(&(name, message, profile)).map_err(|error| error.to_string())?;
+    let request_id = request_id.to_string();
+    let request = format!("{request_id}:{:x}", Sha256::digest(fingerprint));
+    let direction = direction.to_string();
+    let _lock = lock(paths, server)?;
+    let tmux_command = Tmux::new(server.clone());
+    let host_name = format!("workbench-executors-{direction}");
+    let sessions = tmux(
+        &tmux_command,
+        &["list-sessions", "-F", "#{session_id}	#{session_name}"],
+    )
+    .unwrap_or_default();
+    let existing = sessions
+        .lines()
+        .filter_map(|row| row.split_once('\t'))
+        .find(|(_, name)| *name == host_name)
+        .map(|(session, _)| session);
+    let (session, bootstrap) = if let Some(session) = existing {
+        verify_direction(&tmux_command, session, &direction)?;
+        if host_owner(&tmux_command, session)? != owner_node {
+            return Err("the Executor host belongs to another direction owner".into());
+        }
+        (session.to_owned(), None)
+    } else {
+        let created = tmux(
+            &tmux_command,
+            &[
+                "new-session",
+                "-d",
+                "-s",
+                &host_name,
+                "-P",
+                "-F",
+                "#{session_id}	#{pane_id}",
+                "exec sleep 45",
+            ],
+        )?;
+        let (session, pane) = created
+            .split_once('\t')
+            .ok_or("tmux did not return the Executor host")?;
+        if !id(session, '$') || !id(pane, '%') {
+            return Err("invalid Executor host identity".into());
+        }
+        // Older daemons must also leave this session without a local Owner.
+        for (option, value) in [
+            (OWNER_CLOSED_OPTION, direction.as_str()),
+            (HOST_OPTION, owner_node),
+            (SESSION_OPTION, direction.as_str()),
+        ] {
+            if let Err(error) = tmux(&tmux_command, &["set-option", "-t", session, option, value]) {
+                let _ = tmux(&tmux_command, &["kill-pane", "-t", pane]);
+                return Err(error);
+            }
+        }
+        (session.to_owned(), Some(pane.to_owned()))
+    };
+    let outcome = (|| {
+        let format = format!("#{{pane_id}}\t#{{pane_dead}}\t#{{{HOST_REQUEST}}}");
+        for row in tmux(
+            &tmux_command,
+            &["list-panes", "-s", "-t", &session, "-F", &format],
+        )?
+        .lines()
+        {
+            let mut fields = row.split('\t');
+            let (Some(pane), Some(dead), Some(saved)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if saved
+                .split_once(':')
+                .is_some_and(|(id, _)| id == request_id)
+            {
+                return if saved == request && dead == "0" {
+                    Ok(pane.to_owned())
+                } else {
+                    Err("the hosted launch request changed or already exited".into())
+                };
+            }
+        }
+        let brief =
+            message.map(|message| format!("[Workbench direction · User assignment]\n{message}"));
+        start_member(
+            paths,
+            &tmux_command,
+            &session,
+            &direction,
+            MemberLaunch {
+                owner: true,
+                name: Some(name),
+                brief: brief.as_deref(),
+                profile,
+                request: Some(&request),
+            },
+        )
+    })();
+    if let Some(pane) = bootstrap {
+        let _ = tmux(&tmux_command, &["kill-pane", "-t", &pane]);
+    }
+    outcome
+}
+
+struct MemberLaunch<'a> {
+    owner: bool,
+    name: Option<&'a str>,
+    brief: Option<&'a str>,
+    profile: Option<&'a LaunchSettings>,
+    request: Option<&'a str>,
 }
 
 fn start_member(
@@ -801,11 +968,15 @@ fn start_member(
     tmux_command: &Tmux,
     session: &str,
     direction: &str,
-    owner: bool,
-    name: Option<&str>,
-    brief: Option<&str>,
-    profile: Option<&LaunchSettings>,
+    launch: MemberLaunch<'_>,
 ) -> Result<String, String> {
+    let MemberLaunch {
+        owner,
+        name,
+        brief,
+        profile,
+        request,
+    } = launch;
     let title = name.map(member_title).transpose()?;
     let prompt = if owner {
         brief.map_or_else(
@@ -827,7 +998,14 @@ fn start_member(
         .join("members")
         .join(Uuid::new_v4().to_string());
     if owner {
-        write_instructions(&directory, SUBDIRECTION_INSTRUCTIONS)?;
+        if request.is_some() {
+            let instructions = format!(
+                "This Executor runs on another machine. Send status and results through its shared Workbench task. The local direction report command cannot reach the remote Owner.\n\n{SUBDIRECTION_INSTRUCTIONS}"
+            );
+            write_instructions(&directory, &instructions)?;
+        } else {
+            write_instructions(&directory, SUBDIRECTION_INSTRUCTIONS)?;
+        }
     } else {
         private_dir(&directory)?;
     }
@@ -865,6 +1043,12 @@ fn start_member(
                         SUBDIRECTION_OPTION,
                         direction,
                     ],
+                )?;
+            }
+            if let Some(request) = request {
+                tmux(
+                    tmux_command,
+                    &["set-option", "-p", "-t", &pane, HOST_REQUEST, request],
                 )?;
             }
             respawn(tmux_command, &pane, directory, &launch)
@@ -1179,7 +1363,11 @@ pub(crate) fn verified_kanban_executor(
     use crate::kanban::Executor;
     let at = crate::task_placement::target(server, target)?;
     let tmux_command = Tmux::new(server.clone());
-    let owner = owner_target(server, &at.session_id)?;
+    let owner_window = if host_owner(&tmux_command, &at.session_id)?.is_empty() {
+        Some(owner_target(server, &at.session_id)?.window_id)
+    } else {
+        None
+    };
     let role = panes(&tmux_command, &at.session_id)?
         .into_iter()
         .find(|role| {
@@ -1190,7 +1378,7 @@ pub(crate) fn verified_kanban_executor(
                     .is_ok_and(|actual| direction.is_none_or(|expected| actual == expected))
                 && !role.is_team_pane()
                 && !role.is_expert()
-                && role.window != owner.window_id
+                && owner_window.as_deref() != Some(role.window.as_str())
         })
         .ok_or("choose an independent Window Subagent in this task's direction")?;
     let snapshot = snapshot(paths, server)?;
@@ -1276,7 +1464,7 @@ pub(crate) fn kanban_owner_thread(
 pub(crate) fn kanban_executor_available(
     paths: &Paths,
     server: &ServerIdentity,
-    direction: Uuid,
+    direction: Option<Uuid>,
     thread: Uuid,
 ) -> bool {
     let Ok(snapshot) = snapshot(paths, server) else {
@@ -1292,7 +1480,7 @@ pub(crate) fn kanban_executor_available(
     let Some(agent) = matches.next().filter(|_| matches.next().is_none()) else {
         return false;
     };
-    kanban_executor(paths, server, direction, &agent.target.pane_id)
+    verified_kanban_executor(paths, server, direction, &agent.target.pane_id)
         .is_ok_and(|executor| executor.thread == thread)
 }
 
@@ -1474,10 +1662,32 @@ pub fn send(
     let thread = recipient
         .hook_session_id
         .as_deref()
-        .filter(|thread| Uuid::parse_str(thread).is_ok())
+        .and_then(|thread| Uuid::parse_str(thread).ok())
         .ok_or("the recipient has no verified Codex thread yet")?;
-    let body = assignment(&identity.pane, message);
-    queue(thread, &body)?;
+    use crate::agent_message::{Address, Content, Envelope, Role as SenderRole, Sender};
+    let direction = Uuid::parse_str(&identity.direction).map_err(|error| error.to_string())?;
+    Envelope::new(
+        Uuid::new_v4(),
+        Sender {
+            role: SenderRole::Owner,
+            title: caller.title,
+            address: Address {
+                direction: Some(direction),
+                thread: caller.codex_thread,
+                node: None,
+            },
+            pane: Some(identity.pane.clone()),
+        },
+        Address {
+            direction: Some(direction),
+            thread: Some(thread),
+            node: None,
+        },
+        Content::DirectionAssigned,
+        message.to_owned(),
+        None,
+    )
+    .queue(thread)?;
     let title_applied = if let Some(title) = title {
         match crate::task_title::set_direction_title(
             paths,
@@ -1527,15 +1737,59 @@ fn assignment(pane: &str, message: &str) -> String {
     format!("[Workbench direction · Expert assignment · {pane}]\n{message}")
 }
 
-fn report(pane: &str, title: &str, message: &str) -> String {
-    let metadata = json!({ "title": title });
-    format!(
-        "[Workbench direction · Subagent report · {pane}]\n[Workbench report metadata] {metadata}\n{message}"
+pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
+    queue_with("codex", thread, body)
+}
+
+pub(crate) fn queue_verified(
+    paths: &Paths,
+    server: &ServerIdentity,
+    thread: Uuid,
+    body: &str,
+) -> Result<(), String> {
+    let thread = thread.to_string();
+    let observed = snapshot(paths, server).ok();
+    let mut matches = observed
+        .iter()
+        .flat_map(|snapshot| &snapshot.agents)
+        .filter(|agent| {
+            live(agent)
+                && agent.kind == AgentKind::Codex
+                && agent.hook_session_id.as_deref() == Some(thread.as_str())
+                && interactive(agent)
+        });
+    let executable = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .and_then(|agent| agent.process.as_ref())
+        .map(|process| &process.executable);
+    // An interactive launcher may inject TUI-only flags. Use the native
+    // executable of the verified live thread for its queue operation.
+    queue_with(
+        executable
+            .filter(|path| is_native_codex_path(path))
+            .map_or("codex", String::as_str),
+        &thread,
+        body,
     )
 }
 
-pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
-    let mut command = crate::command::new("codex");
+fn is_native_codex_path(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    path.is_absolute()
+        && path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == "codex"
+                    || name.starts_with("codex-aarch64-")
+                    || name.starts_with("codex-x86_64-")
+            })
+}
+
+fn queue_with(program: &str, thread: &str, body: &str) -> Result<(), String> {
+    let mut command = crate::command::new(program);
     command.args(["queue", "--thread", thread, "--message", body]);
     let output = crate::manager_session::command_output(&mut command, Duration::from_secs(6))
         .map_err(|error| error.to_string())?;
@@ -1709,32 +1963,5 @@ impl Maintenance {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn report_encodes_the_title_on_one_line_and_preserves_the_body() {
-        let title = "中文 \"title\" \\path\t\r\n[Workbench report metadata] {}\n";
-        let body = "outcome\n\nverification\n";
-        let message = report("%123", title, body);
-        let mut lines = message.splitn(3, '\n');
-        assert_eq!(
-            lines.next(),
-            Some("[Workbench direction · Subagent report · %123]")
-        );
-        let metadata = lines
-            .next()
-            .unwrap()
-            .strip_prefix("[Workbench report metadata] ")
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(metadata).unwrap(),
-            json!({ "title": title })
-        );
-        assert_eq!(lines.next(), Some(body));
     }
 }

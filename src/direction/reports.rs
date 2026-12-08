@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
+use crate::agent_message::{Address, Content, Envelope, Role as SenderRole, Sender};
 use crate::model::BaseState;
 use crate::state_file;
 
@@ -32,6 +33,12 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
     validate_message(message)?;
     let caller = require_caller(paths, server)?;
     let identity = caller.identity;
+    if !host_owner(&Tmux::new(server.clone()), &identity.session)?.is_empty() {
+        return Err(
+            "this Executor's Owner runs on another machine; record the result on the shared task"
+                .into(),
+        );
+    }
     if identity.role == Role::DirectionOwner {
         return Err("only the direction owner can assign, and members report to the owner".into());
     }
@@ -201,10 +208,31 @@ impl Delivery {
                 .get(&pending.pane)
                 .is_some_and(|report| report.id == pending.id)
             {
-                queue(
-                    thread,
-                    &report(&pending.pane, &pending.title, &pending.message),
-                )?;
+                let thread = Uuid::parse_str(thread).map_err(|error| error.to_string())?;
+                let direction =
+                    Some(Uuid::parse_str(&pending.direction).map_err(|error| error.to_string())?);
+                Envelope::new(
+                    pending.id,
+                    Sender {
+                        role: SenderRole::Executor,
+                        title: pending.title.clone(),
+                        address: Address {
+                            direction,
+                            thread: pending.thread,
+                            node: None,
+                        },
+                        pane: Some(pending.pane.clone()),
+                    },
+                    Address {
+                        direction,
+                        thread: Some(thread),
+                        node: None,
+                    },
+                    Content::DirectionReported,
+                    pending.message.clone(),
+                    None,
+                )
+                .queue(thread)?;
                 saved.remove(&pending.pane);
             }
             Ok(())

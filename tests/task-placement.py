@@ -251,6 +251,25 @@ with tempfile.TemporaryDirectory(prefix='wb-task-placement-') as root:
             assert core(*move, check=False).returncode and at(second)[0] == destination
             print('PASS exact direction move retains task identity, pin and workspace, and rejects stale and team targets')
 
+            # An existing managed Executor has a thread-bound handoff receipt.
+            source_direction = str(uuid.uuid4())
+            source_owner = tmux('new-window', '-d', '-t', before[0] + ':', '-P', '-F', '#{pane_id}',
+                                'env WORKBENCH_FIXTURE_SECONDS=300 ' + shlex.quote(fixture))
+            tmux('set-option', '-t', before[0], '@workbench_direction', source_direction)
+            tmux('set-option', '-p', '-t', source_owner, '@workbench_direction_expert', source_direction)
+            managed_move = ['web-move-agent', '--pane', second, '--key', key, '--agent', live(second)['instance_id'],
+                            '--source', destination, '--destination', before[0], '--direction', source_direction]
+            assert core(*managed_move, check=False).returncode and at(second)[0] == destination
+            original_target = at(second)
+            receipt = json.loads(core(*managed_move, '--handoff').stdout)
+            assert receipt['handoff']['source'] == direction
+            assert receipt['handoff']['destination'] == source_direction
+            assert receipt['handoff']['thread'] == sessions[second]
+            wait(lambda: live(second)['target']['session_id'] == before[0], 'published Executor handoff')
+            assert json.loads(core(*managed_move, '--handoff').stdout) == receipt
+            assert at(second)[2:] == original_target[2:] and live(second)['process'] == process
+            print('PASS managed Executor move preserves pane and thread and returns the same receipt on retry')
+
             fresh = str(uuid.uuid4())
             core('hook', 'ingest', 'codex', 'SessionStart', data={
                 'session_id': fresh, 'agent_pid': live(third)['process']['pid'], 'source': 'clear'})

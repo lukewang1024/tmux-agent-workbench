@@ -10,10 +10,10 @@ const writes = new Set([
   'prompt', 'interrupt', 'chat-settings', 'chat-permission', 'chat-command', 'chat-speed',
   'panes', 'sessions', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
   'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
-  'usage', 'file-preview', 'push', 'logout',
+  'usage', 'file-preview', 'file-download', 'push', 'logout',
   'passkeys', 'passkeys/invitations', 'passkeys/access', 'branding',
 ]);
-const reads = new Set(['history-image', 'history-tool-result', 'passkeys', 'branding']);
+const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';

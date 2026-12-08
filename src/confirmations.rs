@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent_message::{Address, Content, Envelope, Role, Sender};
 use crate::{direction, kanban, paths::Paths, server::ServerIdentity, state_file};
 
 const PAGE_SIZE: usize = 24;
@@ -47,6 +48,8 @@ pub(crate) struct Resolution {
     at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<AnswerSurface>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    by_operator: bool,
     pub(crate) awaiting_delivery: Vec<Participant>,
 }
 
@@ -359,6 +362,7 @@ impl Board {
                         from: actor.clone(),
                         at: now_ms(),
                         via,
+                        by_operator: !actor_has_answer,
                         awaiting_delivery: item
                             .participants
                             .iter()
@@ -379,20 +383,44 @@ impl Board {
         if resolution.awaiting_delivery.is_empty() {
             return Ok(item);
         }
-        let body = format!(
-            "[Workbench confirmation · Resolved · {id}]\n{}\n\nQuestion: {}\n\nAnswer: {}\n\nApply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.",
-            item.title, item.message, resolution.message,
-        );
+        // Web surfaces authorize a human through the board or conversation.
+        // The stored participant identifies the context of that action.
+        let sender = if resolution.by_operator || resolution.via.is_some() {
+            Sender {
+                role: Role::Operator,
+                title: "Workbench operator".into(),
+                address: Address::default(),
+                pane: None,
+            }
+        } else {
+            Sender {
+                role: Role::Agent,
+                title: resolution.from.title.clone(),
+                address: Address {
+                    thread: Uuid::parse_str(&resolution.from.thread).ok(),
+                    ..Address::default()
+                },
+                pane: None,
+            }
+        };
         let sent = std::thread::scope(|scope| {
             let jobs: Vec<_> = resolution
                 .awaiting_delivery
                 .iter()
-                .map(|agent| {
-                    let body = &body;
-                    (
+                .filter_map(|agent| {
+                    let thread = Uuid::parse_str(&agent.thread).ok()?;
+                    let envelope = Envelope::new(
+                        format!("{id}:{thread}"),
+                        sender.clone(),
+                        Address { thread: Some(thread), ..Address::default() },
+                        Content::ConfirmationResolved { confirmation: id, title: item.title.clone(), question: item.message.clone(), task_id: item.task_id },
+                        resolution.message.clone(),
+                        Some("Apply this answer to the existing work. If this confirmation ID was already handled, do not repeat the action.".into()),
+                    );
+                    Some((
                         agent,
-                        scope.spawn(move || direction::queue(&agent.thread, body)),
-                    )
+                        scope.spawn(move || envelope.queue(thread)),
+                    ))
                 })
                 .collect();
             jobs.into_iter()

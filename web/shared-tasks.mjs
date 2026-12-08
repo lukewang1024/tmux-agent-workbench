@@ -1,7 +1,7 @@
 import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
-import { dirname, isAbsolute } from 'node:path';
-import { Failure, nodeName, writeJson } from './state.mjs';
+import { dirname, isAbsolute, join } from 'node:path';
+import { Failure, nodeName, readJson, writeJson } from './state.mjs';
 
 export const taskRequestLimit = 16 * 1024;
 const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
@@ -160,10 +160,14 @@ export class SharedTasks {
   #timer;
   #stopped = false;
 
-  constructor(local, lookup, online) {
+  constructor(local, lookup, online, directory) {
     this.local = local;
     this.lookup = lookup;
     this.online = online;
+    this.handoffPath = join(directory, 'agent-handoffs.json');
+    const saved = readJson(this.handoffPath);
+    this.handoffStateExists = saved !== null;
+    this.handoffs = new Map(saved ?? []);
   }
 
   #call(node, input) {
@@ -216,9 +220,38 @@ export class SharedTasks {
     return result;
   }
 
-  start() {
+  pendingHandoff(key) {
+    return this.handoffs.get(key);
+  }
+
+  async handoff(key, move) {
+    const jobs = new Map(this.handoffs).set(key, move);
+    writeJson(this.handoffPath, [...jobs]);
+    this.handoffs = jobs;
+    this.handoffStateExists = true;
+    return this.#commitHandoff(key, move);
+  }
+
+  async #commitHandoff(key, move) {
+    const machine = targetNode(move.node);
+    const { id, thread, source, sourceName, destination, destinationName } = move.receipt;
+    await this.local.kanbanCall({
+      mode: 'handoff', id, thread,
+      source: { direction: source, name: sourceName, ...(machine && { node: machine }) },
+      destination: { direction: destination, name: destinationName, ...(machine && { node: machine }) },
+    });
+    if (this.handoffs.get(key)?.receipt.id === id) {
+      const jobs = new Map(this.handoffs);
+      jobs.delete(key);
+      writeJson(this.handoffPath, [...jobs]);
+      this.handoffs = jobs;
+    }
+  }
+
+  start({ immediate = true } = {}) {
+    if (this.#timer) return;
     this.#timer = setInterval(() => this.schedule(), 5000);
-    this.schedule();
+    if (immediate) this.schedule();
   }
 
   stop() {
@@ -236,6 +269,14 @@ export class SharedTasks {
     this.#busy = true;
     this.#scheduled = false;
     try {
+      for (const [key, move] of this.handoffs) {
+        if (this.#stopped) break;
+        try {
+          await this.#commitHandoff(key, move);
+        } catch {
+          // Keep the receipt so a later request or gateway tick can retry.
+        }
+      }
       const { deliveries } = await this.local.kanbanCall({ mode: 'pending' });
       const byNode = new Map();
       for (const notice of deliveries) {
@@ -248,12 +289,16 @@ export class SharedTasks {
           if (this.#stopped) break;
           try {
             if (notice.node === 'local') {
-              await this.local.kanbanCall({ mode: 'retry-local', task: notice.task, key: notice.key });
+              await this.local.kanbanCall(notice.handoff
+                ? { mode: 'retry-handoff', key: notice.key }
+                : { mode: 'retry-local', task: notice.task, key: notice.key });
               continue;
             }
             const result = await this.#call(targetNode(notice.node), { mode: 'queue', notice });
             if (result?.queued !== true) continue;
-            await this.local.kanbanCall({ mode: 'ack', task: notice.task, key: notice.key });
+            await this.local.kanbanCall(notice.handoff
+              ? { mode: 'ack-handoff', key: notice.key }
+              : { mode: 'ack', task: notice.task, key: notice.key });
           } catch {
             // Core retains the notice until the target queues it and the gateway acknowledges it.
           }

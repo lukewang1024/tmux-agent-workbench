@@ -6,7 +6,7 @@ export const canCreateDirection = (node) => node?.agentSessionCreation
   && (node.directionSubdirectionCreation || node.sidebar?.directionLaunch);
 
 function managedSessions(node) {
-  return (node?.sessions || []).filter(({ pane }) => pane?.direction);
+  return (node?.sessions || []).filter(({ pane }) => pane?.direction && !pane.directionHostOwner);
 }
 
 export function canCreateExecutor(node) {

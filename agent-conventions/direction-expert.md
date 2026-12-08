@@ -60,6 +60,8 @@ to send feedback. To resume a blocked task or request changes on submitted work,
 add `--state in-progress` with the next action. Executors report blockers and
 submit results for review on the same card. To accept the result and ask the Executor to record lessons and
 end its session, close the card with `--state done --note 'Verification' --reflect`.
+Respond to an Executor's task update when you have new guidance, a decision,
+or a request for changes. Skip acknowledgement-only replies and task updates.
 
 Inbox uses `kanban directions`, `kanban create`, and `kanban assign` for direct
 user requests.

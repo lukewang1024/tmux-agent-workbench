@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import MarkdownIt from 'markdown-it';
+import tar from 'tar-stream';
 import { readWorkspaceFile } from '../file-preview.mjs';
 import { githubMarkdownURL, linkPreviewSource, readerURL, workspaceLink } from '../public/link-policy.js';
 import { embeddedImageURL } from '../public/image-viewer.js';
@@ -12,6 +14,7 @@ import { previewResponseError } from '../public/link-preview.js';
 import { androidDocURL } from '../android-docs.mjs';
 
 const source = (url) => linkPreviewSource(new URL(url));
+const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8"/></svg>';
 
 test('Markdown image URLs allow HTTPS and embedded raster images', () => {
   const base = 'https://example.org/docs/charts.md';
@@ -179,6 +182,8 @@ test('file previews read bounded content from the selected workspace and reject 
   await symlink(outside, join(shared, 'escape'));
   await writeFile(join(cwd, 'large.txt'), Buffer.alloc(768 * 1024 + 1, 32));
   await writeFile(join(cwd, 'binary'), Buffer.from([0, 1]));
+  await writeFile(join(cwd, 'diagram.SVG'), svg);
+  await writeFile(join(cwd, 'binary.svg'), Buffer.from([0, 1]));
   for (const path of [text, '../read me.md']) {
     const file = await readWorkspaceFile(path, cwd, { repository: workspace });
     assert.equal(file.mime, 'text/markdown');
@@ -198,7 +203,152 @@ test('file previews read bounded content from the selected workspace and reject 
   await assert.rejects(readWorkspaceFile(shared, cwd, owner), { status: 415 });
   await assert.rejects(readWorkspaceFile('large.txt', cwd, owner), { status: 413 });
   await assert.rejects(readWorkspaceFile('binary', cwd, owner), { status: 415 });
+  await assert.rejects(readWorkspaceFile('binary.svg', cwd, owner), { status: 415 });
+  const vector = await readWorkspaceFile('diagram.SVG', cwd, { repository: workspace });
+  assert.equal(vector.mime, 'image/svg+xml');
+  assert.equal(Buffer.from(vector.content, 'base64').toString(), svg);
   await assert.rejects(readWorkspaceFile('missing.txt', cwd, owner), { status: 404 });
+});
+
+test('HTML preview images stay within the authorized document directory', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'wb-html-preview-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const report = join(workspace, 'report');
+  await mkdir(join(report, 'images'), { recursive: true });
+  await writeFile(join(report, 'index.HTML'), '<!doctype html><h1>Report</h1>');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC', 'base64');
+  await writeFile(join(report, 'images', 'local.png'), png);
+  await writeFile(join(report, 'images', 'local.svg'), svg);
+  await writeFile(join(workspace, 'elsewhere.png'), png);
+  await symlink(join(workspace, 'elsewhere.png'), join(report, 'linked.png'));
+
+  const index = join('report', 'index.HTML');
+  assert.equal((await readWorkspaceFile(index, workspace)).mime, 'text/html');
+  const image = await readWorkspaceFile(index, workspace, { htmlImage: './images/local.png' });
+  assert.equal(image.mime, 'image/png');
+  assert.deepEqual(Buffer.from(image.content, 'base64'), png);
+  for (const htmlImage of ['../elsewhere.png', 'linked.png']) {
+    await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage, allowOutsideWorkspace: true }),
+      { status: 403, code: 'file_preview_outside' });
+  }
+  await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage: 'index.HTML' }), { status: 415 });
+  await assert.rejects(readWorkspaceFile(index, workspace, { htmlImage: './images/local.svg' }), { status: 415 });
+  await assert.rejects(readWorkspaceFile(join(workspace, index), report, {
+    htmlImage: join(report, 'images', 'local.png'),
+  }), { status: 400 });
+});
+
+test('archive previews list nested files and empty directories without returning contents', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-archive-preview-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const zip = Buffer.from('UEsDBBQAAAgAAJhzh13DdgvxBgAAAAYAAAAUAAAA5oql5ZGKL2RhdGEvZmlsZS50eHRzYW1wbGVQSwMEFAAACAAAmHOHXQAAAAAAAAAAAAAAAA0AAADmiqXlkYovZW1wdHkvUEsBAhQDFAAACAAAmHOHXcN2C/EGAAAABgAAABQAAAAAAAAAAAAAAIABAAAAAOaKpeWRii9kYXRhL2ZpbGUudHh0UEsBAhQDFAAACAAAmHOHXQAAAAAAAAAAAAAAAA0AAAAAAAAAAAAQAP1BOAAAAOaKpeWRii9lbXB0eS9QSwUGAAAAAAIAAgB9AAAAYwAAAAAA', 'base64');
+  await writeFile(join(directory, 'report.zip'), zip);
+  const preview = await readWorkspaceFile('report.zip', directory);
+  assert.deepEqual(preview.archive.entries, ['报告/data/file.txt', '报告/empty/']);
+  assert.equal(preview.archive.truncated, false);
+  assert.equal(preview.content, undefined);
+  const download = await readWorkspaceFile('report.zip', directory, { download: { offset: 0 } });
+  assert.deepEqual(Buffer.from(download.content, 'base64'), zip);
+
+  const pack = tar.pack();
+  pack.entry({ name: '报告/data/file.txt' }, 'sample');
+  pack.entry({ name: '报告/empty', type: 'directory' });
+  pack.finalize();
+  const bytes = Buffer.concat(await Array.fromAsync(pack));
+  for (const [name, contents] of [['report.zip', zip], ['report.tar', bytes], ['report.tar.gz', gzipSync(bytes)]]) {
+    if (name !== 'report.zip') await writeFile(join(directory, name), contents);
+    const { archive } = await readWorkspaceFile(name, directory);
+    assert.deepEqual(archive.entries, preview.archive.entries);
+    assert.equal(archive.truncated, false);
+    const member = { archiveEntry: '报告/data/file.txt', archiveVersion: archive.version };
+    const file = await readWorkspaceFile(name, directory, member);
+    assert.equal(file.entry, member.archiveEntry);
+    assert.equal(file.mime, 'text/plain');
+    assert.equal(Buffer.from(file.content, 'base64').toString(), 'sample');
+    await assert.rejects(readWorkspaceFile(name, directory, { ...member, archiveEntry: 'absent' }),
+      { status: 404, code: 'archive_entry_missing' });
+    await assert.rejects(readWorkspaceFile(name, directory, { ...member, archiveEntry: '../plain.txt' }), { status: 400 });
+    await assert.rejects(readWorkspaceFile(name, directory, { ...member, archiveVersion: 'previous-archive' }),
+      { status: 409, code: 'archive_changed' });
+  }
+  await writeFile(join(directory, 'damaged.zip'), zip.subarray(0, 10));
+  await assert.rejects(readWorkspaceFile('damaged.zip', directory), { status: 415, code: 'file_preview_unsupported' });
+});
+
+test('archive previews read only bounded regular entries inside the authorized archive', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-archive-member-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archivePath = join(directory, 'report.tar');
+  const workspace = join(directory, 'workspace');
+  await mkdir(workspace);
+  const pack = tar.pack();
+  pack.entry({ name: 'folder/shortcut.md', type: 'symlink', linkname: '/outside.md' });
+  pack.entry({ name: 'folder/large.txt' }, Buffer.alloc(768 * 1024 + 1, 'X'));
+  pack.entry({ name: 'folder/note.md' }, '# Markdown');
+  pack.entry({ name: 'folder/diagram.svg' }, svg);
+  pack.finalize();
+  await writeFile(archivePath, Buffer.concat(await Array.fromAsync(pack)));
+  const { archive } = await readWorkspaceFile(archivePath, directory);
+  const member = { archiveEntry: 'folder/note.md', archiveVersion: archive.version };
+  await assert.rejects(readWorkspaceFile(archivePath, workspace, member), { status: 403, code: 'file_preview_outside' });
+  assert.equal((await readWorkspaceFile(archivePath, directory, member)).mime, 'text/markdown');
+  assert.equal((await readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/diagram.svg' })).mime, 'image/svg+xml');
+  await assert.rejects(readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/shortcut.md' }),
+    { status: 415, code: 'file_preview_unsupported' });
+  await assert.rejects(readWorkspaceFile(archivePath, directory, { ...member, archiveEntry: 'folder/large.txt' }), { status: 413 });
+});
+
+test('archive listing is bounded by entry count and encoded reply size', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-archive-limit-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const pack = tar.pack();
+  for (let i = 0; i < 1001; i++) pack.entry({ name: 'records/' + i + '.txt' }, 'content');
+  pack.finalize();
+  await writeFile(join(directory, 'large.tgz'), gzipSync(Buffer.concat(await Array.fromAsync(pack))));
+  const { archive } = await readWorkspaceFile('large.tgz', directory);
+  assert.equal(archive.entries.length, 1000);
+  assert.equal(archive.truncated, true);
+
+  const longNames = tar.pack();
+  const folders = ('目录'.repeat(90) + '/').repeat(4);
+  for (let i = 0; i < 250; i++) longNames.entry({ name: folders + i + '.txt' }, 'content');
+  longNames.finalize();
+  await writeFile(join(directory, 'long-names.tar'), Buffer.concat(await Array.fromAsync(longNames)));
+  const reply = (await readWorkspaceFile('long-names.tar', directory)).archive;
+  assert.ok(reply.entries.length > 0 && reply.entries.length < 250);
+  assert.ok(Buffer.byteLength(JSON.stringify(reply.entries)) <= 256 * 1024 + 2);
+  assert.equal(reply.truncated, true);
+});
+
+test('unsupported files download in bounded chunks with the same path and identity checks', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-file-download-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const workspace = join(directory, 'work');
+  await mkdir(workspace);
+  const name = '报告.bin';
+  const path = join(workspace, name);
+  const bytes = Buffer.alloc(800 * 1024, 0x35);
+  bytes.write('PK\x03\x04\x00', 0, 'binary');
+  await writeFile(path, bytes);
+  await assert.rejects(readWorkspaceFile(name, workspace), { status: 413 });
+  const first = await readWorkspaceFile(name, workspace, { download: { offset: 0 } });
+  const beginning = Buffer.from(first.content, 'base64');
+  assert.equal(first.name, name);
+  assert.equal(first.size, bytes.length);
+  assert.ok(beginning.length < bytes.length);
+  const download = { offset: beginning.length, version: first.version };
+  const next = await readWorkspaceFile(name, workspace, { download });
+  assert.equal(next.version, first.version);
+  assert.deepEqual(Buffer.concat([beginning, Buffer.from(next.content, 'base64')]), bytes);
+
+  await writeFile(path, bytes.subarray(0, 6));
+  await assert.rejects(readWorkspaceFile(name, workspace, { download }), { status: 409 });
+  await assert.rejects(readWorkspaceFile(name, workspace), { status: 415, code: 'file_preview_unsupported' });
+  const outside = join(directory, 'other.zip');
+  await writeFile(outside, bytes.subarray(0, 6));
+  await symlink(outside, join(workspace, 'outside.zip'));
+  await assert.rejects(readWorkspaceFile('outside.zip', workspace, { download: { offset: 0 } }),
+    { status: 403, code: 'file_preview_outside' });
 });
 
 test('MDN documentation links map to the corresponding public Markdown source', () => {

@@ -15,8 +15,10 @@
     "markdown-it": "15.0.3",
     "mermaid": "12.3.0",
     "modern-normalize": "3.0.1",
+    "tar-stream": "3.3.0",
     "web-push": "3.6.7",
-    "ws": "8.23.0"
+    "ws": "8.23.0",
+    "yauzl": "3.4.0"
   },
   "devDependencies": {
     "playwright": "1.61.0"

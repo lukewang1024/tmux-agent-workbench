@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
-import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
@@ -125,6 +125,33 @@ test('themed Codex prompts recognize the empty composer without accepting approv
   }
 });
 
+test('the color themed Codex preview shares rows with the transcript and composer', () => {
+  const reset = '\x1b[0m';
+  const divider = '\x1b[2m│';
+  const tab = '\x1b[0;1m\x1b[38;2;206;210;218m\x1b[48;2;86;89;94m preview.txt ×'
+    + reset + ' '.repeat(18) + '\x1b[38;2;141;145;152m +\x1b[39m';
+  const background = '\x1b[48;2;64;67;73m';
+  const placeholder = '\x1b[1m' + background + '›' + reset + background + ' \x1b[2mAsk Codex to do anything' + reset;
+  const dimPrompt = '\x1b[38;2;152;156;163m\x1b[48;2;48;52;58m› Native draft';
+  const reading = ' \x1b[1m↑/↓' + reset + '\x1b[38;2;141;145;152m read · \x1b[1mf3' + reset + ' find · Tab link';
+  const split = (main, controls, mainFooter = '') => [
+    '\x1b[1;2m› Earlier 中文 message' + ' '.repeat(60) + divider + tab,
+    '',
+    main + ' '.repeat(50) + divider.replace('│', '\x1b[49m│') + reset + ' 15 Mock preview line',
+    '  GPT-6.2-Sol default' + ' '.repeat(60) + divider + reset,
+    mainFooter + ' '.repeat(60) + divider + reset + controls,
+  ].join('\n');
+  const ready = { text: split(placeholder, reading, '  ← for agents · ? for shortcuts'), cursor: 2, x: 2, cols: 128, cursorVisible: true };
+  assert.equal(codexInputBlock(codexInputScreen(ready)), null);
+  assert.equal(codexComposer(codexInputScreen(ready)), '');
+  const focused = { ...ready, text: split(dimPrompt, reading), x: 12, cursor: 4, cursorVisible: false };
+  assert.equal(codexInputBlock(codexInputScreen(focused)), 'preview_focus');
+  const searching = { ...focused, text: split(dimPrompt, ' No matches · full transcript · esc cancel'), cursorVisible: true };
+  assert.equal(codexInputBlock(codexInputScreen(searching)), 'preview_focus');
+  const narrow = { ...focused, text: tab + '\n 15 Mock preview line\n' + reading, cols: 88 };
+  assert.equal(codexInputBlock(codexInputScreen(narrow)), 'preview_focus');
+});
+
 test('a centered goal-resume picker blocks input even when the composer is visible behind it', async () => {
   const menu = [
     'Earlier transcript          Resume paused goal?',
@@ -143,6 +170,37 @@ test('a centered goal-resume picker blocks input even when the composer is visib
   node.codexScreen = async () => screen;
   await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_goal_resume_required' });
   node.codexScreen = async () => ({ ...screen, cursor: 7, x: 2 });
+  await node.requireEmptyCodexComposer({ pane: '%1' });
+});
+
+test('Codex blocks input only while its file preview has focus', async () => {
+  const divider = '\x1b[2m│\x1b[0m';
+  const tab = (style) => '\x1b[0;1;' + style + 'm preview.txt ×\x1b[0m           +';
+  const footer = ' \x1b[1m↑/↓\x1b[0m read · \x1b[1mf3\x1b[0m find · Tab link';
+  const split = (style, composer, controls = footer) => [
+    ' '.repeat(80) + divider.slice(0, -4) + tab(style),
+    ' '.repeat(80) + divider + ' 1 preview contents',
+    composer + '  ' + divider + ' 2 more file contents',
+    ' '.repeat(80) + divider + controls,
+  ].join('\n') + '\n';
+  const focused = { text: split(7, '\x1b[2m›\x1b[0m'), cursor: 3, x: 79, cols: 123 };
+  assert.equal(codexInputBlock(codexInputScreen(focused)), 'preview_focus');
+  for (const controls of [' Type to find · full transcript · esc cancel', ' v mark · enter/q close']) {
+    assert.equal(codexInputBlock(codexInputScreen({ ...focused, text: split(7, '›', controls) })), 'preview_focus');
+  }
+  const narrow = { text: tab(7).replace('\x1b[0;1;', '\x1b[1;') + '\n 1 preview contents\n' + footer, cursor: 2, x: 65, cols: 88 };
+  assert.equal(codexInputBlock(codexInputScreen(narrow)), 'preview_focus');
+  const chat = { ...focused, text: split(4, codexPlaceholder), cursor: 2, x: 2 };
+  assert.equal(codexInputBlock(codexInputScreen(chat)), null);
+  assert.equal(codexComposer(codexInputScreen(chat)), '');
+  assert.equal(codexComposer(codexInputScreen({ ...chat, text: split(4, codexPrompt + 'Local draft') })), 'Local draft');
+  const otherPane = { ...focused, text: split(7, '›', ' esc back · ^x - hide pane') };
+  assert.equal(codexInputBlock(codexInputScreen(otherPane)), null);
+
+  const node = new LocalNode({});
+  node.agentScreen = async () => focused;
+  await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_preview_focused' });
+  node.agentScreen = async () => chat;
   await node.requireEmptyCodexComposer({ pane: '%1' });
 });
 
@@ -509,32 +567,33 @@ test('assignment and report links resolve only the live sender with the right ow
   assert.equal(sender('assignment', member, { pane: '%2' }, [other]), null);
 });
 
-test('history folding keeps five user turns open by default and honors a custom count across pages', () => {
+test('user messages and rendered cards share the history folding boundary across pages', () => {
   const message = (id, role, workbench) => ({ id, role, workbench });
-  const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });
+  const bracket = { ...message(40, 'user', { kind: 'bracketNotice', title: 'Note', headerLength: 7 }), text: '[Note]\nDetails' };
   const rows = new Map();
-  const append = (...page) => page.forEach((row) => rows.set(row.id, row));
-  const limits = (turns = 3) => [...historicalMessageLimits(rows, turns)]
+  const cards = new Map();
+  const append = (...page) => {
+    for (const row of page) {
+      rows.set(row.id, row);
+      const card = workbenchMessage(row, null, [], roleText);
+      if (card) cards.set(row.id, card);
+    }
+  };
+  const limits = (turns) => [...historicalMessageLimits(rows, cards, turns)]
     .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
     .sort(([left], [right]) => left - right);
-  append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
-    report(80, '%1', 'Renamed'), message(90, 'workbench', { kind: 'status' }));
+  append(message(50, 'user'), message(60, 'workbench', { kind: 'report' }),
+    message(70, 'workbench', { kind: 'task', id: 7, title: 'Task' }),
+    message(75, 'assistant'), message(90, 'workbench', { kind: 'status' }));
   assert.deepEqual(limits(), []);
-  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'), message(30, 'user'));
-  assert.deepEqual(limits(), []);
-  append(message(100, 'user'), message(110, 'assistant'), report(120, '%1'), report(130, null));
-  assert.deepEqual(limits(), []);
-  append(message(140, 'user'), message(145, 'assistant'), report(146, '%1'), report(147, '%1'));
-  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1]]);
-  append(message(2, 'user'), message(5, 'assistant'), message(150, 'workbench', { kind: 'assignment' }));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1]]);
-  append(message(160, 'user'));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [30, 3, 3], [50, 12, 6],
-    [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
-  assert.deepEqual([...historicalMessageLimits(rows)].map(([id]) => id), [2, 5]);
+  append(message(20, 'user'), message(25, 'assistant'), message(30, 'workbench', { kind: 'assignment' }), bracket);
+  assert.deepEqual(limits(), [[20, 3, 3], [25, 12, 6]]);
+  assert.deepEqual(limits(3), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3]]);
+  assert.deepEqual(limits(1), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3], [50, 3, 3], [60, 1, 1]]);
   assert.deepEqual(limits(7), []);
-  assert.ok(limits(1).some(([id]) => id === 140));
-  assert.ok(!limits(1).some(([id]) => id === 160));
+  append(message(95, 'workbench', { kind: 'watch', title: 'Run' }),
+    message(96, 'workbench', { kind: 'confirmation' }), message(97, 'workbench', { kind: 'inbox' }));
+  assert.deepEqual(limits(3).slice(-3), [[60, 1, 1], [70, 3, 3], [75, 12, 6]]);
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
@@ -637,6 +696,64 @@ test('Codex history is tied to an exact rollout and only returns visible text', 
   const archived = await node.request('history', { thread: session, archivedKind: 'codex', before: latest.before });
   assert.deepEqual(archived.messages, earlier.messages);
 
+});
+
+test('Codex history hides only the attached selected skill instructions', async (t) => {
+  const directory = await scratch(t);
+  const session = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const target = join(directory, 'sessions', '2026', '01', '01');
+  await mkdir(target, { recursive: true });
+  const skillKind = 'skills.selected_skill_instructions';
+  const skill = '<skill>\n<name>example</name>\n<path>/fixture/example/SKILL.md</path>\nHidden instructions\n</skill>';
+  const prompt = 'Use $example to check this.';
+  const input = (text) => ({ type: 'input_text', text });
+  const message = (content, kinds) => ({
+    type: 'response_item',
+    payload: { type: 'message', role: 'user', content, ...(kinds && {
+      internal_chat_message_metadata_passthrough: { content_item_kinds: kinds },
+    }) },
+  });
+  const rows = [
+    { type: 'session_meta', payload: { id: session } },
+    message([input(prompt)], ['user.text']),
+    message([input(skill)], [skillKind]),
+    message([input(skill), input('Keep the rest.')], [skillKind, 'user.text']),
+    message([input(skill), { type: 'input_image', image_url: 'data:image/png;base64,AA==' }], [skillKind, 'user.image']),
+    message([input(skill)], ['user.text']),
+    message([input(skill)]),
+    message([input('Keep text with unaligned metadata.')], [skillKind, 'user.text']),
+  ];
+  const filename = join(target, 'rollout-date-' + session + '.jsonl');
+  await writeFile(filename, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const history = new History(directory);
+  const { messages } = await history.page(session);
+  assert.deepEqual(messages.map(({ text, images }) => ({ text, images: images || 0 })), [
+    { text: prompt, images: 0 },
+    { text: 'Keep the rest.', images: 0 },
+    { text: '', images: 1 },
+    { text: skill, images: 0 },
+    { text: skill, images: 0 },
+    { text: 'Keep text with unaligned metadata.', images: 0 },
+  ]);
+  const { messages: rich } = await history.page(session, undefined, { includeSkills: true });
+  const attached = { name: 'example', index: 0 };
+  assert.deepEqual(rich[1], { role: 'skill', id: rich[1].id, skills: [attached] });
+  assert.deepEqual(rich[2].skills, [attached]);
+  assert.deepEqual(rich[3].skills, [attached]);
+  assert.equal(rich[4].skills, undefined);
+  assert.ok(!JSON.stringify(rich.slice(0, 4)).includes('Hidden instructions'));
+  assert.deepEqual(await history.skill(session, rich[1].id, 0), { name: 'example', text: 'Hidden instructions' });
+  await assert.rejects(history.skill(session, rich[1].id, 1), { status: 404 });
+  await assert.rejects(history.skill(session, rich[4].id, 0), { status: 404 });
+  await assert.rejects(history.skill('01ec2bec-254a-40b3-9e16-e386daa251a2', rich[1].id, 0, filename), { status: 404 });
+
+  const node = new LocalNode({});
+  const agent = { id: 'fixture', thread: session, chat: true, kind: 'codex' };
+  node.history = history;
+  node.catalog = async () => ({ agents: [agent] });
+  const query = { agent: agent.id, thread: session, message: rich[1].id, index: 0 };
+  assert.deepEqual(await node.request('history-skill', query), { name: 'example', text: 'Hidden instructions' });
+  await assert.rejects(node.request('history-skill', { ...query, agent: 'other' }), { status: 404 });
 });
 
 test('Workbench direction messages project readable reports and preserve ordinary prompts', () => {
@@ -2102,8 +2219,14 @@ test('Kanban notifications become task cards while quotations stay as user text'
   const original = { id: 5, role: 'user', text: notice };
   const quoted = { ...original, text: notice + '\n\n这个消息看起来没有渲染成卡片' };
   const wrongId = { ...original, text: notice.replace('show 12', 'show 21') };
-  const [card, crlf, ordinary, invalid] = workbenchHistoryMessages([
-    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId,
+  const update = { ...original, text: [
+    '[Workbench Task · 12 · revision 3]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
+    '本次更新内容。', '',
+    'View this card with tmux-agent-workbench kanban show 12. Do not reply or update the card just to acknowledge this notice.',
+  ].join('\r\n') };
+  const mismatchedUpdate = { ...update, text: update.text.replace('show 12', 'show 21') };
+  const [card, crlf, ordinary, invalid, compact, invalidUpdate] = workbenchHistoryMessages([
+    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId, update, mismatchedUpdate,
   ]);
   const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
   assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
@@ -2111,6 +2234,28 @@ test('Kanban notifications become task cards while quotations stay as user text'
   assert.deepEqual(crlf.workbench, metadata);
   assert.strictEqual(ordinary, quoted);
   assert.strictEqual(invalid, wrongId);
+  assert.deepEqual(compact, { ...update, role: 'workbench', text: '本次更新内容。', workbench: { ...metadata, revision: 3 } });
+  assert.strictEqual(invalidUpdate, mismatchedUpdate);
+});
+
+test('Executor retirement notifications use the task card only when the notice matches the task and revision', () => {
+  const body = 'The Owner accepted the result and asked you to reflect and end your Executor session.\n'
+    + "Record lessons and unresolved follow-up with tmux-agent-workbench kanban retire 73 --revision 4 --note 'Reflection'. "
+    + 'Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.';
+  const notice = { id: 88, role: 'user', text: '[Workbench Task · 73 · revision 4]\n独立速度档位\n\n' + body };
+  const unrelated = [
+    { ...notice, text: notice.text.replace('retire 73', 'retire 79') },
+    { ...notice, text: notice.text.replace('--revision 4', '--revision 5') },
+    { ...notice, text: notice.text + '\n\n用户补充' },
+    { ...notice, images: 1 },
+  ];
+  const [card, crlf, ...unchanged] = workbenchHistoryMessages([
+    notice, { ...notice, text: notice.text.replaceAll('\n', '\r\n') }, ...unrelated,
+  ]);
+  assert.deepEqual(card, { ...notice, role: 'workbench', text: body,
+    workbench: { kind: 'task', id: 73, revision: 4, title: '独立速度档位' } });
+  assert.deepEqual(crlf.workbench, card.workbench);
+  for (const [index, message] of unchanged.entries()) assert.strictEqual(message, unrelated[index]);
 });
 
 test('Kanban assignees resolve by direction and thread with same-name Agents', () => {
@@ -2503,11 +2648,18 @@ test('history and the conversation queue omit legacy roster notices while keepin
     + '[{"pane":"%3","title":"Build","state":"blocked","blockedReason":"hook_review"}]';
   const blocker = roster + '\nUse direction status for the live roster. These members just became blocked.';
   const thread = '28ed0471-72fb-4fe9-9611-db0d9ce784b1';
+  const messageId = '7d41d6a3-4269-40bc-8dc4-4735619abf2a';
+  const updateText = 'Only the update.\n\n- Verification **passed**.';
+  const update = '[Workbench message] ' + JSON.stringify({
+    version: 1, id: messageId, type: 'task.updated', recipient: { thread },
+    sender: { role: 'executor', title: 'Build' }, task: { id: 12, revision: 3, title: 'Review' },
+    instruction: 'This instruction is for the Agent.',
+  }) + '\n' + updateText;
   const confirmation = { id: 'answer-request', title: 'Choose a target', state: 'pending' };
   const local = {
     request(method, { before }) {
       if (method === 'confirmations') return { items: [confirmation] };
-      if (method === 'chat-queue') return { thread, items: [{ text: blocker }, { text: 'A queued instruction' }] };
+      if (method === 'chat-queue') return { thread, items: [{ text: blocker }, { text: 'A queued instruction' }, { text: update }] };
       assert.equal(method, 'history');
       if (before) return { before: null, messages: [user(12, roster)] };
       return { before: 19, messages: [
@@ -2517,6 +2669,7 @@ test('history and the conversation queue omit legacy roster notices while keepin
         user(23, 'Example roster:\n' + roster),
         user(24, '[Workbench direction · subagent updates]\n[{"pane":"%3","state":"done"}]'),
         user(25, blocker),
+        user(26, update),
       ] };
     },
     cleanup() {},
@@ -2529,17 +2682,62 @@ test('history and the conversation queue omit legacy roster notices while keepin
     assert.equal(response.status, 200);
     return response.json();
   };
-  const latest = await get('/api/history');
+  const latest = await get('/api/history?thread=' + thread);
   assert.equal(latest.before, 19);
-  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23]);
+  assert.deepEqual(latest.messages.map(({ id }) => id), [21, 22, 23, 26]);
   assert.deepEqual(latest.messages[0].workbench, { kind: 'report', pane: '%3', title: 'Build' });
   assert.equal(latest.messages[1].workbench.kind, 'assignment');
   assert.equal(latest.messages[2].text, 'Example roster:\n' + roster);
+  const card = { role: 'workbench', text: updateText, workbench: {
+    messageId, kind: 'task', type: 'task.updated', id: 12, revision: 3, title: 'Review',
+  } };
+  assert.deepEqual(latest.messages[3], { id: 26, ...card });
   assert.deepEqual(await get('/api/history?before=19'), { before: null, messages: [] });
   assert.deepEqual(await get('/api/chat-queue?agent=test&pane=1.2.3.4&thread=' + thread), {
-    thread, items: [{ role: 'user', text: 'A queued instruction' }],
+    thread, items: [{ role: 'user', text: 'A queued instruction' }, card],
   });
   assert.deepEqual(await get('/api/confirmations'), { items: [confirmation] });
+});
+
+test('versioned collaboration messages keep Markdown separate from protocol metadata', () => {
+  const recipient = { direction: 'd402add4-a2b7-4459-9bd4-30a747589d70', thread: '8ea733c8-1541-4fbe-9d30-1b0c44cf6831' };
+  const sender = { ...recipient, role: 'owner', pane: '%12', title: '发布方向', thread: '593a9f3e-8399-4e54-9f08-9cf108379aa9' };
+  const messageId = '7f6f7887-0383-4605-b346-1447ae12532b';
+  const confirmation = 'dff68e1f-43bf-4363-a076-90781f21fd71';
+  const task = { id: 22, revision: 3, title: 'Release' };
+  const text = '[Workbench Task · 42 · revision 1]\n**Example**\n\nApply this answer as discussed.';
+  const input = (type, extra = {}) => ({
+    role: 'user', text: '[Workbench message] ' + JSON.stringify({
+      version: 1, id: messageId, type, sender, recipient, ...extra,
+    }) + '\n' + text,
+  });
+  const rows = [
+    input('direction.assigned'),
+    input('direction.reported', { sender: { ...sender, role: 'executor' } }),
+    input('task.assigned', { task }),
+    input('task.retirement-requested', { task }),
+    input('confirmation.resolved', {
+      id: confirmation + ':' + recipient.thread, confirmation, title: 'Release?', question: 'Which host?',
+    }),
+  ];
+  const cards = workbenchHistoryMessages(rows, { thread: recipient.thread });
+  assert.deepEqual(cards.map(({ workbench }) => workbench.kind), ['assignment', 'report', 'task', 'task', 'confirmation']);
+  assert.ok(cards.every((card) => card.role === 'workbench' && card.text === text));
+  assert.equal(cards[0].workbench.title, sender.title);
+  assert.equal(cards[0].workbench.senderThread, sender.thread);
+  assert.equal(cards[4].workbench.question, 'Which host?');
+  const agent = { id: 'original', thread: sender.thread, pane: { key: '1.2.3.4', pane: '%12' }, direction: sender.direction };
+  assert.equal(workbenchMessageSender(cards[0], { id: 'recipient', ...recipient }, [agent]), agent);
+  assert.equal(workbenchMessageSender(cards[0], { id: 'recipient', ...recipient }, [{ ...agent, thread: recipient.thread }]), null);
+  const raw = [
+    input('task.updated', { version: 2, task }),
+    input('task.unknown', { task }),
+    input('task.updated', { task: { ...task, revision: 0 } }),
+    input('direction.assigned', { recipient: { ...recipient, thread: sender.thread } }),
+    { role: 'user', text: '[Workbench message] {\nExample' },
+    { ...rows[0], images: 1 },
+  ];
+  assert.deepEqual(workbenchHistoryMessages(raw, { thread: recipient.thread }), raw);
 });
 
 test('history recognizes structured collaboration notices and leaves quoted or incomplete text as user messages', () => {
@@ -2619,6 +2817,7 @@ test('gateway protects data and accepts an outbound node handshake only after en
     assert.equal(gateway.address.address, '127.0.0.1');
     assert.equal((await fetch(address + '/api/workspace')).status, 401);
     assert.equal((await fetch(address + '/api/history-tool-result')).status, 401);
+    assert.equal((await fetch(address + '/api/history-skill')).status, 401);
     const invitationEndpoint = address + '/api/passkeys/invitations';
     for (const [requestOrigin, expected] of [[origin, 401], ['https://untrusted.example', 403]]) {
       for (const endpoint of [invitationEndpoint, address + '/api/close', address + '/api/file-preview']) {
@@ -2660,11 +2859,13 @@ test('gateway protects data and accepts an outbound node handshake only after en
     const fileRequest = { node: 'remote', agent: 'fixture', pane: '1.2.3.4', thread: 'fixture-thread', path: 'example.md' };
     const resultRequest = { agent: 'fixture', thread: 'fixture-thread', call: '123', result: '456' };
     const resultReply = { output: 'fixture command output', exitCode: 0 };
+    const skillRequest = { agent: 'fixture', thread: '01944000-1111-7777-aaaa-555555555555', message: '789', index: '0' };
+    const skillReply = { name: 'example', text: '# Recorded skill instructions' };
     const requests = [];
     const connected = new Promise((resolve) => {
       connector = runConnector(config, { ...local, close: resolve, request(method, args) {
         requests.push({ method, args });
-        return method === 'history-tool-result' ? resultReply : fileReply;
+        return { 'history-tool-result': resultReply, 'history-skill': skillReply, 'file-preview': fileReply }[method];
       } }, controller.signal);
     });
     await delay(130);
@@ -2680,9 +2881,16 @@ test('gateway protects data and accepts an outbound node handshake only after en
     assert.equal(result.status, 200);
     assert.equal(result.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await result.json(), resultReply);
+    const skill = await fetch(address + '/api/history-skill?' + new URLSearchParams({ node, ...skillRequest }), {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(skill.status, 200);
+    assert.equal(skill.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await skill.json(), skillReply);
     assert.deepEqual(requests, [
       { method: 'file-preview', args: { ...expectedArgs, allowOutsideWorkspace: true } },
       { method: 'history-tool-result', args: resultRequest },
+      { method: 'history-skill', args: skillRequest },
     ]);
     controller.abort();
     await connected;
@@ -2691,6 +2899,60 @@ test('gateway protects data and accepts an outbound node handshake only after en
     await connector;
     await gateway.close();
   }
+});
+
+test('a gateway restart drains HTTP and restores both paired nodes without reconnecting them manually', { timeout: 25_000 }, async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('owner').split(';')[0];
+  const requests = Array.from({ length: 2 }, () => ({ entered: Promise.withResolvers(), response: Promise.withResolvers() }));
+  let submitted = 0;
+  const local = { cleanup() {}, close() {}, request(method) {
+    if (method !== 'usage') return { snapshotAvailable: true, agents: [] };
+    const request = requests[submitted++];
+    request.entered.resolve();
+    return request.response.promise;
+  } };
+  const start = (port) => startServer({ store, local, localName: 'gateway', origin, listen: '127.0.0.1:' + port });
+  let gateway = await start(0);
+  const { port } = gateway.address;
+  const address = 'http://127.0.0.1:' + port;
+  const controller = new AbortController();
+  const peers = ['laptop', 'devbox'];
+  const connections = peers.map((id) => runConnector({ ...store.enroll(store.issue('node', id)), gateway: address },
+    { ...local, request: () => ({ snapshotAvailable: true, agents: [] }) }, controller.signal));
+  t.after(async () => {
+    for (const request of requests) request.response.resolve({});
+    controller.abort();
+    await Promise.all([...connections, gateway.close()]);
+  });
+
+  const get = (path) => fetch(address + path, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(8000) });
+  const waitForSnapshots = async () => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const { nodes } = await (await get('/api/workspace')).json();
+      if (peers.every((id) => nodes.some((node) => node.id === id && node.state === 'online' && node.snapshotAvailable))) return;
+      await delay(50);
+    }
+    assert.fail('The paired nodes did not restore their snapshots.');
+  };
+  await waitForSnapshots();
+  const fast = get('/api/usage');
+  await requests[0].entered.promise;
+  const stalled = get('/api/usage').catch((error) => error);
+  await requests[1].entered.promise;
+  const shutdown = gateway.close();
+  requests[0].response.resolve({ usage: 'finished' });
+  assert.deepEqual(await (await fast).json(), { usage: 'finished' });
+  // Keep the slow handler pending until shutdown returns. A client-side timeout
+  // would give a false pass, so the final request assertion checks its cause.
+  await Promise.race([shutdown, delay(6500, null, { ref: false }).then(() => assert.fail('Shutdown waited on a stalled request.'))]);
+  assert.equal((await stalled).cause?.code, 'UND_ERR_SOCKET');
+  assert.equal(gateway.close(), shutdown);
+  gateway = await start(port);
+  await waitForSnapshots();
 });
 
 test('paired history returns complete records within the wire budget and keeps the node online', async (t) => {

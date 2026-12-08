@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import test from 'node:test';
 import { Auth } from '../auth.mjs';
 import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
-import { requirePeerTaskCall, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
+import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
 import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
@@ -44,6 +45,57 @@ async function eventually(check) {
   }
   assert.fail('Expected state change.');
 }
+
+test('a gateway restart resumes an interrupted handoff and retries each notification independently', async (t) => {
+  const path = await scratch(t);
+  const calls = [];
+  const delivered = [];
+  const pending = ['previous-owner', 'next-owner', 'executor'].map((key) =>
+    ({ task: 72, key, node: 'peer', handoff: true }));
+  let failHandoff = true;
+  let failQueue = true;
+  const local = {
+    async kanbanCall(input) {
+      calls.push(input);
+      if (input.mode === 'handoff' && failHandoff) throw new Error('Board temporarily unavailable');
+      if (input.mode === 'pending') return { deliveries: pending.slice() };
+      if (input.mode === 'ack-handoff') pending.splice(pending.findIndex(({ key }) => key === input.key), 1);
+      return {};
+    },
+  };
+  const lookup = () => ({
+    async request(method, { notice }) {
+      assert.equal(method, 'kanban-call');
+      if (notice.key === 'executor' && failQueue) throw new Error('Executor temporarily unavailable');
+      delivered.push(notice.key);
+      return { queued: true };
+    },
+  });
+  const move = { node: 'peer', pane: '%13', session: '$6',
+    receipt: { id: 'move-uuid', thread: 'thread-uuid', source: 'from', sourceName: 'From',
+      destination: 'to', destinationName: 'To' } };
+  const gateway = new SharedTasks(local, lookup, () => ['peer'], path);
+  await assert.rejects(gateway.handoff('move', move), /temporarily unavailable/);
+  gateway.stop();
+  assert.deepEqual(gateway.pendingHandoff('move'), move);
+  failHandoff = false;
+
+  const restarted = new SharedTasks(local, lookup, () => ['peer'], path);
+  t.after(() => restarted.stop());
+  assert.deepEqual(restarted.pendingHandoff('move'), move);
+  restarted.schedule();
+  await eventually(() => pending.length === 1);
+  assert.equal(restarted.pendingHandoff('move'), undefined);
+  assert.deepEqual(calls.filter(({ mode }) => mode === 'handoff'), Array(2).fill({
+    mode: 'handoff', id: 'move-uuid', thread: 'thread-uuid',
+    source: { direction: 'from', name: 'From', node: 'peer' },
+    destination: { direction: 'to', name: 'To', node: 'peer' },
+  }));
+  failQueue = false;
+  restarted.schedule();
+  await eventually(() => pending.length === 0);
+  assert.deepEqual(delivered, ['previous-owner', 'next-owner', 'executor']);
+});
 
 test('the private bridge uses one bounded JSON line and leaves the marker on shutdown', async (t) => {
   const path = await scratch(t);
@@ -108,6 +160,15 @@ test('gateway and connector bind paired identity, discover targets and deliver o
   const calls = [];
   const remoteCalls = [];
   const pending = [];
+  const delivery = {
+    task: 1, key: 'e4bc7ace-6fbe-43ef-a695-f48de4008776', node: 'other', direction: 'remote-id',
+    body: '[Workbench Task · 1 · revision 3]\nReview',
+    envelope: {
+      version: 1, id: 'e4bc7ace-6fbe-43ef-a695-f48de4008776', type: 'task.updated',
+      sender: { role: 'executor', title: 'Gateway Worker' }, recipient: { node: 'other', direction: 'remote-id' },
+      task: { id: 1, revision: 3, title: 'Review' }, body: '**Ready for review.**',
+    },
+  };
   let queueFailures = 1;
   const local = {
     cleanup() {},
@@ -128,7 +189,7 @@ test('gateway and connector bind paired identity, discover targets and deliver o
         default:
           calls.push(input);
           if (input.command?.command === 'update') {
-            pending.push({ task: 1, key: 'review:1:3', node: 'other', direction: 'remote-id', body: 'Review' });
+            pending.push(delivery);
           }
           return { accepted: true };
       }
@@ -201,7 +262,8 @@ test('gateway and connector bind paired identity, discover targets and deliver o
     assert.equal(assignment.actor.node, 'other');
     assert.deepEqual(assignment.owner, { direction: 'remote-id', name: 'Peer', node: 'other' });
     await eventually(() => pending.length === 0);
-    assert.equal(remoteCalls.filter(({ mode }) => mode === 'queue').length, 2);
+    assert.deepEqual(remoteCalls.filter(({ mode }) => mode === 'queue').map(({ notice }) => notice),
+      [delivery, delivery]);
     assert.equal(calls.filter(({ mode }) => mode === 'ack').length, 1);
 
     const own = { command: 'create', title: 'Direct intake', description: 'Verify the direction', node: 'local' };
@@ -232,6 +294,78 @@ test('gateway and connector bind paired identity, discover targets and deliver o
   }
   await assert.rejects(stat(connectorPath), { code: 'ENOENT' });
   assert.equal(JSON.parse(await readFile(connectorMarker)), 'connector');
+});
+
+test('hosted subdirections validate the exact Owner and are included in its close preview', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'peer'));
+  const webOrigin = 'https://workbench.example';
+  store.writeKeys([{ id: 'user' }, { id: 'peer-only', grant: { role: 'operator', nodes: ['peer'] } }]);
+  const auth = new Auth(store, new URL(webOrigin));
+  const cookie = (id) => auth.issueSession(id).split(';')[0];
+  const user = cookie('user');
+  const peerOnly = cookie('peer-only');
+  const direction = randomUUID();
+  const ownerPane = { key: '1.2.3.4', session: '$1', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'owner', title: 'Original direction', direction, expert: true, pane: ownerPane, state: 'idle' };
+  const hostedPane = { key: '5.6.7.8', session: '$9', pane: '%7', direction, directionSubowner: true, directionHostOwner: 'local' };
+  const executor = { id: 'executor', title: 'Hosted', direction, pane: hostedPane, state: 'idle' };
+  const launches = [];
+  const boot = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
+  let capable = false;
+  const local = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: () => ({ deliveries: [] }),
+    request(method) {
+      assert.equal(method, 'catalog');
+      return { snapshotAvailable: true, agents: [owner] };
+    },
+  };
+  const peer = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('connector'), kanbanCall: () => ({}),
+    request(method, args) {
+      if (method === 'catalog') return { hostedSubdirectionCreation: capable, snapshotAvailable: true,
+        agents: launches.length ? [executor] : [] };
+      assert.equal(method, 'add-subdirection');
+      launches.push(args);
+      return { pane: hostedPane, paneId: hostedPane.pane };
+    },
+  };
+  const server = await startServer({
+    local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: webOrigin,
+  });
+  const origin = 'http://127.0.0.1:' + server.address.port;
+  config.gateway = origin;
+  const post = (route, payload, session = user) => fetch(origin + route, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: webOrigin, cookie: session }, body: JSON.stringify(payload),
+  });
+  const payload = { node: 'peer', name: 'Hosted', requestId: randomUUID(),
+    owner: { node: 'local', direction, session: '$1', agent: owner.id, pane: ownerPane.key } };
+  const controller = new AbortController();
+  let connector;
+  try {
+    assert.equal((await post('/api/subdirections', payload)).status, 503);
+    connector = runConnector(config, peer, controller.signal, { sharedTasks: true });
+    await eventually(async () => (await (await fetch(origin + '/api/workspace', { headers: { cookie: user } })).json()).nodes
+      ?.find((item) => item.id === 'peer' && item.state === 'online'));
+    assert.equal((await post('/api/subdirections', payload)).status, 503);
+    capable = true;
+    assert.equal((await post('/api/subdirections', { node: 'peer', hostOwner: 'local', direction })).status, 400);
+    assert.equal((await post('/api/subdirections', payload, peerOnly)).status, 403);
+    assert.equal((await post('/api/subdirections', { ...payload, owner: { ...payload.owner, pane: '5.6.7.8' } })).status, 409);
+    assert.deepEqual(launches, []);
+    const created = await post('/api/subdirections', payload);
+    assert.equal(created.status, 201);
+    assert.deepEqual((await created.json()).pane, hostedPane);
+    assert.deepEqual(launches, [{ direction, name: 'Hosted', requestId: payload.requestId, hostOwner: 'local' }]);
+    const preview = await post('/api/close', { node: 'local', scope: 'agent', agent: owner.id,
+      pane: ownerPane.key, previewDirection: true });
+    assert.equal(preview.status, 200);
+    assert.equal((await preview.json()).executorCount, 1);
+  } finally {
+    controller.abort();
+    try { await connector; } finally { await server.close(); }
+  }
 });
 
 test('Web task APIs scope queues by node and route linked confirmations to their assigned node', async (t) => {

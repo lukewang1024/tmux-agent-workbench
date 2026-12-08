@@ -64,6 +64,7 @@
     <symbol id="icon-shield" viewBox="0 0 24 24"><path d="M12 3 20 6v6c0 4-3 7-8 9-5-2-8-5-8-9V6l8-3Zm-3 9 2 2 4-4"/></symbol>
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
     <symbol id="icon-select" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+    <symbol id="icon-select-text" viewBox="0 0 24 24"><path d="M9 4v16m-3-16h6m-6 16h6m1-12h5m-5 4h5m-5 4h5"/></symbol>
     <symbol id="icon-reply" viewBox="0 0 24 24"><path d="m9 6-5 5 5 5M4 11h9a6 6 0 0 1 6 6v1"/></symbol>
     <symbol id="icon-share" viewBox="0 0 24 24"><path d="M12 15V3m-4 4 4-4 4 4M7 11H5v9h14v-9h-2"/></symbol>
     <symbol id="icon-pin" viewBox="0 0 24 24"><path d="m15.5 3 5.5 5.5-4 1.5-3 4v3l-1.5 1.5-7-7L7 10h3l4-3Zm-6 11.5L4 20"/></symbol>
@@ -139,7 +140,7 @@
               <svg class="glyph" aria-hidden="true"><use href="#icon-queue"></use></svg><span aria-hidden="true"></span>
             </button>
             <button class="row-action" id="chat-provider-terminal" type="button" aria-label="{{openTerminal}}" data-tooltip="{{openTerminal}}"
-                    aria-haspopup="dialog" aria-controls="agent-terminal" hidden>
+                    aria-controls="link-panel" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-terminal"></use></svg>
             </button>
             <button class="row-action" id="chat-menu" type="button" aria-label="{{itemActions}}" data-tooltip="{{itemActions}}" aria-haspopup="dialog" aria-expanded="false" hidden>
@@ -156,7 +157,7 @@
                 <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
               </button>
             </div>
-            <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openLinkPreview}}" data-tooltip="{{openLinkPreview}}" hidden>
+            <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openRightPanel}}" data-tooltip="{{openRightPanel}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-preview-panel"></use></svg>
             </button>
             <button class="secondary" id="new-shell" type="button" hidden><svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>{{newTerminal}}</button>
@@ -254,10 +255,10 @@
           <div class="panel terminal-panel" id="term" aria-label="{{terminal}}" hidden>
             <div class="terminal">
               <div class="terminal-bar">
-                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state">{{connecting}}</span>
-                <button type="button" class="control" id="control" aria-pressed="false" disabled>{{enableInput}}</button>
+                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state" data-terminal-state>{{connecting}}</span>
+                <button type="button" class="control" id="control" data-terminal-control aria-pressed="false" disabled>{{enableInput}}</button>
               </div>
-              <div class="terminal-screen" id="term-screen" aria-label="{{paneOutput}}"></div>
+              <div class="terminal-screen" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
             </div>
             <div class="keys" role="group" aria-label="{{terminalShortcuts}}">
               <button type="button" data-key="Esc" disabled>Esc</button>
@@ -273,7 +274,7 @@
               <button type="button" data-key="→" aria-label="{{arrowRight}}" disabled>→</button>
               <button type="button" data-key="PageDown" aria-label="{{pageDown}}" disabled>PgDn</button>
             </div>
-            <form class="term-entry" id="term-form" hidden>
+            <form class="term-entry" id="term-form" data-terminal-form hidden>
               <input id="term-input" autocomplete="off" aria-label="{{terminalText}}" placeholder="{{terminalText}}">
               <button class="secondary" type="submit">{{enter}}</button>
             </form>
@@ -289,26 +290,26 @@
           </div>
         </section>
         <div class="panel-separator" data-resize-panel="preview" role="separator" aria-orientation="vertical"
-             aria-controls="link-panel" aria-label="{{resizePreview}}" tabindex="0"></div>
-        <aside class="link-panel" id="link-panel" aria-label="{{linkPreview}}" hidden>
+             aria-controls="link-panel" aria-label="{{resizeRightPanel}}" tabindex="0"></div>
+        <aside class="link-panel" id="link-panel" aria-label="{{rightPanel}}" hidden>
           <header class="toolbar link-bar">
             <button id="back-link-panel" type="button" aria-label="{{backToConversation}}"></button>
-            <button class="row-action link-panel-close" id="close-link-panel" type="button" aria-label="{{closeLinkPreview}}" data-tooltip="{{closeLinkPreview}}">
+            <button class="row-action link-panel-close" id="close-link-panel" type="button" aria-label="{{closeRightPanel}}" data-tooltip="{{closeRightPanel}}">
               <svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg>
             </button>
             <div class="link-tab-slot">
-              <div class="link-tabs" id="link-tabs" role="tablist" aria-label="{{linkTabs}}"></div>
+              <div class="link-tabs" id="link-tabs" role="tablist" aria-label="{{rightPanelTabs}}"></div>
               <button class="picker-button link-tab-trigger" id="link-tab-trigger" type="button" popovertarget="link-tab-picker" aria-controls="link-tab-picker" aria-expanded="false" data-tooltip-overflow=".picker-value">
                 <span class="picker-value"></span>
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
-              <div class="link-tab-picker scrollable" id="link-tab-picker" popover="auto" role="group" aria-label="{{linkTabs}}"></div>
+              <div class="link-tab-picker scrollable" id="link-tab-picker" popover="auto" role="group" aria-label="{{rightPanelTabs}}"></div>
             </div>
             <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" data-tooltip="{{openInBrowser}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-external"></use></svg>
             </a>
           </header>
-          <p class="empty" id="link-preview-empty" hidden>{{noPreviewTabs}}</p>
+          <p class="empty" id="link-preview-empty" hidden>{{noRightPanelTabs}}</p>
           <div class="link-pages" id="link-pages"></div>
         </aside>
       </div>
@@ -324,18 +325,6 @@
         </div>
       </section>
     </div>
-    <dialog id="agent-terminal" class="agent-terminal" aria-labelledby="agent-terminal-heading">
-      <header class="agent-terminal-header">
-        <div>
-          <h2 id="agent-terminal-heading">{{terminal}}</h2>
-          <p id="agent-terminal-target"></p>
-        </div>
-        <button class="secondary" id="agent-terminal-back" type="button" autofocus>
-          <svg class="glyph" aria-hidden="true"><use href="#icon-back"></use></svg>{{backToConversation}}
-        </button>
-      </header>
-      <p class="message-error agent-terminal-error" id="agent-terminal-error" role="status" hidden></p>
-    </dialog>
     <dialog class="overlay" id="settings-dialog" aria-labelledby="settings-heading">
       <section class="sheet settings-sheet" tabindex="-1">
         <header class="sheet-head settings-header">

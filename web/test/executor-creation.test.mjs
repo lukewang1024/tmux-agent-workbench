@@ -127,11 +127,11 @@ test('Add Subdirection waits for a usable conversation and opens the matching Ex
         release();
         await response;
         assert.equal(await progress.isVisible(), true);
-        assert.equal(await page.locator('#agent-terminal').isVisible(), false);
+        assert.equal(await page.locator('#link-panel .side-terminal').isVisible(), false);
         assert.notEqual(await page.locator('#detail-name').textContent(), 'Review');
         ready = true;
         if (hookReview) {
-          await page.locator('#agent-terminal[open][data-target="local/1.2.5.6"]').waitFor();
+          await page.locator('#link-panel .side-terminal[data-target="local/1.2.5.6"]').waitFor();
         } else {
           await page.locator('#detail-name').getByText('Review', { exact: true }).waitFor();
           assert.equal(await page.locator('#chat').isVisible(), true);

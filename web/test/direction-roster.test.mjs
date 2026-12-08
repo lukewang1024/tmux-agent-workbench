@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DirectionRoster } from '../direction-roster.mjs';
+import { directionClosePlan } from '../direction-close.mjs';
 import { directionForest } from '../public/direction-forest.js';
 
 const owner = { id: 'same-id', thread: 'owner-thread', title: 'Owner', kind: 'codex',
@@ -55,6 +56,15 @@ test('a terminated remote Executor survives restart under the task Owner', async
   }], 13_000))[1].terminatedAgents.map(({ terminatedAt }) => terminatedAt), [13_000]);
 });
 
+test('a pending card handoff does not put its live Executor back under the source Owner', () => {
+  const nextOwner = { ...owner, id: 'next-owner', direction: 'new-direction' };
+  const moved = { ...executor, id: 'moved-executor', direction: nextOwner.direction, pane: { pane: '%2' } };
+  const oldAssignment = { ...assignment, executorNode: 'local', executorDirection: owner.direction };
+  const tree = directionForest([node('local', [owner, nextOwner, moved], 1)], [oldAssignment], () => false);
+  assert.deepEqual(tree.find(({ agent }) => agent.id === owner.id).children, []);
+  assert.equal(tree.find(({ agent }) => agent.id === nextOwner.id).children[0].agent, moved);
+});
+
 test('a same-node subdirection retains its tmux parent and cyclic relationships stay visible', () => {
   const parent = { ...executor, id: 'parent', direction: owner.direction, pane: { pane: '%2' } };
   const child = { ...executor, id: 'child', direction: owner.direction, pane: { pane: '%3', directionParent: '%2' } };
@@ -94,4 +104,41 @@ test('dismissing a stopped Owner validates the whole direction before writing di
   assert.equal(roster.dismiss('local', owner.thread, 2000, [assignment], { cascade: 1 }), true);
   assert.deepEqual(new DirectionRoster(path).apply(snapshots, [assignment]).map((machine) =>
     machine.dismissedTerminations.map(({ id }) => id)), [[owner.thread], [executor.thread]]);
+});
+
+test('a manual close suppresses an exit and assignment history across restarts but not the next instance', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'wb-direction-manual-close-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const snapshots = (agents, at) => [node('local', [owner], at), node('remote', agents, at)];
+  const retired = { ...assignment, terminatedAt: 2000 };
+  let roster = new DirectionRoster(path);
+  roster.apply(snapshots([executor], 1000), [assignment]);
+  roster.recordClose('remote', [executor]);
+  roster = new DirectionRoster(path);
+  const closed = roster.apply(snapshots([{ ...executor, exited: true, terminatedAt: 2000 }], 2000), [retired]);
+  assert.deepEqual(closed[1].terminatedAgents, []);
+  assert.equal(directionForest(closed, [retired], () => false)[0].children.length, 0);
+  assert.equal(roster.terminated('remote', executor.thread, 2000, [retired]), null);
+  const replacement = { ...executor, id: 'new-instance' };
+  const reopened = roster.apply(snapshots([replacement], 3000), [assignment]);
+  assert.equal(directionForest(reopened, [assignment], () => false)[0].children[0].agent.id, replacement.id);
+  const naturalExit = roster.apply(snapshots([{ ...replacement, exited: true, terminatedAt: 4000 }], 4000), []);
+  assert.equal(naturalExit[1].terminatedAgents[0].id, replacement.id);
+});
+
+test('direction close plans include pinned remote Executors and keep stopped records separate', () => {
+  const root = { ...owner, pane: { ...owner.pane, key: '1.2.1.4' } };
+  const peer = { ...executor, pane: { ...executor.pane, key: '3.4.1.6' } };
+  const ended = { ...executor, id: 'ended', thread: 'ended-thread', terminatedAt: 1000 };
+  const machines = [node('local', [root], 1), node('remote', [peer], 1, {
+    pinnedAgents: [peer], terminatedAgents: [ended],
+  })];
+  const assignments = [assignment, { ...assignment, executorThread: ended.thread, terminatedAt: 1000 }];
+  const plan = directionClosePlan(machines, assignments, 'local', root);
+  assert.deepEqual(plan.executors.map(({ agent }) => agent.id), [peer.id]);
+  assert.deepEqual(plan.stopped.map(({ agent }) => agent.id), [ended.id]);
+  const newPeer = { ...peer, id: 'new-instance' };
+  assert.notEqual(directionClosePlan([machines[0], node('remote', [newPeer], 2)], assignments, 'local', root).token, plan.token);
+  assert.throws(() => directionClosePlan([machines[0], node('remote', [peer], 2, { state: 'offline' })],
+    assignments, 'local', root), /cannot be verified/);
 });

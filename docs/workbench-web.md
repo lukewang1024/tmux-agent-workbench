@@ -327,6 +327,10 @@ machine-specific credential in the private Web state directory. The connector
 initiates an outbound WebSocket, keeps it alive, and reconnects when the route
 returns. Run it as a user service on Linux or as a LaunchAgent on macOS where
 appropriate. The process needs the Workbench launcher, Node.js, and tmux on PATH.
+For a supervised Linux gateway, use `Restart=on-failure`, `RestartSec=2s`,
+and `TimeoutStopSec=12s`. This gives the gateway time to drain HTTP requests
+and lets the supervisor recover if it cannot finish stopping. Paired connectors
+reconnect with their saved credentials when the gateway starts accepting traffic.
 
 Hosts that have the Workbench core binary and an existing tmux server can run
 the connector with --observe-snapshot. Set WORKBENCH_WEB_CORE to the absolute
@@ -428,6 +432,37 @@ flowchart TD
     Local --> History["Per-node Codex history<br/>history.mjs · history-tools.mjs"]
     Remote --> History
 ```
+
+### Messages between Agents
+
+Workbench uses a versioned JSON envelope for direction assignments and reports,
+task assignments, updates and retirement requests, and confirmation answers.
+The envelope carries `version`, a stable message `id`, a `type`, `sender` and
+`recipient` addresses, and Markdown `body`. Task events include the task ID and
+the revision that generated them. A confirmation answer references the original
+confirmation and includes its question. Pending confirmation requests remain
+in the conversation's activity panel.
+
+Core derives addresses from verified Workbench participants. It checks
+task permissions and revisions in Kanban, binds paired operations to the
+connector's machine, and resolves the live recipient before queueing. Codex
+accepts text, so Workbench projects the JSON metadata onto the first
+`[Workbench message]` line and writes the Markdown body below it. Web uses
+the type to select a card and omits the protocol fields from the visible body.
+The text projection carries display context. Commands and APIs independently
+enforce permissions when applying a change.
+
+Pending task deliveries retain the same ID across retries. A paired connector
+records a receipt when the queue accepts delivery and acknowledges later
+replays of that ID. A queued receipt confirms acceptance into the queue.
+Chat history shows messages after they enter the conversation. The current
+task or confirmation record shows the applied result. Queueing and saving the
+receipt are separate operations, so a crash between them can cause a retry.
+Use the current task revision or confirmation ID when applying an instruction.
+
+The shared Tasks bridge carries the legacy text alongside the envelope so
+older connector cores can continue to receive tasks during an upgrade. Web
+still reads the legacy formats from stored history and older connectors.
 
 ## Verify a local checkout
 

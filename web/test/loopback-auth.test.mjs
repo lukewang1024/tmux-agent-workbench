@@ -320,8 +320,12 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   for (const headers of [view, { Cookie: cookies['local-operator-key'], Origin: origin }]) {
     assert.equal((await post('/api/file-preview', headers, preview)).status, 200);
     assert.equal(requests.at(-1).args.allowOutsideWorkspace, undefined);
+    assert.equal((await post('/api/file-download', headers, { ...preview, offset: 0 })).status, 200);
+    assert.equal(requests.at(-1).method, 'file-download');
+    assert.equal(requests.at(-1).args.allowOutsideWorkspace, undefined);
   }
   assert.equal((await post('/api/file-preview', operate, preview)).status, 403);
+  assert.equal((await post('/api/file-download', operate, preview)).status, 403);
   assert.equal((await post('/api/panes', view, { node: 'local' })).status, 403);
   assert.equal((await post('/api/prompt', view, { node: 'local', pane: '1.2.3.4', text: sensitive })).status, 403);
   assert.equal((await post('/api/passkeys/invitations', view, {})).status, 403);

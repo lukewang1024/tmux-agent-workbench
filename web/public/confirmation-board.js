@@ -1,4 +1,4 @@
-import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindTextareaEnter, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction }) {
   const panel = make('div', 'confirmation-board');
@@ -74,6 +74,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       input.dataset.confirmationControl = 'answer';
       input.rows = 3;
       input.required = true;
+      input.enterKeyHint = 'send';
       input.value = drafts.get(item.id) || '';
       input.placeholder = t('confirmationAnswerPlaceholder');
       const label = make('label', '', t('confirmationAnswer'));
@@ -82,6 +83,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       send.dataset.confirmationControl = 'send';
       send.type = 'submit';
       send.disabled = busy;
+      bindTextareaEnter(input, () => { if (!send.disabled) form.requestSubmit(send); });
       input.addEventListener('input', () => drafts.set(item.id, input.value));
       form.addEventListener('submit', (event) => {
         event.preventDefault();

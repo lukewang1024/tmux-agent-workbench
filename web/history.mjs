@@ -17,6 +17,11 @@ const goalContext = /^\s*<codex_internal_context\s+source="(?:user_goal|goal)"\s
 const contextEnd = '</codex_internal_context>';
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
 const maxHistoryImage = 1024 * 1024;
+const selectedSkillKind = 'skills.selected_skill_instructions';
+const selectedSkillHeader = /^<skill>\r?\n<name>([^<>\r\n]{1,160})<\/name>\r?\n<path>[^<>\r\n]+<\/path>\r?\n/;
+const selectedSkillEnd = '\n</skill>';
+// Even text that expands sixfold under JSON escaping fits the paired-node reply.
+const maxSkillDocument = 256 * 1024;
 
 export function hasThread(id) {
   return typeof id === 'string' && idPattern.test(id);
@@ -244,13 +249,18 @@ const workspaceNoticeHeader = /^\[Workbench (跨方向依赖 · [^\]\r\n]+|#[1-9
 const confirmationNotice = /^\[Workbench confirmation · Resolved · ([0-9a-f-]+)\]\r?\n([^\r\n]+)\r?\n\r?\nQuestion: ([\s\S]+?)\r?\n\r?\nAnswer: ([\s\S]+?)\r?\n\r?\nApply this answer to the existing work\. If this confirmation ID was already handled, do not repeat the action\.[ \t\r\n]*$/;
 const handoffHeader = /^You are taking over an in-progress coding task from another coding agent\.\r?\n(?:[^\r\n]+\r?\n){5}\r?\n\[workbench context\]\r?\nsource_session: ([^\r\n]*)\r?\nsource_window: ([^\r\n]*)\r?\nsource_pane: %\d+\r?\n(?:[^\r\n]+\r?\n){8}\r?\n\[agent handoff\]\r?\n/;
 const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
-const kanbanNoticeFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
+const kanbanAssignmentFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
+const kanbanUpdateFooter = /\r?\n\r?\nView this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Do not reply or update the card just to acknowledge this notice\.[ \t\r\n]*$/;
+const kanbanRetirementBody = /^The Owner accepted the result and asked you to reflect and end your Executor session\.\r?\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire ([1-9]\d*) --revision ([1-9]\d*) --note 'Reflection'\. Once it succeeds, end your session\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 // Compatibility with earlier plain-text watcher messages.
 const legacyWatchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
 const bracketHeader = /^\[([^\[\]\r\n]{1,160})\][ \t]*\r?\n/;
 const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
+const agentMessageHeader = '[Workbench message] ';
+const taskMessageTypes = new Set(['task.assigned', 'task.updated', 'task.retirement-requested']);
+const senderRoles = new Set(['inbox', 'owner', 'executor', 'agent', 'operator']);
 
 function parseMetadata(text) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -259,6 +269,43 @@ function parseMetadata(text) {
 function reportTitle(title) {
   if (typeof title !== 'string') return undefined;
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
+}
+
+function agentMessage(message, thread) {
+  const line = message.text.indexOf('\n', agentMessageHeader.length);
+  if (line < 0) return message;
+  const header = parseMetadata(message.text.slice(agentMessageHeader.length, line));
+  const text = message.text.slice(line + 1);
+  if (header?.version !== 1 || !hasThread(header.recipient?.thread)
+      || (thread && thread !== header.recipient.thread)
+      || !senderRoles.has(header.sender?.role) || !text.trim()) return message;
+  const { id: messageId, type, sender, recipient } = header;
+  const metadata = { messageId, type };
+  const project = (workbench) => ({ ...message, role: 'workbench', text, workbench: { ...metadata, ...workbench } });
+
+  if (type === 'confirmation.resolved') {
+    const { confirmation: id, question } = header;
+    const title = reportTitle(header.title);
+    return hasThread(id) && messageId === `${id}:${recipient.thread}` && title
+      && typeof question === 'string' && question.trim()
+      ? project({ kind: 'confirmation', id, title, question }) : message;
+  }
+  if (!hasThread(messageId)) return message;
+  if (taskMessageTypes.has(type)) {
+    const { id, revision, title: rawTitle } = header.task || {};
+    const title = reportTitle(rawTitle);
+    return Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(revision) && revision > 0 && title
+      ? project({ kind: 'task', id, revision, title }) : message;
+  }
+  if (type !== 'direction.assigned' && type !== 'direction.reported') return message;
+  if (typeof sender.pane !== 'string' || !/^%\d+$/.test(sender.pane)
+      || !hasThread(sender.direction) || sender.direction !== recipient.direction
+      || sender.role !== (type === 'direction.assigned' ? 'owner' : 'executor')) return message;
+  return project({
+    kind: type === 'direction.assigned' ? 'assignment' : 'report',
+    pane: sender.pane, title: reportTitle(sender.title),
+    ...(hasThread(sender.thread) && { senderThread: sender.thread }),
+  });
 }
 
 function bracketedNotice(message) {
@@ -280,17 +327,22 @@ function bracketedNotice(message) {
     : message;
 }
 
-export function workbenchHistoryMessages(messages) {
+export function workbenchHistoryMessages(messages, { thread } = {}) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
+    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread);
     const task = kanbanNoticeHeader.exec(message.text);
     if (task) {
-      const footer = kanbanNoticeFooter.exec(message.text);
       const id = Number(task[1]);
       const revision = Number(task[2]);
       const title = task[3].trim();
-      const text = footer?.[1] === task[1] && message.text.slice(task[0].length, footer.index).trim();
+      const body = message.text.slice(task[0].length);
+      const footer = kanbanUpdateFooter.exec(body) || kanbanAssignmentFooter.exec(body);
+      const retirement = kanbanRetirementBody.exec(body);
+      let text;
+      if (footer?.[1] === task[1]) text = body.slice(0, footer.index).trim();
+      else if (retirement?.[1] === task[1] && retirement[2] === task[2]) text = body.trim();
       if (!title || !text || !Number.isSafeInteger(id) || !Number.isSafeInteger(revision)) return message;
       return { ...message, role: 'workbench', text, workbench: { kind: 'task', id, revision, title } };
     }
@@ -373,19 +425,44 @@ function imageItems(content, format) {
       && !/^data:/i.test(part.image_url)));
 }
 
-function visibleMessage(row, format) {
+function userContentKinds(content, parts) {
+  const kinds = content.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  return content.role === 'user' && Array.isArray(kinds) && kinds.length === parts.length ? kinds : [];
+}
+
+function selectedSkill(text) {
+  if (typeof text !== 'string') return null;
+  const clean = text.trimEnd();
+  const header = selectedSkillHeader.exec(clean);
+  const name = header?.[1].trim();
+  if (!name || !clean.endsWith(selectedSkillEnd) || /\p{Cc}/u.test(name)) return null;
+  return { name, start: header[0].length, end: clean.length - selectedSkillEnd.length };
+}
+
+function visibleMessage(row, format, includeSkills) {
   const content = row?.payload;
   if (row?.type !== 'response_item' || content?.type !== 'message'
       || !['user', 'assistant'].includes(content.role)) return null;
   const images = imageItems(content, format).length;
-  const text = (Array.isArray(content.content) ? content.content : [])
-    .filter((part) => ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
+  const parts = Array.isArray(content.content) ? content.content : [];
+  // Codex records selected skill instructions as user content. Use its
+  // per-part provenance so a user-pasted <skill> example stays visible.
+  const userKinds = userContentKinds(content, parts);
+  const skills = includeSkills && parts.flatMap((part, index) => {
+    const skill = userKinds[index] === selectedSkillKind && selectedSkill(part?.text);
+    return skill ? [{ name: skill.name, index }] : [];
+  });
+  const text = parts
+    .filter((part, index) => userKinds[index] !== selectedSkillKind
+      && ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
     .filter((part) => !/^# AGENTS\.md instructions\b|^<environment_context>|^<permissions instructions>/.test(part))
     .filter((part) => !images || !/^(?:<image(?: name=.+)?>|<\/image>)$/.test(part))
     .join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
-  return text.trim() || images ? { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
-    phase: content.phase, ...(images && { images }), ...(images && format === 'claude' && { imagePlaceholderIds: content.imagePlaceholderIds }) } : null;
+  if (!text.trim() && !images) return skills?.length ? { role: 'skill', skills } : null;
+  return { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
+    phase: content.phase, ...(images && { images }), ...(skills?.length && { skills }),
+    ...(images && format === 'claude' && { imagePlaceholderIds: content.imagePlaceholderIds }) };
 }
 
 function archivedCaption(text, count) {
@@ -731,7 +808,7 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false } = {}) {
+  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false, includeSkills = false } = {}) {
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -782,7 +859,7 @@ export class History {
           last = previous;
           continue;
         }
-        const message = visibleMessage(row, format);
+        const message = visibleMessage(row, format, includeSkills);
         if (pastPage && message?.role === 'assistant') break;
         tools.observe(row, message, offset);
         if (pastPage && message) break;
@@ -841,6 +918,30 @@ export class History {
       if (!mime || bytes.length > maxHistoryImage || bytes.toString('base64') !== content) throw unavailable();
       return { mime, content };
     } finally { await file.close(); }
+  }
+
+  async skill(id, message, index, filename) {
+    const unavailable = () => new Failure(404, 'Recorded skill is unavailable.');
+    if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
+    const file = await open(filename || await this.locate(id), 'r').catch((error) => {
+      if (error.code === 'ENOENT') throw unavailable();
+      throw error;
+    });
+    try {
+      if (await rolloutId(file) !== id) throw unavailable();
+      const row = await rolloutRecord(file, message, (await file.stat()).size);
+      const content = row?.payload;
+      if (row?.type !== 'response_item' || content?.type !== 'message' || !Array.isArray(content.content)
+          || userContentKinds(content, content.content)[index] !== selectedSkillKind) throw unavailable();
+      const raw = content.content[index]?.text;
+      const skill = selectedSkill(raw);
+      if (!skill) throw unavailable();
+      const text = raw.slice(skill.start, skill.end).trimEnd();
+      if (Buffer.byteLength(text) > maxSkillDocument) throw new Failure(413, 'The recorded skill is too large to preview.');
+      return { name: skill.name, text };
+    } finally {
+      await file.close();
+    }
   }
 
   async toolResult(id, callOffset, resultOffset, filename) {

@@ -197,7 +197,14 @@ async function maintainConnection(gateway, config, local, signal, sharedTasks) {
             requirePeerTaskCall(packet.args, config.id);
             result = await local.kanbanCall(packet.args);
           } else {
+            if (!sharedTasks && ['executor-handoff-source', 'executor-handoff-target'].includes(packet.method)) {
+              throw new Failure(400, 'Shared tasks are disabled on this node.');
+            }
             result = await local.request(packet.method, packet.args);
+            if (!sharedTasks && packet.method === 'catalog' && result?.executorHandoff) {
+              const { executorHandoff, ...catalog } = result;
+              result = catalog;
+            }
           }
           if (packet.method === 'history') result = fitHistoryReply(packet.id, result);
           send(socket, { id: packet.id, result }, nodeReplyLimit);

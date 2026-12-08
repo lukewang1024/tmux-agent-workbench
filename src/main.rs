@@ -74,6 +74,21 @@ enum DirectionCommand {
         #[arg(long, hide = true)]
         profile: Option<String>,
     },
+    /// Run an Executor for a direction whose Owner lives on another Workbench node.
+    AddHostedSubdirection {
+        #[arg(long)]
+        owner_node: String,
+        #[arg(long)]
+        direction: uuid::Uuid,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        request_id: uuid::Uuid,
+        #[arg(long, hide = true)]
+        profile: Option<String>,
+    },
     Assign {
         #[arg(long)]
         pane: String,
@@ -331,6 +346,8 @@ enum Command {
         destination: String,
         #[arg(long)]
         direction: String,
+        #[arg(long)]
+        handoff: bool,
     },
     #[command(hide = true)]
     WebConfirmations {
@@ -2403,6 +2420,32 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     serde_json::json!({ "pane": pane, "launchState": "starting" })
                 }
+                DirectionCommand::AddHostedSubdirection {
+                    owner_node,
+                    direction: owner_direction,
+                    name,
+                    message,
+                    request_id,
+                    profile,
+                } => {
+                    let profile = profile.as_deref().map(serde_json::from_str).transpose()?;
+                    let pane = direction::add_hosted_subdirection(
+                        &paths,
+                        &server,
+                        direction::HostedSubdirection {
+                            owner_node: &owner_node,
+                            direction: owner_direction,
+                            name: &name,
+                            message: message.as_deref(),
+                            request_id,
+                            profile: profile.as_ref(),
+                        },
+                    )?;
+                    if let Some(profile) = profile {
+                        profile.remember_direction_launch(&paths, true);
+                    }
+                    serde_json::json!({ "pane": pane, "launchState": "starting" })
+                }
                 DirectionCommand::Assign {
                     pane,
                     title,
@@ -2473,9 +2516,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             source,
             destination,
             direction,
+            handoff,
         } => {
             let server = ServerIdentity::discover()?;
-            let at = tmux_agent_workbench::task_placement::move_agent(
+            let (at, handoff) = tmux_agent_workbench::task_placement::move_agent(
                 &paths,
                 &server,
                 tmux_agent_workbench::task_placement::AgentMove {
@@ -2485,12 +2529,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     source: &source,
                     destination: &destination,
                     direction: &direction,
+                    handoff,
                 },
             )?;
-            println!(
-                "{}",
-                serde_json::json!({ "pane": at.pane_id, "session": at.session_id })
-            );
+            println!("{}", {
+                let mut receipt =
+                    serde_json::json!({ "pane": at.pane_id, "session": at.session_id });
+                if let Some(handoff) = handoff {
+                    receipt["handoff"] = serde_json::to_value(handoff)?;
+                }
+                receipt
+            });
         }
         Command::WebConfirmations { command } => {
             let server = ServerIdentity::discover()?;
