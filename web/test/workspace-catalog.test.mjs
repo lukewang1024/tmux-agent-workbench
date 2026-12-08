@@ -485,11 +485,25 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
     const destination = page.locator('#groups [data-move-node="destination"]').filter({ hasText: 'Remote direction' });
     await destination.locator('.team-toggle').click();
     const invalid = page.locator('#groups .record-row').filter({ hasText: resident.title });
+    const newOwner = page.locator('#groups [data-move-node="peer"][data-move-session="$6"]');
     let writes = 0;
     page.on('request', (request) => {
       if (new URL(request.url()).pathname === '/api/move-agent') writes++;
     });
     assert.equal(await invalid.getAttribute('data-move-session'), null);
+    const data = await page.evaluateHandle(() => new DataTransfer());
+    await row.dispatchEvent('dragstart', { dataTransfer: data });
+    assert.equal(await page.locator('#groups .agent-drop-eligible').count(), 2);
+    assert.equal(await destination.evaluate((row) => getComputedStyle(row).outlineStyle), 'dashed');
+    assert.equal(await newOwner.evaluate((row) => getComputedStyle(row).outlineStyle), 'dashed');
+    assert.equal(await source.evaluate((row) => row.classList.contains('agent-drop-eligible')), false);
+    assert.equal(await invalid.evaluate((row) => row.classList.contains('agent-drop-eligible')), false);
+    await destination.dispatchEvent('dragover', { dataTransfer: data });
+    assert.equal(await destination.evaluate((row) => getComputedStyle(row).outlineStyle), 'solid');
+    await invalid.dispatchEvent('dragover', { dataTransfer: data });
+    assert.equal(await page.locator('#groups .agent-drop-active').count(), 0);
+    await row.dispatchEvent('dragend', { dataTransfer: data });
+    assert.equal(await page.locator('#groups .agent-drop-eligible').count(), 0);
     await row.dragTo(invalid);
     assert.equal(writes, 0);
     const dropOnOwner = async (owner) => {
@@ -503,7 +517,6 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
     await dropOnOwner(destination);
     await destination.locator('..').getByText(executor.title, { exact: true }).waitFor();
     assert.equal(commits, 1);
-    const newOwner = page.locator('#groups [data-move-node="peer"][data-move-session="$6"]');
     await dropOnOwner(newOwner);
     assert.equal(commits, 2);
     assert.equal(writes, 2);

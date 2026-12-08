@@ -1463,11 +1463,25 @@ function highlightMoveDestination(element) {
   highlightedDirection?.classList.add('agent-drop-active');
 }
 
+function paintAgentDropTargets() {
+  const { item, machine } = agentDrag;
+  const current = machines.find(({ id }) => id === machine.id);
+  const executor = current?.agents?.find(({ id, pane, thread }) =>
+    id === item.id && pane?.key === item.pane.key && thread === item.thread);
+  const destinations = executor ? moveDestinations(executor, current) : [];
+  const targets = new Map();
+  for (const row of agentGroups.querySelectorAll('[data-move-session]')) {
+    const destination = destinations.find(({ node, id }) => node === row.dataset.moveNode && id === row.dataset.moveSession);
+    row.classList.toggle('agent-drop-eligible', Boolean(destination));
+    if (destination) targets.set(row, destination);
+  }
+  agentDrag.targets = targets;
+  if (!targets.has(highlightedDirection)) highlightMoveDestination(null);
+}
+
 function dragDestination(event) {
   const element = event.target.closest('[data-move-session]');
-  if (!element) return null;
-  const destination = moveDestinations(agentDrag.item, agentDrag.machine)
-    .find((session) => session.node === element.dataset.moveNode && session.id === element.dataset.moveSession);
+  const destination = agentDrag.targets.get(element);
   return destination && { element, destination };
 }
 
@@ -1483,10 +1497,11 @@ agentGroups.addEventListener('dragstart', (event) => {
   const source = moveSources.get(event.target);
   if (!source || pendingAgentMoves.has(recordKey(source.item))) return event.preventDefault();
   hideTooltip();
-  agentDrag = source;
+  agentDrag = { ...source };
   event.dataTransfer.effectAllowed = 'move';
   event.dataTransfer.setData('application/x-workbench-agent', source.item.id);
   agentGroups.classList.add('moving-agent');
+  paintAgentDropTargets();
 });
 
 agentGroups.addEventListener('dragover', (event) => {
@@ -1654,7 +1669,11 @@ function paintDirectionForest(groups, pinnedScroll, machinesToPaint = scopedMach
 function paintCollection() {
   byId('list-heading').textContent = labels[route];
   // Preserve the source element during a drag, even when the catalog refreshes.
-  if (pinOrder.active || (agentDrag && route === 'agents')) return;
+  if (agentDrag && route === 'agents') {
+    paintAgentDropTargets();
+    return;
+  }
+  if (pinOrder.active) return;
   const groups = agentGroups;
   const restoreFocus = preserveRecordListFocus(groups, dismissRecordMenu, byId('list-heading'));
   const pinnedScroll = new Map();

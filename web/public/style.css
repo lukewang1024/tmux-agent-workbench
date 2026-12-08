@@ -105,11 +105,13 @@ button:disabled { opacity: .51; cursor: default; }
 .record-row { --record-indent-step: 8px; position: relative; display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); border-radius: 6px; }
 .operation-pending { display: grid; flex: none; place-items: center; width: 27px; }
 .record-row.expert-row { border-inline-start: 0; background: var(--quiet); }
+.moving-agent .agent-drop-eligible {
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
 .moving-agent .agent-drop-active {
   background: color-mix(in srgb, var(--accent) 16%, var(--paper));
-  outline: 1px solid var(--accent);
-  outline-offset: -1px;
-  border-radius: 6px;
+  outline-style: solid;
 }
 .pin-grip { touch-action: none; cursor: grab; }
 [data-pin-dragging] { opacity: .65; }
