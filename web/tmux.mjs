@@ -201,13 +201,14 @@ export class LocalNode {
   refreshedUsage = null;
   history = new History();
 
-  constructor({ socket, core, usage, observeSnapshot = false }) {
+  constructor({ socket, core, usage, observeSnapshot = false, sharedTasks = false }) {
     this.socket = socket || process.env.TMUX_AGENT_WORKBENCH_TMUX_SOCKET || process.env.TMUX?.split(',')[0];
     this.core = core || 'tmux-agent-workbench';
     const socketId = createHash('sha256').update(this.socket || '').digest('hex').slice(0, 16);
     this.historySourcesPath = join(workbenchState, 'direction-history-' + socketId + '.json');
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
+    this.sharedTasks = sharedTasks;
     this.env = { ...process.env };
     this.launchCatalog = loadLaunchCatalog(this.env, () => this.models());
     delete this.env.TMUX;
@@ -297,6 +298,7 @@ export class LocalNode {
   }
 
   supportsExecutorHandoff() {
+    if (!this.sharedTasks) return false;
     if (this.executorHandoffProbe?.until > Date.now()) return this.executorHandoffProbe.task;
     const task = this.kanbanCall({ mode: 'handoff-capabilities' }).then(({ version }) => version === 1).catch(() => false);
     this.executorHandoffProbe = { task, until: Date.now() + 30_000 };

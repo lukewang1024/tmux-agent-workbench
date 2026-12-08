@@ -72,6 +72,7 @@ function local(values) {
     core: process.env.WORKBENCH_WEB_CORE,
     usage: process.env.WORKBENCH_WEB_USAGE,
     observeSnapshot: values['observe-snapshot'],
+    sharedTasks: values['shared-tasks'] === true,
   });
 }
 
