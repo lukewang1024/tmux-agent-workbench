@@ -3474,6 +3474,73 @@ test('an open Kanban detail refreshes confirmations with the same task revision 
   assert.equal(reads, closedAt);
 });
 
+test('machine headings count visible Agent rows and keep Session counts and connection labels', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (n, title, state) => ({ id: 'agent-' + n, thread: 'thread-' + n, title, state, kind: 'codex',
+    pane: { key: '1.2.' + n + '.4', pane: '%' + n, session: '$1', window: '@' + n } });
+  const owner = { ...agent(1, 'Pinned owner', 'idle'), expert: true, direction: 'release' };
+  const worker = { ...agent(2, 'Pinned owner executor', 'working'), direction: 'release' };
+  const ordinary = agent(3, 'Ordinary agent', 'done');
+  const other = { id: '$2', title: 'Other session', windows: [] };
+  const sessions = [{ id: '$1', title: 'Release', windows: [] }, other];
+  const sidebar = { agentRows: [{ group: 'Release' },
+    { id: owner.id, team: { direction: true, workers: 1, blocked: 0, done: 0 } }, { id: worker.id, worker: { direction: true } },
+    { group: 'Other' }, { id: ordinary.id }] };
+  for (const shared of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    let state = 'online';
+    let catalogStale = false;
+    try {
+      await page.route('**/api/**', async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/api/session') return route.continue();
+        if (url.pathname !== '/api/workspace') return route.fulfill({ json: {} });
+        const hidden = url.searchParams.getAll('hide');
+        const rows = sidebar.agentRows.filter(({ id }) => id !== ordinary.id || !hidden.includes('done'));
+        return route.fulfill({ json: { sharedTasks: shared, nodes: [{
+          id: 'local', name: 'Fixture', state, catalogStale, snapshotAvailable: state === 'online',
+          agents: [owner, worker, ordinary], pinnedAgents: [owner], sidebar: { agentRows: rows }, sessions,
+        }] } });
+      });
+      await page.goto(origin + '/agents');
+      if (shared) {
+        await page.getByRole('button', { name: 'View options', exact: true }).click();
+        await page.getByRole('group', { name: 'Tree layout', exact: true })
+          .getByText('Separate tree for each machine', { exact: true }).click();
+      }
+      const group = page.locator('#groups > .group');
+      const count = group.locator('.group-count');
+      const pin = group.locator('.pinned-records');
+      const expectCount = async (number) => {
+        await count.filter({ hasText: number + ' Agents' }).waitFor({ timeout: 3500 });
+        assert.equal(await group.locator('.record-row').count(), number);
+      };
+      await expectCount(2);
+      assert.equal(await pin.locator('.record-row').count(), 1);
+      await pin.locator('.record-row').first().hover();
+      await pin.locator('.direction-toggle').click();
+      await expectCount(3);
+      assert.equal(await pin.locator('.record-row').count(), 2);
+      await page.getByRole('button', { name: 'Filters', exact: true }).click();
+      await page.getByRole('group', { name: 'Agent states' }).getByRole('button', { name: /^Done,/ }).click();
+      await expectCount(2);
+      catalogStale = true;
+      await page.reload();
+      await count.filter({ hasText: 'Snapshot delayed' }).waitFor();
+      state = 'offline';
+      catalogStale = false;
+      await page.reload();
+      await count.filter({ hasText: 'Offline' }).waitFor();
+      state = 'online';
+      await page.goto(origin + '/sessions');
+      await count.filter({ hasText: '2 Sessions' }).waitFor();
+    } finally { await page.close(); }
+  }
+});
+
 test('shared Tasks presents one Agents tree and keeps a terminated remote Executor under its Owner', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

@@ -1713,19 +1713,25 @@ function paintCollection() {
       if (team && !team.direction) teamCountWidth = Math.max(teamCountWidth, String(team.workers).length);
     }
     const heading = make('h3');
-    const count = machine.state === 'online' && machine.snapshotAvailable
-      ? t(route === 'agents' ? 'agentCount' : 'sessionCount', {
-        count: (route === 'agents' ? machine.agents : machine.sessions)?.length || 0,
-      }) : nodeStates[machine.state];
     const name = make('span', 'group-name', machine.name);
     name.dataset.tooltipOverflow = '';
-    const label = machine.state === 'online' && machine.catalogStale ? t('snapshotDelayed') : count;
-    heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, make('span', 'group-count', label));
+    const count = make('span', 'group-count', nodeStates[machine.state]);
+    heading.append(make('span', machine.state === 'online' ? 'dot' : 'dot off'), name, count);
+    function appendGroup() {
+      if (machine.state === 'online' && machine.catalogStale) {
+        count.textContent = t('snapshotDelayed');
+      } else if (machine.state === 'online' && machine.snapshotAvailable) {
+        count.textContent = route === 'agents'
+          ? t('agentCount', { count: group.querySelectorAll('.record-row').length })
+          : t('sessionCount', { count: machine.sessions?.length || 0 });
+      }
+      groups.append(group);
+    }
     header.append(heading);
     if (route === 'agents' && sharedDirections) {
       group.append(header);
       paintDirectionForest(group, pinnedScroll, forest.filter((root) => root.machine.id === machine.id), route + '/' + machine.id);
-      groups.append(group);
+      appendGroup();
       continue;
     }
     const pinnedSessions = new Set(route === 'sessions' ? pinned.map((item) => item.id) : []);
@@ -1770,7 +1776,7 @@ function paintCollection() {
       (directionRows || group).append(recordRow(item, machine, pinnedSessions.has(item.id)));
       if (route === 'sessions' && expandedSessions.has(recordKey(item))) group.append(renderSessionTree(item));
     }
-    groups.append(group);
+    appendGroup();
     if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
   groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');

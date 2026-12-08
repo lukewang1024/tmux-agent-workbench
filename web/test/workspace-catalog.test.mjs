@@ -502,6 +502,13 @@ async function dragPairedExecutor(t, task) {
     await destination.locator('.team-toggle').click();
     const invalid = page.locator('#groups .record-row').filter({ hasText: resident.title });
     const newOwner = page.locator('#groups [data-move-node="peer"][data-move-session="$6"]');
+    const machineGroup = (owner) => owner.locator('xpath=ancestor::section[contains(@class, "group")]');
+    const expectMachineCounts = async (sourceCount, destinationCount) => {
+      if (task !== null) return;
+      await Promise.all([[source, sourceCount], [destination, destinationCount]].map(([owner, count]) =>
+        machineGroup(owner).locator('.group-count').filter({ hasText: new RegExp('^' + count + ' Agents$') }).waitFor()));
+    };
+    await expectMachineCounts(3, 2);
     let writes = 0;
     page.on('request', (request) => {
       if (new URL(request.url()).pathname === '/api/move-agent') writes++;
@@ -533,11 +540,12 @@ async function dragPairedExecutor(t, task) {
     await dropOnOwner(destination);
     await destination.locator('..').getByText(executor.title, { exact: true }).waitFor();
     if (task === null) {
-      await destination.locator('xpath=ancestor::section[contains(@class, "group")]')
-        .getByText(executor.title, { exact: true }).waitFor();
+      await machineGroup(destination).getByText(executor.title, { exact: true }).waitFor();
     }
     assert.equal(commits, 1);
+    await expectMachineCounts(2, 3);
     await dropOnOwner(newOwner);
+    await expectMachineCounts(3, 2);
     assert.equal(commits, 2);
     assert.equal(writes, 2);
     assert.equal(assignment.ownerDirection, alternateDirection);
