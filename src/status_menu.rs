@@ -198,6 +198,30 @@ impl Scene {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum CodexSpeed {
+    #[default]
+    Fast,
+    Ultrafast,
+}
+
+impl CodexSpeed {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fast => tr("Fast", "快速"),
+            Self::Ultrafast => tr("Ultra Fast", "超快"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Args, Default)]
 pub struct MenuOptions {
     /// Read the menu model and guarded callbacks without opening a popup.
@@ -209,6 +233,8 @@ pub struct MenuOptions {
     radar_prepared: bool,
     #[arg(long, hide = true)]
     no_fast: bool,
+    #[arg(long, hide = true, value_enum, conflicts_with = "no_fast")]
+    speed: Option<CodexSpeed>,
     #[arg(long, hide = true)]
     yolo: bool,
     #[arg(long, value_enum, default_value = "daily")]
@@ -283,8 +309,12 @@ impl MenuOptions {
         if self.radar_prepared {
             route.push_str(" --radar-prepared");
         }
-        if self.tool == Tool::Codex && self.no_fast {
-            route.push_str(" --no-fast");
+        if self.tool == Tool::Codex {
+            if let Some(speed) = self.speed {
+                route.push_str(&format!(" --speed {}", speed.name()));
+            } else if self.no_fast {
+                route.push_str(" --no-fast");
+            }
         }
         if self.tool == Tool::Codex && self.yolo {
             route.push_str(" --yolo");
@@ -338,6 +368,8 @@ pub struct LaunchSettings {
     effort: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     no_fast: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<CodexSpeed>,
     #[serde(default, skip_serializing_if = "is_false")]
     yolo: bool,
     panes: bool,
@@ -397,7 +429,12 @@ impl LaunchSettings {
             },
             model: options.model.clone(),
             effort: options.effort.clone(),
-            no_fast: options.tool == Tool::Codex && options.no_fast,
+            no_fast: options.tool == Tool::Codex && options.no_fast && options.speed.is_none(),
+            speed: if options.tool == Tool::Codex {
+                options.speed
+            } else {
+                None
+            },
             yolo: options.tool == Tool::Codex && options.yolo,
             panes: options.preset.is_team() && options.panes,
         }
@@ -412,6 +449,7 @@ impl LaunchSettings {
             model: self.model.clone(),
             effort: self.effort.clone(),
             no_fast: self.no_fast,
+            speed: self.speed,
             yolo: self.yolo,
             panes: self.panes,
             launch_error: None,
@@ -503,7 +541,7 @@ impl LaunchSettings {
         {
             return Err("Managed directions require a single Agent profile".into());
         }
-        if self.tool != Tool::Codex && (self.yolo || self.no_fast) {
+        if self.tool != Tool::Codex && (self.yolo || self.no_fast || self.speed.is_some()) {
             return Err(
                 "The selected CLI does not support Codex permission or speed settings".into(),
             );
@@ -533,8 +571,8 @@ impl LaunchSettings {
                 if self.yolo {
                     args.push("--yolo".into());
                 }
-                if self.no_fast {
-                    args.extend(["-c".into(), "service_tier=\"default\"".into()]);
+                if self.speed.is_some() || self.no_fast {
+                    args.extend(codex_speed_config(&options));
                 }
                 args.push(prompt.into());
             }
@@ -748,14 +786,7 @@ impl LaunchSettings {
                 }
                 .into(),
             );
-            parts.push(codex_quick_fast_summary(
-                &MenuOptions {
-                    recommendation: self.recommendation.clone(),
-                    no_fast: self.no_fast,
-                    ..Default::default()
-                },
-                recommendation.as_ref(),
-            ));
+            parts.push(codex_speed_label(self.speed, self.no_fast).into());
             return parts.join(" · ");
         }
 
@@ -804,22 +835,33 @@ impl CodexPermissionPreference {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct CodexFastPreference {
+    #[serde(skip_serializing_if = "is_false")]
     force_off: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<CodexSpeed>,
 }
 
 impl CodexFastPreference {
-    fn load(paths: &Paths) -> Result<bool> {
+    fn load(paths: &Paths) -> Result<Self> {
         match std::fs::read(paths.state_dir.join("codex-menu-fast.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice::<Self>(&bytes)?.force_off),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn save(paths: &Paths, force_off: bool) -> Result<()> {
-        save_codex_preference(paths, "codex-menu-fast", &Self { force_off })
+    fn save(paths: &Paths, speed: CodexSpeed) -> Result<()> {
+        save_codex_preference(
+            paths,
+            "codex-menu-fast",
+            &Self {
+                speed: Some(speed),
+                ..Self::default()
+            },
+        )
     }
 }
 
@@ -1393,7 +1435,11 @@ fn run_with_context(
     {
         let mut next = options.clone();
         if let Ok(paths) = Paths::discover() {
-            next.no_fast |= CodexFastPreference::load(&paths).unwrap_or(false);
+            if next.speed.is_none() && !next.no_fast {
+                let preference = CodexFastPreference::load(&paths).unwrap_or_default();
+                next.speed = selected_codex_speed(preference.speed, preference.force_off);
+                next.no_fast = next.speed.is_none();
+            }
             next.yolo |= CodexPermissionPreference::load(&paths).unwrap_or(false);
         }
         if !options.json && !options.radar_prepared {
@@ -1431,6 +1477,11 @@ fn run_with_context(
             }
         }
         Some(next)
+    } else if options.view == View::Configure && options.tool == Tool::Codex {
+        Some(MenuOptions {
+            speed: selected_codex_speed(options.speed, options.no_fast),
+            ..options.clone()
+        })
     } else {
         None
     };
@@ -1448,13 +1499,16 @@ fn run_with_context(
             return Err("menu action requires a pane identity guard".into());
         }
         if options.launch_target == LaunchTarget::Agent
-            && matches!(selected.id.as_str(), "fast:toggle" | "permission:toggle")
+            && matches!(
+                selected.id.as_str(),
+                "speed:fast" | "speed:ultrafast" | "permission:toggle"
+            )
         {
             let save_result = (|| -> Result<()> {
                 let paths = Paths::discover()?;
                 match (&*selected.id, &selected.command) {
-                    ("fast:toggle", ActionCommand::Navigate(_, next)) => {
-                        CodexFastPreference::save(&paths, next.no_fast)
+                    ("speed:fast" | "speed:ultrafast", ActionCommand::Navigate(_, next)) => {
+                        CodexFastPreference::save(&paths, next.speed.expect("speed choice"))
                     }
                     ("permission:toggle", ActionCommand::Navigate(_, next)) => {
                         CodexPermissionPreference::save(&paths, next.yolo)
@@ -1987,7 +2041,7 @@ fn actions(
                     actions.push(nav(
                         &format!("recommendation:{id}"),
                         &choice_label(
-                            &sanitize_remote_label(label),
+                            &codex_recommendation_label(label),
                             options.recommendation.as_deref() == Some(id),
                         ),
                         key,
@@ -2166,24 +2220,26 @@ fn actions(
                         ..options.at(View::Configure)
                     },
                 ));
-                actions.push(nav(
-                    "fast:toggle",
-                    if options.no_fast {
-                        tr("Fast: force off · toggle", "快速模式：强制关闭 · 切换")
-                    } else {
-                        tr(
-                            "Fast: follow recommendation · toggle",
-                            "快速模式：跟随推荐 · 切换",
-                        )
-                    },
-                    'f',
-                    kind,
-                    MenuOptions {
-                        no_fast: !options.no_fast,
-                        launch_error: None,
-                        ..options.at(View::Configure)
-                    },
-                ));
+                if managed {
+                    actions.push(Action::note(&codex_speed_summary(options)));
+                }
+                for (speed, key) in [(CodexSpeed::Fast, 'f'), (CodexSpeed::Ultrafast, 'u')] {
+                    actions.push(nav(
+                        &format!("speed:{}", speed.name()),
+                        &choice_label(
+                            speed.label(),
+                            selected_codex_speed(options.speed, options.no_fast) == Some(speed),
+                        ),
+                        key,
+                        kind,
+                        MenuOptions {
+                            speed: Some(speed),
+                            no_fast: false,
+                            launch_error: None,
+                            ..options.at(View::Configure)
+                        },
+                    ));
+                }
             } else if options.tool.team() {
                 actions.push(Action::note(tr("Auto approval", "自动审批")));
             }
@@ -2776,12 +2832,6 @@ fn launch_summary(options: &MenuOptions) -> Result<Vec<String>> {
                         }
                     }
                 }
-                if let Some(fast) = recommendation
-                    .get("fast")
-                    .and_then(serde_json::Value::as_bool)
-                {
-                    config.insert("fast".into(), serde_json::Value::Bool(fast));
-                }
             }
         }
         let mut missing = resolve_codex_summary_tiers(&mut config, team);
@@ -2814,7 +2864,7 @@ fn launch_summary(options: &MenuOptions) -> Result<Vec<String>> {
                 }
             ),
         );
-        lines.insert(1, codex_fast_summary(options, recommendation.as_ref()));
+        lines.insert(1, codex_speed_summary(options));
         return Ok(lines);
     }
 
@@ -2872,47 +2922,33 @@ fn launch_summary(options: &MenuOptions) -> Result<Vec<String>> {
     summary_lines(&serde_json::Value::Object(config), team)
 }
 
-fn codex_fast_summary(options: &MenuOptions, recommendation: Option<&serde_json::Value>) -> String {
-    let value = if options.no_fast {
-        tr("off · forced", "关闭 · 强制")
-    } else if options.recommendation.is_none() {
-        tr("Codex default · no recommendation", "Codex 默认值 · 无推荐")
-    } else if recommendation.is_none() {
-        tr(
-            "Codex default · recommendation unavailable",
-            "Codex 默认值 · 推荐不可用",
-        )
-    } else {
-        match recommendation
-            .and_then(|item| item.get("fast"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            Some(true) => tr("on · recommendation", "开启 · 推荐值"),
-            Some(false) => tr("off · recommendation", "关闭 · 推荐值"),
-            None => tr("not specified by recommendation", "推荐未指定"),
-        }
-    };
-    format!("{}{value}", tr("Fast: ", "快速模式："))
+fn selected_codex_speed(speed: Option<CodexSpeed>, no_fast: bool) -> Option<CodexSpeed> {
+    speed.or_else(|| (!no_fast).then_some(CodexSpeed::default()))
 }
 
-fn codex_quick_fast_summary(
-    options: &MenuOptions,
-    recommendation: Option<&serde_json::Value>,
-) -> String {
-    if options.no_fast {
-        tr("Fast off (forced)", "快速模式关闭（强制）").into()
-    } else if options.recommendation.is_none() || recommendation.is_none() {
-        tr("Fast default", "快速模式默认").into()
-    } else {
-        match recommendation
-            .and_then(|item| item.get("fast"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            Some(true) => tr("Fast on", "快速模式开启").into(),
-            Some(false) => tr("Fast off", "快速模式关闭").into(),
-            None => tr("Fast unspecified", "快速模式未指定").into(),
-        }
-    }
+fn codex_speed_label(speed: Option<CodexSpeed>, no_fast: bool) -> &'static str {
+    selected_codex_speed(speed, no_fast)
+        .map(CodexSpeed::label)
+        .unwrap_or_else(|| tr("Standard (saved)", "标准（已保存）"))
+}
+
+fn codex_speed_summary(options: &MenuOptions) -> String {
+    format!(
+        "{}: {}",
+        tr("Speed", "速度"),
+        codex_speed_label(options.speed, options.no_fast),
+    )
+}
+
+fn codex_speed_config(options: &MenuOptions) -> [String; 2] {
+    let tier = selected_codex_speed(options.speed, options.no_fast)
+        .map(CodexSpeed::name)
+        .unwrap_or("default");
+    ["-c".into(), format!("service_tier=\"{tier}\"")]
+}
+
+fn codex_recommendation_label(label: &str) -> String {
+    sanitize_remote_label(label.strip_suffix(" + Fast").unwrap_or(label))
 }
 
 fn valid_recommendation_id(value: &str) -> bool {
@@ -3226,6 +3262,7 @@ fn launch_argv_with_agent_team(
             || options.recommendation.is_some()
             || options.yolo
             || options.no_fast
+            || options.speed.is_some()
         {
             return Err("DeepSeek Harness launches with its Web profile settings".into());
         }
@@ -3246,8 +3283,11 @@ fn launch_argv_with_agent_team(
         }
         let mut args = vec![options.tool.executable().into()];
         args.extend(configured);
-        if options.tool == Tool::Codex && options.yolo {
-            args.push("--yolo".into());
+        if options.tool == Tool::Codex {
+            args.extend(codex_speed_config(options));
+            if options.yolo {
+                args.push("--yolo".into());
+            }
         }
         return Ok(args);
     }
@@ -3263,7 +3303,9 @@ fn launch_argv_with_agent_team(
             }
             args.extend(["--recommendation".into(), recommendation.into()]);
         }
-        if options.no_fast {
+        if let Some(speed) = selected_codex_speed(options.speed, options.no_fast) {
+            args.extend(["--speed".into(), speed.name().into()]);
+        } else {
             args.push("--no-fast".into());
         }
     } else if options.tool == Tool::Traex {
@@ -3363,6 +3405,7 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
                         options.yolo
                     },
                     no_fast: !managed && options.no_fast,
+                    speed: (!managed).then_some(options.speed).flatten(),
                     preset: Preset::Single,
                     panes: false,
                     scene: Scene::Daily,
@@ -3411,7 +3454,7 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
         "recommendations": codex_radar_menu_recommendations().into_iter().filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
             let label = entry.get("label")?.as_str()?;
-            valid_recommendation_id(id).then(|| serde_json::json!({ "id": id, "label": sanitize_remote_label(label) }))
+            valid_recommendation_id(id).then(|| serde_json::json!({ "id": id, "label": codex_recommendation_label(label) }))
         }).collect::<Vec<_>>(),
         "lastAgent": LaunchSettings::load(paths).ok().flatten(),
         "lastDirection": LaunchSettings::load_for(paths, LaunchTarget::Direction).ok().flatten(),
@@ -4375,6 +4418,17 @@ mod tests {
                 "first message",
             ]
         );
+        let explicit_speed = LaunchSettings {
+            speed: Some(CodexSpeed::Ultrafast),
+            ..managed.clone()
+        };
+        assert!(
+            explicit_speed
+                .direction_argv("", "first message")
+                .unwrap()
+                .windows(2)
+                .any(|args| args == ["-c", "service_tier=\"ultrafast\""])
+        );
         for (tool, executable, prompt) in [
             (
                 Tool::OpencodeTrae,
@@ -4454,11 +4508,14 @@ mod tests {
             runtime_dir: directory.path().join("runtime"),
         };
         assert!(!CodexPermissionPreference::load(&paths).unwrap());
-        assert!(!CodexFastPreference::load(&paths).unwrap());
+        assert_eq!(CodexFastPreference::load(&paths).unwrap().speed, None);
         CodexPermissionPreference::save(&paths, true).unwrap();
-        CodexFastPreference::save(&paths, true).unwrap();
+        CodexFastPreference::save(&paths, CodexSpeed::Ultrafast).unwrap();
         assert!(CodexPermissionPreference::load(&paths).unwrap());
-        assert!(CodexFastPreference::load(&paths).unwrap());
+        assert_eq!(
+            CodexFastPreference::load(&paths).unwrap().speed,
+            Some(CodexSpeed::Ultrafast)
+        );
         for name in ["codex-menu-permission.json", "codex-menu-fast.json"] {
             assert_eq!(
                 std::fs::metadata(paths.state_dir.join(name))
@@ -4470,117 +4527,77 @@ mod tests {
             );
         }
         CodexPermissionPreference::save(&paths, false).unwrap();
-        CodexFastPreference::save(&paths, false).unwrap();
+        CodexFastPreference::save(&paths, CodexSpeed::Fast).unwrap();
         assert!(!CodexPermissionPreference::load(&paths).unwrap());
-        assert!(!CodexFastPreference::load(&paths).unwrap());
+        assert_eq!(
+            CodexFastPreference::load(&paths).unwrap().speed,
+            Some(CodexSpeed::Fast)
+        );
+        std::fs::write(
+            paths.state_dir.join("codex-menu-fast.json"),
+            r#"{"force_off":true}"#,
+        )
+        .unwrap();
+        let legacy = CodexFastPreference::load(&paths).unwrap();
+        assert_eq!(selected_codex_speed(legacy.speed, legacy.force_off), None);
     }
 
     #[test]
-    fn codex_fast_preview_reports_the_resolved_recommendation_or_default() {
-        let recommendation = serde_json::json!({"fast": true});
+    fn codex_config_selects_speed_independently_of_recommendations() {
+        let context = context(None, BaseState::Idle);
         let options = MenuOptions {
+            view: View::Configure,
             tool: Tool::Codex,
+            radar_prepared: true,
             recommendation: Some("daily-development-a1b2c3d4".into()),
             ..Default::default()
         };
-        assert_eq!(
-            codex_fast_summary(&options, Some(&recommendation)),
-            format!(
-                "{}{}",
-                tr("Fast: ", "快速模式："),
-                tr("on · recommendation", "开启 · 推荐值")
-            )
-        );
-        assert_eq!(
-            codex_fast_summary(
-                &MenuOptions {
-                    no_fast: true,
-                    ..options.clone()
-                },
-                Some(&recommendation)
-            ),
-            format!(
-                "{}{}",
-                tr("Fast: ", "快速模式："),
-                tr("off · forced", "关闭 · 强制")
-            )
-        );
-        assert_eq!(
-            codex_fast_summary(
-                &MenuOptions {
-                    recommendation: None,
-                    ..options.clone()
-                },
-                None
-            ),
-            format!(
-                "{}{}",
-                tr("Fast: ", "快速模式："),
-                tr("Codex default · no recommendation", "Codex 默认值 · 无推荐")
-            )
-        );
-        assert_eq!(
-            codex_fast_summary(&options, None),
-            format!(
-                "{}{}",
-                tr("Fast: ", "快速模式："),
-                tr(
-                    "Codex default · recommendation unavailable",
-                    "Codex 默认值 · 推荐不可用"
-                )
-            )
-        );
-        assert_eq!(
-            codex_fast_summary(&options, Some(&serde_json::json!({}))),
-            format!(
-                "{}{}",
-                tr("Fast: ", "快速模式："),
-                tr("not specified by recommendation", "推荐未指定")
-            )
-        );
-        assert_eq!(
-            codex_fast_summary(&options, Some(&serde_json::json!({"fast": false}))),
-            format!(
-                "{}{}",
-                tr("Fast: ", "快速模式："),
-                tr("off · recommendation", "关闭 · 推荐值")
-            )
-        );
-    }
-
-    #[test]
-    fn codex_config_exposes_keyboard_accessible_permission_and_fast_controls() {
-        let (_, choices) = actions(
-            StatusMenuKind::Tmux,
-            &MenuOptions {
-                view: View::Configure,
-                tool: Tool::Codex,
-                radar_prepared: true,
-                recommendation: Some("daily-development-a1b2c3d4".into()),
-                ..Default::default()
-            },
-            &context(None, BaseState::Idle),
-        );
+        let (_, choices) = actions(StatusMenuKind::Tmux, &options, &context);
         let permission = choices
             .iter()
             .find(|action| action.id == "permission:toggle")
             .unwrap();
-        let fast = choices
-            .iter()
-            .find(|action| action.id == "fast:toggle")
-            .unwrap();
         assert_eq!(permission.key, 'p');
-        assert_eq!(fast.key, 'f');
         assert!(permission.label.contains("Auto approval"));
-        assert!(fast.label.contains("follow recommendation"));
-        assert!(matches!(
-            &permission.command,
-            ActionCommand::Navigate(_, next) if next.yolo && !next.no_fast
-        ));
-        assert!(matches!(
-            &fast.command,
-            ActionCommand::Navigate(_, next) if next.no_fast && !next.yolo
-        ));
+        let speed_choices: Vec<_> = choices
+            .iter()
+            .filter(|action| action.id.starts_with("speed:"))
+            .collect();
+        assert_eq!(speed_choices.len(), 2);
+        for (action, speed, key) in [
+            (speed_choices[0], CodexSpeed::Fast, 'f'),
+            (speed_choices[1], CodexSpeed::Ultrafast, 'u'),
+        ] {
+            assert_eq!(action.id, format!("speed:{}", speed.name()));
+            assert_eq!(action.key, key);
+            let ActionCommand::Navigate(_, next) = &action.command else {
+                panic!("speed choice must navigate");
+            };
+            assert_eq!(next.speed, Some(speed));
+            assert_eq!(next.recommendation, options.recommendation);
+            let (_, choices) = actions(StatusMenuKind::Tmux, next, &context);
+            let defaults = choices
+                .iter()
+                .find(|action| action.id == "codex:defaults")
+                .unwrap();
+            let ActionCommand::Navigate(_, defaults) = &defaults.command else {
+                panic!("Codex defaults must navigate");
+            };
+            assert_eq!(defaults.recommendation, None);
+            assert_eq!(defaults.speed, Some(speed));
+            for options in [next, defaults] {
+                assert!(
+                    launch_with_team(options)
+                        .unwrap()
+                        .windows(2)
+                        .any(|args| args == ["--speed", speed.name()])
+                );
+                let profile = LaunchSettings::from_options(options);
+                let saved: LaunchSettings =
+                    serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+                assert_eq!(saved.speed, Some(speed));
+            }
+        }
     }
 
     #[test]
@@ -4637,7 +4654,7 @@ mod tests {
         assert!(settings.description().contains("Codex"));
         assert!(settings.description().contains("tmux"));
         assert!(settings.description().contains("YOLO"));
-        assert!(settings.description().contains("Fast off (forced)"));
+        assert!(settings.description().contains("Standard (saved)"));
         std::fs::write(
             &saved,
             r#"{"tool":"codex","preset":"team","scene":"unknown","panes":true}"#,
@@ -4665,7 +4682,7 @@ mod tests {
         assert!(!default.contains(&"--scene".into()));
         assert_eq!(
             launch_argv_with_agent_team(&MenuOptions::default(), || false).unwrap(),
-            ["codex"]
+            ["codex", "-c", "service_tier=\"fast\""]
         );
 
         let selected = launch_with_team(&MenuOptions {
@@ -4676,8 +4693,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            &selected[3..6],
-            ["--recommendation", "daily-development-a1b2c3d4", "--team"]
+            &selected[3..8],
+            [
+                "--recommendation",
+                "daily-development-a1b2c3d4",
+                "--speed",
+                "fast",
+                "--team"
+            ]
         );
         assert!(
             launch_with_team(&MenuOptions {

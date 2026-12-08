@@ -532,7 +532,8 @@ def main():
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True,
                                                     task=menu_task, customize=True)
-                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"', '--yolo']
+                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"',
+                            '--yolo', '-c', 'service_tier="fast"']
                 assert ready(menu_pane)['argv'][:-1] == selected
                 assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][-1]
                 assert tmux('show-option', '-pqv', '-t', menu_pane,

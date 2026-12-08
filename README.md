@@ -586,9 +586,10 @@ mouse. When recommendations exist, the first one is selected on entry. The
 Codex defaults choice remains available regardless of recommendations. Trae
 keeps its daily, hard and batch scenes. All
 tools expose Single/Team and, for Team, Native/tmux choices in the same panel.
-Codex has a Fast control that follows the selected recommendation by default or
-forces Fast off. The preview shows the recommendation's Fast value, the
-explicit override, or the Codex default when no recommendation is available.
+The Codex Speed selector offers Fast and Ultra Fast, with Fast selected by
+default. Changing the recommendation preserves the speed selection.
+Update agent-team to a version that supports `start codex --speed` when
+deploying these Workbench launch options.
 
 The panel previews the selected model and effort from the recommendation cache; it
 does not query a model catalog. Opening Create Agent → Codex prepares the cache
@@ -610,11 +611,11 @@ agent start opencode --team
 Dynamic Codex recommendation rows use numbered shortcuts. Trae scene shortcuts
 remain `d/h/b`; `s/t` selects mode and `n/m` selects Native/tmux. The Codex
 panel's Permission control (`p`) defaults to Auto approval and can persistently
-switch to YOLO. Fast (`f`) follows the selected recommendation by default and
-can persistently force Fast off. Auto approval launches Codex with
+switch to YOLO. Choose Fast with `f` or Ultra Fast with `u`. Workbench saves
+the choice independently of the model. Auto approval launches Codex with
 `--no-yolo --approve-for-me`; YOLO uses `--yolo` alone. Other tools keep their
 existing automatic approval flags.
-Quick Agent repeats the last successful launch's permission and Fast choices.
+Quick Agent repeats the last successful launch's permission and speed choices.
 Single and native Team open one new window; pane Team lets `agent-team` create
 its own window, with no launcher pane left behind. Presentation is chosen at
 launch and never mixed mid-session.

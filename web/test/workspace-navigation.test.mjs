@@ -1898,7 +1898,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     sidebar: { launchProfiles: true, launchTool: 'codex', directionLaunch: true },
     sessions: [managed], agents: [],
   };
-  const lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: false };
+  const lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, speed: 'ultrafast' };
   const lastAgent = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'xhigh', no_fast: true };
   const expectedExecutor = { tool: 'claude', preset: 'single', model: 'sonnet', effort: 'high' };
   const providers = [
@@ -1985,7 +1985,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
     await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
-    await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Fast off/).waitFor();
+    await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Standard \(saved\)/).waitFor();
     await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
     await choose.click();
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
@@ -2082,6 +2082,16 @@ test('a standalone CLI in a new Session window uses its own model and effort cat
     await form.getByText(/Defaults · Codex · CLI default/).waitFor();
     await form.getByRole('button', { name: 'Choose configuration…' }).click();
     const editor = form.locator('.launch-profile-editor');
+    const speed = editor.getByRole('button', { name: /^Speed · / });
+    assert.equal(await speed.getAttribute('aria-label'), 'Speed · Fast');
+    await speed.click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Fast', 'Ultra Fast']);
+    await page.locator('#picker-options').getByRole('button', { name: 'Ultra Fast', exact: true }).click();
+    await select(editor, 'Model · CLI default', 'Custom model');
+    await editor.getByRole('textbox', { name: 'Custom model' }).fill('fixture-codex');
+    assert.equal(await speed.getAttribute('aria-label'), 'Speed · Ultra Fast');
+    await select(editor, /^Speed · /, 'Fast');
+    assert.equal(await speed.getAttribute('aria-label'), 'Speed · Fast');
     await editor.getByRole('button', { name: 'CLI · Codex' }).click();
     assert.equal(await page.locator('#picker-options').getByRole('button', { name: 'Unavailable CLI' }).count(), 0);
     await page.locator('#picker-options').getByRole('button', { name: 'OpenCode', exact: true }).click();
