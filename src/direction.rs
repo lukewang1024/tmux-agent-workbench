@@ -1535,7 +1535,58 @@ fn report(pane: &str, title: &str, message: &str) -> String {
 }
 
 pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
-    let mut command = crate::command::new("codex");
+    queue_with("codex", thread, body)
+}
+
+pub(crate) fn queue_verified(
+    paths: &Paths,
+    server: &ServerIdentity,
+    thread: Uuid,
+    body: &str,
+) -> Result<(), String> {
+    let thread = thread.to_string();
+    let observed = snapshot(paths, server).ok();
+    let mut matches = observed
+        .iter()
+        .flat_map(|snapshot| &snapshot.agents)
+        .filter(|agent| {
+            live(agent)
+                && agent.kind == AgentKind::Codex
+                && agent.hook_session_id.as_deref() == Some(thread.as_str())
+                && interactive(agent)
+        });
+    let executable = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .and_then(|agent| agent.process.as_ref())
+        .map(|process| &process.executable);
+    // An interactive launcher may inject TUI-only flags. Use the native
+    // executable of the verified live thread for its queue operation.
+    queue_with(
+        executable
+            .filter(|path| is_native_codex_path(path))
+            .map_or("codex", String::as_str),
+        &thread,
+        body,
+    )
+}
+
+fn is_native_codex_path(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    path.is_absolute()
+        && path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == "codex"
+                    || name.starts_with("codex-aarch64-")
+                    || name.starts_with("codex-x86_64-")
+            })
+}
+
+fn queue_with(program: &str, thread: &str, body: &str) -> Result<(), String> {
+    let mut command = crate::command::new(program);
     command.args(["queue", "--thread", thread, "--message", body]);
     let output = crate::manager_session::command_output(&mut command, Duration::from_secs(6))
         .map_err(|error| error.to_string())?;

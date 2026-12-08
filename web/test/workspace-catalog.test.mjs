@@ -142,7 +142,7 @@ async function browserPort() {
   return port;
 }
 
-async function fixture(t, request, { loopback = false, kanbanCall } = {}) {
+async function fixture(t, request, { loopback = false, kanbanCall, directionAssignments } = {}) {
   const portWanted = loopback ? await browserPort() : 0;
   const origin = loopback ? 'http://localhost:' + portWanted : 'https://catalog.workbench.test';
   const state = await mkdtemp(join(tmpdir(), 'wb-catalog-'));
@@ -156,8 +156,9 @@ async function fixture(t, request, { loopback = false, kanbanCall } = {}) {
   const auth = new Auth(store, new URL(origin));
   const cookies = Object.fromEntries(['owner', 'viewer', 'local'].map((id) =>
     [id, auth.issueSession(id + '-key').split(';')[0]]));
-  const gateway = await startServer({ local: { request, kanbanCall, cleanup() {}, close() {} }, localName: 'fixture',
-    store, listen: '127.0.0.1:' + portWanted, origin });
+  const gateway = await startServer({ local: { request, kanbanCall, directionAssignments, cleanup() {}, close() {},
+    ...(directionAssignments && { kanbanBridgeInfo: () => ({ socket: join(state, 'tasks.sock'), marker: join(state, 'route.json') }) }),
+  }, localName: 'fixture', sharedTasks: Boolean(directionAssignments), store, listen: '127.0.0.1:' + portWanted, origin });
   const { port } = gateway.address;
   const sockets = new Set();
   t.after(async () => {
@@ -387,6 +388,91 @@ test('dragging an Executor retries its card handoff without moving twice', {
     await groups.locator('[data-move-session="$6"]').filter({ hasText: executor.title }).waitFor();
     assert.equal(moves, 1);
     assert.equal(handoffs, 2);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dragging a paired Executor transfers its card after both nodes verify, without moving the pane', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const sourceDirection = crypto.randomUUID();
+  const targetDirection = crypto.randomUUID();
+  const thread = crypto.randomUUID();
+  const pane = { pane: '%13', key: '1.2.13.4', session: '$3', window: '@13' };
+  const executor = { id: 'agent-012345678901234567890123', title: 'Original executor',
+    kind: 'codex', state: 'working', canMove: true, chat: true, thread, direction: sourceDirection, pane };
+  const root = (title, direction) => ({
+    id: 'owner-' + direction, title, expert: true, direction, kind: 'codex', state: 'idle', session: title,
+    pane: { pane: '%2', key: '1.2.2.4', session: '$3', window: '@2' },
+  });
+  const catalogFor = (title, direction, agents) => ({ snapshotAvailable: true, executorHandoff: 1,
+    sessions: [{ id: '$3', title, moveDirection: direction }], agents: [root(title, direction), ...agents] });
+  let assignment = { task: 42, revision: 4, active: true, ownerNode: 'peer', ownerDirection: sourceDirection,
+    executorNode: 'peer', executorThread: thread, executorDirection: sourceDirection };
+  let commits = 0;
+  const fixtureOptions = { loopback: true, directionAssignments: async () => [assignment], kanbanCall(input) {
+    if (input.mode === 'pending') return { deliveries: [] };
+    assert.equal(input.mode, 'transfer-executor');
+    assert.deepEqual(input.transfer, { task: 42, revision: 4, thread,
+      executorNode: 'peer', executorDirection: sourceDirection, ownerNode: 'peer', ownerDirection: sourceDirection,
+      destinationNode: 'destination', destinationDirection: targetDirection });
+    assert.equal(input.destinationName, 'Remote direction');
+    commits++;
+    assignment = { ...assignment, revision: 5, ownerNode: 'destination', ownerDirection: targetDirection };
+    return { task: 42 };
+  } };
+  const { connect, store, workspace, call, browserOrigin } = await fixture(t, (method) =>
+    method === 'catalog' ? { snapshotAvailable: true, agents: [] } : {}, fixtureOptions);
+  const targetNode = store.enroll(store.issue('node', 'destination'));
+  const request = { node: 'peer', agent: executor.id, pane: pane.key, source: '$3', destination: '$3',
+    direction: targetDirection, destinationNode: 'destination',
+    transfer: { task: 42, revision: 4, thread, ownerNode: 'peer', ownerDirection: sourceDirection,
+      executorDirection: sourceDirection, requestId: crypto.randomUUID() } };
+  const target = () => connect((method, args) => {
+    if (method === 'catalog') return catalogFor('Remote direction', targetDirection, []);
+    assert.equal(method, 'executor-handoff-target');
+    assert.deepEqual(args, { direction: targetDirection, session: '$3' });
+    return { direction: targetDirection, session: '$3', name: 'Remote direction' };
+  }, targetNode);
+  const firstTarget = await target();
+  assert.equal((await call('/api/move-agent', 'owner', request)).status, 503);
+  const closed = once(firstTarget, 'close');
+  firstTarget.close();
+  await closed;
+  await connect((method, args) => {
+    if (method === 'catalog') return catalogFor('Source direction', sourceDirection, [executor]);
+    assert.equal(method, 'executor-handoff-source');
+    assert.deepEqual(args, { agent: executor.id, pane: pane.key, thread, direction: sourceDirection, session: '$3' });
+    return { pane: '%13', thread, direction: sourceDirection };
+  });
+  assert.equal((await call('/api/move-agent', 'owner', request)).status, 503);
+  assert.equal(commits, 0);
+  assert.equal((await call('/api/move-agent', 'viewer', request)).status, 403);
+  await target();
+  const ready = await workspace('owner').then((result) => result.json());
+  assert.deepEqual(ready.directionAssignments, [assignment]);
+  const browser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    await page.goto(browserOrigin + '/agents');
+    const source = page.locator('#groups [data-move-node="peer"]').filter({ hasText: 'Source direction' });
+    await source.locator('.team-toggle').click();
+    const row = page.locator('#groups .agent-row[draggable="true"]').filter({ hasText: executor.title });
+    const destination = page.locator('#groups [data-move-node="destination"]').filter({ hasText: 'Remote direction' });
+    const applied = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/move-agent');
+    await row.dragTo(destination);
+    const response = await applied;
+    const resultBody = await response.json();
+    assert.equal(response.status(), 200, JSON.stringify(resultBody));
+    assert.deepEqual(resultBody, { task: 42, pane: '%13', session: '$3', node: 'peer' });
+    await destination.locator('..').getByText(executor.title, { exact: true }).waitFor();
+    assert.equal(commits, 1);
+    const result = await workspace('owner').then((response) => response.json());
+    assert.deepEqual(result.nodes.find(({ id }) => id === 'peer').agents.find(({ id }) => id === executor.id), executor);
   } finally {
     await browser.close();
   }

@@ -702,6 +702,8 @@ pub fn direction_assignments(paths: &Paths) -> Result<Value, String> {
                     json!({
                         "ownerNode": owner.node.as_deref().unwrap_or("local"),
                         "ownerDirection": owner.direction,
+                        "task": task.id,
+                        "revision": task.revision,
                         "executorNode": executor_node,
                         "executorThread": executor.thread,
                         "executorTitle": executor.title,

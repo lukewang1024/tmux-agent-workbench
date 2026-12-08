@@ -128,6 +128,20 @@ pub(super) enum Request {
         source: Owner,
         destination: Owner,
     },
+    HandoffCapabilities,
+    HandoffExecutor {
+        pane: String,
+        direction: Uuid,
+    },
+    HandoffOwner {
+        direction: Uuid,
+    },
+    TransferExecutor {
+        id: Uuid,
+        transfer: Transfer,
+        #[serde(rename = "destinationName")]
+        destination_name: String,
+    },
     RetryHandoff {
         key: Uuid,
     },
@@ -223,6 +237,22 @@ pub(super) struct Notice {
 pub(super) struct Handoff {
     task: Option<u64>,
     pending: Vec<Notice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer: Option<Transfer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Transfer {
+    task: u64,
+    revision: u64,
+    thread: Uuid,
+    executor_node: Option<String>,
+    executor_direction: Uuid,
+    owner_node: Option<String>,
+    owner_direction: Uuid,
+    destination_node: Option<String>,
+    destination_direction: Uuid,
 }
 
 fn handoff(
@@ -325,6 +355,125 @@ fn handoff(
             Handoff {
                 task: task_id,
                 pending,
+                transfer: None,
+            },
+        );
+        Ok(json!({ "task": task_id }))
+    })
+}
+
+fn transfer_executor(
+    paths: &Paths,
+    id: Uuid,
+    transfer: Transfer,
+    destination_name: String,
+) -> Result<Value, String> {
+    if transfer.task == 0
+        || [
+            &transfer.executor_node,
+            &transfer.owner_node,
+            &transfer.destination_node,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|node| !valid_node(node) || node == "local")
+        || (transfer.owner_node == transfer.destination_node
+            && transfer.owner_direction == transfer.destination_direction)
+        || destination_name.trim().is_empty()
+    {
+        return Err("invalid cross-machine Executor transfer".into());
+    }
+    let _lock = lock_task(paths, transfer.task)?;
+    state_file::update(&board_path(paths), |board: &mut State| {
+        if let Some(saved) = board.handoffs.get(&id) {
+            return if saved.transfer.as_ref() == Some(&transfer) {
+                Ok(json!({ "task": saved.task }))
+            } else {
+                Err("the Executor transfer ID is already in use".into())
+            };
+        }
+        let task = board
+            .tasks
+            .get_mut(&transfer.task)
+            .ok_or("task not found")?;
+        let owner = task.owner.as_ref().ok_or("the task has no Owner")?;
+        let executor = task.executor.as_mut().ok_or("the task has no Executor")?;
+        if task.revision != transfer.revision
+            || task.state == Status::Done
+            || owner.node != transfer.owner_node
+            || owner.direction != transfer.owner_direction
+            || executor.node != transfer.executor_node
+            || executor.thread != transfer.thread
+            || executor.direction.unwrap_or(owner.direction) != transfer.executor_direction
+        {
+            return Err("the task or Executor changed; refresh and try again".into());
+        }
+        let executor_title = executor.title.clone();
+        // Freeze the physical direction before changing the logical Owner.
+        executor.direction = Some(transfer.executor_direction);
+        let old_owner = owner.clone();
+        let new_owner = Owner {
+            direction: transfer.destination_direction,
+            name: destination_name,
+            session: String::new(),
+            node: transfer.destination_node.clone(),
+        };
+        task.owner = Some(new_owner.clone());
+        task.revision = task
+            .revision
+            .checked_add(1)
+            .ok_or("task revision exhausted")?;
+        // The transfer notice supersedes queued work for the previous assignment.
+        if task
+            .delivery
+            .as_ref()
+            .is_some_and(|notice| notice.queued_at.is_none())
+        {
+            task.delivery = None;
+        }
+        task.record(
+            &Actor::observer(),
+            "handed-off",
+            Some(format!("{} → {}", old_owner.name, new_owner.name)),
+        );
+        let body = format!(
+            "[Workbench Executor handoff · Task #{}]\n{} continues on {} in the same thread and workspace. Task #{} (revision {}) moved from Owner {} to Owner {} with its existing state and Executor. Read the current card with tmux-agent-workbench kanban show {}.",
+            task.id,
+            executor_title,
+            transfer.executor_node.as_deref().unwrap_or("the gateway"),
+            task.id,
+            task.revision,
+            old_owner.name,
+            new_owner.name,
+            task.id,
+        );
+        let pending = [
+            (old_owner.node, old_owner.direction, None),
+            (new_owner.node, new_owner.direction, None),
+            (
+                transfer.executor_node.clone(),
+                transfer.executor_direction,
+                Some(transfer.thread),
+            ),
+        ]
+        .into_iter()
+        .map(|(node, direction, thread)| Notice {
+            task: task.id,
+            key: Uuid::new_v4(),
+            node: node.unwrap_or_else(|| "local".into()),
+            direction,
+            thread,
+            body: body.clone(),
+            handoff: true,
+        })
+        .collect();
+        let task_id = Some(task.id);
+        board.handoffs.insert(
+            id,
+            Handoff {
+                task: task_id,
+                pending,
+                transfer: Some(transfer),
             },
         );
         Ok(json!({ "task": task_id }))
@@ -417,7 +566,11 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                 Some(_) => return Err("the assigned Executor is unavailable".into()),
                 None => direction::kanban_owner_thread(paths, server, notice.direction)?,
             };
-            direction::queue(&thread.to_string(), &notice.body)?;
+            if notice.handoff {
+                direction::queue_verified(paths, server, thread, &notice.body)?;
+            } else {
+                direction::queue(&thread.to_string(), &notice.body)?;
+            }
             seen.insert(notice.key);
         }
         Ok(json!({ "queued": true }))
@@ -511,6 +664,31 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             source,
             destination,
         } => handoff(paths, id, thread, source, destination),
+        Request::HandoffCapabilities => Ok(json!({ "version": 1 })),
+        Request::HandoffExecutor { pane, direction } => {
+            let server = tmux()?;
+            let executor =
+                direction::verified_kanban_executor(paths, server, Some(direction), &pane)?;
+            if !direction::kanban_executor_available(
+                paths,
+                server,
+                Some(direction),
+                executor.thread,
+            ) {
+                return Err("the assigned Executor is unavailable".into());
+            }
+            Ok(json!(executor))
+        }
+        Request::HandoffOwner { direction } => {
+            let server = tmux()?;
+            direction::kanban_owner_thread(paths, server, direction)?;
+            Ok(json!(local_owner(server, direction)?))
+        }
+        Request::TransferExecutor {
+            id,
+            transfer,
+            destination_name,
+        } => transfer_executor(paths, id, transfer, destination_name),
         Request::RetryHandoff { key } => {
             let board: State = state_file::read(&board_path(paths))?;
             if let Some(notice) = board
@@ -662,6 +840,66 @@ mod tests {
             read_operator(&paths, Some(72), None, None, None).unwrap()["revision"],
             4
         );
+
+        let remote_direction = Uuid::new_v4();
+        let cross_id = Uuid::new_v4();
+        let transfer = json!({
+            "task": 72, "revision": 4, "thread": thread,
+            "executorNode": "executor-host", "executorDirection": destination,
+            "ownerNode": "executor-host", "ownerDirection": destination,
+            "destinationNode": "destination-host", "destinationDirection": remote_direction,
+        });
+        let request = |transfer: &Value, id: Uuid| {
+            call(json!({
+                "mode": "transfer-executor", "id": id, "transfer": transfer, "destinationName": "Remote Owner",
+            }))
+        };
+        let mut stale = transfer.clone();
+        stale["revision"] = json!(3);
+        assert!(request(&stale, cross_id).is_err());
+        assert!(pending().is_empty());
+
+        assert_eq!(request(&transfer, cross_id).unwrap()["task"], 72);
+        let cross = read_operator(&paths, Some(72), None, None, None).unwrap();
+        assert_eq!(cross["owner"]["node"], "destination-host");
+        assert_eq!(cross["owner"]["direction"], json!(remote_direction));
+        assert_eq!(cross["executor"], moved["executor"]);
+        assert_eq!(cross["description"], moved["description"]);
+        assert_eq!(cross["state"], moved["state"]);
+        assert_eq!(cross["revision"], 5);
+        let deliveries = pending();
+        assert_eq!(deliveries.len(), 3);
+        assert_eq!(deliveries[0]["node"], "executor-host");
+        assert_eq!(deliveries[0]["direction"], json!(destination));
+        assert_eq!(deliveries[1]["node"], "destination-host");
+        assert_eq!(deliveries[1]["direction"], json!(remote_direction));
+        assert_eq!(deliveries[2]["node"], "executor-host");
+        assert_eq!(deliveries[2]["direction"], json!(destination));
+        assert_eq!(deliveries[2]["thread"], json!(thread));
+        call(json!({ "mode": "ack-handoff", "key": deliveries[0]["key"] })).unwrap();
+        assert_eq!(request(&transfer, cross_id).unwrap()["task"], 72);
+        assert_eq!(pending(), deliveries[1..]);
+        assert!(request(&stale, cross_id).is_err());
+        assert!(request(&transfer, Uuid::new_v4()).is_err());
+
+        for (role, node, direction, worker_thread, allowed) in [
+            (
+                "owner",
+                "destination-host",
+                remote_direction,
+                Uuid::new_v4(),
+                true,
+            ),
+            ("owner", "executor-host", destination, Uuid::new_v4(), false),
+            ("worker", "executor-host", destination, thread, true),
+        ] {
+            let visible = call(json!({
+                "mode": "run",
+                "actor": { "role": role, "direction": direction, "thread": worker_thread, "title": role, "node": node },
+                "command": { "command": "show", "id": 72 },
+            }));
+            assert_eq!(visible.is_ok(), allowed);
+        }
     }
 
     #[test]

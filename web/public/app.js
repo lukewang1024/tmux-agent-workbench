@@ -1234,25 +1234,47 @@ function closeChoice(title, machine, payload, allowed, exited = false) {
 
 function moveDestinations(item, machine) {
   if (!canWrite() || item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
-  return (machine.sessions || []).filter((session) => session.moveDirection && session.id !== item.pane.session);
+  const assignment = machine.executorHandoff === 1 && directionAssignments.find((entry) =>
+    entry.active && entry.executorNode === machine.id && entry.executorThread === item.thread
+    && entry.executorDirection === item.direction && Number.isSafeInteger(entry.task) && Number.isSafeInteger(entry.revision));
+  return machines.flatMap((target) => {
+    if (target.state !== 'online') return [];
+    return (target.sessions || []).flatMap((session) => {
+      if (!session.moveDirection) return [];
+      const physical = target.id === machine.id && session.id !== item.pane.session;
+      if (assignment?.ownerNode === target.id && assignment.ownerDirection === session.moveDirection) return [];
+      if (physical) return [{ ...session, node: target.id }];
+      if (!assignment || target.executorHandoff !== 1) return [];
+      return [{ ...session, node: target.id, machineName: target.name || target.id, assignment }];
+    });
+  });
 }
 
 async function moveAgent(item, machine, destination) {
   const key = recordKey(item);
   if (pendingAgentMoves.has(key)) return;
   pendingAgentMoves.add(key);
-  const owner = machine.agents?.find((agent) => isDirectionOwner(agent) && agent.pane.session === destination.id);
-  if (owner) expandedTeams.add(machine.id + '/' + owner.id);
+  const target = machines.find(({ id }) => id === destination.node);
+  const owner = target?.agents?.find((agent) => isDirectionOwner(agent) && agent.pane?.session === destination.id);
+  if (owner) expandedTeams.add(destination.node + '/' + owner.id);
   try {
     const request = {
       node: machine.id, agent: item.id, pane: item.pane.key, source: item.pane.session,
       destination: destination.id, direction: destination.moveDirection,
     };
+    if (destination.assignment) {
+      const { task, revision, ownerNode, ownerDirection, executorDirection } = destination.assignment;
+      request.destinationNode = destination.node;
+      request.transfer = { task, revision, ownerNode, ownerDirection, executorDirection,
+        thread: item.thread, requestId: crypto.randomUUID() };
+    }
     await api('/api/move-agent', 'POST', request).catch((error) => {
       if (error.code !== 'agent-handoff-pending' && ![502, 504].includes(error.status)) throw error;
       return api('/api/move-agent', 'POST', request);
     });
-    toast(t('agentMoved', { direction: destination.title }));
+    toast(destination.assignment
+      ? t('executorTransferred', { direction: destination.title, machine: machine.name || machine.id })
+      : t('agentMoved', { direction: destination.title }));
   } catch (error) {
     toast(error.message);
   } finally {
@@ -1263,7 +1285,7 @@ async function moveAgent(item, machine, destination) {
 
 function showMoveDestinations(item, machine, title, anchor, trigger) {
   const actions = moveDestinations(item, machine).map((destination) =>
-    choice(destination.title, '', () => {
+    choice(destination.title, destination.machineName || '', () => {
       closeSheet();
       return moveAgent(item, machine, destination);
     }));
@@ -1439,9 +1461,9 @@ function highlightMoveDestination(element) {
 
 function dragDestination(event) {
   const element = event.target.closest('[data-move-session]');
-  if (!element || element.dataset.moveNode !== agentDrag.machine.id) return null;
+  if (!element) return null;
   const destination = moveDestinations(agentDrag.item, agentDrag.machine)
-    .find((session) => session.id === element.dataset.moveSession);
+    .find((session) => session.node === element.dataset.moveNode && session.id === element.dataset.moveSession);
   return destination && { element, destination };
 }
 

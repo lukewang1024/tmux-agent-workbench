@@ -922,6 +922,44 @@ def main():
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
                 print('PASS direction Owners queue work for delegation or assign a verified Executor without Inbox delivery')
+
+                def bridge(request, env=None):
+                    return result(run([core, 'web-kanban-call'], input=json.dumps(request) + '\n', env=env))
+
+                assigned = success(change(owner, 'update', assigned, '--state', 'in-progress'))
+                target = success(result(run([core, 'direction', 'create', '--name', 'Transfer target'])))
+                target_thread = register(target['pane'])
+                target_session = tmux('display-message', '-p', '-t', target['pane'], '#{session_id}')
+                target_direction = tmux('show-option', '-qv', '-t', target_session, '@workbench_direction')
+                assert success(bridge({'mode': 'handoff-owner', 'direction': target_direction}))['session'] == target_session
+                source = success(bridge({'mode': 'handoff-executor', 'pane': owner, 'direction': primary['direction']}))
+                assert source['thread'] == child_thread
+                physical_format = '#{pane_pid}|#{pane_current_path}|#{window_id}|#{session_id}'
+                original = tmux('display-message', '-p', '-t', owner, physical_format)
+                transfer = {'mode': 'transfer-executor', 'id': str(uuid.uuid4()), 'destinationName': 'Transfer target',
+                            'transfer': {'task': assigned['id'], 'revision': assigned['revision'], 'thread': child_thread,
+                                         'executorNode': None, 'executorDirection': primary['direction'],
+                                         'ownerNode': None, 'ownerDirection': primary['direction'],
+                                         'destinationNode': 'paired-fixture', 'destinationDirection': target_direction}}
+                assert success(bridge(transfer)) == {'task': assigned['id']}
+                card = success(actor(owner, 'kanban', 'show', str(assigned['id'])))
+                assert card['state'] == 'in-progress' and card['revision'] == assigned['revision'] + 1
+                assert card['owner']['node'] == 'paired-fixture' and card['owner']['direction'] == target_direction
+                assert card['executor']['thread'] == child_thread and card['executor']['direction'] == primary['direction']
+                pending = success(bridge({'mode': 'pending'}))['deliveries']
+                notices = [notice for notice in pending if notice.get('handoff') and notice['task'] == assigned['id']]
+                for notice, recipient in zip(notices, [root_thread, target_thread, child_thread], strict=True):
+                    queue = {'mode': 'queue', 'notice': notice}
+                    failure(bridge(queue, {'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
+                    assert success(bridge(queue)) == {'queued': True}
+                    assert success(bridge(queue)) == {'queued': True}
+                    assert len([row for row in queue_records() if row[2] == recipient and row[4] == notice['body']]) == 1
+                    success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
+                assert success(bridge(transfer)) == {'task': assigned['id']}
+                assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
+                assert tmux('display-message', '-p', '-t', owner, physical_format) == original
+                print('PASS cross-machine handoff retains the original tmux process and retries three notifications without duplicates')
+
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_quick_agent')

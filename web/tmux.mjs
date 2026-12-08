@@ -294,6 +294,13 @@ export class LocalNode {
     return this.coreCapabilities.supports(['web-move-agent']);
   }
 
+  supportsExecutorHandoff() {
+    if (this.executorHandoffProbe?.until > Date.now()) return this.executorHandoffProbe.task;
+    const task = this.kanbanCall({ mode: 'handoff-capabilities' }).then(({ version }) => version === 1).catch(() => false);
+    this.executorHandoffProbe = { task, until: Date.now() + 30_000 };
+    return task;
+  }
+
   confirmationCounts() {
     if (this.confirmationRead?.until > Date.now()) return this.confirmationRead.task;
     const receipt = { until: Date.now() + 850 };
@@ -314,7 +321,7 @@ export class LocalNode {
   }
 
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
@@ -322,6 +329,7 @@ export class LocalNode {
       this.confirmationCounts(),
       this.supportsConfirmationSkip(),
       this.supportsGroupClose(),
+      this.supportsExecutorHandoff(),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
@@ -506,6 +514,7 @@ export class LocalNode {
       snapshotAvailable: Boolean(data) && panes.status === 'fulfilled',
       imagePrompts: true, agentSessionCreation: true, terminalSessionCreation: true, chatSpeed: true, chatQueue: true,
       chatInputReadiness: true,
+      ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
       ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
@@ -748,6 +757,26 @@ export class LocalNode {
     } finally {
       this.recentSnapshot = null;
     }
+  }
+
+  async executorHandoffTarget({ direction, session }) {
+    if (!hasThread(direction) || typeof session !== 'string' || !/^\$\d+$/.test(session)) {
+      throw new Failure(400, 'Choose an existing Workbench direction.');
+    }
+    const owner = await this.kanbanCall({ mode: 'handoff-owner', direction });
+    if (owner.direction !== direction || owner.session !== session) throw new Failure(409, 'The destination direction changed.');
+    return owner;
+  }
+
+  async executorHandoffSource({ agent, pane, session, thread, direction }) {
+    if (!hasThread(thread) || !hasThread(direction)) throw new Failure(400, 'Choose an Executor with a verified thread.');
+    const entry = (await this.catalog(true)).agents.find((item) =>
+      item.id === agent && item.kind === 'codex' && item.canMove && item.thread === thread
+      && item.direction === direction && item.pane?.key === pane && item.pane.session === session);
+    if (!entry) throw new Failure(409, 'The source Executor changed. Refresh the list and try again.');
+    const executor = await this.kanbanCall({ mode: 'handoff-executor', pane: entry.pane.pane, direction });
+    if (executor.thread !== thread || executor.direction !== direction) throw new Failure(409, 'The source Executor changed.');
+    return { pane: entry.pane.pane, thread, direction };
   }
 
   async launchInNewSession(name, options) {
@@ -2083,6 +2112,8 @@ export class LocalNode {
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
       case 'move-agent-with-handoff': return this.moveAgent(args, true);
+      case 'executor-handoff-source': return this.executorHandoffSource(args);
+      case 'executor-handoff-target': return this.executorHandoffTarget(args);
       case 'history': return args.archivedKind
         ? this.archivedTranscript(args.thread, args.before, args.archivedKind)
         : this.transcript(args.agent, args.before, args.thread);

@@ -952,6 +952,47 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (movingAgents.has(key)) throw new Failure(409, 'This Agent is already moving.');
       movingAgents.add(key);
       try {
+        if (input.transfer) {
+          const { task, revision, thread, executorDirection, ownerNode, ownerDirection, requestId } = input.transfer;
+          if (!tasks || !Number.isSafeInteger(task) || task < 1 || !Number.isSafeInteger(revision) || revision < 1
+              || ![thread, executorDirection, ownerDirection, requestId, input.direction].every(hasThread)) {
+            throw new Failure(400, 'Choose an assigned Executor and a different Workbench Owner.');
+          }
+          const destinationNode = grantNode(session, input.destinationNode, true);
+          grantNode(session, ownerNode, true);
+          if (destinationNode === ownerNode && input.direction === ownerDirection) {
+            throw new Failure(409, 'The task is already assigned to this Owner.');
+          }
+          let executor, owner;
+          try {
+            [executor, owner] = await Promise.all([
+              requestNode(req, session, id, 'executor-handoff-source', {
+                agent: input.agent, pane: input.pane, session: input.source, thread, direction: executorDirection,
+              }, true),
+              requestNode(req, session, destinationNode, 'executor-handoff-target', {
+                direction: input.direction, session: input.destination,
+              }, true),
+            ]);
+          } catch (error) {
+            if (isUnsupportedNodeOperation(error)) throw new Failure(409, 'Update both Workbench nodes before transferring Executors.');
+            throw error;
+          }
+          if (executor?.thread !== thread || executor?.direction !== executorDirection
+              || !/^%\d+$/.test(executor.pane || '') || owner?.direction !== input.direction
+              || owner?.session !== input.destination || typeof owner.name !== 'string' || !owner.name.trim()) {
+            throw new Failure(409, 'The source Executor or destination Owner changed.');
+          }
+          for (const machine of [id, ownerNode, destinationNode]) grantNode(session, machine, true);
+          const boardNode = (name) => name === 'local' ? null : name;
+          const result = await local.kanbanCall({
+            mode: 'transfer-executor', id: requestId, destinationName: owner.name,
+            transfer: { task, revision, thread, executorDirection, ownerDirection,
+              executorNode: boardNode(id), ownerNode: boardNode(ownerNode),
+              destinationNode: boardNode(destinationNode), destinationDirection: owner.direction },
+          });
+          tasks.schedule();
+          return json(res, { task: result.task, pane: executor.pane, session: input.source, node: id });
+        }
         const pending = taskHandoffs.pendingHandoff(key);
         if (pending && (pending.agent !== input.agent || pending.source !== input.source
             || pending.session !== input.destination || pending.receipt.destination !== input.direction)) {
