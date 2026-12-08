@@ -1241,6 +1241,28 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await page.locator('#overlay').waitFor({ state: 'hidden' });
         await page.locator('#draft-quote').getByText('Checking now.').waitFor();
         await holdMessage();
+        await drawer.getByRole('button', { name: 'Select text', exact: true }).tap();
+        const selectable = overlay.locator('.message-text-selection');
+        await selectable.getByText('Checking now.', { exact: true }).waitFor();
+        assert.equal(await drawer.count(), 0);
+        assert.equal(await selectable.evaluate((region) => getComputedStyle(region).userSelect), 'text');
+        const word = await selectable.locator('p').evaluate((paragraph) => {
+          const range = document.createRange();
+          range.setStart(paragraph.firstChild, 0);
+          range.setEnd(paragraph.firstChild, 'Checking'.length);
+          const { left, right, top, height } = range.getBoundingClientRect();
+          return { start: left + 1, end: right - 1, y: top + height / 2 };
+        });
+        await page.mouse.move(word.start, word.y);
+        await page.mouse.down();
+        await page.mouse.move(word.end, word.y, { steps: 8 });
+        await page.mouse.up();
+        assert.equal(await selection(), 'Checking');
+        await overlay.locator('#close').tap();
+        await overlay.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => !window.getSelection().toString());
+        assert.equal(await page.locator('#messages.selecting').count(), 0);
+        await holdMessage();
       }
       await overlay.getByRole('button', { name: 'Copy message', exact: true }).click();
       await toast.getByText('Message copied', { exact: true }).waitFor();

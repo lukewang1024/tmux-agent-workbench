@@ -114,6 +114,8 @@
     "workbenchBuild": "Build",
     "loadingEarlierMessages": "Loading earlier messages…",
     "copyMessage": "Copy message",
+    "selectMessageText": "Select text",
+    "selectMessageTextHint": "Touch and hold a word, then drag the handles to select a passage.",
     "selectMessages": "Select messages",
     "messageActions": "Message actions",
     "chatActivity": "Conversation activity",

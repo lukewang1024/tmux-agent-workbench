@@ -3121,7 +3121,18 @@ function elapsedLabel(durationMs) {
   return units.join(' ');
 }
 
-function messageMenu(event, region, { select, reply, copy, time }) {
+function showMessageText(text) {
+  const content = make('article', 'message-content message-text-selection');
+  const template = make('template');
+  template.innerHTML = fileMarkdown.render(text);
+  // Keep the rendered text, including link labels, without loading attachments.
+  for (const image of template.content.querySelectorAll('img')) image.replaceWith(image.alt);
+  for (const link of template.content.querySelectorAll('a')) link.removeAttribute('href');
+  content.append(template.content);
+  showSheet(t('selectMessageText'), [make('p', 'sheet-note', t('selectMessageTextHint')), content], { adaptive: true });
+}
+
+function messageMenu(event, region, { select, reply, copy, selectText, time }) {
   if (chatSession.transcript?.selected || window.getSelection()?.toString()) return false;
   event.preventDefault();
   const actions = [];
@@ -3142,6 +3153,14 @@ function messageMenu(event, region, { select, reply, copy, time }) {
     });
     copyAction.prepend(glyph('copy'));
     actions.push(copyAction);
+  }
+  if (selectText && (event.pointerType === 'touch' || event.pointerType === 'pen')) {
+    const textSelection = choice(t('selectMessageText'), '', () => {
+      closeSheet();
+      selectText();
+    });
+    textSelection.prepend(glyph('select-text'));
+    actions.push(textSelection);
   }
   const selection = choice(t('selectMessages'), '', () => {
     closeSheet();
@@ -4005,7 +4024,10 @@ function renderHistory(target, added, older) {
       if (quote) setDraftQuote(quote);
     } : null;
     const copy = row.text || row.quote || workbench ? () => copyMessages([row]) : null;
-    bindChatPress(element, { select: startSelection, reply, copy, time: row.time });
+    const selectText = copy ? () => {
+      if (target === chatSession.transcript) showMessageText(readableMessages([row]));
+    } : null;
+    bindChatPress(element, { select: startSelection, reply, copy, selectText, time: row.time });
     element.addEventListener('click', (event) => {
       if (target.selected && !event.target.closest('input')) {
         event.preventDefault();
@@ -5207,6 +5229,10 @@ chatInput.addEventListener('keydown', (event) => {
   }
 });
 byId('close').addEventListener('click', closeSheet);
+overlay.addEventListener('close', () => {
+  const selection = window.getSelection();
+  if (!mainSheet.isOpen && selection?.anchorNode?.parentElement?.closest('.message-text-selection')) selection.removeAllRanges();
+});
 byId('settings-trigger').addEventListener('click', () => appSettings.open(byId('modules')));
 document.addEventListener('pointerdown', () => { suppressHoldClick = false; }, true);
 document.addEventListener('mousedown', (event) => {

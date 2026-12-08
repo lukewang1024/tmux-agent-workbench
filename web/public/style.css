@@ -518,6 +518,11 @@ a.kanban-task-source { color: var(--accent); }
 .message.human > .message-time { display: block; margin-block-start: 2px; padding-inline-end: 4px; text-align: end; }
 .message-meta > .message-time { flex: none; margin-inline-start: auto; }
 .message-menu-time { display: block; padding: 5px 8px; white-space: nowrap; }
+.message-text-selection {
+  margin-block-start: 8px; padding: 9px 11px; border-radius: 8px; background: var(--quiet);
+  -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;
+}
+.message-text-selection :is(pre, table) { max-inline-size: 100%; overflow: auto; }
 .turn-timing { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 5px; margin: -5px 0 12px; }
 .turn-timing > * + *::before { margin-inline-end: 5px; content: '·'; }
 .workbench-message { border-inline-start: 3px solid var(--workbench-notice-line, var(--muted)); padding-inline-start: 7px; }
