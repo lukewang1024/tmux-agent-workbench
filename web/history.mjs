@@ -425,8 +425,14 @@ function visibleMessage(row, format) {
   if (row?.type !== 'response_item' || content?.type !== 'message'
       || !['user', 'assistant'].includes(content.role)) return null;
   const images = imageItems(content, format).length;
-  const text = (Array.isArray(content.content) ? content.content : [])
-    .filter((part) => ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
+  const parts = Array.isArray(content.content) ? content.content : [];
+  const kinds = content.internal_chat_message_metadata_passthrough?.content_item_kinds;
+  // Codex records selected skill instructions as user content. Use its
+  // per-part provenance so a user-pasted <skill> example stays visible.
+  const userKinds = content.role === 'user' && Array.isArray(kinds) && kinds.length === parts.length ? kinds : [];
+  const text = parts
+    .filter((part, index) => userKinds[index] !== 'skills.selected_skill_instructions'
+      && ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
     .filter((part) => !/^# AGENTS\.md instructions\b|^<environment_context>|^<permissions instructions>/.test(part))
     .filter((part) => !images || !/^(?:<image(?: name=.+)?>|<\/image>)$/.test(part))

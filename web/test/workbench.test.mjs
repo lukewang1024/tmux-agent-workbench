@@ -698,6 +698,43 @@ test('Codex history is tied to an exact rollout and only returns visible text', 
 
 });
 
+test('Codex history hides only the attached selected skill instructions', async (t) => {
+  const directory = await scratch(t);
+  const session = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+  const target = join(directory, 'sessions', '2026', '01', '01');
+  await mkdir(target, { recursive: true });
+  const skillKind = 'skills.selected_skill_instructions';
+  const skill = '<skill>\n<name>example</name>\n<path>/fixture/example/SKILL.md</path>\nHidden instructions\n</skill>';
+  const prompt = 'Use $example to check this.';
+  const input = (text) => ({ type: 'input_text', text });
+  const message = (content, kinds) => ({
+    type: 'response_item',
+    payload: { type: 'message', role: 'user', content, ...(kinds && {
+      internal_chat_message_metadata_passthrough: { content_item_kinds: kinds },
+    }) },
+  });
+  const rows = [
+    { type: 'session_meta', payload: { id: session } },
+    message([input(prompt)], ['user.text']),
+    message([input(skill)], [skillKind]),
+    message([input(skill), input('Keep the rest.')], [skillKind, 'user.text']),
+    message([input(skill), { type: 'input_image', image_url: 'data:image/png;base64,AA==' }], [skillKind, 'user.image']),
+    message([input(skill)], ['user.text']),
+    message([input(skill)]),
+    message([input('Keep text with unaligned metadata.')], [skillKind, 'user.text']),
+  ];
+  await writeFile(join(target, 'rollout-date-' + session + '.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const { messages } = await new History(directory).page(session);
+  assert.deepEqual(messages.map(({ text, images }) => ({ text, images: images || 0 })), [
+    { text: prompt, images: 0 },
+    { text: 'Keep the rest.', images: 0 },
+    { text: '', images: 1 },
+    { text: skill, images: 0 },
+    { text: skill, images: 0 },
+    { text: 'Keep text with unaligned metadata.', images: 0 },
+  ]);
+});
+
 test('Workbench direction messages project readable reports and preserve ordinary prompts', () => {
   const message = (id, text, role = 'user') => ({ id, text, role, time: '2026-11-30T00:00:00Z' });
   const header = '[Workbench direction · Subagent report · %1526]';
