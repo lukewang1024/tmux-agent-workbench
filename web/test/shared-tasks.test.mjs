@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -283,6 +284,78 @@ test('gateway and connector bind paired identity, discover targets and deliver o
   }
   await assert.rejects(stat(connectorPath), { code: 'ENOENT' });
   assert.equal(JSON.parse(await readFile(connectorMarker)), 'connector');
+});
+
+test('hosted subdirections validate the exact Owner and are included in its close preview', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'peer'));
+  const webOrigin = 'https://workbench.example';
+  store.writeKeys([{ id: 'user' }, { id: 'peer-only', grant: { role: 'operator', nodes: ['peer'] } }]);
+  const auth = new Auth(store, new URL(webOrigin));
+  const cookie = (id) => auth.issueSession(id).split(';')[0];
+  const user = cookie('user');
+  const peerOnly = cookie('peer-only');
+  const direction = randomUUID();
+  const ownerPane = { key: '1.2.3.4', session: '$1', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'owner', title: 'Original direction', direction, expert: true, pane: ownerPane, state: 'idle' };
+  const hostedPane = { key: '5.6.7.8', session: '$9', pane: '%7', direction, directionSubowner: true, directionHostOwner: 'local' };
+  const executor = { id: 'executor', title: 'Hosted', direction, pane: hostedPane, state: 'idle' };
+  const launches = [];
+  const boot = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
+  let capable = false;
+  const local = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('gateway'), kanbanCall: () => ({ deliveries: [] }),
+    request(method) {
+      assert.equal(method, 'catalog');
+      return { snapshotAvailable: true, agents: [owner] };
+    },
+  };
+  const peer = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => boot('connector'), kanbanCall: () => ({}),
+    request(method, args) {
+      if (method === 'catalog') return { hostedSubdirectionCreation: capable, snapshotAvailable: true,
+        agents: launches.length ? [executor] : [] };
+      assert.equal(method, 'add-subdirection');
+      launches.push(args);
+      return { pane: hostedPane, paneId: hostedPane.pane };
+    },
+  };
+  const server = await startServer({
+    local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: webOrigin,
+  });
+  const origin = 'http://127.0.0.1:' + server.address.port;
+  config.gateway = origin;
+  const post = (route, payload, session = user) => fetch(origin + route, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: webOrigin, cookie: session }, body: JSON.stringify(payload),
+  });
+  const payload = { node: 'peer', name: 'Hosted', requestId: randomUUID(),
+    owner: { node: 'local', direction, session: '$1', agent: owner.id, pane: ownerPane.key } };
+  const controller = new AbortController();
+  let connector;
+  try {
+    assert.equal((await post('/api/subdirections', payload)).status, 503);
+    connector = runConnector(config, peer, controller.signal, { sharedTasks: true });
+    await eventually(async () => (await (await fetch(origin + '/api/workspace', { headers: { cookie: user } })).json()).nodes
+      ?.find((item) => item.id === 'peer' && item.state === 'online'));
+    assert.equal((await post('/api/subdirections', payload)).status, 503);
+    capable = true;
+    assert.equal((await post('/api/subdirections', { node: 'peer', hostOwner: 'local', direction })).status, 400);
+    assert.equal((await post('/api/subdirections', payload, peerOnly)).status, 403);
+    assert.equal((await post('/api/subdirections', { ...payload, owner: { ...payload.owner, pane: '5.6.7.8' } })).status, 409);
+    assert.deepEqual(launches, []);
+    const created = await post('/api/subdirections', payload);
+    assert.equal(created.status, 201);
+    assert.deepEqual((await created.json()).pane, hostedPane);
+    assert.deepEqual(launches, [{ direction, name: 'Hosted', requestId: payload.requestId, hostOwner: 'local' }]);
+    const preview = await post('/api/close', { node: 'local', scope: 'agent', agent: owner.id,
+      pane: ownerPane.key, previewDirection: true });
+    assert.equal(preview.status, 200);
+    assert.equal((await preview.json()).executorCount, 1);
+  } finally {
+    controller.abort();
+    try { await connector; } finally { await server.close(); }
+  }
 });
 
 test('Web task APIs scope queues by node and route linked confirmations to their assigned node', async (t) => {

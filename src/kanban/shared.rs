@@ -42,7 +42,7 @@ pub(super) fn is_connector(paths: &Paths) -> Result<bool, String> {
     Ok(route(paths)? == Some(Route::Connector))
 }
 
-pub(super) fn valid_node(node: &str) -> bool {
+pub(crate) fn valid_node(node: &str) -> bool {
     let mut name = node.bytes();
     node.len() <= 63
         && node != "all"

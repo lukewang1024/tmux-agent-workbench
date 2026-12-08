@@ -16,6 +16,7 @@ mod settle;
 mod shared;
 pub use popup::open as open_popup;
 pub(crate) use settle::ExecutionChecks;
+pub(crate) use shared::valid_node;
 pub use shared::{bridge_info, run_bridge};
 
 fn board_path(paths: &Paths) -> PathBuf {

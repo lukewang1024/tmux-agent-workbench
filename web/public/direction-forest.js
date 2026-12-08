@@ -73,7 +73,8 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     // until that Owner is visible instead of attaching it to the old direction.
     const parent = assignedOwner
       ? owners.get(assignedOwner.ownerNode + '/' + assignedOwner.ownerDirection)
-      : panes.get(machine.id + '/' + nativeParent) || owners.get(machine.id + '/' + agent.direction);
+      : panes.get(machine.id + '/' + nativeParent)
+        || owners.get((agent.pane?.directionHostOwner || machine.id) + '/' + agent.direction);
     if (parent && parent !== entry) parents.set(entry, parent);
   }
 

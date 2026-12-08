@@ -511,6 +511,7 @@
     "currentWindow": "Current window",
     "directionChatUnavailable": "That conversation is no longer available in this direction.",
     "subdirectionTarget": "{direction} · {machine}",
+    "subdirectionInDirection": "Direction · {direction}",
     "subdirectionName": "Name",
     "subdirectionGoal": "Goal (optional)",
     "subdirectionStarting": "Starting {name}…",

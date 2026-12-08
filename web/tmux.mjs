@@ -30,7 +30,8 @@ const paneFormat = [
   '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
-  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for', 'window_name',
+  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
+  '@workbench_direction_host_owner', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -122,7 +123,7 @@ function promptFingerprint(text, images, settings) {
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    ...windowName] = line.split('|');
+    directionHostOwner, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
@@ -141,6 +142,7 @@ function paneFrom(line, includeDead = false) {
       ...(complete === direction && { directionComplete: true }),
       ...(parent !== pane && /^%\d+$/.test(parent) && { directionParent: parent }),
       ...(teamRole === 'worker' && { directionTeamWorker: true }),
+      ...(directionHostOwner && { directionHostOwner }),
     }),
     windowIndex: Number(windowIndex), index: Number(paneIndex), windowName: windowName.join('|'),
   };
@@ -332,7 +334,7 @@ export class LocalNode {
   }
 
   async catalog(fresh = false, hidden = []) {
-    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff] = await Promise.allSettled([
+    const [snapshot, panes, palette, subdirections, agentMove, confirmations, confirmationSkip, groupClose, executorHandoff, hostedSubdirections] = await Promise.allSettled([
       this.snapshot(fresh, hidden), this.panes(true),
       this.tmux(['display-message', '-p', paletteFormat]).then(tmuxPalette),
       this.supportsSubdirectionCreation(),
@@ -341,6 +343,7 @@ export class LocalNode {
       this.supportsConfirmationSkip(),
       this.supportsGroupClose(),
       this.supportsExecutorHandoff(),
+      this.coreCapabilities.supports(['direction', 'add-hosted-subdirection']),
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
@@ -527,6 +530,7 @@ export class LocalNode {
       chatInputReadiness: true,
       ...(executorHandoff.status === 'fulfilled' && executorHandoff.value && { executorHandoff: 1 }),
       directionSubdirectionCreation: subdirections.status === 'fulfilled' && subdirections.value,
+      ...(hostedSubdirections.status === 'fulfilled' && hostedSubdirections.value && { hostedSubdirectionCreation: true }),
       ...(confirmationSkip.status === 'fulfilled' && confirmationSkip.value && { confirmationSkip: true }),
     };
     if (sidebar) {
@@ -703,8 +707,9 @@ export class LocalNode {
     return pane ? { pane } : { pane: null, paneId: result.pane };
   }
 
-  async addSubdirection({ session, direction, name, message, profile }) {
-    if (typeof session !== 'string' || !/^\$\d+$/.test(session) || !hasThread(direction)) {
+  async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId }) {
+    const hosted = hostOwner !== undefined;
+    if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
     name = typeof name === 'string' ? name.trim() : '';
@@ -714,21 +719,28 @@ export class LocalNode {
     if (message !== undefined && (typeof message !== 'string' || Buffer.byteLength(message) > 16_384 || message.includes('\0'))) {
       throw new Failure(400, 'Enter a goal of up to 16 KB without null bytes.');
     }
-    if (!await this.supportsSubdirectionCreation()) {
+    if (!(hosted ? await this.coreCapabilities.supports(['direction', 'add-hosted-subdirection'])
+      : await this.supportsSubdirectionCreation())) {
       throw new Failure(503, 'This machine does not support adding subdirections yet.');
     }
     try {
-      const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
-        .then((value) => value.trim(), () => '');
-      if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      if (!hosted) {
+        const latest = await this.tmux(['display-message', '-p', '-t', session, '#{session_id}|#{@workbench_direction}'])
+          .then((value) => value.trim(), () => '');
+        if (latest !== session + '|' + direction) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      } else if (hostOwner !== 'local') {
+        nodeName(hostOwner);
+      }
       const options = await this.launchProfile(profile, 'managed');
-      const args = ['direction', 'add-subdirection', '--session', session, '--direction', direction, '--name', name, ...options];
+      const destination = hosted ? ['add-hosted-subdirection', '--owner-node', hostOwner, '--request-id', requestId]
+        : ['add-subdirection', '--session', session];
+      const args = ['direction', ...destination, '--direction', direction, '--name', name, ...options];
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
       try {
         result = JSON.parse(await this.coreCommand(args));
       } catch (error) {
-        if (/the selected Workbench direction changed|the direction no longer exists/.test(error.stderr || '')) {
+        if (/the selected Workbench direction changed|the direction no longer exists|the Executor host belongs|the hosted launch request changed/.test(error.stderr || '')) {
           throw new Failure(409, 'The direction changed. Reopen it and try again.');
         }
         throw new Failure(502, 'Could not add the subdirection. Check the machine before trying again.');
@@ -737,7 +749,8 @@ export class LocalNode {
         throw new Failure(502, 'Workbench did not return a subdirection pane.');
       }
       const panes = await this.panes().catch(() => []);
-      const pane = panes.find((item) => item.pane === result.pane && item.session === session
+      const pane = panes.find((item) => item.pane === result.pane
+        && (hosted ? item.directionHostOwner === hostOwner : item.session === session)
         && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
       return { pane: pane || null, paneId: result.pane };
     } finally {

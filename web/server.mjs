@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
 import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
@@ -342,6 +343,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
   const closingTargets = new Set();
   const closingDirections = new Map();
+  const startingHostedExecutors = new Set();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -518,7 +520,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
   async function planDirectionClose(req, session, target, catalog, owner, assignments) {
     const related = owner.expert ? assignments.filter(({ ownerNode, ownerDirection }) =>
       ownerNode === target.node && ownerDirection === owner.direction) : [];
-    const peers = new Map();
+    const hosted = new Set(owner.expert ? directionRoster?.hostNodes(target.node, owner.direction) || [] : []);
+    const peers = new Map([...hosted].map((id) => [id, true]));
     for (const { executorNode, terminatedAt } of related) {
       if (executorNode !== target.node) peers.set(executorNode, peers.get(executorNode) || !terminatedAt);
     }
@@ -530,6 +533,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!needsLive && !catalogNode(id)) return { id, state: 'offline' };
       const records = await requestNode(req, session, id, 'catalog', { fresh: true }, true);
       if (!records.snapshotAvailable) throw new Failure(503, 'An Executor’s machine is unavailable. Try again when it is online.');
+      if (hosted.has(id)) {
+        const observed = new Set(records.agents.filter((agent) => !agent.exited && !agent.stale).map((agent) => agent.pane?.key));
+        const launching = (records.sessions || []).some((entry) => (entry.windows || []).some((window) =>
+          window.panes.some((pane) => pane.directionHostOwner === target.node && pane.direction === owner.direction
+            && pane.directionSubowner && !observed.has(pane.key))));
+        if (launching) throw new Failure(409, 'An Executor is starting. Try again.');
+      }
       return snapshot(id, records);
     }))];
     const current = directionRoster?.apply(nodes, assignments) || nodes;
@@ -567,6 +577,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
+      if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
+        throw new Failure(409, 'An Executor is starting. Try again.');
+      }
       if (!previewDirection) {
         for (const agent of agents) reserveClose(target.node, agent.pane.key);
         if (owner) {
@@ -609,10 +622,56 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const result = await requestNode(req, session, target.node, 'close-target', target, true);
       directionRoster?.recordClose(target.node, agents.length || target.scope !== 'agent' ? agents : [{ id: target.agent }]);
       for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
+      if (owner?.expert) directionRoster?.clearHosts(target.node, owner.direction);
       return result;
     } finally {
       for (const member of reserved) closingTargets.delete(member);
       if (!previewDirection) closingDirections.delete(key);
+    }
+  }
+
+  async function addWorkspaceSubdirection(req, session, input) {
+    const { node: host, owner, name, message, profile, requestId } = input;
+    if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
+    if (owner === undefined) {
+      return requestNode(req, session, host, 'add-subdirection', input, true);
+    }
+    const hosted = host !== owner?.node;
+    if (!owner || !hasThread(owner.direction) || (hosted && (!directionRoster || !hasThread(requestId)))
+        || !/^\$\d+$/.test(owner.session || '') || typeof owner.agent !== 'string' || typeof owner.pane !== 'string') {
+      throw new Failure(400, 'Choose a Workbench direction.');
+    }
+    grantNode(session, host, true);
+    grantNode(session, owner.node, true);
+    const key = owner.node + '/' + owner.direction;
+    if (startingHostedExecutors.has(key) || [...closingDirections.values()].some(({ node, owner: closing }) =>
+      node === owner.node && closing.direction === owner.direction)) {
+      throw new Failure(409, 'The direction is closing or another Executor is starting. Try again.');
+    }
+    startingHostedExecutors.add(key);
+    try {
+      const catalog = await requestNode(req, session, owner.node, 'catalog', { fresh: true }, true);
+      const exact = catalog.snapshotAvailable && catalog.agents?.find((agent) => !agent.exited && !agent.stale
+        && isDirectionOwner(agent) && agent.id === owner.agent && agent.direction === owner.direction
+        && agent.pane?.key === owner.pane && agent.pane.session === owner.session);
+      if (!exact) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      if (!hosted) {
+        return await requestNode(req, session, host, 'add-subdirection', {
+          session: owner.session, direction: owner.direction, name, message, profile,
+        }, true);
+      }
+      const destination = await requestNode(req, session, host, 'catalog', {}, true);
+      if (destination.hostedSubdirectionCreation !== true || !destination.snapshotAvailable) {
+        throw new Failure(503, 'This machine does not support adding subdirections yet.');
+      }
+      grantNode(session, owner.node, true);
+      // Remember the host before dispatch so a lost launch reply cannot hide an Executor from Close direction.
+      directionRoster.registerHost(owner.node, owner.direction, host);
+      return await requestNode(req, session, host, 'add-subdirection', {
+        hostOwner: owner.node, direction: owner.direction, name, message, profile, requestId,
+      }, true);
+    } finally {
+      startingHostedExecutors.delete(key);
     }
   }
 
@@ -1153,18 +1212,20 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/close' && method === 'POST') {
       return json(res, await closeWorkspaceTarget(req, session, await body(req)));
     }
+    if (path === '/api/subdirections' && method === 'POST') {
+      return json(res, await addWorkspaceSubdirection(req, session, await body(req)), 201);
+    }
     const operation = {
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
-      '/api/subdirections': 'add-subdirection',
       '/api/attention': 'acknowledge-done',
       '/api/confirmations': 'resolve-confirmation',
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
       return json(res, await requestNode(req, session, input.node, operation, input, true),
-        operation === 'launch' || operation === 'add-subdirection' ? 201 : 200);
+        operation === 'launch' ? 201 : 200);
     }
     throw new Failure(404, 'Page not found.');
   }

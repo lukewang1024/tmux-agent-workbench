@@ -978,6 +978,15 @@ function revealSelectedTeam(machine, selected) {
   if (!selected.startsWith(machine.id + '/')) return;
   const member = machine.agents?.find((item) => recordKey(withMachine(item, machine)) === selected);
   if (!member || machine.pinnedAgents?.some((pin) => pin.id === member.id)) return;
+  if (member.pane?.directionHostOwner) {
+    const assignment = directionAssignments.find((entry) => entry.executorNode === machine.id
+      && entry.executorThread === member.thread && entry.executorDirection === member.direction);
+    const parentNode = assignment?.ownerNode || member.pane.directionHostOwner;
+    const parentDirection = assignment?.ownerDirection || member.direction;
+    const parent = machines.find(({ id }) => id === parentNode)?.agents?.find((item) =>
+      isDirectionOwner(item) && item.direction === parentDirection);
+    if (parent) expandedTeams.add(parentNode + '/' + parent.id);
+  }
   let owner;
   for (const { id, group, team, worker } of machine.sidebar?.agentRows || []) {
     if (!worker) owner = group === undefined && team ? id : undefined;
@@ -1424,6 +1433,14 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose, false, Boolean(owner)));
   }
   if (!session && item.pane && !item.exited) {
+    if (canWrite() && !item.stale && item.direction && isDirectionOwner(item) && machine.state === 'online'
+        && subdirectionHosts(machine).length) {
+      const add = choice(t('addSubdirection'), '', () => showSubdirectionForm({
+        node: machine.id, session: item.pane.session, direction: item.direction,
+      }, trigger, { agent: item.id, pane: item.pane.key }));
+      add.prepend(glyph('plus'));
+      actions.push(add);
+    }
     const terminal = choice(t('openTerminal'), '', () =>
       openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
     terminal.prepend(glyph('terminal'));
@@ -1897,7 +1914,10 @@ function conversationSwitcher() {
   const direction = (route === 'agents' && active.direction) || pane.direction;
   const chats = directionConversations(machine, pane.session, direction);
   if (chats?.members.some((item) => item.pane.key === pane.key)) {
-    return { ...chats, name: chats.name || active.session, pane: pane.key, machine, session: pane.session, direction };
+    const ownerTitle = pane.directionHostOwner && machines.find(({ id }) => id === pane.directionHostOwner)
+      ?.agents?.find((agent) => isDirectionOwner(agent) && agent.direction === direction)?.title;
+    return { ...chats, name: ownerTitle || chats.name || active.session, pane: pane.key, machine, session: pane.session, direction,
+      hosted: Boolean(pane.directionHostOwner) };
   }
   if (direction || route !== 'agents') return null;
   const session = machine.sessions?.find(({ id }) => id === pane.session);
@@ -1916,8 +1936,14 @@ function conversationSwitcher() {
 }
 
 function canAddSubdirection(chats) {
-  return canWrite() && Boolean(chats?.direction) && chats.machine.state === 'online'
+  return canWrite() && Boolean(chats?.direction) && !chats.hosted && chats.machine.state === 'online'
     && chats.machine.directionSubdirectionCreation === true;
+}
+
+function subdirectionHosts(ownerMachine) {
+  return machines.filter((machine) => machine.state === 'online' && !machine.catalogStale
+    && (machine.id === ownerMachine.id ? machine.directionSubdirectionCreation
+      : sharedDirections && machine.snapshotAvailable && machine.hostedSubdirectionCreation));
 }
 
 function switcherLabel(chats) {
@@ -1988,32 +2014,49 @@ function openDirectionMember(machine, member) {
   openRecord(withMachine(member.agent, machine));
 }
 
-function showSubdirectionForm(target, trigger) {
+function showSubdirectionForm(target, trigger, owner) {
   const location = () => {
     const machine = machines.find(({ id }) => id === target.node);
     const session = machine?.sessions?.find(({ id }) => id === target.session);
-    if (machine?.state === 'online' && machine.directionSubdirectionCreation
-        && target.direction && session?.pane?.direction === target.direction) return { machine, session };
+    if (machine?.state !== 'online' || !target.direction || session?.pane?.direction !== target.direction
+        || session.pane.directionHostOwner) return;
+    if (owner ? machine.agents?.some((agent) => !agent.stale && !agent.exited && isDirectionOwner(agent)
+      && agent.direction === target.direction && agent.id === owner.agent && agent.pane?.key === owner.pane)
+      : machine.directionSubdirectionCreation) return { machine, session };
   };
   const initial = location();
   if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
+  const hosts = owner ? subdirectionHosts(initial.machine) : undefined;
+  let previousLaunch;
   const form = subdirectionForm({
     t, target: { direction: initial.session.title, machine: initial.machine.name },
-    node: initial.machine, loadOptions: loadLaunchOptions, setPicker,
-    create: (fields) => createWithProgress(form, {
+    node: initial.machine, hosts, loadOptions: loadLaunchOptions, setPicker,
+    create: (fields, node) => createWithProgress(form, {
       label: t('subdirectionStarting', { name: fields.name }),
       create() {
-        if (!location()) throw new Error(t('directionChatUnavailable'));
-        return api('/api/subdirections', 'POST', { ...target, ...fields });
+        const current = location();
+        if (!current || owner && !subdirectionHosts(current.machine).some(({ id }) => id === node.id)) {
+          throw new Error(t('directionChatUnavailable'));
+        }
+        if (node.id === target.node) return api('/api/subdirections', 'POST', owner
+          ? { node: node.id, owner: { ...target, ...owner }, ...fields } : { ...target, ...fields });
+        const fingerprint = JSON.stringify([node.id, fields]);
+        if (fingerprint !== previousLaunch?.fingerprint) previousLaunch = { fingerprint, requestId: crypto.randomUUID() };
+        return api('/api/subdirections', 'POST', {
+          node: node.id, owner: { ...target, ...owner }, requestId: previousLaunch.requestId, ...fields,
+        });
       },
-      locate: resolve,
+      locate: (receipt) => resolve(receipt, node.id),
       open: ({ machine, member }) => member ? openDirectionMember(machine, member) : toast(t('subdirectionReceiptMissing')),
     }),
   });
-  function resolve({ pane, paneId }) {
+  function resolve({ pane, paneId }, node) {
     if (!pane?.key && !paneId) return {};
-    const machine = location()?.machine;
-    const member = directionConversations(machine, target.session, target.direction)?.members.find((item) =>
+    const machine = onlineMachine(node);
+    const hosted = node !== target.node;
+    const session = hosted ? machine?.sessions?.find((item) => item.pane?.direction === target.direction
+      && item.pane.directionHostOwner === target.node && (!pane?.session || pane.session === item.id))?.id : target.session;
+    const member = directionConversations(machine, session, target.direction)?.members.find((item) =>
       item.kind === DirectionMemberKind.SubdirectionOwner
       && (pane?.key ? item.pane.key === pane.key : item.pane.pane === paneId));
     if (member?.agent && (member.chat || member.agent.state === 'blocked' || member.agent.kind !== 'codex')) {

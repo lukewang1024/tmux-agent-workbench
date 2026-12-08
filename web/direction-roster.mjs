@@ -8,12 +8,33 @@ export class DirectionRoster {
   #missing = new Map();
   #members;
   #dismissals;
+  #hosts;
 
   constructor(directory) {
     this.path = join(directory, 'direction-roster.json');
     this.#members = readJson(this.path, []);
     this.dismissalsPath = join(directory, 'direction-dismissals.json');
     this.#dismissals = readJson(this.dismissalsPath, []);
+    this.hostsPath = join(directory, 'direction-hosts.json');
+    this.#hosts = readJson(this.hostsPath, []);
+  }
+
+  registerHost(owner, direction, node) {
+    if (this.hostNodes(owner, direction).includes(node)) return;
+    const hosts = [...this.#hosts, { owner, direction, node }];
+    writeJson(this.hostsPath, hosts);
+    this.#hosts = hosts;
+  }
+
+  hostNodes(owner, direction) {
+    return this.#hosts.filter((host) => host.owner === owner && host.direction === direction).map(({ node }) => node);
+  }
+
+  clearHosts(owner, direction) {
+    const hosts = this.#hosts.filter((host) => host.owner !== owner || host.direction !== direction);
+    if (hosts.length === this.#hosts.length) return;
+    writeJson(this.hostsPath, hosts);
+    this.#hosts = hosts;
   }
 
   terminated(node, id, at, assignments = []) {
@@ -130,14 +151,17 @@ export class DirectionRoster {
             if (records.delete(id)) changed = true;
             continue;
           }
+          const rosterOwner = assignment && (!assignment.executorDirection || !agent.direction || assignment.executorDirection === agent.direction)
+            ? { node: assignment.ownerNode, direction: assignment.ownerDirection }
+            : agent.pane?.directionHostOwner && !agent.pane.directionParent
+              ? { node: agent.pane.directionHostOwner, direction: agent.direction } : undefined;
           const member = {
             node: node.id, id: agent.id, thread: agent.thread, title: agent.title,
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
             session: agent.session, fixedPin: agent.fixedPin, state: agent.state,
             rosterOrder: orders.get(agent.id), rosterPin: pins.get(agent.id),
-            ...(assignment && (!assignment.executorDirection || !agent.direction || assignment.executorDirection === agent.direction)
-              && { rosterOwner: { node: assignment.ownerNode, direction: assignment.ownerDirection } }),
+            ...(rosterOwner && { rosterOwner }),
           };
           if (JSON.stringify(records.get(id)) !== JSON.stringify(member)) {
             records.set(id, member);

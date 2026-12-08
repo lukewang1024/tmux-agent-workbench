@@ -32,6 +32,12 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
     validate_message(message)?;
     let caller = require_caller(paths, server)?;
     let identity = caller.identity;
+    if !host_owner(&Tmux::new(server.clone()), &identity.session)?.is_empty() {
+        return Err(
+            "this Executor's Owner runs on another machine; record the result on the shared task"
+                .into(),
+        );
+    }
     if identity.role == Role::DirectionOwner {
         return Err("only the direction owner can assign, and members report to the owner".into());
     }

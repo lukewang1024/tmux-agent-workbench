@@ -2132,6 +2132,90 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   }
 });
 
+test('Owner menu fixes the direction while creating an Executor on a selected machine', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = randomUUID();
+  const anchor = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'direction-owner', title: 'Fixed direction', direction, kind: 'codex', expert: true,
+    state: 'idle', chat: true, thread: randomUUID(), pane: anchor };
+  const local = { id: 'local', name: 'Owner machine', state: 'online', snapshotAvailable: true, directionSubdirectionCreation: true,
+    sidebar: { launchProfiles: true }, sessions: [{ id: '$2', title: owner.title, pane: anchor, windows: [] }], agents: [owner] };
+  const peer = { id: 'peer', name: 'Execution machine', state: 'online', snapshotAvailable: true, hostedSubdirectionCreation: true,
+    sidebar: { launchProfiles: true }, sessions: [], agents: [] };
+  const offline = { ...peer, id: 'offline', name: 'Offline machine', state: 'offline', agents: [], sessions: [] };
+  const old = { ...peer, id: 'old', name: 'Older machine', hostedSubdirectionCreation: false, agents: [], sessions: [] };
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  const requests = [];
+  const catalogs = [];
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    switch (url.pathname) {
+      case '/api/session': return route.continue();
+      case '/api/workspace': return route.fulfill({ json: { nodes: [local, peer, offline, old], sharedTasks: true } });
+      case '/api/agent-launch-options':
+        catalogs.push(url.searchParams.get('node'));
+        return route.fulfill({ json: { providers: [{ id: 'claude', name: 'Claude Code', controls: [], models: [], managed: true }] } });
+      case '/api/subdirections': {
+        const payload = request.postDataJSON();
+        const hosted = payload.node === peer.id;
+        const destination = hosted ? peer : local;
+        const pane = { key: hosted ? '5.6.7.8' : '1.2.5.6', session: hosted ? '$9' : '$2', window: '@8', pane: '%7',
+          direction, directionSubowner: true, ...(hosted && { directionHostOwner: local.id }) };
+        requests.push(payload);
+        destination.agents.push({ id: 'new-agent-' + destination.id, title: payload.name, direction, kind: 'claude',
+          state: 'idle', chat: true, thread: randomUUID(), pane });
+        if (hosted) peer.sessions.push({ id: pane.session, title: 'Host session', pane, windows: [] });
+        return route.fulfill({ status: 201, json: hosted ? { paneId: pane.pane } : { pane } });
+      }
+      default: return route.fulfill({ json: { messages: [] } });
+    }
+  });
+  const row = (title) => page.locator('#groups .record-row').filter({ has: page.getByText(title, { exact: true }) });
+  const sheet = page.locator('#sheet-body');
+  const picker = page.locator('#picker-options');
+  async function fromOwner() {
+    await row(owner.title).locator('.record-open').click({ button: 'right' });
+    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await sheet.getByText('Direction · Fixed direction', { exact: true }).waitFor();
+  }
+  try {
+    await page.goto(origin + '/agents');
+    await fromOwner();
+    await sheet.getByRole('button', { name: 'Machine · Owner machine', exact: true }).click();
+    assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Owner machine', 'Execution machine']);
+    await picker.getByRole('button', { name: 'Execution machine', exact: true }).click();
+    assert.equal(await sheet.getByText('Direction · Fixed direction', { exact: true }).count(), 1);
+    assert.equal(await sheet.getByRole('button', { name: /^To direction/ }).count(), 0);
+    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Remote executor');
+    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await page.locator('#detail-name').getByText('Remote executor', { exact: true }).waitFor();
+    const { requestId, ...remote } = requests[0];
+    assert.match(requestId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(remote, { node: peer.id, name: 'Remote executor', owner: {
+      node: local.id, session: anchor.session, direction, agent: owner.id, pane: anchor.key,
+    }, profile: { tool: 'claude', preset: 'single' } });
+    assert.deepEqual(catalogs.slice(0, 2), ['local', 'peer']);
+    const belongsTo = await row('Remote executor').evaluate((el) =>
+      el.closest('.direction-branch')?.previousElementSibling?.querySelector('.record-open b')?.textContent);
+    assert.equal(belongsTo, owner.title);
+    await row('Remote executor').locator('.record-open').click({ button: 'right' });
+    await sheet.getByRole('button', { name: 'Open terminal', exact: true }).waitFor();
+    assert.equal(await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).count(), 0);
+    await page.keyboard.press('Escape');
+
+    await fromOwner();
+    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Local executor');
+    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await page.locator('#detail-name').getByText('Local executor', { exact: true }).waitFor();
+    assert.deepEqual(requests[1], { node: 'local', owner: remote.owner, name: 'Local executor',
+      profile: { tool: 'claude', preset: 'single' } });
+  } finally { await page.close(); }
+});
+
 test('a standalone CLI in a new Session window uses its own model and effort catalog', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
