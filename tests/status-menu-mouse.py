@@ -1720,8 +1720,10 @@ with tempfile.TemporaryDirectory(prefix='wb-menu-mouse-') as root, ExitStack() a
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         # Remote category names keep the source's language; static controls
         # follow the selected UI language.
-        rendered = wait_for_text(menu, 'GPT-6.1 Sol'.encode(), '模式'.encode(), '启动'.encode())
-        assert '模式'.encode() in screen_text(rendered) and '启动'.encode() in screen_text(rendered)
+        rendered = wait_for_text(menu, 'GPT-6.1 Sol'.encode(), '速度'.encode(), '启动'.encode())
+        if '模式'.encode() not in screen_text(rendered):
+            os.write(master, b'\x1b[6~')
+            wait_for_text(client_process, '模式'.encode(), initial=rendered, menu_footer=False)
         os.write(master, b't')
         rendered = wait_for_text(client_process, '主代理'.encode())
         if '原生子代理'.encode() not in screen_text(rendered):
