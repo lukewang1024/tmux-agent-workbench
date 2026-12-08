@@ -104,7 +104,6 @@ button:disabled { opacity: .51; cursor: default; }
 .dot.off { background: var(--muted); }
 .record-row { --record-indent-step: 8px; position: relative; display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); border-radius: 6px; }
 .operation-pending { display: grid; flex: none; place-items: center; width: 27px; }
-.record-row.expert-row { border-inline-start: 0; background: var(--quiet); }
 .moving-agent .agent-drop-eligible {
   outline: 1px dashed var(--accent);
   outline-offset: -1px;
