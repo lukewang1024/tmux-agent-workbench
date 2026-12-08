@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { hasTransferredExecutor } from './public/direction-forest.js';
 import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
@@ -337,9 +338,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const remote = new Map();
   const taskHandoffs = new SharedTasks(local, node, () => remote.keys(), store.directory);
   const tasks = sharedTasks ? taskHandoffs : null;
-  const movingAgents = new Set();
+  const movingAgents = new Map();
   const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
   const closingTargets = new Set();
+  const closingDirections = new Map();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -505,9 +507,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return [{ id: 'local', name: localName, state: 'online' }, ...inventory.values()];
   }
 
-  async function planDirectionClose(req, session, target, catalog, owner) {
-    const assignments = directionRoster
-      ? await local.directionAssignments?.() || [] : [];
+  function movesThroughDirection(move, node, owner) {
+    if (!move.transfer) {
+      return move.node === node && (move.source === owner.pane.session || move.direction === owner.direction);
+    }
+    return (move.transfer.ownerNode === node && move.transfer.ownerDirection === owner.direction)
+      || (move.destinationNode === node && move.direction === owner.direction);
+  }
+
+  async function planDirectionClose(req, session, target, catalog, owner, assignments) {
     const related = owner.expert ? assignments.filter(({ ownerNode, ownerDirection }) =>
       ownerNode === target.node && ownerDirection === owner.direction) : [];
     const peers = new Map();
@@ -525,7 +533,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return snapshot(id, records);
     }))];
     const current = directionRoster?.apply(nodes, assignments) || nodes;
-    const plan = directionClosePlan(current, related, target.node, owner);
+    const plan = directionClosePlan(current, assignments, target.node, owner);
     for (const member of [...plan.executors, ...plan.stopped]) grantNode(session, member.node, true);
     return plan;
   }
@@ -544,18 +552,45 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const key = target.node + '/' + target.pane;
     if (closingTargets.has(key)) throw new Failure(409, 'This target is already closing.');
-    if (!previewDirection) closingTargets.add(key);
+    const reserved = [];
+    function reserveClose(node, pane) {
+      const member = node + '/' + pane;
+      if (reserved.includes(member)) return;
+      if (closingTargets.has(member) || movingAgents.has(member)) {
+        throw new Failure(409, 'An Agent is already moving or closing. Try again.');
+      }
+      closingTargets.add(member);
+      reserved.push(member);
+    }
+    if (!previewDirection) reserveClose(target.node, target.pane);
     try {
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
+      if (!previewDirection) {
+        for (const agent of agents) reserveClose(target.node, agent.pane.key);
+        if (owner) {
+          if ([...movingAgents.values()].some((move) => movesThroughDirection(move, target.node, owner))) {
+            throw new Failure(409, 'An Executor is moving. Try again.');
+          }
+          closingDirections.set(key, { node: target.node, owner });
+        }
+      }
+      const group = target.scope === 'session' || target.scope === 'window';
+      if (group && catalog.snapshotAvailable === false) {
+        throw new Failure(503, 'The Workbench snapshot is unavailable. Try again when it is ready.');
+      }
+      const assignments = directionRoster && (owner || group) ? await local.directionAssignments?.() || [] : [];
+      if (group && hasTransferredExecutor(agents, assignments, target.node)) {
+        throw new Failure(409, 'This tmux target hosts Executors assigned elsewhere. Close the direction from Agents.');
+      }
       if (owner && target.scope === 'session') {
-        const group = catalog.sessions?.find(({ id }) => id === target.session);
-        if (!group?.canClose || (group.closeKey || group.pane?.key) !== target.pane) {
+        const sessionGroup = catalog.sessions?.find(({ id }) => id === target.session);
+        if (!sessionGroup?.canClose || (sessionGroup.closeKey || sessionGroup.pane?.key) !== target.pane) {
           throw new Failure(409, 'The close target changed. Refresh the list and try again.');
         }
       }
-      const plan = owner && await planDirectionClose(req, session, target, catalog, owner);
+      const plan = owner && await planDirectionClose(req, session, target, catalog, owner, assignments);
       if ((previewDirection || directionConfirmation) && !plan) {
         throw new Failure(409, 'The close target changed. Refresh the list and try again.');
       }
@@ -563,6 +598,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if ((directionConfirmation || plan?.executors.length) && directionConfirmation !== plan?.token) {
         throw new Failure(409, 'The direction changed. Open Close direction again to confirm its Executors.');
       }
+      for (const { node, agent } of plan?.executors || []) reserveClose(node, agent.pane.key);
       const alreadyCovered = new Set(agents.map(({ id }) => id));
       for (const { node, agent } of plan?.executors || []) {
         if (node === target.node && alreadyCovered.has(agent.id)) continue;
@@ -575,7 +611,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
       return result;
     } finally {
-      if (!previewDirection) closingTargets.delete(key);
+      for (const member of reserved) closingTargets.delete(member);
+      if (!previewDirection) closingDirections.delete(key);
     }
   }
 
@@ -1033,9 +1070,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/move-agent' && method === 'POST') {
       const input = await body(req);
       const id = grantNode(session, input.node, true);
+      const paneKey = id + '/' + input.pane;
       const key = JSON.stringify([id, input.pane]);
-      if (movingAgents.has(key)) throw new Failure(409, 'This Agent is already moving.');
-      movingAgents.add(key);
+      if (movingAgents.has(paneKey)) throw new Failure(409, 'This Agent is already moving.');
+      if (closingTargets.has(paneKey) || [...closingDirections.values()]
+        .some(({ node, owner }) => movesThroughDirection(input, node, owner))) {
+        throw new Failure(409, 'This Agent or direction is closing. Try again.');
+      }
+      movingAgents.set(paneKey, input);
       try {
         if (input.transfer) {
           const { task, revision, thread, executorDirection, ownerNode, ownerDirection, requestId } = input.transfer;
@@ -1105,7 +1147,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         }
         return json(res, { pane: result.pane, session: result.session });
       } finally {
-        movingAgents.delete(key);
+        movingAgents.delete(paneKey);
       }
     }
     if (path === '/api/close' && method === 'POST') {

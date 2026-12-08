@@ -43,6 +43,7 @@ async function fixture(t, request = () => ({}), options = {}) {
   const local = { cleanup() {}, close() {}, request, ...(options.sharedTasks && {
     kanbanBridgeInfo: () => ({ socket: join(directory, 'tasks.sock'), marker: join(directory, 'tasks.json') }),
     kanbanCall: () => ({ deliveries: [] }),
+    directionAssignments: options.directionAssignments,
   }) };
   const previousLocale = process.env.LOCALE;
   process.env.LOCALE = 'en-US';
@@ -811,7 +812,14 @@ test('closing a direction confirms its current Executors and hides only manually
   const stopped = agent(7, 'Stopped executor');
   const otherOwner = agent(8, 'Other owner', true, 'other-direction');
   const otherStopped = agent(9, 'Other stopped record', false, 'other-direction');
-  const remaining = [owner, first, second, stopped, otherOwner, otherStopped];
+  const moved = agent(10, 'Transferred executor');
+  const unassigned = agent(11, 'Transferred executor without a task');
+  const remaining = [owner, first, second, stopped, otherOwner, otherStopped, moved, unassigned];
+  const assignments = [moved, unassigned].map((member, index) => ({
+    ownerNode: 'peer', ownerDirection: 'destination',
+    executorNode: 'local', executorThread: member.thread, executorDirection: member.direction,
+    task: index ? null : 9, active: index === 0,
+  }));
   const requests = [];
   const { origin, browser } = await fixture(t, (method, input) => {
     if (method === 'catalog') return { snapshotAvailable: true, agents: remaining,
@@ -822,7 +830,7 @@ test('closing a direction confirms its current Executors and hides only manually
     requests.push(input.agent);
     remaining[index] = { ...remaining[index], exited: true, terminatedAt: Date.now() };
     return {};
-  }, { sharedTasks: true });
+  }, { sharedTasks: true, directionAssignments: async () => assignments });
   const page = await browser.newPage({ serviceWorkers: 'block' });
   t.after(() => page.close());
   const sheet = page.locator('#overlay');
@@ -841,28 +849,29 @@ test('closing a direction confirms its current Executors and hides only manually
   remaining[remaining.indexOf(stopped)] = { ...stopped, exited: true, terminatedAt: 1000 };
   remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
   await startClose(owner.title);
-  await sheet.getByText(/2 Executors that are still running/).waitFor();
+  await sheet.getByText(/Also closes 2 active Executors/).waitFor();
   await close('Cancel').click();
   assert.deepEqual(requests, []);
   assert.equal(await row(owner.title).isVisible(), true);
   assert.equal(await row('Pinned executor').isVisible(), true);
 
   await startClose(owner.title);
-  await sheet.getByText(/2 Executors that are still running/).waitFor();
+  await sheet.getByText(/Also closes 2 active Executors/).waitFor();
   remaining.push(newExecutor);
   const changed = page.waitForResponse((response) => response.url().endsWith('/api/close') && response.status() === 409);
-  await close('Close direction and Executors').click();
+  await close('Close direction').click();
   await changed;
   await row(owner.title).waitFor();
   assert.deepEqual(requests, []);
 
   await startClose(owner.title);
-  await sheet.getByText(/3 Executors that are still running/).waitFor();
-  await close('Close direction and Executors').click();
+  await sheet.getByText(/Also closes 3 active Executors/).waitFor();
+  await close('Close direction').click();
   await row(owner.title).waitFor({ state: 'hidden' });
   await row('Pinned executor').waitFor({ state: 'hidden' });
   assert.deepEqual(new Set(requests.slice(0, -1)), new Set([first.id, second.id, newExecutor.id]));
   assert.equal(requests.at(-1), owner.id);
+  assert.ok(!requests.includes(moved.id) && !requests.includes(unassigned.id));
   await page.reload();
   await row('Other owner').waitFor();
   for (const item of [owner, first, second, newExecutor, stopped]) assert.equal(await row(item.title).count(), 0);
@@ -874,11 +883,68 @@ test('closing a direction confirms its current Executors and hides only manually
   await lastClosed;
   await row('Other owner').waitFor({ state: 'hidden' });
   assert.equal(requests.at(-1), otherOwner.id);
-  assert.equal(await sheet.getByText(/Executors that are still running/).count(), 0);
+  assert.equal(await sheet.getByText(/active Executors/).count(), 0);
   const reloaded = page.waitForResponse('**/api/workspace');
   await page.reload();
   await reloaded;
-  await page.locator('#groups').getByText('No agents in the selected states.').waitFor();
+  await row(moved.title).filter({ has: page.getByText(moved.title, { exact: true }) }).waitFor();
+  await row(unassigned.title).waitFor();
+});
+
+test('closing an old Session with a transferred Executor uses the Owner action and preserves its Window', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const rootPane = { key: '1.2.3.4', pane: '%3', session: '$2', window: '@3', index: 0, canClose: true };
+  const childPane = { ...rootPane, key: '1.2.4.4', pane: '%4', window: '@4' };
+  const agent = (n, title, direction, pane, expert = false) => ({
+    id: 'agent-' + String(n).padStart(24, '0'), thread: 'thread-' + n, title, direction, expert,
+    state: 'idle', canClose: true, kind: 'codex', pane,
+  });
+  const owner = agent(3, 'Source direction', 'source', rootPane, true);
+  const executor = agent(4, 'Handed-off Executor', 'source', childPane);
+  const destination = agent(5, 'Destination direction', 'destination',
+    { ...rootPane, key: '1.2.5.4', pane: '%5', session: '$3', window: '@5' }, true);
+  const session = { id: '$2', title: owner.title, pane: rootPane, canClose: true,
+    windows: [
+      { id: '@3', title: owner.title, canClose: true, panes: [rootPane] },
+      { id: '@4', title: executor.title, canClose: true, panes: [childPane] },
+    ] };
+  const assignments = [{
+    ownerNode: 'local', ownerDirection: destination.direction, executorNode: 'local',
+    executorThread: executor.thread, executorDirection: owner.direction, task: null, active: false,
+  }];
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sessions: [session],
+      agents: [owner, executor, destination], sidebar: { sessionRows: [session.id] } };
+    assert.equal(method, 'close-target');
+    requests.push(input);
+    return {};
+  }, { sharedTasks: true, directionAssignments: async () => assignments });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  t.after(() => page.close());
+  await page.goto(origin + '/sessions');
+  const row = page.locator('#groups .session-record').filter({ hasText: session.title });
+  await row.locator('.item-menu').click();
+  const sheet = page.locator('#overlay');
+  const close = sheet.getByRole('button', { name: 'Close direction', exact: true });
+  await close.click();
+  const accepted = page.waitForResponse((r) => r.url().endsWith('/api/close')
+    && r.ok() && r.request().postDataJSON().directionConfirmation);
+  await close.click();
+  await accepted;
+  assert.deepEqual(requests, [{ node: 'local', scope: 'agent', agent: owner.id, pane: rootPane.key }]);
+
+  for (const extra of [{ scope: 'session', pane: rootPane.key },
+    { scope: 'window', window: childPane.window, pane: childPane.key, linked: false }]) {
+    const blocked = await fetch(origin + '/api/close', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin },
+      body: JSON.stringify({ node: 'local', session: session.id, ...extra }),
+    });
+    assert.equal(blocked.status, 409);
+    assert.match((await blocked.json()).error, /hosts Executors assigned elsewhere/);
+  }
+  assert.equal(requests.length, 1);
 });
 
 test('Session, Window, and Pane close menus confirm and send the scoped target', {

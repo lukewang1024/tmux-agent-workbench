@@ -1,4 +1,4 @@
-import { directionDescendants, directionForest } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
+import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
@@ -1168,9 +1168,9 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
   const [action, warning] = closeLabels[payload.scope];
   const label = t(direction && agent ? 'closeDirection' : action);
   const executorCount = plan?.executorCount || 0;
-  const form = make('div', 'confirm-actions');
+  const form = make('div', 'confirm-actions' + (executorCount || risk ? ' compact-confirm-actions' : ''));
   const cancel = button(t('cancel'), 'secondary', closeSheet);
-  const submit = button(executorCount ? t('closeDirectionAndExecutors') : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
+  const submit = button(executorCount ? label : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
     submit.disabled = true;
     let confirmed = plan;
     if (direction && !confirmed) {
@@ -1413,10 +1413,15 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   }
   const closeKey = item.closeKey || item.pane?.key;
   if (canWrite() && session && closeKey && machine.state === 'online' && typeof item.canClose === 'boolean') {
-    const payload = { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
-    const direction = machine.agents?.some((agent) => !agent.exited && !agent.stale && Boolean(agent.direction)
-      && isDirectionOwner(agent) && agent.pane?.session === item.id && !agent.pane.linked);
-    actions.push(closeChoice(title, machine.name, payload, item.canClose, false, direction));
+    const agents = (machine.agents || []).filter((agent) => !agent.exited && !agent.stale
+      && agent.pane?.session === item.id && !agent.pane.linked);
+    const owner = agents.find((agent) => agent.direction && isDirectionOwner(agent));
+    // A managed Session may still carry Executors now owned by another direction.
+    const directionOnly = owner && hasTransferredExecutor(agents, directionAssignments, machine.id);
+    const payload = directionOnly
+      ? { node: machine.id, scope: 'agent', agent: owner.id, pane: owner.pane.key }
+      : { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
+    actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose, false, Boolean(owner)));
   }
   if (!session && item.pane && !item.exited) {
     const terminal = choice(t('openTerminal'), '', () =>

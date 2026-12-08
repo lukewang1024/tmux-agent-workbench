@@ -582,9 +582,11 @@
     "openTerminal": "Open terminal",
     "closeAgent": "Close Agent",
     "closeDirection": "Close direction",
-    "confirmDirectionCloseAgain": "Confirm direction close",
-    "closeDirectionAndExecutors": "Close direction and Executors",
-    "confirmCloseExecutors": "This will also close the {count} Executors that are still running. Cancel to keep the direction and its Executors open.",
+    "confirmDirectionCloseAgain": "Close direction?",
+    "confirmCloseExecutors": {
+      "one": "Also closes {count} active Executor.",
+      "other": "Also closes {count} active Executors."
+    },
     "closePane": "Close Pane",
     "closeWindow": "Close Window",
     "closeSession": "Close Session",

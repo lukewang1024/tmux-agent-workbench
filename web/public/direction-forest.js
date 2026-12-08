@@ -1,3 +1,16 @@
+function matchingAssignment(agent, assignment) {
+  return assignment && (!assignment.executorDirection || !agent.direction
+    || assignment.executorDirection === agent.direction) ? assignment : null;
+}
+
+export function hasTransferredExecutor(agents, assignments, node) {
+  return agents.some((agent) => {
+    const assigned = matchingAssignment(agent, assignments.find((entry) => entry.executorNode === node
+      && entry.executorThread === agent.thread));
+    return assigned && (assigned.ownerNode !== node || assigned.ownerDirection !== agent.direction);
+  });
+}
+
 export function directionForest(machines, assignments, isHidden, sortMode, { separatePins = true } = {}) {
   const ranks = { blocked: 4, done: 3, working: 2, idle: 1 };
   const entries = [];
@@ -51,15 +64,16 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const { agent, machine } = entry;
     // Pinned rows stay accessible in the rack even when their Owner is collapsed.
     if (agent.expert || (separatePins && entry.pin !== undefined)) continue;
-    const assignment = executorAssignments.get(machine.id + '/' + agent.thread);
-    const assignedOwner = agent.terminatedAt && agent.rosterOwner
-      ? owners.get(agent.rosterOwner.node + '/' + agent.rosterOwner.direction)
-      : assignment && (agent.terminatedAt || !assignment.executorDirection || !agent.direction
-          || assignment.executorDirection === agent.direction)
-        ? owners.get(assignment.ownerNode + '/' + assignment.ownerDirection) : undefined;
+    const assignment = matchingAssignment(agent, executorAssignments.get(machine.id + '/' + agent.thread));
+    const assignedOwner = assignment ?? (agent.terminatedAt && agent.rosterOwner && {
+      ownerNode: agent.rosterOwner.node, ownerDirection: agent.rosterOwner.direction,
+    });
     const nativeParent = agent.pane?.directionParent || agent.parentPane;
-    const parent = assignedOwner || panes.get(machine.id + '/' + nativeParent)
-      || owners.get(machine.id + '/' + agent.direction);
+    // An assigned Owner may be outside this catalog. Keep the Executor ungrouped
+    // until that Owner is visible instead of attaching it to the old direction.
+    const parent = assignedOwner
+      ? owners.get(assignedOwner.ownerNode + '/' + assignedOwner.ownerDirection)
+      : panes.get(machine.id + '/' + nativeParent) || owners.get(machine.id + '/' + agent.direction);
     if (parent && parent !== entry) parents.set(entry, parent);
   }
 
