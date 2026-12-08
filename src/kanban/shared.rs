@@ -221,7 +221,7 @@ pub(super) fn local_owner(server: &ServerIdentity, direction: Uuid) -> Result<Ow
         .ok_or("choose a live direction UUID".into())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Notice {
     task: u64,
     key: Uuid,
@@ -246,15 +246,90 @@ pub(super) struct Handoff {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Transfer {
-    task: u64,
+    task: Option<u64>,
     revision: u64,
     thread: Uuid,
     executor_node: Option<String>,
-    executor_direction: Uuid,
+    pub(super) executor_direction: Uuid,
     owner_node: Option<String>,
     owner_direction: Uuid,
-    destination_node: Option<String>,
-    destination_direction: Uuid,
+    pub(super) destination_node: Option<String>,
+    pub(super) destination_direction: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TaskHandoff {
+    task: u64,
+    at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ExecutorTransfer {
+    pub(super) transfer: Transfer,
+    pub(super) placement_revision: u64,
+    pending: Vec<Notice>,
+    task_handoff: Option<TaskHandoff>,
+}
+
+impl ExecutorTransfer {
+    fn committed(&self, board: &State) -> bool {
+        self.task_handoff.as_ref().is_none_or(|handoff| {
+            board
+                .tasks
+                .get(&handoff.task)
+                .or_else(|| board.deleted.get(&handoff.task))
+                .is_some_and(|task| {
+                    task.history
+                        .iter()
+                        .any(|event| event.kind == "handed-off" && event.at == handoff.at)
+                })
+        })
+    }
+}
+
+type ExecutorTransfers = BTreeMap<Uuid, ExecutorTransfer>;
+
+fn executor_transfer_path(paths: &Paths) -> PathBuf {
+    paths
+        .state_dir
+        .join("kanban")
+        .join("executor-transfers.json")
+}
+
+pub(super) fn read_executor_transfers(paths: &Paths) -> Result<ExecutorTransfers, String> {
+    state_file::read(&executor_transfer_path(paths))
+}
+
+pub(super) fn executor_placements<'a>(
+    board: &State,
+    transfers: &'a ExecutorTransfers,
+) -> BTreeMap<(&'a str, Uuid), &'a ExecutorTransfer> {
+    let mut placements = BTreeMap::new();
+    for receipt in transfers
+        .values()
+        .filter(|receipt| receipt.committed(board))
+    {
+        let node = receipt.transfer.executor_node.as_deref().unwrap_or("local");
+        let key = (node, receipt.transfer.thread);
+        if placements.get(&key).is_none_or(|old: &&ExecutorTransfer| {
+            old.placement_revision < receipt.placement_revision
+        }) {
+            placements.insert(key, receipt);
+        }
+    }
+    placements
+}
+
+fn pending_handoffs<'a>(
+    board: &'a State,
+    transfers: &'a ExecutorTransfers,
+) -> impl Iterator<Item = &'a Notice> {
+    let local = board.handoffs.values().flat_map(|handoff| &handoff.pending);
+    let cross = transfers
+        .values()
+        .filter(|receipt| receipt.committed(board))
+        .flat_map(|receipt| &receipt.pending);
+    local.chain(cross)
 }
 
 fn handoff(
@@ -371,7 +446,7 @@ fn transfer_executor(
     transfer: Transfer,
     destination_name: String,
 ) -> Result<Value, String> {
-    if transfer.task == 0
+    if transfer.task == Some(0)
         || [
             &transfer.executor_node,
             &transfer.owner_node,
@@ -386,47 +461,90 @@ fn transfer_executor(
     {
         return Err("invalid cross-machine Executor transfer".into());
     }
-    let _lock = lock_task(paths, transfer.task)?;
-    state_file::update(&board_path(paths), |board: &mut State| {
-        if let Some(saved) = board.handoffs.get(&id) {
-            return if saved.transfer.as_ref() == Some(&transfer) {
-                Ok(json!({ "task": saved.task }))
-            } else {
-                Err("the Executor transfer ID is already in use".into())
-            };
+    let path = board_path(paths);
+    let task_id = transfer.task;
+    let apply = |board: &mut State| {
+        state_file::update(&executor_transfer_path(paths), |transfers| {
+            record_executor_transfer(board, transfers, id, transfer, destination_name)
+        })
+    };
+    if let Some(task_id) = task_id {
+        let _task = lock_task(paths, task_id)?;
+        state_file::update(&path, apply)
+    } else {
+        // Serialize the check for a concurrently assigned task without
+        // rewriting the board for a placement-only operation.
+        let _board = state_file::lock(&path.with_extension("lock"))?;
+        apply(&mut state_file::read(&path)?)
+    }
+}
+
+fn record_executor_transfer(
+    board: &mut State,
+    transfers: &mut ExecutorTransfers,
+    id: Uuid,
+    transfer: Transfer,
+    destination_name: String,
+) -> Result<Value, String> {
+    let task_id = transfer.task;
+    if let Some(saved) = board.handoffs.get(&id) {
+        return if saved.transfer.as_ref() == Some(&transfer) {
+            Ok(json!({ "task": saved.task }))
+        } else {
+            Err("the Executor transfer ID is already in use".into())
+        };
+    }
+    if let Some(saved) = transfers.get(&id) {
+        if saved.transfer != transfer {
+            return Err("the Executor transfer ID is already in use".into());
         }
-        let task = board
-            .tasks
-            .get_mut(&transfer.task)
-            .ok_or("task not found")?;
-        let owner = task.owner.as_ref().ok_or("the task has no Owner")?;
-        let executor = task.executor.as_mut().ok_or("the task has no Executor")?;
+        if saved.committed(board) {
+            return Ok(json!({ "task": task_id }));
+        }
+    }
+    let executor_node = transfer.executor_node.as_deref().unwrap_or("local");
+    let placements = executor_placements(board, transfers);
+    let placement = placements.get(&(executor_node, transfer.thread)).copied();
+    let placement_revision = placement.map_or(0, |placement| placement.placement_revision);
+    let new_owner = Owner {
+        direction: transfer.destination_direction,
+        name: destination_name,
+        session: String::new(),
+        node: transfer.destination_node.clone(),
+    };
+    let mut active = board.tasks.values().filter(|task| {
+        (task.state != Status::Done || task.retirement_pending())
+            && task.executor.as_ref().is_some_and(|executor| {
+                executor.node == transfer.executor_node && executor.thread == transfer.thread
+            })
+    });
+    let changed = "the task or Executor changed; refresh and try again";
+    let task_id = active.next().map(|task| task.id);
+    if active.next().is_some() || task_id != transfer.task {
+        return Err(changed.into());
+    }
+    let mut task_handoff = None;
+    let body = if let Some(task_id) = task_id {
+        let task = board.tasks.get_mut(&task_id).ok_or(changed)?;
+        let owner = task.owner.as_ref().ok_or(changed)?;
+        let executor = task.executor.as_mut().ok_or(changed)?;
         if task.revision != transfer.revision
             || task.state == Status::Done
             || owner.node != transfer.owner_node
             || owner.direction != transfer.owner_direction
-            || executor.node != transfer.executor_node
-            || executor.thread != transfer.thread
             || executor.direction.unwrap_or(owner.direction) != transfer.executor_direction
         {
-            return Err("the task or Executor changed; refresh and try again".into());
+            return Err(changed.into());
         }
         let executor_title = executor.title.clone();
         // Freeze the physical direction before changing the logical Owner.
         executor.direction = Some(transfer.executor_direction);
-        let old_owner = owner.clone();
-        let new_owner = Owner {
-            direction: transfer.destination_direction,
-            name: destination_name,
-            session: String::new(),
-            node: transfer.destination_node.clone(),
-        };
+        let old_owner = owner.name.clone();
         task.owner = Some(new_owner.clone());
         task.revision = task
             .revision
             .checked_add(1)
             .ok_or("task revision exhausted")?;
-        // The transfer notice supersedes queued work for the previous assignment.
         task.pending_deliveries.clear();
         if task
             .delivery
@@ -435,57 +553,142 @@ fn transfer_executor(
         {
             task.delivery = None;
         }
+        // An older local Core can rewrite the board. Use an existing
+        // history event as the commit record for this prepared transfer.
+        let preceding = task
+            .history
+            .iter()
+            .filter(|event| event.kind == "handed-off")
+            .map(|event| event.at)
+            .chain(
+                transfers
+                    .values()
+                    .filter_map(|item| item.task_handoff.as_ref())
+                    .filter(|handoff| handoff.task == task_id)
+                    .map(|handoff| handoff.at),
+            )
+            .max()
+            .unwrap_or(0);
+        let earliest = preceding
+            .checked_add(1)
+            .ok_or("handoff timestamp exhausted")?;
         task.record(
             &Actor::observer(),
             "handed-off",
-            Some(format!("{} → {}", old_owner.name, new_owner.name)),
+            Some(format!("{old_owner} → {}", new_owner.name)),
         );
-        let body = format!(
-            "[Workbench Executor handoff · Task #{}]\n{} continues on {} in the same thread and workspace. Task #{} (revision {}) moved from Owner {} to Owner {} with its existing state and Executor. Read the current card with tmux-agent-workbench kanban show {}.",
-            task.id,
-            executor_title,
+        let event = task.history.last_mut().expect("recorded handoff");
+        event.at = event.at.max(earliest);
+        task_handoff = Some(TaskHandoff {
+            task: task_id,
+            at: event.at,
+        });
+        format!(
+            "[Workbench Executor handoff · Task #{task_id}]\n{executor_title} continues on {} in the same thread and workspace. Task #{task_id} (revision {}) moved from Owner {old_owner} to Owner {} with its existing state and Executor. Read the current card with tmux-agent-workbench kanban show {task_id}.",
             transfer.executor_node.as_deref().unwrap_or("the gateway"),
-            task.id,
             task.revision,
-            old_owner.name,
             new_owner.name,
-            task.id,
-        );
-        let pending = [
-            (old_owner.node, old_owner.direction, None),
-            (new_owner.node, new_owner.direction, None),
-            (
-                transfer.executor_node.clone(),
-                transfer.executor_direction,
-                Some(transfer.thread),
-            ),
-        ]
-        .into_iter()
-        .map(|(node, direction, thread)| Notice {
-            task: task.id,
-            key: Uuid::new_v4(),
-            node: node.unwrap_or_else(|| "local".into()),
-            direction,
-            thread,
-            body: body.clone(),
-            sender_thread: None,
-            handoff: true,
-        })
-        .collect();
-        let task_id = Some(task.id);
-        board.handoffs.insert(
-            id,
-            Handoff {
-                task: task_id,
-                pending,
-                transfer: Some(transfer),
-            },
-        );
-        Ok(json!({ "task": task_id }))
+        )
+    } else {
+        let previous = placement
+            .filter(|item| item.transfer.executor_direction == transfer.executor_direction);
+        // Boards from before placements were stored can have a historical handoff.
+        let historical_owner = placement
+            .is_none()
+            .then(|| {
+                board
+                    .tasks
+                    .values()
+                    .rev()
+                    .filter_map(|task| {
+                        let (owner, executor) = task.owner.as_ref().zip(task.executor.as_ref())?;
+                        (executor.node == transfer.executor_node
+                            && executor.thread == transfer.thread)
+                            .then_some((owner, executor.direction.unwrap_or(owner.direction)))
+                    })
+                    .next()
+                    .filter(|(_, direction)| *direction == transfer.executor_direction)
+                    .map(|(owner, _)| owner)
+            })
+            .flatten();
+        let (owner_node, owner_direction) = previous
+            .map(|item| {
+                (
+                    &item.transfer.destination_node,
+                    item.transfer.destination_direction,
+                )
+            })
+            .or_else(|| historical_owner.map(|owner| (&owner.node, owner.direction)))
+            .unwrap_or((&transfer.executor_node, transfer.executor_direction));
+        if transfer.revision != previous.map_or(0, |item| item.placement_revision)
+            || &transfer.owner_node != owner_node
+            || transfer.owner_direction != owner_direction
+        {
+            return Err(changed.into());
+        }
+        format!(
+            "[Workbench Executor handoff]\nExecutor thread {} continues on {} in the same workspace and now belongs to Owner {}.",
+            transfer.thread,
+            transfer.executor_node.as_deref().unwrap_or("the gateway"),
+            new_owner.name,
+        )
+    };
+
+    let placement_revision = placement_revision
+        .checked_add(1)
+        .ok_or("Executor placement revision exhausted")?;
+    let pending = [
+        (transfer.owner_node.clone(), transfer.owner_direction, None),
+        (
+            transfer.destination_node.clone(),
+            transfer.destination_direction,
+            None,
+        ),
+        (
+            transfer.executor_node.clone(),
+            transfer.executor_direction,
+            Some(transfer.thread),
+        ),
+    ]
+    .into_iter()
+    .map(|(node, direction, thread)| Notice {
+        task: task_id.unwrap_or(0),
+        key: Uuid::new_v4(),
+        node: node.unwrap_or_else(|| "local".into()),
+        direction,
+        thread,
+        body: body.clone(),
+        sender_thread: None,
+        handoff: true,
     })
+    .collect();
+    transfers.insert(
+        id,
+        ExecutorTransfer {
+            transfer,
+            placement_revision,
+            pending,
+            task_handoff,
+        },
+    );
+    Ok(json!({ "task": task_id }))
 }
 
 fn ack_handoff(paths: &Paths, key: Uuid) -> Result<Value, String> {
+    if read_executor_transfers(paths)?
+        .values()
+        .any(|receipt| receipt.pending.iter().any(|notice| notice.key == key))
+    {
+        return state_file::update(
+            &executor_transfer_path(paths),
+            |transfers: &mut ExecutorTransfers| {
+                for receipt in transfers.values_mut() {
+                    receipt.pending.retain(|notice| notice.key != key);
+                }
+                Ok(json!({ "recorded": true }))
+            },
+        );
+    }
     state_file::update(&board_path(paths), |board: &mut State| {
         for handoff in board.handoffs.values_mut() {
             handoff.pending.retain(|notice| notice.key != key);
@@ -662,7 +865,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             source,
             destination,
         } => handoff(paths, id, thread, source, destination),
-        Request::HandoffCapabilities => Ok(json!({ "version": 1 })),
+        Request::HandoffCapabilities => Ok(json!({ "version": 1, "executorPlacements": true })),
         Request::HandoffExecutor { pane, direction } => {
             let server = tmux()?;
             let executor =
@@ -689,11 +892,10 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
         } => transfer_executor(paths, id, transfer, destination_name),
         Request::RetryHandoff { key } => {
             let board: State = state_file::read(&board_path(paths))?;
-            if let Some(notice) = board
-                .handoffs
-                .into_values()
-                .flat_map(|handoff| handoff.pending)
+            let transfers = read_executor_transfers(paths)?;
+            if let Some(notice) = pending_handoffs(&board, &transfers)
                 .find(|notice| notice.key == key && notice.node == "local")
+                .cloned()
             {
                 receive(paths, tmux()?, notice)?;
                 return ack_handoff(paths, key);
@@ -716,13 +918,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     })
                 })
                 .collect();
-            deliveries.extend(
-                board
-                    .handoffs
-                    .values()
-                    .flat_map(|handoff| &handoff.pending)
-                    .map(|notice| json!(notice)),
-            );
+            let transfers = read_executor_transfers(paths)?;
+            deliveries.extend(pending_handoffs(&board, &transfers).map(|notice| json!(notice)));
             Ok(json!({ "deliveries": deliveries }))
         }
         Request::RetryLocal { task, key } => {
@@ -897,6 +1094,193 @@ mod tests {
             }));
             assert_eq!(visible.is_ok(), allowed);
         }
+    }
+
+    #[test]
+    fn executor_placement_is_durable_without_a_task_and_serializes_with_active_assignment() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: directory.path().join("state"),
+            config_dir: directory.path().join("config"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("run"),
+        };
+        let physical = Uuid::new_v4();
+        let previous = Uuid::new_v4();
+        let destination = Uuid::new_v4();
+        let thread = Uuid::new_v4();
+        let old = Owner {
+            direction: previous,
+            name: "Previous Owner".into(),
+            session: String::new(),
+            node: None,
+        };
+        let card = Task {
+            id: 9,
+            revision: 7,
+            title: "Completed on another direction".into(),
+            description: "Preserved history".into(),
+            source: None,
+            state: Status::Done,
+            owner: Some(old.clone()),
+            executor: Some(Executor {
+                thread,
+                title: "Executor".into(),
+                node: Some("executor-host".into()),
+                direction: Some(physical),
+            }),
+            delivery: None,
+            pending_deliveries: vec![],
+            history: vec![],
+        };
+        let place = |transfer: &Transfer, id| {
+            transfer_executor(&paths, id, transfer.clone(), "New Owner".into())
+        };
+        let pending = || run_bridge(&paths, r#"{"mode":"pending"}"#).unwrap()["deliveries"].clone();
+        let native = Transfer {
+            task: None,
+            revision: 0,
+            thread,
+            executor_node: Some("executor-host".into()),
+            executor_direction: physical,
+            owner_node: Some("executor-host".into()),
+            owner_direction: physical,
+            destination_node: Some("destination-host".into()),
+            destination_direction: destination,
+        };
+        // First placement of an Executor with no task history at all.
+        let unrelated = Transfer {
+            thread: Uuid::new_v4(),
+            ..native.clone()
+        };
+        assert_eq!(
+            place(&unrelated, Uuid::new_v4()).unwrap(),
+            json!({"task":null})
+        );
+        for notice in pending().as_array().unwrap() {
+            ack_handoff(
+                &paths,
+                serde_json::from_value(notice["key"].clone()).unwrap(),
+            )
+            .unwrap();
+        }
+
+        state_file::update(&board_path(&paths), |board: &mut State| {
+            board.tasks.insert(card.id, card.clone());
+            Ok(())
+        })
+        .unwrap();
+        let from_history = Transfer {
+            owner_node: None,
+            owner_direction: previous,
+            ..native.clone()
+        };
+        let id = Uuid::new_v4();
+        assert!(place(&native, id).is_err());
+        assert_eq!(place(&from_history, id).unwrap(), json!({"task":null}));
+        let assigned = direction_assignments(&paths).unwrap();
+        let assigned = assigned
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["executorThread"] == json!(thread))
+            .unwrap();
+        assert_eq!(assigned["ownerNode"], "destination-host");
+        assert_eq!(assigned["ownerDirection"], json!(destination));
+        assert_eq!(assigned["executorDirection"], json!(physical));
+        assert_eq!(assigned["revision"], 1);
+        assert_eq!(assigned["task"], Value::Null);
+        assert_eq!(assigned["active"], false);
+
+        let notices = pending();
+        let deliveries = notices.as_array().unwrap();
+        assert_eq!(deliveries.len(), 3);
+        assert_eq!(deliveries[0]["node"], "local");
+        assert_eq!(deliveries[1]["node"], "destination-host");
+        assert_eq!(deliveries[2]["node"], "executor-host");
+        assert_eq!(deliveries[2]["direction"], json!(physical));
+        assert_eq!(deliveries[2]["thread"], json!(thread));
+        assert!(
+            deliveries
+                .iter()
+                .all(|notice| notice["handoff"] == true && notice["task"] == 0)
+        );
+        assert_eq!(place(&from_history, id).unwrap()["task"], Value::Null);
+        assert_eq!(pending(), notices);
+        assert!(place(&from_history, Uuid::new_v4()).is_err());
+        let board = state_file::read::<State>(&board_path(&paths)).unwrap();
+        assert_eq!(json!(board.tasks[&card.id]), json!(card));
+
+        let back = Transfer {
+            revision: 1,
+            owner_node: Some("destination-host".into()),
+            owner_direction: destination,
+            destination_node: native.executor_node.clone(),
+            destination_direction: physical,
+            ..native
+        };
+        let mut now_active = card.clone();
+        now_active.id += 1;
+        now_active.state = Status::InProgress;
+        now_active.owner = Some(Owner {
+            direction: destination,
+            name: "New Owner".into(),
+            session: String::new(),
+            node: Some("destination-host".into()),
+        });
+        state_file::update(&board_path(&paths), |board: &mut State| {
+            board.tasks.insert(now_active.id, now_active.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(place(&back, Uuid::new_v4()).is_err());
+        assert_eq!(pending(), notices);
+        let with_task = Transfer {
+            task: Some(now_active.id),
+            revision: now_active.revision,
+            ..back
+        };
+        let before = state_file::read::<State>(&board_path(&paths)).unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(place(&with_task, id).unwrap()["task"], now_active.id);
+        let prepared_at = read_executor_transfers(&paths).unwrap()[&id]
+            .task_handoff
+            .as_ref()
+            .unwrap()
+            .at;
+        assert_ne!(pending(), notices);
+        state_file::update(&board_path(&paths), |board| {
+            *board = before;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pending(), notices);
+        assert_eq!(place(&with_task, id).unwrap()["task"], now_active.id);
+        // Simulate another writer that knows only the old board schema.
+        state_file::update(&board_path(&paths), |board: &mut Value| {
+            board
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| matches!(key.as_str(), "tasks" | "retrospectives" | "deleted"));
+            Ok(())
+        })
+        .unwrap();
+        let board = state_file::read::<State>(&board_path(&paths)).unwrap();
+        assert!(board.tasks[&now_active.id].history.last().unwrap().at > prepared_at);
+        assert_eq!(pending().as_array().unwrap().len(), 6);
+        assert_eq!(
+            board.tasks[&now_active.id]
+                .owner
+                .as_ref()
+                .unwrap()
+                .direction,
+            physical
+        );
+        let transfers = read_executor_transfers(&paths).unwrap();
+        assert_eq!(
+            executor_placements(&board, &transfers)[&("executor-host", thread)].placement_revision,
+            2
+        );
     }
 
     #[test]

@@ -852,6 +852,7 @@ pub fn set_task_sort(paths: &Paths, sort: TaskSort) -> Result<(), String> {
 
 pub fn direction_assignments(paths: &Paths) -> Result<Value, String> {
     let board = state_file::read::<State>(&board_path(paths))?;
+    let transfers = shared::read_executor_transfers(paths)?;
     let mut assignments = BTreeMap::new();
     for task in board.tasks.values().rev() {
         let Some((owner, executor)) = task.owner.as_ref().zip(task.executor.as_ref()) else {
@@ -860,35 +861,58 @@ pub fn direction_assignments(paths: &Paths) -> Result<Value, String> {
         let executor_node = executor.node.as_deref().unwrap_or("local");
         let key = (executor_node, executor.thread);
         let active = task.state != Status::Done || task.retirement_pending();
+        if assignments
+            .get(&key)
+            .is_some_and(|(previous_active, _)| *previous_active || !active)
+        {
+            continue;
+        }
         let terminated_at = task
             .history
             .iter()
             .rev()
             .find(|event| event.kind == "retired")
             .map(|event| event.at);
-        if !assignments
-            .get(&key)
-            .is_some_and(|(previous_active, _)| *previous_active || !active)
-        {
-            assignments.insert(
-                key,
-                (
-                    active,
-                    json!({
-                        "ownerNode": owner.node.as_deref().unwrap_or("local"),
-                        "ownerDirection": owner.direction,
-                        "task": task.id,
-                        "revision": task.revision,
-                        "executorNode": executor_node,
-                        "executorThread": executor.thread,
-                        "executorTitle": executor.title,
-                        "executorDirection": executor.direction.unwrap_or(owner.direction),
-                        "terminatedAt": terminated_at,
-                        "active": active,
-                    }),
-                ),
-            );
+        assignments.insert(
+            key,
+            (
+                active,
+                json!({
+                    "ownerNode": owner.node.as_deref().unwrap_or("local"),
+                    "ownerDirection": owner.direction,
+                    "task": task.id,
+                    "revision": task.revision,
+                    "executorNode": executor_node,
+                    "executorThread": executor.thread,
+                    "executorTitle": executor.title,
+                    "executorDirection": executor.direction.unwrap_or(owner.direction),
+                    "terminatedAt": terminated_at,
+                    "active": active,
+                }),
+            ),
+        );
+    }
+
+    for ((node, thread), placement) in shared::executor_placements(&board, &transfers) {
+        let transfer = &placement.transfer;
+        let assignment = assignments.entry((node, thread)).or_default();
+        if assignment.0 {
+            continue;
         }
+        let history = &assignment.1;
+        let same_direction = history["executorDirection"] == json!(transfer.executor_direction);
+        assignment.1 = json!({
+            "ownerNode": transfer.destination_node.as_deref().unwrap_or("local"),
+            "ownerDirection": transfer.destination_direction,
+            "task": null,
+            "revision": placement.placement_revision,
+            "executorNode": node,
+            "executorThread": thread,
+            "executorTitle": same_direction.then(|| &history["executorTitle"]),
+            "executorDirection": transfer.executor_direction,
+            "terminatedAt": same_direction.then(|| &history["terminatedAt"]),
+            "active": false,
+        });
     }
     Ok(json!(
         assignments

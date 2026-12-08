@@ -821,11 +821,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return (id) => canRead(grant, id);
       }, { observe: Boolean(directionRoster) });
       if (directionRoster) {
-        const assignments = await local.directionAssignments?.().catch(() => []) || [];
+        const [assignments, handoff] = await Promise.all([
+          local.directionAssignments?.().catch(() => []) ?? [],
+          local.executorHandoffCapabilities?.() ?? {},
+        ]);
         result.nodes = result.nodes.filter(({ id }) => canRead(access(session), id));
         result.nodes = directionRoster.apply(result.nodes, assignments).map(({ catalogObservedAt, ...machine }) => machine);
         const visible = new Set(result.nodes.map(({ id }) => id));
         result.sharedTasks = true;
+        if (handoff.executorPlacements === true) result.executorPlacements = true;
         result.directionAssignments = assignments.filter(({ ownerNode, executorNode }) =>
           visible.has(ownerNode) && visible.has(executorNode)
           && canRead(access(session), ownerNode) && canRead(access(session), executorNode));
@@ -1035,14 +1039,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
       try {
         if (input.transfer) {
           const { task, revision, thread, executorDirection, ownerNode, ownerDirection, requestId } = input.transfer;
-          if (!tasks || !Number.isSafeInteger(task) || task < 1 || !Number.isSafeInteger(revision) || revision < 1
+          const minimumRevision = task === null ? 0 : 1;
+          if (!tasks || (task !== null && (!Number.isSafeInteger(task) || task < 1))
+              || !Number.isSafeInteger(revision) || revision < minimumRevision
               || ![thread, executorDirection, ownerDirection, requestId, input.direction].every(hasThread)) {
-            throw new Failure(400, 'Choose an assigned Executor and a different Workbench Owner.');
+            throw new Failure(400, 'Choose an Executor and a different Workbench Owner.');
+          }
+          if (task === null && (await local.executorHandoffCapabilities?.())?.executorPlacements !== true) {
+            throw new Failure(409, 'Update the Workbench gateway before moving an Executor without a task.');
           }
           const destinationNode = grantNode(session, input.destinationNode, true);
           grantNode(session, ownerNode, true);
           if (destinationNode === ownerNode && input.direction === ownerDirection) {
-            throw new Failure(409, 'The task is already assigned to this Owner.');
+            throw new Failure(409, 'The Executor already belongs to this Owner.');
           }
           let executor, owner;
           try {

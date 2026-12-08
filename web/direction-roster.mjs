@@ -136,7 +136,8 @@ export class DirectionRoster {
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
             session: agent.session, fixedPin: agent.fixedPin, state: agent.state,
             rosterOrder: orders.get(agent.id), rosterPin: pins.get(agent.id),
-            ...(assignment && { rosterOwner: { node: assignment.ownerNode, direction: assignment.ownerDirection } }),
+            ...(assignment && (!assignment.executorDirection || !agent.direction || assignment.executorDirection === agent.direction)
+              && { rosterOwner: { node: assignment.ownerNode, direction: assignment.ownerDirection } }),
           };
           if (JSON.stringify(records.get(id)) !== JSON.stringify(member)) {
             records.set(id, member);

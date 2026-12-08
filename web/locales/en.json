@@ -578,6 +578,7 @@
     "moveAgentTo": "Move {agent} to",
     "agentMoved": "Agent moved to {direction}",
     "executorTransferred": "Task transferred to {direction}. Executor stays on {machine}.",
+    "executorReassigned": "Executor now belongs to {direction} and stays on {machine}.",
     "openTerminal": "Open terminal",
     "closeAgent": "Close Agent",
     "closeDirection": "Close direction",

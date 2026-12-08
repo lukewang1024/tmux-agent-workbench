@@ -257,6 +257,9 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
+      if (input.mode === 'transfer-executor' && reason === 'the task or Executor changed; refresh and try again') {
+        throw new Failure(409, 'The task or Executor changed. Refresh the list and try again.');
+      }
       throw new Failure(reason ? 400 : 502, reason || 'Could not complete the shared task operation.');
     } finally {
       if (input.mode === 'answer-confirmation') this.confirmationRead = null;
@@ -297,12 +300,16 @@ export class LocalNode {
     return this.coreCapabilities.supports(['web-move-agent']);
   }
 
-  supportsExecutorHandoff() {
-    if (!this.sharedTasks) return false;
+  executorHandoffCapabilities() {
+    if (!this.sharedTasks) return {};
     if (this.executorHandoffProbe?.until > Date.now()) return this.executorHandoffProbe.task;
-    const task = this.kanbanCall({ mode: 'handoff-capabilities' }).then(({ version }) => version === 1).catch(() => false);
+    const task = this.kanbanCall({ mode: 'handoff-capabilities' }).catch(() => ({}));
     this.executorHandoffProbe = { task, until: Date.now() + 30_000 };
     return task;
+  }
+
+  async supportsExecutorHandoff() {
+    return (await this.executorHandoffCapabilities()).version === 1;
   }
 
   confirmationCounts() {

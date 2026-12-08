@@ -184,6 +184,7 @@ let sessionRequests = new AbortController();
 let route = 'login';
 let scope = 'all';
 let sharedDirections = false;
+let executorPlacements = false;
 let directionAssignments = [];
 let opened = false;
 let viewRevision = 0;
@@ -1254,18 +1255,26 @@ function closeChoice(title, machine, payload, allowed, exited = false, direction
 function moveDestinations(item, machine) {
   if (!canWrite() || item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
   const assignment = directionAssignments.find((entry) =>
-    entry.active && entry.executorNode === machine.id && entry.executorThread === item.thread
-    && entry.executorDirection === item.direction && Number.isSafeInteger(entry.task) && Number.isSafeInteger(entry.revision));
+    entry.executorNode === machine.id && entry.executorThread === item.thread
+    && entry.executorDirection === item.direction && (entry.active || executorPlacements)
+    && Number.isSafeInteger(entry.revision));
+  const ownerNode = assignment?.ownerNode ?? machine.id;
+  const ownerDirection = assignment?.ownerDirection ?? item.direction;
+  const transfer = {
+    task: assignment?.active ? assignment.task : null,
+    revision: assignment?.active || assignment?.task === null ? assignment.revision : 0,
+    ownerNode, ownerDirection, executorDirection: item.direction,
+  };
   return machines.flatMap((target) => {
     if (target.state !== 'online') return [];
     return (target.sessions || []).flatMap((session) => {
-      if (!session.moveDirection) return [];
-      if (assignment?.ownerNode === target.id && assignment.ownerDirection === session.moveDirection) return [];
+      if (!session.moveDirection || (ownerNode === target.id && ownerDirection === session.moveDirection)) return [];
       const physical = target.id === machine.id && session.id !== item.pane.session
-        && (!assignment || assignment.ownerNode === machine.id);
+        && ownerNode === machine.id && ownerDirection === item.direction;
       if (physical) return [{ ...session, node: target.id }];
-      if (!assignment || machine.executorHandoff !== 1 || target.executorHandoff !== 1) return [];
-      return [{ ...session, node: target.id, machineName: target.name || target.id, assignment }];
+      if ((!assignment?.active && !executorPlacements) || !item.thread || !item.direction
+          || machine.executorHandoff !== 1 || target.executorHandoff !== 1) return [];
+      return [{ ...session, node: target.id, machineName: target.name || target.id, assignment: transfer }];
     });
   });
 }
@@ -1293,7 +1302,9 @@ async function moveAgent(item, machine, destination) {
       return api('/api/move-agent', 'POST', request);
     });
     toast(destination.assignment
-      ? t('executorTransferred', { direction: destination.title, machine: machine.name || machine.id })
+      ? t(destination.assignment.task === null ? 'executorReassigned' : 'executorTransferred', {
+        direction: destination.title, machine: machine.name || machine.id,
+      })
       : t('agentMoved', { direction: destination.title }));
   } catch (error) {
     toast(error.message);
@@ -1616,14 +1627,17 @@ function appendDirectionRows(container) {
   return rows;
 }
 
-function paintDirectionForest(groups, pinnedScroll, machinesToPaint = scopedMachines(), rackId = 'agents/all') {
-  const tree = make('div', 'direction-forest');
+function buildDirectionForest(machinesToPaint) {
   const scoped = machinesToPaint.map((machine) => {
     const edit = pendingPinOrder.get('agents/' + machine.id);
     return edit ? { ...machine, pinnedAgents: placePin(machine.pinnedAgents || [], edit) } : machine;
   });
   const sort = commonSidebarSort(machinesToPaint.filter(({ sidebar }) => sidebar));
-  const forest = directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state), sort);
+  return directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state), sort);
+}
+
+function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all') {
+  const tree = make('div', 'direction-forest');
   const pinnedRoots = forest.filter(({ pin }) => pin !== undefined);
   const pinCounts = new Map();
   for (const { machine, agent } of pinnedRoots) {
@@ -1681,14 +1695,17 @@ function paintCollection() {
     if (rack.scrollTop) pinnedScroll.set(rack.dataset.pinnedFor, rack.scrollTop);
   }
   groups.replaceChildren();
+  const scoped = scopedMachines();
+  const forest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified')
+    ? buildDirectionForest(scoped) : [];
   if (route === 'agents' && agentTreeLayout() === 'unified') {
-    paintDirectionForest(groups, pinnedScroll);
+    paintDirectionForest(groups, pinnedScroll, forest);
     restoreFocus();
     return;
   }
 
   let teamCountWidth = 2;
-  for (const machine of scopedMachines()) {
+  for (const machine of scoped) {
     const group = make('section', 'group');
     const header = make('div', 'group-header');
     const { rows, pinned, pinnedMembers } = records(machine);
@@ -1707,7 +1724,7 @@ function paintCollection() {
     header.append(heading);
     if (route === 'agents' && sharedDirections) {
       group.append(header);
-      paintDirectionForest(group, pinnedScroll, [machine], route + '/' + machine.id);
+      paintDirectionForest(group, pinnedScroll, forest.filter((root) => root.machine.id === machine.id), route + '/' + machine.id);
       groups.append(group);
       continue;
     }
@@ -4469,6 +4486,7 @@ async function refresh(force = false) {
       promoteChats(result.nodes.filter(({ catalogStale }) => !catalogStale));
       notifications.observeAgents(result.nodes);
       sharedDirections = result.sharedTasks === true;
+      executorPlacements = result.executorPlacements === true;
       directionAssignments = result.directionAssignments || [];
       overview = fingerprint;
       paintWorkspaceCatalog();
@@ -4670,6 +4688,8 @@ function signedOut() {
   kanbanConfirmationReturn = null;
   workspaceChanges.clear();
   machines = [];
+  sharedDirections = executorPlacements = false;
+  directionAssignments = [];
   workspaceSearch.reset();
   for (const state of [selection, selectedPane, hiddenStates, hiddenMachines, hiddenSessionStates, expandedTeams, expandedSessions,
     expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests]) state.clear();

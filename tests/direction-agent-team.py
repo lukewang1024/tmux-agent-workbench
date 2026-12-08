@@ -972,6 +972,31 @@ def main():
                 assert tmux('display-message', '-p', '-t', owner, physical_format) == original
                 print('PASS cross-machine handoff retains the original tmux process and retries three notifications without duplicates')
 
+                source = success(bridge({'mode': 'handoff-executor', 'pane': sibling,
+                                         'direction': primary['direction']}))
+                assert source['thread'] == sibling_thread
+                original = tmux('display-message', '-p', '-t', sibling, physical_format)
+                roster = lambda: json.loads(run([core, 'web-direction-assignments']).stdout)
+                assert not any(entry['executorThread'] == sibling_thread for entry in roster())
+                taskless = {'mode': 'transfer-executor', 'id': str(uuid.uuid4()), 'destinationName': 'Transfer target',
+                            'transfer': {**transfer['transfer'], 'task': None, 'revision': 0, 'thread': sibling_thread}}
+                assert success(bridge(taskless)) == {'task': None}
+                placement, = [entry for entry in roster() if entry['executorThread'] == sibling_thread]
+                assert placement['task'] is None and placement['revision'] == 1
+                assert placement['ownerNode'] == 'paired-fixture' and placement['ownerDirection'] == target_direction
+                assert placement['executorNode'] == 'local' and placement['executorDirection'] == primary['direction']
+                notices = [notice for notice in success(bridge({'mode': 'pending'}))['deliveries'] if notice.get('handoff')]
+                assert success(bridge(taskless)) == {'task': None}
+                for notice, recipient in zip(notices, [root_thread, target_thread, sibling_thread], strict=True):
+                    assert notice['task'] == 0
+                    queue = {'mode': 'queue', 'notice': notice}
+                    assert success(bridge(queue)) == success(bridge(queue)) == {'queued': True}
+                    assert len([row for row in queue_records() if row[2] == recipient and row[4] == notice['body']]) == 1
+                    success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
+                assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
+                assert tmux('display-message', '-p', '-t', sibling, physical_format) == original
+                print('PASS Executor placement without a task persists across Core calls, with the same process and three deduplicated notices')
+
                 assert tmux('show-option', '-gqv', '@adaptive_action_workbench_kanban_range') == ''
                 assert tmux('show-option', '-gqv', '@adaptive_status_left_neutral_order') == (
                     'action:workbench_menu action:workbench_quick_agent')

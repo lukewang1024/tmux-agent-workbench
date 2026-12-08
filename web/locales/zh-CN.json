@@ -566,6 +566,7 @@
     "moveAgentTo": "将 {agent} 移动到",
     "agentMoved": "已将智能体移到「{direction}」",
     "executorTransferred": "任务已移交给「{direction}」，执行者仍在 {machine}。",
+    "executorReassigned": "执行者已归入「{direction}」，仍在 {machine} 运行。",
     "openTerminal": "打开终端",
     "closeAgent": "关闭智能体",
     "closeDirection": "关闭方向",

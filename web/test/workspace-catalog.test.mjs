@@ -142,7 +142,7 @@ async function browserPort() {
   return port;
 }
 
-async function fixture(t, request, { loopback = false, kanbanCall, directionAssignments } = {}) {
+async function fixture(t, request, { loopback = false, kanbanCall, directionAssignments, executorHandoffCapabilities } = {}) {
   const portWanted = loopback ? await browserPort() : 0;
   const origin = loopback ? 'http://localhost:' + portWanted : 'https://catalog.workbench.test';
   const state = await mkdtemp(join(tmpdir(), 'wb-catalog-'));
@@ -156,7 +156,7 @@ async function fixture(t, request, { loopback = false, kanbanCall, directionAssi
   const auth = new Auth(store, new URL(origin));
   const cookies = Object.fromEntries(['owner', 'viewer', 'local'].map((id) =>
     [id, auth.issueSession(id + '-key').split(';')[0]]));
-  const gateway = await startServer({ local: { request, kanbanCall, directionAssignments, cleanup() {}, close() {},
+  const gateway = await startServer({ local: { request, kanbanCall, directionAssignments, executorHandoffCapabilities, cleanup() {}, close() {},
     ...(directionAssignments && { kanbanBridgeInfo: () => ({ socket: join(state, 'tasks.sock'), marker: join(state, 'route.json') }) }),
   }, localName: 'fixture', sharedTasks: Boolean(directionAssignments), store, listen: '127.0.0.1:' + portWanted, origin });
   const { port } = gateway.address;
@@ -395,9 +395,13 @@ test('dragging an Executor retries its card handoff without moving twice', {
   }
 });
 
-test('dragging a paired Executor transfers its card after both nodes verify, without moving the pane', {
-  skip: !playwright, timeout: 25_000,
-}, async (t) => {
+for (const task of [42, null]) {
+  test('dragging a paired Executor ' + (task ? 'with an active card' : 'without a card') + ' keeps its physical pane', {
+    skip: !playwright, timeout: 25_000,
+  }, (t) => dragPairedExecutor(t, task));
+}
+
+async function dragPairedExecutor(t, task) {
   const sourceDirection = crypto.randomUUID();
   const targetDirection = crypto.randomUUID();
   const alternateDirection = crypto.randomUUID();
@@ -415,31 +419,37 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
     thread: crypto.randomUUID(), direction: targetDirection, canMove: false };
   const alternate = root('Another Owner on the Executor machine', alternateDirection);
   alternate.pane = { pane: '%7', key: '1.2.7.4', session: '$6', window: '@7' };
-  let assignment = { task: 42, revision: 4, active: true, ownerNode: 'peer', ownerDirection: sourceDirection,
-    executorNode: 'peer', executorThread: thread, executorDirection: sourceDirection };
+  let assignment = task ? { task, revision: 4, active: true, ownerNode: 'peer', ownerDirection: sourceDirection,
+    executorNode: 'peer', executorThread: thread, executorDirection: sourceDirection } : null;
   let commits = 0;
-  const fixtureOptions = { loopback: true, directionAssignments: async () => [assignment], kanbanCall(input) {
-    if (input.mode === 'pending') return { deliveries: [] };
-    assert.equal(input.mode, 'transfer-executor');
-    const destination = commits === 0
-      ? { node: 'destination', direction: targetDirection, name: 'Remote direction' }
-      : { node: 'peer', direction: alternateDirection, name: alternate.title };
-    assert.deepEqual(input.transfer, { task: 42, revision: assignment.revision, thread,
-      executorNode: 'peer', executorDirection: sourceDirection,
-      ownerNode: assignment.ownerNode, ownerDirection: assignment.ownerDirection,
-      destinationNode: destination.node, destinationDirection: destination.direction });
-    assert.equal(input.destinationName, destination.name);
-    commits++;
-    assignment = { ...assignment, revision: assignment.revision + 1,
-      ownerNode: destination.node, ownerDirection: destination.direction };
-    return { task: 42 };
-  } };
+  const fixtureOptions = { loopback: true,
+    executorHandoffCapabilities: async () => ({ version: 1, executorPlacements: task === null }),
+    directionAssignments: async () => assignment ? [assignment] : [],
+    kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [] };
+      assert.equal(input.mode, 'transfer-executor');
+      const destination = commits === 0
+        ? { node: 'destination', direction: targetDirection, name: 'Remote direction' }
+        : { node: 'peer', direction: alternateDirection, name: alternate.title };
+      const revision = assignment?.revision ?? 0;
+      assert.deepEqual(input.transfer, { task, revision, thread,
+        executorNode: 'peer', executorDirection: sourceDirection,
+        ownerNode: assignment?.ownerNode ?? 'peer', ownerDirection: assignment?.ownerDirection ?? sourceDirection,
+        destinationNode: destination.node, destinationDirection: destination.direction });
+      assert.equal(input.destinationName, destination.name);
+      commits++;
+      assignment = { task, revision: revision + 1, active: Boolean(task), executorThread: thread,
+        executorNode: 'peer', executorDirection: sourceDirection,
+        ownerNode: destination.node, ownerDirection: destination.direction };
+      return { task };
+    },
+  };
   const { connect, store, workspace, call, browserOrigin } = await fixture(t, (method) =>
     method === 'catalog' ? { snapshotAvailable: true, agents: [] } : {}, fixtureOptions);
   const targetNode = store.enroll(store.issue('node', 'destination'));
   const request = { node: 'peer', agent: executor.id, pane: pane.key, source: '$3', destination: '$3',
     direction: targetDirection, destinationNode: 'destination',
-    transfer: { task: 42, revision: 4, thread, ownerNode: 'peer', ownerDirection: sourceDirection,
+    transfer: { task, revision: assignment?.revision ?? 0, thread, ownerNode: 'peer', ownerDirection: sourceDirection,
       executorDirection: sourceDirection, requestId: crypto.randomUUID() } };
   const target = () => connect((method, args) => {
     if (method === 'catalog') return catalogFor('Remote direction', targetDirection, [resident]);
@@ -471,7 +481,8 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
   assert.equal((await call('/api/move-agent', 'viewer', request)).status, 403);
   await target();
   const ready = await workspace('owner').then((result) => result.json());
-  assert.deepEqual(ready.directionAssignments, [assignment]);
+  assert.deepEqual(ready.directionAssignments, assignment ? [assignment] : []);
+  assert.equal(Boolean(ready.executorPlacements), task === null);
   const browser = await playwright.chromium.launch({
     ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
   });
@@ -479,6 +490,11 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
     const page = await browser.newPage({ serviceWorkers: 'block' });
     page.setDefaultTimeout(6500);
     await page.goto(browserOrigin + '/agents');
+    if (task === null) {
+      await page.locator('#workspace-sort-trigger').click();
+      await page.getByRole('button', { name: 'Separate tree for each machine' }).click();
+      await page.locator('#groups .group').filter({ hasText: 'Source direction' }).waitFor();
+    }
     const source = page.locator('#groups [data-move-node="peer"]').filter({ hasText: 'Source direction' });
     await source.locator('.team-toggle').click();
     const row = page.locator('#groups .agent-row[draggable="true"]').filter({ hasText: executor.title });
@@ -512,10 +528,14 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
       const response = await applied;
       const body = await response.json();
       assert.equal(response.status(), 200, JSON.stringify(body));
-      assert.deepEqual(body, { task: 42, pane: '%13', session: '$3', node: 'peer' });
+      assert.deepEqual(body, { task, pane: '%13', session: '$3', node: 'peer' });
     };
     await dropOnOwner(destination);
     await destination.locator('..').getByText(executor.title, { exact: true }).waitFor();
+    if (task === null) {
+      await destination.locator('xpath=ancestor::section[contains(@class, "group")]')
+        .getByText(executor.title, { exact: true }).waitFor();
+    }
     assert.equal(commits, 1);
     await dropOnOwner(newOwner);
     assert.equal(commits, 2);
@@ -526,4 +546,4 @@ test('dragging a paired Executor transfers its card after both nodes verify, wit
   } finally {
     await browser.close();
   }
-});
+}
