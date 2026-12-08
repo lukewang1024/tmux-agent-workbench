@@ -331,6 +331,8 @@ enum Command {
         destination: String,
         #[arg(long)]
         direction: String,
+        #[arg(long)]
+        handoff: bool,
     },
     #[command(hide = true)]
     WebConfirmations {
@@ -2473,9 +2475,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             source,
             destination,
             direction,
+            handoff,
         } => {
             let server = ServerIdentity::discover()?;
-            let at = tmux_agent_workbench::task_placement::move_agent(
+            let (at, handoff) = tmux_agent_workbench::task_placement::move_agent(
                 &paths,
                 &server,
                 tmux_agent_workbench::task_placement::AgentMove {
@@ -2485,12 +2488,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     source: &source,
                     destination: &destination,
                     direction: &direction,
+                    handoff,
                 },
             )?;
-            println!(
-                "{}",
-                serde_json::json!({ "pane": at.pane_id, "session": at.session_id })
-            );
+            println!("{}", {
+                let mut receipt =
+                    serde_json::json!({ "pane": at.pane_id, "session": at.session_id });
+                if let Some(handoff) = handoff {
+                    receipt["handoff"] = serde_json::to_value(handoff)?;
+                }
+                receipt
+            });
         }
         Command::WebConfirmations { command } => {
             let server = ServerIdentity::discover()?;

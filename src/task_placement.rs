@@ -203,13 +203,25 @@ pub struct AgentMove<'a> {
     pub source: &'a str,
     pub destination: &'a str,
     pub direction: &'a str,
+    pub handoff: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentHandoff {
+    pub id: uuid::Uuid,
+    pub source: uuid::Uuid,
+    pub source_name: String,
+    pub destination: uuid::Uuid,
+    pub destination_name: String,
+    pub thread: uuid::Uuid,
 }
 
 pub fn move_agent(
     paths: &crate::paths::Paths,
     server: &ServerIdentity,
     request: AgentMove<'_>,
-) -> Result<TmuxTarget, String> {
+) -> Result<(TmuxTarget, Option<AgentHandoff>), String> {
     let AgentMove {
         pane,
         key,
@@ -217,6 +229,7 @@ pub fn move_agent(
         source,
         destination,
         direction,
+        handoff,
     } = request;
     const CHANGED: &str = "the Agent or direction changed; refresh and try again";
     let session_id = |id: &str| {
@@ -232,7 +245,9 @@ pub fn move_agent(
         return Err(CHANGED.into());
     }
     let at = target(server, pane)?;
-    if at.session_id != source || crate::direction::keeps_direction(server, pane)? {
+    if ![source, destination].contains(&at.session_id.as_str())
+        || crate::direction::keeps_direction(server, pane)?
+    {
         return Err(CHANGED.into());
     }
     let destination_format = "#{session_id}|#{@workbench_direction}";
@@ -249,7 +264,31 @@ pub fn move_agent(
     {
         return Err(CHANGED.into());
     }
-    crate::direction::owner_target(server, destination)?;
+    let destination_owner = crate::direction::owner_target(server, destination)?;
+    let source_row = tmux(
+        server,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            source,
+            "#{session_id}|#{@workbench_direction}|#{session_name}",
+        ],
+    )?;
+    let mut fields = source_row.splitn(3, '|');
+    if fields.next() != Some(source) {
+        return Err(CHANGED.into());
+    }
+    let source_direction = fields.next().ok_or(CHANGED)?;
+    let source_name = fields.next().ok_or(CHANGED)?.to_owned();
+    let prior_direction = if source_direction.is_empty() {
+        None
+    } else {
+        Some((
+            uuid::Uuid::parse_str(source_direction).map_err(|_| CHANGED)?,
+            source_name,
+        ))
+    };
     let identity = "#{pid}.#{start_time}.#{s/%//:pane_id}.#{pane_pid}";
     let member_format = format!(
         "#{{pane_id}}|#{{pane_pid}}|#{{pane_dead}}|#{{@pane_role}}|#{{@agent_team}}|#{{@agent_team_role}}|#{{@workbench_direction_subowner}}|{identity}"
@@ -294,12 +333,72 @@ pub fn move_agent(
     {
         return Err("the Agent changed or shares its window with another Agent".into());
     }
+    let handoff = prior_direction
+        .filter(|_| processes[&root].kind == crate::model::AgentKind::Codex)
+        .map(|(source_direction, source_name)| {
+            if !handoff {
+                return Err(
+                    "this Executor cannot be moved by a gateway without handoff support".into(),
+                );
+            }
+            crate::direction::owner_target(server, source)?;
+            let executor = crate::direction::verified_kanban_executor(paths, server, None, pane)?;
+            if !crate::direction::kanban_executor_available(
+                paths,
+                server,
+                executor.direction,
+                executor.thread,
+            ) {
+                return Err(
+                    "the Executor needs a unique, available Codex thread before it can move".into(),
+                );
+            }
+            let receipt_prefix = format!(
+                "{source}/{destination}/{source_direction}/{direction}/{agent}/{}/",
+                executor.thread
+            );
+            let move_id = if at.session_id == destination {
+                tmux(
+                    server,
+                    &[
+                        "show-option",
+                        "-wqv",
+                        "-t",
+                        &at.window_id,
+                        "@workbench_agent_move",
+                    ],
+                )?
+                .strip_prefix(&receipt_prefix)
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .ok_or(CHANGED)?
+            } else {
+                uuid::Uuid::new_v4()
+            };
+            let destination_name = destination_owner.session_name.clone();
+            Ok::<_, String>((
+                format!("{receipt_prefix}{move_id}"),
+                AgentHandoff {
+                    id: move_id,
+                    source: source_direction,
+                    source_name,
+                    destination: uuid::Uuid::parse_str(direction).map_err(|_| CHANGED)?,
+                    destination_name,
+                    thread: executor.thread,
+                },
+            ))
+        })
+        .transpose()?;
+    if at.session_id == destination {
+        return handoff
+            .map(|(_, handoff)| (at, Some(handoff)))
+            .ok_or(CHANGED.into());
+    }
     let viewers = clients(server, &pane_ids)?;
     preserve_workspace(server, pane, &at.window_id)?;
     // Use IDs and a pane identity check in the tmux command queue. A stale
     // catalog must not relocate a different pane or one moved by another user.
     let condition = format!(
-        "#{{==:#{{session_id}}/#{{window_id}}/#{{pane_dead}}/#{{window_linked}}/#{{window_panes}}/{identity},{source}/{}/0/0/{}/{key}}}",
+        "#{{==:#{{session_id}}/#{{window_id}}/#{{pane_dead}}/#{{window_linked}}/#{{window_panes}}/#{{@workbench_direction}}/{identity},{source}/{}/0/0/{}/{source_direction}/{key}}}",
         at.window_id,
         pane_ids.len()
     );
@@ -308,6 +407,13 @@ pub fn move_agent(
         server,
         &["display-message", "-p", "-t", pane, "#{session_windows}"],
     )? == "1";
+    let mut command = format!("move-window -d -s {} -t {destination}:", at.window_id);
+    if let Some((receipt, _)) = &handoff {
+        command.push_str(&format!(
+            " ; set-option -w -t {} @workbench_agent_move {receipt}",
+            at.window_id
+        ));
+    }
     let result = (|| {
         if last_window {
             for (client, _) in &viewers {
@@ -322,7 +428,7 @@ pub fn move_agent(
                 "-t",
                 pane,
                 &condition,
-                &format!("move-window -d -s {} -t {destination}:", at.window_id),
+                &command,
                 "display-message -p changed",
             ],
         )?;
@@ -330,7 +436,7 @@ pub fn move_agent(
         if actual.session_id != destination {
             return Err(CHANGED.into());
         }
-        Ok(actual)
+        Ok((actual, handoff.map(|(_, handoff)| handoff)))
     })();
     follow(server, &viewers);
     result

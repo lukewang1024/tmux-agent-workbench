@@ -122,6 +122,15 @@ pub(super) enum Request {
         #[serde(default)]
         skip: bool,
     },
+    Handoff {
+        id: Uuid,
+        thread: Uuid,
+        source: Owner,
+        destination: Owner,
+    },
+    RetryHandoff {
+        key: Uuid,
+    },
     Pending,
     RetryLocal {
         task: u64,
@@ -129,6 +138,9 @@ pub(super) enum Request {
     },
     Queue {
         notice: Notice,
+    },
+    AckHandoff {
+        key: Uuid,
     },
     Ack {
         task: u64,
@@ -203,6 +215,129 @@ pub(super) struct Notice {
     direction: Uuid,
     thread: Option<Uuid>,
     body: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    handoff: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Handoff {
+    task: Option<u64>,
+    pending: Vec<Notice>,
+}
+
+fn handoff(
+    paths: &Paths,
+    id: Uuid,
+    thread: Uuid,
+    source: Owner,
+    mut destination: Owner,
+) -> Result<Value, String> {
+    if source.direction == destination.direction
+        || source.node != destination.node
+        || source
+            .node
+            .as_deref()
+            .is_some_and(|node| !valid_node(node) || node == "local")
+    {
+        return Err("invalid Executor handoff".into());
+    }
+    state_file::update(&board_path(paths), |board: &mut State| {
+        if let Some(existing) = board.handoffs.get(&id) {
+            return Ok(json!({ "task": existing.task }));
+        }
+        let mut active = board.tasks.values_mut().filter(|task| {
+            (task.state != Status::Done || task.retirement_pending())
+                && task.executor.as_ref().is_some_and(|executor| {
+                    executor.thread == thread && executor.node == source.node
+                })
+        });
+        let task = active.next();
+        if active.next().is_some() {
+            return Err("the Executor has multiple active tasks".into());
+        }
+        let mut old_owner = source.clone();
+        let task_id = if let Some(task) = task {
+            let owner = task.owner.as_ref().ok_or("the active task has no Owner")?;
+            let executor = task.executor.as_mut().expect("filtered by Executor");
+            let current = executor.direction.unwrap_or(owner.direction);
+            if current == source.direction {
+                old_owner = owner.clone();
+                executor.direction = Some(destination.direction);
+                destination.session.clear();
+                task.owner = Some(destination.clone());
+                task.revision = task
+                    .revision
+                    .checked_add(1)
+                    .ok_or("task revision exhausted")?;
+                task.record(
+                    &Actor::observer(),
+                    "handed-off",
+                    Some(format!("{} → {}", old_owner.name, destination.name)),
+                );
+                Some(task.id)
+            } else if current == destination.direction {
+                None
+            } else {
+                return Err("the Executor's active task belongs to another direction".into());
+            }
+        } else {
+            None
+        };
+        let header = task_id.map_or_else(
+            || "[Workbench Executor handoff]".into(),
+            |id| format!("[Workbench Executor handoff · Task #{id}]"),
+        );
+        let mut body = format!(
+            "{header}\nExecutor thread {thread} moved from {} to {}.",
+            source.name, destination.name
+        );
+        if let Some(task) = task_id {
+            body.push_str(&format!(
+                " Task #{task} went from Owner {} to Owner {} with its existing state and Executor.",
+                old_owner.name, destination.name
+            ));
+        }
+        let mut pending = Vec::new();
+        for (owner, recipient) in [
+            (&old_owner, None),
+            (&destination, None),
+            (&destination, Some(thread)),
+        ] {
+            if pending.iter().any(|notice: &Notice| {
+                notice.direction == owner.direction
+                    && notice.node == owner.node.as_deref().unwrap_or("local")
+                    && notice.thread == recipient
+            }) {
+                continue;
+            }
+            pending.push(Notice {
+                task: task_id.unwrap_or(0),
+                key: Uuid::new_v4(),
+                node: owner.node.as_deref().unwrap_or("local").into(),
+                direction: owner.direction,
+                thread: recipient,
+                body: body.clone(),
+                handoff: true,
+            });
+        }
+        board.handoffs.insert(
+            id,
+            Handoff {
+                task: task_id,
+                pending,
+            },
+        );
+        Ok(json!({ "task": task_id }))
+    })
+}
+
+fn ack_handoff(paths: &Paths, key: Uuid) -> Result<Value, String> {
+    state_file::update(&board_path(paths), |board: &mut State| {
+        for handoff in board.handoffs.values_mut() {
+            handoff.pending.retain(|notice| notice.key != key);
+        }
+        Ok(json!({ "recorded": true }))
+    })
 }
 
 pub(super) fn remote_notice(task: &Task) -> Option<Notice> {
@@ -229,6 +364,7 @@ pub(super) fn remote_notice(task: &Task) -> Option<Notice> {
         direction,
         thread,
         body: notice_body(task),
+        handoff: false,
     })
 }
 
@@ -249,11 +385,16 @@ fn ack(paths: &Paths, id: u64, key: Uuid) -> Result<Value, String> {
 }
 
 fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Value, String> {
-    if !valid_node(&notice.node)
-        || notice.node == "local"
-        || !notice
+    let header_ok = if notice.handoff {
+        notice.body.starts_with("[Workbench Executor handoff")
+    } else {
+        notice
             .body
             .starts_with(&format!("[Workbench Task · {} · revision ", notice.task))
+    };
+    if !valid_node(&notice.node)
+        || (notice.node == "local" && !notice.handoff)
+        || !header_ok
         || notice.body.len() > 16_384
         || notice.body.contains('\0')
     {
@@ -267,7 +408,7 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                     if direction::kanban_executor_available(
                         paths,
                         server,
-                        notice.direction,
+                        (!notice.handoff).then_some(notice.direction),
                         thread,
                     ) =>
                 {
@@ -364,9 +505,28 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                 skip
             )?
         )),
+        Request::Handoff {
+            id,
+            thread,
+            source,
+            destination,
+        } => handoff(paths, id, thread, source, destination),
+        Request::RetryHandoff { key } => {
+            let board: State = state_file::read(&board_path(paths))?;
+            if let Some(notice) = board
+                .handoffs
+                .into_values()
+                .flat_map(|handoff| handoff.pending)
+                .find(|notice| notice.key == key && notice.node == "local")
+            {
+                receive(paths, tmux()?, notice)?;
+                return ack_handoff(paths, key);
+            }
+            Ok(json!({ "recorded": false }))
+        }
         Request::Pending => {
             let board: State = state_file::read(&board_path(paths))?;
-            let deliveries: Vec<_> = board
+            let mut deliveries: Vec<_> = board
                 .tasks
                 .values()
                 .filter_map(|task| {
@@ -380,6 +540,13 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     Some(json!({ "node": "local", "task": task.id, "key": notice.key? }))
                 })
                 .collect();
+            deliveries.extend(
+                board
+                    .handoffs
+                    .values()
+                    .flat_map(|handoff| &handoff.pending)
+                    .map(|notice| json!(notice)),
+            );
             Ok(json!({ "deliveries": deliveries }))
         }
         Request::RetryLocal { task, key } => {
@@ -400,12 +567,102 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
         }
         Request::Queue { notice } => receive(paths, tmux()?, notice),
         Request::Ack { task, key } => ack(paths, task, key),
+        Request::AckHandoff { key } => ack_handoff(paths, key),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_transfers_an_active_card_and_retries_three_addressed_notices() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: directory.path().join("state"),
+            config_dir: directory.path().join("config"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("run"),
+        };
+        let source = Uuid::new_v4();
+        let destination = Uuid::new_v4();
+        let old_owner = Uuid::new_v4();
+        let thread = Uuid::new_v4();
+        let move_id = Uuid::new_v4();
+        let card = Task {
+            id: 72,
+            revision: 3,
+            title: "Existing task".into(),
+            description: "Keep this work".into(),
+            source: None,
+            state: Status::InProgress,
+            owner: Some(Owner {
+                direction: old_owner,
+                name: "Old Owner".into(),
+                session: String::new(),
+                node: Some("owner-host".into()),
+            }),
+            executor: Some(Executor {
+                thread,
+                title: "Original Executor".into(),
+                direction: Some(source),
+                node: Some("executor-host".into()),
+            }),
+            delivery: None,
+            history: vec![],
+        };
+        state_file::update(&board_path(&paths), |board: &mut State| {
+            board.tasks.insert(card.id, card.clone());
+            Ok(())
+        })
+        .unwrap();
+        let call = |request: Value| run_bridge(&paths, &request.to_string());
+        let move_to = |source: Uuid| {
+            call(json!({
+                "mode": "handoff", "id": move_id, "thread": thread,
+                "source": { "direction": source, "name": "Source", "node": "executor-host" },
+                "destination": { "direction": destination, "name": "Destination", "node": "executor-host" },
+            }))
+        };
+        let pending = || {
+            call(json!({ "mode": "pending" })).unwrap()["deliveries"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        assert!(move_to(Uuid::new_v4()).is_err());
+        assert!(pending().is_empty());
+        assert_eq!(
+            read_operator(&paths, Some(72), None, None, None).unwrap()["revision"],
+            3
+        );
+
+        assert_eq!(move_to(source).unwrap()["task"], 72);
+        let moved = read_operator(&paths, Some(72), None, None, None).unwrap();
+        assert_eq!(moved["state"], "in-progress");
+        assert_eq!(moved["description"], "Keep this work");
+        assert_eq!(moved["owner"]["direction"], json!(destination));
+        assert_eq!(moved["executor"]["direction"], json!(destination));
+        assert_eq!(moved["executor"]["thread"], json!(thread));
+        assert_eq!(moved["revision"], 4);
+        let deliveries = pending();
+        assert_eq!(deliveries.len(), 3);
+        assert_eq!(deliveries[0]["direction"], json!(old_owner));
+        assert_eq!(deliveries[0]["node"], "owner-host");
+        assert_eq!(deliveries[1]["direction"], json!(destination));
+        assert_eq!(deliveries[2]["thread"], json!(thread));
+        assert_eq!(move_to(source).unwrap()["task"], 72);
+        assert_eq!(pending(), deliveries);
+        for notice in deliveries {
+            call(json!({ "mode": "ack-handoff", "key": notice["key"] })).unwrap();
+        }
+        assert_eq!(move_to(source).unwrap()["task"], 72);
+        assert!(pending().is_empty());
+        assert_eq!(
+            read_operator(&paths, Some(72), None, None, None).unwrap()["revision"],
+            4
+        );
+    }
 
     #[test]
     fn one_board_checks_the_assigned_machine_and_retries_the_same_delivery() {

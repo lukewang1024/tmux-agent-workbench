@@ -8,7 +8,7 @@ import test from 'node:test';
 import { Auth } from '../auth.mjs';
 import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
-import { requirePeerTaskCall, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
+import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
 import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
@@ -44,6 +44,57 @@ async function eventually(check) {
   }
   assert.fail('Expected state change.');
 }
+
+test('a gateway restart resumes an interrupted handoff and retries each notification independently', async (t) => {
+  const path = await scratch(t);
+  const calls = [];
+  const delivered = [];
+  const pending = ['previous-owner', 'next-owner', 'executor'].map((key) =>
+    ({ task: 72, key, node: 'peer', handoff: true }));
+  let failHandoff = true;
+  let failQueue = true;
+  const local = {
+    async kanbanCall(input) {
+      calls.push(input);
+      if (input.mode === 'handoff' && failHandoff) throw new Error('Board temporarily unavailable');
+      if (input.mode === 'pending') return { deliveries: pending.slice() };
+      if (input.mode === 'ack-handoff') pending.splice(pending.findIndex(({ key }) => key === input.key), 1);
+      return {};
+    },
+  };
+  const lookup = () => ({
+    async request(method, { notice }) {
+      assert.equal(method, 'kanban-call');
+      if (notice.key === 'executor' && failQueue) throw new Error('Executor temporarily unavailable');
+      delivered.push(notice.key);
+      return { queued: true };
+    },
+  });
+  const move = { node: 'peer', pane: '%13', session: '$6',
+    receipt: { id: 'move-uuid', thread: 'thread-uuid', source: 'from', sourceName: 'From',
+      destination: 'to', destinationName: 'To' } };
+  const gateway = new SharedTasks(local, lookup, () => ['peer'], path);
+  await assert.rejects(gateway.handoff('move', move), /temporarily unavailable/);
+  gateway.stop();
+  assert.deepEqual(gateway.pendingHandoff('move'), move);
+  failHandoff = false;
+
+  const restarted = new SharedTasks(local, lookup, () => ['peer'], path);
+  t.after(() => restarted.stop());
+  assert.deepEqual(restarted.pendingHandoff('move'), move);
+  restarted.schedule();
+  await eventually(() => pending.length === 1);
+  assert.equal(restarted.pendingHandoff('move'), undefined);
+  assert.deepEqual(calls.filter(({ mode }) => mode === 'handoff'), Array(2).fill({
+    mode: 'handoff', id: 'move-uuid', thread: 'thread-uuid',
+    source: { direction: 'from', name: 'From', node: 'peer' },
+    destination: { direction: 'to', name: 'To', node: 'peer' },
+  }));
+  failQueue = false;
+  restarted.schedule();
+  await eventually(() => pending.length === 0);
+  assert.deepEqual(delivered, ['previous-owner', 'next-owner', 'executor']);
+});
 
 test('the private bridge uses one bounded JSON line and leaves the marker on shutdown', async (t) => {
   const path = await scratch(t);

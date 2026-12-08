@@ -725,7 +725,7 @@ export class LocalNode {
     }
   }
 
-  async moveAgent({ agent, pane, source, destination, direction }) {
+  async moveAgent({ agent, pane, source, destination, direction }, handoff = false) {
     const sessionId = (value) => typeof value === 'string' && /^\$\d+$/.test(value);
     if (typeof agent !== 'string' || !/^agent-[0-9a-f]{24}$/.test(agent)
         || typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)
@@ -733,10 +733,11 @@ export class LocalNode {
       throw new Failure(400, 'Choose an Agent and a different Workbench direction.');
     }
     const target = await this.pane(pane);
-    if (target.session !== source) throw new Failure(409, 'The Agent moved. Refresh the list and try again.');
+    if (target.session !== source && target.session !== destination) throw new Failure(409, 'The Agent moved. Refresh the list and try again.');
     try {
       const result = JSON.parse(await this.coreCommand(['web-move-agent', '--pane', target.pane,
-        '--key', pane, '--agent', agent, '--source', source, '--destination', destination, '--direction', direction]));
+        '--key', pane, '--agent', agent, '--source', source, '--destination', destination, '--direction', direction,
+        ...(handoff ? ['--handoff'] : [])]));
       if (result?.pane !== target.pane || result.session !== destination) throw new Error('Unexpected move receipt.');
       return result;
     } catch (error) {
@@ -2081,6 +2082,7 @@ export class LocalNode {
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
+      case 'move-agent-with-handoff': return this.moveAgent(args, true);
       case 'history': return args.archivedKind
         ? this.archivedTranscript(args.thread, args.before, args.archivedKind)
         : this.transcript(args.agent, args.before, args.thread);

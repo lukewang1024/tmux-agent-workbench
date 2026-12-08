@@ -55,6 +55,15 @@ test('a terminated remote Executor survives restart under the task Owner', async
   }], 13_000))[1].terminatedAgents.map(({ terminatedAt }) => terminatedAt), [13_000]);
 });
 
+test('a pending card handoff does not put its live Executor back under the source Owner', () => {
+  const nextOwner = { ...owner, id: 'next-owner', direction: 'new-direction' };
+  const moved = { ...executor, id: 'moved-executor', direction: nextOwner.direction, pane: { pane: '%2' } };
+  const oldAssignment = { ...assignment, executorNode: 'local', executorDirection: owner.direction };
+  const tree = directionForest([node('local', [owner, nextOwner, moved], 1)], [oldAssignment], () => false);
+  assert.deepEqual(tree.find(({ agent }) => agent.id === owner.id).children, []);
+  assert.equal(tree.find(({ agent }) => agent.id === nextOwner.id).children[0].agent, moved);
+});
+
 test('a same-node subdirection retains its tmux parent and cyclic relationships stay visible', () => {
   const parent = { ...executor, id: 'parent', direction: owner.direction, pane: { pane: '%2' } };
   const child = { ...executor, id: 'child', direction: owner.direction, pane: { pane: '%3', directionParent: '%2' } };

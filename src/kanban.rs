@@ -233,6 +233,8 @@ struct State {
     retrospectives: Vec<Retrospective>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     deleted: BTreeMap<u64, Task>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    handoffs: BTreeMap<Uuid, shared::Handoff>,
 }
 
 impl State {
@@ -494,7 +496,7 @@ fn dispatch(
             direction::kanban_executor_available(
                 paths,
                 server,
-                executor.direction.unwrap_or(owner.direction),
+                Some(executor.direction.unwrap_or(owner.direction)),
                 executor.thread,
             )
             .then_some(executor.thread)

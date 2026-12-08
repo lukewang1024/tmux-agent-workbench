@@ -52,7 +52,9 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const assignment = executorAssignments.get(machine.id + '/' + agent.thread);
     const assignedOwner = agent.terminatedAt && agent.rosterOwner
       ? owners.get(agent.rosterOwner.node + '/' + agent.rosterOwner.direction)
-      : assignment ? owners.get(assignment.ownerNode + '/' + assignment.ownerDirection) : undefined;
+      : assignment && (agent.terminatedAt || !assignment.executorDirection || !agent.direction
+          || assignment.executorDirection === agent.direction)
+        ? owners.get(assignment.ownerNode + '/' + assignment.ownerDirection) : undefined;
     const nativeParent = agent.pane?.directionParent || agent.parentPane;
     const parent = assignedOwner || panes.get(machine.id + '/' + nativeParent)
       || owners.get(machine.id + '/' + agent.direction);

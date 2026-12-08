@@ -1276,7 +1276,7 @@ pub(crate) fn kanban_owner_thread(
 pub(crate) fn kanban_executor_available(
     paths: &Paths,
     server: &ServerIdentity,
-    direction: Uuid,
+    direction: Option<Uuid>,
     thread: Uuid,
 ) -> bool {
     let Ok(snapshot) = snapshot(paths, server) else {
@@ -1292,7 +1292,7 @@ pub(crate) fn kanban_executor_available(
     let Some(agent) = matches.next().filter(|_| matches.next().is_none()) else {
         return false;
     };
-    kanban_executor(paths, server, direction, &agent.target.pane_id)
+    verified_kanban_executor(paths, server, direction, &agent.target.pane_id)
         .is_ok_and(|executor| executor.thread == thread)
 }
 

@@ -1241,13 +1241,17 @@ async function moveAgent(item, machine, destination) {
   const key = recordKey(item);
   if (pendingAgentMoves.has(key)) return;
   pendingAgentMoves.add(key);
+  const owner = machine.agents?.find((agent) => isDirectionOwner(agent) && agent.pane.session === destination.id);
+  if (owner) expandedTeams.add(machine.id + '/' + owner.id);
   try {
-    await api('/api/move-agent', 'POST', {
+    const request = {
       node: machine.id, agent: item.id, pane: item.pane.key, source: item.pane.session,
       destination: destination.id, direction: destination.moveDirection,
+    };
+    await api('/api/move-agent', 'POST', request).catch((error) => {
+      if (error.code !== 'agent-handoff-pending' && ![502, 504].includes(error.status)) throw error;
+      return api('/api/move-agent', 'POST', request);
     });
-    const owner = machine.agents?.find((agent) => isDirectionOwner(agent) && agent.pane.session === destination.id);
-    if (owner) expandedTeams.add(machine.id + '/' + owner.id);
     toast(t('agentMoved', { direction: destination.title }));
   } catch (error) {
     toast(error.message);

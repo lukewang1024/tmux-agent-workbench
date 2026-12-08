@@ -43,7 +43,7 @@ const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
-  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'interrupt', 'kanban-call', 'launch', 'move-agent',
+  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
   'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
@@ -334,7 +334,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
   const push = new CompletionPush(store.directory, url, { request: pushRequest });
   const remote = new Map();
-  const tasks = sharedTasks ? new SharedTasks(local, node, () => remote.keys()) : null;
+  const taskHandoffs = new SharedTasks(local, node, () => remote.keys(), store.directory);
+  const tasks = sharedTasks ? taskHandoffs : null;
+  const movingAgents = new Set();
   const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
@@ -943,12 +945,43 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const { node: id, name } = await body(req);
       return json(res, await requestNode(req, session, id, 'create-session', { name }, true), 201);
     }
+    if (path === '/api/move-agent' && method === 'POST') {
+      const input = await body(req);
+      const id = grantNode(session, input.node, true);
+      const key = JSON.stringify([id, input.pane]);
+      if (movingAgents.has(key)) throw new Failure(409, 'This Agent is already moving.');
+      movingAgents.add(key);
+      try {
+        const pending = taskHandoffs.pendingHandoff(key);
+        if (pending && (pending.agent !== input.agent || pending.source !== input.source
+            || pending.session !== input.destination || pending.receipt.destination !== input.direction)) {
+          throw new Failure(409, 'This Agent has a task handoff in progress.');
+        }
+        const result = pending ?? await requestNode(req, session, id, 'move-agent-with-handoff', input, true);
+        const receipt = pending?.receipt ?? result.handoff;
+        if (receipt) {
+          try {
+            await taskHandoffs.handoff(key, {
+              node: id, agent: input.agent, source: input.source,
+              pane: result.pane, session: result.session, receipt,
+            });
+            taskHandoffs.start();
+            taskHandoffs.schedule();
+          } catch {
+            if (taskHandoffs.handoffStateExists) taskHandoffs.start({ immediate: false });
+            throw new Failure(503, 'The Agent moved but its task handoff is pending.', 'agent-handoff-pending');
+          }
+        }
+        return json(res, { pane: result.pane, session: result.session });
+      } finally {
+        movingAgents.delete(key);
+      }
+    }
     const operation = {
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
       '/api/subdirections': 'add-subdirection',
-      '/api/move-agent': 'move-agent',
       '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
       '/api/confirmations': 'resolve-confirmation',
@@ -1166,7 +1199,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
   if (tasks) {
     try {
       bridge = await startTaskBridge(local, 'gateway', (input) => tasks.run(input));
-      tasks.start();
     } catch (error) {
       tasks.stop();
       clearInterval(tick);
@@ -1178,6 +1210,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       throw error;
     }
   }
+  if (tasks || taskHandoffs.handoffStateExists) taskHandoffs.start();
   push.start(completionCatalogs, () => {
     const recipients = new Map();
     if (directHosts.size) recipients.set(loopbackPushOwner, localAccess);
@@ -1193,7 +1226,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   return {
     address: server.address(),
     async close() {
-      tasks?.stop();
+      taskHandoffs.stop();
       if (bridge) await bridge.close();
       push.close();
       clearInterval(tick);

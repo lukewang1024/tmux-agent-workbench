@@ -142,7 +142,7 @@ async function browserPort() {
   return port;
 }
 
-async function fixture(t, request, { loopback = false } = {}) {
+async function fixture(t, request, { loopback = false, kanbanCall } = {}) {
   const portWanted = loopback ? await browserPort() : 0;
   const origin = loopback ? 'http://localhost:' + portWanted : 'https://catalog.workbench.test';
   const state = await mkdtemp(join(tmpdir(), 'wb-catalog-'));
@@ -156,7 +156,7 @@ async function fixture(t, request, { loopback = false } = {}) {
   const auth = new Auth(store, new URL(origin));
   const cookies = Object.fromEntries(['owner', 'viewer', 'local'].map((id) =>
     [id, auth.issueSession(id + '-key').split(';')[0]]));
-  const gateway = await startServer({ local: { request, cleanup() {}, close() {} }, localName: 'fixture',
+  const gateway = await startServer({ local: { request, kanbanCall, cleanup() {}, close() {} }, localName: 'fixture',
     store, listen: '127.0.0.1:' + portWanted, origin });
   const { port } = gateway.address;
   const sockets = new Set();
@@ -320,4 +320,74 @@ test('the gateway normalizes V1 legacy and explicit launch options within the no
   assert.deepEqual(current.providers[1].models, []);
   assert.deepEqual(current.providers[2].models, [{ id: 'live', label: 'live', efforts: [] }]);
   assert.deepEqual(current.models, []);
+});
+
+test('dragging an Executor retries its card handoff without moving twice', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const [from, to] = ['7d36225c-eaa9-4008-a0d3-24afb0da4c39', '4910388c-a17d-48f5-9e30-02e0333cfca0'];
+  const source = { id: '$3', title: 'Old direction', moveDirection: from };
+  const destination = { id: '$6', title: 'New direction', moveDirection: to };
+  const owner = (session, n) => ({
+    id: 'owner-' + n, title: session.title, expert: true, direction: session.moveDirection,
+    kind: 'codex', state: 'idle', session: session.title,
+    pane: { pane: '%' + n, key: '1.2.' + n + '.4', session: session.id, window: '@' + n },
+  });
+  const executor = {
+    id: 'agent-012345678901234567890123', title: 'Executor to move', kind: 'codex',
+    state: 'working', canMove: true, thread: '01a253e4-5164-7ed2-b7b0-d7272953c9b5',
+  };
+  const pane = { pane: '%13', key: '1.2.13.4', window: '@13' };
+  let session = source;
+  let moves = 0;
+  let handoffs = 0;
+  const { browserOrigin } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return {
+      snapshotAvailable: true, sessions: [source, destination],
+      agents: [owner(source, 3), owner(destination, 6), {
+        ...executor, direction: session.moveDirection, session: session.title, pane: { ...pane, session: session.id },
+      }],
+    };
+    if (method !== 'move-agent-with-handoff') return {};
+    moves++;
+    assert.deepEqual(input, { node: 'local', agent: executor.id, pane: pane.key,
+      source: source.id, destination: destination.id, direction: to });
+    session = destination;
+    return { pane: pane.pane, session: destination.id, handoff: {
+      id: '2e27b20e-007e-4a0f-a41c-ea16cff48f85', thread: executor.thread,
+      source: from, sourceName: source.title, destination: to, destinationName: destination.title,
+    } };
+  }, { loopback: true, async kanbanCall(input) {
+    if (input.mode === 'pending') return { deliveries: [] };
+    assert.equal(input.mode, 'handoff');
+    assert.equal(input.thread, executor.thread);
+    if (++handoffs === 1) throw new Error('Task board temporarily unavailable');
+    return { task: 72 };
+  } });
+  const browser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  try {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    page.setDefaultTimeout(6000);
+    await page.route('**/api/workspace*', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), sharedTasks: true } });
+    });
+    await page.goto(browserOrigin + '/agents');
+    const groups = page.locator('#groups');
+    const fromRow = groups.locator('[data-move-session="$3"]').filter({ hasText: source.title });
+    await fromRow.locator('.team-toggle').click();
+    const row = groups.locator('.agent-row[draggable="true"]').filter({ hasText: executor.title });
+    const drop = groups.locator('[data-move-session="$6"]').filter({ hasText: destination.title });
+    const accepted = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/api/move-agent' && response.status() === 200);
+    await row.dragTo(drop);
+    await accepted;
+    await groups.locator('[data-move-session="$6"]').filter({ hasText: executor.title }).waitFor();
+    assert.equal(moves, 1);
+    assert.equal(handoffs, 2);
+  } finally {
+    await browser.close();
+  }
 });
