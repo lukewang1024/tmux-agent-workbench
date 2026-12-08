@@ -2180,6 +2180,26 @@ test('Kanban notifications become task cards while quotations stay as user text'
   assert.strictEqual(invalidUpdate, mismatchedUpdate);
 });
 
+test('Executor retirement notifications use the task card only when the notice matches the task and revision', () => {
+  const body = 'The Owner accepted the result and asked you to reflect and end your Executor session.\n'
+    + "Record lessons and unresolved follow-up with tmux-agent-workbench kanban retire 73 --revision 4 --note 'Reflection'. "
+    + 'Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.';
+  const notice = { id: 88, role: 'user', text: '[Workbench Task · 73 · revision 4]\n独立速度档位\n\n' + body };
+  const unrelated = [
+    { ...notice, text: notice.text.replace('retire 73', 'retire 79') },
+    { ...notice, text: notice.text.replace('--revision 4', '--revision 5') },
+    { ...notice, text: notice.text + '\n\n用户补充' },
+    { ...notice, images: 1 },
+  ];
+  const [card, crlf, ...unchanged] = workbenchHistoryMessages([
+    notice, { ...notice, text: notice.text.replaceAll('\n', '\r\n') }, ...unrelated,
+  ]);
+  assert.deepEqual(card, { ...notice, role: 'workbench', text: body,
+    workbench: { kind: 'task', id: 73, revision: 4, title: '独立速度档位' } });
+  assert.deepEqual(crlf.workbench, card.workbench);
+  for (const [index, message] of unchanged.entries()) assert.strictEqual(message, unrelated[index]);
+});
+
 test('Kanban assignees resolve by direction and thread with same-name Agents', () => {
   const owner = { direction: 'original', name: 'Same title' };
   const worker = { direction: 'original', thread: 'worker', threadAlias: 'recorded', pane: { key: '3' }, title: owner.name };

@@ -3178,8 +3178,9 @@ test('a burst of mixed Workbench cards folds older bodies and keeps task links a
       if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
         id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
       }] } });
-      if (pathname === '/api/history') return route.fulfill({ json: { messages, before: null } });
+      if (pathname === '/api/history') return route.fulfill({ json: { messages: workbenchHistoryMessages(messages), before: null } });
       if (pathname === '/api/kanban/1') return route.fulfill({ json: { id: 1, title: 'Old task', state: 'todo', description: 'Task details' } });
+      if (pathname === '/api/kanban/73') return route.fulfill({ json: { id: 73, title: '独立速度档位', state: 'done', description: 'Accepted task' } });
       return route.fulfill({ json: {} });
     });
     try {
@@ -3191,7 +3192,10 @@ test('a burst of mixed Workbench cards folds older bodies and keeps task links a
       await page.locator('article[data-history-id="5"]').waitFor();
       assert.equal(await fold.count(), 0);
       messages.push(card(6, 'confirmation'), card(7, 'workspaceNotice'), card(8, 'terminalNotice'),
-        card(9, 'inbox'), task(10, 'Most recent task', longBody));
+        card(9, 'inbox'), { id: 10, role: 'user', text: '[Workbench Task · 73 · revision 4]\n独立速度档位\n\n'
+          + 'The Owner accepted the result and asked you to reflect and end your Executor session.\n'
+          + "Record lessons and unresolved follow-up with tmux-agent-workbench kanban retire 73 --revision 4 --note 'Reflection'. "
+          + 'Once it succeeds, end your session. If you already acted on this notification, do not repeat the action.' });
       await old.getByRole('button', { name: 'Show more' }).waitFor();
       assert.equal(await full.evaluate((body) => {
         const style = getComputedStyle(body);
@@ -3210,6 +3214,9 @@ test('a burst of mixed Workbench cards folds older bodies and keeps task links a
       assert.equal(await full.evaluate((body) => body.inert), false);
       await old.getByRole('button', { name: 'Show less' }).click();
       await old.getByRole('button', { name: 'Show more' }).waitFor();
+      const retired = page.locator('article.workbench-task[data-history-id="10"]');
+      await retired.getByRole('link', { name: '独立速度档位', exact: true }).click();
+      await details.getByText('Accepted task').waitFor();
     } finally { await page.close(); }
   }
 });

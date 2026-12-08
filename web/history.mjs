@@ -246,6 +246,7 @@ const handoffHeader = /^You are taking over an in-progress coding task from anot
 const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
 const kanbanAssignmentFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const kanbanUpdateFooter = /\r?\n\r?\nView this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Do not reply or update the card just to acknowledge this notice\.[ \t\r\n]*$/;
+const kanbanRetirementBody = /^The Owner accepted the result and asked you to reflect and end your Executor session\.\r?\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire ([1-9]\d*) --revision ([1-9]\d*) --note 'Reflection'\. Once it succeeds, end your session\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
 const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
 const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
 // Compatibility with earlier plain-text watcher messages.
@@ -287,11 +288,15 @@ export function workbenchHistoryMessages(messages) {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
     const task = kanbanNoticeHeader.exec(message.text);
     if (task) {
-      const footer = kanbanUpdateFooter.exec(message.text) || kanbanAssignmentFooter.exec(message.text);
       const id = Number(task[1]);
       const revision = Number(task[2]);
       const title = task[3].trim();
-      const text = footer?.[1] === task[1] && message.text.slice(task[0].length, footer.index).trim();
+      const body = message.text.slice(task[0].length);
+      const footer = kanbanUpdateFooter.exec(body) || kanbanAssignmentFooter.exec(body);
+      const retirement = kanbanRetirementBody.exec(body);
+      let text;
+      if (footer?.[1] === task[1]) text = body.slice(0, footer.index).trim();
+      else if (retirement?.[1] === task[1] && retirement[2] === task[2]) text = body.trim();
       if (!title || !text || !Number.isSafeInteger(id) || !Number.isSafeInteger(revision)) return message;
       return { ...message, role: 'workbench', text, workbench: { kind: 'task', id, revision, title } };
     }
