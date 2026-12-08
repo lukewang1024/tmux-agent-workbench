@@ -48,7 +48,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
         if (vertical) closePicker();
         selectTab(key);
       });
-      title.dataset.tooltip = tab.url?.href || tab.source.path || '';
+      title.dataset.tooltip = tab.url?.href || tab.source.entry || tab.source.path || '';
       title.dataset.tooltipOverflow = '';
       if (vertical) {
         title.setAttribute('aria-current', String(current));
@@ -112,7 +112,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       selected = current;
       const label = tabs.get(current)?.label || '';
       triggerLabel.textContent = label;
-      trigger.setAttribute('aria-label', t('linkTabs') + ' · ' + label);
+      trigger.setAttribute('aria-label', t('rightPanelTabs') + ' · ' + label);
       strip.replaceChildren(...rows(false));
       fit();
       picker.replaceChildren(...(pickerOpen() ? rows(true) : []));

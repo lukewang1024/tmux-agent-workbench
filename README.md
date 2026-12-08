@@ -1152,13 +1152,13 @@ to this public API and are retained for compatibility through 2.1.
 - **`tmux-agent-workbench agent start --managed`** — launches the current task's
   agent (`$WORKBENCH_AGENT`: `claude`, `codex`, `trae`, or `opencode`). New task
   windows launch this automatically. Agent/profile pane metadata supports handoff.
-- **`tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane]`** — opens
+- **`tmux-agent-workbench inspect <path> [--git|--editor|--shell] [--pane|--web]`** — opens
   one temporary tool, in a popup by default or a supporting pane with `--pane`.
   A file path opens that file in `$VISUAL` / `$EDITOR` (falling back to Neovim or
   Vim); directories default to the Git tool. For example,
   `tmux-agent-workbench inspect ./README.md --pane` previews the file on the right.
   To run a particular tool, use
-  `tmux-agent-workbench inspect <directory> [--pane] -- <argv...>`, for example
+  `tmux-agent-workbench inspect <directory> [--pane|--web] -- <argv...>`, for example
   `tmux-agent-workbench inspect . --pane -- lazygit` or
   `tmux-agent-workbench inspect . --pane -- less build.log`. Arguments after `--`
   are passed literally; use an explicit `sh -c '...'` for shell syntax. This
@@ -1166,6 +1166,11 @@ to this public API and are retained for compatibility through 2.1.
   Use a popup for a quick interaction and a pane for human input, side-by-side
   reading, or temporary log observation and debugging. For a password or login
   prompt, identify or focus the returned pane so the user can type there.
+  `tmux-agent-workbench inspect . --web -- ./verify.sh` runs the script in a
+  tmux pane and shows the same pane in the current Web conversation's right
+  panel. On a phone, open the right panel from the conversation header.
+  Enable input before typing. For secrets, use a script that disables terminal
+  echo while reading the input.
   Panes use `main-vertical`: the main pane stays on the left and supporting panes
   share the right column's height, preserving the sidebar. Exit the tool to close
   its pane and rebalance the remaining tools. A manually changed layout is kept.

@@ -19,7 +19,7 @@ import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-contr
 import { decodePromptImages, imageFingerprint, prunePromptImages, stagePromptImages } from './prompt-images.mjs';
 import { Failure, nodeName, readJson, secret, workbenchState, writeJson } from './state.mjs';
 import { tmuxPalette } from './theme.mjs';
-import { codexCommands, codexComposer, codexInputBlock, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
+import { codexCommands, codexComposer, codexInputBlock, codexInputScreen, codexLaunchPermission, codexOutput, codexSettings, modelChangeConfirmed, readModels,
   codexFullAccessConfirmation, readPermissionChoices, readPermissions, readSkills } from './codex.mjs';
 
 const run = promisify(execFile);
@@ -30,7 +30,7 @@ const paneFormat = [
   '@workbench-web-pane', 'pane_in_mode', '@pane_role', 'window_index', 'pane_index',
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
-  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', 'window_name',
+  '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -121,7 +121,8 @@ function promptFingerprint(text, images, settings) {
 
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
-    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, ...windowName] = line.split('|');
+    windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
+    ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
@@ -129,6 +130,7 @@ function paneFrom(line, includeDead = false) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
     sidebar: role === 'sidebar',
+    ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
     ...(linked === '1' && { linked: true }),
@@ -1284,22 +1286,27 @@ export class LocalNode {
   }
 
   async codexScreen(pane) {
-    return this.agentScreen(pane, 'Leave tmux copy mode before changing the model.');
+    return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
   }
 
   async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
-    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}',
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}',
       ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
     const headerEnd = output.indexOf('\n');
-    const [cursor, x, cols, bracketed] = output.slice(0, headerEnd).split('|').map(Number);
-    return { text: output.slice(headerEnd + 1), cursor, x, cols, bracketed: bracketed === 1 };
+    const [cursor, x, cols, bracketed, cursorFlag] = output.slice(0, headerEnd).split('|');
+    return { text: output.slice(headerEnd + 1), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+      bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
   async requireEmptyCodexComposer(pane, command = false) {
     const screen = await this.codexScreen(pane);
-    if (codexInputBlock(screen) === 'goal_resume') {
+    const block = codexInputBlock(screen);
+    if (block === 'preview_focus') {
+      throw new Failure(409, 'The Codex file preview had focus. In the terminal, press Ctrl+X, then Left Arrow to return to the message input.', 'codex_preview_focused');
+    }
+    if (block === 'goal_resume') {
       throw new Failure(409, 'Choose whether to resume the paused goal in the Codex terminal before sending.', 'codex_goal_resume_required');
     }
     const draft = codexComposer(screen);
@@ -1756,16 +1763,17 @@ export class LocalNode {
     return cwd;
   }
 
-  async readConversationFile(entry, { path, allowOutsideWorkspace }) {
+  async readConversationFile(entry, { path, allowOutsideWorkspace, htmlImage, archiveEntry, archiveVersion, download }) {
     const cwd = await this.codexDirectory(entry);
-    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { allowOutsideWorkspace });
+    const options = { htmlImage, archiveEntry, archiveVersion, download };
+    if (allowOutsideWorkspace === true) return readWorkspaceFile(path, cwd, { ...options, allowOutsideWorkspace });
     const [repository, roots] = await Promise.all([
       run('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
         env: this.env, timeout: 2000, maxBuffer: 16 * 1024,
       }).then(({ stdout }) => stdout.trimEnd()).catch(() => cwd),
       entry.thread ? this.history.previewRoots(entry.thread).catch(() => []) : [],
     ]);
-    return readWorkspaceFile(path, cwd, { repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
+    return readWorkspaceFile(path, cwd, { ...options, repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
   async codexCapabilities(entry, { kind }) {
@@ -2131,6 +2139,7 @@ export class LocalNode {
       case 'history-image': return this.transcriptImage(args);
       case 'history-tool-result': return this.transcriptToolResult(args);
       case 'file-preview': return this.previewFile(args);
+      case 'file-download': return this.previewFile({ ...args, download: { offset: args.offset, version: args.version } });
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
       case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
       case 'interrupt': return this.interrupt(args);

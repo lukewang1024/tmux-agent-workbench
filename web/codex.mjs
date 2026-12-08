@@ -12,8 +12,8 @@ const plain = (line) => line
   .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
   .replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 const prompt = /^\s*› ?/u;
-// tmux emits the Codex theme's prompt foreground as a separate SGR after bold.
-const composerPrompt = /^(?:\x1b\[[0-9;]*m)*\x1b\[(?:0;)?1m(?:\x1b\[(?:3[0-7]|39|9[0-7]|38;5;\d{1,3}|38;2;\d{1,3};\d{1,3};\d{1,3})m)*›/u;
+// tmux emits the theme's foreground and background separately from the bold marker.
+const composerPrompt = /^(?:\x1b\[[0-9;]*m)*\x1b\[(?:0;)?1m(?:\x1b\[(?:[34][0-7]|[34]9|9[0-7]|10[0-7]|[34]8;5;\d{1,3}|[34]8;2;\d{1,3};\d{1,3};\d{1,3})m)*›/u;
 
 function queryCodex(env, method, params, failure) {
   return new Promise((resolve, reject) => {
@@ -141,7 +141,31 @@ export function codexFullAccessConfirmation(screen) {
     && /enter select\s*·\s*esc back\s*$/m.test(text);
 }
 
-export function codexInputBlock({ text, cursor }) {
+export function codexInputScreen(screen) {
+  const rows = screen.text.trimEnd().split('\n');
+  // The divider may inherit dim from the left region, or reset its foreground and background.
+  const divider = /(?:\x1b\[(?:0;)?2m(?:\x1b\[(?:39|49)m)*| {2,})│(?=\x1b\[0(?:;[0-9]+)*m|$)/u;
+  const [leftFooter, rightFooter] = rows.at(-1).split(divider);
+  const split = rightFooter !== undefined;
+  const footer = plain(rightFooter ?? leftFooter).trimStart();
+  const finding = /· full transcript · esc cancel$/u.test(footer);
+  if (!finding && !/^(?:↑\/↓ read · f3 find|v mark · enter\/q close)/u.test(footer)) return screen;
+  const tabBar = split ? rows[0].split(divider)[1] : rows[0];
+  if (!tabBar || !/\S.*×.* \+ *$/u.test(plain(tabBar))) return screen;
+  if (!split) return { ...screen, previewFocused: true };
+  const leftRows = rows.map((row) => row.split(divider)[0]);
+  const composer = leftRows.slice(-8).findLast((row) => prompt.test(plain(row)));
+  // Monochrome uses reverse video. Color themes can use any palette, but dim the
+  // main prompt and hide the cursor while the preview is reading or selecting.
+  const reversed = /\x1b\[(?:0;)?1;7m/u.test(tabBar);
+  if (reversed || (composer && !composerPrompt.test(composer) && (screen.cursorVisible === false || finding))) {
+    return { ...screen, previewFocused: true };
+  }
+  return { ...screen, text: leftRows.join('\n') };
+}
+
+export function codexInputBlock({ text, cursor, previewFocused }) {
+  if (previewFocused) return 'preview_focus';
   const rows = text.split('\n').map(plain);
   if (!/^\s*enter select\s*·\s*esc back\s*$/.test(rows[cursor] || '')) return null;
   const menu = rows.slice(Math.max(0, cursor - 9), cursor).join('\n');

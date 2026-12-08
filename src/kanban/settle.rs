@@ -277,6 +277,7 @@ mod tests {
                 direction: None,
             }),
             delivery: None,
+            pending_deliveries: Vec::new(),
             history: vec![Event {
                 at,
                 state,
@@ -338,6 +339,8 @@ mod tests {
             to: Destination::WindowSubagent,
             queued_at: Some(observed),
             key: None,
+            body: None,
+            sender_thread: None,
         });
         let board = State {
             tasks: [

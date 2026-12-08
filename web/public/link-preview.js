@@ -84,6 +84,65 @@ function statusBlock() {
   return status;
 }
 
+async function downloadWorkspaceFile(source, { downloadFile, signal }) {
+  const chunks = [];
+  let offset = 0;
+  let expected;
+  do {
+    const part = await downloadFile(source.target, source.path, offset, expected?.version);
+    if (signal.aborted) return;
+    expected ??= { size: part.size, version: part.version, name: part.name };
+    if (!Number.isSafeInteger(part.size) || part.size < 0 || part.size !== expected.size
+        || typeof part.version !== 'string' || !part.version || part.version !== expected.version
+        || typeof part.name !== 'string' || !part.name || part.name !== expected.name
+        || typeof part.content !== 'string') throw new Error('Invalid file download response.');
+    const bytes = Uint8Array.from(atob(part.content), (character) => character.charCodeAt(0));
+    if (offset + bytes.length > expected.size || (!bytes.length && offset < expected.size)) {
+      throw new Error('Incomplete file download.');
+    }
+    chunks.push(bytes);
+    offset += bytes.length;
+  } while (offset < expected.size);
+
+  const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }));
+  try {
+    const link = element('a');
+    link.href = url;
+    link.download = expected.name;
+    link.click();
+  } finally {
+    // Let the browser consume the Blob URL after dispatching the download.
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+}
+
+function fileDownloadPanel(source, options, message) {
+  const { t, signal } = options;
+  const status = statusBlock();
+  const hint = message ? t(message) : '';
+  const feedback = element('p', '', hint);
+  feedback.hidden = !hint;
+  const actions = element('div', 'link-preview-actions');
+  const download = action(t(source.entry ? 'downloadArchive' : 'downloadFile'), async () => {
+    download.disabled = true;
+    feedback.hidden = false;
+    feedback.textContent = t('fileDownloading');
+    try {
+      await downloadWorkspaceFile(source, options);
+      feedback.textContent = hint;
+      feedback.hidden = !hint;
+    } catch (error) {
+      if (signal.aborted) return;
+      const key = error.code === 'unsupported_node_operation' || error.message === 'Unknown node operation.'
+        ? 'fileDownloadUpdateNode' : error.status === 413 ? 'fileDownloadTooLarge' : 'fileDownloadFailed';
+      feedback.textContent = t(key);
+    } finally { download.disabled = false; }
+  });
+  actions.append(download);
+  status.append(feedback, actions);
+  return status;
+}
+
 function diffFile(file, t) {
   const details = element('details', 'link-diff-file');
   const summary = element('summary');
@@ -145,7 +204,7 @@ export function syncFrameAppearance(frameDocument) {
   root.dataset.motion = document.documentElement.dataset.motion;
 }
 
-function renderContentFrame(page, { label, onEscape }, render) {
+function renderContentFrame(page, { label, onKeydown }, render) {
   // The parent builds the preview and owns its interactions. The frame runs no scripts.
   const frame = linkFrame(label, 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
   frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -164,9 +223,7 @@ function renderContentFrame(page, { label, onEscape }, render) {
     style.rel = 'stylesheet';
     style.href = new URL('./style.css?v=WORKBENCH_CACHE_VERSION', import.meta.url).href;
     frameDocument.head.append(policy, style);
-    frameDocument.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') onEscape(event);
-    });
+    frameDocument.addEventListener('keydown', onKeydown);
     render(content);
   }, { once: true });
   page.append(frame);
@@ -329,12 +386,26 @@ export function createLinkPage(url, source, options) {
     page.append(status);
     loadContent(status, async () => {
       try {
-        const file = await options.readFile(source.target, source.path);
-        const content = renderWorkspaceFile(file, source, options);
+        const { entry, archiveVersion } = source;
+        const file = await options.readFile(source.target, source.path, entry ? { archiveEntry: entry, archiveVersion } : undefined);
+        if (entry && file.entry !== entry) throw new PreviewError('filePreviewUpdateNode');
+        const content = await renderWorkspaceFile(file, source, options);
+        if (content instanceof HTMLIFrameElement) {
+          page.classList.remove('link-document', 'scrollable');
+          page.classList.add('link-framed');
+        }
         if (source.line) revealWorkspaceLine(page);
+        if (file.archive) return [fileDownloadPanel(source, options), content];
         return [content];
       } catch (error) {
+        if (error.status === 413 || error.code === 'file_preview_unsupported') {
+          const message = error.status === 413 ? 'filePreviewTooLarge' : 'filePreviewUnsupported';
+          return [fileDownloadPanel(source, options, message)];
+        }
+        if (error instanceof PreviewError) throw error;
         const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
+          : error.code === 'archive_changed' ? 'archiveEntryChanged'
+          : error.code === 'archive_entry_missing' ? 'archiveEntryMissing'
           : error.code === 'file_preview_outside' ? 'filePreviewOutside'
           : error.code === 'file_preview_access_denied' ? 'filePreviewAccessDenied'
           : { 403: 'filePreviewRestricted', 404: 'filePreviewMissing', 413: 'filePreviewTooLarge', 415: 'filePreviewUnsupported' }[error.status];

@@ -31,12 +31,14 @@ acceptance check, send the request and original context to the direction Owner
 so they can create or assign the card in your direction. The Owner can reserve
 the new task for you after the current assignment closes, or assign another Executor.
 
-If you receive a Workbench Task, open it with
+When you receive a new Workbench Task assignment, open it with
 `tmux-agent-workbench kanban show ID`. Use its current revision with
 `kanban update` to record progress, blockers and results. Submit finished
 work as `review` with evidence. Mark blockers as `blocked` with the next
-required action. Both updates notify the Owner recorded on the shared card,
+required action. Updates notify the Owner recorded on the shared card,
 including when that Owner runs on another machine.
 
-Before ending a turn on a Kanban card, use `kanban update` to submit it for
-review with evidence or mark it blocked with the next required action.
+When a turn produces a result or a blocker, record it on the card. A task
+update notice carries the other participant's change. Act on any new
+instructions or decisions it contains. Skip acknowledgement-only replies
+and task updates.

@@ -39,3 +39,34 @@ export function bindBackButton(element, onBack) {
   setLabel(element.getAttribute('aria-label'));
   return setLabel;
 }
+
+export function bindTextareaEnter(input, submit) {
+  let composing = false;
+  let nativeLineBreak = false;
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => { composing = false; });
+  input.addEventListener('blur', () => { composing = nativeLineBreak = false; });
+  input.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || event.key !== 'Enter' || event.isComposing || composing || event.keyCode === 229) return;
+    if (event.ctrlKey || event.altKey || event.metaKey) {
+      event.preventDefault();
+      input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertLineBreak' }));
+    } else if (event.shiftKey) {
+      // Keep the native newline, including its caret scrolling and undo.
+      nativeLineBreak = true;
+      setTimeout(() => { nativeLineBreak = false; });
+    } else {
+      event.preventDefault();
+      if (!event.repeat) submit();
+    }
+  });
+  input.addEventListener('beforeinput', (event) => {
+    // Some phone keyboards emit a line break with no keydown.
+    if (event.inputType !== 'insertLineBreak' || event.defaultPrevented || !event.cancelable
+        || event.isComposing || composing || nativeLineBreak) return;
+    event.preventDefault();
+    submit();
+  });
+  return () => nativeLineBreak;
+}

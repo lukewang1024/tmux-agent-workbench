@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
-import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
@@ -125,6 +125,33 @@ test('themed Codex prompts recognize the empty composer without accepting approv
   }
 });
 
+test('the color themed Codex preview shares rows with the transcript and composer', () => {
+  const reset = '\x1b[0m';
+  const divider = '\x1b[2m│';
+  const tab = '\x1b[0;1m\x1b[38;2;206;210;218m\x1b[48;2;86;89;94m preview.txt ×'
+    + reset + ' '.repeat(18) + '\x1b[38;2;141;145;152m +\x1b[39m';
+  const background = '\x1b[48;2;64;67;73m';
+  const placeholder = '\x1b[1m' + background + '›' + reset + background + ' \x1b[2mAsk Codex to do anything' + reset;
+  const dimPrompt = '\x1b[38;2;152;156;163m\x1b[48;2;48;52;58m› Native draft';
+  const reading = ' \x1b[1m↑/↓' + reset + '\x1b[38;2;141;145;152m read · \x1b[1mf3' + reset + ' find · Tab link';
+  const split = (main, controls, mainFooter = '') => [
+    '\x1b[1;2m› Earlier 中文 message' + ' '.repeat(60) + divider + tab,
+    '',
+    main + ' '.repeat(50) + divider.replace('│', '\x1b[49m│') + reset + ' 15 Mock preview line',
+    '  GPT-6.2-Sol default' + ' '.repeat(60) + divider + reset,
+    mainFooter + ' '.repeat(60) + divider + reset + controls,
+  ].join('\n');
+  const ready = { text: split(placeholder, reading, '  ← for agents · ? for shortcuts'), cursor: 2, x: 2, cols: 128, cursorVisible: true };
+  assert.equal(codexInputBlock(codexInputScreen(ready)), null);
+  assert.equal(codexComposer(codexInputScreen(ready)), '');
+  const focused = { ...ready, text: split(dimPrompt, reading), x: 12, cursor: 4, cursorVisible: false };
+  assert.equal(codexInputBlock(codexInputScreen(focused)), 'preview_focus');
+  const searching = { ...focused, text: split(dimPrompt, ' No matches · full transcript · esc cancel'), cursorVisible: true };
+  assert.equal(codexInputBlock(codexInputScreen(searching)), 'preview_focus');
+  const narrow = { ...focused, text: tab + '\n 15 Mock preview line\n' + reading, cols: 88 };
+  assert.equal(codexInputBlock(codexInputScreen(narrow)), 'preview_focus');
+});
+
 test('a centered goal-resume picker blocks input even when the composer is visible behind it', async () => {
   const menu = [
     'Earlier transcript          Resume paused goal?',
@@ -143,6 +170,37 @@ test('a centered goal-resume picker blocks input even when the composer is visib
   node.codexScreen = async () => screen;
   await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_goal_resume_required' });
   node.codexScreen = async () => ({ ...screen, cursor: 7, x: 2 });
+  await node.requireEmptyCodexComposer({ pane: '%1' });
+});
+
+test('Codex blocks input only while its file preview has focus', async () => {
+  const divider = '\x1b[2m│\x1b[0m';
+  const tab = (style) => '\x1b[0;1;' + style + 'm preview.txt ×\x1b[0m           +';
+  const footer = ' \x1b[1m↑/↓\x1b[0m read · \x1b[1mf3\x1b[0m find · Tab link';
+  const split = (style, composer, controls = footer) => [
+    ' '.repeat(80) + divider.slice(0, -4) + tab(style),
+    ' '.repeat(80) + divider + ' 1 preview contents',
+    composer + '  ' + divider + ' 2 more file contents',
+    ' '.repeat(80) + divider + controls,
+  ].join('\n') + '\n';
+  const focused = { text: split(7, '\x1b[2m›\x1b[0m'), cursor: 3, x: 79, cols: 123 };
+  assert.equal(codexInputBlock(codexInputScreen(focused)), 'preview_focus');
+  for (const controls of [' Type to find · full transcript · esc cancel', ' v mark · enter/q close']) {
+    assert.equal(codexInputBlock(codexInputScreen({ ...focused, text: split(7, '›', controls) })), 'preview_focus');
+  }
+  const narrow = { text: tab(7).replace('\x1b[0;1;', '\x1b[1;') + '\n 1 preview contents\n' + footer, cursor: 2, x: 65, cols: 88 };
+  assert.equal(codexInputBlock(codexInputScreen(narrow)), 'preview_focus');
+  const chat = { ...focused, text: split(4, codexPlaceholder), cursor: 2, x: 2 };
+  assert.equal(codexInputBlock(codexInputScreen(chat)), null);
+  assert.equal(codexComposer(codexInputScreen(chat)), '');
+  assert.equal(codexComposer(codexInputScreen({ ...chat, text: split(4, codexPrompt + 'Local draft') })), 'Local draft');
+  const otherPane = { ...focused, text: split(7, '›', ' esc back · ^x - hide pane') };
+  assert.equal(codexInputBlock(codexInputScreen(otherPane)), null);
+
+  const node = new LocalNode({});
+  node.agentScreen = async () => focused;
+  await assert.rejects(node.requireEmptyCodexComposer({ pane: '%1' }), { status: 409, code: 'codex_preview_focused' });
+  node.agentScreen = async () => chat;
   await node.requireEmptyCodexComposer({ pane: '%1' });
 });
 
@@ -509,32 +567,33 @@ test('assignment and report links resolve only the live sender with the right ow
   assert.equal(sender('assignment', member, { pane: '%2' }, [other]), null);
 });
 
-test('history folding keeps five user turns open by default and honors a custom count across pages', () => {
+test('user messages and rendered cards share the history folding boundary across pages', () => {
   const message = (id, role, workbench) => ({ id, role, workbench });
-  const report = (id, pane, title) => message(id, 'workbench', { kind: 'report', pane, title });
+  const bracket = { ...message(40, 'user', { kind: 'bracketNotice', title: 'Note', headerLength: 7 }), text: '[Note]\nDetails' };
   const rows = new Map();
-  const append = (...page) => page.forEach((row) => rows.set(row.id, row));
-  const limits = (turns = 3) => [...historicalMessageLimits(rows, turns)]
+  const cards = new Map();
+  const append = (...page) => {
+    for (const row of page) {
+      rows.set(row.id, row);
+      const card = workbenchMessage(row, null, [], roleText);
+      if (card) cards.set(row.id, card);
+    }
+  };
+  const limits = (turns) => [...historicalMessageLimits(rows, cards, turns)]
     .map(([id, { threshold, previewLines }]) => [id, threshold, previewLines])
     .sort(([left], [right]) => left - right);
-  append(message(50, 'assistant'), report(60, '%1', 'Earlier title'), report(70, '%2', 'Renamed'),
-    report(80, '%1', 'Renamed'), message(90, 'workbench', { kind: 'status' }));
+  append(message(50, 'user'), message(60, 'workbench', { kind: 'report' }),
+    message(70, 'workbench', { kind: 'task', id: 7, title: 'Task' }),
+    message(75, 'assistant'), message(90, 'workbench', { kind: 'status' }));
   assert.deepEqual(limits(), []);
-  append(message(10, 'user'), message(15, 'assistant'), report(20, '%3'), message(30, 'user'));
-  assert.deepEqual(limits(), []);
-  append(message(100, 'user'), message(110, 'assistant'), report(120, '%1'), report(130, null));
-  assert.deepEqual(limits(), []);
-  append(message(140, 'user'), message(145, 'assistant'), report(146, '%1'), report(147, '%1'));
-  assert.deepEqual(limits(), [[10, 3, 3], [15, 12, 6], [20, 1, 1]]);
-  append(message(2, 'user'), message(5, 'assistant'), message(150, 'workbench', { kind: 'assignment' }));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1]]);
-  append(message(160, 'user'));
-  assert.deepEqual(limits(), [[2, 3, 3], [5, 12, 6], [10, 3, 3], [15, 12, 6], [20, 1, 1], [30, 3, 3], [50, 12, 6],
-    [60, 1, 1], [70, 1, 1], [80, 1, 1]]);
-  assert.deepEqual([...historicalMessageLimits(rows)].map(([id]) => id), [2, 5]);
+  append(message(20, 'user'), message(25, 'assistant'), message(30, 'workbench', { kind: 'assignment' }), bracket);
+  assert.deepEqual(limits(), [[20, 3, 3], [25, 12, 6]]);
+  assert.deepEqual(limits(3), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3]]);
+  assert.deepEqual(limits(1), [[20, 3, 3], [25, 12, 6], [30, 3, 3], [40, 3, 3], [50, 3, 3], [60, 1, 1]]);
   assert.deepEqual(limits(7), []);
-  assert.ok(limits(1).some(([id]) => id === 140));
-  assert.ok(!limits(1).some(([id]) => id === 160));
+  append(message(95, 'workbench', { kind: 'watch', title: 'Run' }),
+    message(96, 'workbench', { kind: 'confirmation' }), message(97, 'workbench', { kind: 'inbox' }));
+  assert.deepEqual(limits(3).slice(-3), [[60, 1, 1], [70, 3, 3], [75, 12, 6]]);
 });
 
 test('out-of-order history clears repeated image deliveries while retaining an unmatched failure', () => {
@@ -2102,8 +2161,14 @@ test('Kanban notifications become task cards while quotations stay as user text'
   const original = { id: 5, role: 'user', text: notice };
   const quoted = { ...original, text: notice + '\n\n这个消息看起来没有渲染成卡片' };
   const wrongId = { ...original, text: notice.replace('show 12', 'show 21') };
-  const [card, crlf, ordinary, invalid] = workbenchHistoryMessages([
-    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId,
+  const update = { ...original, text: [
+    '[Workbench Task · 12 · revision 3]', 'Doc／Sheet AutoFix 质量反馈闭环', '',
+    '本次更新内容。', '',
+    'View this card with tmux-agent-workbench kanban show 12. Do not reply or update the card just to acknowledge this notice.',
+  ].join('\r\n') };
+  const mismatchedUpdate = { ...update, text: update.text.replace('show 12', 'show 21') };
+  const [card, crlf, ordinary, invalid, compact, invalidUpdate] = workbenchHistoryMessages([
+    original, { ...original, text: notice.replaceAll('\n', '\r\n') }, quoted, wrongId, update, mismatchedUpdate,
   ]);
   const metadata = { kind: 'task', id: 12, revision: 2, title: 'Doc／Sheet AutoFix 质量反馈闭环' };
   assert.deepEqual(card, { ...original, role: 'workbench', text: '原链路评审 %1390，仍待人工复核。\n\nCCMC·AutoRun', workbench: metadata });
@@ -2111,6 +2176,8 @@ test('Kanban notifications become task cards while quotations stay as user text'
   assert.deepEqual(crlf.workbench, metadata);
   assert.strictEqual(ordinary, quoted);
   assert.strictEqual(invalid, wrongId);
+  assert.deepEqual(compact, { ...update, role: 'workbench', text: '本次更新内容。', workbench: { ...metadata, revision: 3 } });
+  assert.strictEqual(invalidUpdate, mismatchedUpdate);
 });
 
 test('Kanban assignees resolve by direction and thread with same-name Agents', () => {
@@ -2691,6 +2758,60 @@ test('gateway protects data and accepts an outbound node handshake only after en
     await connector;
     await gateway.close();
   }
+});
+
+test('a gateway restart drains HTTP and restores both paired nodes without reconnecting them manually', { timeout: 25_000 }, async (t) => {
+  const store = new Store(await scratch(t));
+  const origin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('owner').split(';')[0];
+  const requests = Array.from({ length: 2 }, () => ({ entered: Promise.withResolvers(), response: Promise.withResolvers() }));
+  let submitted = 0;
+  const local = { cleanup() {}, close() {}, request(method) {
+    if (method !== 'usage') return { snapshotAvailable: true, agents: [] };
+    const request = requests[submitted++];
+    request.entered.resolve();
+    return request.response.promise;
+  } };
+  const start = (port) => startServer({ store, local, localName: 'gateway', origin, listen: '127.0.0.1:' + port });
+  let gateway = await start(0);
+  const { port } = gateway.address;
+  const address = 'http://127.0.0.1:' + port;
+  const controller = new AbortController();
+  const peers = ['laptop', 'devbox'];
+  const connections = peers.map((id) => runConnector({ ...store.enroll(store.issue('node', id)), gateway: address },
+    { ...local, request: () => ({ snapshotAvailable: true, agents: [] }) }, controller.signal));
+  t.after(async () => {
+    for (const request of requests) request.response.resolve({});
+    controller.abort();
+    await Promise.all([...connections, gateway.close()]);
+  });
+
+  const get = (path) => fetch(address + path, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(8000) });
+  const waitForSnapshots = async () => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const { nodes } = await (await get('/api/workspace')).json();
+      if (peers.every((id) => nodes.some((node) => node.id === id && node.state === 'online' && node.snapshotAvailable))) return;
+      await delay(50);
+    }
+    assert.fail('The paired nodes did not restore their snapshots.');
+  };
+  await waitForSnapshots();
+  const fast = get('/api/usage');
+  await requests[0].entered.promise;
+  const stalled = get('/api/usage').catch((error) => error);
+  await requests[1].entered.promise;
+  const shutdown = gateway.close();
+  requests[0].response.resolve({ usage: 'finished' });
+  assert.deepEqual(await (await fast).json(), { usage: 'finished' });
+  // Keep the slow handler pending until shutdown returns. A client-side timeout
+  // would give a false pass, so the final request assertion checks its cause.
+  await Promise.race([shutdown, delay(6500, null, { ref: false }).then(() => assert.fail('Shutdown waited on a stalled request.'))]);
+  assert.equal((await stalled).cause?.code, 'UND_ERR_SOCKET');
+  assert.equal(gateway.close(), shutdown);
+  gateway = await start(port);
+  await waitForSnapshots();
 });
 
 test('paired history returns complete records within the wire budget and keeps the node online', async (t) => {

@@ -56,7 +56,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify }) {
     prepare, open,
     openTab(event, tab, trigger) {
       if (tab.url) return menu(event, trigger, { text: tab.url.href, browser: tab.url.href });
-      if (tab.source.kind === 'file') return menu(event, trigger, { text: tab.source.href });
+      if (tab.source.kind === 'file' && tab.source.href) return menu(event, trigger, { text: tab.source.href });
       return false;
     },
   };

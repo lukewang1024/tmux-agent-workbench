@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
@@ -338,6 +339,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const tasks = sharedTasks ? taskHandoffs : null;
   const movingAgents = new Set();
   const directionRoster = tasks ? new DirectionRoster(store.directory) : null;
+  const closingTargets = new Set();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
   const browserSockets = new Set();
@@ -503,6 +505,80 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return [{ id: 'local', name: localName, state: 'online' }, ...inventory.values()];
   }
 
+  async function planDirectionClose(req, session, target, catalog, owner) {
+    const assignments = directionRoster
+      ? await local.directionAssignments?.() || [] : [];
+    const related = owner.expert ? assignments.filter(({ ownerNode, ownerDirection }) =>
+      ownerNode === target.node && ownerDirection === owner.direction) : [];
+    const peers = new Map();
+    for (const { executorNode, terminatedAt } of related) {
+      if (executorNode !== target.node) peers.set(executorNode, peers.get(executorNode) || !terminatedAt);
+    }
+    const snapshot = (id, records) => ({
+      ...records, id, state: 'online', catalogObservedAt: Date.now(),
+    });
+    const nodes = [snapshot(target.node, catalog), ...await Promise.all([...peers].map(async ([id, needsLive]) => {
+      grantNode(session, id, true);
+      if (!needsLive && !catalogNode(id)) return { id, state: 'offline' };
+      const records = await requestNode(req, session, id, 'catalog', { fresh: true }, true);
+      if (!records.snapshotAvailable) throw new Failure(503, 'An Executor’s machine is unavailable. Try again when it is online.');
+      return snapshot(id, records);
+    }))];
+    const current = directionRoster?.apply(nodes, assignments) || nodes;
+    const plan = directionClosePlan(current, related, target.node, owner);
+    for (const member of [...plan.executors, ...plan.stopped]) grantNode(session, member.node, true);
+    return plan;
+  }
+
+  async function closeWorkspaceTarget(req, session, input) {
+    const { previewDirection, directionConfirmation, ...target } = input;
+    grantNode(session, target.node, true);
+    if (!directionRoster && !previewDirection && !directionConfirmation) {
+      return requestNode(req, session, target.node, 'close-target', target, true);
+    }
+    if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
+        || (previewDirection !== undefined && previewDirection !== true)
+        || (directionConfirmation !== undefined && (typeof directionConfirmation !== 'string'
+          || !/^[0-9a-f]{64}$/.test(directionConfirmation)))) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    const key = target.node + '/' + target.pane;
+    if (closingTargets.has(key)) throw new Failure(409, 'This target is already closing.');
+    if (!previewDirection) closingTargets.add(key);
+    try {
+      const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+      const agents = agentsClosedBy(catalog, target);
+      const owner = directionCloseRoot(agents, target.scope);
+      if (owner && target.scope === 'session') {
+        const group = catalog.sessions?.find(({ id }) => id === target.session);
+        if (!group?.canClose || (group.closeKey || group.pane?.key) !== target.pane) {
+          throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+        }
+      }
+      const plan = owner && await planDirectionClose(req, session, target, catalog, owner);
+      if ((previewDirection || directionConfirmation) && !plan) {
+        throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+      }
+      if (previewDirection) return { executorCount: plan.executors.length, token: plan.token };
+      if ((directionConfirmation || plan?.executors.length) && directionConfirmation !== plan?.token) {
+        throw new Failure(409, 'The direction changed. Open Close direction again to confirm its Executors.');
+      }
+      const alreadyCovered = new Set(agents.map(({ id }) => id));
+      for (const { node, agent } of plan?.executors || []) {
+        if (node === target.node && alreadyCovered.has(agent.id)) continue;
+        await requestNode(req, session, node, 'close-target',
+          { node, scope: 'agent', agent: agent.id, pane: agent.pane.key }, true);
+        directionRoster?.recordClose(node, [agent]);
+      }
+      const result = await requestNode(req, session, target.node, 'close-target', target, true);
+      directionRoster?.recordClose(target.node, agents.length || target.scope !== 'agent' ? agents : [{ id: target.agent }]);
+      for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
+      return result;
+    } finally {
+      if (!previewDirection) closingTargets.delete(key);
+    }
+  }
+
   async function completionCatalogs(after, pending) {
     const results = await Promise.allSettled(['local', ...remote.keys()].map(async (id) => {
       const machine = node(id);
@@ -664,15 +740,20 @@ export async function startServer({ local, localName, store, listen, origin, cer
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end(markdown);
     }
-    if (path === '/api/file-preview' && method === 'POST') {
+    if ((path === '/api/file-preview' || path === '/api/file-download') && method === 'POST') {
       const input = await body(req);
       const allowOutsideWorkspace = access(session).role === 'owner';
-      const preview = await requestNode(req, session, input.node, 'file-preview', {
+      const download = path === '/api/file-download';
+      const file = await requestNode(req, session, input.node, download ? 'file-download' : 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
+        ...(download ? { offset: input.offset ?? 0, version: input.version } : {
+          ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
+          ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
+        }),
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);
-      return json(res, preview);
+      return json(res, file);
     }
     if (path === '/api/push' || path === '/api/logout') {
       const grant = access(session);
@@ -1018,12 +1099,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
         movingAgents.delete(key);
       }
     }
+    if (path === '/api/close' && method === 'POST') {
+      return json(res, await closeWorkspaceTarget(req, session, await body(req)));
+    }
     const operation = {
       '/api/pins': 'pin',
       '/api/sidebar-sort': 'sidebar-sort',
       '/api/agents': 'launch',
       '/api/subdirections': 'add-subdirection',
-      '/api/close': 'close-target',
       '/api/attention': 'acknowledge-done',
       '/api/confirmations': 'resolve-confirmation',
     }[path];
@@ -1166,6 +1249,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
+    if (shutdown) { socket.destroy(); return; }
     let request;
     try { request = new URL(req.url, url); } catch { socket.destroy(); return; }
     const relay = request.pathname === '/node/control';
@@ -1232,22 +1316,40 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }, 10_000);
 
+  let bridge;
+  let shutdown;
+  function close() {
+    return shutdown ??= stop();
+  }
+
+  async function stop() {
+    const stopped = new Promise((resolve) => server.close(resolve));
+    // Request timeouts cover reading the request, not waiting for its handler.
+    const deadline = setTimeout(() => server.closeAllConnections(), 5000).unref();
+    try {
+      taskHandoffs.stop();
+      push.close();
+      clearInterval(tick);
+      for (const connection of peers.clients) connection.terminate();
+      for (const connection of browser.clients) connection.terminate();
+      peers.close();
+      browser.close();
+      local.close();
+      await Promise.all([stopped, bridge?.close()]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
   }).catch((error) => { clearInterval(tick); throw error; });
-  let bridge;
   if (tasks) {
     try {
       bridge = await startTaskBridge(local, 'gateway', (input) => tasks.run(input));
     } catch (error) {
-      tasks.stop();
-      clearInterval(tick);
-      for (const peer of remote.values()) peer.socket.terminate();
-      peers.close();
-      browser.close();
-      local.close();
-      await new Promise((resolve) => server.close(resolve));
+      await close();
       throw error;
     }
   }
@@ -1266,17 +1368,6 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }));
   return {
     address: server.address(),
-    async close() {
-      taskHandoffs.stop();
-      if (bridge) await bridge.close();
-      push.close();
-      clearInterval(tick);
-      for (const client of browserSockets) client.socket.terminate();
-      for (const peer of remote.values()) peer.socket.terminate();
-      peers.close();
-      browser.close();
-      local.close();
-      await new Promise((resolve) => server.close(resolve));
-    },
+    close,
   };
 }

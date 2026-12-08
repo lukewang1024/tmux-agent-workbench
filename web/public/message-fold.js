@@ -3,25 +3,22 @@ import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 const userLimits = { threshold: 3, previewLines: 3 };
 const reportLimits = { threshold: 1, previewLines: 1 };
 const assistantLimits = { threshold: 12, previewLines: 6 };
-const workbenchNotices = new Set(['confirmation', 'inbox', 'directionNotice', 'workspaceNotice', 'terminalNotice', 'handoff']);
 export const defaultUnfoldedTurns = 5;
 
-export function* historicalMessageLimits(rows, unfoldedTurns = defaultUnfoldedTurns) {
+export function* historicalMessageLimits(rows, cards, unfoldedTurns = defaultUnfoldedTurns) {
   // Older pages can arrive after the newest page, so use message order.
-  const users = [];
-  for (const { id, role } of rows.values()) if (role === 'user') users.push(id);
-  if (users.length < unfoldedTurns) return;
-  const boundary = users.sort((left, right) => right - left)[unfoldedTurns - 1];
+  const turns = [];
+  for (const { id, role } of rows.values()) {
+    if (role === 'user' || cards.has(id)) turns.push(id);
+  }
+  if (turns.length < unfoldedTurns) return;
+  const boundary = turns.sort((left, right) => right - left)[unfoldedTurns - 1];
 
-  for (const row of rows.values()) {
-    if (row.id >= boundary) continue;
-    if (row.role === 'workbench' && row.workbench?.kind === 'report') {
-      yield [row.id, reportLimits];
-    } else if (row.role === 'user' || (row.role === 'workbench' && workbenchNotices.has(row.workbench?.kind))) {
-      yield [row.id, userLimits];
-    } else if (row.role === 'assistant') {
-      yield [row.id, assistantLimits];
-    }
+  for (const { id, role } of rows.values()) {
+    if (id >= boundary) continue;
+    const card = cards.get(id);
+    if (card || role === 'user') yield [id, card?.kind === 'report' ? reportLimits : userLimits];
+    else if (role === 'assistant') yield [id, assistantLimits];
   }
 }
 
