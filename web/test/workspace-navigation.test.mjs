@@ -2928,9 +2928,12 @@ test('terminal-backed conversations retry or delete failed prompts without reque
       assert.equal(await page.locator(id).isVisible(), false);
     }
     const input = page.locator('#chat-input');
+    const unsent = page.locator('#groups .record-unsent:not([hidden])');
     await input.fill('Send from Workbench');
+    await unsent.waitFor();
     await page.locator('#send').click();
     await page.locator('#chat-error').getByText(/Finish the draft/).waitFor();
+    await unsent.waitFor();
     assert.equal(await page.locator('#chat-draft-terminal').isVisible(), true);
     const measured = await page.locator('#chat-draft-terminal').evaluate((action) => {
       const label = document.getElementById('chat-error');
@@ -2943,6 +2946,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     const failed = page.locator('#outgoing-messages [data-delivery-state="failed"]');
     await failed.getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Send from Workbench').waitFor();
+    await unsent.waitFor({ state: 'detached' });
     assert.equal(writes[0].requestId, writes[1].requestId);
     assert.deepEqual(writes[1], { node: 'local', agent: agent.id, pane: pane.key, thread: null,
       text: 'Send from Workbench', requestId: writes[0].requestId });
@@ -3789,6 +3793,90 @@ test('machine headings count visible Agent rows and keep Session counts and conn
       state = 'online';
       await page.goto(origin + '/sessions');
       await count.filter({ hasText: '2 Sessions' }).waitFor();
+    } finally { await page.close(); }
+  }
+});
+
+test('Agents show and filter unsent input across pinned and collapsed conversations', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (n, title, state) => ({ id: 'agent-' + n, thread: randomUUID(), title, state, kind: 'claude',
+    conversation: 'terminal', chat: true, pane: { key: '1.2.' + n + '.4', pane: '%' + n, session: '$1', window: '@' + n } });
+  const owner = { ...agent(1, 'Release owner', 'idle'), expert: true, direction: 'release' };
+  const worker = { ...agent(2, 'Worker with draft', 'working'), direction: 'release' };
+  const pinned = agent(3, 'Pinned with attachment', 'done');
+  const clean = agent(4, 'No draft', 'idle');
+  const sidebar = { agentRows: [{ id: owner.id, team: { direction: true, workers: 1 } },
+    { id: worker.id, worker: { direction: true, title: worker.title } }, { id: clean.id }] };
+  for (const sharedTasks of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    const groups = page.locator('#groups');
+    const row = (title) => groups.locator('.record-row').filter({ hasText: title });
+    const badge = (title) => row(title).locator('.record-unsent:not([hidden])');
+    const trigger = page.getByRole('button', { name: 'Filters', exact: true });
+    const filter = page.locator('[data-filter-key="message/unsent"]');
+    const machines = page.getByRole('group', { name: 'Machines', exact: true });
+    const messages = page.getByRole('group', { name: 'Messages', exact: true });
+    const states = page.getByRole('group', { name: 'Agent states', exact: true });
+    try {
+      await page.addInitScript(({ local, peer }) => {
+        if (sessionStorage.getItem('seeded-drafts')) return;
+        sessionStorage.setItem('seeded-drafts', 'true');
+        localStorage.setItem('workbench-chat-v1/draft/local/thread/' + local, JSON.stringify({ text: 'Saved draft' }));
+        localStorage.setItem('workbench-chat-v1/draft/peer/thread/' + peer, JSON.stringify({
+          text: '', images: [{ name: 'attachment.png', mime: 'image/png', content: 'AA==' }],
+        }));
+      }, { local: worker.thread, peer: pinned.thread });
+      await page.route('**/api/**', (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === '/api/session') return route.continue();
+        if (pathname !== '/api/workspace') return route.fulfill({ json: {} });
+        return route.fulfill({ json: { sharedTasks, nodes: [
+          { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner, worker, clean], sidebar },
+          { id: 'peer', name: 'Peer', state: 'online', snapshotAvailable: true, agents: [pinned], pinnedAgents: [pinned] },
+        ] } });
+      });
+      await page.goto(origin + '/agents');
+      await badge(pinned.title).waitFor();
+      assert.equal(await row(worker.title).count(), 0);
+      assert.equal(await badge(clean.title).count(), 0);
+      assert.equal(await trigger.getAttribute('data-filtered'), null);
+      await trigger.click();
+      await messages.getByRole('button', { name: 'Has unsent input, 2', exact: true }).click();
+      await badge(worker.title).waitFor();
+      assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+      assert.notEqual(await trigger.getAttribute('data-filtered'), null);
+      assert.equal(await row(clean.title).count(), 0);
+      assert.equal(await row(owner.title).count(), 0);
+
+      const working = states.getByRole('button', { name: /^Working,/ });
+      await working.click();
+      await row(worker.title).waitFor({ state: 'detached' });
+      await working.click();
+      await badge(worker.title).waitFor();
+      const peer = machines.getByRole('button', { name: 'Peer', exact: true });
+      await peer.click();
+      await row(pinned.title).waitFor({ state: 'detached' });
+      await peer.click();
+      await badge(pinned.title).waitFor();
+
+      await page.reload();
+      await badge(worker.title).waitFor();
+      await badge(pinned.title).waitFor();
+      assert.equal(await row(clean.title).count(), 0);
+      await row(worker.title).locator('.record-open').click();
+      const input = page.locator('#chat-input');
+      assert.equal(await input.inputValue(), 'Saved draft');
+      await input.fill('');
+      await row(worker.title).waitFor({ state: 'detached' });
+      assert.equal(await input.isVisible(), true);
+      await badge(pinned.title).waitFor();
+      await trigger.click();
+      await messages.getByRole('button', { name: 'Has unsent input, 1', exact: true }).click();
+      await row(clean.title).waitFor();
+      assert.equal(await trigger.getAttribute('data-filtered'), null);
     } finally { await page.close(); }
   }
 });

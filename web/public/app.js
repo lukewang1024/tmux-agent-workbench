@@ -205,13 +205,15 @@ const workspaceChanges = new WorkspaceChanges();
 const hiddenStates = new Set();
 const hiddenMachines = new Set();
 const hiddenSessionStates = new Set();
+let onlyUnsent = false;
+let unsentPaintScheduled = false;
 let agentTreeMode;
 const expandedTeams = new Set();
 const expandedSessions = new Set();
 const expandedPinnedSessions = new Set();
 const expandedSessionWindows = new Map();
 const pendingPinOrder = new Map();
-const chatState = new ChatState(() => localStorage);
+const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
 const chatTerminalButton = byId('chat-provider-terminal');
@@ -276,6 +278,13 @@ const stateFilters = mountStateFilters(byId('state-filter-slot'), {
         openKanbanBoard?.reset();
         openKanbanBoard?.updateScopeName();
       } else paintWorkspace();
+      return;
+    }
+    if (group === 'message') {
+      onlyUnsent = !onlyUnsent;
+      saveWorkspaceOptions();
+      paintStateFilters();
+      paintCollection();
       return;
     }
     if (route === 'kanban') return taskList.toggleState(state);
@@ -594,6 +603,28 @@ function conversationKey(item = active) {
   return item?.thread ? item.node + '/thread/' + item.thread : recordKey(item);
 }
 
+function unsentKey(item) {
+  return item.sessionRecord || item.terminatedAt || item.exited ? '' : conversationKey(item);
+}
+
+function matchesUnsent(item) {
+  return !hiddenStates.has(item.state) && chatState.hasUnsent(unsentKey(item));
+}
+
+function refreshUnsentAgents() {
+  if (!signedIn || route !== 'agents' || unsentPaintScheduled) return;
+  unsentPaintScheduled = true;
+  queueMicrotask(() => {
+    unsentPaintScheduled = false;
+    if (!signedIn || route !== 'agents') return;
+    paintStateFilters();
+    if (onlyUnsent) paintCollection();
+    for (const badge of agentGroups.querySelectorAll('[data-unsent-conversation]')) {
+      badge.hidden = !chatState.hasUnsent(badge.dataset.unsentConversation);
+    }
+  });
+}
+
 function promoteChats(nodes) {
   for (const machine of nodes) {
     for (const agent of machine.agents || []) {
@@ -715,6 +746,7 @@ function selectWorkspaceLocation(url) {
   hiddenMachines.clear();
   for (const id of Array.isArray(options.hiddenMachines) ? options.hiddenMachines : []) hiddenMachines.add(id);
   agentTreeMode = ['unified', 'machines'].includes(options.agentTreeMode) ? options.agentTreeMode : undefined;
+  onlyUnsent = options.onlyUnsent === true;
   opened = false;
   if (pendingWorkspaceView || parsed?.reference || completionFromHash(url.hash)) selection.set(route, null);
   else selection.delete(route);
@@ -829,7 +861,7 @@ function paintHeader() {
 }
 
 function saveWorkspaceOptions() {
-  writeWorkspaceOptions(accessView, { hiddenMachines: [...hiddenMachines], agentTreeMode });
+  writeWorkspaceOptions(accessView, { hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent });
 }
 
 function scopedMachines() {
@@ -1055,7 +1087,25 @@ function paintStateFilters() {
         ?? machine.agents?.filter((item) => item.state === state).length ?? 0)), 0);
     return { state, name: stateNames[state] || stateNames.unknown, count, color: stateToken(state, nodes[0]), enabled: !exclusions.has(state) };
   });
-  stateFilters.render([group, { key: 'state', label: t(sessionView ? 'sessionStates' : 'agentStates'), entries }]);
+  const filters = [group, { key: 'state', label: t(sessionView ? 'sessionStates' : 'agentStates'), entries }];
+  if (route === 'agents') {
+    const pending = new Set();
+    for (const machine of scopedMachines()) {
+      const agents = new Map();
+      for (const agent of [...(machine.pinnedAgents || []), ...(machine.agents || [])]) {
+        if (!agent.exited) agents.set(agent.id, agent);
+      }
+      for (const agent of agents.values()) {
+        const item = { ...agent, node: machine.id };
+        if (matchesUnsent(item)) pending.add(unsentKey(item));
+      }
+    }
+    filters.push({ key: 'message', label: t('agentMessageFilters'), entries: [{
+      state: 'unsent', name: t('onlyUnsentAgents'), count: pending.size, color: 'var(--warn)',
+      enabled: onlyUnsent, filtering: onlyUnsent,
+    }] });
+  }
+  stateFilters.render(filters);
 }
 
 function onHold(row, activate, mouseMenu, setPressed) {
@@ -1606,8 +1656,10 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     else expandedTeams.add(teamKey);
     paintWorkspace();
   }
+  const draftKey = unsentKey(item);
   const row = agentListItem(item, {
     t, key, pinnedSection, pinnedMember, reorderable, showHost,
+    unsentKey: draftKey, unsent: chatState.hasUnsent(draftKey),
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
@@ -1658,7 +1710,19 @@ function buildDirectionForest(machinesToPaint) {
     return edit ? { ...machine, pinnedAgents: placePin(machine.pinnedAgents || [], edit) } : machine;
   });
   const sort = commonSidebarSort(machinesToPaint.filter(({ sidebar }) => sidebar));
-  return directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state), sort);
+  const forest = directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state), sort);
+  if (!onlyUnsent) return forest;
+
+  // List matching Agents directly so a draft is visible even under a collapsed Owner.
+  const matches = [];
+  function collect(entries) {
+    for (const entry of entries) {
+      if (matchesUnsent({ ...entry.agent, node: entry.machine.id })) matches.push({ ...entry, children: [] });
+      collect(entry.children);
+    }
+  }
+  collect(forest);
+  return matches;
 }
 
 function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all') {
@@ -1699,7 +1763,10 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
     tree.append(rack);
   }
   for (const entry of forest) if (entry.pin === undefined) append(tree, entry, 0);
-  if (!forest.length) tree.append(make('div', 'empty', t(machines.length ? 'noMatchingAgents' : 'loadingWorkspace')));
+  if (!forest.length) {
+    const message = !machines.length ? 'loadingWorkspace' : onlyUnsent ? 'noMatchingUnsentAgents' : 'noMatchingAgents';
+    tree.append(make('div', 'empty', t(message)));
+  }
   groups.append(tree);
   const rack = tree.querySelector('.pinned-records');
   if (rack && pinnedScroll.has(rackId)) rack.scrollTop = pinnedScroll.get(rackId);
@@ -1721,8 +1788,8 @@ function paintCollection() {
   }
   groups.replaceChildren();
   const scoped = scopedMachines();
-  const forest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified')
-    ? buildDirectionForest(scoped) : [];
+  const useForest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified' || onlyUnsent);
+  const forest = useForest ? buildDirectionForest(scoped) : [];
   if (route === 'agents' && agentTreeLayout() === 'unified') {
     paintDirectionForest(groups, pinnedScroll, forest);
     restoreFocus();
@@ -1753,7 +1820,7 @@ function paintCollection() {
       groups.append(group);
     }
     header.append(heading);
-    if (route === 'agents' && sharedDirections) {
+    if (useForest) {
       group.append(header);
       paintDirectionForest(group, pinnedScroll, forest.filter((root) => root.machine.id === machine.id), route + '/' + machine.id);
       appendGroup();
@@ -4798,6 +4865,7 @@ function signedOut() {
   workspaceSearch.reset();
   for (const state of [selection, selectedPane, hiddenStates, hiddenMachines, hiddenSessionStates, expandedTeams, expandedSessions,
     expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests]) state.clear();
+  onlyUnsent = false;
   chatState.forget();
   chatQueue.setTarget(null);
   byId('chat-goal').hidden = true;

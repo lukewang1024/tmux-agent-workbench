@@ -356,6 +356,43 @@ test('forgetting a browser account removes drafts, retries and pending thread se
   assert.deepEqual(Object.keys(storage).filter((key) => !key.endsWith('Item')), ['workbench.link-opening']);
 });
 
+test('unsent input follows drafts, failed deliveries, and a promoted conversation', () => {
+  const storage = {
+    getItem(key) { return this[key]; },
+    setItem(key, value) { this[key] = value; },
+    removeItem(key) { delete this[key]; },
+  };
+  let changes = 0;
+  const state = new ChatState(() => storage, () => changes++);
+  const pane = 'local/agent/1.2.3.4';
+  const thread = 'local/thread/thread';
+  const images = [{ content: 'image' }];
+  state.saveDraft(pane, '  ');
+  assert.equal(state.hasUnsent(pane), false);
+  state.saveDraft(pane, '', undefined, images);
+  state.saveDraft(pane, 'Caption');
+  assert.equal(state.hasUnsent(pane), true);
+  assert.equal(changes, 1);
+  state.promote(pane, thread);
+  assert.equal(state.hasUnsent(pane), false);
+  assert.equal(state.hasUnsent(thread), true);
+
+  const { entry } = state.beginDelivery(thread, { text: 'Caption', images, replaceDraft: true });
+  assert.equal(state.hasUnsent(thread), false);
+  state.failed(entry, 'Try again');
+  assert.equal(state.hasUnsent(thread), true);
+  state.clearDraft(thread);
+  assert.equal(state.hasUnsent(thread), true);
+  const restored = new ChatState(() => storage);
+  restored.restore('Unconfirmed');
+  assert.equal(restored.hasUnsent(thread), true);
+  const retry = restored.beginDelivery(thread, { text: entry.text, previous: restored.deliveries(thread)[0] });
+  restored.sent(retry.entry, { after: 1 });
+  assert.equal(restored.hasUnsent(thread), false);
+  restored.restore('Unconfirmed');
+  assert.equal(restored.hasUnsent(thread), false);
+});
+
 test('a restored image delivery matches the saved Codex caption and leaves one history message', () => {
   const storage = {
     getItem(key) { return this[key]; },

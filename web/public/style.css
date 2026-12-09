@@ -141,6 +141,7 @@ button:disabled { opacity: .51; cursor: default; }
 .record-open b { font-size: 13px; font-weight: 680; }
 .agent-meta { color: var(--muted); font-size: 11px; }
 .record-confirmation-count { font-weight: 700; font-variant-numeric: tabular-nums; }
+.record-unsent { flex: none; padding: 1px 4px; border-radius: 4px; background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); font-size: 11px; font-weight: 650; }
 .state-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--state-color, var(--muted)); }
 .record-actions {
   --record-icon-gap: 8px;

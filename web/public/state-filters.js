@@ -63,7 +63,8 @@ export function mountStateFilters(root, { onToggle }) {
         }
         controls.get(active)?.toggle.focus({ preventScroll: true });
       }
-      trigger.toggleAttribute('data-filtered', groups.some(({ entries }) => entries.some(({ enabled }) => !enabled)));
+      trigger.toggleAttribute('data-filtered', groups.some(({ entries }) =>
+        entries.some(({ enabled, filtering }) => filtering ?? !enabled)));
       for (const { key, entries } of groups) {
         for (const { state, name, count, color, enabled } of entries) {
           const control = controls.get(key + '/' + state);
