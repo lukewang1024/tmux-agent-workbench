@@ -19,6 +19,8 @@ export const shortcuts = {
   closeView: primary('w'),
   navigation: { agents: primary('1'), kanban: primary('2'), sessions: primary('3') },
   submitText: 'Enter',
+  removeLastAttachment: (event) => event.key === 'Backspace' && !event.repeat
+    && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey,
   ultrafast: {
     label: 'Shift+Enter',
     matches: (event) => event.key === 'Enter' && event.shiftKey,

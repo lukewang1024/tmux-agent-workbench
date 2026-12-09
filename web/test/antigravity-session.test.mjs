@@ -12,6 +12,7 @@ const other = 'e8796a76-29b4-4b59-8f24-e061eae49e09';
 const time = '2026-12-03T16:16:40.058Z';
 const rule = '─'.repeat(98);
 const autoPermission = { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort' };
+const defaultPermission = { id: 'default', mode: 'default', labelKey: 'permission_manual' };
 const screen = (rows, cursor, x) => ({ text: rows.join('\n'), cursor, x, bracketed: true });
 
 function agy(input = '>', x = 2, above = '') {
@@ -23,12 +24,14 @@ test('recognizes the AGY native composer and the eligibility boundary', () => {
   assert.equal(antigravitySession.read(agy('> local draft', 13)), 'draft');
   const blocked = agy('>', 2, '⎿ Eligibility check failed: not eligible');
   assert.equal(antigravitySession.read(blocked), null);
-  assert.deepEqual(antigravitySession.controls.read(blocked), { model: 'Gemini 4 Hydrogen', effort: 'high' });
+  assert.deepEqual(antigravitySession.controls.read(blocked), { model: 'Gemini 4 Hydrogen', effort: 'high', permission: defaultPermission });
   assert.equal(antigravitySession.read(screen([
     'Accessing workspace:', '/probe/project', 'Do you trust the contents of this project?',
     '> Yes, I trust this folder', '  No, exit', '  ↑/↓ Navigate · enter Confirm',
   ], 3, 2)), null);
-  assert.deepEqual(antigravitySession.controls.read(agy()), { model: 'Gemini 4 Hydrogen', effort: 'high' });
+  assert.deepEqual(antigravitySession.controls.read(agy()), { model: 'Gemini 4 Hydrogen', effort: 'high', permission: defaultPermission });
+  assert.deepEqual(antigravitySession.controls.read({ ...agy(), text: agy().text.replace('Gemini 4 Hydrogen · high', 'Orchestrator (Neon)') }),
+    { model: 'Orchestrator (Neon)', permission: defaultPermission });
   const live = agy();
   live.text = live.text.replace('Gemini 4 Hydrogen', 'auto · Gemini 4 Neon');
   assert.deepEqual(antigravitySession.controls.read(live), { model: 'Gemini 4 Neon', effort: 'high', permission: autoPermission });
@@ -36,7 +39,6 @@ test('recognizes the AGY native composer and the eligibility boundary', () => {
     conversation_id: primary, model: { id: 'Gemini 4 Hydrogen', effort: 'high' }, cycle_mode: 'plan',
   }), { id: primary, model: 'Gemini 4 Hydrogen', effort: 'high', permission: 'plan' });
   assert.deepEqual(readAntigravityStatus({ model: { id: 'bad\nmodel', effort: 'fast' }, cycle_mode: 'fast' }), {});
-  assert.deepEqual(antigravitySession.operations, {});
 });
 
 async function fixtureRoot(t) {
@@ -180,6 +182,7 @@ test('binds a directly started Linux AGY to its exclusive presence lock', { skip
   live.text = live.text.replace('Gemini 4 Hydrogen', 'auto · Gemini 4 Neon');
   const node = { env, agentProcesses: new WeakMap([[entry, identity]]) };
   assert.deepEqual(await antigravitySession.controls.observe(node, entry, true, live), {
-    model: 'Gemini 4 Neon', effort: 'high', permission: autoPermission, modelWritable: false, permissionWritable: false,
+    model: 'Gemini 4 Neon', effort: 'high', permission: autoPermission, modelWritable: true, permissionWritable: true,
+    modelScope: 'native-default',
   });
 });

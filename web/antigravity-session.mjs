@@ -10,6 +10,11 @@ const maxMetadata = 64 * 1024;
 const separator = /^\s*─{8,}\s*$/u;
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const reasoning = /^(?:none|low|medium|high|xhigh|max)$/;
+const permissionHints = new Set([
+  'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+  'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+  'Plan mode: research & plan only (shift+tab to cycle)',
+]);
 const json = (text) => { try { return JSON.parse(text); } catch { return null; } };
 
 function composerFrame({ text, cursor, x }, prefix) {
@@ -32,8 +37,10 @@ function antigravityFrame(screen) {
 function antigravityComposer(screen) {
   const view = antigravityFrame(screen);
   if (!view || view.rows.some((row) => /Eligibility check failed:|Account ineligible:|Do you trust the contents of this project\?|You are currently not signed in\./i.test(row))) return null;
-  return view.cursor === view.top + 1 && view.x === 2 && view.input.length === 1
-    && !view.first.slice(1).trim() ? 'empty' : 'draft';
+  if (view.cursor !== view.top + 1 || view.x !== 2 || view.input.length !== 1) return 'draft';
+  const input = view.first.slice(1).trim();
+  if (!input) return 'empty';
+  return permissionHints.has(input) ? 'placeholder' : 'draft';
 }
 
 function antigravityScreenStatus(screen) {
@@ -41,10 +48,29 @@ function antigravityScreenStatus(screen) {
   if (!value) return {};
   const parts = value.split(/\s+·\s+/u);
   const effort = parts.length > 1 && reasoning.test(parts.at(-1)) ? parts.pop() : undefined;
-  const permission = parts.length > 1 && Object.hasOwn(antigravityApprovalModes, parts[0])
+  const explicit = Object.hasOwn(antigravityApprovalModes, parts[0])
     ? antigravityApprovalModes[parts.shift()] : undefined;
-  if (!effort && !permission) return {};
-  return { model: parts.join(' · '), ...(effort && { effort }), ...(permission && { permission }) };
+  const model = parts.join(' · ');
+  // An initialized default-mode footer omits the mode label.
+  const permission = explicit || (parts.length === 1 && model ? antigravityApprovalModes.default : undefined);
+  return { ...(model && { model }), ...(effort && { effort }), ...(permission && { permission }) };
+}
+
+function antigravityCommandDraft(screen, command) {
+  const view = composerFrame(screen, /^>(?: |$)/);
+  return Boolean(view && view.cursor === view.top + 1 && view.x === command.length + 2
+    && view.first.trimEnd() === '> ' + command);
+}
+
+function antigravitySlash(screen, command) {
+  return command === '/model' && antigravityCommandDraft(screen, command)
+    && screen.text.split('\n').slice(screen.cursor + 1, screen.cursor + 15).map(stripStyle)
+      .some((row) => /^>\s*\/model\s{2,}Set a model\b/u.test(row));
+}
+
+function matchesModel(option, value) {
+  const active = value.toLowerCase();
+  return option.label.toLowerCase() === active || option.id.toLowerCase() === active;
 }
 
 // The optional Antigravity statusline payload carries the exact live model and
@@ -74,17 +100,55 @@ const terminal = {
 
 export const antigravitySession = Object.freeze({
   ...terminal, history: 'antigravity', read: antigravityComposer, readStatus: antigravityScreenStatus,
+  slash: antigravitySlash, commandDraft: antigravityCommandDraft,
+  permissions: Object.freeze({
+    read: (screen) => antigravityScreenStatus(screen).permission,
+    options: () => Object.values(antigravityApprovalModes),
+    async change(menu, option) {
+      const read = (screen) => {
+        const { model, permission } = antigravityScreenStatus(screen);
+        return model && permission;
+      };
+      const seen = new Set();
+      let current = await menu.wait(read);
+      while (current.id !== option.id) {
+        const previous = current.id;
+        if (seen.has(previous)) throw new Failure(409, 'The Agent did not offer the selected permission mode.');
+        seen.add(previous);
+        await menu.pressInComposer('BTab', (screen) => read(screen)?.id === previous);
+        current = await menu.wait((screen) => {
+          const permission = read(screen);
+          return permission?.id !== previous && permission;
+        });
+      }
+    },
+  }),
   controls: Object.freeze({
     read: antigravityScreenStatus,
+    models: (node, entry) => node.antigravityConversationModels(entry),
+    matchesModel,
+    async changeModel(menu, option, effort) {
+      await menu.command('/model', effort ? option.presets[effort] : option.id);
+      return menu.wait((screen) => {
+        const current = antigravityScreenStatus(screen);
+        return current.model && matchesModel(option, current.model) && (!effort || current.effort === effort);
+      });
+    },
     async observe(node, entry, _summary, screen) {
       const live = await readAntigravitySidecar({
         kind: entry.kind, process: node.agentProcesses.get(entry), target: { pane_id: entry.pane?.pane },
       }, node.env);
-      return { ...(screen && antigravityScreenStatus(screen)), ...live?.status,
-        modelWritable: false, permissionWritable: false };
+      const visible = screen && antigravityScreenStatus(screen);
+      const ready = screen && ['empty', 'placeholder'].includes(antigravityComposer(screen))
+        && live?.status.inputReady !== false;
+      return { ...live?.status, ...visible, modelWritable: Boolean(ready && visible.model),
+        permissionWritable: Boolean(ready && visible.model && visible.permission),
+        ...(visible?.model && { modelScope: 'native-default' }) };
     },
   }),
-  features: Object.freeze({ model: true, permission: true }), operations: Object.freeze({}),
+  features: Object.freeze({ model: true, permission: true }),
+  operations: Object.freeze({ capabilities: 'terminalCapabilities', changeSettings: 'changeTerminalSettings',
+    changePermission: 'changeTerminalPermission' }),
 });
 
 function within(root, filename) {

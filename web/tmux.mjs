@@ -12,7 +12,8 @@ import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
-import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
+  readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { CoreCapabilities, coreSnapshot, unknownCoreCommand, unsupportedNodeOperation } from './node-compat.mjs';
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
@@ -925,7 +926,8 @@ export class LocalNode {
   async chatOperation(operation, args, fresh = true) {
     const entry = await this.chatAgent(args.agent, args.thread, args.pane, fresh);
     const adapter = conversationAdapter(entry.kind);
-    const method = adapter?.operations?.[operation];
+    const terminal = adapter?.terminalOperations && !this.agentHistories.get(entry)?.socket;
+    const method = (terminal ? adapter.terminalOperations : adapter?.operations)?.[operation];
     if (!method) throw new Failure(409, 'This operation is unavailable for the active Agent.');
     return this[method](entry, args, adapter);
   }
@@ -1366,14 +1368,16 @@ export class LocalNode {
 
   async readTerminalSettings(entry, { summary }) {
     const adapter = conversationAdapter(entry.kind);
+    const bound = adapter.terminalOperations && this.agentHistories.get(entry)?.socket;
+    const operations = bound ? adapter.operations : adapter.terminalOperations || adapter.operations;
     const [screen, profile] = await Promise.all([
       this.agentScreen(entry.pane).catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
     const observation = await adapter.controls?.observe?.(this, entry, summary, screen);
     const status = observation || (screen && adapter.controls?.read(screen));
-    const permission = (screen && adapter.permissions?.read(screen)) || status?.permission;
-    const catalog = observation?.models || (adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
+    const permission = (!bound && screen && adapter.permissions?.read(screen)) || status?.permission;
+    const catalog = observation?.models || (!bound && adapter.controls?.models && !profile?.fixedModel && (!summary || status?.model)
       ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null);
     const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
     const current = terminalModel(models, status?.model, adapter.controls);
@@ -1383,9 +1387,10 @@ export class LocalNode {
     return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
       ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
         effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
-      ...((observation?.modelWritable === false || profile?.fixedModel || !adapter.operations.changeSettings
+      ...((observation?.modelWritable === false || profile?.fixedModel || !operations.changeSettings
         || (adapter.controls?.observe && !observation)) && { modelWritable: false }),
-      ...((observation?.permissionWritable === false || !adapter.operations.changePermission) && { permissionWritable: false }),
+      ...((observation?.permissionWritable === false || !operations.changePermission) && { permissionWritable: false }),
+      ...(observation?.modelScope && { modelScope: observation.modelScope }),
       ...(speedModes && { speedModes }),
       ...(!summary && models && { models }),
       ...(permission && { permission: { id: permission.id, mode: permission.mode, label: permission.label, labelKey: permission.labelKey } }) };
@@ -1498,6 +1503,19 @@ export class LocalNode {
     return this.terminalCatalog(JSON.stringify(['claude', env.HOME, env.CLAUDE_CONFIG_DIR]), () => readClaudeConversationModels(env));
   }
 
+  async antigravityConversationModels(entry) {
+    const pid = this.agentProcesses.get(entry)?.pid;
+    const get = await processEnvironment(pid, this.env);
+    const executable = process.platform === 'linux' && pid
+      ? await readlink('/proc/' + pid + '/exe').catch(() => null) : null;
+    if (executable && (!isAbsolute(executable) || !/^agy(?:-[a-z0-9._-]+)?$/i.test(basename(executable)))) return [];
+    const env = { ...this.env };
+    const home = get('HOME');
+    if (home && isAbsolute(home)) env.HOME = home;
+    return this.terminalCatalog(JSON.stringify(['agy', executable, env.HOME]),
+      () => readAntigravityConversationModels(env, executable || undefined));
+  }
+
   async operateTerminalMenu(entry, adapter, action) {
     const unavailable = () => new Failure(409, 'The Agent terminal did not confirm the requested setting.');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before changing settings.', 'agent_terminal_draft');
@@ -1523,7 +1541,7 @@ export class LocalNode {
       throw unavailable();
     };
     const keys = (...keys) => this.tmux(['send-keys', '-t', pane.pane, ...keys]);
-    const prepare = async (command, expected = () => true) => {
+    const requireEmpty = async (expected) => {
       await verify();
       const before = await screen();
       if (!expected(before)) throw unavailable();
@@ -1534,8 +1552,13 @@ export class LocalNode {
         await keys(adapter.cursorProbe);
         await delay(120);
         const probe = await screen();
-        if (probe.x !== before.x || probe.cursor !== before.cursor || adapter.read(probe) !== 'placeholder') throw draft();
+        if (probe.x !== before.x || probe.cursor !== before.cursor
+          || !['empty', 'placeholder'].includes(adapter.read(probe))) throw draft();
+        if (!expected(probe)) throw unavailable();
       }
+    };
+    const prepare = async (command, expected = () => true) => {
+      await requireEmpty(expected);
       commandDraft = command;
       await keys('-l', command);
       await wait((view) => registeredSlash(view, command));
@@ -1550,7 +1573,7 @@ export class LocalNode {
         commandDraft = null;
         return wait(read);
       },
-      command: async (command, argument, expected) => {
+      command: async (command, argument, expected = () => true) => {
         await prepare(command, expected);
         await keys('-l', ' ' + argument);
         commandDraft = command + ' ' + argument;
@@ -1573,6 +1596,10 @@ export class LocalNode {
       press: async (key, expected) => {
         await verify();
         if (!expected(await screen())) throw unavailable();
+        await keys(key);
+      },
+      pressInComposer: async (key, expected) => {
+        await requireEmpty(expected);
         await keys(key);
       },
       choose: async (read, match, commit = 'Enter') => {

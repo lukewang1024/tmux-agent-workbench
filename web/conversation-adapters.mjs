@@ -368,6 +368,7 @@ const antigravity = Object.freeze({
       ? acpSettings(node, entry, summary) : antigravitySession.controls.observe(node, entry, summary, screen) }),
   send: acpSend,
   operations: acpOperations,
+  terminalOperations: antigravitySession.operations,
 });
 const adapters = new Map([
   ['codex', codex],

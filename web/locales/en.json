@@ -372,6 +372,7 @@
     "thinkingLevel": "Thinking level",
     "nextTurn": "Next turn",
     "settingsNextTurn": "This selection applies to the next turn.",
+    "agyModelDefault": "AGY also uses this selection as the default for new sessions.",
     "permission_manual": "Manual",
     "permission_acceptEdits": "Accept edits",
     "permission_plan": "Plan",

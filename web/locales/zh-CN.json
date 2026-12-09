@@ -369,6 +369,7 @@
     "thinkingLevel": "思考强度",
     "nextTurn": "下一轮",
     "settingsNextTurn": "选择将在下一轮生效。",
+    "agyModelDefault": "AGY 也会将此选择用作新会话的默认模型。",
     "permission_manual": "手动确认",
     "permission_acceptEdits": "接受编辑",
     "permission_plan": "规划",

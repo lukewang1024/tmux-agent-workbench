@@ -2728,7 +2728,9 @@ async function showChatSettings() {
     const { pending: queued } = chatState.settings(key);
     setPicker(modelPicker, t('model'), modelOptions, queued?.model || model, updateEfforts);
     updateEfforts(modelPicker.value, queued?.effort ?? effort);
-    form.append(modelLabel, effortLabel, availability, error, submit);
+    form.append(modelLabel, effortLabel);
+    if (status.modelScope === 'native-default') form.append(make('p', 'sheet-note', t('agyModelDefault')));
+    form.append(availability, error, submit);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (submit.disabled || !currentSettingsForm(view, form)) return;
@@ -5404,6 +5406,11 @@ function submitComposer() {
 
 chatInput.addEventListener('keydown', (event) => {
   if (event.isComposing || composingPrompt || event.keyCode === 229) return;
+  if (!event.defaultPrevented && !chatInput.value && shortcuts.removeLastAttachment(event)
+      && composerImages.removeLast()) {
+    event.preventDefault();
+    return;
+  }
   if (byId('chat-suggestions').hidden) return;
   if (event.key === 'Escape') {
     event.preventDefault();

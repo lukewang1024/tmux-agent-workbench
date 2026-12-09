@@ -311,6 +311,45 @@ test('browser confirms each external image or iframe and keeps local attachments
   assert.deepEqual(errors, []);
 });
 
+test('empty chat Backspace removes the last draft image without affecting text or IME input', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  await openChat(page, origin);
+  await page.locator('#messages').getByText('Private history image', { exact: true }).click({ button: 'right' });
+  await page.getByRole('button', { name: 'Reply with quote', exact: true }).click();
+  const quote = page.locator('#draft-quote').getByText('Private history image');
+  await quote.waitFor();
+  const input = page.locator('#chat-input');
+  const images = page.locator('#draft-images img');
+  await input.fill('t');
+  const names = ['first.png', 'second.png', 'last.png'];
+  await page.locator('#image-picker').setInputFiles(names.map((name) => ({
+    name, mimeType: 'image/png', buffer: Buffer.from(image, 'base64'),
+  })));
+  await images.last().waitFor();
+  const attached = () => images.evaluateAll((elements) => elements.map((element) => element.alt));
+  assert.deepEqual(await attached(), names);
+  await input.press('End');
+  await input.press('Backspace');
+  assert.equal(await input.inputValue(), '');
+  assert.deepEqual(await attached(), names);
+  await input.dispatchEvent('compositionstart');
+  await input.press('Backspace');
+  assert.deepEqual(await attached(), names);
+  await input.dispatchEvent('compositionend');
+  await input.press('Backspace');
+  assert.deepEqual(await attached(), names.slice(0, -1));
+  assert.equal(await input.evaluate((element) => element === document.activeElement), true);
+  assert.equal(await quote.isVisible(), true);
+  await page.reload();
+  await openChat(page, origin);
+  await images.last().waitFor();
+  assert.deepEqual(await attached(), names.slice(0, -1));
+  await quote.waitFor();
+  assert.deepEqual(errors, []);
+});
+
 async function seedDraft(page) {
   const input = page.locator('#chat-input');
   await input.fill('Private draft');
