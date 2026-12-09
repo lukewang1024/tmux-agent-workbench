@@ -771,6 +771,19 @@ test('Sidebar expansion and collapse survive reopening the app, reload, and swit
   } finally { await context.close(); }
 });
 
+async function assertSheetAction(button, height) {
+  await button.waitFor();
+  const { minHeight, fontSize, width, rowWidth } = await button.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { minHeight: parseFloat(style.minHeight), fontSize: parseFloat(style.fontSize),
+      width: element.offsetWidth, rowWidth: element.closest('.sheet-actions').clientWidth };
+  });
+  assert.equal(minHeight, height);
+  assert.equal(fontSize, 13);
+  assert.ok(width < rowWidth);
+  if (height === 44) assert.ok(width >= 44);
+}
+
 test('closing a pinned Agent never flashes its Terminal fallback', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -810,7 +823,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     await first.locator('.item-menu').click();
     const [closed] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
     assert.ok(closed.ok());
-    assert.equal(await page.locator('#overlay .confirm-actions').count(), 0);
+    assert.equal(await page.locator('#overlay .sheet-actions').count(), 0);
     await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
     assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
     assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
@@ -857,11 +870,11 @@ test('idle and done Agents close directly while higher-risk stops keep touch-siz
         assert.ok(response.ok());
         assert.equal(requests.length, before + 1);
         assert.equal(requests.at(-1).agent, current.id);
-        assert.equal(await modal.locator('.confirm-actions').count(), 0);
+        assert.equal(await modal.locator('.sheet-actions').count(), 0);
         continue;
       }
       await open();
-      assert.ok((await close.boundingBox()).height >= 44);
+      await assertSheetAction(close, 44);
       await close.tap();
       await closeAnyway.waitFor();
       assert.equal(requests.length, before);
@@ -934,7 +947,7 @@ test('closing a direction confirms its current Executors and hides only manually
   remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
   await startClose(owner.title);
   await sheet.getByText(/Also closes 2 active Executors/).waitFor();
-  assert.equal((await close('Close direction').boundingBox()).height, 34);
+  await assertSheetAction(close('Close direction'), 34);
   await close('Cancel').click();
   assert.deepEqual(requests, []);
   assert.equal(await row(owner.title).isVisible(), true);
@@ -2130,6 +2143,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await pick(/^Model · /, 'Custom model');
     await editor.getByRole('textbox', { name: 'Custom model' }).fill('my-codex-model');
     assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · CLI default for this model' }).isDisabled(), true);
+    await assertSheetAction(editor.getByRole('button', { name: 'Cancel', exact: true }), 34);
+    await assertSheetAction(editor.getByRole('button', { name: 'Use this configuration' }), 34);
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     assert.equal(await choose.getAttribute('aria-expanded'), 'false');
     await sheet.getByText(/Custom · Codex · my-codex-model · YOLO/).waitFor();
@@ -2150,6 +2165,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await sheet.getByText(/Custom · Codex · gpt-6.2-sol · high · YOLO · Default/).waitFor();
 
     await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
+    await assertSheetAction(sheet.getByRole('button', { name: 'New Direction', exact: true }), 34);
     await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
     const progress = page.locator('.creation-progress:popover-open');
     await progress.getByText('Starting Agent on Fixture…').waitFor();
@@ -2204,6 +2220,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
       await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
+      await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), 44);
+      await assertSheetAction(parent.getByRole('button', { name: 'New Direction', exact: true }), 44);
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
@@ -2974,6 +2992,7 @@ test('conversation settings follow provider capabilities and use the same contro
     await picker.getByRole('button', { name: 'example Load 156%', exact: true }).click();
     await form.getByRole('button', { name: 'Context mode · standard' }).click();
     await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
+    await assertSheetAction(form.getByRole('button', { name: 'Apply', exact: true }), 34);
     await form.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.locator('#chat-settings-label').getByText('example · max', { exact: true }).waitFor();
     await page.locator('#chat-permission').click();
@@ -3049,6 +3068,7 @@ test('AGY queues model and permission choices during a turn and sends them with 
     await page.locator('#chat-permission').click();
     await form.getByRole('button', { name: 'Permissions · Auto', exact: true }).click();
     await picker.getByRole('button', { name: 'Plan', exact: true }).click();
+    await assertSheetAction(form.getByRole('button', { name: 'Apply', exact: true }), 34);
     await form.getByRole('button', { name: 'Queue change', exact: true }).click();
     assert.deepEqual(posts, []);
     await page.reload();

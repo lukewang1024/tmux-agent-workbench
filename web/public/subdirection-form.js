@@ -1,4 +1,4 @@
-import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 
 export function subdirectionForm({ t, target, node, hosts, loadOptions, create, setPicker }) {
@@ -41,7 +41,7 @@ export function subdirectionForm({ t, target, node, hosts, loadOptions, create, 
     });
     host = hosts.find(({ id }) => id === machine.value);
   }
-  form.append(label('subdirectionName', name), label('subdirectionGoal', goal), fields.element, error, submit);
+  form.append(label('subdirectionName', name), label('subdirectionGoal', goal), fields.element, error, sheetActions(submit));
   fields.machine(host);
   name.addEventListener('input', update);
   form.addEventListener('submit', async (event) => {

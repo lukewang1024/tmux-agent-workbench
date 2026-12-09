@@ -15,7 +15,7 @@ import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBE
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
-import { bindTextareaEnter, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
@@ -1208,7 +1208,6 @@ function showTaskMenu(task, togglePin, anchor, trigger) {
 
 function confirmDeleteTask(task, trigger) {
   const heading = t('deleteTask');
-  const actions = make('div', 'confirm-actions');
   const submit = button(heading, 'secondary danger', async () => {
     submit.disabled = true;
     try {
@@ -1222,7 +1221,7 @@ function confirmDeleteTask(task, trigger) {
       toast(error.message);
     }
   });
-  actions.append(button(t('cancel'), 'secondary', closeSheet), submit);
+  const actions = sheetActions(button(t('cancel'), 'secondary', closeSheet), submit);
   showSheet(heading, [make('p', 'sheet-copy', t('deleteTaskConfirmation', { task: task.title })), actions], { trigger });
 }
 
@@ -1281,7 +1280,6 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
   const [action, warning] = closeLabels[payload.scope];
   const label = t(direction && agent ? 'closeDirection' : action);
   const executorCount = plan?.executorCount || 0;
-  const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
   const submit = button(executorCount ? label : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
     submit.disabled = true;
@@ -1318,7 +1316,7 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
     }
     await closeWorkspaceRecord(request);
   });
-  form.append(cancel, submit);
+  const form = sheetActions(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
   const copy = [];
   if (executorCount) copy.push(make('p', 'sheet-copy', t('confirmCloseExecutors', { count: executorCount })));
@@ -2742,7 +2740,7 @@ async function showChatSettings() {
     updateEfforts(modelPicker.value, queued?.effort ?? effort ?? observed?.effort);
     form.append(modelLabel, effortLabel);
     if (status.modelScope === 'native-default') form.append(make('p', 'sheet-note', t('agyModelDefault')));
-    form.append(availability, error, submit);
+    form.append(availability, error, sheetActions(submit));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (submit.disabled || !currentSettingsForm(view, form)) return;
@@ -3029,7 +3027,7 @@ async function showPermissionSettings() {
     const currentChoice = profiles.find(({ mode }) => mode && mode === knownSettings.permission?.mode)?.id;
     setPicker(picker, t('permission'), options,
       knownSettings.pending?.permission || currentChoice || knownSettings.permission?.id, update, { selectFirst: false });
-    form.append(picker, description, terminal, error, submit);
+    form.append(picker, description, error, sheetActions(terminal, submit));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (submit.disabled || !currentSettingsForm(view, form)) return;
@@ -4455,7 +4453,7 @@ function showNewTask(trigger) {
   notice.setAttribute('role', 'status');
   const submit = make('button', 'primary', t('createTask'));
   submit.type = 'submit';
-  form.append(field('taskTitle', title), field('kanbanDescription', brief), notice, submit);
+  form.append(field('taskTitle', title), field('kanbanDescription', brief), notice, sheetActions(submit));
   let request;
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -4515,7 +4513,7 @@ function showTerminalCreation(kind, trigger) {
   else form.append(field('tmuxSession', session));
   if (kind === 'pane') form.append(field('createWindowOption', window));
   if (kind !== 'pane') form.append(launchTypeField, fields.element);
-  form.append(notice, submit);
+  form.append(notice, sheetActions(submit));
 
   const selectedNode = () => nodes.find(({ id }) => id === machine.value);
   const standalone = () => launchType.value === 'agent';
@@ -4637,7 +4635,7 @@ function shellSheet(item = active, trigger = byId('new-shell')) {
   const submit = make('button', 'primary', t('newTerminal'));
   submit.type = 'submit';
   const summary = make('p', 'sheet-note', item.host + ' / ' + item.title);
-  form.append(label, summary, submit);
+  form.append(label, summary, sheetActions(submit));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (submit.disabled) return;
@@ -4784,10 +4782,10 @@ async function loadKeys() {
       }))));
       if (keys.length > 1) row.append(button(t('remove'), 'plain', () => sheet(t('removePasskey'),
         make('p', 'sheet-copy', t('removePasskeyConfirmation')),
-        button(t('remove'), 'primary', async () => {
+        sheetActions(button(t('remove'), 'secondary danger', async () => {
           closeSheet();
           try { await api('/api/passkeys', 'DELETE', { id: key.id }); loadKeys(); } catch (error) { toast(error.message); }
-        }))));
+        })))));
       return row;
     }));
   } catch (error) { if (signedIn) toast(error.message); }
@@ -4815,7 +4813,7 @@ function inviteDevice(event) {
         input.select();
       }
     });
-    panel.append(label, copy);
+    panel.append(label, sheetActions(copy));
     sheet(title, make('p', 'sheet-copy', t('deviceInviteHelp', { count: expiresInMinutes })), panel);
   } });
   showSheet(title, [form], { trigger });
@@ -4836,7 +4834,7 @@ function registerSheet() {
   label.append(input);
   const submit = make('button', 'primary', t('createPasskey'));
   submit.type = 'submit';
-  form.append(label, submit);
+  form.append(label, sheetActions(submit));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     submit.disabled = true;

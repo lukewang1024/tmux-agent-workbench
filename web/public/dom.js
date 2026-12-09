@@ -14,6 +14,12 @@ export function button(text, className, action) {
   return element;
 }
 
+export function sheetActions(...buttons) {
+  const actions = make('div', 'sheet-actions');
+  actions.append(...buttons);
+  return actions;
+}
+
 export function glyph(name, { inline = false } = {}) {
   const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   icon.setAttribute('class', 'glyph');

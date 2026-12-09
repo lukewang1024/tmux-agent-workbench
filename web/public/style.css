@@ -83,7 +83,15 @@ button:disabled { opacity: .51; cursor: default; }
 .plain { min-height: 44px; background: transparent; border: 0; border-radius: 8px; padding: 0 8px; color: var(--accent); font-weight: 650; }
 .icon { min-width: 44px; font-size: 24px; line-height: 1; }
 .back-button { display: inline-grid; place-items: center; flex: none; inline-size: 39px; block-size: 39px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--accent); }
-.primary, .secondary { min-height: 44px; border: 1px solid var(--accent); border-radius: 9px; padding: 0 13px; font-weight: 650; }
+.primary, .secondary {
+  min-height: var(--action-button-height, 39px);
+  min-inline-size: var(--action-button-min-width, 0);
+  padding: 0 var(--action-button-padding, 13px);
+  border: 1px solid var(--accent);
+  border-radius: var(--action-button-radius, 9px);
+  font-size: var(--action-button-font-size, inherit);
+  font-weight: 650;
+}
 .primary { color: var(--light-ink); background: var(--primary-fill); border-color: var(--primary-fill); }
 .secondary { color: var(--accent); background: var(--paper); border-color: var(--outline); }
 
@@ -356,7 +364,6 @@ a.kanban-task-source { color: var(--accent); }
 .confirmation-links > .plain, .confirmation-task-link { min-height: 28px; display: inline-flex; align-items: center; gap: 3px; padding-inline: 0; }
 .confirmation-body .glyph { width: 12px; height: 12px; }
 .confirmation-task-link .glyph { width: 13px; height: 13px; }
-.confirmation-actions { display: flex; align-items: center; gap: 10px; }
 .confirmation-skip { color: var(--muted); }
 .confirmation-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .confirmation-answer { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }
@@ -719,15 +726,30 @@ a.kanban-task-source { color: var(--accent); }
 .login .primary { min-height: 48px; width: 100%; }
 .login .plain { align-self: flex-start; margin: 7px -7px 0; font-size: 13px; }
 
-.sheet { position: relative; max-height: 92%; overflow: auto; padding: 14px 17px max(18px, env(safe-area-inset-bottom)); border-radius: 17px 17px 0 0; background: var(--paper); box-shadow: 0 -10px 28px var(--shadow); }
+.sheet {
+  --action-button-height: 34px;
+  --action-button-padding: 10px;
+  --action-button-radius: 7px;
+  --action-button-font-size: 13px;
+  position: relative; max-height: 92%; overflow: auto; padding: 14px 17px max(18px, env(safe-area-inset-bottom));
+  border-radius: 17px 17px 0 0; background: var(--paper); box-shadow: 0 -10px 28px var(--shadow);
+}
+@media (pointer: coarse) {
+  .sheet { --action-button-height: 44px; --action-button-min-width: 44px; }
+}
 .sheet-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
 .sheet-head h2 { font-size: 20px; font-weight: 730; }
 .sheet-head .icon { margin-right: -5px; color: var(--muted); }
 .sheet-copy { margin: 8px 2px 13px; color: var(--muted); font-size: 14px; }
 .sheet-target { margin: 6px 2px; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
-.confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.confirm-actions .secondary { min-height: 34px; padding-inline: 10px; font-size: 13px; }
-@media (pointer: coarse) { .confirm-actions .secondary { min-height: 44px; } }
+.sheet-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.sheet-actions:is(.confirmation-actions, .passkey-actions) { justify-content: flex-start; }
+.sheet-actions > button { max-inline-size: 100%; overflow-wrap: anywhere; }
+.sheet-actions .plain {
+  min-height: var(--action-button-height, 39px);
+  min-inline-size: var(--action-button-min-width, 0);
+  font-size: var(--action-button-font-size, inherit);
+}
 .secondary.danger { border-color: var(--danger-line); }
 .sheet-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 4px 7px; border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; }
 .navigation-option { border-block-end: 0; }
@@ -750,7 +772,6 @@ a.sheet-row { color: inherit; text-decoration: none; }
 .launch-profile-reset { justify-self: start; font-size: 13px; }
 .launch-profile-editor { margin-top: 3px; padding-top: 8px; border-top: 1px solid var(--outline); }
 .launch-profile-editor[hidden] { display: none; }
-.launch-profile-actions { display: flex; justify-content: flex-end; gap: 8px; }
 @media (pointer: coarse) {
   .launch-profile-edit { min-width: 44px; }
 }
@@ -1168,8 +1189,7 @@ button { touch-action: manipulation; }
 .settings-sheet .preference-row > input[type="number"] { flex: none; inline-size: 56px; padding: 0 5px; }
 .settings-sheet input[type="number"]::-webkit-inner-spin-button { opacity: 1; }
 .preference-row > input[type="checkbox"] { flex: none; margin: 0; }
-.passkey-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 5px; }
-.passkey-actions .secondary { min-block-size: 32px; font-size: 12px; }
+.passkey-actions { margin-block: 5px; }
 
 .overlay {
   position: fixed;
@@ -1194,7 +1214,7 @@ button { touch-action: manipulation; }
 .icon { display: inline-grid; place-items: center; min-width: 37px; }
 .bar .icon { flex: none; }
 h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
-.primary, .secondary, .plain { min-height: 39px; }
+.plain { min-height: 39px; }
 #new-shell, .term-entry .secondary { min-height: 33px; padding-inline: 8px; font-size: 12px; white-space: nowrap; }
 #new-shell { display: inline-flex; align-items: center; gap: 4px; }
 #new-shell .glyph { width: 15px; height: 15px; }
@@ -1248,7 +1268,8 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay[data-presentation="centered"][open] > .sheet::before { display: none; }
 @media (pointer: coarse) {
   .composer-goal { min-block-size: 36px; }
-  .overlay:is([data-presentation="bottom"], [data-presentation="centered"]) :is(.workspace-form button, .sheet-row) { min-height: 44px; }
+  .overlay:is([data-presentation="bottom"], [data-presentation="centered"])
+    :is(.workspace-form :is(.picker-button, .launch-profile-edit, .launch-profile-reset), .sheet-row) { min-height: 44px; }
 }
 .overlay[data-position] { padding: calc(var(--toolbar-height) + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); }
 .overlay[data-position="start"] { place-items: start start; }

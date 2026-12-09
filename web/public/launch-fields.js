@@ -1,4 +1,4 @@
-import { glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
@@ -155,8 +155,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     const submit = make('button', 'secondary', t('applyLaunchConfiguration'));
     const cancel = make('button', 'plain', t('cancel'));
     submit.type = cancel.type = 'button';
-    const actions = make('div', 'launch-profile-actions');
-    actions.append(cancel, submit);
+    const actions = sheetActions(cancel, submit);
     const selectedModel = () => model.value === customModel ? modelText.value.trim() : model.value;
     const currentProvider = () => findProvider(cli.value);
     const updateEffort = (wanted = '') => {
