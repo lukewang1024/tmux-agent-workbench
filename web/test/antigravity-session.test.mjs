@@ -11,6 +11,7 @@ const primary = 'e8796a76-5cec-4a25-86b6-fc01d7ed3f90';
 const other = 'e8796a76-29b4-4b59-8f24-e061eae49e09';
 const time = '2026-12-03T16:16:40.058Z';
 const rule = '─'.repeat(98);
+const autoPermission = { id: 'auto', mode: 'auto', labelKey: 'permission_autoShort' };
 const screen = (rows, cursor, x) => ({ text: rows.join('\n'), cursor, x, bracketed: true });
 
 function agy(input = '>', x = 2, above = '') {
@@ -28,6 +29,9 @@ test('recognizes the AGY native composer and the eligibility boundary', () => {
     '> Yes, I trust this folder', '  No, exit', '  ↑/↓ Navigate · enter Confirm',
   ], 3, 2)), null);
   assert.deepEqual(antigravitySession.controls.read(agy()), { model: 'Gemini 4 Hydrogen', effort: 'high' });
+  const live = agy();
+  live.text = live.text.replace('Gemini 4 Hydrogen', 'auto · Gemini 4 Neon');
+  assert.deepEqual(antigravitySession.controls.read(live), { model: 'Gemini 4 Neon', effort: 'high', permission: autoPermission });
   assert.deepEqual(readAntigravityStatus({
     conversation_id: primary, model: { id: 'Gemini 4 Hydrogen', effort: 'high' }, cycle_mode: 'plan',
   }), { id: primary, model: 'Gemini 4 Hydrogen', effort: 'high', permission: 'plan' });
@@ -41,14 +45,18 @@ async function fixtureRoot(t) {
   return realpath(temporary);
 }
 
-async function fixtureProcess(t, env) {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env, stdio: 'ignore' });
+async function fixtureProcess(t, env, locks = []) {
+  const run = [process.execPath, '-e', "console.log('ready'); setInterval(() => {}, 1000)"];
+  const [program, ...args] = [...locks.flatMap((file) => ['flock', '-F', '-x', file]), ...run];
+  const child = spawn(program, args, { env, stdio: ['ignore', 'pipe', 'ignore'] });
   await once(child, 'spawn');
   t.after(async () => {
     const exited = once(child, 'exit');
     child.kill();
     await exited;
   });
+  const [ready] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(3000) });
+  assert.match(ready.toString(), /^ready/);
   if (process.platform === 'android') {
     const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
     return { pid: child.pid, started_at_ticks: Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]) };
@@ -134,4 +142,44 @@ test('binds AGY status and history to the sidecar process fingerprint and exact 
   await unlink(sidecar);
   await symlink(redirectedSidecar, sidecar);
   assert.equal(await readAntigravitySidecar(agent, env), null);
+});
+
+
+test('binds a directly started Linux AGY to its exclusive presence lock', { skip: process.platform !== 'linux' }, async (t) => {
+  const home = await fixtureRoot(t);
+  const env = { ...process.env, HOME: home, XDG_STATE_HOME: join(home, 'state'), LC_ALL: 'C', TZ: 'UTC' };
+  const cli = join(home, '.gemini', 'antigravity-cli');
+  const presence = join(cli, 'presence');
+  await mkdir(presence, { recursive: true });
+  const path = (thread) => join(cli, 'brain', thread, '.system_generated', 'logs', 'transcript.jsonl');
+  const filename = await transcript(path(primary), [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>Hi</USER_REQUEST>' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Hello!' },
+  ]);
+  await transcript(path(other), [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'Other conversation' },
+  ]);
+  const lock = (thread) => join(presence, thread + '.lock');
+  const identity = await fixtureProcess(t, env, [lock(primary)]);
+  const agent = { kind: 'antigravity', process: identity, target: { pane_id: '%9' } };
+  const source = await antigravitySession.session.discover(agent, env);
+  assert.deepEqual(source, { id: primary, filename, format: 'antigravity' });
+  const messages = (await antigravitySession.session.page(source)).messages;
+  assert.deepEqual(messages.map(({ role, text }) => [role, text]), [['user', 'Hi'], ['assistant', 'Hello!']]);
+
+  const unbound = await fixtureProcess(t, env);
+  assert.equal(await antigravitySession.session.discover({ ...agent, process: unbound }, env), null);
+  const conflict = await fixtureProcess(t, env, [lock(other), lock('b77451e9-c771-46d7-ae98-5877b9c422a0')]);
+  assert.equal(await antigravitySession.session.discover({ ...agent, process: conflict }, env), null);
+  assert.equal(await antigravitySession.session.discover({
+    ...agent, process: { ...identity, started_at_ticks: identity.started_at_ticks - 1 },
+  }, env), null);
+
+  const entry = { kind: 'antigravity', pane: { pane: '%9' } };
+  const live = agy();
+  live.text = live.text.replace('Gemini 4 Hydrogen', 'auto · Gemini 4 Neon');
+  const node = { env, agentProcesses: new WeakMap([[entry, identity]]) };
+  assert.deepEqual(await antigravitySession.controls.observe(node, entry, true, live), {
+    model: 'Gemini 4 Neon', effort: 'high', permission: autoPermission, modelWritable: false, permissionWritable: false,
+  });
 });
