@@ -1896,13 +1896,40 @@ test('terminal navigation and Backspace reach the pane as native keys', async (t
   const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
     "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=" + expected.length + " of=input 2>/dev/null; exec sleep 20");
   const node = new LocalNode({ socket });
+  const origin = 'http://localhost:7080';
+  const store = new Store(directory);
+  store.writeKeys([{ id: 'owner' }, { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } }]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = Object.fromEntries(['owner', 'viewer'].map((role) => [role, auth.issueSession(role).split(';')[0]]));
+  let gateway;
   try {
     for (let tries = 0; tries < 30 && !tmux('capture-pane', '-pt', pane).includes('ready'); tries++) await delay(25);
     assert.ok(tmux('capture-pane', '-pt', pane).includes('ready'));
     const [target] = await node.panes();
     const { watch } = await node.watchOpen(target.key);
+    gateway = await startServer({ store, local: node, localName: 'fixture', origin, listen: '127.0.0.1:0' });
+    const exitMode = (key, mode) => fetch('http://127.0.0.1:' + gateway.address.port + '/api/terminal-mode', {
+      method: 'POST', headers: { Cookie: cookies[key], Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ node: 'local', pane: target.key, mode }),
+    });
     tmux('set-window-option', '-t', target.window, 'mode-keys', 'vi');
+    assert.throws(() => tmux('run-shell', '-t', pane, 'exit 7'), { status: 7 });
+    assert.equal(tmux('display-message', '-pt', pane, '#{pane_mode}'), 'view-mode');
+    node.watches.get(watch).checked = 0;
+    const modeFrame = await node.watchRead(watch, 0);
+    if (tmux('list-commands').split('\n').find((line) => line.startsWith('capture-pane ')).includes('M')) {
+      assert.match(Buffer.from(modeFrame.initial, 'base64').toString(), /'exit 7' returned 7/);
+    }
+    assert.equal((await exitMode('viewer', 'view-mode')).status, 403);
+    assert.equal(tmux('display-message', '-pt', pane, '#{pane_mode}'), 'view-mode');
+    assert.equal((await exitMode('owner', 'view-mode')).status, 200);
+    assert.equal(tmux('display-message', '-pt', pane, '#{pane_in_mode}'), '0');
+    node.watches.get(watch).checked = 0;
+    const ordinaryFrame = await node.watchRead(watch, modeFrame.seq);
+    assert.match(Buffer.from(ordinaryFrame.initial, 'base64').toString(), /ready/);
+
     tmux('copy-mode', '-t', pane);
+    assert.equal((await exitMode('owner', 'view-mode')).status, 200);
     assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_mode}'), 'copy-mode');
     await node.request('input', { watch, data: '\x1b' });
     assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}'), '0');
@@ -1917,7 +1944,8 @@ test('terminal navigation and Backspace reach the pane as native keys', async (t
     }
     assert.deepEqual(delivered, expected);
   } finally {
-    node.close();
+    if (gateway) await gateway.close();
+    else node.close();
     tmux('kill-server');
   }
 });

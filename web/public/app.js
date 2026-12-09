@@ -241,6 +241,7 @@ let suggestionItems = [];
 let suggestionPreview;
 let composingPrompt = false;
 const stopRequests = new Map();
+const terminalModeRequests = new Map();
 let settingsEditor = null;
 const terminalPanel = byId('term');
 const sideTerminalTemplate = terminalPanel.cloneNode(true);
@@ -2344,6 +2345,10 @@ const codexInputBlocks = {
   preview_focus: { label: 'agentCodexPreviewFocus', error: 'codex_preview_focused' },
 };
 const codexInputBlockErrors = Object.values(codexInputBlocks).map(({ error }) => error);
+const terminalModeLabels = new Map([
+  ['copy-mode', 'agentTerminalScrollback'],
+  ['view-mode', 'agentTerminalOutput'],
+]);
 
 function paintComposer() {
   const view = chatSession.view;
@@ -2365,6 +2370,7 @@ function paintComposer() {
   if (statusMessage.textContent !== errorText) statusMessage.textContent = errorText;
   byId('chat-status-retry').disabled = statusLoading || disconnected;
   const terminalInMode = active.pane.inMode;
+  const terminalModeLabel = terminalInMode && terminalModeLabels.get(active.pane.terminalMode);
   const checksReadiness = checksComposerReadiness();
   const hasDraft = Boolean(chatInput.value.trim() || chatState.draftImages(key).length);
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
@@ -2393,7 +2399,7 @@ function paintComposer() {
   byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput);
   if (terminalInMode || blocked || unreadableCodexInput) {
     const message = byId('chat-blocked-message');
-    const text = t(terminalInMode ? 'agentTerminalMode'
+    const text = t(terminalInMode ? terminalModeLabel || 'agentTerminalMode'
       : unreadableCodexInput ? 'agentCodexInputUnavailable'
       : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
         account_ineligible: 'agentAccountIneligible' })[active.blockedReason] || 'agentBlocked');
@@ -2401,8 +2407,11 @@ function paintComposer() {
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
-  byId('chat-open-terminal').textContent = t(canWrite() && inputBlock !== 'preview_focus' && !unreadableCodexInput
-    ? 'respondInTerminal' : 'openTerminal');
+  byId('chat-open-terminal').textContent = t(canWrite() && !terminalModeLabel && inputBlock !== 'preview_focus'
+    && !unreadableCodexInput ? 'respondInTerminal' : 'openTerminal');
+  const exitMode = byId('chat-exit-mode');
+  exitMode.hidden = !canWrite() || !terminalModeLabel;
+  exitMode.disabled = disconnected || terminalModeRequests.has(active.node + '/' + active.pane.key);
   if (ready || terminalInMode || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
@@ -4864,7 +4873,7 @@ function signedOut() {
   directionAssignments = [];
   workspaceSearch.reset();
   for (const state of [selection, selectedPane, hiddenStates, hiddenMachines, hiddenSessionStates, expandedTeams, expandedSessions,
-    expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests]) state.clear();
+    expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests, terminalModeRequests]) state.clear();
   onlyUnsent = false;
   chatState.forget();
   chatQueue.setTarget(null);
@@ -5290,12 +5299,37 @@ function openPaneTerminal(node, pane, { takeInput = false, title, trigger } = {}
   if (takeInput && canWrite()) terminalView.takeInput();
 }
 function openActiveTerminal(event) {
+  const { id } = event.currentTarget;
+  const viewingMode = id === 'chat-open-terminal' && terminalModeLabels.has(active?.pane.terminalMode);
   openPaneTerminal(active?.node, active?.pane, {
-    takeInput: active?.pane.inMode || active?.state === 'blocked'
-      || Boolean(activeChatStatus()?.inputBlock) || ['chat-open-terminal', 'chat-draft-terminal'].includes(event.currentTarget.id),
+    takeInput: !viewingMode && (active?.pane.inMode || active?.state === 'blocked'
+      || Boolean(activeChatStatus()?.inputBlock) || ['chat-open-terminal', 'chat-draft-terminal'].includes(id)),
     trigger: mainSheet.isOpen ? mainSheet.invoker : event.currentTarget,
   });
 }
+byId('chat-exit-mode').addEventListener('click', async () => {
+  const view = chatSession.view;
+  const { node, pane } = active || {};
+  if (!view || !canWrite() || disconnected || !pane?.inMode
+      || !terminalModeLabels.has(pane.terminalMode)) return;
+  const key = node + '/' + pane.key;
+  if (terminalModeRequests.has(key)) return;
+  const request = {};
+  terminalModeRequests.set(key, request);
+  paintComposer();
+  try {
+    await api('/api/terminal-mode', 'POST', { node, pane: pane.key, mode: pane.terminalMode });
+    await refresh(true);
+    if (chatSession.view === view) refreshChatStatus(true);
+  } catch (error) {
+    if (chatSession.view === view && error.name !== 'AbortError') toast(error.message);
+  } finally {
+    if (terminalModeRequests.get(key) === request) {
+      terminalModeRequests.delete(key);
+      if (chatSession.view) paintComposer();
+    }
+  }
+});
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 chatTerminalButton.addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);

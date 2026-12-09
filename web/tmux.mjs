@@ -31,7 +31,7 @@ const paneFormat = [
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
-  '@workbench_direction_host_owner', 'window_name',
+  '@workbench_direction_host_owner', 'pane_mode', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
@@ -44,6 +44,7 @@ const promptStates = ['idle', 'done', 'working'];
 const closeStates = ['idle', 'done'];
 const fixedDirectionRanks = new Map([['Inbox', 1], ['Retrospective', 2]]);
 const webCommands = ['model', 'permissions', 'skills'].map((name) => ({ name, label: '/' + name, description: '' }));
+const terminalModes = new Set(['copy-mode', 'view-mode']);
 const terminalNavigationKeys = new Map([
   ['\x1b[A', 'Up'], ['\x1bOA', 'Up'], ['\x1b[B', 'Down'], ['\x1bOB', 'Down'],
   ['\x1b[C', 'Right'], ['\x1bOC', 'Right'], ['\x1b[D', 'Left'], ['\x1bOD', 'Left'],
@@ -123,13 +124,14 @@ function promptFingerprint(text, images, settings) {
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    directionHostOwner, ...windowName] = line.split('|');
+    directionHostOwner, paneMode, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
   return {
     pane, session, window, cols: Number(cols), rows: Number(rows), x: Number(x), y: Number(y),
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
-    owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: mode === '1',
+    owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: Number(mode) > 0,
+    ...(terminalModes.has(paneMode) && { terminalMode: paneMode }),
     sidebar: role === 'sidebar',
     ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
     ...(dead === '1' && { dead: true }),
@@ -2000,12 +2002,24 @@ export class LocalNode {
     while (watch.bytes > maxBytes && watch.frames.length) watch.bytes -= watch.frames.shift().chunk.length;
   }
 
-  async screen(watch) {
-    const current = await this.verify(watch.pane);
-    const text = await this.tmux(['capture-pane', '-p', '-e', '-t', current.pane], 'buffer');
+  async screen(watch, current) {
+    current ??= await this.verify(watch.pane);
+    const capture = ['capture-pane', '-p', '-e', '-t', current.pane];
+    let text;
+    if (current.terminalMode && this.modeCapture !== false) {
+      try {
+        text = await this.tmux([...capture, '-M'], 'buffer');
+      } catch (error) {
+        if (/(?:unknown|invalid) (?:flag|option).*M/.test(error.stderr || '')) this.modeCapture = false;
+      }
+    }
+    text ??= await this.tmux(capture, 'buffer');
     const lines = text.toString('utf8').trimEnd().replaceAll('\n', '\r\n');
-    const data = '\x1b[2J\x1b[H' + lines + '\x1b[0m\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
-    return { initial: Buffer.from(data).toString('base64'), seq: watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable };
+    const cursor = current.terminalMode ? '\x1b[?25l' : '\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
+    const initial = Buffer.from('\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');
+    watch.pane = current;
+    watch.modeFrame = current.terminalMode ? initial : undefined;
+    return { initial, seq: watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable };
   }
 
   async watchOpen(key) {
@@ -2054,32 +2068,50 @@ export class LocalNode {
     const watch = this.watchFor(id);
     if (Date.now() - watch.checked >= 1200) {
       const current = await this.verify(watch.pane);
-      const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols;
+      const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols
+        || current.terminalMode !== watch.pane.terminalMode;
       watch.pane = current;
       watch.checked = Date.now();
-      if (changed) return this.screen(watch);
+      if (changed || current.terminalMode) {
+        const previous = watch.modeFrame;
+        const frame = await this.screen(watch, current);
+        if (changed || frame.initial !== previous) return frame;
+      }
     }
+    if (watch.pane.terminalMode) return { seq: watch.seq, data: '' };
     if (after < (watch.frames[0]?.seq || watch.seq + 1) - 1) return this.screen(watch);
     const frames = watch.frames.filter((frame) => frame.seq > after);
     if (!frames.length) return { seq: watch.seq, data: '' };
     return { seq: frames.at(-1).seq, data: Buffer.concat(frames.map((frame) => frame.chunk)).toString('base64') };
   }
 
+  cancelPaneMode(target, mode) {
+    if (!terminalModes.has(mode) || target.terminalMode !== mode) return;
+    // Guard the command in tmux as well. The mode may have closed since verification.
+    return this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:#{pane_mode},' + mode + '}',
+      'send-keys -t ' + target.pane + ' -X cancel']);
+  }
+
+  async exitTerminalMode({ pane, mode }) {
+    if (!terminalModes.has(mode)) throw new Failure(400, 'Unknown tmux terminal mode.');
+    const target = await this.verify(await this.pane(pane));
+    await this.cancelPaneMode(target, mode);
+    return {};
+  }
+
   async watchInput(id, data, { bracketed = false, submit = false } = {}) {
     if (typeof data !== 'string' || (!data.length && !submit) || Buffer.byteLength(data) > 12_288) {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
-    const { pane } = this.watchFor(id);
+    const watch = this.watchFor(id);
     const key = !bracketed && !submit && terminalNavigationKeys.get(data);
     if (key) {
       // tmux encodes the key for the pane's current cursor mode.
-      const target = await this.verify(pane);
-      if (key === 'Escape' && target.inMode) {
-        // Escape alone does not exit tmux's vi-style copy mode.
-        await this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:#{pane_mode},copy-mode}',
-          'send-keys -t ' + target.pane + ' -X cancel', 'send-keys -t ' + target.pane + ' Escape']);
-      } else await this.tmux(['send-keys', '-t', target.pane, key]);
-    } else await this.paste(pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
+      const target = await this.verify(watch.pane);
+      if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
+      else await this.tmux(['send-keys', '-t', target.pane, key]);
+      if (target.terminalMode) watch.checked = 0;
+    } else await this.paste(watch.pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
     return {};
   }
 
@@ -2174,6 +2206,7 @@ export class LocalNode {
       case 'chat-capabilities': return this.capabilities(args);
       case 'change-chat-permission': return this.changePermission(args);
       case 'slash-command': return this.slashCommand(args);
+      case 'exit-terminal-mode': return this.exitTerminalMode(args);
       case 'create': return this.create(args.split, args.session, args.anchor);
       case 'create-session': return this.createSession(args.name);
       case 'open': return this.watchOpen(args.pane);

@@ -594,7 +594,8 @@ a.kanban-task-source { color: var(--accent); }
 .composer-wrap { display: flex; flex: 0 1 auto; min-height: 0; padding: 5px 12px max(7px, env(safe-area-inset-bottom)); }
 .composer-inner { display: flex; flex-direction: column; min-height: 0; }
 .chat-blocked { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 5px; }
-.chat-blocked button { margin-inline-start: auto; }
+.chat-blocked > button, .chat-blocked-actions { margin-inline-start: auto; }
+.chat-blocked-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .chat-status-error .message-error { font: inherit; margin: 0; overflow-wrap: anywhere; }
 .chat-delivery-error { margin-block-end: 5px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .chat-delivery-error .message-error { font: inherit; margin: 0; }

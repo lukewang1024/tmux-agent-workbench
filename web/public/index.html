@@ -190,7 +190,10 @@
                 </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
-                  <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
+                  <div class="chat-blocked-actions">
+                    <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
+                    <button id="chat-exit-mode" type="button" class="secondary" hidden>{{exitTerminalMode}}</button>
+                  </div>
                 </div>
                 <div class="command-result scrollable" id="command-result" hidden>
                   <pre class="scrollable" id="command-result-text" role="status"></pre>

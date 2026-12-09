@@ -2769,19 +2769,21 @@ test('recorded skills open in the side panel on demand on desktop and touch', {
   }
 });
 
-test('a working Codex conversation explains tmux copy mode and recovers its draft', {
+test('a working Codex conversation shows and dismisses tmux command output without losing its draft', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(7000);
-  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', inMode: true };
-  const agent = { id: 'codex-copy-mode', kind: 'codex', title: 'Copy mode fixture',
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', inMode: true, terminalMode: 'view-mode' };
+  const agent = { id: 'codex-tmux-output', kind: 'codex', title: 'tmux output fixture',
     state: 'working', chat: true, thread: '01944000-1111-7777-aaaa-555555555555', pane };
   const writes = [];
+  const exits = [];
+  const output = "'exit 7' returned 7";
   await page.routeWebSocket('**/api/terminal?*', (socket) => {
     assert.equal(new URL(socket.url()).searchParams.get('pane'), pane.key);
-    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: true }));
+    socket.send(JSON.stringify({ initial: Buffer.from(output).toString('base64'), cols: 80, rows: 24, writable: true }));
   });
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -2791,6 +2793,12 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
     }] } });
     if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
     if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !pane.inMode } });
+    if (path === '/api/terminal-mode') {
+      exits.push(route.request().postDataJSON());
+      pane.inMode = false;
+      delete pane.terminalMode;
+      return route.fulfill({ json: {} });
+    }
     if (path === '/api/prompt') {
       writes.push(route.request().postDataJSON().text);
       return route.fulfill({ json: { submittedAt: Date.now() } });
@@ -2801,9 +2809,9 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-status').getByText('Working', { exact: true }).waitFor();
-    await page.locator('#chat-blocked-message').getByText(/Exit the tmux terminal mode/).waitFor();
+    await page.locator('#chat-blocked-message').getByText(/tmux is showing command output/).waitFor();
     const input = page.locator('#chat-input');
-    await input.fill('Send after leaving copy mode');
+    await input.fill('Send after dismissing tmux output');
     assert.equal(await page.locator('#send').isDisabled(), true);
     assert.equal(await page.locator('#stop-agent').isVisible(), false);
     await input.press('Enter');
@@ -2811,13 +2819,15 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
 
     await page.locator('#chat-open-terminal').click();
     await page.locator('#link-panel .side-terminal').waitFor();
-    pane.inMode = false;
+    await page.locator('#link-panel .xterm-rows').getByText(output, { exact: true }).waitFor();
     await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+    await page.locator('#chat-exit-mode').click();
+    assert.deepEqual(exits, [{ node: 'local', pane: pane.key, mode: 'view-mode' }]);
     await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
-    assert.equal(await input.inputValue(), 'Send after leaving copy mode');
+    assert.equal(await input.inputValue(), 'Send after dismissing tmux output');
     await page.locator('#send').click();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
-    assert.deepEqual(writes, ['Send after leaving copy mode']);
+    assert.deepEqual(writes, ['Send after dismissing tmux output']);
   } finally { await page.close(); }
 });
 
