@@ -414,7 +414,7 @@
     "speed_ultrafast": "ultrafast",
     "chatSpeed": "Speed",
     "chatSpeedBasicHint": "Toggle between standard and fast.",
-    "chatSpeedHint": "Press to toggle fast. Hold and release, or press Shift+Enter, for ultrafast.",
+    "chatSpeedHint": "Press to toggle fast. Hold and release, or press {shortcut}, for ultrafast.",
     "speedUnconfirmed": "Codex hasn't confirmed the speed change yet. Check the terminal for details.",
     "speed_flex": "flex",
     "effort_minimal": "minimal",

@@ -411,7 +411,7 @@
     "speed_ultrafast": "超快",
     "chatSpeed": "速度",
     "chatSpeedBasicHint": "在标准与快速之间切换。",
-    "chatSpeedHint": "轻按切换快速档。长按后松开，或按 Shift+Enter，切换到超快档。",
+    "chatSpeedHint": "轻按切换快速档。长按后松开，或按 {shortcut}，切换到超快档。",
     "speedUnconfirmed": "Codex 尚未确认速度切换。可在终端查看详情。",
     "speed_flex": "flex",
     "effort_minimal": "最低",

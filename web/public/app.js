@@ -37,7 +37,7 @@ import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION'
 import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
-import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
+import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
@@ -69,6 +69,10 @@ const kanbanBoardDialog = byId('kanban-board-dialog');
 const kanbanBoardSheet = mountSheet(kanbanBoardDialog);
 const kanbanTaskDialog = byId('kanban-task-dialog');
 const settingsDialog = byId('settings-dialog');
+const settingsTrigger = byId('settings-trigger');
+settingsTrigger.dataset.tooltip = t('settings') + ' · ' + shortcuts.settings.label;
+settingsTrigger.setAttribute('aria-keyshortcuts', shortcuts.settings.aria);
+byId('send').setAttribute('aria-keyshortcuts', shortcuts.submitText);
 const searchDialog = byId('workspace-search');
 const mainSheet = mountSheet(overlay);
 const createWithProgress = mountCreationProgress({
@@ -144,8 +148,6 @@ const agentSortOptions = {
   prioritized: { label: 'prioritized', icon: 'priority-sort' },
 };
 
-const moduleShortcuts = Object.fromEntries(Object.keys(labels).map((name, index) => [name, primaryShortcut(String(index + 1))]));
-const closeViewShortcut = primaryShortcut('w');
 const states = ['blocked', 'done', 'working', 'idle'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
@@ -2431,13 +2433,13 @@ function paintComposer() {
   chatSpeed.hidden = !features.speed || supportedSpeeds?.length === 0;
   chatSpeed.disabled = !ready || submitting || changingSpeed || disconnected;
   chatSpeed.toggleAttribute('data-ultrafast', hasUltrafast);
-  if (hasUltrafast) chatSpeed.setAttribute('aria-keyshortcuts', 'Shift+Enter');
+  if (hasUltrafast) chatSpeed.setAttribute('aria-keyshortcuts', shortcuts.ultrafast.label);
   else chatSpeed.removeAttribute('aria-keyshortcuts');
   chatSpeed.dataset.speed = model?.speed || '';
   chatSpeed.toggleAttribute('data-accelerated', ['fast', 'ultrafast'].includes(model?.speed));
   const speedLabel = [t('chatSpeed'), model?.speed && t('speed_' + model.speed)].filter(Boolean).join(' · ');
   chatSpeed.setAttribute('aria-label', speedLabel);
-  chatSpeed.dataset.tooltip = speedLabel + '\n' + t(hasUltrafast ? 'chatSpeedHint' : 'chatSpeedBasicHint');
+  chatSpeed.dataset.tooltip = speedLabel + '\n' + t(hasUltrafast ? 'chatSpeedHint' : 'chatSpeedBasicHint', { shortcut: shortcuts.ultrafast.label });
   syncSpeedControl(key);
   const reading = !view.status || view.status.loading;
   const modelText = model ? modelStatusLabel(model) : t(reading ? 'loadingModelStatus' : 'modelStatusUnavailable');
@@ -4300,7 +4302,7 @@ function choice(label, detail, action) {
 function switchModule() {
   stateFilters.close();
   const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
-    const shortcut = moduleShortcuts[name];
+    const shortcut = shortcuts.navigation[name];
     const row = choice(label, shortcut.label, () => { closeSheet(); navigate(name); });
     row.setAttribute('aria-label', label);
     row.setAttribute('aria-keyshortcuts', shortcut.aria);
@@ -5177,7 +5179,7 @@ function handleChatEscape(event) {
 }
 
 function handleCloseView(event) {
-  if (event.defaultPrevented || !signedIn || route !== 'agents' || !closeViewShortcut.matches(event)
+  if (event.defaultPrevented || !signedIn || route !== 'agents' || !shortcuts.closeView.matches(event)
       || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
       || workspaceSearch.isOpen || appSettings.isOpen || document.querySelector('dialog[open]')) return false;
   if (event.repeat) {
@@ -5195,10 +5197,17 @@ function handleCloseView(event) {
 
 document.addEventListener('keydown', (event) => {
   if (handleCloseView(event)) return;
-  if (event.defaultPrevented || event.repeat || !signedIn || disconnected
-      || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
-      || workspaceSearch.isOpen || appSettings.isOpen || event.target.closest?.('.terminal-screen, .side-terminal')) return;
-  const match = Object.entries(moduleShortcuts).find(([, shortcut]) => shortcut.matches(event));
+  if (event.defaultPrevented || !signedIn || disconnected
+      || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
+      || workspaceSearch.isOpen || event.target.closest?.('.terminal-screen, .side-terminal')) return;
+  const navigationOpen = mainSheet.isOpen && !byId('navigation-actions').hidden;
+  if (shortcuts.settings.matches(event) && (!mainSheet.isOpen || navigationOpen)) {
+    event.preventDefault();
+    if (!event.repeat) appSettings.open(navigationOpen ? mainSheet.invoker : document.activeElement);
+    return;
+  }
+  if (event.repeat || mainSheet.isOpen || appSettings.isOpen) return;
+  const match = Object.entries(shortcuts.navigation).find(([, shortcut]) => shortcut.matches(event));
   if (!match || (match[0] === 'kanban' && !localAccess)) return;
   event.preventDefault();
   navigate(match[0]);
@@ -5209,7 +5218,7 @@ document.addEventListener('keydown', (event) => {
       || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
   if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
   if (handleChatEscape(event)) return;
-  if (chatSession.transcript?.selected && !event.repeat && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c'
+  if (chatSession.transcript?.selected && !event.repeat && shortcuts.copySelectedMessages(event)
       && !event.target.closest?.('input:not([type="checkbox"]),textarea,[contenteditable]')
       && !window.getSelection()?.toString() && chatSession.transcript.selected.size) {
     event.preventDefault();
@@ -5407,7 +5416,7 @@ overlay.addEventListener('close', () => {
   const selection = window.getSelection();
   if (!mainSheet.isOpen && selection?.anchorNode?.parentElement?.closest('.message-text-selection')) selection.removeAllRanges();
 });
-byId('settings-trigger').addEventListener('click', () => appSettings.open(byId('modules')));
+settingsTrigger.addEventListener('click', () => appSettings.open(byId('modules')));
 document.addEventListener('pointerdown', () => { suppressHoldClick = false; }, true);
 document.addEventListener('mousedown', (event) => {
   // The compatibility mouse event may focus a menu row before the click is suppressed.

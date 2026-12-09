@@ -1,3 +1,5 @@
+import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
+
 export function make(tag, className, text) {
   const element = document.createElement(tag);
   if (className) element.className = className;
@@ -47,7 +49,7 @@ export function bindTextareaEnter(input, submit) {
   input.addEventListener('compositionend', () => { composing = false; });
   input.addEventListener('blur', () => { composing = nativeLineBreak = false; });
   input.addEventListener('keydown', (event) => {
-    if (event.defaultPrevented || event.key !== 'Enter' || event.isComposing || composing || event.keyCode === 229) return;
+    if (event.defaultPrevented || event.key !== shortcuts.submitText || event.isComposing || composing || event.keyCode === 229) return;
     if (event.ctrlKey || event.altKey || event.metaKey) {
       event.preventDefault();
       input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');

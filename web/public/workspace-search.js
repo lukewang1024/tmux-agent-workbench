@@ -1,6 +1,6 @@
 import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { primaryShortcut } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
+import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 
 const normalize = (text) => text.normalize('NFKC').toLowerCase();
 
@@ -36,7 +36,7 @@ export function mountWorkspaceSearch(dialog, trigger, {
   const status = dialog.querySelector('[role="status"]');
   const clearButton = dialog.querySelector('#search-clear');
   const collator = new Intl.Collator(language, { sensitivity: 'base', numeric: true });
-  const shortcut = primaryShortcut('k');
+  const shortcut = shortcuts.search;
   trigger.dataset.tooltip = t('searchWorkspace') + ' · ' + shortcut.label;
   trigger.setAttribute('aria-keyshortcuts', shortcut.aria);
   let entries = [];

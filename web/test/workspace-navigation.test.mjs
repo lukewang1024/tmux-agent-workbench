@@ -3290,6 +3290,54 @@ test('a burst of mixed Workbench cards folds older bodies and keeps task links a
   }
 });
 
+test('Settings opens with the platform shortcut and restores composer focus', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'shortcut-fixture', title: 'Keyboard fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555',
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { agents: [agent] };
+    if (method === 'history') return { messages: [], before: null };
+    return {};
+  });
+  for (const [platform, modifier, otherModifier, label] of [
+    ['macOS', 'Meta', 'Control', '⌘,'],
+    ['Windows', 'Control', 'Meta', 'Ctrl+,'],
+  ]) {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5500);
+    await page.addInitScript((platform) => {
+      Object.defineProperty(navigator, 'userAgentData', { value: { platform } });
+    }, platform);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const composer = page.locator('#chat-input');
+      const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+      await composer.fill('Keep this keyboard draft');
+      await page.keyboard.press(otherModifier + '+,');
+      assert.equal(await settings.isVisible(), false);
+      await page.keyboard.press(modifier + '+,');
+      await settings.waitFor();
+      assert.equal(await page.locator('#settings-close').evaluate((control) => control === document.activeElement), true);
+      assert.equal(await composer.inputValue(), 'Keep this keyboard draft');
+      await page.keyboard.press('Escape');
+      await settings.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement?.id === 'chat-input');
+
+      await page.locator('#modules').click();
+      const trigger = page.locator('#settings-trigger');
+      assert.equal(await trigger.getAttribute('aria-keyshortcuts'), modifier + '+,');
+      assert.equal(await trigger.getAttribute('data-tooltip'), 'Settings · ' + label);
+      await page.keyboard.press(modifier + '+,');
+      await settings.waitFor();
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => document.activeElement?.id === 'modules');
+    } finally { await page.close(); }
+  }
+});
+
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
