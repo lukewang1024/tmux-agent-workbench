@@ -115,7 +115,7 @@ test('binds AGY status and history to the sidecar process fingerprint and exact 
   assert.deepEqual(await readAntigravitySidecar(agent, env), { id: other, transcriptPath: filename, status });
   const entry = { kind: 'antigravity', pane: { pane: '%27' } };
   const node = { env, agentProcesses: new WeakMap([[entry, identity]]) };
-  assert.deepEqual(await antigravitySession.controls.observe(node, entry), status);
+  assert.deepEqual(await antigravitySession.controls.observe(node, entry), { ...status, settingsReady: false });
   const source = await antigravitySession.session.discover(agent, env);
   assert.deepEqual(source, { id: other, filename, format: 'antigravity' });
   assert.equal((await antigravitySession.session.page(source)).messages[0].text, 'Live AGY conversation');
@@ -183,6 +183,6 @@ test('binds a directly started Linux AGY to its exclusive presence lock', { skip
   const node = { env, agentProcesses: new WeakMap([[entry, identity]]) };
   assert.deepEqual(await antigravitySession.controls.observe(node, entry, true, live), {
     model: 'Gemini 4 Neon', effort: 'high', permission: autoPermission, modelWritable: true, permissionWritable: true,
-    modelScope: 'native-default',
+    modelScope: 'native-default', settingsReady: true,
   });
 });

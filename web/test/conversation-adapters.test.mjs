@@ -196,11 +196,13 @@ test('AGY settings use the native composer and a permission hint does not block 
   let model = 'Gemini 4 Neon · high';
   let draft = '';
   let caret = 2;
+  let footer = 'esc to cancel';
+  const permissionKeys = [];
   node.catalog = async () => ({ agents: [entry] });
   node.antigravityConversationModels = async () => [option];
   node.agentScreen = async () => screen([line, '> ' + (draft || hints[mode]), line,
     draft.startsWith('/model') ? '> /model  Set a model, or run a single prompt on another model'
-      : '? for shortcuts     ' + (mode ? modes[mode] + ' · ' : '') + model], 1, caret);
+      : footer + '     ' + (mode ? modes[mode] + ' · ' : '') + model], 1, caret);
   node.tmux = async (args) => {
     if (args.at(-2) === '-l') {
       draft += args.at(-1);
@@ -211,6 +213,7 @@ test('AGY settings use the native composer and a permission hint does not block 
       caret = 2;
       model = 'Gemini 4 Carbon · low';
     } else if (args.at(-1) === 'BTab') {
+      permissionKeys.push('BTab');
       mode = (mode + 1) % modes.length;
     } else if (args.at(-1) === 'End' && draft) {
       caret = 2 + draft.length;
@@ -220,14 +223,33 @@ test('AGY settings use the native composer and a permission hint does not block 
     await check();
     messages.push(bytes.toString());
   };
-  assert.equal(adapter.read(await node.agentScreen()), 'placeholder');
+  entry.state = 'working';
+  assert.equal(adapter.read(await node.agentScreen()), null);
+  const busy = await node.settings(target);
+  assert.equal(busy.model, 'Gemini 4 Neon');
+  assert.equal(busy.permission.id, 'auto');
+  assert.equal(busy.inputReady, false);
+  assert.equal(busy.settingsReady, false);
+  assert.notEqual(busy.modelWritable, false);
+  assert.notEqual(busy.permissionWritable, false);
+  assert.equal(busy.modelScope, 'native-default');
   assert.deepEqual((await node.capabilities({ ...target, kind: 'permissions' })).profiles.map(({ id }) => id), modes);
-  assert.equal((await node.settings({ ...target, summary: true })).modelScope, 'native-default');
-  assert.deepEqual(await node.changeSettings({ ...target, model: option.id, effort: 'low' }), { model: option.id, effort: 'low' });
+  const settings = { model: option.id, effort: 'low', permission: 'plan' };
+  await assert.rejects(node.changeSettings({ ...target, ...settings }), { status: 409 });
+  await assert.rejects(node.sendPrompt(entry.id, null, 'Keep the next turn queued', pane.key, null, settings), {
+    code: 'agent_composer_unavailable',
+  });
+  assert.deepEqual(commands, []);
+  assert.deepEqual(permissionKeys, []);
+  entry.state = 'idle';
+  assert.equal((await node.settings({ ...target, summary: true })).settingsReady, false);
+  footer = '? for shortcuts';
+  assert.equal(adapter.read(await node.agentScreen()), 'placeholder');
+  assert.equal((await node.settings({ ...target, summary: true })).settingsReady, true);
+  assert.equal((await node.sendPrompt(entry.id, null, 'Send from Workbench', pane.key, null, settings)).settingsApplied, true);
   assert.deepEqual(commands, ['/model gemini-4-carbon-low']);
-  assert.deepEqual(await node.changePermission({ ...target, permission: 'plan' }), { permission: 'plan' });
+  assert.deepEqual(permissionKeys, ['BTab']);
   assert.equal((await node.settings({ ...target, summary: true })).permission.id, 'plan');
-  await node.sendPrompt(entry.id, null, 'Send from Workbench', pane.key);
   assert.deepEqual(messages, ['Send from Workbench']);
   draft = hints[mode];
   await assert.rejects(node.sendPrompt(entry.id, null, 'Preserve the draft', pane.key), { code: 'agent_terminal_draft' });

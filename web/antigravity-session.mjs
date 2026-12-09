@@ -10,6 +10,7 @@ const maxMetadata = 64 * 1024;
 const separator = /^\s*─{8,}\s*$/u;
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const reasoning = /^(?:none|low|medium|high|xhigh|max)$/;
+const footerHint = /^(\? for shortcuts|[Ee]sc to (?:cancel|interrupt))(?=[ \t]|$)/u;
 const permissionHints = new Set([
   'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
   'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
@@ -30,13 +31,14 @@ function antigravityFrame(screen) {
   const view = composerFrame(screen, /^>(?: |$)/);
   if (!view) return null;
   const footer = view.rows[view.bottom + 1];
-  if (!/^\? for shortcuts(?:\s|$)/.test(footer || '')) return null;
-  return { ...view, footer };
+  const hint = footerHint.exec(footer || '')?.[0];
+  if (!hint) return null;
+  return { ...view, working: hint !== '? for shortcuts', status: footer.slice(hint.length) };
 }
 
 function antigravityComposer(screen) {
   const view = antigravityFrame(screen);
-  if (!view || view.rows.some((row) => /Eligibility check failed:|Account ineligible:|Do you trust the contents of this project\?|You are currently not signed in\./i.test(row))) return null;
+  if (!view || view.working || view.rows.some((row) => /Eligibility check failed:|Account ineligible:|Do you trust the contents of this project\?|You are currently not signed in\./i.test(row))) return null;
   if (view.cursor !== view.top + 1 || view.x !== 2 || view.input.length !== 1) return 'draft';
   const input = view.first.slice(1).trim();
   if (!input) return 'empty';
@@ -44,7 +46,7 @@ function antigravityComposer(screen) {
 }
 
 function antigravityScreenStatus(screen) {
-  const value = /^\? for shortcuts\s{2,}(\S.*?)\s*$/u.exec(antigravityFrame(screen)?.footer || '')?.[1];
+  const value = /^[ \t]{2,}(\S.*?)[ \t]*$/u.exec(antigravityFrame(screen)?.status || '')?.[1];
   if (!value) return {};
   const parts = value.split(/\s+·\s+/u);
   const effort = parts.length > 1 && reasoning.test(parts.at(-1)) ? parts.pop() : undefined;
@@ -139,11 +141,13 @@ export const antigravitySession = Object.freeze({
         kind: entry.kind, process: node.agentProcesses.get(entry), target: { pane_id: entry.pane?.pane },
       }, node.env);
       const visible = screen && antigravityScreenStatus(screen);
+      const working = entry.state === 'working' || Boolean(screen && antigravityFrame(screen)?.working);
       const ready = screen && ['empty', 'placeholder'].includes(antigravityComposer(screen))
         && live?.status.inputReady !== false;
-      return { ...live?.status, ...visible, modelWritable: Boolean(ready && visible.model),
-        permissionWritable: Boolean(ready && visible.model && visible.permission),
-        ...(visible?.model && { modelScope: 'native-default' }) };
+      return { ...live?.status, ...visible, settingsReady: Boolean(ready && !working),
+        modelWritable: working || Boolean(ready && visible.model),
+        permissionWritable: working || Boolean(ready && visible.model && visible.permission),
+        ...((working || visible?.model) && { modelScope: 'native-default' }) };
     },
   }),
   features: Object.freeze({ model: true, permission: true }),

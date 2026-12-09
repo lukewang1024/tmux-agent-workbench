@@ -1390,6 +1390,7 @@ export class LocalNode {
       ...((observation?.modelWritable === false || profile?.fixedModel || !operations.changeSettings
         || (adapter.controls?.observe && !observation)) && { modelWritable: false }),
       ...((observation?.permissionWritable === false || !operations.changePermission) && { permissionWritable: false }),
+      ...(typeof observation?.settingsReady === 'boolean' && { settingsReady: observation.settingsReady }),
       ...(observation?.modelScope && { modelScope: observation.modelScope }),
       ...(speedModes && { speedModes }),
       ...(!summary && models && { models }),

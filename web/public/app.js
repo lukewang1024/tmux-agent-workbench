@@ -2582,8 +2582,9 @@ function refreshChatStatus(force = false) {
       delete observed.error;
       if (Object.hasOwn(settings, 'inputBlock')) observed.inputBlock = settings.inputBlock;
       if (Object.hasOwn(settings, 'goal')) observed.goal = settings.goal;
-      if (typeof settings.modelWritable === 'boolean') observed.modelWritable = settings.modelWritable;
-      if (typeof settings.permissionWritable === 'boolean') observed.permissionWritable = settings.permissionWritable;
+      observed.modelWritable = settings.modelWritable;
+      observed.permissionWritable = settings.permissionWritable;
+      observed.settingsReady = settings.settingsReady;
       if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
@@ -2736,9 +2737,9 @@ async function showChatSettings() {
       effortLabel.hidden = !options.length;
     };
     const modelOptions = models.map((model) => modelPickerOption(model, t, { lowercase: true }));
-    const { pending: queued } = chatState.settings(key);
-    setPicker(modelPicker, t('model'), modelOptions, queued?.model || model, updateEfforts);
-    updateEfforts(modelPicker.value, queued?.effort ?? effort);
+    const { pending: queued, model: observed } = chatState.settings(key);
+    setPicker(modelPicker, t('model'), modelOptions, queued?.model || model || observed?.model, updateEfforts);
+    updateEfforts(modelPicker.value, queued?.effort ?? effort ?? observed?.effort);
     form.append(modelLabel, effortLabel);
     if (status.modelScope === 'native-default') form.append(make('p', 'sheet-note', t('agyModelDefault')));
     form.append(availability, error, submit);
@@ -2789,7 +2790,8 @@ function currentSettingsForm(view, form) {
 }
 
 function settingsReady() {
-  return Boolean(chatSession.view) && !activeChatStatus()?.inputBlock
+  const status = activeChatStatus();
+  return Boolean(chatSession.view) && !status?.inputBlock && status?.settingsReady !== false
     && ['idle', 'done'].includes(active.state) && !active.pane.inMode && !chatSession.busy;
 }
 

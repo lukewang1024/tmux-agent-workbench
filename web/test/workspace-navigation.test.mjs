@@ -2989,6 +2989,84 @@ test('conversation settings follow provider capabilities and use the same contro
   } finally { await page.close(); }
 });
 
+test('AGY queues model and permission choices during a turn and sends them with the next prompt', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const agent = { id: 'agy-fixture', kind: 'antigravity', title: 'Running AGY', chat: true, conversation: 'terminal',
+    thread: '01944000-1111-7777-aaaa-555555555555',
+    chatFeatures: { model: true, permission: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const models = [{ id: 'neon', label: 'Neon', efforts: [] }, { id: 'carbon', label: 'Carbon', efforts: [] }];
+  const profiles = [{ id: 'auto', mode: 'auto', labelKey: 'permission_autoShort' },
+    { id: 'plan', mode: 'plan', labelKey: 'permission_plan' }];
+  let state = 'unknown';
+  let selected = { model: 'neon', permission: profiles[0] };
+  const posts = [];
+  const initialize = Promise.withResolvers();
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname, searchParams } = new URL(request.url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [{ ...agent, state }],
+    }] } });
+    if (pathname === '/api/chat-settings' && request.method() === 'GET') {
+      const opening = state === 'unknown';
+      if (opening) initialize.resolve();
+      return route.fulfill({ json: { ...selected, inputReady: state === 'idle', settingsReady: state === 'idle',
+        ...(opening && { modelWritable: false, permissionWritable: false }),
+        ...(!searchParams.has('summary') && { models, modelScope: 'native-default' }) } });
+    }
+    if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+    if (request.method() === 'POST') {
+      const body = request.postDataJSON();
+      posts.push({ pathname, body });
+      if (pathname === '/api/prompt') {
+        selected = { model: body.settings.model, permission: profiles.find(({ id }) => id === body.settings.permission) };
+        return route.fulfill({ json: { submittedAt: Date.now(), settingsApplied: true } });
+      }
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await initialize.promise;
+    const form = page.locator('#sheet-body');
+    const picker = page.locator('#picker-options');
+    await page.locator('#chat-settings:disabled').waitFor();
+    await page.locator('#chat-permission:disabled').waitFor();
+    state = 'working';
+    await page.locator('#chat-status').getByText('Working', { exact: true }).waitFor();
+    await page.locator('#chat-settings').click();
+    await form.getByText('This selection applies to the next turn.').waitFor();
+    await form.getByRole('button', { name: 'Model · neon', exact: true }).click();
+    await picker.getByRole('button', { name: 'carbon', exact: true }).click();
+    await form.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#chat-permission').click();
+    await form.getByRole('button', { name: 'Permissions · Auto', exact: true }).click();
+    await picker.getByRole('button', { name: 'Plan', exact: true }).click();
+    await form.getByRole('button', { name: 'Queue change', exact: true }).click();
+    assert.deepEqual(posts, []);
+    await page.reload();
+    await page.locator('#chat-next-turn').waitFor();
+    await page.locator('#chat-settings.next-setting').waitFor();
+    await page.locator('#chat-permission.next-setting').waitFor();
+    state = 'idle';
+    await page.locator('#chat-input').fill('Use the queued settings');
+    await page.locator('#send').click();
+    await page.locator('#chat-next-turn').waitFor({ state: 'hidden' });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].pathname, '/api/prompt');
+    assert.equal(posts[0].body.text, 'Use the queued settings');
+    assert.equal(posts[0].body.settings.model, 'carbon');
+    assert.equal(posts[0].body.settings.permission, 'plan');
+  } finally { await page.close(); }
+});
+
 test('terminal-backed conversations retry or delete failed prompts without requesting Codex controls', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
