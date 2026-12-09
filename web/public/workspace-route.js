@@ -5,6 +5,7 @@ export const workspacePathPattern = new RegExp('^/(?:(agents|sessions)(?:/(' + r
   + '))?|(kanban|tasks)(?:/([1-9]\\d{0,15}))?)/?$');
 const prefix = 'workbench.navigation-v1/';
 const viewOptionsKey = prefix + 'options';
+const sidebarExpansionKey = prefix + 'sidebar-expansion';
 
 export function parseWorkspacePath(path) {
   const match = workspacePathPattern.exec(path);
@@ -41,6 +42,38 @@ export function readWorkspaceOptions(access) {
 
 export function writeWorkspaceOptions(access, options) {
   try { sessionStorage.setItem(viewOptionsKey, JSON.stringify({ access, options })); } catch {}
+}
+
+export function readSidebarExpansion(access) {
+  if (!access) return null;
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try {
+      const saved = JSON.parse(window[name].getItem(sidebarExpansionKey));
+      if (saved?.access === access) return saved.expansion;
+    } catch {}
+  }
+  return null;
+}
+
+export function writeSidebarExpansion(access, expansion) {
+  if (!access) return;
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try {
+      window[name].setItem(sidebarExpansionKey, JSON.stringify({ access, expansion }));
+      return;
+    } catch {}
+  }
+}
+
+export function clearSidebarExpansion(access) {
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try {
+      const storage = window[name];
+      if (!access || JSON.parse(storage.getItem(sidebarExpansionKey))?.access === access) {
+        storage.removeItem(sidebarExpansionKey);
+      }
+    } catch {}
+  }
 }
 
 export function clearWorkspaceViews() {

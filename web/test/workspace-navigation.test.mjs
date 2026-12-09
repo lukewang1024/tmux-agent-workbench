@@ -702,7 +702,7 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
   }
 });
 
-test('Sidebar expansion and collapse survive reload and switching between Agents and Sessions', {
+test('Sidebar expansion and collapse survive reopening the app, reload, and switching views', {
   skip: !playwright, timeout: 25_000,
 }, async (t) => {
   const pane = (n, session, window) => ({ key: '1.2.' + n + '.4', pane: '%' + n, session, window, index: 0 });
@@ -725,44 +725,50 @@ test('Sidebar expansion and collapse survive reload and switching between Agents
       sessionRows: sessions.map(({ id }) => id), pinnedSessions: [sessions[0].id],
     },
   } : {});
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-  page.setDefaultTimeout(5000);
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  context.setDefaultTimeout(5000);
+  let page = await context.newPage();
+  const groups = () => page.locator('#groups');
+  const toggleOwner = () => groups().locator('.direction-toggle');
+  const executorRow = () => groups().getByText(executor.title, { exact: true });
+  const reopen = async (route) => {
+    await page.close();
+    page = await context.newPage();
+    await page.goto(origin + route);
+  };
   try {
-    const groups = page.locator('#groups');
-    const toggleOwner = groups.locator('.direction-toggle');
-    const executorRow = groups.getByText(executor.title, { exact: true });
     await page.goto(origin + '/agents');
-    await toggleOwner.press('Enter');
-    await executorRow.waitFor();
-    await page.reload();
-    await executorRow.waitFor();
+    await toggleOwner().press('Enter');
+    await executorRow().waitFor();
+    await reopen('/agents');
+    await executorRow().waitFor();
 
     await page.goto(origin + '/sessions');
-    const sessionButton = (title) => groups.locator('.session-record .record-open').filter({ hasText: title });
-    const windowButton = (title) => groups.locator('.session-window .record-open').filter({ hasText: title });
-    await groups.locator('.pinned-records .session-record .record-open').filter({ hasText: 'Pinned session' }).click();
+    const sessionButton = (title) => groups().locator('.session-record .record-open').filter({ hasText: title });
+    const windowButton = (title) => groups().locator('.session-window .record-open').filter({ hasText: title });
+    await groups().locator('.pinned-records .session-record .record-open').filter({ hasText: 'Pinned session' }).click();
     await sessionButton('Regular session').click();
-    const pinnedWindow = windowButton('Pinned session window 0');
-    await pinnedWindow.click();
-    const pinnedPane = groups.locator('.pinned-records .session-pane');
-    await pinnedPane.waitFor();
-    await page.reload();
-    await pinnedPane.waitFor();
+    const pinnedWindow = () => windowButton('Pinned session window 0');
+    await pinnedWindow().click();
+    const pinnedPane = () => groups().locator('.pinned-records .session-pane');
+    await pinnedPane().waitFor();
+    await reopen('/sessions');
+    await pinnedPane().waitFor();
     await windowButton('Regular session window 0').waitFor();
-    await pinnedWindow.click();
+    await pinnedWindow().click();
     await sessionButton('Regular session').click();
     await page.reload();
-    await pinnedWindow.waitFor();
-    assert.equal(await pinnedPane.count(), 0);
+    await pinnedWindow().waitFor();
+    assert.equal(await pinnedPane().count(), 0);
     assert.equal(await windowButton('Regular session window 0').count(), 0);
 
     await page.goto(origin + '/agents');
-    await executorRow.waitFor();
-    await toggleOwner.press('Enter');
-    await page.reload();
-    await toggleOwner.waitFor();
-    assert.equal(await executorRow.count(), 0);
-  } finally { await page.close(); }
+    await executorRow().waitFor();
+    await toggleOwner().press('Enter');
+    await reopen('/agents');
+    await toggleOwner().waitFor();
+    assert.equal(await executorRow().count(), 0);
+  } finally { await context.close(); }
 });
 
 test('closing a pinned Agent never flashes its Terminal fallback', {

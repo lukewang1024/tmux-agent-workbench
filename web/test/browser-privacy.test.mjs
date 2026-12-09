@@ -547,6 +547,11 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
   const { page, errors } = await harness.page();
   await openChat(page, origin);
   await seedDraft(page);
+  const expansionKey = 'workbench.navigation-v1/sidebar-expansion';
+  await page.evaluate((key) => {
+    const access = localStorage.getItem('workbench.session-view');
+    localStorage.setItem(key, JSON.stringify({ access, expansion: { teams: ['local/fixture'] } }));
+  }, expansionKey);
   await page.reload();
   await openChat(page, origin);
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
@@ -573,6 +578,7 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
   harness.session('offline');
   await page.locator('#connection-overlay').waitFor({ timeout: 12_000 });
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
+  assert.ok(await page.evaluate((key) => localStorage.getItem(key), expansionKey));
   assert.equal(await page.locator('#messages').getByText('Private response').count(), 1);
   assert.equal(await page.evaluate((key) => Boolean(localStorage.getItem(key)), chatPrefix + 'draft/' + key), true);
 
@@ -584,6 +590,7 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
   harness.session('revoked');
   await assertCleared(page);
   await assertCleared(sibling.page);
+  assert.equal(await page.evaluate((key) => localStorage.getItem(key), expansionKey), null);
   await page.goBack();
   await page.waitForFunction(() => history.state === null);
   await page.reload();

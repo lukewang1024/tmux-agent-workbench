@@ -45,8 +45,9 @@ import { mountSideTerminal, TerminalView } from './terminal.js?v=WORKBENCH_CACHE
 import { mountTooltips } from './tooltips.js?v=WORKBENCH_CACHE_VERSION';
 import { WorkspaceChanges } from './workspace-changes.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceLayout, singleColumnQuery } from './workspace-layout.js?v=WORKBENCH_CACHE_VERSION';
-import { clearWorkspaceViews, parseWorkspacePath, readWorkspaceOptions, readWorkspaceView,
-  writeWorkspaceOptions, writeWorkspaceView } from './workspace-route.js?v=WORKBENCH_CACHE_VERSION';
+import { clearSidebarExpansion, clearWorkspaceViews, parseWorkspacePath, readSidebarExpansion,
+  readWorkspaceOptions, readWorkspaceView, writeSidebarExpansion, writeWorkspaceOptions,
+  writeWorkspaceView } from './workspace-route.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceSearch } from './workspace-search.js?v=WORKBENCH_CACHE_VERSION';
 
 const { language, messages } = WORKBENCH_LOCALE;
@@ -524,6 +525,7 @@ function connectionChanged({ reachable, session }) {
     if (firstCheck) {
       chatState.forget();
       clearWorkspaceViews();
+      clearSidebarExpansion();
       chatInput.value = '';
       if (history.state?.workbench || parseWorkspacePath(location.pathname)?.reference) {
         stripHistoryReferences();
@@ -728,7 +730,7 @@ function restoreWorkspaceView() {
   opened = Boolean(key && saved.opened);
   if (route === 'sessions' && key && saved.pane) selectedPane.set(key, saved.pane);
   pendingWorkspaceView = null;
-  paintWorkspace({ revealDirection: Boolean(key && !readWorkspaceOptions(accessView).sidebarExpansion) });
+  paintWorkspace({ revealDirection: Boolean(key && !readSidebarExpansion(accessView)) });
   const terminal = route === 'agents' && restoreAgentTerminal(saved.agentTerminal);
   writeHistoryView('replaceState', { ...historyView(Boolean(saved.up)), ...(terminal && { agentTerminal: terminal, panelOpen: true }) });
   paintDetailBack();
@@ -744,13 +746,15 @@ function selectWorkspaceLocation(url) {
   pendingWorkspaceView = cached?.route === route ? cached : null;
   scope = pendingWorkspaceView?.scope || 'all';
   const options = readWorkspaceOptions(accessView);
-  // Older views stored session branches under their route reference.
-  restoreSidebarExpansion(options.sidebarExpansion ?? pendingWorkspaceView ?? undefined);
+  const savedExpansion = readSidebarExpansion(accessView);
+  // Migrate the per-tab state left by older versions.
+  const previousExpansion = options.sidebarExpansion ?? (pendingWorkspaceView?.sessions && pendingWorkspaceView);
+  restoreSidebarExpansion(savedExpansion ?? previousExpansion ?? undefined);
+  if (!savedExpansion && previousExpansion) saveSidebarExpansion();
   hiddenMachines.clear();
   for (const id of Array.isArray(options.hiddenMachines) ? options.hiddenMachines : []) hiddenMachines.add(id);
   agentTreeMode = ['unified', 'machines'].includes(options.agentTreeMode) ? options.agentTreeMode : undefined;
   onlyUnsent = options.onlyUnsent === true;
-  if (!options.sidebarExpansion && pendingWorkspaceView?.sessions) saveWorkspaceOptions();
   opened = false;
   if (pendingWorkspaceView || parsed?.reference || completionFromHash(url.hash)) selection.set(route, null);
   else selection.delete(route);
@@ -865,10 +869,13 @@ function paintHeader() {
 }
 
 function saveWorkspaceOptions() {
-  writeWorkspaceOptions(accessView, {
-    hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent,
-    sidebarExpansion: { teams: [...expandedTeams], sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
-      sessionWindows: [...expandedSessionWindows] },
+  writeWorkspaceOptions(accessView, { hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent });
+}
+
+function saveSidebarExpansion() {
+  writeSidebarExpansion(accessView, {
+    teams: [...expandedTeams], sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
+    sessionWindows: [...expandedSessionWindows],
   });
 }
 
@@ -1017,7 +1024,7 @@ function records(machine) {
 function revealTeam(key) {
   if (expandedTeams.has(key)) return;
   expandedTeams.add(key);
-  saveWorkspaceOptions();
+  saveSidebarExpansion();
 }
 
 function revealSelectedTeam(machine, selected) {
@@ -1662,13 +1669,13 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     if (!item.windows?.length) return;
     if (sessions.has(key)) sessions.delete(key);
     else sessions.add(key);
-    saveWorkspaceOptions();
+    saveSidebarExpansion();
     paintCollection();
   };
   function toggleTeam() {
     if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
     else expandedTeams.add(teamKey);
-    saveWorkspaceOptions();
+    saveSidebarExpansion();
     paintWorkspace();
   }
   const draftKey = unsentKey(item);
@@ -1969,7 +1976,7 @@ function openSearchResult({ node, id, pane, route: target, name }) {
   if (target === 'sessions') {
     const key = recordKey(item);
     expandedSessions.add(key);
-    saveWorkspaceOptions();
+    saveSidebarExpansion();
     paintCollection();
     agentGroups.querySelector(`.group > .session-record > .record-title-group [data-record="${CSS.escape(key)}"]`)
       ?.focus();
@@ -2248,7 +2255,7 @@ function renderSessionTree(session) {
       focusId, expanded,
       open() {
         expandedSessionWindows.set(focusId, !expanded);
-        saveWorkspaceOptions();
+        saveSidebarExpansion();
         paintCollection();
       },
       menu: canWrite() && typeof window.canClose === 'boolean' ? (row, actions) => itemMenu(row, (anchor, trigger) => {
@@ -4590,7 +4597,7 @@ function createShell(kind, payload, form, profile) {
       if (alreadyOpen) rememberWorkspaceView();
       expandedSessions.add(key);
       expandedSessionWindows.set(key + '/window/' + pane.window, true);
-      saveWorkspaceOptions();
+      saveSidebarExpansion();
       selectedPane.set(key, pane.key);
       if (alreadyOpen) {
         paintWorkspace();
@@ -4860,6 +4867,7 @@ function signedOn(direct = false, restoreDrafts = false) {
 
 function signedOut() {
   nextAuthGeneration();
+  clearSidebarExpansion(accessView);
   accessView = null;
   sessionMarker(sessionViewKey, null);
   signedIn = false;
