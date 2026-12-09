@@ -340,19 +340,23 @@ impl ManifestSet {
         title: &str,
     ) -> Classification {
         let manifest = self.get(kind);
-        // The startup picker is placed at the top of an otherwise blank
-        // viewport. A tall pane can put it outside the usual bottom sample.
-        // Check the visible viewport only, excluding tmux scrollback.
-        if kind == AgentKind::Codex
-            && content.trim().is_empty()
-            && let Ok(visible) = tmux.capture_visible(pane, 16_384)
-        {
+        let sampled = manifest.classify(content, title);
+        // Codex's startup picker and Antigravity's composer can sit above
+        // the bottom sample in tall panes. Read the visible viewport only.
+        let check_viewport = match kind {
+            AgentKind::Codex => content.trim().is_empty(),
+            AgentKind::Antigravity => sampled.rule_id.is_none(),
+            _ => false,
+        };
+        if check_viewport && let Ok(visible) = tmux.capture_visible(pane, 16_384) {
             let screen = manifest.classify(&visible, title);
-            if screen.is_hook_review() {
+            if screen.is_hook_review()
+                || (kind == AgentKind::Antigravity && screen.state != BaseState::Unknown)
+            {
                 return screen;
             }
         }
-        manifest.classify(content, title)
+        sampled
     }
 
     pub fn aliases(&self) -> HashMap<String, AgentKind> {

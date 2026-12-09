@@ -168,6 +168,33 @@ def main():
                     assert close_group(session, pane).returncode != 0
                     assert close(pane, row["instance_id"]).returncode == 0
                     tmux("kill-pane", "-t", pane)
+            agy = root / "agy"
+            shutil.copy2(agent, agy)
+            for height in (76, 42):
+                pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", "observe", "exec /bin/sh -i")
+                tmux("resize-window", "-t", pane, "-x", "120", "-y", str(height))
+                bar = "─" * 120
+                footer = "? for shortcuts              auto · Gemini 4 Neon · high"
+                screen = r"\033[2J\033[H" + r"\n".join((bar, "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", bar, footer))
+                tmux("send-keys", "-t", pane, "-l",
+                     "printf %b " + shlex.quote(screen) + "; exec " + shlex.quote(str(agy)))
+                tmux("send-keys", "-t", pane, "Enter")
+                for _ in range(40):
+                    row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
+                    if row:
+                        break
+                    time.sleep(.05)
+                assert row and row["kind"] == "antigravity", row
+                viewport = subprocess.check_output(
+                    ["tmux", "-S", socket, "capture-pane", "-pt", pane],
+                    env=env, text=True, timeout=5,
+                )
+                sample = "\n".join(viewport.splitlines()[-40:])
+                assert footer in viewport and (footer in sample) == (height == 42)
+                assert "Auto mode:" not in sample
+                assert row["display_state"] == "idle" and row["rule_id"] == "agy-idle", row
+                tmux("kill-pane", "-t", pane)
+
             spare, shell = tmux("new-session", "-d", "-s", "spare", "-PF",
                                 "#{session_id} #{pane_id}", "exec /bin/sh -i").split()
             assert close_group(spare, shell, key="1.2.3.4").returncode != 0
