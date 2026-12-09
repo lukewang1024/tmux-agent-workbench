@@ -1,3 +1,5 @@
+import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
+
 const holdTime = 500;
 const dragTolerance = 12;
 
@@ -32,7 +34,7 @@ export function bindChatSpeed(control, change) {
   control.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
-    if (!event.repeat && !control.disabled) change(action(event.key === 'Enter' && event.shiftKey));
+    if (!event.repeat && !control.disabled) change(action(shortcuts.ultrafast.matches(event)));
   });
   control.addEventListener('click', (event) => {
     // Pointer gestures and keyboard presses are handled above. Retain

@@ -73,6 +73,13 @@ export function agentListItem(item, options) {
     menu: (item.terminatedAt ? dismissable : canPin || hasAgent || (item.sessionRecord && typeof item.canClose === 'boolean'))
       ? mountMenu : null,
   });
-  row.querySelector('.record-open').dataset.record = key;
+  const primary = row.querySelector('.record-open');
+  primary.dataset.record = key;
+  if (options.unsentKey) {
+    const badge = make('span', 'record-unsent', t('unsentBadge'));
+    badge.dataset.unsentConversation = options.unsentKey;
+    badge.hidden = !options.unsent;
+    primary.append(badge);
+  }
   return row;
 }

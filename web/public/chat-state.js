@@ -157,13 +157,18 @@ function queuedSettings(model, permission) {
 
 export class ChatState {
   #storage;
+  #onUnsentChange;
   #drafts = new Map();
   #deliveries = new Map();
+  #unsent = new Set();
   #pendingSettings = new Map();
   #models = new Map();
   #permissions = new Map();
 
-  constructor(storage) { this.#storage = storage; }
+  constructor(storage, onUnsentChange) {
+    this.#storage = storage;
+    this.#onUnsentChange = onUnsentChange;
+  }
 
   #persist(key, value) {
     try {
@@ -178,6 +183,10 @@ export class ChatState {
     this.#pendingSettings.clear();
     this.#models.clear();
     this.#permissions.clear();
+    if (this.#unsent.size) {
+      this.#unsent.clear();
+      this.#onUnsentChange?.();
+    }
   }
 
   forget() {
@@ -224,7 +233,21 @@ export class ChatState {
         const failed = queue.entries.findLast((entry) => entry.state === 'failed');
         if (failed && !this.#drafts.has(key)) this.saveDraft(key, failed.text, failed.id, failed.images, failed.quote);
       }
+      for (const key of this.#drafts.keys()) this.#syncUnsent(key);
+      for (const key of this.#deliveries.keys()) this.#syncUnsent(key);
     } catch {}
+  }
+
+  hasUnsent(key) { return this.#unsent.has(key); }
+
+  #syncUnsent(key) {
+    const draft = this.#drafts.get(key);
+    const unsent = Boolean(draft?.text.trim() || draft?.images?.length
+      || this.deliveries(key).some(({ state }) => state === 'failed'));
+    if (unsent === this.#unsent.has(key)) return;
+    if (unsent) this.#unsent.add(key);
+    else this.#unsent.delete(key);
+    this.#onUnsentChange?.();
   }
 
   draft(key) { return this.#drafts.get(key)?.text || ''; }
@@ -237,6 +260,7 @@ export class ChatState {
     if (draft) this.#drafts.set(key, draft);
     else this.#drafts.delete(key);
     this.#persist(draftPrefix + key, draft);
+    this.#syncUnsent(key);
   }
 
   saveDraft(key, text, retry, images = this.draftImages(key), quote = this.draftQuote(key)) {
@@ -327,6 +351,8 @@ export class ChatState {
       } else this.#deliveries.set(key, queue);
       this.#deliveries.delete(previous);
     }
+    this.#syncUnsent(previous);
+    this.#syncUnsent(key);
   }
 
   #queue(key) {
@@ -371,6 +397,7 @@ export class ChatState {
     this.#persist(deliveryPrefix + entry.id, entry);
     const clearDraft = replaceDraft || this.#drafts.get(key)?.retry === entry.id;
     if (clearDraft) this.clearDraft(key);
+    else this.#syncUnsent(key);
     return { entry, clearDraft };
   }
 
@@ -380,6 +407,7 @@ export class ChatState {
     if (Number.isSafeInteger(after) && after >= 0) entry.after = after;
     if (Number.isFinite(submittedAt)) entry.startedAt = submittedAt;
     this.#persist(deliveryPrefix + entry.id, entry);
+    this.#syncUnsent(entry.key);
   }
 
   failed(entry, message, code) {
@@ -389,6 +417,7 @@ export class ChatState {
     entry.errorCode = code;
     this.#persist(deliveryPrefix + entry.id, entry);
     if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
+    else this.#syncUnsent(entry.key);
     return true;
   }
 
@@ -402,6 +431,7 @@ export class ChatState {
     this.#persist(deliveryPrefix + entry.id, null);
     const draftCleared = this.#drafts.get(entry.key)?.retry === entry.id;
     if (draftCleared) this.clearDraft(entry.key);
+    else this.#syncUnsent(entry.key);
     return { draftCleared };
   }
 
@@ -433,6 +463,7 @@ export class ChatState {
       result.changed = true;
     }
     if (!queue.entries.length) this.#deliveries.delete(key);
+    this.#syncUnsent(key);
     return result;
   }
 }

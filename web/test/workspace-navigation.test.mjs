@@ -702,6 +702,88 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
   }
 });
 
+test('Sidebar expansion and collapse survive reopening the app, reload, and switching views', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const pane = (n, session, window) => ({ key: '1.2.' + n + '.4', pane: '%' + n, session, window, index: 0 });
+  const owner = { id: 'direction', title: 'Sidebar owner', expert: true, kind: 'codex', state: 'idle',
+    pane: pane(1, '$1', '@1') };
+  const executor = { id: 'executor', title: 'Sidebar executor', kind: 'codex', state: 'idle', pane: pane(2, '$1', '@2') };
+  const sessions = ['Pinned session', 'Regular session'].map((title, index) => {
+    const session = '$' + (index + 2);
+    const windows = [0, 1].map((number) => {
+      const id = '@' + (index * 2 + number + 3);
+      return { id, index: number, title: title + ' window ' + number, panes: [pane(index * 2 + number + 3, session, id)] };
+    });
+    return { id: session, title, state: 'idle', agentCount: 0, windows, pane: windows[0].panes[0] };
+  });
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
+    snapshotAvailable: true, agents: [owner, executor], pinnedAgents: [owner], sessions,
+    sidebar: {
+      agentRows: [{ id: owner.id, team: { direction: true, workers: 1, blocked: 0, done: 0 } },
+        { id: executor.id, worker: { direction: true, title: executor.title } }],
+      sessionRows: sessions.map(({ id }) => id), pinnedSessions: [sessions[0].id],
+    },
+  } : {});
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  context.setDefaultTimeout(5000);
+  let page = await context.newPage();
+  const groups = () => page.locator('#groups');
+  const toggleOwner = () => groups().locator('.direction-toggle');
+  const executorRow = () => groups().getByText(executor.title, { exact: true });
+  const reopen = async (route) => {
+    await page.close();
+    page = await context.newPage();
+    await page.goto(origin + route);
+  };
+  try {
+    await page.goto(origin + '/agents');
+    await toggleOwner().press('Enter');
+    await executorRow().waitFor();
+    await reopen('/agents');
+    await executorRow().waitFor();
+
+    await page.goto(origin + '/sessions');
+    const sessionButton = (title) => groups().locator('.session-record .record-open').filter({ hasText: title });
+    const windowButton = (title) => groups().locator('.session-window .record-open').filter({ hasText: title });
+    await groups().locator('.pinned-records .session-record .record-open').filter({ hasText: 'Pinned session' }).click();
+    await sessionButton('Regular session').click();
+    const pinnedWindow = () => windowButton('Pinned session window 0');
+    await pinnedWindow().click();
+    const pinnedPane = () => groups().locator('.pinned-records .session-pane');
+    await pinnedPane().waitFor();
+    await reopen('/sessions');
+    await pinnedPane().waitFor();
+    await windowButton('Regular session window 0').waitFor();
+    await pinnedWindow().click();
+    await sessionButton('Regular session').click();
+    await page.reload();
+    await pinnedWindow().waitFor();
+    assert.equal(await pinnedPane().count(), 0);
+    assert.equal(await windowButton('Regular session window 0').count(), 0);
+
+    await page.goto(origin + '/agents');
+    await executorRow().waitFor();
+    await toggleOwner().press('Enter');
+    await reopen('/agents');
+    await toggleOwner().waitFor();
+    assert.equal(await executorRow().count(), 0);
+  } finally { await context.close(); }
+});
+
+async function assertSheetAction(button, height) {
+  await button.waitFor();
+  const { minHeight, fontSize, width, rowWidth } = await button.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { minHeight: parseFloat(style.minHeight), fontSize: parseFloat(style.fontSize),
+      width: element.offsetWidth, rowWidth: element.closest('.sheet-actions').clientWidth };
+  });
+  assert.equal(minHeight, height);
+  assert.equal(fontSize, 13);
+  assert.ok(width < rowWidth);
+  if (height === 44) assert.ok(width >= 44);
+}
+
 test('closing a pinned Agent never flashes its Terminal fallback', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -711,9 +793,10 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   const other = { id: '@7', title: 'Other terminal', kind: 'shell',
     pane: { ...pane, key: '1.2.5.4', pane: '%5', window: '@7' } };
   let stage = 'live';
+  let resumed = false;
   const { origin, browser } = await fixture(t, (method, input) => {
     if (method === 'catalog') {
-      const agents = stage === 'live' ? [agent] : [];
+      const agents = stage === 'live' ? [resumed && input.fresh ? { ...agent, state: 'working' } : agent] : [];
       const checkpoint = { ...other, title: other.title + ' ' + stage };
       const pinnedAgents = stage === 'live' ? [agent, checkpoint]
         : stage === 'closing' ? [terminal, checkpoint] : [checkpoint];
@@ -731,8 +814,16 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     const first = pinned.locator('.record-row').filter({ hasText: agent.title });
     await first.locator('.item-menu').click();
     const close = page.locator('#overlay').getByRole('button', { name: 'Close Agent', exact: true });
-    await close.click();
-    await close.click();
+    resumed = true;
+    const [stale] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    assert.equal(stale.status(), 409);
+    assert.equal(stage, 'live');
+    await first.waitFor();
+    resumed = false;
+    await first.locator('.item-menu').click();
+    const [closed] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    assert.ok(closed.ok());
+    assert.equal(await page.locator('#overlay .sheet-actions').count(), 0);
     await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
     assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
     assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
@@ -744,7 +835,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
-test('Agent close allows every state and confirms higher-risk stops twice', {
+test('idle and done Agents close directly while higher-risk stops keep touch-sized confirmations', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
@@ -774,21 +865,27 @@ test('Agent close allows every state and confirms higher-risk stops twice', {
         await close.tap();
       };
       const before = requests.length;
-      await open();
-      if (current.state !== 'idle') {
-        await close.tap();
-        await closeAnyway.waitFor();
-        assert.equal(requests.length, before);
-        if (current.state === 'unknown') {
-          assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
-          await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
-          assert.equal(requests.length, before);
-          await open();
-          await close.tap();
-        }
+      if (current.state === 'idle' || current.state === 'done') {
+        const [response] = await Promise.all([page.waitForResponse('**/api/close'), open()]);
+        assert.ok(response.ok());
+        assert.equal(requests.length, before + 1);
+        assert.equal(requests.at(-1).agent, current.id);
+        assert.equal(await modal.locator('.sheet-actions').count(), 0);
+        continue;
       }
-      const confirm = current.state === 'idle' ? close : closeAnyway;
-      const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
+      await open();
+      await assertSheetAction(close, 44);
+      await close.tap();
+      await closeAnyway.waitFor();
+      assert.equal(requests.length, before);
+      if (current.state === 'unknown') {
+        assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
+        await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
+        assert.equal(requests.length, before);
+        await open();
+        await close.tap();
+      }
+      const [response] = await Promise.all([page.waitForResponse('**/api/close'), closeAnyway.tap()]);
       assert.ok(response.ok());
       assert.equal(requests.length, before + 1);
       assert.equal(requests.at(-1).agent, current.id);
@@ -850,6 +947,7 @@ test('closing a direction confirms its current Executors and hides only manually
   remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
   await startClose(owner.title);
   await sheet.getByText(/Also closes 2 active Executors/).waitFor();
+  await assertSheetAction(close('Close direction'), 34);
   await close('Cancel').click();
   assert.deepEqual(requests, []);
   assert.equal(await row(owner.title).isVisible(), true);
@@ -2045,6 +2143,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await pick(/^Model · /, 'Custom model');
     await editor.getByRole('textbox', { name: 'Custom model' }).fill('my-codex-model');
     assert.equal(await editor.getByRole('button', { name: 'Reasoning effort · CLI default for this model' }).isDisabled(), true);
+    await assertSheetAction(editor.getByRole('button', { name: 'Cancel', exact: true }), 34);
+    await assertSheetAction(editor.getByRole('button', { name: 'Use this configuration' }), 34);
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     assert.equal(await choose.getAttribute('aria-expanded'), 'false');
     await sheet.getByText(/Custom · Codex · my-codex-model · YOLO/).waitFor();
@@ -2065,6 +2165,7 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await sheet.getByText(/Custom · Codex · gpt-6.2-sol · high · YOLO · Default/).waitFor();
 
     await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
+    await assertSheetAction(sheet.getByRole('button', { name: 'New Direction', exact: true }), 34);
     await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
     const progress = page.locator('.creation-progress:popover-open');
     await progress.getByText('Starting Agent on Fixture…').waitFor();
@@ -2119,6 +2220,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
       await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
+      await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), 44);
+      await assertSheetAction(parent.getByRole('button', { name: 'New Direction', exact: true }), 44);
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
@@ -2769,19 +2872,21 @@ test('recorded skills open in the side panel on demand on desktop and touch', {
   }
 });
 
-test('a working Codex conversation explains tmux copy mode and recovers its draft', {
+test('a working Codex conversation shows and dismisses tmux command output without losing its draft', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 }, serviceWorkers: 'block' });
   page.setDefaultTimeout(7000);
-  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', inMode: true };
-  const agent = { id: 'codex-copy-mode', kind: 'codex', title: 'Copy mode fixture',
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5', inMode: true, terminalMode: 'view-mode' };
+  const agent = { id: 'codex-tmux-output', kind: 'codex', title: 'tmux output fixture',
     state: 'working', chat: true, thread: '01944000-1111-7777-aaaa-555555555555', pane };
   const writes = [];
+  const exits = [];
+  const output = "'exit 7' returned 7";
   await page.routeWebSocket('**/api/terminal?*', (socket) => {
     assert.equal(new URL(socket.url()).searchParams.get('pane'), pane.key);
-    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: true }));
+    socket.send(JSON.stringify({ initial: Buffer.from(output).toString('base64'), cols: 80, rows: 24, writable: true }));
   });
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
@@ -2791,6 +2896,12 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
     }] } });
     if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
     if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !pane.inMode } });
+    if (path === '/api/terminal-mode') {
+      exits.push(route.request().postDataJSON());
+      pane.inMode = false;
+      delete pane.terminalMode;
+      return route.fulfill({ json: {} });
+    }
     if (path === '/api/prompt') {
       writes.push(route.request().postDataJSON().text);
       return route.fulfill({ json: { submittedAt: Date.now() } });
@@ -2801,9 +2912,9 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await page.locator('#chat-status').getByText('Working', { exact: true }).waitFor();
-    await page.locator('#chat-blocked-message').getByText(/Exit the tmux terminal mode/).waitFor();
+    await page.locator('#chat-blocked-message').getByText(/tmux is showing command output/).waitFor();
     const input = page.locator('#chat-input');
-    await input.fill('Send after leaving copy mode');
+    await input.fill('Send after dismissing tmux output');
     assert.equal(await page.locator('#send').isDisabled(), true);
     assert.equal(await page.locator('#stop-agent').isVisible(), false);
     await input.press('Enter');
@@ -2811,13 +2922,15 @@ test('a working Codex conversation explains tmux copy mode and recovers its draf
 
     await page.locator('#chat-open-terminal').click();
     await page.locator('#link-panel .side-terminal').waitFor();
-    pane.inMode = false;
+    await page.locator('#link-panel .xterm-rows').getByText(output, { exact: true }).waitFor();
     await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+    await page.locator('#chat-exit-mode').click();
+    assert.deepEqual(exits, [{ node: 'local', pane: pane.key, mode: 'view-mode' }]);
     await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
-    assert.equal(await input.inputValue(), 'Send after leaving copy mode');
+    assert.equal(await input.inputValue(), 'Send after dismissing tmux output');
     await page.locator('#send').click();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
-    assert.deepEqual(writes, ['Send after leaving copy mode']);
+    assert.deepEqual(writes, ['Send after dismissing tmux output']);
   } finally { await page.close(); }
 });
 
@@ -2879,11 +2992,13 @@ test('conversation settings follow provider capabilities and use the same contro
     await picker.getByRole('button', { name: 'example Load 156%', exact: true }).click();
     await form.getByRole('button', { name: 'Context mode · standard' }).click();
     await page.locator('#picker-options').getByRole('button', { name: 'max', exact: true }).click();
+    await assertSheetAction(form.getByRole('button', { name: 'Apply', exact: true }), 34);
     await form.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.locator('#chat-settings-label').getByText('example · max', { exact: true }).waitFor();
     await page.locator('#chat-permission').click();
     await form.getByRole('button', { name: 'Permissions · Provider default' }).click();
     await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
+    await assertSheetAction(form.getByRole('button', { name: 'Apply', exact: true }), 34);
     await form.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.locator('#chat-permission-label').getByText('Plan', { exact: true }).waitFor();
     const speed = page.locator('#chat-speed');
@@ -2891,6 +3006,85 @@ test('conversation settings follow provider capabilities and use the same contro
     await speed.press('Shift+Enter');
     await page.locator('#chat-settings-label').getByText('example · max · fast', { exact: true }).waitFor();
     assert.deepEqual(writes, [['/api/chat-settings', 'max'], ['/api/chat-permission', 'plan'], ['/api/chat-speed', 'toggle']]);
+  } finally { await page.close(); }
+});
+
+test('AGY queues model and permission choices during a turn and sends them with the next prompt', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const agent = { id: 'agy-fixture', kind: 'antigravity', title: 'Running AGY', chat: true, conversation: 'terminal',
+    thread: '01944000-1111-7777-aaaa-555555555555',
+    chatFeatures: { model: true, permission: true },
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const models = [{ id: 'neon', label: 'Neon', efforts: [] }, { id: 'carbon', label: 'Carbon', efforts: [] }];
+  const profiles = [{ id: 'auto', mode: 'auto', labelKey: 'permission_autoShort' },
+    { id: 'plan', mode: 'plan', labelKey: 'permission_plan' }];
+  let state = 'unknown';
+  let selected = { model: 'neon', permission: profiles[0] };
+  const posts = [];
+  const initialize = Promise.withResolvers();
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname, searchParams } = new URL(request.url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [{ ...agent, state }],
+    }] } });
+    if (pathname === '/api/chat-settings' && request.method() === 'GET') {
+      const opening = state === 'unknown';
+      if (opening) initialize.resolve();
+      return route.fulfill({ json: { ...selected, inputReady: state === 'idle', settingsReady: state === 'idle',
+        ...(opening && { modelWritable: false, permissionWritable: false }),
+        ...(!searchParams.has('summary') && { models, modelScope: 'native-default' }) } });
+    }
+    if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
+    if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+    if (request.method() === 'POST') {
+      const body = request.postDataJSON();
+      posts.push({ pathname, body });
+      if (pathname === '/api/prompt') {
+        selected = { model: body.settings.model, permission: profiles.find(({ id }) => id === body.settings.permission) };
+        return route.fulfill({ json: { submittedAt: Date.now(), settingsApplied: true } });
+      }
+    }
+    return route.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await initialize.promise;
+    const form = page.locator('#sheet-body');
+    const picker = page.locator('#picker-options');
+    await page.locator('#chat-settings:disabled').waitFor();
+    await page.locator('#chat-permission:disabled').waitFor();
+    state = 'working';
+    await page.locator('#chat-status').getByText('Working', { exact: true }).waitFor();
+    await page.locator('#chat-settings').click();
+    await form.getByText('This selection applies to the next turn.').waitFor();
+    await form.getByRole('button', { name: 'Model · neon', exact: true }).click();
+    await picker.getByRole('button', { name: 'carbon', exact: true }).click();
+    await form.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#chat-permission').click();
+    await form.getByRole('button', { name: 'Permissions · Auto', exact: true }).click();
+    await picker.getByRole('button', { name: 'Plan', exact: true }).click();
+    await assertSheetAction(form.getByRole('button', { name: 'Queue change', exact: true }), 34);
+    await form.getByRole('button', { name: 'Queue change', exact: true }).click();
+    assert.deepEqual(posts, []);
+    await page.reload();
+    await page.locator('#chat-next-turn').waitFor();
+    await page.locator('#chat-settings.next-setting').waitFor();
+    await page.locator('#chat-permission.next-setting').waitFor();
+    state = 'idle';
+    await page.locator('#chat-input').fill('Use the queued settings');
+    await page.locator('#send').click();
+    await page.locator('#chat-next-turn').waitFor({ state: 'hidden' });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].pathname, '/api/prompt');
+    assert.equal(posts[0].body.text, 'Use the queued settings');
+    assert.equal(posts[0].body.settings.model, 'carbon');
+    assert.equal(posts[0].body.settings.permission, 'plan');
   } finally { await page.close(); }
 });
 
@@ -2928,9 +3122,12 @@ test('terminal-backed conversations retry or delete failed prompts without reque
       assert.equal(await page.locator(id).isVisible(), false);
     }
     const input = page.locator('#chat-input');
+    const unsent = page.locator('#groups .record-unsent:not([hidden])');
     await input.fill('Send from Workbench');
+    await unsent.waitFor();
     await page.locator('#send').click();
     await page.locator('#chat-error').getByText(/Finish the draft/).waitFor();
+    await unsent.waitFor();
     assert.equal(await page.locator('#chat-draft-terminal').isVisible(), true);
     const measured = await page.locator('#chat-draft-terminal').evaluate((action) => {
       const label = document.getElementById('chat-error');
@@ -2943,6 +3140,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     const failed = page.locator('#outgoing-messages [data-delivery-state="failed"]');
     await failed.getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').getByText('Send from Workbench').waitFor();
+    await unsent.waitFor({ state: 'detached' });
     assert.equal(writes[0].requestId, writes[1].requestId);
     assert.deepEqual(writes[1], { node: 'local', agent: agent.id, pane: pane.key, thread: null,
       text: 'Send from Workbench', requestId: writes[0].requestId });
@@ -3272,6 +3470,54 @@ test('a burst of mixed Workbench cards folds older bodies and keeps task links a
       const retired = page.locator('article.workbench-task[data-history-id="10"]');
       await retired.getByRole('link', { name: '独立速度档位', exact: true }).click();
       await details.getByText('Accepted task').waitFor();
+    } finally { await page.close(); }
+  }
+});
+
+test('Settings opens with the platform shortcut and restores composer focus', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'shortcut-fixture', title: 'Keyboard fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555',
+    pane: { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' } };
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { agents: [agent] };
+    if (method === 'history') return { messages: [], before: null };
+    return {};
+  });
+  for (const [platform, modifier, otherModifier, label] of [
+    ['macOS', 'Meta', 'Control', '⌘,'],
+    ['Windows', 'Control', 'Meta', 'Ctrl+,'],
+  ]) {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5500);
+    await page.addInitScript((platform) => {
+      Object.defineProperty(navigator, 'userAgentData', { value: { platform } });
+    }, platform);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const composer = page.locator('#chat-input');
+      const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+      await composer.fill('Keep this keyboard draft');
+      await page.keyboard.press(otherModifier + '+,');
+      assert.equal(await settings.isVisible(), false);
+      await page.keyboard.press(modifier + '+,');
+      await settings.waitFor();
+      assert.equal(await page.locator('#settings-close').evaluate((control) => control === document.activeElement), true);
+      assert.equal(await composer.inputValue(), 'Keep this keyboard draft');
+      await page.keyboard.press('Escape');
+      await settings.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement?.id === 'chat-input');
+
+      await page.locator('#modules').click();
+      const trigger = page.locator('#settings-trigger');
+      assert.equal(await trigger.getAttribute('aria-keyshortcuts'), modifier + '+,');
+      assert.equal(await trigger.getAttribute('data-tooltip'), 'Settings · ' + label);
+      await page.keyboard.press(modifier + '+,');
+      await settings.waitFor();
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => document.activeElement?.id === 'modules');
     } finally { await page.close(); }
   }
 });
@@ -3789,6 +4035,90 @@ test('machine headings count visible Agent rows and keep Session counts and conn
       state = 'online';
       await page.goto(origin + '/sessions');
       await count.filter({ hasText: '2 Sessions' }).waitFor();
+    } finally { await page.close(); }
+  }
+});
+
+test('Agents show and filter unsent input across pinned and collapsed conversations', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (n, title, state) => ({ id: 'agent-' + n, thread: randomUUID(), title, state, kind: 'claude',
+    conversation: 'terminal', chat: true, pane: { key: '1.2.' + n + '.4', pane: '%' + n, session: '$1', window: '@' + n } });
+  const owner = { ...agent(1, 'Release owner', 'idle'), expert: true, direction: 'release' };
+  const worker = { ...agent(2, 'Worker with draft', 'working'), direction: 'release' };
+  const pinned = agent(3, 'Pinned with attachment', 'done');
+  const clean = agent(4, 'No draft', 'idle');
+  const sidebar = { agentRows: [{ id: owner.id, team: { direction: true, workers: 1 } },
+    { id: worker.id, worker: { direction: true, title: worker.title } }, { id: clean.id }] };
+  for (const sharedTasks of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    const groups = page.locator('#groups');
+    const row = (title) => groups.locator('.record-row').filter({ hasText: title });
+    const badge = (title) => row(title).locator('.record-unsent:not([hidden])');
+    const trigger = page.getByRole('button', { name: 'Filters', exact: true });
+    const filter = page.locator('[data-filter-key="message/unsent"]');
+    const machines = page.getByRole('group', { name: 'Machines', exact: true });
+    const messages = page.getByRole('group', { name: 'Messages', exact: true });
+    const states = page.getByRole('group', { name: 'Agent states', exact: true });
+    try {
+      await page.addInitScript(({ local, peer }) => {
+        if (sessionStorage.getItem('seeded-drafts')) return;
+        sessionStorage.setItem('seeded-drafts', 'true');
+        localStorage.setItem('workbench-chat-v1/draft/local/thread/' + local, JSON.stringify({ text: 'Saved draft' }));
+        localStorage.setItem('workbench-chat-v1/draft/peer/thread/' + peer, JSON.stringify({
+          text: '', images: [{ name: 'attachment.png', mime: 'image/png', content: 'AA==' }],
+        }));
+      }, { local: worker.thread, peer: pinned.thread });
+      await page.route('**/api/**', (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === '/api/session') return route.continue();
+        if (pathname !== '/api/workspace') return route.fulfill({ json: {} });
+        return route.fulfill({ json: { sharedTasks, nodes: [
+          { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner, worker, clean], sidebar },
+          { id: 'peer', name: 'Peer', state: 'online', snapshotAvailable: true, agents: [pinned], pinnedAgents: [pinned] },
+        ] } });
+      });
+      await page.goto(origin + '/agents');
+      await badge(pinned.title).waitFor();
+      assert.equal(await row(worker.title).count(), 0);
+      assert.equal(await badge(clean.title).count(), 0);
+      assert.equal(await trigger.getAttribute('data-filtered'), null);
+      await trigger.click();
+      await messages.getByRole('button', { name: 'Has unsent input, 2', exact: true }).click();
+      await badge(worker.title).waitFor();
+      assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+      assert.notEqual(await trigger.getAttribute('data-filtered'), null);
+      assert.equal(await row(clean.title).count(), 0);
+      assert.equal(await row(owner.title).count(), 0);
+
+      const working = states.getByRole('button', { name: /^Working,/ });
+      await working.click();
+      await row(worker.title).waitFor({ state: 'detached' });
+      await working.click();
+      await badge(worker.title).waitFor();
+      const peer = machines.getByRole('button', { name: 'Peer', exact: true });
+      await peer.click();
+      await row(pinned.title).waitFor({ state: 'detached' });
+      await peer.click();
+      await badge(pinned.title).waitFor();
+
+      await page.reload();
+      await badge(worker.title).waitFor();
+      await badge(pinned.title).waitFor();
+      assert.equal(await row(clean.title).count(), 0);
+      await row(worker.title).locator('.record-open').click();
+      const input = page.locator('#chat-input');
+      assert.equal(await input.inputValue(), 'Saved draft');
+      await input.fill('');
+      await row(worker.title).waitFor({ state: 'detached' });
+      assert.equal(await input.isVisible(), true);
+      await badge(pinned.title).waitFor();
+      await trigger.click();
+      await messages.getByRole('button', { name: 'Has unsent input, 1', exact: true }).click();
+      await row(clean.title).waitFor();
+      assert.equal(await trigger.getAttribute('data-filtered'), null);
     } finally { await page.close(); }
   }
 });

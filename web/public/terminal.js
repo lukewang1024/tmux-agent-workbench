@@ -1,3 +1,5 @@
+import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
+
 const terminalKeys = {
   Esc: '\x1b', Tab: '\t', '↑': '\x1b[A', '↓': '\x1b[B', '←': '\x1b[D', '→': '\x1b[C',
   Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
@@ -80,7 +82,7 @@ export class TerminalView {
     xterm.parser.registerCsiHandler({ final: 'n' }, (params) => params.length === 1 && params[0] === 6);
     xterm.open(this.#screen);
     xterm.onData((data) => this.#sendKeys(data));
-    xterm.attachCustomKeyEventHandler((event) => !(event.ctrlKey && event.shiftKey && /^c$/i.test(event.key)));
+    xterm.attachCustomKeyEventHandler((event) => !shortcuts.copyTerminal(event));
     current.observer = new ResizeObserver(() => this.#fit(current));
     current.observer.observe(this.#screen);
     this.#paint('connecting');

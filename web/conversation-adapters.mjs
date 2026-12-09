@@ -364,10 +364,11 @@ const antigravity = Object.freeze({
     image: acpWorkbenchSession.image,
   }),
   controls: Object.freeze({ ...antigravitySession.controls,
-    observe: (node, entry, summary) => node.agentHistories.get(entry)?.socket
-      ? acpSettings(node, entry, summary) : antigravitySession.controls.observe(node, entry, summary) }),
+    observe: (node, entry, summary, screen) => node.agentHistories.get(entry)?.socket
+      ? acpSettings(node, entry, summary) : antigravitySession.controls.observe(node, entry, summary, screen) }),
   send: acpSend,
   operations: acpOperations,
+  terminalOperations: antigravitySession.operations,
 });
 const adapters = new Map([
   ['codex', codex],

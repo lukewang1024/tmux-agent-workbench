@@ -1,4 +1,4 @@
-import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function accessLabel(t, role) { return t('accessRole_' + role); }
 
@@ -49,7 +49,7 @@ export function accessForm({ t, machines, setPicker, grant = { role: 'owner' }, 
       paint();
     }
   });
-  form.append(role, details, nodes, submit, alert);
+  form.append(role, details, nodes, alert, sheetActions(submit));
   paint();
   return form;
 }

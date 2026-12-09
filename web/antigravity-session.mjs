@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
-import { open, realpath } from 'node:fs/promises';
+import { open, readdir, readFile, readlink, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { hasThread, processEnvironment, sameProcess } from './history.mjs';
 import { Failure, workbenchState } from './state.mjs';
 
@@ -9,7 +9,13 @@ const maxTranscript = 32 * 1024 * 1024;
 const maxMetadata = 64 * 1024;
 const separator = /^\s*─{8,}\s*$/u;
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-const reasoning = /^(?:low|medium|high|xhigh|max)$/;
+const reasoning = /^(?:none|low|medium|high|xhigh|max)$/;
+const footerHint = /^(\? for shortcuts|[Ee]sc to (?:cancel|interrupt))(?=[ \t]|$)/u;
+const permissionHints = new Set([
+  'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+  'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+  'Plan mode: research & plan only (shift+tab to cycle)',
+]);
 const json = (text) => { try { return JSON.parse(text); } catch { return null; } };
 
 function composerFrame({ text, cursor, x }, prefix) {
@@ -25,21 +31,48 @@ function antigravityFrame(screen) {
   const view = composerFrame(screen, /^>(?: |$)/);
   if (!view) return null;
   const footer = view.rows[view.bottom + 1];
-  if (!/^\? for shortcuts(?:\s|$)/.test(footer || '')) return null;
-  return { ...view, footer };
+  const hint = footerHint.exec(footer || '')?.[0];
+  if (!hint) return null;
+  return { ...view, working: hint !== '? for shortcuts', status: footer.slice(hint.length) };
 }
 
 function antigravityComposer(screen) {
   const view = antigravityFrame(screen);
-  if (!view || view.rows.some((row) => /Eligibility check failed:|Account ineligible:|Do you trust the contents of this project\?|You are currently not signed in\./i.test(row))) return null;
-  return view.cursor === view.top + 1 && view.x === 2 && view.input.length === 1
-    && !view.first.slice(1).trim() ? 'empty' : 'draft';
+  if (!view || view.working || view.rows.some((row) => /Eligibility check failed:|Account ineligible:|Do you trust the contents of this project\?|You are currently not signed in\./i.test(row))) return null;
+  if (view.cursor !== view.top + 1 || view.x !== 2 || view.input.length !== 1) return 'draft';
+  const input = view.first.slice(1).trim();
+  if (!input) return 'empty';
+  return permissionHints.has(input) ? 'placeholder' : 'draft';
 }
 
 function antigravityScreenStatus(screen) {
-  const match = /^\? for shortcuts\s{2,}(\S.*?)\s+·\s+(low|medium|high|xhigh|max)\s*$/u
-    .exec(antigravityFrame(screen)?.footer || '');
-  return match ? { model: match[1], effort: match[2] } : {};
+  const value = /^[ \t]{2,}(\S.*?)[ \t]*$/u.exec(antigravityFrame(screen)?.status || '')?.[1];
+  if (!value) return {};
+  const parts = value.split(/\s+·\s+/u);
+  const effort = parts.length > 1 && reasoning.test(parts.at(-1)) ? parts.pop() : undefined;
+  const explicit = Object.hasOwn(antigravityApprovalModes, parts[0])
+    ? antigravityApprovalModes[parts.shift()] : undefined;
+  const model = parts.join(' · ');
+  // An initialized default-mode footer omits the mode label.
+  const permission = explicit || (parts.length === 1 && model ? antigravityApprovalModes.default : undefined);
+  return { ...(model && { model }), ...(effort && { effort }), ...(permission && { permission }) };
+}
+
+function antigravityCommandDraft(screen, command) {
+  const view = composerFrame(screen, /^>(?: |$)/);
+  return Boolean(view && view.cursor === view.top + 1 && view.x === command.length + 2
+    && view.first.trimEnd() === '> ' + command);
+}
+
+function antigravitySlash(screen, command) {
+  return command === '/model' && antigravityCommandDraft(screen, command)
+    && screen.text.split('\n').slice(screen.cursor + 1, screen.cursor + 15).map(stripStyle)
+      .some((row) => /^>\s*\/model\s{2,}Set a model\b/u.test(row));
+}
+
+function matchesModel(option, value) {
+  const active = value.toLowerCase();
+  return option.label.toLowerCase() === active || option.id.toLowerCase() === active;
 }
 
 // The optional Antigravity statusline payload carries the exact live model and
@@ -69,16 +102,57 @@ const terminal = {
 
 export const antigravitySession = Object.freeze({
   ...terminal, history: 'antigravity', read: antigravityComposer, readStatus: antigravityScreenStatus,
+  slash: antigravitySlash, commandDraft: antigravityCommandDraft,
+  permissions: Object.freeze({
+    read: (screen) => antigravityScreenStatus(screen).permission,
+    options: () => Object.values(antigravityApprovalModes),
+    async change(menu, option) {
+      const read = (screen) => {
+        const { model, permission } = antigravityScreenStatus(screen);
+        return model && permission;
+      };
+      const seen = new Set();
+      let current = await menu.wait(read);
+      while (current.id !== option.id) {
+        const previous = current.id;
+        if (seen.has(previous)) throw new Failure(409, 'The Agent did not offer the selected permission mode.');
+        seen.add(previous);
+        await menu.pressInComposer('BTab', (screen) => read(screen)?.id === previous);
+        current = await menu.wait((screen) => {
+          const permission = read(screen);
+          return permission?.id !== previous && permission;
+        });
+      }
+    },
+  }),
   controls: Object.freeze({
     read: antigravityScreenStatus,
-    async observe(node, entry) {
+    models: (node, entry) => node.antigravityConversationModels(entry),
+    matchesModel,
+    async changeModel(menu, option, effort) {
+      await menu.command('/model', effort ? option.presets[effort] : option.id);
+      return menu.wait((screen) => {
+        const current = antigravityScreenStatus(screen);
+        return current.model && matchesModel(option, current.model) && (!effort || current.effort === effort);
+      });
+    },
+    async observe(node, entry, _summary, screen) {
       const live = await readAntigravitySidecar({
         kind: entry.kind, process: node.agentProcesses.get(entry), target: { pane_id: entry.pane?.pane },
       }, node.env);
-      return live?.status;
+      const visible = screen && antigravityScreenStatus(screen);
+      const working = entry.state === 'working' || Boolean(screen && antigravityFrame(screen)?.working);
+      const ready = screen && ['empty', 'placeholder'].includes(antigravityComposer(screen))
+        && live?.status.inputReady !== false;
+      return { ...live?.status, ...visible, settingsReady: Boolean(ready && !working),
+        modelWritable: working || Boolean(ready && visible.model),
+        permissionWritable: working || Boolean(ready && visible.model && visible.permission),
+        ...((working || visible?.model) && { modelScope: 'native-default' }) };
     },
   }),
-  features: Object.freeze({ model: true, permission: true }), operations: Object.freeze({}),
+  features: Object.freeze({ model: true, permission: true }),
+  operations: Object.freeze({ capabilities: 'terminalCapabilities', changeSettings: 'changeTerminalSettings',
+    changePermission: 'changeTerminalPermission' }),
 });
 
 function within(root, filename) {
@@ -160,21 +234,48 @@ export async function readAntigravitySidecar(agent, env = process.env) {
   } };
 }
 
-// A native statusline supplies the current ID across resume
-// and clear. Startup arguments and workspace caches can point to an older turn.
+async function presenceConversation(identity, home) {
+  if (process.platform !== 'linux') return null;
+  const root = await realpath(join(home, '.gemini', 'antigravity-cli')).catch(() => null);
+  if (!root) return null;
+  const presence = join(root, 'presence');
+  const proc = join('/proc', String(identity.pid));
+  const directory = join(proc, 'fd');
+  const descriptors = await readdir(directory).catch(() => []);
+  const candidates = await Promise.all(descriptors.map(async (fd) => {
+    const descriptor = join(directory, fd);
+    const path = await readlink(descriptor).catch(() => '');
+    if (dirname(path) !== presence || !path.endsWith('.lock')) return null;
+    const id = basename(path, '.lock');
+    if (!hasThread(id)) return null;
+    const info = await readFile(join(proc, 'fdinfo', fd), 'utf8').catch(() => '');
+    const owner = /^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\b/m.exec(info)?.[1];
+    if (Number(owner) !== identity.pid || await readlink(descriptor).catch(() => '') !== path) return null;
+    return id;
+  }));
+  const ids = new Set(candidates.filter(Boolean));
+  return ids.size === 1 ? ids.values().next().value : null;
+}
+
+// Prefer the statusline ID. A terminal started directly can instead hold the
+// CLI's per-conversation presence lock, including after a native resume.
 async function discoverAntigravitySession(agent, env = process.env) {
   const identity = agent.process;
   if (agent.kind !== 'antigravity' || !activeAgent(agent)) return null;
   const payload = await readSidecar(agent, env);
-  const id = payload ? payload.conversation_id : agent.hook_session_id;
+  const recorded = payload ? payload.conversation_id : agent.hook_session_id;
+  if ((payload || recorded != null) && !hasThread(recorded)) return null;
   const path = payload ? validHome(payload.transcript_path) : agent.hook_transcript_path;
-  if (!hasThread(id)) return null;
   try {
     if (!payload && !await sameProcess(identity)) return null;
     const get = await processEnvironment(identity.pid, env);
     const home = validHome(get('HOME')) || homedir();
+    const id = recorded ?? await presenceConversation(identity, home);
+    if (!hasThread(id)) return null;
     const filename = await antigravityTranscript(home, id, path, Boolean(payload));
-    return filename && await sameProcess(identity) ? { id, filename, format: 'antigravity' } : null;
+    if (!filename || (!recorded && await presenceConversation(identity, home) !== id)
+        || !await sameProcess(identity)) return null;
+    return { id, filename, format: 'antigravity' };
   } catch {
     // The native process or its transcript can disappear during observation.
     return null;

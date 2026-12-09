@@ -340,19 +340,23 @@ impl ManifestSet {
         title: &str,
     ) -> Classification {
         let manifest = self.get(kind);
-        // The startup picker is placed at the top of an otherwise blank
-        // viewport. A tall pane can put it outside the usual bottom sample.
-        // Check the visible viewport only, excluding tmux scrollback.
-        if kind == AgentKind::Codex
-            && content.trim().is_empty()
-            && let Ok(visible) = tmux.capture_visible(pane, 16_384)
-        {
+        let sampled = manifest.classify(content, title);
+        // Codex's startup picker and Antigravity's composer can sit above
+        // the bottom sample in tall panes. Read the visible viewport only.
+        let check_viewport = match kind {
+            AgentKind::Codex => content.trim().is_empty(),
+            AgentKind::Antigravity => sampled.rule_id.is_none(),
+            _ => false,
+        };
+        if check_viewport && let Ok(visible) = tmux.capture_visible(pane, 16_384) {
             let screen = manifest.classify(&visible, title);
-            if screen.is_hook_review() {
+            if screen.is_hook_review()
+                || (kind == AgentKind::Antigravity && screen.state != BaseState::Unknown)
+            {
                 return screen;
             }
         }
-        manifest.classify(content, title)
+        sampled
     }
 
     pub fn aliases(&self) -> HashMap<String, AgentKind> {
@@ -696,6 +700,35 @@ matcher = { contains = { value = "approval ready" } }"#;
                 BaseState::Blocked
             );
         }
+    }
+
+    #[test]
+    fn antigravity_reads_the_cancel_hint_under_the_live_composer() {
+        let manifests = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let agy = manifests.get(AgentKind::Antigravity);
+        let composer = "────────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────────";
+        let generating = format!(
+            "⣷  Generating...\n{composer}\nesc to cancel     auto · Gemini 4 Neon · high\n\n"
+        );
+        let state = agy.classify(&generating, "");
+        assert_eq!(state.state, BaseState::Working);
+        assert_eq!(state.rule_id.as_deref(), Some("agy-working-footer"));
+        assert_eq!(
+            agy.classify("⣷  Generating...  Esc to interrupt\n", "")
+                .rule_id
+                .as_deref(),
+            Some("agy-working")
+        );
+        let finished = format!(
+            "{generating}\n  esc to cancel is an AGY shortcut.\n{composer}\n? for shortcuts     auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(agy.classify(&finished, "").state, BaseState::Idle);
+        assert_eq!(
+            agy.classify("esc to cancel\n", "").state,
+            BaseState::Unknown
+        );
+        let rejected = format!("Eligibility check failed: not eligible\n{generating}");
+        assert_eq!(agy.classify(&rejected, "").state, BaseState::Blocked);
     }
 
     #[test]

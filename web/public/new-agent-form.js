@@ -1,5 +1,5 @@
 import { LaunchRole } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
-import { make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 
 export const canCreateDirection = (node) => node?.agentSessionCreation
@@ -33,7 +33,7 @@ export function newAgentForm({ t, machines, preferred, active, setPicker, launch
 
   const fields = launchFields({ t, target: 'direction', load: loadOptions, update, setPicker });
   form.append(label('machine', machine), direction ? label('directionName', name) : label('executorTargetDirection', session),
-    fields.element, summary, submit);
+    fields.element, summary, sheetActions(submit));
 
   function label(key, field) {
     const element = make('label', '', t(key));

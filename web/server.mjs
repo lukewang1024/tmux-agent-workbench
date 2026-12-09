@@ -46,7 +46,7 @@ const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
-  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
+  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
   'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
@@ -549,9 +549,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function closeWorkspaceTarget(req, session, input) {
-    const { previewDirection, directionConfirmation, ...target } = input;
+    const { previewDirection, directionConfirmation, inactiveOnly, ...target } = input;
     grantNode(session, target.node, true);
-    if (!directionRoster && !previewDirection && !directionConfirmation) {
+    if (inactiveOnly !== undefined && (inactiveOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation)) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    if (!directionRoster && !previewDirection && !directionConfirmation && !inactiveOnly) {
       return requestNode(req, session, target.node, 'close-target', target, true);
     }
     if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
@@ -577,6 +580,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
+      if (inactiveOnly && (catalog.snapshotAvailable !== true || owner || agents.length !== 1 || !['idle', 'done'].includes(agents[0].state)
+          || leases.has(target.node + ':' + target.pane))) {
+        throw new Failure(409, 'The Agent state changed or cannot be verified. Open its menu again before closing.');
+      }
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
         throw new Failure(409, 'An Executor is starting. Try again.');
       }
@@ -1107,7 +1114,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const chatOperation = {
       '/api/prompt': 'prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
       '/api/chat-permission': 'change-chat-permission', '/api/chat-command': 'slash-command', '/api/chat-speed': 'change-chat-speed',
-      '/api/chat-commands': 'chat-capabilities',
+      '/api/chat-commands': 'chat-capabilities', '/api/terminal-mode': 'exit-terminal-mode',
     }[path];
     if (typeof chatOperation === 'string' && method === 'POST') {
       const input = await body(req, chatOperation === 'prompt' ? promptBodyLimit : undefined);
@@ -1118,6 +1125,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       // This POST has the same access and lease as other terminal mutations.
       grantNode(session, input.node, true);
       const lease = input.node + ':' + input.pane;
+      if (closingTargets.has(input.node + '/' + input.pane)) throw new Failure(409, 'This target is already closing.');
       if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
         ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
       const prompt = {};

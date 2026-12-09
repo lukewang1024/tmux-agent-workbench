@@ -38,6 +38,7 @@
     <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
     <symbol id="icon-down" viewBox="0 0 24 24"><path d="m5.5 9.5 6.5 6.5 6.5-6.5"/></symbol>
     <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6m6-.5A8 8 0 1 0 20 15"/></symbol>
     <symbol id="icon-more" viewBox="0 0 24 24"><path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="2.6"/></symbol>
     <symbol id="icon-grip" viewBox="0 0 24 24"><path d="M9 6h.01m5.99 0h.01M9 12h.01m5.99 0h.01M9 18h.01m5.99 0h.01" stroke-width="2.8"/></symbol>
     <symbol id="icon-queue" viewBox="0 0 24 24"><path d="M4 6h16M4 12h12M4 18h8"/></symbol>
@@ -190,7 +191,10 @@
                 </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>
-                  <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
+                  <div class="chat-blocked-actions">
+                    <button id="chat-open-terminal" type="button" class="secondary">{{respondInTerminal}}</button>
+                    <button id="chat-exit-mode" type="button" class="secondary" hidden>{{exitTerminalMode}}</button>
+                  </div>
                 </div>
                 <div class="command-result scrollable" id="command-result" hidden>
                   <pre class="scrollable" id="command-result-text" role="status"></pre>
@@ -213,8 +217,7 @@
                   </span>
                   <span class="composer-controls">
                     <span id="chat-next-turn" hidden>{{nextTurn}}</span>
-                    <button type="button" class="picker-button composer-speed" id="chat-speed" aria-label="{{chatSpeed}}"
-                        aria-keyshortcuts="Shift+Enter" hidden>
+                    <button type="button" class="picker-button composer-speed" id="chat-speed" aria-label="{{chatSpeed}}" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-lightning"></use></svg>
                     </button>
                     <button type="button" class="picker-button composer-settings" id="chat-settings" aria-haspopup="dialog" aria-label="{{modelAndThinking}}" data-tooltip-overflow=".picker-value" hidden>
@@ -244,7 +247,7 @@
                     <button type="button" class="composer-send stop-agent" id="stop-agent" aria-label="{{stopCurrentTurn}}" data-tooltip="{{stopCurrentTurn}}" hidden>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-stop"></use></svg>
                     </button>
-                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" aria-keyshortcuts="Enter" disabled>
+                    <button class="composer-send" type="submit" id="send" aria-label="{{send}}" data-tooltip="{{send}}" disabled>
                       <svg class="glyph" aria-hidden="true"><use href="#icon-send"></use></svg>
                     </button>
                   </div>
@@ -398,7 +401,7 @@
               <div id="settings-passkey-management">
                 <h4>{{passkeys}}</h4>
                 <div id="key-list"></div>
-                <div class="passkey-actions">
+                <div class="sheet-actions passkey-actions">
                   <button class="secondary" type="button" id="invite-device">{{setupAnotherDevice}}</button>
                   <button class="secondary" type="button" id="add-key">{{addPasskey}}</button>
                 </div>

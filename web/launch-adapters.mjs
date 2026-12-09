@@ -125,12 +125,36 @@ async function opencodeModels(env) {
     .filter((id) => id.includes('/')).map((id) => ({ id }));
 }
 
-async function antigravityModels(env) {
+async function antigravityModels(env, executable = 'agy') {
   // Each row is an installed CLI model ID, including variants whose IDs carry an effort.
-  const output = await command('agy', ['models'], env);
+  const output = await command(executable, ['models'], env);
   return plain(output).split('\n').flatMap((line) => {
     const [, id, label] = /^\s*([a-z0-9][a-z0-9._:-]*)(?:\t+| {2,})(\S.*)$/i.exec(line) || [];
     return id && id.toLowerCase() !== 'id' && id.toLowerCase() !== 'slug' ? [{ id, label }] : [];
+  });
+}
+
+export async function readAntigravityConversationModels(env, executable) {
+  const models = new Map();
+  const levels = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+  for (const { id, label } of await antigravityModels(env, executable)) {
+    if (!modelId.test(id)) continue;
+    const match = /^(.*?) \((none|low|medium|high|xhigh|max)\)$/i.exec(label);
+    const effort = match?.[2].toLowerCase();
+    if (!effort || !id.endsWith('-' + effort)) {
+      models.set(id, { id, label, efforts: [] });
+      continue;
+    }
+    const base = id.slice(0, -effort.length - 1);
+    const model = models.get(base) || { id: base, label: match[1], presets: {}, effortLabelKey: 'thinkingLevel' };
+    if (!model.presets) continue;
+    model.presets[effort] = id;
+    models.set(base, model);
+  }
+  return [...models.values()].map((model) => {
+    if (!model.presets) return model;
+    const efforts = levels.filter((level) => Object.hasOwn(model.presets, level));
+    return { ...model, efforts, defaultEffort: efforts.includes('high') ? 'high' : efforts[0] };
   });
 }
 
@@ -150,7 +174,7 @@ const adapters = {
   'opencode-trae': { load: (env) => bridgeModels('opencode-trae', env) },
   'pi-trae': { load: (env) => bridgeModels('pi-trae', env) },
   opencode: { load: opencodeModels },
-  antigravity: { load: antigravityModels },
+  antigravity: { load: (env) => antigravityModels(env) },
   pi: { load: piModels },
   traex: { load: (env) => traeModels(env), modelMaxAge: modelLoadMaxAge },
 };

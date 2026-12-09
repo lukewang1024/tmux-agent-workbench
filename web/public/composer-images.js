@@ -120,6 +120,13 @@ export function mountComposerImages(attach, picker, input, strip, { t, context, 
   });
   return {
     paint, pending: (key) => pending.has(key),
+    removeLast() {
+      const key = context();
+      const images = key && getImages(key);
+      if (!images?.length) return false;
+      setImages(key, images.slice(0, -1));
+      return true;
+    },
     reset() {
       pending.clear();
       picker.value = '';

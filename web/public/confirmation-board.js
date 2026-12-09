@@ -1,4 +1,4 @@
-import { bindTextareaEnter, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction }) {
   const panel = make('div', 'confirmation-board');
@@ -89,8 +89,8 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         event.preventDefault();
         if (input.value.trim()) submit(item.id, { message: input.value.trim() });
       });
-      const actions = make('div', 'confirmation-actions');
-      actions.append(send);
+      const actions = sheetActions(send);
+      actions.classList.add('confirmation-actions');
       if (canSkip?.()) {
         const skip = button(t('confirmationSkip'), 'plain confirmation-skip', () => submit(item.id, { skip: true }));
         skip.dataset.confirmationControl = 'skip';
