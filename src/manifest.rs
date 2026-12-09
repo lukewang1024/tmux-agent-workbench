@@ -703,6 +703,35 @@ matcher = { contains = { value = "approval ready" } }"#;
     }
 
     #[test]
+    fn antigravity_reads_the_cancel_hint_under_the_live_composer() {
+        let manifests = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let agy = manifests.get(AgentKind::Antigravity);
+        let composer = "────────────────\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n────────────────";
+        let generating = format!(
+            "⣷  Generating...\n{composer}\nesc to cancel     auto · Gemini 4 Neon · high\n\n"
+        );
+        let state = agy.classify(&generating, "");
+        assert_eq!(state.state, BaseState::Working);
+        assert_eq!(state.rule_id.as_deref(), Some("agy-working-footer"));
+        assert_eq!(
+            agy.classify("⣷  Generating...  Esc to interrupt\n", "")
+                .rule_id
+                .as_deref(),
+            Some("agy-working")
+        );
+        let finished = format!(
+            "{generating}\n  esc to cancel is an AGY shortcut.\n{composer}\n? for shortcuts     auto · Gemini 4 Neon · high\n"
+        );
+        assert_eq!(agy.classify(&finished, "").state, BaseState::Idle);
+        assert_eq!(
+            agy.classify("esc to cancel\n", "").state,
+            BaseState::Unknown
+        );
+        let rejected = format!("Eligibility check failed: not eligible\n{generating}");
+        assert_eq!(agy.classify(&rejected, "").state, BaseState::Blocked);
+    }
+
+    #[test]
     fn pi_status_comes_from_the_visible_editor_and_footer() {
         let manifest = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
         let pi = manifest.get(AgentKind::Pi);
