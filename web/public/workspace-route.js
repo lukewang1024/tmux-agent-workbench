@@ -22,12 +22,11 @@ export function readWorkspaceView(reference, access) {
 }
 
 export function writeWorkspaceView(reference, access, view) {
-  const { route, scope, opened, selected, up, conversation, pane, sessions, pinnedSessions, sessionWindows, agentTerminal } = view;
+  const { route, scope, opened, selected, up, conversation, pane, agentTerminal } = view;
   const terminal = agentTerminal && { node: agentTerminal.node, pane: agentTerminal.pane };
   try {
     sessionStorage.setItem(prefix + reference, JSON.stringify({
-      access, view: { route, scope, opened, selected, up, conversation, pane, sessions, pinnedSessions,
-        sessionWindows, agentTerminal: terminal },
+      access, view: { route, scope, opened, selected, up, conversation, pane, agentTerminal: terminal },
     }));
   } catch {}
 }

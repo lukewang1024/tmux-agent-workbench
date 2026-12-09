@@ -666,7 +666,7 @@ function writeHistoryView(method, view) {
     url.pathname = previousPath?.task && !view.taskSelection && method === 'replaceState'
       ? kanbanTaskHref(previousPath.task) : taskHref(view.taskSelection);
   } else if (view.route === 'agents' || view.route === 'sessions') {
-    const details = view.selected || view.scope !== 'all' || view.agentTerminal || view.sessions?.length || view.pinnedSessions?.length;
+    const details = view.selected || view.scope !== 'all' || view.agentTerminal;
     url.pathname = '/' + view.route + (details ? '/' + reference : '');
     if (details) writeWorkspaceView(reference, accessView, view);
   }
@@ -685,10 +685,7 @@ function stripHistoryReferences() {
 function historyView(up, backAgent = currentHistoryView()?.backAgent, detailBack = currentHistoryView()?.detailBack) {
   return { route, scope, opened, taskSelection, selected: activeKey || null, up, backAgent, detailBack,
     conversation: active && { node: active.node, thread: active.thread },
-    ...(route === 'sessions' && {
-      pane: selectedPane.get(activeKey), sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
-      sessionWindows: [...expandedSessionWindows],
-    }),
+    ...(route === 'sessions' && { pane: selectedPane.get(activeKey) }),
   };
 }
 
@@ -698,14 +695,15 @@ function rememberWorkspaceView() {
   writeHistoryView('replaceState', { ...current, ...historyView(Boolean(current?.up)) });
 }
 
-function restoreSessionList(saved, key) {
-  expandedSessions.clear();
-  expandedPinnedSessions.clear();
+function restoreSidebarExpansion(saved = {}) {
+  for (const [target, entries] of [
+    [expandedTeams, saved.teams], [expandedSessions, saved.sessions], [expandedPinnedSessions, saved.pinnedSessions],
+  ]) {
+    target.clear();
+    for (const key of entries || []) target.add(key);
+  }
   expandedSessionWindows.clear();
-  for (const item of saved.sessions || []) expandedSessions.add(item);
-  for (const item of saved.pinnedSessions || []) expandedPinnedSessions.add(item);
-  for (const [window, expanded] of saved.sessionWindows || []) expandedSessionWindows.set(window, expanded);
-  if (key && saved.pane) selectedPane.set(key, saved.pane);
+  for (const [key, open] of saved.sessionWindows || []) expandedSessionWindows.set(key, open);
 }
 
 function restoreWorkspaceView() {
@@ -728,9 +726,9 @@ function restoreWorkspaceView() {
   const key = recordKey(record);
   selection.set(route, key || null);
   opened = Boolean(key && saved.opened);
-  if (route === 'sessions') restoreSessionList(saved, key);
+  if (route === 'sessions' && key && saved.pane) selectedPane.set(key, saved.pane);
   pendingWorkspaceView = null;
-  paintWorkspace({ revealDirection: Boolean(key) });
+  paintWorkspace({ revealDirection: Boolean(key && !readWorkspaceOptions(accessView).sidebarExpansion) });
   const terminal = route === 'agents' && restoreAgentTerminal(saved.agentTerminal);
   writeHistoryView('replaceState', { ...historyView(Boolean(saved.up)), ...(terminal && { agentTerminal: terminal, panelOpen: true }) });
   paintDetailBack();
@@ -746,10 +744,13 @@ function selectWorkspaceLocation(url) {
   pendingWorkspaceView = cached?.route === route ? cached : null;
   scope = pendingWorkspaceView?.scope || 'all';
   const options = readWorkspaceOptions(accessView);
+  // Older views stored session branches under their route reference.
+  restoreSidebarExpansion(options.sidebarExpansion ?? pendingWorkspaceView ?? undefined);
   hiddenMachines.clear();
   for (const id of Array.isArray(options.hiddenMachines) ? options.hiddenMachines : []) hiddenMachines.add(id);
   agentTreeMode = ['unified', 'machines'].includes(options.agentTreeMode) ? options.agentTreeMode : undefined;
   onlyUnsent = options.onlyUnsent === true;
+  if (!options.sidebarExpansion && pendingWorkspaceView?.sessions) saveWorkspaceOptions();
   opened = false;
   if (pendingWorkspaceView || parsed?.reference || completionFromHash(url.hash)) selection.set(route, null);
   else selection.delete(route);
@@ -864,7 +865,11 @@ function paintHeader() {
 }
 
 function saveWorkspaceOptions() {
-  writeWorkspaceOptions(accessView, { hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent });
+  writeWorkspaceOptions(accessView, {
+    hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent,
+    sidebarExpansion: { teams: [...expandedTeams], sessions: [...expandedSessions], pinnedSessions: [...expandedPinnedSessions],
+      sessionWindows: [...expandedSessionWindows] },
+  });
 }
 
 function scopedMachines() {
@@ -1009,6 +1014,12 @@ function records(machine) {
   return { rows, pinned, pinnedMembers };
 }
 
+function revealTeam(key) {
+  if (expandedTeams.has(key)) return;
+  expandedTeams.add(key);
+  saveWorkspaceOptions();
+}
+
 function revealSelectedTeam(machine, selected) {
   if (!selected.startsWith(machine.id + '/')) return;
   const member = machine.agents?.find((item) => recordKey(withMachine(item, machine)) === selected);
@@ -1020,13 +1031,13 @@ function revealSelectedTeam(machine, selected) {
     const parentDirection = assignment?.ownerDirection || member.direction;
     const parent = machines.find(({ id }) => id === parentNode)?.agents?.find((item) =>
       isDirectionOwner(item) && item.direction === parentDirection);
-    if (parent) expandedTeams.add(parentNode + '/' + parent.id);
+    if (parent) revealTeam(parentNode + '/' + parent.id);
   }
   let owner;
   for (const { id, group, team, worker } of machine.sidebar?.agentRows || []) {
     if (!worker) owner = group === undefined && team ? id : undefined;
     else if (id === member.id && owner) {
-      expandedTeams.add(machine.id + '/' + owner);
+      revealTeam(machine.id + '/' + owner);
       return;
     }
   }
@@ -1347,7 +1358,7 @@ async function moveAgent(item, machine, destination) {
   pendingAgentMoves.add(key);
   const target = machines.find(({ id }) => id === destination.node);
   const owner = target?.agents?.find((agent) => isDirectionOwner(agent) && agent.pane?.session === destination.id);
-  if (owner) expandedTeams.add(destination.node + '/' + owner.id);
+  if (owner) revealTeam(destination.node + '/' + owner.id);
   try {
     const request = {
       node: machine.id, agent: item.id, pane: item.pane.key, source: item.pane.session,
@@ -1651,12 +1662,13 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     if (!item.windows?.length) return;
     if (sessions.has(key)) sessions.delete(key);
     else sessions.add(key);
+    saveWorkspaceOptions();
     paintCollection();
-    rememberWorkspaceView();
   };
   function toggleTeam() {
     if (expandedTeams.has(teamKey)) expandedTeams.delete(teamKey);
     else expandedTeams.add(teamKey);
+    saveWorkspaceOptions();
     paintWorkspace();
   }
   const draftKey = unsentKey(item);
@@ -1957,8 +1969,8 @@ function openSearchResult({ node, id, pane, route: target, name }) {
   if (target === 'sessions') {
     const key = recordKey(item);
     expandedSessions.add(key);
+    saveWorkspaceOptions();
     paintCollection();
-    rememberWorkspaceView();
     agentGroups.querySelector(`.group > .session-record > .record-title-group [data-record="${CSS.escape(key)}"]`)
       ?.focus();
     return;
@@ -2236,8 +2248,8 @@ function renderSessionTree(session) {
       focusId, expanded,
       open() {
         expandedSessionWindows.set(focusId, !expanded);
+        saveWorkspaceOptions();
         paintCollection();
-        rememberWorkspaceView();
       },
       menu: canWrite() && typeof window.canClose === 'boolean' ? (row, actions) => itemMenu(row, (anchor, trigger) => {
         const pane = window.panes[0];
@@ -4578,6 +4590,7 @@ function createShell(kind, payload, form, profile) {
       if (alreadyOpen) rememberWorkspaceView();
       expandedSessions.add(key);
       expandedSessionWindows.set(key + '/window/' + pane.window, true);
+      saveWorkspaceOptions();
       selectedPane.set(key, pane.key);
       if (alreadyOpen) {
         paintWorkspace();
@@ -5525,7 +5538,7 @@ window.addEventListener('popstate', (event) => {
     taskSelection = saved.taskSelection;
     opened = saved.opened;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
-    if (route === 'sessions') restoreSessionList(saved, saved.selected);
+    if (route === 'sessions' && saved.selected && saved.pane) selectedPane.set(saved.selected, saved.pane);
     paint({ revealDirection: opened });
   }
   if (route === 'agents' && chatSession.transcript && saved.messageSelection === chatSession.transcript.key) {

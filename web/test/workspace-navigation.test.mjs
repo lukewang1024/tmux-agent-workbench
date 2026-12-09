@@ -702,6 +702,69 @@ test('pinned Sessions share pointer and keyboard sorting while expanded descenda
   }
 });
 
+test('Sidebar expansion and collapse survive reload and switching between Agents and Sessions', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const pane = (n, session, window) => ({ key: '1.2.' + n + '.4', pane: '%' + n, session, window, index: 0 });
+  const owner = { id: 'direction', title: 'Sidebar owner', expert: true, kind: 'codex', state: 'idle',
+    pane: pane(1, '$1', '@1') };
+  const executor = { id: 'executor', title: 'Sidebar executor', kind: 'codex', state: 'idle', pane: pane(2, '$1', '@2') };
+  const sessions = ['Pinned session', 'Regular session'].map((title, index) => {
+    const session = '$' + (index + 2);
+    const windows = [0, 1].map((number) => {
+      const id = '@' + (index * 2 + number + 3);
+      return { id, index: number, title: title + ' window ' + number, panes: [pane(index * 2 + number + 3, session, id)] };
+    });
+    return { id: session, title, state: 'idle', agentCount: 0, windows, pane: windows[0].panes[0] };
+  });
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? {
+    snapshotAvailable: true, agents: [owner, executor], pinnedAgents: [owner], sessions,
+    sidebar: {
+      agentRows: [{ id: owner.id, team: { direction: true, workers: 1, blocked: 0, done: 0 } },
+        { id: executor.id, worker: { direction: true, title: executor.title } }],
+      sessionRows: sessions.map(({ id }) => id), pinnedSessions: [sessions[0].id],
+    },
+  } : {});
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  try {
+    const groups = page.locator('#groups');
+    const toggleOwner = groups.locator('.direction-toggle');
+    const executorRow = groups.getByText(executor.title, { exact: true });
+    await page.goto(origin + '/agents');
+    await toggleOwner.press('Enter');
+    await executorRow.waitFor();
+    await page.reload();
+    await executorRow.waitFor();
+
+    await page.goto(origin + '/sessions');
+    const sessionButton = (title) => groups.locator('.session-record .record-open').filter({ hasText: title });
+    const windowButton = (title) => groups.locator('.session-window .record-open').filter({ hasText: title });
+    await groups.locator('.pinned-records .session-record .record-open').filter({ hasText: 'Pinned session' }).click();
+    await sessionButton('Regular session').click();
+    const pinnedWindow = windowButton('Pinned session window 0');
+    await pinnedWindow.click();
+    const pinnedPane = groups.locator('.pinned-records .session-pane');
+    await pinnedPane.waitFor();
+    await page.reload();
+    await pinnedPane.waitFor();
+    await windowButton('Regular session window 0').waitFor();
+    await pinnedWindow.click();
+    await sessionButton('Regular session').click();
+    await page.reload();
+    await pinnedWindow.waitFor();
+    assert.equal(await pinnedPane.count(), 0);
+    assert.equal(await windowButton('Regular session window 0').count(), 0);
+
+    await page.goto(origin + '/agents');
+    await executorRow.waitFor();
+    await toggleOwner.press('Enter');
+    await page.reload();
+    await toggleOwner.waitFor();
+    assert.equal(await executorRow.count(), 0);
+  } finally { await page.close(); }
+});
+
 test('closing a pinned Agent never flashes its Terminal fallback', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
