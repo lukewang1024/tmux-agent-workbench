@@ -2998,6 +2998,7 @@ test('conversation settings follow provider capabilities and use the same contro
     await page.locator('#chat-permission').click();
     await form.getByRole('button', { name: 'Permissions · Provider default' }).click();
     await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
+    await assertSheetAction(form.getByRole('button', { name: 'Apply', exact: true }), 34);
     await form.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.locator('#chat-permission-label').getByText('Plan', { exact: true }).waitFor();
     const speed = page.locator('#chat-speed');
@@ -3068,7 +3069,7 @@ test('AGY queues model and permission choices during a turn and sends them with 
     await page.locator('#chat-permission').click();
     await form.getByRole('button', { name: 'Permissions · Auto', exact: true }).click();
     await picker.getByRole('button', { name: 'Plan', exact: true }).click();
-    await assertSheetAction(form.getByRole('button', { name: 'Apply', exact: true }), 34);
+    await assertSheetAction(form.getByRole('button', { name: 'Queue change', exact: true }), 34);
     await form.getByRole('button', { name: 'Queue change', exact: true }).click();
     assert.deepEqual(posts, []);
     await page.reload();
