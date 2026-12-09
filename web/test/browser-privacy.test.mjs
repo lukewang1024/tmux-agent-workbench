@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { readWorkspaceFile } from '../file-preview.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
 
@@ -104,6 +105,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
   let logout;
   let prompt;
   let workspaceDenied = false;
+  let archiveRevision = 1;
   const external = [];
   const unexpected = [];
   const localImage = Buffer.from(image, 'base64');
@@ -160,19 +162,21 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
         }
         if (path === '/fixture/archive.zip') {
           if (archiveEntry) {
-            assert.equal(archiveVersion, 'archive-v1');
+            if (archiveVersion !== 'archive-v' + archiveRevision) {
+              return json(route, { code: 'archive_changed', error: 'Archive changed.' }, 409);
+            }
             const name = archiveEntry.split('/').at(-1);
             const files = {
               'project/README.md': ['text/markdown', Buffer.from('# Archive README\n\n![Archive image](reports/chart.png)\n\n![Archive diagram](reports/chart.svg)')],
               'project/reports/chart.png': ['image/png', localImage],
               'project/reports/chart.svg': ['image/svg+xml', svg],
-              'project/reports/result.txt': ['text/plain', Buffer.from('Archive result')],
+              'project/reports/result.txt': ['text/plain', Buffer.from(archiveRevision === 1 ? 'Archive result' : 'Updated archive result')],
             };
             const [mime, bytes] = files[archiveEntry];
             return json(route, { path, name, entry: archiveEntry, mime, content: bytes.toString('base64') });
           }
           return json(route, { name: 'archive.zip', archive: {
-            version: 'archive-v1', entries: ['project/reports/result.txt', 'project/reports/chart.png', 'project/reports/chart.svg',
+            version: 'archive-v' + archiveRevision, entries: ['project/reports/result.txt', 'project/reports/chart.png', 'project/reports/chart.svg',
               'project/README.md', 'project/empty/'],
           } });
         }
@@ -212,6 +216,7 @@ async function browserFixture(browser, origin, { direct = false } = {}) {
     setLogout(value) { logout = value; },
     setPrompt(value) { prompt = value; },
     denyWorkspace() { workspaceDenied = true; },
+    replaceArchive() { archiveRevision++; },
     async page() {
       const page = await context.newPage();
       page.setDefaultTimeout(6000);
@@ -534,6 +539,55 @@ test('right panel tabs support middle click and scoped tab actions', { skip: !pl
   } finally { await harness.context.close(); }
 });
 
+test('workspace files can refresh in their existing tab or by reopening the link', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const directory = await mkdtemp(join(tmpdir(), 'wb-preview-refresh-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'note.md');
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  let reads = 0;
+  await page.route('**/api/file-preview', async (route) => {
+    if (route.request().postDataJSON().path !== '/fixture/note.md') return route.fallback();
+    reads++;
+    return route.fulfill({ json: await readWorkspaceFile(filename, directory) });
+  });
+  const panel = page.locator('#link-panel');
+  const tab = panel.getByRole('tab', { name: 'Workspace Markdown', exact: true });
+  const fileLink = page.locator('#messages').getByRole('link', { name: 'Workspace Markdown', exact: true });
+  const reload = async () => {
+    await tab.click({ button: 'right' });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  };
+  try {
+    await page.setViewportSize({ width: 1900, height: 900 });
+    await writeFile(filename, '# Original file');
+    await openChat(page, origin);
+    await fileLink.click();
+    await panel.getByRole('heading', { name: 'Original file' }).waitFor();
+    const previewId = await tab.getAttribute('aria-controls');
+
+    await page.locator('#messages').getByRole('link', { name: 'External Markdown' }).click();
+    await writeFile(filename, '# Refreshed file');
+    await reload();
+    const preview = panel.locator('#' + previewId);
+    await preview.getByText('Refreshed file', { exact: true }).waitFor({ state: 'attached' });
+    assert.equal(await preview.isVisible(), false);
+    assert.equal(await panel.getByRole('tab', { name: 'External Markdown' }).getAttribute('aria-selected'), 'true');
+    await tab.click();
+    await panel.getByRole('heading', { name: 'Refreshed file' }).waitFor();
+    assert.equal(reads, 2);
+
+    await writeFile(filename, '# Reopened file');
+    await fileLink.click();
+    await panel.getByRole('heading', { name: 'Reopened file' }).waitFor();
+    assert.equal(await tab.count(), 1);
+    assert.equal(await tab.getAttribute('aria-controls'), previewId);
+    assert.equal(reads, 3);
+    assert.deepEqual(errors, []);
+  } finally { await harness.context.close(); }
+});
+
 test('archive directories expand and open files in the link panel, alongside the download action', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const harness = await browserFixture(browser, origin);
@@ -553,7 +607,21 @@ test('archive directories expand and open files in the link panel, alongside the
     const folder = directory.locator('summary').getByText('reports', { exact: true });
     await folder.click();
     await result.click();
-    await page.locator('#link-pages .workspace-file-text').getByText('Archive result').waitFor();
+    const content = page.locator('#link-pages .workspace-file-text');
+    await content.getByText('Archive result', { exact: true }).waitFor();
+    harness.replaceArchive();
+    const tabs = page.locator('#link-panel');
+    const resultTab = tabs.getByRole('tab', { name: 'result.txt', exact: true });
+    await resultTab.click({ button: 'right' });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await content.getByText('Updated archive result', { exact: true }).waitFor();
+
+    // After reopening the changed archive, the entry still uses the same tab.
+    await page.locator('#messages').getByRole('link', { name: 'Workspace ZIP' }).click();
+    await folder.click();
+    await result.click();
+    await content.getByText('Updated archive result', { exact: true }).waitFor();
+    assert.equal(await resultTab.count(), 1);
     await page.getByRole('button', { name: 'Close result.txt' }).click();
     assert.equal(await result.isVisible(), true);
     await folder.click();

@@ -265,7 +265,7 @@ const rightPanel = mountRightPanel(rightPanelElement, byId('toggle-link-panel'),
   onTabMenu: linkActions.openTab,
   mountTerminal: mountChatTerminal,
   onTerminalChange: rememberPanelTerminal,
-  readFile: (target, path, options) => api('/api/file-preview', 'POST', { ...target, path, ...options }),
+  readFile: (target, path, options, signal) => api('/api/file-preview', 'POST', { ...target, path, ...options }, signal),
   downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
 });
 const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: closeWorkspaceDetail });
@@ -427,7 +427,7 @@ function readEnrollment() {
   return invite;
 }
 
-async function api(path, method = 'GET', payload = null) {
+async function api(path, method = 'GET', payload = null, signal) {
   const logout = path === '/api/logout';
   const authenticating = path === '/api/session' || path.startsWith('/api/auth/');
   if (disconnected) throw new Error(connectionError);
@@ -437,6 +437,7 @@ async function api(path, method = 'GET', payload = null) {
   const generation = authGeneration;
   const timeout = AbortSignal.timeout(path === '/api/usage' ? 27_000 : 13_000);
   const ensureCurrent = () => {
+    signal?.throwIfAborted();
     if (!logout && generation !== authGeneration) throw new DOMException('', 'AbortError');
   };
   const failed = (error) => {
@@ -444,12 +445,14 @@ async function api(path, method = 'GET', payload = null) {
     if (!logout) checkConnection();
     throw new Error(error.name === 'TimeoutError' ? t('requestFailed') : connectionError, { cause: error });
   };
+  const signals = logout ? [timeout] : [sessionRequests.signal, timeout];
+  if (signal) signals.push(signal);
   const response = await fetch(path, {
     method,
     headers: method === 'GET' ? undefined : { 'content-type': 'application/json' },
     body: method === 'GET' ? undefined : JSON.stringify(payload || {}),
     cache: 'no-store',
-    signal: logout ? timeout : AbortSignal.any([sessionRequests.signal, timeout]),
+    signal: AbortSignal.any(signals),
   }).catch(failed);
   ensureCurrent();
   if (response.status === 401) {

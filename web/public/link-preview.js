@@ -361,6 +361,23 @@ function renderArticle(page, source, url, { t, markdown, openLink }, readPublic)
   }, t, url);
 }
 
+async function readFilePreview(source, readFile) {
+  const { target, path, entry } = source;
+  if (!entry) return readFile(target, path);
+
+  const readEntry = (archiveVersion) => readFile(target, path, { archiveEntry: entry, archiveVersion });
+  try {
+    return await readEntry(source.archiveVersion);
+  } catch (error) {
+    if (error.code !== 'archive_changed') throw error;
+    const { archive } = await readFile(target, path);
+    if (!archive?.version) throw error;
+    const file = await readEntry(archive.version);
+    source.archiveVersion = archive.version;
+    return file;
+  }
+}
+
 export function createLinkPage(url, source, options) {
   const local = ['file', 'diagram', 'skill'].includes(source.kind);
   const page = element('section', local ? 'link-page link-document scrollable' : 'link-page link-framed');
@@ -402,13 +419,13 @@ export function createLinkPage(url, source, options) {
   }
   if (source.kind === 'file') {
     const status = statusBlock();
+    const readFile = (target, path, args) => options.readFile(target, path, args, options.signal);
     page.append(status);
     loadContent(status, async () => {
       try {
-        const { entry, archiveVersion } = source;
-        const file = await options.readFile(source.target, source.path, entry ? { archiveEntry: entry, archiveVersion } : undefined);
-        if (entry && file.entry !== entry) throw new PreviewError('filePreviewUpdateNode');
-        const content = await renderWorkspaceFile(file, source, options);
+        const file = await readFilePreview(source, readFile);
+        if (source.entry && file.entry !== source.entry) throw new PreviewError('filePreviewUpdateNode');
+        const content = await renderWorkspaceFile(file, source, { ...options, readFile });
         if (content instanceof HTMLIFrameElement) {
           page.classList.remove('link-document', 'scrollable');
           page.classList.add('link-framed');

@@ -67,7 +67,7 @@ export function createLinkActions({ t, showMenu, closeMenu, notify }) {
           closeMenu();
           action();
         });
-        row.append(glyph('close'), make('span', 'choice', t(label)));
+        row.append(glyph(label === 'refresh' ? 'refresh' : 'close'), make('span', 'choice', t(label)));
         items.push(row);
       }
       if (tab.url) items.push(...linkItems({ text: tab.url.href, browser: tab.url.href }));

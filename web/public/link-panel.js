@@ -32,6 +32,27 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     toggle.setAttribute('aria-label', label);
   }
 
+  function mountPage(tab, current) {
+    let page;
+    if (tab.source.kind === 'terminal') {
+      tab.terminal = mountTerminal(tab.source);
+      page = tab.terminal.page;
+    } else {
+      tab.request = new AbortController();
+      page = createLinkPage(tab.url, tab.source, {
+        t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
+        onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal,
+      });
+    }
+    page.id = tab.id;
+    page.setAttribute('role', 'tabpanel');
+    page.setAttribute('aria-labelledby', tab.id + '-tab');
+    page.tabIndex = 0;
+    page.hidden = !current;
+    pages.append(page);
+    tab.page = page;
+  }
+
   function renderTabs() {
     empty.hidden = tabs.size !== 0;
     const selectedTab = tabs.get(selected);
@@ -40,25 +61,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     else openInBrowser.removeAttribute('href');
     for (const [key, tab] of tabs) {
       const current = key === selected;
-      if (current && visible && !tab.page) {
-        let page;
-        if (tab.source.kind === 'terminal') {
-          tab.terminal = mountTerminal(tab.source);
-          page = tab.terminal.page;
-        } else {
-          tab.request = new AbortController();
-          page = createLinkPage(tab.url, tab.source, {
-            t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
-            onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal,
-          });
-        }
-        page.id = tab.id;
-        page.setAttribute('role', 'tabpanel');
-        page.setAttribute('aria-labelledby', tab.id + '-tab');
-        page.tabIndex = 0;
-        pages.append(page);
-        tab.page = page;
-      }
+      if (current && visible && !tab.page) mountPage(tab, true);
       if (tab.page) {
         tab.page.hidden = !current;
         if (current && visible) tab.terminal?.show();
@@ -126,7 +129,11 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function openTab(key, label, source, url, trigger) {
-    addTab(key, label, source, url);
+    const tab = tabs.get(key);
+    if (source.kind === 'file' && tab) {
+      removePage(tab);
+      tab.source = source;
+    } else addTab(key, label, source, url);
     if (trigger?.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) opener = trigger;
     selected = key;
     show();
@@ -153,7 +160,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
 
   function openArchiveEntry(source, entry, trigger, line = null) {
     const { target, path, archiveVersion } = source;
-    const key = JSON.stringify([target.node, target.pane, target.thread, path, archiveVersion, entry, line]);
+    const key = JSON.stringify([target.node, target.pane, target.thread, path, entry, line]);
     openTab(key, entry.split('/').at(-1), { kind: 'file', target, path, archiveVersion, entry, line }, null, trigger);
   }
 
@@ -171,9 +178,11 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function removePage(tab) {
-    tab?.terminal?.close();
-    tab?.request?.abort();
-    tab?.page?.remove();
+    if (!tab) return;
+    tab.terminal?.close();
+    tab.request?.abort();
+    tab.page?.remove();
+    tab.page = null;
   }
 
   function addTerminal(key, source) {
@@ -264,6 +273,11 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       return index < 0 ? [] : order.slice(index + 1);
     };
     onTabMenu(event, tab, trigger, {
+      refresh: tab.source.kind === 'file' ? () => {
+        if (tabs.get(key) !== tab) return;
+        removePage(tab);
+        if (visible) mountPage(tab, key === selected);
+      } : undefined,
       closeTab: () => closeTab(key),
       closeOtherTabs: tabs.size > 1 ? () => {
         if (tabs.has(key)) closeTabs([...tabs.keys()].filter((other) => other !== key));
