@@ -725,10 +725,9 @@ a.kanban-task-source { color: var(--accent); }
 .sheet-head .icon { margin-right: -5px; color: var(--muted); }
 .sheet-copy { margin: 8px 2px 13px; color: var(--muted); font-size: 14px; }
 .sheet-target { margin: 6px 2px; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
-.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.compact-confirm-actions { gap: 6px; }
-.compact-confirm-actions .secondary { min-height: 34px; padding-inline: 10px; font-size: 13px; white-space: nowrap; }
-@media (pointer: coarse) { .compact-confirm-actions .secondary { min-height: 44px; } }
+.confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.confirm-actions .secondary { min-height: 34px; padding-inline: 10px; font-size: 13px; }
+@media (pointer: coarse) { .confirm-actions .secondary { min-height: 44px; } }
 .secondary.danger { border-color: var(--danger-line); }
 .sheet-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 43px; padding: 4px 7px; border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; }
 .navigation-option { border-block-end: 0; }

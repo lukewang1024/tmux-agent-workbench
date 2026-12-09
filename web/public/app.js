@@ -1235,11 +1235,44 @@ const closeLabels = {
 
 function agentCloseWarning({ node, agent, pane }) {
   const machine = machines.find((machine) => machine.id === node);
-  const record = !machine?.catalogStale && [...(machine?.agents || []), ...(machine?.pinnedAgents || [])]
-    .find((item) => item.id === agent && item.pane?.key === pane);
+  const record = machine?.state === 'online' && !machine.catalogStale
+    && [...(machine.agents || []), ...(machine.pinnedAgents || [])]
+      .find((item) => item.id === agent && item.pane?.key === pane && !item.exited && !item.stale);
   if (record?.state === 'idle') return null;
   const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked', done: 'closeAgentDone' };
   return t(warnings[record?.state] || 'closeAgentChecking');
+}
+
+async function closeWorkspaceRecord(payload) {
+  const agent = payload.scope === 'agent';
+  const currentAgent = agent && route === 'agents' && active?.node === payload.node
+    && active.id === payload.agent && active.pane?.key === payload.pane;
+  const currentSession = !agent && route === 'sessions' && active?.node === payload.node
+    && (active.pane?.key === payload.pane || active.windows?.some((window) => window.panes.some((pane) => pane.key === payload.pane)));
+  const previous = currentAgent || currentSession ? { record: activeKey, opened, up: Boolean(currentHistoryView()?.up) } : null;
+  closeSheet();
+  if (currentAgent) {
+    toolDetails.close();
+    opened = false;
+    selection.set('agents', null);
+    save('replaceState');
+  }
+  const revision = viewRevision;
+  const change = changeWorkspace('close', payload, { confirmed() {
+    if (!agent) {
+      for (const [record, pane] of selectedPane) {
+        if (record.startsWith(payload.node + '/') && pane === payload.pane) selectedPane.delete(record);
+      }
+    }
+  } });
+  if (currentAgent) focus('list-heading');
+  const closed = await change;
+  if (!closed && previous && revision === viewRevision) {
+    selection.set(route, previous.record);
+    opened = previous.opened;
+    paintWorkspace();
+    save('replaceState', previous.up);
+  }
 }
 
 function confirmClose(title, machine, payload, { direction = false, risk = null, plan = null } = {}) {
@@ -1248,7 +1281,7 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
   const [action, warning] = closeLabels[payload.scope];
   const label = t(direction && agent ? 'closeDirection' : action);
   const executorCount = plan?.executorCount || 0;
-  const form = make('div', 'confirm-actions' + (executorCount || risk ? ' compact-confirm-actions' : ''));
+  const form = make('div', 'confirm-actions');
   const cancel = button(t('cancel'), 'secondary', closeSheet);
   const submit = button(executorCount ? label : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
     submit.disabled = true;
@@ -1283,34 +1316,7 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
       }
       return;
     }
-    const currentAgent = agent && route === 'agents' && active?.node === payload.node
-      && active.id === payload.agent && active.pane?.key === payload.pane;
-    const currentSession = !agent && route === 'sessions' && active?.node === payload.node
-      && (active.pane?.key === payload.pane || active.windows?.some((window) => window.panes.some((pane) => pane.key === payload.pane)));
-    const previous = currentAgent || currentSession ? { record: activeKey, opened, up: Boolean(currentHistoryView()?.up) } : null;
-    closeSheet();
-    if (currentAgent) {
-      toolDetails.close();
-      opened = false;
-      selection.set('agents', null);
-      save('replaceState');
-    }
-    const revision = viewRevision;
-    const change = changeWorkspace('close', request, { confirmed() {
-      if (!agent) {
-        for (const [record, pane] of selectedPane) {
-          if (record.startsWith(payload.node + '/') && pane === payload.pane) selectedPane.delete(record);
-        }
-      }
-    } });
-    if (currentAgent) focus('list-heading');
-    const closed = await change;
-    if (!closed && previous && revision === viewRevision) {
-      selection.set(route, previous.record);
-      opened = previous.opened;
-      paintWorkspace();
-      save('replaceState', previous.up);
-    }
+    await closeWorkspaceRecord(request);
   });
   form.append(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
@@ -1325,7 +1331,12 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
 function closeChoice(title, machine, payload, allowed, exited = false, direction = false) {
   const row = choice(t(direction && payload.scope === 'agent' ? 'closeDirection' : closeLabels[payload.scope][0]),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
-    () => confirmClose(title, machine, payload, { direction }));
+    () => {
+      if (payload.scope === 'agent' && !direction && !agentCloseWarning(payload)) {
+        return closeWorkspaceRecord({ ...payload, idleOnly: true });
+      }
+      return confirmClose(title, machine, payload, { direction });
+    });
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;

@@ -549,9 +549,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function closeWorkspaceTarget(req, session, input) {
-    const { previewDirection, directionConfirmation, ...target } = input;
+    const { previewDirection, directionConfirmation, idleOnly, ...target } = input;
     grantNode(session, target.node, true);
-    if (!directionRoster && !previewDirection && !directionConfirmation) {
+    if (idleOnly !== undefined && (idleOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation)) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    if (!directionRoster && !previewDirection && !directionConfirmation && !idleOnly) {
       return requestNode(req, session, target.node, 'close-target', target, true);
     }
     if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
@@ -577,6 +580,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
+      if (idleOnly && (catalog.snapshotAvailable !== true || owner || agents.length !== 1 || agents[0].state !== 'idle'
+          || leases.has(target.node + ':' + target.pane))) {
+        throw new Failure(409, 'The Agent cannot be verified as idle. Open its menu again before closing.');
+      }
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
         throw new Failure(409, 'An Executor is starting. Try again.');
       }
@@ -1118,6 +1125,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       // This POST has the same access and lease as other terminal mutations.
       grantNode(session, input.node, true);
       const lease = input.node + ':' + input.pane;
+      if (closingTargets.has(input.node + '/' + input.pane)) throw new Failure(409, 'This target is already closing.');
       if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
         ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
       const prompt = {};

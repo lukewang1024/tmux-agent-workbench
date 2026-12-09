@@ -780,9 +780,10 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   const other = { id: '@7', title: 'Other terminal', kind: 'shell',
     pane: { ...pane, key: '1.2.5.4', pane: '%5', window: '@7' } };
   let stage = 'live';
+  let resumed = false;
   const { origin, browser } = await fixture(t, (method, input) => {
     if (method === 'catalog') {
-      const agents = stage === 'live' ? [agent] : [];
+      const agents = stage === 'live' ? [resumed && input.fresh ? { ...agent, state: 'working' } : agent] : [];
       const checkpoint = { ...other, title: other.title + ' ' + stage };
       const pinnedAgents = stage === 'live' ? [agent, checkpoint]
         : stage === 'closing' ? [terminal, checkpoint] : [checkpoint];
@@ -800,8 +801,16 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     const first = pinned.locator('.record-row').filter({ hasText: agent.title });
     await first.locator('.item-menu').click();
     const close = page.locator('#overlay').getByRole('button', { name: 'Close Agent', exact: true });
-    await close.click();
-    await close.click();
+    resumed = true;
+    const [stale] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    assert.equal(stale.status(), 409);
+    assert.equal(stage, 'live');
+    await first.waitFor();
+    resumed = false;
+    await first.locator('.item-menu').click();
+    const [closed] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    assert.ok(closed.ok());
+    assert.equal(await page.locator('#overlay .confirm-actions').count(), 0);
     await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
     assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
     assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
@@ -813,7 +822,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
-test('Agent close allows every state and confirms higher-risk stops twice', {
+test('Agent close skips the idle dialog and confirms higher-risk stops twice with touch-sized buttons', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
@@ -843,21 +852,27 @@ test('Agent close allows every state and confirms higher-risk stops twice', {
         await close.tap();
       };
       const before = requests.length;
-      await open();
-      if (current.state !== 'idle') {
-        await close.tap();
-        await closeAnyway.waitFor();
-        assert.equal(requests.length, before);
-        if (current.state === 'unknown') {
-          assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
-          await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
-          assert.equal(requests.length, before);
-          await open();
-          await close.tap();
-        }
+      if (current.state === 'idle') {
+        const [response] = await Promise.all([page.waitForResponse('**/api/close'), open()]);
+        assert.ok(response.ok());
+        assert.equal(requests.length, before + 1);
+        assert.equal(requests.at(-1).agent, current.id);
+        assert.equal(await modal.locator('.confirm-actions').count(), 0);
+        continue;
       }
-      const confirm = current.state === 'idle' ? close : closeAnyway;
-      const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
+      await open();
+      assert.ok((await close.boundingBox()).height >= 44);
+      await close.tap();
+      await closeAnyway.waitFor();
+      assert.equal(requests.length, before);
+      if (current.state === 'unknown') {
+        assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
+        await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
+        assert.equal(requests.length, before);
+        await open();
+        await close.tap();
+      }
+      const [response] = await Promise.all([page.waitForResponse('**/api/close'), closeAnyway.tap()]);
       assert.ok(response.ok());
       assert.equal(requests.length, before + 1);
       assert.equal(requests.at(-1).agent, current.id);
@@ -919,6 +934,7 @@ test('closing a direction confirms its current Executors and hides only manually
   remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
   await startClose(owner.title);
   await sheet.getByText(/Also closes 2 active Executors/).waitFor();
+  assert.equal((await close('Close direction').boundingBox()).height, 34);
   await close('Cancel').click();
   assert.deepEqual(requests, []);
   assert.equal(await row(owner.title).isVisible(), true);
