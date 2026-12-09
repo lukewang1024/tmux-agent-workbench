@@ -608,7 +608,6 @@
     "closeAgentAnyway": "Close anyway",
     "closeAgentWorking": "Closing interrupts the current work.",
     "closeAgentBlocked": "Closing ends the Agent with an unresolved prompt or error.",
-    "closeAgentDone": "Closing removes the Agent from the active list. Review its result before closing.",
     "closeAgentChecking": "The current state is unverified. Closing may interrupt work.",
     "confirmPaneClose": "This closes the Pane and ends any programs running in it.",
     "confirmWindowClose": "This closes the Window and ends the programs in its Panes.",

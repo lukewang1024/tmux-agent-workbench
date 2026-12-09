@@ -1238,8 +1238,8 @@ function agentCloseWarning({ node, agent, pane }) {
   const record = machine?.state === 'online' && !machine.catalogStale
     && [...(machine.agents || []), ...(machine.pinnedAgents || [])]
       .find((item) => item.id === agent && item.pane?.key === pane && !item.exited && !item.stale);
-  if (record?.state === 'idle') return null;
-  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked', done: 'closeAgentDone' };
+  if (record?.state === 'idle' || record?.state === 'done') return null;
+  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked' };
   return t(warnings[record?.state] || 'closeAgentChecking');
 }
 
@@ -1333,7 +1333,7 @@ function closeChoice(title, machine, payload, allowed, exited = false, direction
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
     () => {
       if (payload.scope === 'agent' && !direction && !agentCloseWarning(payload)) {
-        return closeWorkspaceRecord({ ...payload, idleOnly: true });
+        return closeWorkspaceRecord({ ...payload, inactiveOnly: true });
       }
       return confirmClose(title, machine, payload, { direction });
     });

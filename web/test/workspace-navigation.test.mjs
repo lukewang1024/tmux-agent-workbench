@@ -822,7 +822,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
-test('Agent close skips the idle dialog and confirms higher-risk stops twice with touch-sized buttons', {
+test('idle and done Agents close directly while higher-risk stops keep touch-sized confirmations', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
@@ -852,7 +852,7 @@ test('Agent close skips the idle dialog and confirms higher-risk stops twice wit
         await close.tap();
       };
       const before = requests.length;
-      if (current.state === 'idle') {
+      if (current.state === 'idle' || current.state === 'done') {
         const [response] = await Promise.all([page.waitForResponse('**/api/close'), open()]);
         assert.ok(response.ok());
         assert.equal(requests.length, before + 1);

@@ -549,12 +549,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function closeWorkspaceTarget(req, session, input) {
-    const { previewDirection, directionConfirmation, idleOnly, ...target } = input;
+    const { previewDirection, directionConfirmation, inactiveOnly, ...target } = input;
     grantNode(session, target.node, true);
-    if (idleOnly !== undefined && (idleOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation)) {
+    if (inactiveOnly !== undefined && (inactiveOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation)) {
       throw new Failure(400, 'Invalid close request.');
     }
-    if (!directionRoster && !previewDirection && !directionConfirmation && !idleOnly) {
+    if (!directionRoster && !previewDirection && !directionConfirmation && !inactiveOnly) {
       return requestNode(req, session, target.node, 'close-target', target, true);
     }
     if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
@@ -580,9 +580,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
-      if (idleOnly && (catalog.snapshotAvailable !== true || owner || agents.length !== 1 || agents[0].state !== 'idle'
+      if (inactiveOnly && (catalog.snapshotAvailable !== true || owner || agents.length !== 1 || !['idle', 'done'].includes(agents[0].state)
           || leases.has(target.node + ':' + target.pane))) {
-        throw new Failure(409, 'The Agent cannot be verified as idle. Open its menu again before closing.');
+        throw new Failure(409, 'The Agent state changed or cannot be verified. Open its menu again before closing.');
       }
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
         throw new Failure(409, 'An Executor is starting. Try again.');
