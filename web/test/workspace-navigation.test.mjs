@@ -359,9 +359,10 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   assert.equal(new Set(colors).size, 3);
   const review = list.locator('[data-task="13"]');
   const reviewLink = review.getByRole('link');
-  const reviewMenu = review.getByRole('button', { name: 'Item actions', exact: true });
+  const reviewMenu = review.getByRole('button', { name: 'More actions', exact: true });
+  assert.equal(await reviewMenu.getAttribute('data-tooltip'), 'More actions');
   const actions = page.locator('#sheet-body');
-  await list.locator('[data-task="12"]').getByRole('button', { name: 'Item actions' }).focus();
+  await list.locator('[data-task="12"]').getByRole('button', { name: 'More actions' }).focus();
   await page.keyboard.press('Tab');
   assert.equal(await reviewLink.evaluate((link) => link.matches(':focus-visible')), true);
   assert.equal(await reviewLink.evaluate((link) => getComputedStyle(link).outlineStyle), 'none');
@@ -2831,6 +2832,8 @@ test('the Codex composer waits for native input and the More menu opens Terminal
       const input = page.locator('#chat-input');
       const send = page.locator('#send');
       await menu.waitFor();
+      assert.equal(await menu.getAttribute('aria-label'), 'More actions');
+      assert.equal(await menu.getAttribute('data-tooltip'), 'More actions');
       assert.equal(await header.getByRole('button', { name: 'Open terminal', exact: true }).count(), 0);
       await input.fill('Saved while initializing');
       await firstRead.promise;

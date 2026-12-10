@@ -593,7 +593,7 @@
     "pinned": "Pinned",
     "pin": "Pin",
     "unpin": "Unpin",
-    "itemActions": "Item actions",
+    "moreActions": "More actions",
     "moveAgent": "Move to direction",
     "moveAgentTo": "Move {agent} to",
     "agentMoved": "Agent moved to {direction}",

@@ -1182,7 +1182,7 @@ function itemMenu(container, open, actions = container) {
     openContextMenu(event, trigger, (anchor) => open(anchor, trigger));
   }, (pressed) => container.classList.toggle('is-pressed', pressed));
   const trigger = button('', 'row-action item-menu', show);
-  trigger.dataset.tooltip = t('itemActions');
+  trigger.dataset.tooltip = t('moreActions');
   trigger.setAttribute('aria-label', trigger.dataset.tooltip);
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
