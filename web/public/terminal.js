@@ -3,7 +3,11 @@ import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './termin
 
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
-const physicalArrows = new Map([['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowLeft', '←'], ['ArrowRight', '→']]);
+const physicalKeys = new Map([
+  ['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowLeft', '←'], ['ArrowRight', '→'],
+  ['Escape', 'Esc'], [' ', 'Space'],
+  ...['Home', 'End', 'PageUp', 'PageDown', 'Delete', 'Backspace', 'Tab', 'Enter'].map((key) => [key, key]),
+]);
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
 
@@ -46,7 +50,7 @@ export class TerminalView {
       translate: options.translate,
       retainsFocus: () => document.activeElement === this.#input
         || document.activeElement === this.#current?.xterm.textarea,
-      onKey: (key, lock) => this.#customKey(key, lock),
+      onKey: (key, event, lock) => this.#customKey(key, event, lock),
     });
 
     this.#control.addEventListener('click', () => {
@@ -312,23 +316,28 @@ export class TerminalView {
 
   #physicalKey(current, event) {
     if (shortcuts.copyTerminal(event)) return false;
-    const key = physicalArrows.get(event.key);
-    if (event.type !== 'keydown' || !key || event.metaKey || !Object.keys(current.modifiers).length) return true;
+    const key = physicalKeys.get(event.key);
+    if (this.#current !== current || event.type !== 'keydown' || !key || event.metaKey
+        || !Object.keys(current.modifiers).length) return true;
+    if (!this.#writeKeys(this.#keyInput(current, key, event))) return true;
+    event.preventDefault();
+    return false;
+  }
+
+  #keyInput(current, key, event) {
     const modifiers = {
       ctrl: event.ctrlKey || current.modifiers.ctrl,
       alt: event.altKey || current.modifiers.alt,
       shift: event.shiftKey || current.modifiers.shift,
     };
-    if (!this.#writeKeys(terminalKeyInput(key, modifiers, current.xterm.modes.applicationCursorKeysMode))) return true;
-    event.preventDefault();
-    return false;
+    return terminalKeyInput(key, modifiers, current.xterm.modes.applicationCursorKeysMode);
   }
 
-  #customKey(key, lock) {
+  #customKey(key, event, lock) {
     const current = this.#current;
     if (!current?.writable || current.release || !this.#options.available()) return false;
     if (!this.#keys.isModifier(key)) {
-      return this.#writeKeys(terminalKeyInput(key, current.modifiers, current.xterm.modes.applicationCursorKeysMode));
+      return this.#writeKeys(this.#keyInput(current, key, event));
     }
     const name = key.toLowerCase();
     if (lock) current.modifiers[name] = 'locked';

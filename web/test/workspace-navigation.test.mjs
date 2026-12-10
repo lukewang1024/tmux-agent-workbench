@@ -3346,9 +3346,15 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const events = new EventEmitter();
   const writes = [];
   let watches = 0;
+  let applicationCursor = false;
   const { origin, browser } = await fixture(t, (method, args) => {
     if (method === 'open') return { watch: ++watches, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
-    if (method === 'read') return { seq: args.after };
+    if (method === 'read') {
+      if (applicationCursor && args.watch === 1 && args.after === 0) {
+        return { seq: 1, data: Buffer.from('\x1b[?1hApplication cursor').toString('base64') };
+      }
+      return { seq: args.after };
+    }
     if (method === 'input') {
       writes.push(args);
       events.emit('input');
@@ -3380,7 +3386,8 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
   const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
   const touch = await phone.context().newCDPSession(phone);
-  const sendTouch = (type, point) => touch.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+  const sendTouch = (type, point, modifiers = 0) =>
+    touch.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [], modifiers });
   const start = async (name) => {
     const box = await key(primary, name).boundingBox();
     const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
@@ -3449,6 +3456,18 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await textarea.press('ArrowLeft');
     await textarea.press('ArrowLeft');
     want.push('\x1b\x1b', '\x1b[Z', '\x1b[1;6B', '\x13', 'A', '\x1b[1;5D', '\x1b[D');
+    await key(primary, 'Shift').tap();
+    await textarea.focus();
+    await phone.keyboard.insertText('g');
+    await key(primary, 'Alt').tap();
+    await textarea.press('Delete');
+    await start('-');
+    await sendTouch('touchEnd', undefined, 8);
+    want.push('G', '\x1b[3;3~', '_');
+    applicationCursor = true;
+    await primary.getByText('Application cursor', { exact: true }).waitFor();
+    await key(primary, '↑').tap();
+    want.push('\x1bOA');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
     assert.equal(await key(primary, 'Ctrl').getAttribute('aria-pressed'), 'false');
@@ -3457,6 +3476,12 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.clock.pauseAt(now + 1000);
     await swipeUp(await start('Backspace'));
     await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x1b[3~');
+    const crossed = await start('Backspace');
+    await sendTouch('touchMove', { x: crossed.x + 27, y: crossed.y });
+    await phone.clock.runFor(600);
+    await sendTouch('touchMove', { x: crossed.x + 27, y: crossed.y - 25 });
     await sendTouch('touchEnd');
     want.push('\x1b[3~');
     const held = await start('Backspace');
@@ -3490,6 +3515,16 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
     want.push('/');
+    await start('[');
+    await phone.clock.runFor(450);
+    await phone.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    await phone.evaluate(() => { delete document.hidden; });
+    want.push('[');
     for (const modifier of ['Ctrl', 'Alt', 'Shift']) {
       await start(modifier);
       await phone.clock.runFor(600);
@@ -4689,8 +4724,10 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
       'stty echo',
       'test "$answer" = "$1" || exit 1',
       'printf accepted > "$2"',
-      'printf "\\r\\nAccepted. Press Enter to close.\\n"',
-      'IFS= read -r unused',
+      'printf "\\r\\nAccepted. Waiting for shortcut keys.\\n"',
+      'IFS= read -r keys',
+      'test "$keys" = "$(printf "[\\033[C")" || exit 1',
+      'printf complete >> "$2"',
     ].join('; ');
     const inspect = fileURLToPath(new URL('../../bin/wb-inspect', import.meta.url));
     const { stdout } = await run(inspect, [directory, '--web', '--', '/bin/sh', '-c', script, 'fixture', testInput, receipt],
@@ -4726,18 +4763,21 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     assert.equal(await input.getAttribute('type'), 'password');
     await input.fill(testInput);
     await input.press('Enter');
-    await screen(phone).getByText('Accepted. Press Enter to close.', { exact: false }).waitFor();
-    await screen(desktop).getByText('Accepted. Press Enter to close.', { exact: false }).waitFor();
+    await screen(phone).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
+    await screen(desktop).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
     assert.equal(await readFile(receipt, 'utf8'), 'accepted');
     assert.equal((await tmux('capture-pane', '-pt', paneId)).includes(testInput), false);
     assert.equal((await tmux('capture-pane', '-pt', owner)).includes(testInput), false);
     assert.equal(await input.inputValue(), '');
     assert.equal((await phone.locator('#messages').innerText()).includes(testInput), false);
     assert.equal(await phone.evaluate((value) => JSON.stringify(localStorage).includes(value), testInput), false);
+    await toolPanel(phone).locator('[data-key="["]').tap();
+    await toolPanel(phone).locator('[data-key="→"]').tap();
     await toolPanel(phone).locator('[data-key="Enter"]').tap();
     await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor({ state: 'hidden' });
     await toolPanel(phone).waitFor({ state: 'detached' });
     await toolPanel(desktop).waitFor({ state: 'detached' });
+    assert.equal(await readFile(receipt, 'utf8'), 'acceptedcomplete');
     assert.equal((await local.panes()).some(({ pane }) => pane === paneId), false);
     assert.ok((await local.panes()).some(({ key }) => key === ownerKey));
   } finally {
