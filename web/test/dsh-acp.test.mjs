@@ -102,10 +102,20 @@ test('requires an explicit session selection and rejects a conflicting resume re
     assert.equal(request.method, 'session/resume');
     reply(request, { sessionId: 'another-session' });
   });
-  await assert.rejects(fake.connect({}), /explicit DeepSeek Harness ACP session selection/);
+  await assert.rejects(fake.connect({}), /explicit ACP session selection/);
   assert.equal(fake.calls.length, 0);
   await assert.rejects(fake.connect({ id }), /did not confirm the selected session/);
   assert.deepEqual(fake.calls.map(({ method }) => method), ['initialize', 'session/resume']);
+});
+
+test('a timed-out Antigravity prompt reports the shared ACP operation', async (t) => {
+  const fake = mocked(t, (request, { reply }) => {
+    if (request.method === 'session/new') reply(request, { sessionId: id });
+  }, { ...initialize, agentInfo: { name: 'Antigravity ACP Server' } });
+  const session = await connectAgentAcp({ provider: 'antigravity', input: fake.input, output: fake.output, cwd,
+    session: 'new', promptTimeoutMs: 30 });
+  await assert.rejects(session.prompt('fixture input'), { message: 'ACP request timed out (session/prompt).' });
+  assert.deepEqual(fake.calls.map(({ method }) => method), ['initialize', 'session/new', 'session/prompt']);
 });
 
 test('prompt routes only this session’s text, declines permission, and reports the stop reason', async (t) => {
