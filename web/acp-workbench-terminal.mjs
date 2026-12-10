@@ -11,6 +11,7 @@ const [, , launcher, initial, optionsJson] = process.argv;
 const directory = dirname(fileURLToPath(import.meta.url));
 const provider = basename(directory) === 'agy-acp' ? 'antigravity' : 'dsh';
 const name = provider === 'antigravity' ? 'Antigravity' : 'DeepSeek Harness';
+const promptLabel = (provider === 'dsh' ? 'DeepSeek' : name) + ' > ';
 const options = optionsJson ? JSON.parse(optionsJson) : {};
 const id = randomUUID();
 const filename = join(directory, id + '.jsonl');
@@ -29,6 +30,7 @@ let endpoint;
 let input;
 let connection;
 let backendExit;
+let unavailable = false;
 let next = 0;
 let permission;
 let hookQueue = Promise.resolve();
@@ -37,6 +39,7 @@ child.on('error', (error) => child.stdout.destroy(error));
 const exited = new Promise((resolve) => {
   child.once('close', (status, signal) => { backendExit = { status, signal }; resolve(); });
 });
+const { promise: stopped, resolve: finishStop } = Promise.withResolvers();
 
 function publish(state, event, reason) {
   if (terminal) process.stdout.write('\x1b]2;Workbench ' + provider + ' ' + state + '\x07');
@@ -62,7 +65,7 @@ function append(role, text, images = []) {
 }
 
 function canSend() {
-  return !stopping && !backendExit && !busy && !input?.line?.trim();
+  return connection.open && !stopping && !backendExit && !busy && !input?.line?.trim();
 }
 
 function choice(selector, selected = selector?.current) {
@@ -89,13 +92,23 @@ function endPermission(selected) {
   if (!permission) return;
   const wait = permission;
   permission = undefined;
+  if (terminal && input.line) {
+    input.write(null, { ctrl: true, name: 'a' });
+    input.write(null, { ctrl: true, name: 'k' });
+  }
+  input.setPrompt(promptLabel);
   wait.resolve(selected);
 }
 
-function askPermission(choices, tool) {
-  if (stopping || !input || permission) return;
+function askPermission(choices, tool, signal) {
+  if (stopping || !input || permission || signal.aborted) return;
   return new Promise((resolve) => {
-    permission = { choices, resolve };
+    const abort = () => endPermission();
+    permission = { choices, resolve: (selected) => {
+      signal.removeEventListener('abort', abort);
+      resolve(selected);
+    } };
+    signal.addEventListener('abort', abort, { once: true });
     publish('Blocked approval', 'permission', 'approval');
     process.stdout.write('\n' + sanitize(String(tool?.title || 'Tool permission')).slice(0, 200) + '\n');
     if (tool?.rawInput != null) process.stdout.write(sanitize(JSON.stringify(tool.rawInput, null, 2)).slice(0, 4000) + '\n');
@@ -104,6 +117,14 @@ function askPermission(choices, tool) {
     input.setPrompt('Permission > ');
     input.prompt();
   });
+}
+
+function interrupt() {
+  if (!connection.open || !busy) return false;
+  const wasWaiting = Boolean(permission);
+  const accepted = connection.cancel();
+  if (accepted && wasWaiting) publish('Working', 'working');
+  return accepted;
 }
 
 function errorCategory(error) {
@@ -119,6 +140,13 @@ function providerReplyBlocker(text) {
   }
 }
 
+function failSession() {
+  if (unavailable || stopping) return;
+  unavailable = true;
+  publish('Blocked acp_unavailable', 'permission', 'acp_unavailable');
+  terminateBackend();
+}
+
 async function send(text, images = []) {
   let blocker;
   publish('Working', 'working');
@@ -130,13 +158,15 @@ async function send(text, images = []) {
     if (reply.text) append('assistant', reply.text);
   } catch (error) {
     blocker = errorCategory(error);
-    const message = name + ': ' + String(error.message).replace(/\p{Cc}/gu, ' ').slice(0, 1200);
+    if (!connection.open) failSession();
+    const recovery = unavailable ? ' This session is read-only. Open a new Agent to continue.' : '';
+    const message = name + ': ' + String(error.message).replace(/\p{Cc}/gu, ' ').slice(0, 1200) + recovery;
     append('assistant', message);
     process.stderr.write(message + '\n');
   } finally {
     process.stdout.write('\n');
     busy = false;
-    if (!stopping) {
+    if (!stopping && connection.open) {
       if (blocker) publish('Blocked ' + blocker, 'permission', blocker);
       else publish('Idle', 'stop');
       input?.prompt();
@@ -167,9 +197,9 @@ async function request(message) {
     return { profiles: (connection.settings().permission?.options || []).map(({ value, label }) =>
       ({ id: value, mode: value, label })) };
   }
+  if (!connection.open) return { error: 'session_unavailable' };
   if (message.method === 'interrupt') {
-    endPermission();
-    return connection.cancel() ? { accepted: true } : { error: 'input_unavailable' };
+    return interrupt() ? { accepted: true } : { error: 'input_unavailable' };
   }
   if (!canSend()) return { error: 'input_unavailable' };
   if (message.method === 'send') {
@@ -196,6 +226,9 @@ async function request(message) {
         if (connection.settings().model?.current !== option.id) await connection.setModel(option.id);
         if (message.effort && connection.settings().effort?.current !== message.effort) await connection.setEffort(message.effort);
       }
+    } catch (error) {
+      if (!connection.open) failSession();
+      throw error;
     } finally { busy = false; }
     return status();
   }
@@ -237,15 +270,27 @@ async function stop() {
   rmSync(metadata, { force: true });
   endpoint?.close();
   input?.close();
+  process.stdin.unref?.();
+  finishStop();
   if (!backendExit) {
     await Promise.race([connection?.close().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 1200))]);
-    if (!backendExit) child.kill();
+    terminateBackend();
   }
 }
+
+function terminateBackend() {
+  if (backendExit || child.killed) return;
+  child.kill();
+  const fallback = setTimeout(() => { if (!backendExit) child.kill('SIGKILL'); }, 1200);
+  fallback.unref();
+  void exited.then(() => clearTimeout(fallback));
+}
+
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => void stop());
 
 try {
-  connection = await connectAgentAcp({ provider, input: child.stdin, output: child.stdout, cwd, session: 'new', onPermission: askPermission });
+  connection = await connectAgentAcp({ provider, input: child.stdin, output: child.stdout, cwd, session: 'new',
+    onPermission: askPermission, promptTimeoutMs: options.promptTimeoutMs, cancelTimeoutMs: options.cancelTimeoutMs });
   await applyLaunchSettings();
   writeFileSync(filename, '', { mode: 0o600, flag: 'wx' });
   await listen();
@@ -253,22 +298,25 @@ try {
     features: { images: connection.features.images, interrupt: true, permission: connection.features.permissions } }),
     { mode: 0o600, flag: 'wx' });
   renameSync(metadata + '.tmp', metadata);
-  input = createInterface({ input: process.stdin, output: process.stdout, terminal, prompt: provider === 'dsh' ? 'DeepSeek > ' : 'Antigravity > ' });
+  input = createInterface({ input: process.stdin, output: process.stdout, terminal, prompt: promptLabel });
   input.on('line', (line) => {
     if (permission) {
       const number = /^[0-8]$/.test(line.trim()) ? Number(line.trim()) : NaN;
       if (!Number.isInteger(number) || number > permission.choices.length) { input.prompt(); return; }
-      endPermission(permission.choices[number - 1]?.optionId);
-      input.setPrompt(provider === 'dsh' ? 'DeepSeek > ' : 'Antigravity > ');
-      publish('Working', 'working');
+      if (number === 0) interrupt();
+      else {
+        endPermission(permission.choices[number - 1].optionId);
+        publish('Working', 'working');
+      }
       return;
     }
     if (line.trim() === '/exit') { void stop(); return; }
-    if (line.trim() && !busy && !stopping) { busy = true; void send(line); }
-    else if (!stopping && !busy) input.prompt();
+    if (!connection.open || busy || stopping) return;
+    if (line.trim()) { busy = true; void send(line); }
+    else input.prompt();
   });
   input.on('SIGINT', () => {
-    if (busy) { endPermission(); connection.cancel(); }
+    if (busy) interrupt();
     else void stop();
   });
   input.on('close', () => void stop());
@@ -276,6 +324,7 @@ try {
   if (initial?.trim()) { busy = true; void send(initial); }
   else input.prompt();
   await exited;
+  if (unavailable) await stopped;
 } catch (error) {
   const blocker = errorCategory(error);
   if (blocker) publish('Blocked ' + blocker, 'permission', blocker);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { connectAgentAcp, connectDshAcp } from '../acp-session.mjs';
+import { sessionControl } from '../local-agent-session.mjs';
 
 const cwd = join(tmpdir(), 'dsh-workspace');
 const id = 'operator-chosen-session';
@@ -195,12 +196,168 @@ test('a timed-out prompt invalidates the transport to avoid replaying an uncerta
   const fake = mocked(t, (request, { reply }) => {
     if (request.method === 'session/new') reply(request, { sessionId: id });
   });
-  const session = await fake.connect('new', { promptTimeoutMs: 25 });
+  const session = await fake.connect('new', { promptTimeoutMs: 25, cancelTimeoutMs: 25 });
   await assert.rejects(session.prompt('may have reached the provider'), /timed out/);
   await assert.rejects(session.prompt('must not retry'), /timed out/);
+  assert.equal(session.open, false);
   assert.equal(session.features.model, false);
   assert.equal(fake.calls.filter(({ method }) => method === 'session/prompt').length, 1);
+  assert.equal(fake.calls.filter(({ method }) => method === 'session/cancel').length, 1);
 });
+
+test('a permission answer arriving after the prompt completes is cancelled once', async (t) => {
+  const fake = mocked(t, (request, { reply }) => {
+    if (request.method === 'session/new') reply(request, { sessionId: id });
+  });
+  const answer = Promise.withResolvers();
+  const prompted = Promise.withResolvers();
+  const session = await fake.connect('new', { onPermission: (_options, _tool, signal) => {
+    prompted.resolve(signal);
+    return answer.promise;
+  } });
+  const prompt = session.prompt('wait for permission');
+  const request = fake.calls.at(-1);
+  fake.frame({ id: 'approval', method: 'session/request_permission', params: { sessionId: id,
+    options: [{ optionId: 'allow', name: 'Allow' }] } });
+  const signal = await prompted.promise;
+  fake.reply(request, { stopReason: 'end_turn' });
+  await prompt;
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(fake.responses.get('approval').result, { outcome: { outcome: 'cancelled' } });
+  answer.resolve('allow');
+  await delay(0);
+  assert.deepEqual(fake.responses.get('approval').result, { outcome: { outcome: 'cancelled' } });
+  await session.close();
+});
+
+test('managed AGY restores input after permission and confirmed cancellation, or keeps an uncertain session read-only',
+  { timeout: 10_000 }, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'wb-agy-'));
+    const profile = join(directory, 'agy-acp');
+    const launcher = join(directory, 'fake-agy');
+    const audit = join(directory, 'acp.jsonl');
+    await mkdir(profile);
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await Promise.all(['acp-workbench-terminal.mjs', 'acp-session.mjs'].map((file) =>
+      copyFile(new URL('../' + file, import.meta.url), join(profile, file))));
+    await writeFile(launcher, `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs');
+const { createInterface } = require('node:readline');
+if (process.argv[2] !== 'acp') process.exit(1);
+const write = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+const reply = (id, result) => write({ id, result });
+const chunk = (text) => write({ method: 'session/update', params: { sessionId: 'native',
+  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+let turn;
+let input;
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  appendFileSync(${JSON.stringify(audit)}, JSON.stringify(message) + '\\n');
+  const { id, method, params, result } = message;
+  if (method === 'initialize') {
+    reply(id, { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { sessionCapabilities: { close: {} } } });
+  } else if (method === 'session/new') {
+    reply(id, { sessionId: 'native', configOptions: [{ id: 'model', type: 'select', currentValue: 'gemini',
+      options: [{ value: 'gemini', name: 'Gemini' }] }] });
+  } else if (method === 'session/prompt') {
+    turn = id;
+    input = params.prompt[0].text;
+    if (input.startsWith('approval')) write({ id: 'approval-' + turn, method: 'session/request_permission',
+      params: { sessionId: 'native', toolCall: { title: input }, options: [{ optionId: 'allow', name: 'Allow' }] } });
+    else if (input.startsWith('healthy')) { chunk('Reply to ' + input); reply(turn, { stopReason: 'end_turn' }); }
+  } else if (result?.outcome?.outcome === 'selected') {
+    chunk('Approved');
+    reply(turn, { stopReason: 'end_turn' });
+  } else if (method === 'session/cancel' && input !== 'stuck') {
+    setTimeout(() => {
+      chunk('discard late chunk');
+      reply(turn, { stopReason: 'cancelled' });
+    }, 120);
+  }
+});
+`, { mode: 0o700 });
+    const processUnderTest = spawn(process.execPath,
+      [join(profile, 'acp-workbench-terminal.mjs'), launcher, '', JSON.stringify({ promptTimeoutMs: 350, cancelTimeoutMs: 500 })],
+      { cwd: directory, stdio: ['pipe', 'pipe', 'pipe'] });
+    const done = once(processUnderTest, 'close');
+    t.after(async () => {
+      if (processUnderTest.exitCode === null && processUnderTest.signalCode === null) {
+        processUnderTest.stdin.end();
+        await Promise.race([done, delay(1500, null, { ref: false })]);
+        if (processUnderTest.exitCode === null && processUnderTest.signalCode === null) processUnderTest.kill('SIGKILL');
+      }
+      await done;
+    });
+    let output = '';
+    for (const stream of [processUnderTest.stdout, processUnderTest.stderr]) stream.on('data', (chunk) => { output += chunk; });
+    const waitFor = async (check) => {
+      const until = Date.now() + 4000;
+      do {
+        const result = await check();
+        if (result) return result;
+        await delay(10);
+      } while (Date.now() < until);
+      assert.fail('Timed out waiting for terminal state:\n' + output);
+    };
+    const markerPath = join(profile, processUnderTest.pid + '.json');
+    const marker = await waitFor(() => readFile(markerPath, 'utf8').then(JSON.parse, () => null));
+    const source = { ...marker, socket: join(profile, processUnderTest.pid + '.sock') };
+    const control = (method, args) => sessionControl(source, method, args);
+    const send = (text) => control('send', { text });
+    const ready = () => control('status').then(({ inputReady }) => inputReady);
+    const requests = () => readFile(audit, 'utf8').then((body) => body.trim().split('\n').map(JSON.parse));
+
+    assert.equal(await ready(), true);
+    await send('healthy first');
+    await waitFor(async () => await ready() && output.includes('Reply to healthy first'));
+
+    await send('approval allowed');
+    await waitFor(() => output.includes('Permission > '));
+    await delay(410);
+    assert.equal(await ready(), false);
+    await assert.rejects(send('never send while waiting'), { code: 'agent_terminal_draft' });
+    processUnderTest.stdin.write('1\n');
+    await waitFor(async () => await ready() && output.includes('Approved'));
+
+    const beforeCancel = output.length;
+    await send('approval cancelled');
+    await waitFor(() => output.slice(beforeCancel).includes('Permission > '));
+    processUnderTest.stdin.write('0\n');
+    assert.deepEqual(await Promise.all([control('interrupt'), control('interrupt')]), [{ accepted: true }, { accepted: true }]);
+    await waitFor(async () => await ready() && /Antigravity > $/u.test(output.slice(beforeCancel)));
+
+    await send('late');
+    await waitFor(async () => (await requests()).filter(({ method }) => method === 'session/cancel').length === 2);
+    await assert.rejects(send('never send during recovery'), { code: 'agent_terminal_draft' });
+    await waitFor(ready);
+    await send('healthy after timeout');
+    await waitFor(async () => await ready() && output.includes('Reply to healthy after timeout'));
+
+    await send('stuck');
+    await waitFor(() => output.includes('This session is read-only.'));
+    const status = await control('status');
+    assert.equal(status.inputReady, false);
+    assert.equal(status.modelWritable, false);
+    await assert.rejects(send('never send on closed connection'), { code: 'agent_acp_unavailable' });
+    await assert.rejects(control('interrupt'), { code: 'agent_acp_unavailable' });
+    processUnderTest.stdin.write('never send from terminal either\n');
+
+    const frames = await requests();
+    assert.deepEqual(frames.filter(({ method }) => method === 'session/prompt').map(({ params }) => params.prompt[0].text),
+      ['healthy first', 'approval allowed', 'approval cancelled', 'late', 'healthy after timeout', 'stuck']);
+    assert.equal(frames.filter(({ method }) => method === 'session/cancel').length, 3);
+    assert.deepEqual(frames.filter(({ result }) => result?.outcome).map(({ result }) => result.outcome),
+      [{ outcome: 'selected', optionId: 'allow' }, { outcome: 'cancelled' }]);
+    assert.doesNotMatch(output, /discard late chunk/);
+    const history = (await readFile(marker.filename, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(history.filter(({ role }) => role === 'user').length, 6);
+    assert.equal(history.filter(({ text }) => text.includes('timed out')).length, 2);
+    assert.match(history.at(-1).text, /session is read-only/);
+    processUnderTest.stdin.write('/exit\n');
+    assert.deepEqual(await done, [0, null]);
+    await assert.rejects(readFile(markerPath), { code: 'ENOENT' });
+  });
 
 const realBin = process.env.WORKBENCH_TEST_DSH_BIN;
 

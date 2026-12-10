@@ -422,7 +422,8 @@ export class LocalNode {
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(hookThread && needsHookReview(agent) ? { blockedReason: 'hook_review' }
-          : ['authentication', 'account_ineligible'].includes(agent.reason_category) && { blockedReason: agent.reason_category }),
+          : ['authentication', 'account_ineligible', 'acp_unavailable'].includes(agent.reason_category)
+            && { blockedReason: agent.reason_category }),
         exited: agent.exited, stale: agent.stale, canClose: hasAgentCloseTarget(agent), thread,
         ...(agent.exited && {
           ...(hasThread(agent.hook_session_id) && { rosterThread: agent.hook_session_id }),
@@ -1474,6 +1475,9 @@ export class LocalNode {
     const source = this.agentHistories.get(entry);
     if (!source?.socket) return this.deliverTerminalPrompt(entry, prompt);
     const check = async () => {
+      if (entry.blockedReason === 'acp_unavailable') {
+        throw new Failure(409, 'This ACP session is read-only. Open a new Agent to continue.', 'agent_acp_unavailable');
+      }
       if ((await this.verify(entry.pane)).inMode || !(await sessionControl(source, 'status')).inputReady) {
         throw new Failure(409, 'Finish the draft in the Agent terminal or wait for the active turn.', 'agent_terminal_draft');
       }

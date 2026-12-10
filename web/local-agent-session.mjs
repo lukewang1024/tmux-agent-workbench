@@ -42,6 +42,8 @@ export function sessionControl(source, method, fields = {}) {
         const result = JSON.parse(chunks);
         if (result.error === 'input_unavailable') {
           reject(new Failure(409, 'Finish the draft in the terminal or wait for the active turn.', 'agent_terminal_draft'));
+        } else if (result.error === 'session_unavailable') {
+          reject(new Failure(409, 'This ACP session is read-only. Open a new Agent to continue.', 'agent_acp_unavailable'));
         } else if (result.error) reject(unavailable());
         else resolve(result);
       } catch { reject(unavailable()); }

@@ -2567,13 +2567,13 @@ function paintComposer() {
     const text = t(terminalInMode ? terminalModeLabel || 'agentTerminalMode'
       : unreadableCodexInput ? 'agentCodexInputUnavailable'
       : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
-        account_ineligible: 'agentAccountIneligible' })[active.blockedReason] || 'agentBlocked');
+        account_ineligible: 'agentAccountIneligible', acp_unavailable: 'agentAcpUnavailable' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() && !terminalModeLabel && inputBlock !== 'preview_focus'
-    && !unreadableCodexInput ? 'respondInTerminal' : 'openTerminal');
+    && !unreadableCodexInput && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
   const exitMode = byId('chat-exit-mode');
   exitMode.hidden = !canWrite() || !terminalModeLabel;
   exitMode.disabled = disconnected || terminalModeRequests.has(active.node + '/' + active.pane.key);

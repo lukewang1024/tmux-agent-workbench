@@ -699,6 +699,12 @@ matcher = { contains = { value = "approval ready" } }"#;
                 manifest.classify("", &title("Blocked approval")).state,
                 BaseState::Blocked
             );
+            let unavailable = manifest.classify("", &title("Blocked acp_unavailable"));
+            assert_eq!(unavailable.state, BaseState::Blocked);
+            assert_eq!(
+                unavailable.reason_category.as_deref(),
+                Some("acp_unavailable")
+            );
         }
     }
 
