@@ -93,8 +93,9 @@ function endPermission(selected) {
   const wait = permission;
   permission = undefined;
   if (terminal && input.line) {
-    input.write(null, { ctrl: true, name: 'a' });
-    input.write(null, { ctrl: true, name: 'k' });
+    // Readline ignores line-editing shortcuts in dumb terminals.
+    input.line = '';
+    input.cursor = 0;
   }
   input.setPrompt(promptLabel);
   wait.resolve(selected);
