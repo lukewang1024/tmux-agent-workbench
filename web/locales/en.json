@@ -118,7 +118,7 @@
     "confirmationAgentUnavailable": "The requesting Agent is no longer open.",
     "workbenchBuild": "Build",
     "loadingEarlierMessages": "Loading earlier messages…",
-    "copyMessage": "Copy message",
+    "copyMessage": "Copy Markdown",
     "selectMessageText": "Select text",
     "selectMessageTextHint": "Touch and hold a word, then drag the handles to select a passage.",
     "selectMessages": "Select messages",

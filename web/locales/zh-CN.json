@@ -118,7 +118,7 @@
     "confirmationAgentUnavailable": "发起请求的智能体已关闭。",
     "workbenchBuild": "构建版本",
     "loadingEarlierMessages": "正在加载更早的消息…",
-    "copyMessage": "复制消息",
+    "copyMessage": "复制 Markdown",
     "selectMessageText": "选取文字",
     "selectMessageTextHint": "长按文字，再拖动选区手柄选取需要的内容。",
     "selectMessages": "选择多条消息",

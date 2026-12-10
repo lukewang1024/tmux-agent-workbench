@@ -1472,9 +1472,10 @@ test('chat shows message times and one elapsed footer per completed or stopped t
     const agent = { id: 'agent-fixture', title: 'Timing fixture', kind: 'codex', state: 'idle', chat: true, thread,
       pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
     const time = '2026-12-01T12:04:05.123Z';
+    const checkingMarkdown = 'Checking now.\n\n[Report](https://example.test/report)';
     const messages = [
       { id: 1, role: 'user', text: 'When did this start?', time },
-      { id: 2, role: 'assistant', text: 'Checking now.', time },
+      { id: 2, role: 'assistant', text: checkingMarkdown, time },
       { id: 3, role: 'assistant', text: 'Here is the result.', time },
       { id: 5, role: 'workbench', text: 'Confirmed by the executor.', time, workbench: { kind: 'report', title: 'Verifier' } },
       { id: 7, role: 'user', text: 'An older message without timing' },
@@ -1516,9 +1517,10 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       const overlay = page.locator('#overlay');
       const drawer = overlay.locator(':scope[data-drawer][open] > .sheet');
       const toast = page.locator('#toast');
+      const checkingParagraph = row(2).locator('.message-content > p').first();
       async function holdMessage() {
-        await row(2).scrollIntoViewIfNeeded();
-        const { x, y, width, height } = await row(2).boundingBox();
+        await checkingParagraph.scrollIntoViewIfNeeded();
+        const { x, y, width, height } = await checkingParagraph.boundingBox();
         const device = await page.context().newCDPSession(page);
         await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
         try {
@@ -1538,7 +1540,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         assert.equal(await drawer.locator('.sheet-row:is(:focus, :active)').count(), 0);
         assert.equal(await page.locator('#messages.selecting').count(), 0);
       } else {
-        await row(2).click({ button: 'right' });
+        await checkingParagraph.click({ button: 'right' });
         await page.locator('#overlay:popover-open .message-menu-time').waitFor();
       }
       const exact = page.locator('#overlay .message-menu-time');
@@ -1570,7 +1572,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await selectable.getByText('Checking now.', { exact: true }).waitFor();
         assert.equal(await drawer.count(), 0);
         assert.equal(await selectable.evaluate((region) => getComputedStyle(region).userSelect), 'text');
-        const word = await selectable.locator('p').evaluate((paragraph) => {
+        const word = await selectable.locator('p').first().evaluate((paragraph) => {
           const range = document.createRange();
           range.setStart(paragraph.firstChild, 0);
           range.setEnd(paragraph.firstChild, 'Checking'.length);
@@ -1588,13 +1590,13 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         assert.equal(await page.locator('#messages.selecting').count(), 0);
         await holdMessage();
       }
-      await overlay.getByRole('button', { name: 'Copy message', exact: true }).click();
+      await overlay.getByRole('button', { name: 'Copy Markdown', exact: true }).click();
       await toast.getByText('Message copied', { exact: true }).waitFor();
-      assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.');
+      assert.equal(await page.evaluate(() => window.fixtureClipboard), checkingMarkdown);
       assert.equal(await page.locator('#messages.selecting').count(), 0);
       if (!mobile) {
         await toast.locator('#notification-dismiss').click();
-        await row(2).click({ button: 'right' });
+        await checkingParagraph.click({ button: 'right' });
         await overlay.getByRole('button', { name: 'Select messages' }).click();
         await row(3).locator('.message-pick').check();
         const selectionReference = await page.evaluate(() => history.state.workbench);
@@ -1610,7 +1612,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await copy.waitFor({ state: 'hidden' });
         await page.waitForFunction((reference) => history.state.workbench !== reference, selectionReference);
         assert.equal(await page.locator('#messages .message-pick:checked').count(), 0);
-        assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.\n\nHere is the result.');
+        assert.equal(await page.evaluate(() => window.fixtureClipboard), checkingMarkdown + '\n\nHere is the result.');
         assert.equal(await page.locator('#notification-count').isVisible(), false);
         await page.locator('#notification-trigger').click();
         assert.equal(await page.locator('#notification-list .notification-row').count(), 0);
