@@ -3,6 +3,26 @@ min_engine_version = "2.0.0-alpha.3"
 aliases = ["trae", "traex", "trae-cli", "traecode"]
 
 [[rules]]
+id = "trae-hook-review"
+priority = 1400
+state = "blocked"
+reason_category = "hook_review"
+region = "whole_recent"
+visible = "blocker"
+matcher = { any = { items = [
+  { all = { items = [
+    { line_regex = { value = '^\s*Hooks need review\s*$' } },
+    { line_regex = { value = '^\s*❯?\s*1\. Review hooks\s*$' } },
+    { line_regex = { value = '^\s*❯?\s*2\. Trust all and continue\s*$' } },
+    { regex = { value = '(?m)^\s*enter confirm\s*\|\s*esc go back\s*\z' } }
+  ] } },
+  { all = { items = [
+    { line_regex = { value = '^\s*(?:⚠\s*)?\d+ hooks? needs? review before (?:it|they) can run\.\s*$' } },
+    { regex = { value = '(?m)^\s*t trust(?: all\s*\|\s*enter review hooks)?\s*\|\s*esc (?:close|go back)\s*\z' } }
+  ] } }
+] } }
+
+[[rules]]
 id = "trae-question"
 priority = 1300
 state = "blocked"

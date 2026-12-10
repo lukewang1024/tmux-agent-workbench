@@ -4,6 +4,10 @@ import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 const customModel = '#custom-model';
 const speeds = ['fast', 'ultrafast'];
 const managedTarget = (target) => target !== 'agent';
+const supportsLaunchPermission = (provider, target) => provider.controls.includes('permission')
+  || target === 'executor' && provider.executorPermission === true;
+const defaultYolo = (settings, provider, target) => settings?.yolo
+  ?? (managedTarget(target) && (provider.executorPermission === true || !settings));
 const supportsLaunchSpeed = (provider) => provider.id === 'codex' && provider.controls.includes('speed');
 const option = (value, label = value) => ({ value, label });
 const effortOptions = (provider, model) => provider.models.find(({ id }) => id === model)?.efforts || [];
@@ -22,7 +26,7 @@ function preserveProfile(settings, provider, target) {
   const effort = model && effortOptions(provider, model).includes(settings?.effort) ? settings.effort : '';
   return {
     tool: provider.id, preset: 'single', ...(model && { model }), ...(effort && { effort }),
-    ...(provider.controls.includes('permission') && { yolo: settings ? settings.yolo === true : managedTarget(target) }),
+    ...(supportsLaunchPermission(provider, target) && { yolo: defaultYolo(settings, provider, target) }),
     ...launchSpeed(settings, provider, target),
   };
 }
@@ -67,7 +71,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     if (!profile) return;
     const provider = findProvider(profile.tool);
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
-    const permission = provider.controls.includes('permission')
+    const permission = supportsLaunchPermission(provider, target)
       && (profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'));
     const speed = profile.speed ? speedLabel(profile.speed)
       : profile.no_fast && t(provider.explicitLaunchSpeed ? 'launchDefaultSpeed' : 'launchForceOff');
@@ -186,10 +190,10 @@ export function launchFields({ t, target, load, update, setPicker }) {
       model.disabled = modelOptions.length === 1;
       updateCustom();
       updateEffort(settings?.effort);
-      permissionField.hidden = !provider.controls.includes('permission');
+      permissionField.hidden = !supportsLaunchPermission(provider, target);
       speedField.hidden = !supportsLaunchSpeed(provider);
       setPicker(permission, t('permission'), [option('default', t('launchCliDefault')), option('yolo', 'YOLO')],
-        (settings?.yolo ?? managedTarget(target)) ? 'yolo' : 'default');
+        defaultYolo(settings, provider, target) ? 'yolo' : 'default');
       if (!speedField.hidden && provider.explicitLaunchSpeed) {
         const launch = launchSpeed(settings, provider, target);
         setPicker(speed, t('chatSpeed'), [option('default', t('launchDefaultSpeed')),

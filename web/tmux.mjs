@@ -106,7 +106,8 @@ function newSessionName(value) {
 }
 
 function needsHookReview(agent) {
-  return agent.kind === 'codex' && agent.display_state === 'blocked' && agent.rule_id === 'codex-hook-review';
+  return agent.display_state === 'blocked' && (agent.kind === 'codex' && agent.rule_id === 'codex-hook-review'
+    || agent.kind === 'trae' && agent.rule_id === 'trae-hook-review');
 }
 
 function hasAgentCloseTarget(agent) {
@@ -421,7 +422,7 @@ export class LocalNode {
         ...(expert && { expert: true }),
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
-        ...(hookThread && needsHookReview(agent) ? { blockedReason: 'hook_review' }
+        ...(!agent.exited && !agent.stale && needsHookReview(agent) ? { blockedReason: 'hook_review' }
           : ['authentication', 'account_ineligible', 'acp_unavailable'].includes(agent.reason_category)
             && { blockedReason: agent.reason_category }),
         exited: agent.exited, stale: agent.stale, canClose: hasAgentCloseTarget(agent), thread,
@@ -1409,7 +1410,7 @@ export class LocalNode {
       ? adapter.controls.models(this, entry, { refreshLoad: !summary }) : null);
     const models = catalog && (summary ? await Promise.race([catalog, delay(125)]) : await catalog);
     const current = terminalModel(models, status?.model, adapter.controls);
-    const effort = current?.effortLabelKey === 'thinkingLevel' ? status?.effort : status?.variant ?? status?.effort;
+    const effort = current?.effortLabelKey === 'modelMode' ? status?.variant : status?.effort ?? status?.variant;
     const model = profile?.fixedModel || current?.id || status?.model;
     const speedModes = observation?.speedModes ?? adapter.controls?.speeds?.(status, current, profile);
     return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
@@ -1699,7 +1700,7 @@ export class LocalNode {
     if (kind !== 'permissions') return { suggestions: [] };
     const screen = await this.agentScreen(entry.pane).catch(() => null);
     const current = screen && adapter.permissions.read(screen);
-    return { profiles: adapter.permissions.options(current).map(({ id, mode, labelKey, descriptionKey }) => ({ id, mode, labelKey, descriptionKey })) };
+    return { profiles: adapter.permissions.options(current, screen).map(({ id, mode, labelKey, descriptionKey }) => ({ id, mode, labelKey, descriptionKey })) };
   }
 
   async changeTerminalPermission(entry, { permission }, adapter) {

@@ -72,7 +72,9 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
           if (pathname === '/api/workspace') {
             const windows = [{ id: ownerPane.window, index: 1, panes: [ownerPane] }];
             if (created) windows.push({ id: executorPane.window, index: 2, panes: [executorPane] });
-            const record = hookReview ? { ...executor, chat: false, state: 'blocked', blockedReason: 'hook_review' } : executor;
+            const record = hookReview
+              ? { ...executor, kind: 'trae', conversation: 'terminal', state: 'blocked', blockedReason: 'hook_review' }
+              : executor;
             return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online',
               snapshotAvailable: true, directionSubdirectionCreation: true,
               agentSessionCreation: true, sidebar: { directionLaunch: true },

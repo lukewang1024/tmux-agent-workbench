@@ -79,6 +79,34 @@ test('native status keeps Trae context mode separate from thinking level and rep
   assert.deepEqual(claude.controls.speeds(unavailable, { fast: true }, {}), []);
 });
 
+test('Trae 0.211.1 reads model and permission before context usage is available', async () => {
+  const adapter = conversationAdapter('trae');
+  const node = new LocalNode({});
+  const entry = { id: 'fixture', kind: 'trae', pane: { key: '1.2.3.4', pane: '%3' }, thread: null,
+    state: 'idle', chat: true, conversation: 'terminal' };
+  node.catalog = async () => ({ agents: [entry] });
+  node.traeConversationModels = async () => [];
+  for (const [caption, id] of [
+    ['▧ Workspace Edit (shift+tab to cycle)', 'default'],
+    ['⛉ Auto Mode (shift+tab to cycle)', 'auto'],
+    ['☢ Full Access (shift+tab to cycle)', 'full-access'],
+  ]) {
+    const raw = screen([line, '❯ Summarize recent commits', line,
+      '  DeepSeek-V4-Pro high · /work', '  ' + caption + ' · ← for agents'], 1, 2);
+    node.agentScreen = async () => raw;
+    assert.equal(adapter.read(raw), 'placeholder');
+    const { model, effort, inputReady, permission } = await node.settings({ agent: entry.id, pane: entry.pane.key, summary: true });
+    assert.deepEqual([model, effort, inputReady, permission.id], ['DeepSeek-V4-Pro', 'high', true, id]);
+    assert.deepEqual(adapter.permissions.options(null, raw).map(({ id }) => id), ['default', 'auto', 'full-access']);
+  }
+  const titled = traeShaded();
+  titled.text = titled.text.replace('\n', ' Verify this workspace ▄\n')
+    .replace('GPT-5.6-Sol', 'DeepSeek-V4-Pro low') + '\n  ☢ Full Access · ? for shortcuts · ← for agents';
+  assert.equal(adapter.read(titled), 'placeholder');
+  assert.equal(adapter.controls.read(titled).permission.id, 'full-access');
+  assert.equal(adapter.controls.read(titled).effort, 'low');
+});
+
 test('terminal permission controls verify the provider mode and leave drafts untouched', async () => {
   const node = new LocalNode({});
   const pane = { key: '1.2.3.4', pane: '%3' };

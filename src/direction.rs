@@ -1004,7 +1004,8 @@ fn start_member(
     let profile = profile
         .cloned()
         .unwrap_or_else(LaunchSettings::installed_direction_default)
-        .for_new_launch();
+        .for_new_launch()
+        .for_executor_launch();
     let launch = direction_command(paths, "", &prompt, &profile)?;
     let directory = paths
         .state_dir

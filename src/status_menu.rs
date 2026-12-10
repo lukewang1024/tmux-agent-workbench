@@ -328,10 +328,14 @@ impl MenuOptions {
                 route.push_str(" --no-fast");
             }
         }
-        if self.tool == Tool::Codex && self.yolo {
+        if (self.tool == Tool::Codex || self.trae_executor_permission()) && self.yolo {
             route.push_str(" --yolo");
         }
         route
+    }
+
+    fn trae_executor_permission(&self) -> bool {
+        self.tool == Tool::Traex && self.launch_target == LaunchTarget::Executor
     }
 
     fn at(&self, view: View) -> Self {
@@ -382,8 +386,8 @@ pub struct LaunchSettings {
     no_fast: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     speed: Option<CodexSpeed>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    yolo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yolo: Option<bool>,
     panes: bool,
 }
 
@@ -459,7 +463,9 @@ impl LaunchSettings {
             } else {
                 None
             },
-            yolo: options.tool == Tool::Codex && options.yolo,
+            yolo: (options.trae_executor_permission()
+                || (options.tool == Tool::Codex && options.yolo))
+                .then_some(options.yolo),
             panes: options.preset.is_team() && options.panes,
         }
     }
@@ -474,7 +480,7 @@ impl LaunchSettings {
             effort: self.effort.clone(),
             no_fast: self.no_fast,
             speed: self.speed,
-            yolo: self.yolo,
+            yolo: self.yolo.unwrap_or(false),
             panes: self.panes,
             launch_error: None,
             ..options.clone()
@@ -569,10 +575,11 @@ impl LaunchSettings {
         {
             return Err("Managed directions require a single Agent profile".into());
         }
-        if self.tool != Tool::Codex && (self.yolo || self.no_fast || self.speed.is_some()) {
-            return Err(
-                "The selected CLI does not support Codex permission or speed settings".into(),
-            );
+        if self.tool != Tool::Codex && (self.no_fast || self.speed.is_some()) {
+            return Err("The selected CLI does not support Codex speed settings".into());
+        }
+        if self.yolo == Some(true) && !matches!(self.tool, Tool::Codex | Tool::Traex) {
+            return Err("The selected CLI does not support the YOLO launch setting".into());
         }
         let options = self.options(&MenuOptions::default());
         let configured = configured_model_args(&options)?;
@@ -585,7 +592,7 @@ impl LaunchSettings {
         let mut args = vec![self.tool.executable().into()];
         let resume = uuid::Uuid::parse_str(thread).is_ok();
         if self.tool == Tool::Codex {
-            if self.yolo && resume {
+            if self.yolo == Some(true) && resume {
                 args.push("--yolo".into());
             }
             if resume {
@@ -596,7 +603,7 @@ impl LaunchSettings {
                 ]);
             } else {
                 args.extend(configured);
-                if self.yolo {
+                if self.yolo == Some(true) {
                     args.push("--yolo".into());
                 }
                 if self.speed.is_some() || self.no_fast {
@@ -605,6 +612,9 @@ impl LaunchSettings {
                 args.push(prompt.into());
             }
             return Ok(args);
+        }
+        if self.tool == Tool::Traex && self.yolo == Some(true) {
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
         if self.tool == Tool::Traex && resume {
             args.extend(["resume".into(), thread.into()]);
@@ -743,7 +753,7 @@ impl LaunchSettings {
 
     pub(crate) fn managed_default() -> Self {
         Self {
-            yolo: true,
+            yolo: Some(true),
             ..Self::default()
         }
     }
@@ -754,9 +764,16 @@ impl LaunchSettings {
             .unwrap_or_default();
         Self {
             tool,
-            yolo: tool == Tool::Codex,
+            yolo: (tool == Tool::Codex).then_some(true),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn for_executor_launch(mut self) -> Self {
+        if self.tool == Tool::Traex {
+            self.yolo.get_or_insert(true);
+        }
+        self
     }
 
     pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
@@ -807,7 +824,7 @@ impl LaunchSettings {
                 tr("Single", "单人").into()
             });
             parts.push(
-                if self.yolo {
+                if self.yolo == Some(true) {
                     "YOLO"
                 } else {
                     tr("Auto", "自动")
@@ -2282,6 +2299,22 @@ fn actions(
                         },
                     ));
                 }
+            } else if options.trae_executor_permission() {
+                actions.push(nav(
+                    "permission:toggle",
+                    if options.yolo {
+                        tr("Permission: YOLO · toggle", "权限：YOLO · 切换")
+                    } else {
+                        tr("Permission: CLI default · toggle", "权限：CLI 默认 · 切换")
+                    },
+                    'p',
+                    kind,
+                    MenuOptions {
+                        yolo: !options.yolo,
+                        launch_error: None,
+                        ..options.at(View::Configure)
+                    },
+                ));
             } else if options.tool.team() {
                 actions.push(Action::note(tr("Auto approval", "自动审批")));
             }
@@ -3443,6 +3476,8 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
                     tool,
                     yolo: if managed {
                         tool == Tool::Codex
+                            || tool == Tool::Traex
+                                && options.launch_target == LaunchTarget::Executor
                     } else {
                         options.yolo
                     },
@@ -3490,6 +3525,9 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
             }
             if tool == Tool::Codex {
                 provider["explicitLaunchSpeed"] = true.into();
+            }
+            if tool == Tool::Traex {
+                provider["executorPermission"] = true.into();
             }
             provider
         })
@@ -3985,6 +4023,11 @@ fn execute_action(
                         .then_some(saved)
                 })
                 .unwrap_or_else(LaunchSettings::installed_direction_default);
+            let settings = if target == LaunchTarget::Executor {
+                settings.for_executor_launch()
+            } else {
+                settings
+            };
             let next = settings.options(&MenuOptions {
                 launch_target: target,
                 view: View::Configure,
@@ -4500,13 +4543,53 @@ mod tests {
         }
         assert!(
             !LaunchSettings {
-                yolo: false,
+                yolo: Some(false),
                 ..managed
             }
             .direction_argv("", "")
             .unwrap()
             .contains(&"--yolo".into())
         );
+    }
+
+    #[test]
+    fn trae_executors_default_to_native_yolo_unless_explicitly_disabled() {
+        let native = "--dangerously-bypass-approvals-and-sandbox";
+        for (input, expected) in [
+            (r#"{"tool":"traex","model":"DeepSeek-V4-Pro"}"#, true),
+            (
+                r#"{"tool":"traex","model":"DeepSeek-V4-Pro","yolo":false}"#,
+                false,
+            ),
+            (
+                r#"{"tool":"traex","model":"DeepSeek-V4-Pro","yolo":true}"#,
+                true,
+            ),
+        ] {
+            let profile: LaunchSettings = serde_json::from_str(input).unwrap();
+            let args = profile
+                .for_executor_launch()
+                .direction_argv("", "first message")
+                .unwrap();
+            let mut wanted = vec!["traex"];
+            if expected {
+                wanted.push(native);
+            }
+            wanted.extend(["--model", "DeepSeek-V4-Pro", "--", "first message"]);
+            assert_eq!(args, wanted);
+        }
+        let owner: LaunchSettings = serde_json::from_str(r#"{"tool":"traex"}"#).unwrap();
+        assert_eq!(
+            owner.direction_argv("", "first message").unwrap(),
+            ["traex", "--", "first message"]
+        );
+        let explicit = LaunchSettings::from_options(&MenuOptions {
+            tool: Tool::Traex,
+            launch_target: LaunchTarget::Executor,
+            ..MenuOptions::default()
+        });
+        assert_eq!(serde_json::to_value(&explicit).unwrap()["yolo"], false);
+        assert_eq!(explicit.for_executor_launch().yolo, Some(false));
     }
 
     #[test]

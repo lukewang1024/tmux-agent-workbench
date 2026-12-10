@@ -341,10 +341,14 @@ impl ManifestSet {
     ) -> Classification {
         let manifest = self.get(kind);
         let sampled = manifest.classify(content, title);
-        // Codex's startup picker and Antigravity's composer can sit above
+        // The startup hook pickers and Antigravity's composer can sit above
         // the bottom sample in tall panes. Read the visible viewport only.
         let check_viewport = match kind {
             AgentKind::Codex => content.trim().is_empty(),
+            AgentKind::Trae => matches!(
+                sampled.rule_id.as_deref(),
+                None | Some("trae-title-idle" | "trae-empty-screen-idle")
+            ),
             AgentKind::Antigravity => sampled.rule_id.is_none(),
             _ => false,
         };
@@ -377,7 +381,7 @@ impl Classification {
         self.state == BaseState::Blocked
             && self.strong_visible_signal
             && !self.skip_state_update
-            && self.rule_id.as_deref() == Some("codex-hook-review")
+            && self.reason_category.as_deref() == Some("hook_review")
     }
 }
 
@@ -804,6 +808,26 @@ matcher = { contains = { value = "approval ready" } }"#;
                 .state,
             BaseState::Idle
         );
+    }
+
+    #[test]
+    fn traex_startup_hook_review_is_a_visible_blocker() {
+        let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let trae = set.get(AgentKind::Trae);
+        let picker = "  Hooks need review\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n❯ 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm  |  esc go back\n\n";
+        let details = "  PreToolUse hooks\n  1 hook needs review before it can run.\n❯ [!] Hook 1 · new\n  Event     PreToolUse\n  t trust  |  esc go back\n\n";
+        for dialog in [picker, details] {
+            let classification = trae.classify(dialog, "project");
+            assert!(classification.is_hook_review());
+            assert_eq!(classification.rule_id.as_deref(), Some("trae-hook-review"));
+            assert_eq!(
+                trae.classify(
+                    &format!("{dialog}──────────────────\n❯ Summarize recent commits\n  DeepSeek-V4-Pro low · /work"),
+                    "project"
+                ).state,
+                BaseState::Idle
+            );
+        }
     }
 
     #[test]

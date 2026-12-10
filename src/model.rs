@@ -255,9 +255,9 @@ pub struct AgentSnapshot {
 
 impl AgentSnapshot {
     pub(crate) fn needs_hook_review(&self) -> bool {
-        self.kind == AgentKind::Codex
+        matches!(self.kind, AgentKind::Codex | AgentKind::Trae)
             && self.display_state == DisplayState::Blocked
-            && self.rule_id.as_deref() == Some("codex-hook-review")
+            && self.reason_category.as_deref() == Some("hook_review")
     }
 }
 

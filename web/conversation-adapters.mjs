@@ -8,7 +8,7 @@ import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 // a prompt glyph alone. Unknown screens stay in the terminal control path.
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const border = /^\s*─{8,}\s*$/u;
-const traeBorders = [/^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u];
+const traeBorders = [/^\s*▄{8,}(?:\s+\S.*)?\s*$/u, /^\s*▀{8,}\s*$/u];
 const imagePrefix = /^❯\s*/u;
 const screenRows = ({ text }) => text.split('\n').map(stripStyle);
 const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
@@ -41,8 +41,7 @@ const traePlaceholders = new Set([
 function trae(screen) {
   const shaded = frame(screen, ...traeBorders);
   const box = shaded || frame(screen);
-  if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])
-      || !/^\s*[^\n]+ · Context \d+% left(?: ·|$)/m.test(box.footer)) return null;
+  if (!traeFooter(box)) return null;
   if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
   const text = box.lines[0].slice(1).trim();
   if (!text) return 'empty';
@@ -127,10 +126,10 @@ export function terminalSlash(screen, command) {
 
 function traeMenu(screen, heading) {
   const rows = screenRows(screen);
-  const start = rows.findLastIndex((line) => line.trim() === heading);
-  if (start < 0 || !rows.slice(start + 1).some((line) => /^\s*Press enter to confirm or esc to go back/i.test(line))) return;
-  return rows.slice(start + 1, rows.findIndex((line, index) => index > start
-    && /^\s*Press enter to confirm or esc to go back/i.test(line)));
+  const start = rows.findLastIndex((line) => typeof heading === 'string' ? line.trim() === heading : heading.test(line.trim()));
+  const end = rows.findIndex((line, index) => index > start
+    && /^\s*(?:Press enter to confirm or esc to go back|enter confirm\s*\|\s*esc go back)/i.test(line));
+  if (start >= 0 && end > start) return rows.slice(start + 1, end);
 }
 
 function numberedOptions(rows) {
@@ -158,33 +157,51 @@ const traePermissionOptions = Object.freeze([
   { id: 'full-access', mode: 'fullAccess', labelKey: 'fullAccessPermission', name: 'Full Access',
     descriptionKey: 'permission_providerFullAccessScope' },
 ]);
+const traeModernPermissions = Object.freeze([
+  { ...traePermissionOptions[0], name: 'Workspace Edit', labelKey: 'permission_workspaceEdit' },
+  traePermissionOptions[2], traePermissionOptions[3],
+]);
+
+function traeFooter(box) {
+  if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])) return;
+  const [status, permissions] = box.footer.trimStart().split('\n');
+  const current = /^(\S.*?) +· +(?:(Context \d+% left\b)|(?=[/~]|[A-Za-z]:[\\/]))(.*)$/u.exec(status);
+  const nativeMode = /^\s*(?:▧ (Workspace Edit)|⛉ (Auto) Mode|☢ (Full Access))(?:\s|$)/iu.exec(permissions || '');
+  // With no context usage (e.g. before the first turn), the permission row
+  // distinguishes Trae's workspace status from unrelated composer output.
+  if (current && (nativeMode || current[2])) return { current, nativeMode };
+}
 
 function traeStatus(screen) {
   const rows = screenRows(screen);
   const view = { rows, cursor: screen.cursor };
   const box = frame(view, ...traeBorders) || frame(view);
-  const footer = box?.footer.match(/^\s*(\S.*?)\s+·\s+Context \d+% left\b(.*)$/m);
+  const footer = traeFooter(box);
   if (!footer) return {};
-  const model = footer[1].replace(/ \(MAX\)$/i, '');
-  const variant = model === footer[1] ? 'standard' : 'max';
+  const { current, nativeMode } = footer;
+  const displayed = /^(.+?)(?: (\(max\)))?(?: (none|minimal|low|medium|high|xhigh|max|ultra))?(?: (\(max\)))?$/i.exec(current[1]);
+  const [, model, maxBeforeEffort, visibleEffort, maxAfterEffort] = displayed;
+  const variant = maxBeforeEffort || maxAfterEffort ? 'max' : 'standard';
   const change = rows.slice(0, box.before).findLast((line) => /^\s*[◆•]\s+Model changed to /.test(line));
   const last = change?.trim().split(/\s+/).at(-1);
-  const effort = change && last && effortText.test(last) && change.includes('Model changed to ' + model + ' ') ? last.toLowerCase() : null;
-  const mode = /\b(Plan|Auto|Full Access) mode\b/i.exec(footer[2])?.[1] || 'Default';
-  const permission = traePermissionOptions.find(({ name }) => name.toLowerCase() === mode.toLowerCase());
-  return { model, variant, effort, permission };
+  const effort = visibleEffort?.toLowerCase()
+    ?? (last && effortText.test(last) && change.includes('Model changed to ' + model + ' ') ? last.toLowerCase() : null);
+  const mode = nativeMode ? nativeMode.slice(1).find(Boolean) : /\b(Plan|Auto|Full Access) mode\b/i.exec(current[3])?.[1] || 'Default';
+  const permission = (nativeMode ? traeModernPermissions : traePermissionOptions)
+    .find(({ name }) => name.toLowerCase() === mode.toLowerCase());
+  return { model, variant, effort, permission, modernPermissions: Boolean(nativeMode) };
 }
 
 const traePermissions = Object.freeze({
   read: (screen) => traeStatus(screen).permission,
-  options: () => traePermissionOptions,
+  options: (_current, screen) => screen && traeStatus(screen).modernPermissions ? traeModernPermissions : traePermissionOptions,
   async change(menu, option) {
     const read = (screen) => {
       const rows = traeMenu(screen, 'Update Model Permissions');
       return rows && numberedOptions(rows);
     };
     await menu.open('/permissions', read);
-    await menu.choose(read, ({ label }) => label === option.name);
+    await menu.choose(read, ({ label }) => label === option.name || option.id === 'default' && label === 'Workspace Edit');
     const applied = (screen) => traeStatus(screen).permission?.id === option.id;
     if (option.id === 'full-access') {
       const confirmation = (screen) => {
@@ -206,13 +223,40 @@ const traePermissions = Object.freeze({
 const traeControls = Object.freeze({
   models: (node, entry, options) => node.traeConversationModels(entry, options),
   read: traeStatus,
+  matchesModel: (option, model) => [option.id, option.label].some((name) => name?.toLowerCase() === model.toLowerCase()),
   async changeModel(menu, { id, label, effortLabelKey }, effort) {
     const picker = await menu.open('/model', traeModelMenu);
     if (picker.variants.length) throw new Failure(409, 'The Agent is already choosing a model mode.');
     const matches = (name) => [id, label].some((value) => value.toLowerCase() === name.toLowerCase());
     await menu.type(id);
     await menu.choose((screen) => traeModelMenu(screen)?.models, ({ label }) => matches(label));
-    await menu.choose((screen) => traeModelMenu(screen)?.variants, (option) => matches(option.model) && option.label === effort);
+    const modes = (screen) => {
+      const rows = traeMenu(screen, 'Select Model and Mode');
+      return rows && numberedOptions(rows);
+    };
+    const legacy = (screen) => {
+      const variants = traeModelMenu(screen)?.variants;
+      return variants?.length ? variants : null;
+    };
+    const read = await menu.wait((screen) => modes(screen) ? modes : legacy(screen) ? legacy : null);
+    await menu.follow(read);
+    if (read === modes) {
+      const variant = effortLabelKey === 'modelMode' ? effort : 'standard';
+      await menu.choose(modes, ({ label }) => {
+        const [model, mode] = label.split(' / ');
+        return matches(model) && mode?.toLowerCase() === variant;
+      });
+      if (effortLabelKey === 'thinkingLevel') {
+        const levels = (screen) => {
+          const rows = traeMenu(screen, /^Select Reasoning Level for /);
+          return rows && numberedOptions(rows);
+        };
+        await menu.follow(levels);
+        await menu.choose(levels, ({ label }) => label.toLowerCase() === effort);
+      }
+    } else {
+      await menu.choose(legacy, (option) => matches(option.model) && option.label === effort);
+    }
     return menu.wait((screen) => {
       const status = traeStatus(screen);
       return status.model && matches(status.model)

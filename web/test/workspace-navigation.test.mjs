@@ -2716,6 +2716,7 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     { id: 'claude-trae', name: 'Claude Code (Trae)', managed: true },
     { id: 'opencode-trae', name: 'OpenCode (Trae)', managed: true },
     { id: 'pi-trae', name: 'Pi (Trae)', managed: true },
+    { id: 'traex', name: 'Trae', managed: true, executorPermission: true },
     { id: 'antigravity', name: 'Antigravity', managed: true,
       models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
   ];
@@ -2813,15 +2814,22 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
     assert.equal(await submit.isDisabled(), true);
     await editor.getByRole('button', { name: /^CLI · / }).click();
-    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Codex', 'Claude Code', 'Antigravity']);
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Codex', 'Claude Code', 'Trae', 'Antigravity']);
     await page.locator('#picker-options').getByRole('button', { name: 'Antigravity', exact: true }).click();
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
     await pick(/^CLI · /, 'Codex');
     assert.equal(await editor.getByRole('button', { name: 'Speed · Default', exact: true }).isVisible(), true);
+    await pick(/^CLI · /, 'Trae');
+    assert.equal(await editor.getByRole('button', { name: 'Permissions · YOLO', exact: true }).isVisible(), true);
+    await pick(/^Permissions · /, 'CLI default');
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await sheet.getByText(/Custom · Trae · CLI default · CLI permissions/).waitFor();
+    await choose.click();
+    assert.equal(await editor.getByRole('button', { name: 'Permissions · CLI default', exact: true }).isVisible(), true);
     await pick(/^CLI · /, 'Claude Code');
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
     await pick(/^Model · /, 'Sonnet');
-    assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
+    assert.equal(await editor.getByRole('button', { name: /^Permissions · / }).isVisible(), false);
     await pick(/^Reasoning effort · /, 'high');
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     const response = page.waitForResponse('**/api/subdirections');
@@ -2867,7 +2875,7 @@ test('Owner and Executor expand launch fields inline with independent saved conf
       await parent.getByText(/Last used · Claude Code · CLI default/).waitFor();
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
       await form.getByRole('button', { name: 'CLI · Claude Code', exact: true }).tap();
-      assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Codex', 'Claude Code', 'Antigravity']);
+      assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Codex', 'Claude Code', 'Trae', 'Antigravity']);
     } finally { await touch.close(); }
   }
 });
