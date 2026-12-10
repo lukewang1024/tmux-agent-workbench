@@ -4,6 +4,7 @@ import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, 
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { mountChatQuestion } from './chat-question.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
@@ -90,6 +91,7 @@ const sessionViewKey = 'workbench.session-view';
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
+const paintChatQuestion = mountChatQuestion(byId('chat-question'), { t, openTerminal: openActiveTerminal, answer: answerChatQuestion });
 const chatScroll = mountScrollableContainer(byId('history'), { fadeBelow: true, followBottom: true });
 const workspace = byId('workspace');
 const agentGroups = byId('groups');
@@ -2546,6 +2548,8 @@ function paintComposer() {
   }
   paintDraftQuote(key);
   const features = activeFeatures();
+  const question = view.transcript.question;
+  paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected });
   const { inputBlock, inputReady, error: statusError, loading: statusLoading } = view.status || {};
   const statusNotice = byId('chat-status-error');
   const statusMessage = byId('chat-status-error-message');
@@ -2559,12 +2563,12 @@ function paintComposer() {
   const checksReadiness = checksComposerReadiness();
   const hasDraft = Boolean(chatInput.value.trim() || chatState.draftImages(key).length);
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
-  const ready = !inputBlock && (!checksReadiness || (inputReady === true && !statusError))
+  const ready = !question && !inputBlock && (!checksReadiness || (inputReady === true && !statusError))
     && writableStates.includes(active.state) && !terminalInMode;
   if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
-  const state = inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
+  const state = question || inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
   const working = state === 'working';
   const sendButton = byId('send');
   const changingSpeed = speedRequests.has(key);
@@ -2581,7 +2585,7 @@ function paintComposer() {
   const alreadyExplained = explanation && failed?.errorCode === explanation.error;
   const unreadableCodexInput = active.kind === 'codex' && checksReadiness && inputReady === false
     && !blocked && !statusError && !failed && writableStates.includes(active.state) && hasDraft;
-  byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput);
+  byId('chat-blocked').hidden = Boolean(question) || !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput);
   if (terminalInMode || blocked || unreadableCodexInput) {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? terminalModeLabel || 'agentTerminalMode'
@@ -2979,6 +2983,28 @@ function chatQuery(target, kind) {
   return { ...query, ...(thread ? { thread } : {}), ...(kind ? { kind } : {}) };
 }
 
+async function answerChatQuestion(question, answers) {
+  const view = chatSession.view;
+  if (!canWrite() || disconnected || view?.transcript.question?.id !== question) throw new Error(t('chatSendTargetChanged'));
+  const operation = chatSession.begin(view);
+  if (!operation) throw new Error(t('chatSendTargetChanged'));
+  try {
+    paintComposer();
+    const release = rightPanel.releaseInput(operation.target);
+    if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+    if (!chatSession.isCurrent(operation) || view.transcript.question?.id !== question) throw new Error(t('chatSendTargetChanged'));
+    await api('/api/chat-question', 'POST', { ...operation.target, question, answers });
+    if (chatSession.isCurrent(operation)) {
+      view.transcript.answeredQuestion = question;
+      view.transcript.question = null;
+      loadHistory();
+    }
+  } catch (error) {
+    if (chatSession.isCurrent(operation) && error.code === 'trae_question_changed') loadHistory();
+    throw error;
+  } finally { finishChatOperation(operation); }
+}
+
 function suggestionToken() {
   if (composingPrompt || disconnected || !chatSession.view || !active?.chat
       || chatState.draftQuote(chatSession.view.key)
@@ -3248,7 +3274,12 @@ async function readHistory(target, query, older) {
     const timings = new Map((page.turnTimings || []).map((timing) => [timing.id, timing]));
     for (const id of stopped) if (!timings.has(id)) timings.set(id, { id });
     for (const timing of timings.values()) messages.push({ ...timing, role: stopped.has(timing.id) ? 'stopped' : 'completed' });
-    if (!older && observeChatTurn(target, page.turn)) paintComposer();
+    if (!older) {
+      const question = page.question && page.question.id !== target.answeredQuestion ? page.question : null;
+      const changed = target.question?.id !== question?.id;
+      target.question = question;
+      if (observeChatTurn(target, page.turn) || changed) paintComposer();
+    }
     const previous = target.loaded;
     if (!previous) target.before = before;
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;

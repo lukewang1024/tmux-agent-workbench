@@ -4272,6 +4272,65 @@ test('AGY queues model and permission choices during a turn and sends them with 
   } finally { await page.close(); }
 });
 
+test('Trae questions preserve native radio and checkbox selections while history refreshes', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const pane = { key: '1.2.9.4', pane: '%9', window: '@9', session: '$1', index: 0 };
+  const agent = { id: 'trae-fixture', title: 'TraeX conversation', kind: 'trae', thread: randomUUID(),
+    state: 'blocked', chat: true, conversation: 'terminal', pane };
+  const nativeQuestion = { id: 'a'.repeat(64), questions: [
+    { text: 'Which items?', multiSelect: true, options: [{ label: 'Apple' }, { label: 'Pear' }, { label: 'Cherry' }] },
+    { text: 'Which dessert?', multiSelect: false, options: [{ label: 'Pie' }, { label: 'Cake' }] },
+  ] };
+  for (const isMobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: isMobile ? { width: 390, height: 844 }
+      : { width: 1440, height: 850 }, isMobile, hasTouch: isMobile });
+    page.setDefaultTimeout(6500);
+    let question = nativeQuestion;
+    const submitted = [];
+    await page.route('**/api/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+        sessions: [{ id: pane.session, title: 'Fixture session', pane, windows: [{ id: pane.window, index: 1, title: 'Fixture', panes: [pane] }] }],
+      }] } });
+      if (path === '/api/history') return route.fulfill({ json: { messages: [], question } });
+      if (path === '/api/chat-question') {
+        submitted.push(route.request().postDataJSON());
+        return route.fulfill({ json: { answered: true } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(origin);
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const form = page.getByRole('form', { name: 'Questions from TraeX' });
+    const submit = form.getByRole('button', { name: 'Submit answers' });
+    await submit.waitFor();
+    assert.equal(await submit.isDisabled(), true);
+    assert.ok(await form.getByRole('button', { name: 'Respond in terminal' }).isVisible());
+    const apple = form.getByRole('checkbox', { name: 'Apple' });
+    await apple.check();
+    await form.getByRole('checkbox', { name: 'Cherry' }).check();
+    assert.equal(await submit.isDisabled(), true);
+    await form.getByRole('radio', { name: 'Pie' }).check();
+    await form.getByRole('radio', { name: 'Cake' }).check();
+    assert.equal(await form.getByRole('radio', { name: 'Pie' }).isChecked(), false);
+    await page.waitForResponse((response) => new URL(response.url()).pathname === '/api/history');
+    assert.ok(await apple.isChecked());
+    await submit.click();
+    await form.waitFor({ state: 'hidden' });
+    assert.deepEqual(submitted, [{ node: 'local', agent: agent.id, thread: agent.thread,
+      pane: pane.key, question: nativeQuestion.id, answers: [[0, 2], [1]] }]);
+    question = null;
+    await page.reload();
+    await page.locator('#messages').getByText('No messages yet.').waitFor();
+    assert.equal(await form.count(), 0);
+    await page.close();
+  }
+});
+
 test('terminal-backed conversations retry or delete failed prompts without requesting Codex controls', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

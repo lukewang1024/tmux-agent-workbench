@@ -12,6 +12,8 @@ import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
+import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
+  traeQuestionAnswers, traeQuestionFailure, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
   readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { legacyLaunchFallback, nativeLaunchProfile } from './launch-options.mjs';
@@ -922,9 +924,16 @@ export class LocalNode {
       if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
       const hideInboxBackground = entry.kind === 'codex' && entry.session === 'Inbox'
         && Boolean(entry.direction) && isDirectionOwner(entry);
-      return await this.history.page(entry.thread, before, {
+      const page = await this.history.page(entry.thread, before, {
         ...source, hideInboxBackground, includeSkills: includeSkills && entry.kind === 'codex',
       });
+      if (!before && source?.format === 'trae-canonical') {
+        const question = await this.observeTraeQuestion(entry).catch(() => null);
+        if (question && freshTraeQuestion(question.view, question.pending.questions)) {
+          page.question = { id: question.pending.id, questions: question.pending.questions };
+        }
+      }
+      return page;
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
@@ -952,6 +961,59 @@ export class LocalNode {
     const process = this.agentProcesses.get(entry);
     if (process && !await sameProcess(process)) throw new Failure(409, 'The Agent is no longer running.');
     return entry;
+  }
+
+  async observeTraeQuestion(entry) {
+    const source = this.agentHistories.get(entry);
+    const identity = this.agentProcesses.get(entry);
+    if (source?.format !== 'trae-canonical' || source.id !== entry.thread || !identity || process.platform !== 'linux') return;
+    const stat = await readFile('/proc/' + identity.pid + '/stat', 'utf8').catch(() => '');
+    const [, , group, , tty, foreground] = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+    if (!tty || tty === '0' || group !== foreground) return;
+    const pane = await this.verify(entry.pane);
+    if (pane.inMode || pane.session !== entry.pane.session || pane.window !== entry.pane.window) return;
+    const visible = await this.agentScreen(pane);
+    if (visible.cursorVisible !== false || !visible.text.includes(' unanswered)')) return;
+    const pending = await pendingTraeQuestion(source, identity, pane);
+    if (!pending) return;
+    const screen = await this.agentScreen(pane);
+    const view = readTraeQuestionScreen(screen, pending.questions);
+    if (view) return { pending, view: { ...view, cursor: [screen.x, screen.cursor, screen.cols] }, source };
+  }
+
+  async answerTraeQuestion({ agent, thread, pane: key, question, answers }) {
+    if (!hasThread(thread) || typeof question !== 'string' || !/^[0-9a-f]{64}$/.test(question)) {
+      throw new Failure(400, 'Invalid TraeX question.');
+    }
+    const entry = await this.chatAgent(agent, thread, key);
+    const pane = entry.pane;
+    if (entry.thread !== thread || this.terminalControls.has(key)) throw traeQuestionFailure();
+    this.terminalControls.add(key);
+    try {
+      const current = await this.observeTraeQuestion(entry).catch(() => null);
+      if (current?.pending.id !== question || !freshTraeQuestion(current.view, current.pending.questions)) throw traeQuestionFailure();
+      const { pending, source, view } = current;
+      const selected = traeQuestionAnswers(answers, pending.questions);
+      const observe = async () => {
+        const observed = await this.observeTraeQuestion(entry).catch(() => null);
+        if (observed?.pending.id === pending.id) return observed.view;
+      };
+      const press = async (expected, keys) => {
+        if (JSON.stringify(await observe()) !== JSON.stringify(expected)) throw traeQuestionFailure();
+        const [server, started, , owner] = pane.key.split('.');
+        const where = '#{session_id}.#{window_id}.#{pid}.#{start_time}.#{pane_id}.#{pane_pid}'
+          + '.#{cursor_x}.#{cursor_y}.#{pane_width}.#{cursor_flag}.#{pane_in_mode}';
+        const exact = [pane.session, pane.window, server, started, pane.pane, owner, ...expected.cursor, 0, 0].join('.');
+        const guard = '#{==:' + where + ',' + exact + '}';
+        await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, ['send-keys', '-t', pane.pane, ...keys].join(' ')]);
+      };
+      return await submitTraeSelections(pending, selected, {
+        observe, press, receipt: () => traeQuestionReceipt(source, pending, selected).catch(() => undefined),
+      }, view);
+    } finally {
+      this.terminalControls.delete(key);
+      this.recentSnapshot = null;
+    }
   }
 
   async chatOperation(operation, args, fresh = true) {
@@ -2170,6 +2232,7 @@ export class LocalNode {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
     const watch = this.watchFor(id);
+    if (this.terminalControls.has(watch.pane.key)) throw new Failure(409, 'The Agent terminal is already in use.');
     const key = !bracketed && !submit && terminalNavigationKeys.get(data);
     if (key) {
       // tmux encodes the key for the pane's current cursor mode.
@@ -2266,6 +2329,7 @@ export class LocalNode {
         ? this.archivedTranscript(args.thread, args.before, args.archivedKind, args.includeSkills === true)
         : this.transcript(args.agent, args.before, args.thread, args.includeSkills === true);
       case 'chat-queue': return this.chatQueue(args);
+      case 'answer-chat-question': return this.answerTraeQuestion(args);
       case 'kanban': return this.kanban(args);
       case 'tasks': return this.tasks();
       case 'task-create': return this.createTask(args);
