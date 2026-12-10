@@ -18,8 +18,8 @@ import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { readTraeCanonical } from './trae-history.mjs';
 import { enqueueTraePrompt, readTraeQueue } from './trae-queue.mjs';
-import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
-  traeQuestionAnswers, traeQuestionFailure, traeQuestionReceipt } from './trae-question.mjs';
+import { pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections, traeQuestionAnswers,
+  traeQuestionFailure, traeQuestionPrompt, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
   readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { legacyLaunchFallback, nativeLaunchProfile } from './launch-options.mjs';
@@ -1077,10 +1077,8 @@ export class LocalNode {
         ...source, hideInboxBackground, includeSkills: includeSkills && entry.kind === 'codex',
       });
       if (!before && source?.format === 'trae-canonical') {
-        const question = await this.observeTraeQuestion(entry).catch(() => null);
-        if (question && freshTraeQuestion(question.view, question.pending.questions)) {
-          page.question = { id: question.pending.id, questions: question.pending.questions };
-        }
+        const question = traeQuestionPrompt(await this.observeTraeQuestion(entry).catch(() => null));
+        if (question) page.question = question;
       }
       return entry.taskThread ? { ...page, taskThread: entry.taskThread } : page;
     } catch (error) {
@@ -1136,11 +1134,11 @@ export class LocalNode {
     }
     const entry = await this.chatAgent(agent, thread, key);
     const pane = entry.pane;
-    if (entry.thread !== thread || this.terminalControls.has(key)) throw traeQuestionFailure();
+    if (entry.thread !== thread || pane.inMode || this.terminalControls.has(key)) throw traeQuestionFailure();
     this.terminalControls.add(key);
     try {
       const current = await this.observeTraeQuestion(entry).catch(() => null);
-      if (current?.pending.id !== question || !freshTraeQuestion(current.view, current.pending.questions)) throw traeQuestionFailure();
+      if (traeQuestionPrompt(current)?.id !== question) throw traeQuestionFailure();
       const { pending, source, view } = current;
       const selected = traeQuestionAnswers(answers, pending.questions);
       const observe = async () => {
@@ -2643,21 +2641,25 @@ export class LocalNode {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
     const watch = this.watchFor(id);
-    if (this.terminalControls.has(watch.pane.key)) throw new Failure(409, 'The Agent terminal is already in use.');
-    const keypress = !bracketed && !submit && !literal;
-    const key = keypress && terminalNavigationKeys.get(data);
-    const control = keypress && /[\x00-\x1f\x7f]/.test(data);
-    if (key || control) {
-      const target = await this.verify(watch.pane);
-      if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
-      else {
-        // Native input preserves every byte of a sequence. Paste quotes control characters.
-        const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data), (byte) => byte.toString(16).padStart(2, '0'))];
-        await this.tmux(['send-keys', '-t', target.pane, ...args]);
-      }
-      if (target.terminalMode) watch.checked = 0;
-    } else await this.paste(watch.pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
-    return {};
+    const paneKey = watch.pane.key;
+    if (this.terminalControls.has(paneKey)) throw new Failure(409, 'The Agent terminal is already in use.');
+    this.terminalControls.add(paneKey);
+    try {
+      const keypress = !bracketed && !submit && !literal;
+      const key = keypress && terminalNavigationKeys.get(data);
+      const control = keypress && /[\x00-\x1f\x7f]/.test(data);
+      if (key || control) {
+        const target = await this.verify(watch.pane);
+        if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
+        else {
+          // Native input preserves every byte of a sequence. Paste quotes control characters.
+          const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data), (byte) => byte.toString(16).padStart(2, '0'))];
+          await this.tmux(['send-keys', '-t', target.pane, ...args]);
+        }
+        if (target.terminalMode) watch.checked = 0;
+      } else await this.paste(watch.pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
+      return {};
+    } finally { this.terminalControls.delete(paneKey); }
   }
 
   async watchResize(id, cols, rows) {

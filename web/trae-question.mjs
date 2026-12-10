@@ -149,6 +149,15 @@ export function freshTraeQuestion(view, questions) {
   return view?.index === 0 && view.remaining === questions.length && !view.checked.length;
 }
 
+export function traeQuestionPrompt(observed) {
+  if (!observed || !freshTraeQuestion(observed.view, observed.pending.questions)) return;
+  const { pending, view } = observed;
+  // The pending call identifies the question throughout submission. The
+  // browser's action additionally belongs to the focus visible at discovery.
+  const id = createHash('sha256').update(JSON.stringify([pending.id, view.focus, view.submitAll])).digest('hex');
+  return { id, questions: pending.questions };
+}
+
 export function traeQuestionFailure() {
   return new Failure(409, 'The TraeX question changed or could not be verified. Check the terminal.', 'trae_question_changed');
 }

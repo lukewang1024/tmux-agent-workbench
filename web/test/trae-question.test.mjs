@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { LocalNode } from '../tmux.mjs';
 import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
-  traeQuestionAnswers, traeQuestionReceipt } from '../trae-question.mjs';
+  traeQuestionAnswers, traeQuestionPrompt, traeQuestionReceipt } from '../trae-question.mjs';
 
 const question = { text: 'Which fruit?', multiSelect: true,
   options: [{ label: 'Apple', description: 'Choose apple' }, { label: 'Pear' }, { label: 'Cherry' }] };
@@ -116,6 +117,99 @@ test('native answer validation enforces each question’s selection rules', () =
   for (const answers of [[[0], [0, 1]], [[0, 0], [0]], [[3], [0]], [[0], []], [[0]]]) {
     assert.throws(() => traeQuestionAnswers(answers, questions), { status: 400 });
   }
+});
+
+test('question reading verifies the same opened handle before and after a path replacement', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-question-replace-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'rollout.jsonl');
+  await writeFile(filename, encode(event('task_started')) + encode(call));
+  let opened;
+  let checks = 0;
+  const binding = { verify: async (handle) => {
+    opened ??= handle;
+    assert.equal(handle, opened);
+    const [descriptor, path] = await Promise.all([handle.stat(), stat(filename)]);
+    if (++checks === 1) {
+      await rename(filename, filename + '.original');
+      await writeFile(filename, encode(event('task_started')) + encode(call));
+    }
+    return descriptor.dev === path.dev && descriptor.ino === path.ino;
+  } };
+  assert.equal(await pendingTraeQuestion({ filename, id: thread, format: 'trae-canonical', binding }, process, pane), undefined);
+  assert.equal(checks, 2);
+});
+
+test('answer rejects an old focus, switched thread, copy mode, and an active terminal write before sending keys', async () => {
+  const node = new LocalNode({ core: '/bin/false' });
+  const agent = { id: 'trae', thread, pane: { ...pane, pane: '%3' }, chat: true };
+  const fromTerminal = { index: 0, remaining: 1, checked: [], focus: 0, submitAll: false };
+  const observed = { pending: { id: 'native-call', questions: [nextQuestion] }, view: { ...fromTerminal } };
+  node.catalog = async () => ({ agents: [agent] });
+  node.observeTraeQuestion = async () => observed;
+  node.tmux = () => assert.fail('a stale or conflicting action must not send keys');
+  const questionId = traeQuestionPrompt(observed).id;
+  const answer = (extra) => node.answerTraeQuestion({ agent: agent.id, pane: pane.key, thread, question: questionId, answers: [[1]], ...extra });
+
+  observed.view.focus = 1;
+  assert.notEqual(traeQuestionPrompt(observed).id, questionId);
+  await assert.rejects(answer(), { status: 409, code: 'trae_question_changed' });
+  observed.view.focus = 0;
+  await assert.rejects(answer({ thread: turn }), { status: 409 });
+  agent.pane.inMode = true;
+  await assert.rejects(answer(), { status: 409, code: 'trae_question_changed' });
+  agent.pane.inMode = false;
+
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  node.watches.set('terminal', { pane: agent.pane });
+  node.paste = async () => {
+    started.resolve();
+    await finish.promise;
+  };
+  const terminal = node.watchInput('terminal', 'terminal input');
+  try {
+    await started.promise;
+    await assert.rejects(answer(), { status: 409, code: 'trae_question_changed' });
+  } finally {
+    finish.resolve();
+    await terminal;
+  }
+  assert.equal(node.terminalControls.has(agent.pane.key), false);
+});
+
+test('workbench may move the native focus after it claims the current action, and receipt expires that action', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-question-answer-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'rollout.jsonl');
+  await writeFile(filename, encode(event('task_started')) + encode(call));
+  const source = { filename, id: thread, format: 'trae-canonical', binding: { verify: async (file) => (await file.stat()).isFile() } };
+  const node = new LocalNode({ core: '/bin/false' });
+  const agent = { id: 'trae', thread, pane: { ...pane, pane: '%3' }, chat: true };
+  const view = { index: 0, remaining: 1, checked: [], focus: 0, submitAll: false, cursor: [4, 5, 80] };
+  node.catalog = async () => ({ agents: [agent] });
+  node.observeTraeQuestion = async () => {
+    const pending = await pendingTraeQuestion(source, process, pane);
+    if (pending) return { pending, source, view: { ...view } };
+  };
+  const commands = [];
+  node.tmux = async (args) => {
+    assert.equal(args[0], 'if-shell');
+    const key = args.at(-1).split(' ').at(-1);
+    commands.push(key);
+    if (key === 'Down') view.focus += 2;
+    if (key === 'Space') {
+      view.remaining = 0;
+      view.checked = [...view.checked, view.focus];
+    }
+    if (key === 'Enter') await appendFile(filename, encode(result));
+  };
+  const observed = await node.observeTraeQuestion(agent);
+  const submission = { agent: agent.id, pane: pane.key, thread, question: traeQuestionPrompt(observed).id, answers: [[0, 2]] };
+  assert.deepEqual(await node.answerTraeQuestion(submission), { answered: true });
+  assert.deepEqual(commands, ['Space', 'Down', 'Space', 'Enter']);
+  await assert.rejects(node.answerTraeQuestion(submission), { status: 409, code: 'trae_question_changed' });
+  assert.deepEqual(commands, ['Space', 'Down', 'Space', 'Enter']);
 });
 
 test('a changed option state stops input before submitting an answer', async () => {
