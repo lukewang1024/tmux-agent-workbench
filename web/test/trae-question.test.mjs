@@ -30,7 +30,10 @@ for (const [version, pack] of [['0.211.1', mutation], ['0.221.0', (row) => row]]
     t.after(() => rm(directory, { recursive: true, force: true }));
     const filename = join(directory, 'rollout.jsonl');
     let live = true;
-    const source = { filename, id: thread, format: 'trae-canonical', binding: { verify: () => live } };
+    const source = { filename, id: thread, format: 'trae-canonical', binding: { verify: async (handle) => {
+      assert.ok((await handle.stat()).isFile());
+      return live;
+    } } };
     const pending = () => pendingTraeQuestion(source, process, pane);
     await writeFile(filename, encode(event('task_started')) + encode(pack(call)));
     const first = await pending();

@@ -45,10 +45,10 @@ function parse(value) {
 }
 
 async function readRollout(source, read) {
-  if (source?.format !== 'trae-canonical' || !source.binding || !await source.binding.verify()) return;
+  if (source?.format !== 'trae-canonical' || !source.binding) return;
   const file = await open(source.filename, 'r');
-  let result;
   try {
+    if (!await source.binding.verify(file)) return;
     const { size, dev, ino } = await file.stat();
     const start = Math.max(0, size - maxTail);
     const bytes = Buffer.alloc(size - start);
@@ -67,9 +67,9 @@ async function readRollout(source, read) {
         end = begin - 1;
       }
     }
-    result = read(records(), [dev, ino]);
+    const result = read(records(), [dev, ino]);
+    if (await source.binding.verify(file)) return result;
   } finally { await file.close(); }
-  if (await source.binding.verify()) return result;
 }
 
 export async function pendingTraeQuestion(source, process, pane) {
