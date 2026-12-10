@@ -143,12 +143,48 @@ pub struct TmuxTarget {
     pub pane_index: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessFingerprint {
     pub pid: u32,
     pub started_at_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_start_ticks: Option<u64>,
     pub executable: String,
 }
+
+impl ProcessFingerprint {
+    pub(crate) fn identity_ticks(&self) -> u64 {
+        self.proc_start_ticks.unwrap_or(self.started_at_ticks)
+    }
+
+    pub(crate) fn checkpoint_key(&self) -> String {
+        let clock = if self.proc_start_ticks.is_some() {
+            "proc-"
+        } else {
+            ""
+        };
+        format!(
+            "{}:{clock}{}:{}",
+            self.pid,
+            self.identity_ticks(),
+            self.executable
+        )
+    }
+}
+
+impl PartialEq for ProcessFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.executable == other.executable
+            && match (self.proc_start_ticks, other.proc_start_ticks) {
+                (Some(left), Some(right)) => left == right,
+                (None, None) => self.started_at_ticks == other.started_at_ticks,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ProcessFingerprint {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

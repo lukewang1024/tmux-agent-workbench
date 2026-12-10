@@ -989,10 +989,7 @@ fn build_checkpoint(state: &State) -> ServerCheckpoint {
                 version: 1,
                 server_incarnation: state.server_incarnation.clone(),
                 runtime_id: runtime.runtime_id,
-                process_fingerprint: format!(
-                    "{}:{}:{}",
-                    process.pid, process.started_at_ticks, process.executable
-                ),
+                process_fingerprint: process.checkpoint_key(),
                 previous_state: format!("{:?}", agent.base_state).to_lowercase(),
                 state_entered_at_unix_ms: runtime.state_entered_at_unix_ms,
                 state_source: Some(agent.state_source),

@@ -95,19 +95,22 @@ async function openRollouts(pids) {
   return files;
 }
 
-async function startTimes(pids) {
-  if (process.platform === 'android') {
-    const times = new Map();
-    await Promise.all(pids.map(async (pid) => {
-      const stat = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
-      const commEnd = stat.lastIndexOf(')');
-      if (commEnd < 0) return;
-      // Match the core's Android fingerprint. Field 3 follows the command name.
-      const ticks = Number(stat.slice(commEnd + 1).trim().split(/\s+/)[19]);
-      if (Number.isSafeInteger(ticks) && ticks > 0) times.set(pid, ticks);
-    }));
-    return times;
-  }
+async function procStartTimes(pids) {
+  const times = new Map();
+  await Promise.all(pids.map(async (pid) => {
+    const stat = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
+    const commEnd = stat.lastIndexOf(')');
+    if (commEnd < 0) return;
+    // Field 3 follows the command name, and field 22 is the start counter.
+    const fields = stat.slice(commEnd + 1).trim().split(/\s+/);
+    const ticks = Number(fields[19]);
+    if (!['Z', 'X', 'x'].includes(fields[0]) && Number.isSafeInteger(ticks) && ticks > 0) times.set(pid, ticks);
+  }));
+  return times;
+}
+
+async function psStartTimes(pids) {
+  if (!pids.length) return new Map();
   const { stdout } = await run('/bin/ps', ['-o', 'pid=,lstart=', '-p', pids.join(',')], {
     env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 1500,
   }).catch(() => ({ stdout: '' }));
@@ -119,8 +122,27 @@ async function startTimes(pids) {
   return times;
 }
 
-export async function sameProcess({ pid, started_at_ticks }) {
-  return (await startTimes([pid])).get(pid) === started_at_ticks;
+const usesProcClock = (identity) => process.platform === 'android' || Object.hasOwn(identity, 'proc_start_ticks');
+const identityStart = (identity) => Object.hasOwn(identity, 'proc_start_ticks') ? identity.proc_start_ticks : identity.started_at_ticks;
+const validStart = (ticks) => Number.isSafeInteger(ticks) && ticks > 0;
+
+export function sameProcessFingerprint(first, second) {
+  return Boolean(first && second && first.pid === second.pid && validStart(identityStart(first))
+    && usesProcClock(first) === usesProcClock(second) && identityStart(first) === identityStart(second));
+}
+
+async function matchingProcesses(identities) {
+  const proc = new Set();
+  const ps = new Set();
+  const valid = identities.filter((identity) => Number.isSafeInteger(identity?.pid) && identity.pid > 0
+    && validStart(identityStart(identity)));
+  for (const identity of valid) (usesProcClock(identity) ? proc : ps).add(identity.pid);
+  const [procTimes, psTimes] = await Promise.all([procStartTimes([...proc]), psStartTimes([...ps])]);
+  return new Set(valid.filter((identity) => (usesProcClock(identity) ? procTimes : psTimes).get(identity.pid) === identityStart(identity)));
+}
+
+export async function sameProcess(identity) {
+  return (await matchingProcesses([identity])).has(identity);
 }
 
 async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
@@ -133,10 +155,10 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
   const observed = pids.filter((pid) => files.get(pid).length);
   if (!observed.length) return rollouts;
   // Compare the native Unix process fingerprint before trusting its descriptors.
-  const times = await startTimes(observed);
+  const live = await matchingProcesses(candidates.filter(({ process }) => files.get(process.pid).length).map(({ process }) => process));
   for (const agent of candidates) {
-    const { pid, started_at_ticks } = agent.process;
-    if (times.get(pid) !== started_at_ticks) continue;
+    const { pid } = agent.process;
+    if (!live.has(agent.process)) continue;
     const roots = await rootsForProcess(pid);
     const hint = agent.hook_session_id;
     const matches = new Map();
@@ -668,10 +690,10 @@ export class History {
     const eligible = agents.filter(({ hook_session_id, process }) => hasThread(hook_session_id)
       && Number.isInteger(process?.pid) && process.pid > 0 && Number.isSafeInteger(process.started_at_ticks));
     if (!eligible.length) return new Map();
-    const times = await startTimes([...new Set(eligible.map(({ process }) => process.pid))]);
+    const live = await matchingProcesses(eligible.map(({ process }) => process));
     const projectListings = new Map();
     const matches = await Promise.all(eligible.map(async ({ instance_id, hook_session_id: id, process }) => {
-      if (times.get(process.pid) !== process.started_at_ticks) return;
+      if (!live.has(process)) return;
       const get = await processEnvironment(process.pid, env);
       const configured = get('CLAUDE_CONFIG_DIR');
       const home = get('HOME');

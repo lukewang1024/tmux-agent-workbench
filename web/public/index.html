@@ -183,7 +183,10 @@
                 </div>
                 <div id="chat-status-error" class="notice chat-blocked chat-status-error" hidden>
                   <span id="chat-status-error-message" role="status" class="message-error"></span>
-                  <button id="chat-status-retry" type="button" class="secondary">{{retrySend}}</button>
+                  <div class="chat-blocked-actions">
+                    <button id="chat-status-terminal" type="button" class="secondary">{{openTerminal}}</button>
+                    <button id="chat-status-retry" type="button" class="secondary">{{retrySend}}</button>
+                  </div>
                 </div>
                 <div id="chat-blocked" class="notice chat-blocked" hidden>
                   <span id="chat-blocked-message" role="status">{{agentBlocked}}</span>

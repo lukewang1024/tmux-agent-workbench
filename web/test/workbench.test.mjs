@@ -12,7 +12,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
 import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
-import { History, workbenchHistoryMessages } from '../history.mjs';
+import { History, sameProcess, sameProcessFingerprint, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
@@ -1798,6 +1798,32 @@ test('speed gestures submit only supported native commands and await the observe
   assert.deepEqual(await change('toggle'), { unconfirmed: true });
   assert.equal(speed, 'standard');
   assert.equal(draft, '');
+});
+
+test('proc clock identities accept the exact birth counter and reject reuse and exit', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const child = spawn('/bin/sleep', ['30']);
+  const exited = once(child, 'exit');
+  t.after(async () => { child.kill(); await exited; });
+  await once(child, 'spawn');
+  const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
+  const ticks = Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]);
+  assert.ok(ticks > 0);
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const legacy = { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 };
+  const drifting = { pid: child.pid, started_at_ticks: legacy.started_at_ticks - 1, proc_start_ticks: ticks };
+  assert.equal(await sameProcess(legacy), true);
+  assert.equal(await sameProcess(drifting), true);
+  assert.equal(await sameProcess({ ...legacy, proc_start_ticks: ticks + 1 }), false);
+  assert.equal(await sameProcess({ ...legacy, proc_start_ticks: null }), false);
+  assert.equal(sameProcessFingerprint(drifting, { ...drifting, started_at_ticks: legacy.started_at_ticks }), true);
+  assert.equal(sameProcessFingerprint(drifting, legacy), false);
+  child.kill();
+  await exited;
+  assert.equal(await sameProcess(drifting), false);
 });
 
 test('an empty live Codex Pane accepts the first prompt and enforces the thread once it binds', async (t) => {

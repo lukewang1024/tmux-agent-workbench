@@ -1521,10 +1521,13 @@ impl TitleReaper {
             if process.status() == sysinfo::ProcessStatus::Zombie {
                 return true;
             }
-            if crate::process::process_started_at(process) == 0 || expected.started_at_ticks == 0 {
+            let Some(observed) = crate::process::live_identity_ticks(process, expected) else {
+                return false;
+            };
+            if expected.identity_ticks() == 0 {
                 return false;
             }
-            if crate::process::process_started_at(process) != expected.started_at_ticks {
+            if observed != expected.identity_ticks() {
                 return true;
             }
             // An exec can replace the CLI without changing its PID/start time.
@@ -1657,6 +1660,7 @@ mod tests {
         let probe = ProcessFingerprint {
             pid: child.id(),
             started_at_ticks: 0,
+            proc_start_ticks: None,
             executable: String::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1686,6 +1690,7 @@ mod tests {
                         break Some(ProcessFingerprint {
                             pid: child.id(),
                             started_at_ticks: crate::process::process_started_at(process),
+                            proc_start_ticks: None,
                             executable: path.display().to_string(),
                         });
                     }
@@ -1757,6 +1762,7 @@ mod tests {
             process: ProcessFingerprint {
                 pid: 42,
                 started_at_ticks: 10,
+                proc_start_ticks: None,
                 executable: "codex".into(),
             },
         };

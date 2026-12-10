@@ -372,13 +372,23 @@ fn launch(
         .to_str()
         .ok_or("invalid direction state directory")?;
     let command = direction_command(paths, thread, EXPERT_PROMPT, &profile)?;
-    respawn(tmux_command, pane, directory, &command)
+    respawn(tmux_command, pane, directory, &command, None)
 }
 
-fn respawn(tmux_command: &Tmux, pane: &str, directory: &str, command: &str) -> Result<(), String> {
+fn respawn(
+    tmux_command: &Tmux,
+    pane: &str,
+    directory: &str,
+    command: &str,
+    sqlite_home: Option<&str>,
+) -> Result<(), String> {
     let mut args = vec!["respawn-pane", "-k", "-t", pane, "-c", directory];
     let environment = launch_environment();
     for assignment in &environment {
+        args.extend(["-e", assignment]);
+    }
+    let sqlite_assignment = sqlite_home.map(|path| format!("CODEX_SQLITE_HOME={path}"));
+    if let Some(assignment) = &sqlite_assignment {
         args.extend(["-e", assignment]);
     }
     args.push(command);
@@ -990,7 +1000,8 @@ fn start_member(
         )
     };
     let defaults = LaunchSettings::installed_direction_default();
-    let launch = direction_command(paths, "", &prompt, profile.unwrap_or(&defaults))?;
+    let profile = profile.unwrap_or(&defaults);
+    let launch = direction_command(paths, "", &prompt, profile)?;
     let directory = paths
         .state_dir
         .join("directions")
@@ -1009,6 +1020,23 @@ fn start_member(
     } else {
         private_dir(&directory)?;
     }
+    // WSL 1 can fail to open a shared SQLite WAL while another Codex is running.
+    // Keep auth and rollouts in CODEX_HOME and isolate only this hosted Executor's DB.
+    let sqlite_home = if request.is_some()
+        && profile.uses_codex()
+        && process::uses_wsl1_proc_clock()
+        && std::env::var_os("CODEX_SQLITE_HOME").is_none()
+    {
+        let path = directory.join("codex-state");
+        private_dir(&path)?;
+        Some(
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "invalid Codex state directory")?,
+        )
+    } else {
+        None
+    };
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
@@ -1051,7 +1079,13 @@ fn start_member(
                     &["set-option", "-p", "-t", &pane, HOST_REQUEST, request],
                 )?;
             }
-            respawn(tmux_command, &pane, directory, &launch)
+            respawn(
+                tmux_command,
+                &pane,
+                directory,
+                &launch,
+                sqlite_home.as_deref(),
+            )
         })();
         if let Err(error) = result {
             let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
@@ -1117,6 +1151,7 @@ fn launch_environment() -> Vec<String> {
         "PATH",
         "HOME",
         "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
         "CLAUDE_CONFIG_DIR",
         "TRAE_HOME",
         "TRAECLI_HOME",

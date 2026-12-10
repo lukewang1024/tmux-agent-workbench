@@ -19,10 +19,7 @@ pub struct AgentProcess {
 pub(crate) fn process_started_at(process: &Process) -> u64 {
     #[cfg(target_os = "android")]
     {
-        std::fs::read_to_string(format!("/proc/{}/stat", process.pid()))
-            .ok()
-            .and_then(|stat| android_start_ticks(&stat))
-            .unwrap_or(0)
+        read_proc_start_ticks(process.pid()).unwrap_or(0)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -30,16 +27,52 @@ pub(crate) fn process_started_at(process: &Process) -> u64 {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-fn android_start_ticks(stat: &str) -> Option<u64> {
+fn read_proc_start_ticks(pid: Pid) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| proc_start_ticks(&stat))
+}
+
+fn proc_start_ticks(stat: &str) -> Option<u64> {
     // comm may contain spaces and ')'; field 3 starts after the final ')'.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    fields
+        .nth(18)?
         .parse::<u64>()
         .ok()
         .filter(|ticks| *ticks > 0)
+}
+
+pub(crate) fn uses_wsl1_proc_clock() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static WSL1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // WSL 1's synthesized boot epoch can differ between readers. The
+        // Linux start counter itself is stable for the life of the process.
+        *WSL1.get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+                release
+                    .trim_end()
+                    .to_ascii_lowercase()
+                    .ends_with("-microsoft")
+            })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn live_identity_ticks(process: &Process, expected: &ProcessFingerprint) -> Option<u64> {
+    if expected.proc_start_ticks.is_some() {
+        read_proc_start_ticks(process.pid())
+    } else {
+        Some(process_started_at(process)).filter(|ticks| *ticks > 0)
+    }
 }
 
 /// Noninteractive jobs may still contribute status, but cannot accept TUI commands.
@@ -81,8 +114,7 @@ fn matches_live_process(agent: &AgentProcess, matches: impl FnOnce(&Process) -> 
             .with_cmd(UpdateKind::Always),
     );
     system.process(pid).is_some_and(|process| {
-        process_started_at(process) != 0
-            && process_started_at(process) == agent.fingerprint.started_at_ticks
+        live_identity_ticks(process, &agent.fingerprint) == Some(agent.fingerprint.identity_ticks())
             && process.exe().unwrap_or_else(|| Path::new(process.name()))
                 == Path::new(&agent.fingerprint.executable)
             && matches(process)
@@ -474,8 +506,13 @@ fn find_agents(
         }
     }
     best.into_iter()
-        .map(|(root, (_, process, kind))| {
-            (
+        .filter_map(|(root, (_, process, kind))| {
+            let proc_start_ticks = if uses_wsl1_proc_clock() {
+                Some(read_proc_start_ticks(process.pid())?)
+            } else {
+                None
+            };
+            Some((
                 root.as_u32(),
                 AgentProcess {
                     kind,
@@ -485,6 +522,7 @@ fn find_agents(
                     fingerprint: ProcessFingerprint {
                         pid: process.pid().as_u32(),
                         started_at_ticks: process_started_at(process),
+                        proc_start_ticks,
                         executable: process
                             .exe()
                             .unwrap_or_else(|| Path::new(process.name()))
@@ -492,7 +530,7 @@ fn find_agents(
                             .to_string(),
                     },
                 },
-            )
+            ))
         })
         .collect()
 }
@@ -651,21 +689,27 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
 #[cfg(test)]
 mod tests {
     #[test]
-    fn android_identity_reads_start_ticks_after_the_complete_comm_field() {
+    fn proc_identity_reads_start_ticks_after_the_complete_comm_field() {
         let tail = (4..=21)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join(" ");
         for name in ["codex", "agent (worker) name)"] {
             let stat = format!("123 ({name}) S {tail} 987654 23 24\n");
-            assert_eq!(super::android_start_ticks(&stat), Some(987654));
+            assert_eq!(super::proc_start_ticks(&stat), Some(987654));
         }
         for stat in ["", "123 (codex) S", "123 codex S 123"] {
-            assert_eq!(super::android_start_ticks(stat), None);
+            assert_eq!(super::proc_start_ticks(stat), None);
         }
         for ticks in ["0", "-1", "invalid"] {
             assert_eq!(
-                super::android_start_ticks(&format!("123 (codex) S {tail} {ticks}")),
+                super::proc_start_ticks(&format!("123 (codex) S {tail} {ticks}")),
+                None
+            );
+        }
+        for state in ["Z", "X", "x"] {
+            assert_eq!(
+                super::proc_start_ticks(&format!("123 (codex) {state} {tail} 987654")),
                 None
             );
         }

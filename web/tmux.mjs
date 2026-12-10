@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
-import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess } from './history.mjs';
+import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
   readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { CoreCapabilities, coreSnapshot, unknownCoreCommand, unsupportedNodeOperation } from './node-compat.mjs';
@@ -1169,8 +1169,7 @@ export class LocalNode {
     const { agentId, paneKey } = receipt.target;
     const entry = await this.chatAgent(agentId, thread, paneKey);
     const process = this.agentProcesses.get(entry);
-    if (entry.thread !== thread || process?.pid !== receipt.unboundProcess.pid
-        || process.started_at_ticks !== receipt.unboundProcess.started_at_ticks) return false;
+    if (entry.thread !== thread || !sameProcessFingerprint(process, receipt.unboundProcess)) return false;
     receipt.boundThread ??= thread;
     return receipt.boundThread === thread;
   }

@@ -658,6 +658,7 @@ mod tests {
             process: Some(ProcessFingerprint {
                 pid: 1,
                 started_at_ticks: 1,
+                proc_start_ticks: None,
                 executable: "codex".into(),
             }),
             base_state: if kind == AttentionKind::Blocked {

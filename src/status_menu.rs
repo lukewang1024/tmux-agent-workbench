@@ -526,6 +526,10 @@ impl LaunchSettings {
         result
     }
 
+    pub(crate) fn uses_codex(&self) -> bool {
+        self.tool == Tool::Codex
+    }
+
     pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
         if !self.tool.supports_direction() {
             return Err(format!(
@@ -4215,6 +4219,7 @@ mod tests {
                 fingerprint: ProcessFingerprint {
                     pid: 42,
                     started_at_ticks: 1,
+                    proc_start_ticks: None,
                     executable: "agent".into(),
                 },
             }),

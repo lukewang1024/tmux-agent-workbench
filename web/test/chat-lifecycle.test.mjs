@@ -347,6 +347,9 @@ browserTest('shows conversation status errors and preserves the draft on retry',
   await notice.getByText('Could not load conversation status. The Agent is no longer running.').waitFor();
   assert.equal(await chat.send.isDisabled(), true);
   await chat.input.fill('Keep this draft');
+  await notice.getByRole('button', { name: 'Open terminal', exact: true }).click();
+  await chat.page.locator('#link-panel .side-terminal[data-target="local/1.2.3.4"]').waitFor();
+  await chat.page.locator('#close-link-panel').click();
   chat.update({ summaryError: null });
   await notice.getByRole('button', { name: 'Retry', exact: true }).click();
   await notice.waitFor({ state: 'hidden' });

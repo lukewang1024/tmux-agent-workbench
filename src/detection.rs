@@ -1578,6 +1578,7 @@ mod tests {
             let process = crate::model::ProcessFingerprint {
                 pid,
                 started_at_ticks: pid as u64,
+                proc_start_ticks: None,
                 executable: "codex".into(),
             };
             let observation = Observation {

@@ -2533,6 +2533,7 @@ function paintComposer() {
   statusNotice.hidden = !statusError;
   if (statusMessage.textContent !== errorText) statusMessage.textContent = errorText;
   byId('chat-status-retry').disabled = statusLoading || disconnected;
+  byId('chat-status-terminal').disabled = disconnected;
   const terminalInMode = active.pane.inMode;
   const terminalModeLabel = terminalInMode && terminalModeLabels.get(active.pane.terminalMode);
   const checksReadiness = checksComposerReadiness();
@@ -5723,6 +5724,7 @@ byId('chat-exit-mode').addEventListener('click', async () => {
 });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
+byId('chat-status-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);
 chatInput.addEventListener('input', (event) => {
