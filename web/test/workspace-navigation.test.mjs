@@ -2028,6 +2028,212 @@ test('Activities shows confirmations, queued messages, and tasks while late hist
     assert.deepEqual(errors, []);
   });
 
+test('Activities shows cached current tasks while revalidating on desktop and mobile', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'current-agent', kind: 'codex', state: 'idle', chat: true, thread: randomUUID(),
+    title: 'Current Agent', pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const other = { ...agent, id: 'other-agent', title: 'Other Agent', thread: randomUUID(),
+    pane: { ...agent.pane, key: '1.2.5.6', window: '@5', pane: '%6' } };
+  const peer = { ...agent, title: 'Same Agent on another machine' };
+  const machine = { name: 'Fixture', state: 'online', snapshotAvailable: true };
+  const nodes = [{ ...machine, id: 'local', agents: [agent, other] },
+    { ...machine, id: 'peer', name: 'Peer', agents: [peer] }];
+  const task = { id: 42, title: 'Review ' + 'a-very-long-task-title-'.repeat(12), state: 'review',
+    owner: { direction: randomUUID(), name: 'Release direction' },
+    executor: { thread: agent.thread, title: agent.title },
+    latestUpdate: { text: 'Ready for **review**.', at: Date.parse('2026-12-10T04:30:00Z'), state: 'review' } };
+  const updated = { ...task, title: 'Updated task' };
+
+  for (const [label, width, height, isMobile] of [['desktop', 1440, 900, false], ['phone', 390, 844, true]]) {
+    await t.test(label + ' ' + width + '×' + height, async () => {
+      const page = await browser.newPage({ viewport: { width, height }, isMobile, hasTouch: isMobile, serviceWorkers: 'block' });
+      page.setDefaultTimeout(6500);
+      let session = { authenticated: true, viewId: 'fixture-session', role: 'operator', nodes: ['local', 'peer'] };
+      let nextRead;
+      function holdRead(tasks, status = 200) {
+        assert.equal(nextRead, undefined);
+        const started = Promise.withResolvers();
+        const ready = Promise.withResolvers();
+        const complete = Promise.withResolvers();
+        nextRead = async (route, params) => {
+          started.resolve(params);
+          await ready.promise;
+          try { await route.fulfill({ status, json: status === 200 ? { tasks } : { error: 'Read failed' } }); }
+          finally { complete.resolve(); }
+        };
+        return { started: started.promise, finish() { ready.resolve(); return complete.promise; } };
+      }
+      await page.route('**/api/**', (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/api/session') return route.fulfill({ json: session });
+        if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes, sharedTasks: true } });
+        if (url.pathname === '/api/kanban/42') return route.fulfill({ json: { ...updated, history: [
+          { kind: 'updated', at: task.latestUpdate.at, state: task.state, note: task.latestUpdate.text },
+        ] } });
+        if (url.pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task], next: null } });
+        if (url.pathname === '/api/agent-tasks') {
+          const reader = nextRead;
+          nextRead = undefined;
+          if (reader) return reader(route, url.searchParams);
+          return route.fulfill({ json: { tasks: [] } });
+        }
+        return route.fulfill({ json: { messages: [], items: [] } });
+      });
+
+      const panel = page.locator('.chat-activity-tasks');
+      const loading = panel.getByText('Loading tasks…', { exact: true });
+      const empty = panel.getByText('No unfinished tasks are assigned to this Agent.', { exact: true });
+      const taskLink = panel.getByRole('link', { name: /Review a-very-long-task-title/ });
+      const updatedLink = panel.getByRole('link', { name: /Updated task/ });
+      const close = () => page.locator('#overlay #close').click();
+      const open = () => page.locator('#chat-activity').click();
+      async function select(target) {
+        const row = page.locator('#groups').getByText(target.title, { exact: true });
+        const back = page.locator('#back');
+        if (isMobile && await back.isVisible()) await back.click();
+        await row.click();
+        await page.locator('#detail-name').getByText(target.title, { exact: true }).waitFor();
+      }
+      try {
+        await page.goto(origin + '/agents');
+        await page.locator('#kanban-trigger').click();
+        const laneCard = page.locator('.kanban-lane[data-state="review"] .kanban-card');
+        await laneCard.waitFor();
+        assert.equal(await laneCard.locator('.kanban-card-title small').textContent(), '#42');
+        assert.equal(await laneCard.locator('.kanban-card-state').count(), 0);
+        assert.equal(await laneCard.locator('.kanban-open-task > .glyph').count(), 1);
+        await page.locator('#kanban-close').click();
+
+        await select(agent);
+        const initial = holdRead([task]);
+        await open();
+        await loading.waitFor();
+        await initial.started;
+        await initial.finish();
+        await taskLink.waitFor();
+
+        await close();
+        const stale = holdRead([{ ...task, title: 'Stale response' }]);
+        await open();
+        await stale.started;
+        assert.equal(await taskLink.isVisible(), true);
+        assert.equal(await loading.isVisible(), false);
+        assert.deepEqual(await taskLink.evaluate((link) => {
+          const heading = link.querySelector('.kanban-card-title');
+          const number = link.querySelector('small').getBoundingClientRect();
+          const badge = link.querySelector('.kanban-card-state').getBoundingClientRect();
+          const meta = link.querySelector('.kanban-card-meta').getBoundingClientRect();
+          const title = heading.getBoundingClientRect();
+          return {
+            fullWidth: Math.abs(title.width - meta.width) < 1,
+            singleLine: getComputedStyle(heading).whiteSpace === 'nowrap' && heading.scrollHeight === heading.clientHeight,
+            ellipsis: getComputedStyle(heading).textOverflow === 'ellipsis' && heading.scrollWidth > heading.clientWidth,
+            secondRow: title.bottom < badge.top && number.right < badge.left && Math.abs(badge.right - meta.right) < 1,
+          };
+        }), { fullWidth: true, singleLine: true, ellipsis: true, secondRow: true });
+        await panel.getByRole('link', { name: /Release direction/ }).waitFor();
+        await panel.getByText('Ready for review.', { exact: true }).waitFor();
+
+        await close();
+        await select(peer);
+        const peerRead = holdRead([]);
+        await open();
+        assert.equal((await peerRead.started).get('node'), 'peer');
+        assert.equal(await taskLink.isVisible(), false);
+        await loading.waitFor();
+        await peerRead.finish();
+        await empty.waitFor();
+        await close();
+        await select(other);
+        const otherRead = holdRead([]);
+        await open();
+        assert.equal((await otherRead.started).get('agent'), other.id);
+        await loading.waitFor();
+        await otherRead.finish();
+        await empty.waitFor();
+
+        await close();
+        const failure = holdRead([], 502);
+        await open();
+        await failure.started;
+        assert.equal(await empty.isVisible(), true);
+        await failure.finish();
+        await close();
+
+        await select(agent);
+        const refreshed = holdRead([updated]);
+        await open();
+        await refreshed.started;
+        assert.equal(await taskLink.isVisible(), true);
+        await refreshed.finish();
+        await updatedLink.waitFor();
+        await stale.finish();
+        await close();
+
+        const taskFailure = holdRead([], 502);
+        await open();
+        await taskFailure.started;
+        assert.equal(await updatedLink.isVisible(), true);
+        await taskFailure.finish();
+        await updatedLink.click();
+        const details = page.locator('#kanban-task-dialog');
+        await details.getByRole('heading', { name: updated.title, exact: true }).waitFor();
+        assert.equal(await details.locator('.kanban-latest-update time').getAttribute('datetime'), '2026-12-10T04:30:00.000Z');
+        await page.locator('#kanban-task-close').click();
+
+        const denial = holdRead([], 403);
+        await open();
+        await denial.started;
+        assert.equal(await updatedLink.isVisible(), true);
+        await denial.finish();
+        await panel.getByText('Could not load the task board.', { exact: true }).waitFor();
+        assert.equal(await updatedLink.count(), 0);
+        await close();
+
+        const recovered = holdRead([updated]);
+        await open();
+        await recovered.started;
+        await loading.waitFor();
+        await recovered.finish();
+        await updatedLink.waitFor();
+        await close();
+
+        session = { ...session, role: 'viewer' };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.locator('html[data-workbench-access="viewer"]').waitFor();
+        const changedGrant = holdRead([updated]);
+        await open();
+        await changedGrant.started;
+        await loading.waitFor();
+        await changedGrant.finish();
+        await updatedLink.waitFor();
+        await close();
+
+        const expired = holdRead([], 401);
+        await open();
+        await expired.started;
+        assert.equal(await updatedLink.isVisible(), true);
+        session = { authenticated: false };
+        await expired.finish();
+        await page.locator('#passkey').waitFor();
+        assert.equal(await panel.locator('.kanban-card').count(), 0);
+
+        session = { authenticated: true, loopback: true };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await select(agent);
+        const newLogin = holdRead([]);
+        await open();
+        await newLogin.started;
+        await loading.waitFor();
+        await newLogin.finish();
+        await empty.waitFor();
+      } finally { await page.close(); }
+    });
+  }
+});
+
 test('original confirmation messages load older context and Back restores the same open confirmation', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

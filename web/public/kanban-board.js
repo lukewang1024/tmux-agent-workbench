@@ -269,14 +269,18 @@ export function kanbanCard(task, { t, openTask, openAssignee, machineName, previ
     open();
   });
   const heading = make('span', 'kanban-card-title');
-  heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
+  const number = make('small', '', '#' + task.id);
+  if (!showState) heading.append(number);
+  heading.append(make('b', '', task.title));
   trigger.append(heading);
   if (showState) {
+    trigger.classList.add('kanban-open-task-with-state');
+    const metadata = make('span', 'kanban-card-meta');
     const state = make('span', 'kanban-task-state kanban-card-state', taskStateLabel(t, task.state));
     state.dataset.state = task.state;
-    trigger.append(state);
-  }
-  trigger.append(glyph('next'));
+    metadata.append(number, state);
+    trigger.append(metadata);
+  } else trigger.append(glyph('next'));
   card.append(trigger);
   if (task.owner) {
     const links = make('div', 'kanban-owner');

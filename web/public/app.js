@@ -161,6 +161,8 @@ const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
 let signedIn = false;
 let accessRole = 'owner';
 let accessView = null;
+let accessNodes = null;
+let activityTaskGrant;
 let localAccess = true;
 const canWrite = () => accessRole !== 'viewer';
 
@@ -172,12 +174,21 @@ function applyAccess(session) {
   if (!session?.authenticated) return;
   accessView = viewFor(session);
   accessRole = session.role || 'owner';
-  localAccess = !session.nodes || session.nodes.includes('local');
+  const nodes = session.nodes?.slice().sort();
+  const grant = JSON.stringify([accessView, accessRole, nodes]);
+  const tasksGrantChanged = grant !== activityTaskGrant;
+  if (tasksGrantChanged) {
+    activityTaskGrant = grant;
+    accessNodes = nodes ? new Set(nodes) : null;
+    invalidateActivityTasks();
+  }
+  localAccess = !accessNodes || accessNodes.has('local');
   document.documentElement.dataset.workbenchAccess = accessRole;
   byId('settings-account').hidden = session.loopback === true;
   byId('settings-passkey-management').hidden = accessRole !== 'owner';
   byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
+  if (tasksGrantChanged && signedIn) paintChatActivity();
 }
 
 let directSession = false;
@@ -227,6 +238,7 @@ const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
 const confirmationBoards = new Map();
+const activityTaskReads = new Map();
 let openChatActivity;
 let openKanbanBoard;
 let taskSelection;
@@ -428,6 +440,7 @@ function sessionMarker(key, value) {
 
 function nextAuthGeneration() {
   authGeneration++;
+  activityTaskReads.clear();
   reconnectWorkspace = false;
   sessionRequests.abort();
   sessionRequests = new AbortController();
@@ -3478,7 +3491,8 @@ function chatActivityContext() {
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
   const queue = Boolean(available && activeFeatures().queue && active.thread);
-  const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections));
+  const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections)
+    && (!accessNodes || accessNodes.has(active.node)));
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
   const target = confirmations || queue || tasks || blocked.length ? chatTarget() : null;
@@ -3735,7 +3749,16 @@ function taskPreviewText(text) {
   return content.content.textContent.replace(/\s+/g, ' ').trim();
 }
 
+function invalidateActivityTasks(node) {
+  if (node === undefined) activityTaskReads.clear();
+  else for (const [key, read] of activityTaskReads) {
+    if (read.node === node) activityTaskReads.delete(key);
+  }
+  openChatActivity?.tasks?.invalidate(node);
+}
+
 function mountActivityTasks(activity, target, current) {
+  const key = JSON.stringify(target);
   const panel = make('div', 'chat-activity-tasks');
   const badge = chatActivitySection(activity, 'agentTasks', 'kanban', panel);
   badge.hidden = true;
@@ -3744,7 +3767,7 @@ function mountActivityTasks(activity, target, current) {
   panel.append(status);
   let fingerprint;
   let lastRead;
-  let reading = false;
+  let request;
   const options = {
     t, machineName, openAssignee: openKanbanAssignee, previewText: taskPreviewText, showState: true,
     openTask(task) {
@@ -3753,32 +3776,60 @@ function mountActivityTasks(activity, target, current) {
       showKanbanTask(task, chatActivityTrigger, { scoped: true });
     },
   };
+  function render(tasks) {
+    const next = JSON.stringify(tasks);
+    if (fingerprint === next) return;
+    fingerprint = next;
+    badge.textContent = tasks.length || '';
+    badge.hidden = !tasks.length;
+    const focusHref = panel.contains(document.activeElement)
+      ? document.activeElement.closest('a')?.getAttribute('href') : null;
+    status.textContent = t('agentTasksEmpty');
+    panel.replaceChildren(...(tasks.length ? tasks.map((task) => kanbanCard(task, options)) : [status]));
+    if (focusHref) panel.querySelector('a[href="' + CSS.escape(focusHref) + '"]')?.focus({ preventScroll: true });
+  }
+  function showError() {
+    status.textContent = t('kanbanError');
+    panel.replaceChildren(status, button(t('refresh'), 'secondary', () => load(true)));
+  }
   async function load(force = false) {
-    if (!current() || reading || (!force && Date.now() - lastRead < 15000)) return;
-    reading = true;
+    if (!current() || request || (!force && Date.now() - lastRead < 15000)) return;
+    // Reopening can start a new read while the previous panel's request is still pending.
+    const read = { node: target.node, tasks: activityTaskReads.get(key)?.tasks };
+    activityTaskReads.set(key, read);
+    request = read;
     lastRead = Date.now();
     try {
       const { tasks } = await api(pathWith('/api/agent-tasks', chatQuery(target)));
-      if (!current()) return;
-      const next = JSON.stringify(tasks);
-      if (fingerprint === next) return;
-      fingerprint = next;
-      badge.textContent = tasks.length || '';
-      badge.hidden = !tasks.length;
-      const focusHref = panel.contains(document.activeElement)
-        ? document.activeElement.closest('a')?.getAttribute('href') : null;
-      status.textContent = t('agentTasksEmpty');
-      panel.replaceChildren(...(tasks.length ? tasks.map((task) => kanbanCard(task, options)) : [status]));
-      if (focusHref) panel.querySelector('a[href="' + CSS.escape(focusHref) + '"]')?.focus({ preventScroll: true });
-    } catch {
-      if (!current() || fingerprint) return;
-      status.textContent = t('kanbanError');
-      panel.replaceChildren(status, button(t('refresh'), 'secondary', () => load(true)));
+      if (activityTaskReads.get(key) !== read) return;
+      if (!Array.isArray(tasks)) throw new Error(t('kanbanError'));
+      read.tasks = tasks;
+      if (current()) render(tasks);
+    } catch (error) {
+      if (activityTaskReads.get(key) !== read) return;
+      if (error.status === 403) invalidateActivityTasks(target.node);
+      else if (current() && !read.tasks) showError();
     } finally {
-      reading = false;
+      if (request === read) request = undefined;
     }
   }
-  return load;
+  const cached = activityTaskReads.get(key)?.tasks;
+  if (cached) render(cached);
+  return {
+    load,
+    invalidate(node) {
+      if (node !== undefined && node !== target.node) return;
+      request = fingerprint = undefined;
+      badge.hidden = true;
+      badge.textContent = '';
+      if (node !== undefined) showError();
+      else {
+        lastRead = undefined;
+        status.textContent = t('kanbanLoading');
+        panel.replaceChildren(status);
+      }
+    },
+  };
 }
 
 function showChatActivity(confirmationId) {
@@ -3800,13 +3851,13 @@ function showChatActivity(confirmationId) {
   const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
   const current = () => openChatActivity?.panel === panel && panel.isConnected && !disconnected
     && mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger && chatActivityContext().key === key;
-  const refreshTasks = tasks ? mountActivityTasks(panel, target, current) : null;
+  const activityTasks = tasks ? mountActivityTasks(panel, target, current) : null;
   openChatActivity = {
-    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge,
+    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, tasks: activityTasks,
     refresh() {
       if (!current()) return;
       board?.refresh();
-      refreshTasks?.();
+      activityTasks?.load();
     },
   };
   showSheet(t('chatActivity'), [panel], {
@@ -5091,6 +5142,8 @@ function signedOut() {
   nextAuthGeneration();
   clearSidebarExpansion(accessView);
   accessView = null;
+  activityTaskGrant = undefined;
+  accessNodes = null;
   sessionMarker(sessionViewKey, null);
   signedIn = false;
   directSession = false;
