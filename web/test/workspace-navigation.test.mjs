@@ -773,7 +773,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
 
   await header.locator('#new-agent').click();
   const menu = page.locator('#sheet-body');
-  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Owner', 'Executor']);
   await page.keyboard.press('Escape');
   await page.keyboard.press('ControlOrMeta+3');
   await page.waitForURL('**/sessions');
@@ -1282,12 +1282,12 @@ test('closing a direction confirms its current Executors and hides only manually
   const close = (name) => sheet.getByRole('button', { name, exact: true });
   const startClose = async (title) => {
     await row(title).locator('.item-menu').click();
-    await close('Close direction').click();
+    await close('Close Owner').click();
     await close('Continue').click();
     await sheet.getByRole('heading', { name: 'What should happen to the Executors?' }).waitFor();
   };
   const closeAll = sheet.getByRole('button', { name: /^Close all/ });
-  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close direction' });
+  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Owner' });
   const loaded = page.waitForResponse('**/api/workspace');
   await page.goto(origin + '/agents');
   const workspace = await loaded;
@@ -1329,7 +1329,7 @@ test('closing a direction confirms its current Executors and hides only manually
   const lastClosed = page.waitForResponse((response) => response.url().endsWith('/api/close')
     && response.ok() && response.request().postDataJSON().agentConfirmation);
   await row(otherOwner.title).locator('.item-menu').click();
-  await close('Close direction').click();
+  await close('Close Owner').click();
   await finish.click();
   await lastClosed;
   await row('Other owner').waitFor({ state: 'hidden' });
@@ -1373,8 +1373,8 @@ test('Owners can preserve every Executor or close only completed Executors witho
   await page.goto(origin + '/agents');
   const sheet = page.locator('#overlay');
   const row = (item) => page.locator('#groups .record-row').filter({ hasText: item.title });
-  const label = sheet.getByRole('button', { name: 'Close direction', exact: true });
-  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close direction', exact: true });
+  const label = sheet.getByRole('button', { name: 'Close Owner', exact: true });
+  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Owner', exact: true });
   async function prepare(owner) {
     await row(owner).locator('.item-menu').click();
     await label.click();
@@ -1436,7 +1436,7 @@ test('closing an old Session with a transferred Executor uses the Owner action a
   const row = page.locator('#groups .session-record').filter({ hasText: session.title });
   await row.locator('.item-menu').click();
   const sheet = page.locator('#overlay');
-  const close = sheet.getByRole('button', { name: 'Close direction', exact: true });
+  const close = sheet.getByRole('button', { name: 'Close Owner', exact: true });
   await close.click();
   const accepted = page.waitForResponse((r) => r.url().endsWith('/api/close')
     && r.ok() && r.request().postDataJSON().agentConfirmation);
@@ -2693,7 +2693,7 @@ for (const mobile of [false, true]) {
   });
 }
 
-test('Direction and Subdirection expand launch fields inline with independent saved configurations', {
+test('Owner and Executor expand launch fields inline with independent saved configurations', {
   skip: !playwright, timeout: 40_000,
 }, async (t) => {
   const direction = '01944000-1111-7777-aaaa-555555555555';
@@ -2751,8 +2751,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   try {
     await page.goto(origin + '/agents');
     await page.locator('#new-agent').click();
-    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
-    await sheet.getByRole('button', { name: 'Direction', exact: true }).click();
+    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Owner', 'Executor']);
+    await sheet.getByRole('button', { name: 'Owner', exact: true }).click();
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
     assert.equal(await choose.locator('svg').count(), 1);
     assert.equal(await choose.textContent(), '');
@@ -2785,11 +2785,11 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     await sheet.getByText(/Custom · Codex · gpt-6.2-sol · high · YOLO · Default/).waitFor();
 
-    await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
-    await assertSheetAction(sheet.getByRole('button', { name: 'New Direction', exact: true }), 34);
-    await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
+    await sheet.getByRole('textbox', { name: 'Owner name' }).fill(title);
+    await assertSheetAction(sheet.getByRole('button', { name: 'New Owner', exact: true }), 34);
+    await sheet.getByRole('button', { name: 'New Owner', exact: true }).click();
     const progress = page.locator('.creation-progress:popover-open');
-    await progress.getByText('Starting Agent on Fixture…').waitFor();
+    await progress.getByText('Starting Owner on Fixture…').waitFor();
     assert.equal((await page.locator('#groups').textContent()).includes(title), false);
     publish = true;
     await page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
@@ -2798,15 +2798,15 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       profile: { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: true } });
 
     await page.locator('#new-agent').click();
-    await sheet.getByRole('button', { name: 'Subdirection', exact: true }).click();
-    await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
+    await sheet.getByRole('button', { name: 'Executor', exact: true }).click();
+    await sheet.getByRole('button', { name: 'To Owner · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Default/).waitFor();
     await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
     await choose.click();
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
-    const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
+    const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
     assert.equal(await submit.isDisabled(), true);
     await pick(/^CLI · /, 'Antigravity');
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
@@ -2838,13 +2838,13 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       await touch.goto(origin + '/agents');
       await touch.locator('#new-agent').tap();
       const parent = touch.locator('#overlay[open][data-presentation="' + expected + '"]');
-      await parent.getByRole('button', { name: 'Direction', exact: true }).tap();
+      await parent.getByRole('button', { name: 'Owner', exact: true }).tap();
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
       await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
       await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), largeButtons ? 44 : 34);
-      await assertSheetAction(parent.getByRole('button', { name: 'New Direction', exact: true }), largeButtons ? 44 : 34);
+      await assertSheetAction(parent.getByRole('button', { name: 'New Owner', exact: true }), largeButtons ? 44 : 34);
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
@@ -2855,6 +2855,53 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       await form.getByRole('button', { name: 'Use this configuration' }).tap();
       await parent.getByText(/Custom · Codex · CLI default/).waitFor();
     } finally { await touch.close(); }
+  }
+});
+
+test('Chinese creation labels distinguish Owner, Executor, and execution machine', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'fixture-owner', title: '试点方向', direction, kind: 'claude', expert: true, state: 'idle', chat: true, pane };
+  const node = { id: 'local', name: '测试机器', state: 'online', snapshotAvailable: true, agentSessionCreation: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [owner],
+    sessions: [{ id: pane.session, title: owner.title, pane, windows: [] }] };
+  const { origin, browser } = await fixture(t, () => ({}), { locale: 'zh-CN' });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
+    const act = (element) => mobile ? element.tap() : element.click();
+    const sheet = page.locator('#sheet-body');
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [node] } });
+      if (pathname === '/api/agent-launch-options') return route.fulfill({ json: {
+        providers: [{ id: 'claude', name: 'Claude Code', controls: [], models: [], managed: true }],
+      } });
+      return route.fulfill({ json: { messages: [] } });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await act(page.locator('#new-agent'));
+      assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['负责人', '执行者']);
+      await act(sheet.getByRole('button', { name: '负责人', exact: true }));
+      await page.getByRole('heading', { name: '新建负责人', exact: true }).waitFor();
+      await sheet.getByRole('textbox', { name: '负责人名称', exact: true }).waitFor();
+      await sheet.getByRole('button', { name: '新建负责人', exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+
+      await act(page.locator('#new-agent'));
+      await act(sheet.getByRole('button', { name: '执行者', exact: true }));
+      await act(sheet.getByRole('button', { name: '所属负责人 · 选择负责人', exact: true }));
+      await act(page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }));
+      await act(sheet.getByRole('button', { name: '添加执行者', exact: true }));
+      await page.getByRole('heading', { name: '添加执行者', exact: true }).waitFor();
+      await sheet.getByText('所属负责人 · 试点方向', { exact: true }).waitFor();
+      await sheet.getByRole('button', { name: '执行机器 · 测试机器', exact: true }).waitFor();
+      await sheet.getByRole('textbox', { name: '执行者名称', exact: true }).waitFor();
+    } finally { await page.close(); }
   }
 });
 
@@ -2905,8 +2952,8 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
   const picker = page.locator('#picker-options');
   async function fromOwner() {
     await row(owner.title).locator('.record-open').click({ button: 'right' });
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
-    await sheet.getByText('Direction · Fixed direction', { exact: true }).waitFor();
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await sheet.getByText('To Owner · Fixed direction', { exact: true }).waitFor();
   }
   try {
     await page.goto(origin + '/agents');
@@ -2914,10 +2961,10 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
     await sheet.getByRole('button', { name: 'Execution machine · Owner machine', exact: true }).click();
     assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Owner machine', 'Execution machine']);
     await picker.getByRole('button', { name: 'Execution machine', exact: true }).click();
-    assert.equal(await sheet.getByText('Direction · Fixed direction', { exact: true }).count(), 1);
-    assert.equal(await sheet.getByRole('button', { name: /^To direction/ }).count(), 0);
-    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Remote executor');
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    assert.equal(await sheet.getByText('To Owner · Fixed direction', { exact: true }).count(), 1);
+    assert.equal(await sheet.getByRole('button', { name: /^To Owner/ }).count(), 0);
+    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Remote executor');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await page.locator('#detail-name').getByText('Remote executor', { exact: true }).waitFor();
     const { requestId, ...remote } = requests[0];
     assert.match(requestId, /^[0-9a-f-]{36}$/);
@@ -2930,19 +2977,19 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
     assert.equal(belongsTo, owner.title);
     await row('Remote executor').locator('.record-open').click({ button: 'right' });
     await sheet.getByRole('button', { name: 'Open terminal', exact: true }).waitFor();
-    assert.equal(await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).count(), 0);
+    assert.equal(await sheet.getByRole('button', { name: 'Add Executor', exact: true }).count(), 0);
     await page.keyboard.press('Escape');
 
     await fromOwner();
-    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Local executor');
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Local executor');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await page.locator('#detail-name').getByText('Local executor', { exact: true }).waitFor();
     assert.deepEqual(requests[1], { node: 'local', owner: remote.owner, name: 'Local executor',
       profile: { tool: 'claude', preset: 'single' } });
   } finally { await page.close(); }
 });
 
-test('Subdirection entries share the Owner and execution machine choices on desktop and mobile', {
+test('Executor entries share the Owner and execution machine choices on desktop and mobile', {
   skip: !playwright, timeout: 45_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -3019,17 +3066,17 @@ test('Subdirection entries share the Owner and execution machine choices on desk
     const act = (element) => mobile ? element.tap() : element.click();
     const sheet = page.locator('#sheet-body');
     const picker = page.locator('#picker-options');
-    const add = () => act(sheet.getByRole('button', { name: 'Add Subdirection', exact: true }));
+    const add = () => act(sheet.getByRole('button', { name: 'Add Executor', exact: true }));
     const row = (title) => page.locator('#groups .record-row').filter({ has: page.getByText(title, { exact: true }) });
     const ownerRow = (node) => row(node.agents[0].title).filter({ has: page.locator('.agent-meta').filter({ hasText: node.name }) });
     async function fromCreateMenu() {
       await act(page.locator('#new-agent'));
-      await act(sheet.getByRole('button', { name: 'Subdirection', exact: true }));
+      await act(sheet.getByRole('button', { name: 'Executor', exact: true }));
       assert.equal(await sheet.getByRole('button', { name: /^(Execution machine|Machine)( · |$)/ }).count(), 0);
-      await act(sheet.getByRole('button', { name: /^(To direction · |To direction$)/ }));
+      await act(sheet.getByRole('button', { name: /^(To Owner · |To Owner$)/ }));
     }
     async function submit(name) {
-      await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill(name);
+      await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill(name);
       await add();
       await page.locator('#detail-name').getByText(name, { exact: true }).waitFor();
     }
@@ -3040,7 +3087,7 @@ test('Subdirection entries share the Owner and execution machine choices on desk
         ['Shared title · Home machine', 'Shared title · Other Owner machine', 'Legacy direction']);
       await act(picker.getByRole('button', { name: 'Shared title · Other Owner machine', exact: true }));
       await add();
-      await sheet.getByText('Direction · Shared title · Other Owner machine', { exact: true }).waitFor();
+      await sheet.getByText('To Owner · Shared title · Other Owner machine', { exact: true }).waitFor();
       await act(sheet.getByRole('button', { name: 'Execution machine · Other Owner machine', exact: true }));
       assert.deepEqual(await picker.locator('.choice').allTextContents(),
         ['Home machine', 'Other Owner machine', 'Empty execution machine', 'Shell execution machine']);
@@ -3063,8 +3110,8 @@ test('Subdirection entries share the Owner and execution machine choices on desk
       await page.locator('#detail-name').getByText('Hosted through create', { exact: true }).waitFor();
       if (!mobile) {
         await act(page.locator('#new-agent'));
-        await act(sheet.getByRole('button', { name: 'Subdirection', exact: true }));
-        await sheet.getByRole('button', { name: 'To direction · Shared title · Home machine', exact: true }).waitFor();
+        await act(sheet.getByRole('button', { name: 'Executor', exact: true }));
+        await sheet.getByRole('button', { name: 'To Owner · Shared title · Home machine', exact: true }).waitFor();
         await page.keyboard.press('Escape');
       }
       const switcher = page.getByRole('button', { name: 'Switch conversation in Shared title', exact: true });
@@ -3080,7 +3127,7 @@ test('Subdirection entries share the Owner and execution machine choices on desk
         await page.goto(origin + '/agents');
         const target = ownerRow(local).locator('.record-open');
         await target.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
-        await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).waitFor();
+        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).waitFor();
         await target.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
       }
       else await ownerRow(local).locator('.record-open').click({ button: 'right' });

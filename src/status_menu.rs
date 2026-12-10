@@ -1758,14 +1758,14 @@ fn actions(
             if kind == StatusMenuKind::Menu {
                 actions.push(Action::new(
                     "new-direction",
-                    tr("New Direction", "新建方向"),
+                    crate::ui_language::owner_role(),
                     'd',
                     ActionCommand::NewDirection,
                 ));
                 if context.direction.is_some() {
                     actions.push(Action::new(
                         "new-subdirection",
-                        tr("Add Executor", "添加执行者"),
+                        crate::ui_language::executor_role(),
                         'u',
                         ActionCommand::NewSubdirection,
                     ));
@@ -1993,10 +1993,15 @@ fn actions(
         }
         View::Configure => {
             let managed = options.launch_target != LaunchTarget::Agent;
-            title = match options.launch_target {
-                LaunchTarget::Agent => format!("{} {}", tr("Launch", "启动"), options.tool.label()),
-                LaunchTarget::Direction => tr("Create Direction", "创建方向").into(),
-                LaunchTarget::Executor => tr("Add Executor", "添加执行者").into(),
+            let launch = match options.launch_target {
+                LaunchTarget::Agent => tr("Launch", "启动"),
+                LaunchTarget::Direction => tr("New Owner", "新建负责人"),
+                LaunchTarget::Executor => tr("Add Executor", "添加执行者"),
+            };
+            title = if managed {
+                launch.into()
+            } else {
+                format!("{launch} {}", options.tool.label())
             };
             back = if managed { View::Create } else { View::Launch };
             if managed {
@@ -2261,7 +2266,7 @@ fn actions(
             {
                 actions.push(Action::new(
                     "start",
-                    tr("▶ Launch", "▶ 启动"),
+                    &format!("▶ {launch}"),
                     '\r',
                     ActionCommand::Launch(LaunchSettings::from_options(options)),
                 ));
@@ -3926,7 +3931,7 @@ fn execute_action(
         ActionCommand::NewDirection | ActionCommand::NewSubdirection => {
             let target = if matches!(action.command, ActionCommand::NewSubdirection) {
                 if context.direction.is_none() {
-                    return Err("Choose a Workbench direction".into());
+                    return Err(tr("Choose a Workbench Owner", "请选择一个工作台负责人").into());
                 }
                 LaunchTarget::Executor
             } else {
@@ -3969,7 +3974,7 @@ fn execute_action(
                         context
                             .direction
                             .clone()
-                            .ok_or("Choose a Workbench direction")?,
+                            .ok_or(tr("Choose a Workbench Owner", "请选择一个工作台负责人"))?,
                     ))
                 } else {
                     None
@@ -4036,7 +4041,7 @@ struct DirectionPrompt {
 impl DirectionPrompt {
     fn show(&self) -> Result<()> {
         let label = match (&self.executor, &self.name) {
-            (None, _) => tr("Direction name:", "方向名称："),
+            (None, _) => tr("Owner name:", "负责人名称："),
             (Some(_), None) => tr("Executor name:", "执行者名称："),
             (Some(_), Some(_)) => tr("Initial task (optional):", "初始目标（可选）："),
         };
@@ -4944,7 +4949,7 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["New Direction", "Agent", "Pane", "Window", "Session"]
+            ["Owner", "Agent", "Pane", "Window", "Session"]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,

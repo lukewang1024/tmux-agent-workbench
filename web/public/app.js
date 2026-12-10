@@ -1,6 +1,6 @@
 import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
-import { DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
@@ -1280,6 +1280,10 @@ const closeLabels = {
   window: ['closeWindow', 'confirmWindowClose'],
   session: ['closeSession', 'confirmSessionClose'],
 };
+const closeRoleLabels = {
+  [AgentRole.Owner]: ['closeOwner', 'askCloseOwner'],
+  [AgentRole.Executor]: ['closeExecutor', 'askCloseExecutor'],
+};
 
 async function closeWorkspaceRecord(payload) {
   const agent = payload.scope === 'agent';
@@ -1341,10 +1345,10 @@ function chooseExecutorDisposition(target, label, review, payload, options) {
   cancel.focus();
 }
 
-async function showAgentClose(title, machine, payload, direction) {
+async function showAgentClose(title, machine, payload, action, question) {
   const options = { anchor: mainSheet.anchor, trigger: mainSheet.invoker };
-  const label = t(direction ? 'closeDirection' : 'closeAgent');
-  const heading = t(direction ? 'confirmDirectionCloseAgain' : 'askCloseAgent');
+  const label = t(action);
+  const heading = t(question);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
   const pending = make('p', 'sheet-copy', t('checkingAgentClose'));
   const cancel = button(t('cancel'), 'secondary', closeSheet);
@@ -1435,10 +1439,12 @@ function confirmClose(title, machine, payload, { direction = false, plan = null 
   cancel.focus();
 }
 
-function closeChoice(title, machine, payload, allowed, exited = false, direction = false) {
-  const row = choice(t(direction && payload.scope === 'agent' ? 'closeDirection' : closeLabels[payload.scope][0]),
+function closeChoice(title, machine, payload, allowed, { exited = false, direction = false, role } = {}) {
+  const [action, question] = payload.scope === 'agent' ? (closeRoleLabels[role] || ['closeAgent', 'askCloseAgent'])
+    : closeLabels[payload.scope];
+  const row = choice(t(action),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
-    () => payload.scope === 'agent' ? showAgentClose(title, machine, payload, direction)
+    () => payload.scope === 'agent' ? showAgentClose(title, machine, payload, action, question)
       : confirmClose(title, machine, payload, { direction }));
   row.prepend(glyph('close'));
   row.classList.add('danger');
@@ -1619,7 +1625,8 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     const payload = directionOnly
       ? { node: machine.id, scope: 'agent', agent: owner.id, pane: owner.pane.key }
       : { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
-    actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose, false, Boolean(owner)));
+    actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose,
+      { direction: Boolean(owner), role: directionOnly ? AgentRole.Owner : undefined }));
   }
   if (!session && item.pane && !item.exited) {
     const direction = canWrite() && !item.stale && item.direction && isDirectionOwner(item)
@@ -1657,8 +1664,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
       actions.push(move);
     }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
-    const direction = Boolean(item.direction && (isDirectionOwner(item) || item.directionMemberKind === DirectionMemberKind.SubdirectionOwner));
-    actions.push(closeChoice(title, machine.name, payload, item.canClose, item.exited, direction));
+    actions.push(closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited, role: agentRole(item) }));
   }
   if (actions.length) actionSheet(title, actions, anchor, trigger);
 }
@@ -4634,8 +4640,9 @@ function loadLaunchOptions(node, target) {
 }
 
 function launchWorkspaceAgent(form, node, target) {
+  const role = agentRoleLabel(t, target.role === LaunchRole.Executor ? AgentRole.Executor : AgentRole.Owner);
   return createWithProgress(form, {
-    label: t('startingAgentOnMachine', { machine: node.name }),
+    label: t('startingAgentOnMachine', { machine: node.name, role }),
     create: () => api('/api/agents', 'POST', { node: node.id, ...target }),
     locate({ pane, paneId }) {
       if (!pane?.key && !paneId) return {};
@@ -4659,7 +4666,7 @@ function launchWorkspaceAgent(form, node, target) {
       } else {
         if (opened) closeWorkspaceDetail();
         void refresh();
-        toast(t('agentStarted'));
+        toast(t('agentStarted', { role }));
       }
     },
   });
@@ -4754,8 +4761,8 @@ function creationOptions() {
   }
   const online = machines.filter(({ state }) => state === 'online');
   return [
-    ['direction', 'createDirectionOption', 'grouped-sort', online.some(canCreateDirection)],
-    ['executor', 'createSubdirectionOption', 'terminal', subdirectionDirections().length > 0],
+    ['direction', 'agentRoleOwner', 'grouped-sort', online.some(canCreateDirection)],
+    ['executor', 'agentRoleExecutor', 'terminal', subdirectionDirections().length > 0],
   ].filter(([, , , enabled]) => enabled);
 }
 

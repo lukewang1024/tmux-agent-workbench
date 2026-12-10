@@ -306,17 +306,18 @@ def main():
                 os.write(master, b'\x1b[<0;2;30M')
                 time.sleep(.05)
                 os.write(master, b'\x1b[<0;2;30m')
-                prompt('新建方向')
+                prompt('负责人')
                 if managed:
-                    prompt('添加执行者')
+                    prompt('执行者')
                 else:
                     prompt('会话')
-                    assert '添加执行者'.encode() not in screen
-                def launch_config(shortcut):
+                    assert '执行者'.encode() not in screen
+
+                def launch_config(shortcut, label):
                     screen.clear()
                     os.write(master, shortcut)
                     prompt('推理档位')
-                    prompt('启动')
+                    prompt('▶ ' + label)
                     if customize:
                         screen.clear()
                         os.write(master, b'm')
@@ -329,13 +330,13 @@ def main():
                         prompt('xhigh')
                         screen.clear()
                         os.write(master, b'7')
-                        prompt('启动')
+                        prompt('▶ ' + label)
                     screen.clear()
                     os.write(master, b'\r')
 
                 if task is None:
-                    launch_config(b'd')
-                    prompt('方向名称')
+                    launch_config(b'd', '新建负责人')
+                    prompt('负责人名称')
                     os.write(master, (name + '\r').encode())
 
                     def new_direction():
@@ -351,7 +352,7 @@ def main():
                          'native create callback did not switch the attached fixture client')
                     return created
 
-                launch_config(b'u')
+                launch_config(b'u', '添加执行者')
                 prompt('执行者名称')
                 os.write(master, (name + '\r').encode())
                 prompt('初始目标')
@@ -556,6 +557,7 @@ def main():
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
                 assert ready(no_task)['argv'][:-1] == selected
                 assert 'Wait for user guidance' in ready(no_task)['argv'][-1]
+                print('PASS native Create menu opens Owner and Executor forms and keeps the original launch paths')
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
                 child_thread = register(owner)

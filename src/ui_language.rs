@@ -54,6 +54,14 @@ pub fn text(english: &'static str, chinese_text: &'static str) -> &'static str {
     if chinese() { chinese_text } else { english }
 }
 
+pub(crate) fn owner_role() -> &'static str {
+    text("Owner", "负责人")
+}
+
+pub(crate) fn executor_role() -> &'static str {
+    text("Executor", "执行者")
+}
+
 fn is_chinese(value: &str) -> bool {
     value
         .split(['-', '_', '.', ':'])

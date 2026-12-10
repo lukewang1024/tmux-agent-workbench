@@ -42,7 +42,7 @@ export function subdirectionForm({ t, direction, hosts, preferred, legacyHost, l
   }
   setPicker(machine, t('subdirectionExecutionMachine'), hosts.map(({ id, name }) => ({ value: id, label: name })),
     preferred, selectHost);
-  form.append(make('p', 'sheet-note', t('subdirectionInDirection', { direction })),
+  form.append(make('p', 'sheet-note', t('executorTargetDirection') + ' · ' + direction),
     label('subdirectionExecutionMachine', machine), nameField, goalField, fields.element, error, sheetActions(submit));
   selectHost();
   name.addEventListener('input', update);

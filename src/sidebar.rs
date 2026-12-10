@@ -717,7 +717,7 @@ fn task_title(text: &str) -> Option<String> {
 fn worker_display(agent: &AgentSnapshot, member: &TeamMember) -> WorkerDisplay {
     if member.key.starts_with("direction:") {
         return WorkerDisplay {
-            name: crate::ui_language::text("Executor", "执行人").into(),
+            name: crate::ui_language::executor_role().into(),
             title: agent_topic(agent).into(),
             direction: true,
         };
@@ -3858,7 +3858,7 @@ fn render_row_with_branches(
             format!(
                 "       {}",
                 if display.direction {
-                    crate::ui_language::text("Executor", "执行者")
+                    crate::ui_language::executor_role()
                 } else {
                     &display.name
                 }
