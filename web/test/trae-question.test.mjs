@@ -80,6 +80,10 @@ test('the terminal question must be visible with native selection markers and ex
   assert.deepEqual(view, expected);
   assert.equal(freshTraeQuestion(view, [question]), true);
   assert.equal(freshTraeQuestion({ ...view, checked: [0] }, [question]), false);
+  const selected = readTraeQuestionScreen(nativeScreen(rows.map((line) =>
+    line.replace(' (1 unanswered)', '').replace('[ ] 1.', '[✓] 1.'))), [question]);
+  assert.deepEqual(selected, { ...expected, remaining: 0, checked: [0] });
+  assert.equal(freshTraeQuestion(selected, [question]), false);
   assert.equal(readTraeQuestionScreen(nativeScreen(rows, { cursorVisible: true }), [question]), undefined);
   assert.equal(readTraeQuestionScreen(nativeScreen(rows.map((row) => row.replace('3. Cherry', '3. Other'))), [question]), undefined);
   assert.equal(readTraeQuestionScreen(nativeScreen(rows.map((row) => row.replace('\x1b[1;7m', ''))), [question]), undefined);

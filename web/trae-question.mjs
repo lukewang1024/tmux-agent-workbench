@@ -7,6 +7,7 @@ const maxTail = 2 * 1024 * 1024;
 const ansi = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const boundary = new Set(['task_started', 'task_complete', 'turn_started', 'turn_completed', 'turn_aborted']);
 const token = /^[a-z0-9_.:-]{1,160}$/i;
+const heading = /^\s*Question (\d+)\/(\d+)(?: \((\d+) unanswered\))?$/;
 const normalize = (value) => value.trim().replace(/\s+/gu, ' ');
 const safeText = (value, limit) => typeof value === 'string' && value.trim() && value.length <= limit
   && !/[\x00-\x08\x0b-\x1f\x7f]/u.test(value);
@@ -105,10 +106,11 @@ export function readTraeQuestionScreen(screen, questions) {
   if (screen.cursorVisible !== false) return;
   const raw = screen.text.split('\n');
   const rows = raw.map((line) => line.replace(ansi, '').trimEnd());
-  const head = rows.findLastIndex((line) => /^\s*Question \d+\/\d+ \(\d+ unanswered\)\s*$/.test(line));
-  const match = head >= 0 && /^\s*Question (\d+)\/(\d+) \((\d+) unanswered\)$/.exec(rows[head]);
+  const head = rows.findLastIndex((line) => heading.test(line));
+  const match = head >= 0 && heading.exec(rows[head]);
   const index = Number(match?.[1]) - 1;
-  const remaining = Number(match?.[3]);
+  // TraeX omits the unanswered counter after the last question has a selection.
+  const remaining = Number(match?.[3] ?? 0);
   if (!match || Number(match[2]) !== questions.length || !questions[index] || remaining > questions.length) return;
   const question = questions[index];
   const footerStart = rows.findIndex((line, at) => at > head && /\benter (?:to )?submit (?:answer|all)\b/.test(line));

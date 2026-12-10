@@ -973,7 +973,7 @@ export class LocalNode {
     const pane = await this.verify(entry.pane);
     if (pane.inMode || pane.session !== entry.pane.session || pane.window !== entry.pane.window) return;
     const visible = await this.agentScreen(pane);
-    if (visible.cursorVisible !== false || !visible.text.includes(' unanswered)')) return;
+    if (visible.cursorVisible !== false || !visible.text.includes('Question ')) return;
     const pending = await pendingTraeQuestion(source, identity, pane);
     if (!pending) return;
     const screen = await this.agentScreen(pane);
