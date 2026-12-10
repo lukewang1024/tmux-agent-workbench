@@ -8,7 +8,7 @@ import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
 import { execResult, HistoryTools } from './history-tools.mjs';
 import { Failure, hash, secret, workbenchState } from './state.mjs';
-import { readTraeCanonical } from './trae-history.mjs';
+import { hasTraeProjection, readTraeCanonical } from './trae-history.mjs';
 
 const maxRead = 4 * 1024 * 1024;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -74,6 +74,7 @@ async function rolloutId(file) { return (await rolloutMetadata(file))?.id; }
 
 const traeThreadMatches = (meta, id) => meta?.id === id && (meta.session_id == null || meta.session_id === id);
 const traePaginated = (meta) => meta?.history_mode === 'paginated' || meta?.history_format === 'canonical_v1';
+const primaryRollout = (meta) => meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
 
 async function openHistoryFiles(pids, accepts) {
   const files = new Map(pids.map((pid) => [pid, []]));
@@ -182,7 +183,7 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
       if (!file) continue;
       try {
         const meta = await rolloutMetadata(file);
-        const primary = meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
+        const primary = primaryRollout(meta);
         if (meta?.id === id && (!interactiveOnly || primary && traeThreadMatches(meta, id))) {
           matches.set(id, { id, filename, primary, hint, paginated: traePaginated(meta) });
         }
@@ -276,41 +277,130 @@ export async function activeTraeRollouts(agents) {
 }
 
 const traeDatabase = /^thread_history_\d+\.sqlite$/;
-const sameFile = (first, second) => first?.isFile() && second?.isFile() && first.dev === second.dev && first.ino === second.ino;
+const sameFile = (info, identity) => info?.isFile() && info.dev === identity?.dev && info.ino === identity?.ino;
+const fileIdentity = ({ dev, ino }) => ({ dev, ino });
+const fileStat = (name) => stat(name).catch(() => null);
+
+function traeRolloutDirectory(filename, id) {
+  if (typeof filename !== 'string' || !isAbsolute(filename) || basename(filename).match(rolloutPattern)?.[1] !== id) return;
+  const boundary = filename.lastIndexOf(sep + 'sessions' + sep);
+  if (boundary > 0) return filename.slice(0, boundary);
+}
+
+async function traeProjection(directory, id) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  let match;
+  for (const entry of entries) {
+    if (!entry.isFile() || !traeDatabase.test(entry.name)) continue;
+    const name = join(directory, entry.name);
+    const before = await fileStat(name);
+    if (await realpath(name).catch(() => null) !== name
+        || !await hasTraeProjection(name, id).catch(() => false)
+        || !sameFile(await fileStat(name), before)) continue;
+    if (match) return;
+    match = { database: name, databaseIdentity: fileIdentity(before) };
+  }
+  return match;
+}
+
+function canonicalSource(id, filename, rolloutIdentity, { database, databaseIdentity }) {
+  return { id, filename, format: 'trae-canonical', rolloutIdentity, database, databaseIdentity };
+}
+
+async function verifyTraeFiles({ filename, rolloutIdentity, database, databaseIdentity }, rolloutFile) {
+  const [rollout, projection] = await Promise.all([fileStat(filename), fileStat(database)]);
+  return sameFile(rollout, rolloutIdentity) && sameFile(projection, databaseIdentity)
+    && (!rolloutFile || sameFile(await rolloutFile.stat(), rolloutIdentity));
+}
+
+// A registered rollout already belongs to a previously observed direction
+// member. Read its actual header before upgrading an older index entry.
+export async function archivedTraeSource(id, source) {
+  if (!source || source.id !== id || !['trae', 'trae-canonical'].includes(source.format)) return;
+  const directory = traeRolloutDirectory(source.filename, id);
+  if (!directory || await realpath(source.filename).catch(() => null) !== source.filename) return;
+  const file = await open(source.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const [meta, info] = await Promise.all([rolloutMetadata(file), file.stat()]);
+    if (!info.isFile() || !primaryRollout(meta) || !traeThreadMatches(meta, id)) return;
+    if (!traePaginated(meta)) return source.format === 'trae' ? source : undefined;
+    let record;
+    if (source.format === 'trae-canonical') {
+      const database = source.database;
+      if (typeof database !== 'string' || !traeDatabase.test(basename(database))
+          || join(directory, basename(database)) !== database
+          || await realpath(database).catch(() => null) !== database) return;
+      record = source;
+    } else {
+      const projection = await traeProjection(directory, id);
+      if (!projection) return;
+      record = canonicalSource(id, source.filename, fileIdentity(info), projection);
+    }
+    if (!await verifyTraeFiles(record, file)) return;
+    return { ...record, binding: { id, database: record.database, verify: () => verifyTraeFiles(record) } };
+  } finally { await file.close(); }
+}
 
 async function bindTraeCanonical({ id, filename }, identity) {
   const linux = process.platform === 'linux';
   const start = linux && (await procStartTimes([identity.pid])).get(identity.pid);
   if ((linux && !start) || !await sameProcess(identity)) return;
-  // The rollout and the database must come from the same runtime profile and
-  // both must be held open by the Workbench-observed process.
-  const directory = filename.slice(0, filename.lastIndexOf(sep + 'sessions' + sep));
-  const accept = (name) => name === filename || traeDatabase.test(basename(name)) && join(directory, basename(name)) === name;
-  const descriptors = (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
-  const databases = new Set(descriptors.map(({ name }) => name).filter((name) => name !== filename));
-  if (databases.size !== 1 || !descriptors.some(({ name }) => name === filename)) return;
-  const [database] = databases;
-  const files = await Promise.all([filename, database].map(async (name) => ({
-    name, info: await stat(name).catch(() => null),
-    handles: descriptors.filter((item) => item.name === name).map(({ fd }) => fd),
-  })));
-  const verify = async (rolloutFile) => {
-    if (rolloutFile && !sameFile(files[0].info, await rolloutFile.stat())) return false;
-    const current = linux ? null : (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
-    const unchanged = await Promise.all(files.map(async ({ name, info, handles }) => {
-      if (!sameFile(info, await stat(name).catch(() => null))) return false;
-      if (current) return current.some((item) => item.name === name && item.dev === info.dev && item.ino === info.ino);
-      const openFiles = await Promise.all(handles.map((fd) => stat(fd).catch(() => null)));
-      return openFiles.some((held) => sameFile(info, held));
-    }));
-    return unchanged.every(Boolean) && (linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : await sameProcess(identity));
+  const directory = traeRolloutDirectory(filename, id);
+  if (!directory) return;
+  const writerLock = linux && join(directory, 'thread-writer-locks', id + '.lock');
+  const isDatabase = (name) => traeDatabase.test(basename(name)) && join(directory, basename(name)) === name;
+  const accept = (name) => name === filename || name === writerLock || isDatabase(name);
+  const inspect = async () => (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
+  const descriptors = await inspect();
+  const databases = new Set(descriptors.map(({ name }) => name).filter(isDatabase));
+  if (databases.size > 1 || !descriptors.some(({ name }) => name === filename)) return;
+  const holdsFile = async (entries, name, info) => {
+    const handles = entries.filter((entry) => entry.name === name);
+    if (!linux) return handles.some((entry) => entry.dev === info.dev && entry.ino === info.ino);
+    const opened = await Promise.all(handles.map(({ fd }) => fileStat(fd)));
+    return opened.some((entry) => sameFile(entry, info));
   };
-  const file = await open(filename, 'r');
-  try {
-    const meta = await rolloutMetadata(file);
-    if (sameFile(files[0].info, await file.stat()) && traeThreadMatches(meta, id) && traePaginated(meta) && await verify()) {
-      return { id, database, verify };
+  // Trae releases the SQLite descriptor while idle. Its exclusive, per-thread
+  // writer lock is retained by the rollout owner and can be verified via procfs.
+  const holdsWriterLock = async () => {
+    if (!linux || await realpath(writerLock).catch(() => null) !== writerLock) return false;
+    const info = await fileStat(writerLock);
+    if (!info?.isFile()) return false;
+    for (const { fd, name } of descriptors) {
+      if (name !== writerLock || !sameFile(await fileStat(fd), info)) continue;
+      const fdInfo = await readFile(join('/proc', String(identity.pid), 'fdinfo', basename(fd)), 'utf8').catch(() => '');
+      const locks = fdInfo.matchAll(/^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\s+\S+:(\d+)\s+0\s+EOF$/gm);
+      for (const [, pid, inode] of locks) {
+        if (Number(pid) === identity.pid && Number(inode) === info.ino) return true;
+      }
     }
+    return false;
+  };
+  let projection;
+  if (databases.size) {
+    const [database] = databases;
+    const info = await fileStat(database);
+    if (!info?.isFile() || await realpath(database).catch(() => null) !== database) return;
+    projection = { database, databaseIdentity: fileIdentity(info) };
+  } else if (await holdsWriterLock()) {
+    projection = await traeProjection(directory, id);
+  }
+  if (!projection) return;
+
+  const file = await open(filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const [meta, info] = await Promise.all([rolloutMetadata(file), file.stat()]);
+    if (!info.isFile() || !primaryRollout(meta) || !traeThreadMatches(meta, id) || !traePaginated(meta)) return;
+    const record = canonicalSource(id, filename, fileIdentity(info), projection);
+    const { database, databaseIdentity, rolloutIdentity } = record;
+    const verify = async (rolloutFile) => {
+      if (!await verifyTraeFiles(record, rolloutFile)) return false;
+      const current = linux ? descriptors : await inspect();
+      if (!await holdsFile(current, filename, rolloutIdentity)) return false;
+      if (!await holdsFile(current, database, databaseIdentity) && !await holdsWriterLock()) return false;
+      return linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : sameProcess(identity);
+    };
+    if (await verify(file)) return { id, database, verify, archive: record };
   } finally { await file.close(); }
 }
 

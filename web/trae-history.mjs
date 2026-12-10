@@ -131,17 +131,28 @@ function historyTool(db, thread, { call, result }) {
   if (item && traeTool(item, row)) return traeToolResult(item);
 }
 
-export async function readTraeCanonical(thread, binding, { before, end, image, tool, visibleMessage }) {
-  const unavailable = () => new Failure(image || tool ? 404 : 409, image ? 'Image is unavailable.'
-    : tool ? 'Tool result is unavailable.' : 'Trae history no longer matches the running thread.');
-  if (binding?.id !== thread || !await binding.verify()) throw unavailable();
+async function openProjection(database) {
   sqlite ??= import('node:sqlite').catch(() => null);
   const driver = await sqlite;
   if (!driver) throw new Failure(503, 'This Workbench runtime cannot read Trae history.');
+  return new driver.DatabaseSync(database, { readOnly: true, enableDoubleQuotedStringLiterals: false });
+}
+
+export async function hasTraeProjection(database, thread) {
+  const db = await openProjection(database);
+  try {
+    return Boolean(db.prepare('SELECT 1 FROM thread_items WHERE thread_id = ? LIMIT 1').get(thread));
+  } finally { db.close(); }
+}
+
+export async function readTraeCanonical(thread, binding, { before, end, image, tool, visibleMessage }) {
+  const unavailable = () => new Failure(image || tool ? 404 : 409, image ? 'Image is unavailable.'
+    : tool ? 'Tool result is unavailable.' : 'Trae history no longer matches this thread.');
+  if (binding?.id !== thread || !await binding.verify()) throw unavailable();
   let db;
   let result;
   try {
-    db = new driver.DatabaseSync(binding.database, { readOnly: true, enableDoubleQuotedStringLiterals: false });
+    db = await openProjection(binding.database);
     db.exec('BEGIN');
     if (end) {
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);
@@ -150,7 +161,8 @@ export async function readTraeCanonical(thread, binding, { before, end, image, t
     } else if (image) result = historyImage(db, thread, image);
     else if (tool) result = historyTool(db, thread, tool);
     else result = historyPage(db, thread, before, visibleMessage);
-  } catch {
+  } catch (error) {
+    if (error instanceof Failure) throw error;
     throw unavailable();
   } finally {
     db?.close();

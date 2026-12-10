@@ -56,6 +56,25 @@ test('a terminated remote Executor survives restart under the task Owner', async
   }], 13_000))[1].terminatedAgents.map(({ terminatedAt }) => terminatedAt), [13_000]);
 });
 
+test('a live instance keeps its roster history while the thread binding is unavailable', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'wb-direction-roster-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const agent = { ...executor, kind: 'trae' };
+  const unbound = { ...agent, thread: null };
+  const snapshots = (current, at) => [node('local', current, at)];
+  let roster = new DirectionRoster(path);
+  roster.apply(snapshots([agent], 1_000));
+  roster.apply(snapshots([unbound], 2_000));
+  assert.deepEqual(roster.apply(snapshots([unbound], 5_000))[0].terminatedAgents, []);
+  roster = new DirectionRoster(path);
+  assert.deepEqual(roster.apply(snapshots([unbound], 8_000))[0].terminatedAgents, []);
+  assert.deepEqual(roster.apply(snapshots([agent], 11_000))[0].terminatedAgents, []);
+  const ended = { ...unbound, exited: true, terminatedAt: 12_000 };
+  assert.deepEqual(roster.apply(snapshots([ended], 12_000))[0].terminatedAgents.map(({ id, thread, terminatedAt }) =>
+    ({ id, thread, terminatedAt })), [{ id: agent.id, thread: agent.thread, terminatedAt: 12_000 }]);
+  assert.deepEqual(roster.apply(snapshots([unbound], 13_000))[0].terminatedAgents, []);
+});
+
 test('a pending card handoff does not put its live Executor back under the source Owner', () => {
   const nextOwner = { ...owner, id: 'next-owner', direction: 'new-direction' };
   const moved = { ...executor, id: 'moved-executor', direction: nextOwner.direction, pane: { pane: '%2' } };

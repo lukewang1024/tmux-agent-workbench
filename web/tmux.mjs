@@ -5,13 +5,13 @@ import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
-import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
+import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
   traeQuestionAnswers, traeQuestionFailure, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
@@ -487,8 +487,9 @@ export class LocalNode {
     }
     const sources = agents.flatMap((agent) => {
       const source = this.agentHistories.get(agent);
-      return agent.direction && hasThread(agent.thread) && source && source.format !== 'trae-canonical'
-        ? [[agent.thread, { kind: agent.kind, source }]] : [];
+      const archived = source?.format === 'trae-canonical' ? source.binding.archive : source;
+      return agent.direction && hasThread(agent.thread) && archived
+        ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
     });
     if (sources.length) this.rememberHistorySources(sources);
     const sessions = (data?.sessions || []).map((session) => {
@@ -893,20 +894,29 @@ export class LocalNode {
     const index = readJson(this.historySourcesPath, {});
     const updates = sources.filter(([id, entry]) => JSON.stringify(index[id]) !== JSON.stringify(entry));
     if (!updates.length) return;
-    mkdirSync(workbenchState, { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(this.historySourcesPath), { recursive: true, mode: 0o700 });
     writeJson(this.historySourcesPath, { ...index, ...Object.fromEntries(updates) });
   }
 
-  archivedSource(thread, kind) {
+  async archivedSource(thread, kind) {
     if (!hasThread(thread)) throw new Failure(404, 'Archived history is unavailable.');
     const indexed = readJson(this.historySourcesPath, {})[thread];
-    if (indexed?.kind === kind) return indexed.source;
+    if (indexed?.kind === kind) {
+      if (conversationAdapter(kind)?.history !== 'trae') return indexed.source;
+      const resolved = await archivedTraeSource(thread, indexed.source).catch(() => null);
+      if (!resolved) throw new Failure(404, 'Archived history is unavailable.');
+      if (indexed.source.format !== resolved.format) {
+        const { binding, ...source } = resolved;
+        this.rememberHistorySources([[thread, { kind, source }]]);
+      }
+      return resolved;
+    }
     if (kind !== 'codex') throw new Failure(404, 'Archived history is unavailable.');
     return {};
   }
 
   async archivedTranscript(thread, before, kind, includeSkills) {
-    const source = this.archivedSource(thread, kind);
+    const source = await this.archivedSource(thread, kind);
     const adapter = conversationAdapter(kind)?.session;
     if (adapter?.page) return adapter.page(source, before > 0 ? before : undefined);
     return this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
@@ -2373,10 +2383,10 @@ export class LocalNode {
 
   async transcriptImage({ agent, thread, message, index, archivedKind }) {
     if (archivedKind) {
-      const source = this.archivedSource(thread, archivedKind);
+      const source = await this.archivedSource(thread, archivedKind);
       const adapter = conversationAdapter(archivedKind)?.session;
       if (adapter?.image) return adapter.image(source, Number(message), Number(index));
-      return this.history.image(thread, Number(message), Number(index), source.filename, source.format);
+      return this.history.image(thread, Number(message), Number(index), source.filename, source.format, source.binding);
     }
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     if (!thread || !entry?.thread) throw new Failure(404, 'Image is unavailable.');
@@ -2389,8 +2399,8 @@ export class LocalNode {
 
   async transcriptToolResult({ agent, thread, call, result, archivedKind }) {
     if (archivedKind) {
-      const source = this.archivedSource(thread, archivedKind);
-      return this.history.toolResult(thread, Number(call), Number(result), source.filename, source.format);
+      const source = await this.archivedSource(thread, archivedKind);
+      return this.history.toolResult(thread, Number(call), Number(result), source.filename, source.format, source.binding);
     }
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     const source = this.agentHistories.get(entry);
@@ -2401,7 +2411,7 @@ export class LocalNode {
   async transcriptSkill({ agent, thread, message, index, archivedKind }) {
     if (!hasThread(thread)) throw new Failure(404, 'Recorded skill is unavailable.');
     if (archivedKind === 'codex') {
-      const source = this.archivedSource(thread, archivedKind);
+      const source = await this.archivedSource(thread, archivedKind);
       return this.history.skill(thread, Number(message), Number(index), source.filename);
     }
     if (archivedKind) throw new Failure(404, 'Recorded skill is unavailable.');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +18,7 @@ const sibling = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=';
 const text = (value) => ({ type: 'text', text: value });
 
-async function fixture(t, cliVersion, heldDatabase = true) {
+async function fixture(t, cliVersion, { heldDatabase = true, writerLock = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-trae-canonical-'));
   const sessions = join(directory, 'sessions', '2026', '12', '10');
   await mkdir(sessions, { recursive: true });
@@ -77,12 +77,28 @@ async function fixture(t, cliVersion, heldDatabase = true) {
     { type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: sibling, thread_settings: { model: 'wrong' } } },
   ];
   await writeFile(rollout, records.map((row) => JSON.stringify(row)).join('\n') + '\n');
-  const child = spawn(process.execPath, ['-e', `
+  const env = { ...process.env, TRAECLI_HOME: directory };
+  const stdio = ['pipe', 'pipe', 'inherit'];
+  const lock = join(directory, 'thread-writer-locks', thread + '.lock');
+  if (writerLock) await mkdir(join(directory, 'thread-writer-locks'));
+  const child = writerLock ? spawn('python3', ['-u', '-c', `
+import fcntl
+import sys
+rollout = open(sys.argv[1], 'rb')
+database = open(sys.argv[2], 'rb')
+writer = open(sys.argv[3], 'wb')
+fcntl.flock(writer, fcntl.LOCK_EX)
+print('ready')
+for line in sys.stdin:
+    if line.strip() == 'close-db':
+        database.close()
+    elif line.strip() == 'unlock':
+        fcntl.flock(writer, fcntl.LOCK_UN)
+    print('done')
+`, rollout, database, lock], { env, stdio }) : spawn(process.execPath, ['-e', `
     for (const name of process.argv.slice(1)) require('node:fs').openSync(name, 'r');
     console.log('ready'); setInterval(() => {}, 1000);
-  `, rollout, heldDatabase ? database : otherDatabase], {
-    env: { ...process.env, TRAECLI_HOME: directory }, stdio: ['ignore', 'pipe', 'inherit'],
-  });
+  `, rollout, heldDatabase ? database : otherDatabase], { env, stdio });
   const closed = once(child, 'close');
   t.after(async () => {
     child.kill();
@@ -100,11 +116,21 @@ async function fixture(t, cliVersion, heldDatabase = true) {
     process: { pid: child.pid, started_at_ticks: start, proc_start_ticks: start } };
   const node = new LocalNode({ core: '/bin/false' });
   node.history = new History(join(directory, 'codex'));
+  node.historySourcesPath = join(directory, 'history-sources.json');
   node.snapshot = async () => ({ agents: [session], sessions: [] });
   node.panes = async () => [pane];
   node.tmux = async () => '';
   t.after(() => node.close());
-  return { directory, node, session, pane, database, user, agent,
+  const command = async (value) => {
+    const reply = once(child.stdout, 'data');
+    child.stdin.write(value + '\n');
+    assert.equal((await reply)[0].toString().trim(), 'done');
+  };
+  const stop = async () => {
+    child.kill();
+    await closed;
+  };
+  return { directory, node, session, pane, rollout, database, command, stop, user, agent,
     add: (ordinal, item, turn) => insert(db, thread, ordinal, item, item.type, turn),
     addSibling: (ordinal, item) => insert(db, sibling, ordinal, item),
     update: (ordinal, item) => db.prepare(`UPDATE thread_items SET item_json = ?, updated_at_ordinal = ?
@@ -235,15 +261,88 @@ for (const cliVersion of ['0.211.1', '0.221.0']) {
 test('Trae canonical history rejects a matching database that its process does not hold', {
   skip: process.platform !== 'linux' || !sqlite,
 }, async (t) => {
-  const { node, session } = await fixture(t, '0.221.0', false);
+  const { node, session } = await fixture(t, '0.221.0', { heldDatabase: false });
   assert.equal((await node.catalog(true)).agents[0].thread, null);
   await assert.rejects(node.transcript(session.instance_id, null, thread), { status: 409 });
+});
+
+test('Trae canonical history survives SQLite descriptor release and requires the live writer lock', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { directory, node, session, command, add, agent } = await fixture(t, '0.221.0', { writerLock: true });
+  const read = (before) => node.transcript(session.instance_id, before, thread);
+  for (let ordinal = 7; ordinal < 42; ordinal++) add(ordinal, agent('message_' + ordinal, 'Paged reply'));
+  const initial = await read();
+  const older = await read(initial.before);
+  const held = (await activeTraeRollouts([session])).get(session.instance_id);
+  await command('close-db');
+  delete session.hook_session_id;
+  assert.equal((await node.catalog(true)).agents[0].thread, thread);
+  assert.equal(await held.binding.verify(), true);
+  assert.deepEqual(await read(), initial);
+  assert.deepEqual(await read(initial.before), older);
+  add(42, agent('later-message', 'A later reply'));
+  assert.equal((await read()).messages.at(-1).text, 'A later reply');
+
+  const duplicate = join(directory, 'thread_history_2.sqlite');
+  const competing = new sqlite.DatabaseSync(duplicate);
+  try {
+    competing.exec('CREATE TABLE thread_items (thread_id TEXT NOT NULL)');
+    competing.prepare('INSERT INTO thread_items VALUES (?)').run(thread);
+  } finally { competing.close(); }
+  assert.equal((await node.catalog(true)).agents[0].thread, null);
+  await unlink(duplicate);
+
+  const idle = (await activeTraeRollouts([session])).get(session.instance_id);
+  const lockOwner = join(directory, 'thread-writer-locks', thread + '.owner.json');
+  await writeFile(lockOwner, JSON.stringify({ pid: session.process.pid, process_name: 'TRAE CLI',
+    process_start_id: 'linux:' + session.process.proc_start_ticks }));
+  await command('unlock');
+  assert.equal(await idle.binding.verify(), false);
+  assert.equal((await node.catalog(true)).agents[0].thread, null);
+  await assert.rejects(read(), { status: 409 });
+});
+
+test('Trae canonical archive survives exit, upgrades older index entries and reads related history', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { node, session, pane, rollout, database, add, agent, stop } = await fixture(t, '0.211.1');
+  pane.session = session.target.session_id = '$1';
+  pane.direction = 'direction';
+  add(7, { type: 'commandExecution', id: 'tool', command: 'printf fixture', status: 'completed', aggregatedOutput: 'fixture' });
+  for (let ordinal = 8; ordinal < 43; ordinal++) add(ordinal, agent('message_' + ordinal, 'Paged reply'));
+  const latest = await node.transcript(session.instance_id, undefined, thread);
+  const older = await node.transcript(session.instance_id, latest.before, thread);
+  const registered = JSON.parse(await readFile(node.historySourcesPath, 'utf8'))[thread].source;
+  assert.equal(registered.format, 'trae-canonical');
+  assert.equal(registered.database, database);
+  assert.equal(registered.binding, undefined);
+  await stop();
+
+  const restart = new LocalNode({ core: '/bin/false' });
+  restart.historySourcesPath = node.historySourcesPath;
+  t.after(() => restart.close());
+  const read = (before) => restart.archivedTranscript(thread, before, 'trae');
+  assert.deepEqual(await read(), latest);
+  assert.deepEqual(await read(latest.before), older);
+  node.rememberHistorySources([[thread, { kind: 'trae', source: { id: thread, format: 'trae', filename: rollout } }]]);
+  assert.deepEqual(await read(latest.before), older);
+  assert.deepEqual(JSON.parse(await readFile(node.historySourcesPath, 'utf8'))[thread].source, registered);
+
+  const image = { thread, message: older.messages[0].id, index: 0, archivedKind: 'trae' };
+  assert.deepEqual(await restart.transcriptImage(image), { mime: 'image/png', content: png });
+  assert.deepEqual(await restart.transcriptToolResult({ thread, call: 8, result: 8, archivedKind: 'trae' }),
+    { invocation: 'printf fixture', output: 'fixture' });
+  await assert.rejects(restart.archivedTranscript(sibling, undefined, 'trae'), { status: 404 });
+  await rename(database, database + '.replaced');
+  await writeFile(database, 'replacement');
+  await assert.rejects(read(), { status: 404 });
 });
 
 test('TraeX Tool use refreshes an open result and lets chat read details on older pages', {
   skip: !sqlite || !playwright, timeout: 30_000,
 }, async (t) => {
-  const { directory, node, session, pane, add, update, user, agent } = await fixture(t, '0.221.0');
+  const { directory, node, session, pane, command, add, update, user, agent } = await fixture(t, '0.221.0', { writerLock: true });
   session.kind = 'traex';
   session.display_state = 'working';
   node.agentScreen = async () => ({ text: 'Native menu', cursor: 0, x: 0 });
@@ -285,6 +384,7 @@ test('TraeX Tool use refreshes an open result and lets chat read details on olde
     await openTool(45, /Bash Running/);
     await details.getByText(running.command, { exact: true }).waitFor();
     assert.equal(await details.locator('#tool-result-exit').isHidden(), true);
+    await command('close-db');
     update(44, { ...running, status: 'failed', aggregatedOutput: 'recorded stderr', exitCode: 7 });
     await details.getByText('Exit code 7', { exact: true }).waitFor();
     await details.getByText('recorded stderr', { exact: true }).waitFor();

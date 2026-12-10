@@ -176,12 +176,20 @@ export class DirectionRoster {
       if (node.state === 'online' && node.snapshotAvailable && !node.catalogStale) {
         const orders = new Map(node.sidebar?.agentRows?.map(({ id }, index) => [id, index]));
         const pins = new Map(node.pinnedAgents?.map(({ id }, index) => [id, index]));
-        const identities = new Map(members.map((member) => [member.id, identity(member)]));
+        const boundInstances = new Map();
+        for (const member of members) {
+          if (!member.thread) continue;
+          const previous = boundInstances.get(member.id);
+          if (!previous || !member.terminatedAt || previous.terminatedAt) boundInstances.set(member.id, member);
+        }
         for (const agent of node.agents || []) {
-          const id = identity(agent);
+          const previous = boundInstances.get(agent.id);
+          // Loss of history binding does not establish that the same instance ended.
+          const thread = agent.thread || agent.rosterThread || previous?.thread;
+          const id = thread || agent.id;
           if (agent.stale) {
             // A Checking item still present in the inventory cannot prove absence.
-            const checking = identities.get(agent.id) || id;
+            const checking = previous ? identity(previous) : id;
             observed.add(checking);
             this.#missing.delete(node.id + '/' + checking);
             continue;
@@ -196,14 +204,14 @@ export class DirectionRoster {
             }
             continue;
           }
-          if (agent.thread && unbound.has(agent.id)) {
+          if (thread && unbound.has(agent.id)) {
             records.delete(agent.id);
             this.#missing.delete(node.id + '/' + agent.id);
             changed = true;
           }
           observed.add(id);
           this.#missing.delete(node.id + '/' + id);
-          const assignment = ownership.get(node.id + '/' + agent.thread);
+          const assignment = ownership.get(node.id + '/' + thread);
           if (!agent.direction && !assignment) {
             if (records.delete(id)) changed = true;
             continue;
@@ -213,7 +221,7 @@ export class DirectionRoster {
             : agent.pane?.directionHostOwner && !agent.pane.directionParent
               ? { node: agent.pane.directionHostOwner, direction: agent.direction } : undefined;
           const member = {
-            node: node.id, id: agent.id, thread: agent.thread, title: agent.title,
+            node: node.id, id: agent.id, thread: thread || agent.thread, title: agent.title,
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
             session: agent.session, fixedPin: agent.fixedPin, state: agent.state,

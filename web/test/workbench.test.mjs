@@ -1340,6 +1340,7 @@ test('Trae history follows its live process and a new prompt keeps that exact tr
     target: { pane_id: pane.pane }, process: { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 } };
   const node = new LocalNode({ core: '/bin/false' });
   node.history = new History(join(directory, 'codex'));
+  node.historySourcesPath = join(directory, 'history-sources.json');
   node.snapshot = async () => ({ agents: [agent], sessions: [] });
   node.panes = async () => [pane];
   node.tmux = async () => '';
@@ -1369,6 +1370,9 @@ test('Trae history follows its live process and a new prompt keeps that exact tr
   assert.equal(current.messages.at(-2).id, receipt.after);
   agent.process.started_at_ticks++;
   assert.equal((await node.catalog(true)).agents[0].thread, null);
+  node.rememberHistorySources([[thread, { kind: 'trae', source: { id: thread, filename, format: 'trae' } }]]);
+  assert.deepEqual(await node.archivedTranscript(thread, null, 'trae'), current);
+  assert.equal(readJson(node.historySourcesPath)[thread].source.format, 'trae');
 });
 
 test('Claude history follows the live session and renders its replies without exposing internal messages', {
