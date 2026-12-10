@@ -8,6 +8,10 @@ const ansi = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const boundary = new Set(['task_started', 'task_complete', 'turn_started', 'turn_completed', 'turn_aborted']);
 const token = /^[a-z0-9_.:-]{1,160}$/i;
 const heading = /^\s*Question (\d+)\/(\d+)(?: \((\d+) unanswered\))?$/;
+const keySeparator = '(?: *\\| *| )';
+const questionKeys = new RegExp('^(?:(space (?:to )?toggle)' + keySeparator + ')?'
+  + '(?:type to answer' + keySeparator + ')?tab (?:to )?add notes' + keySeparator + 'enter (?:to )?submit (answer|all)'
+  + '(?:' + keySeparator + '←/→ navigate questions)?' + keySeparator + 'esc (?:to )?interrupt$');
 const normalize = (value) => value.trim().replace(/\s+/gu, ' ');
 const safeText = (value, limit) => typeof value === 'string' && value.trim() && value.length <= limit
   && !/[\x00-\x08\x0b-\x1f\x7f]/u.test(value);
@@ -102,23 +106,34 @@ export async function pendingTraeQuestion(source, process, pane) {
   });
 }
 
-export function readTraeQuestionScreen(screen, questions) {
+export function traeQuestionFrame(screen) {
   if (screen.cursorVisible !== false) return;
   const rows = screen.text.split('\n').map((line) => line.replace(ansi, '').trimEnd());
   const head = rows.findLastIndex((line) => heading.test(line));
   const match = head >= 0 && heading.exec(rows[head]);
-  const index = Number(match?.[1]) - 1;
+  if (!match) return;
+  const index = Number(match[1]) - 1;
+  const total = Number(match[2]);
   // TraeX omits the unanswered counter after the last question has a selection.
-  const remaining = Number(match?.[3] ?? 0);
-  if (!match || Number(match[2]) !== questions.length || !questions[index] || remaining > questions.length) return;
+  const remaining = Number(match[3] ?? 0);
+  if (index < 0 || index >= total || total > 4 || remaining > total) return;
   const divider = rows.slice(0, head).findLast((line) => line.trim());
   if (!/^\s*─{8,}$/.test(divider || '')) return;
+  const end = rows.findLastIndex((line) => line.trim());
+  // The footer can wrap, with separators omitted at the start of a new row.
+  for (let footerStart = Math.max(head + 1, end - 5); footerStart <= end; footerStart++) {
+    const controls = questionKeys.exec(normalize(rows.slice(footerStart, end + 1).join(' ')));
+    if (controls) return { rows, head, index, total, remaining, footerStart,
+      multiSelect: Boolean(controls[1]), submitAll: controls[2] === 'all' };
+  }
+}
+
+export function readTraeQuestionScreen(screen, questions) {
+  const frame = traeQuestionFrame(screen);
+  if (!frame || frame.total !== questions.length) return;
+  const { rows, head, index, remaining, footerStart, multiSelect, submitAll } = frame;
   const question = questions[index];
-  const footerStart = rows.findIndex((line, at) => at > head && /\benter (?:to )?submit (?:answer|all)\b/.test(line));
-  if (footerStart < 0) return;
-  const footer = normalize(rows.slice(footerStart).join(' '));
-  if (!/\btab (?:to )?add notes\b/.test(footer) || !/\besc (?:to )?interrupt$/.test(footer)
-      || /\bspace (?:to )?toggle\b/.test(footer) !== question.multiSelect) return;
+  if (multiSelect !== question.multiSelect) return;
   const numbered = /^\s*(❯\s*)?(?:\[([ ✓])\]\s*)?(\d+)\.\s+(.+)$/u;
   const start = rows.findIndex((line, at) => at > head && numbered.test(line));
   if (start < 0 || normalize(rows.slice(head + 1, start).join(' ')) !== normalize(question.text)) return;
@@ -141,8 +156,7 @@ export function readTraeQuestionScreen(screen, questions) {
   }
   if (choices.length < question.options.length || choices.filter(({ focused }) => focused).length !== 1) return;
   return { index, remaining, focus: choices.findIndex(({ focused }) => focused),
-    checked: choices.flatMap(({ checked }, choice) => checked ? [choice] : []),
-    submitAll: /\benter (?:to )?submit all\b/.test(footer) };
+    checked: choices.flatMap(({ checked }, choice) => checked ? [choice] : []), submitAll };
 }
 
 export function freshTraeQuestion(view, questions) {

@@ -19,7 +19,7 @@ import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvi
 import { readTraeCanonical } from './trae-history.mjs';
 import { enqueueTraePrompt, readTraeQueue } from './trae-queue.mjs';
 import { pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections, traeQuestionAnswers,
-  traeQuestionFailure, traeQuestionPrompt, traeQuestionReceipt } from './trae-question.mjs';
+  traeQuestionFailure, traeQuestionFrame, traeQuestionPrompt, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
   readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
 import { legacyLaunchFallback, nativeLaunchProfile } from './launch-options.mjs';
@@ -1119,8 +1119,7 @@ export class LocalNode {
     if (!tty || tty === '0' || group !== foreground) return;
     const pane = await this.verify(entry.pane);
     if (pane.inMode || pane.session !== entry.pane.session || pane.window !== entry.pane.window) return;
-    const visible = await this.agentScreen(pane);
-    if (visible.cursorVisible !== false || !visible.text.includes('Question ')) return;
+    if (!traeQuestionFrame(await this.agentScreen(pane))) return;
     const pending = await pendingTraeQuestion(source, identity, pane);
     if (!pending) return;
     const screen = await this.agentScreen(pane);

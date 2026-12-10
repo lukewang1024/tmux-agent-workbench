@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFile, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { LocalNode } from '../tmux.mjs';
 import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
-  traeQuestionAnswers, traeQuestionPrompt, traeQuestionReceipt } from '../trae-question.mjs';
+  traeQuestionAnswers, traeQuestionFrame, traeQuestionPrompt, traeQuestionReceipt } from '../trae-question.mjs';
 
 const question = { text: 'Which fruit?', multiSelect: true,
   options: [{ label: 'Apple', description: 'Choose apple' }, { label: 'Pear' }, { label: 'Cherry' }] };
@@ -109,6 +110,52 @@ test('Trae 0.211.1 can navigate to a second radio question without reverse-video
   ]);
   assert.deepEqual(readTraeQuestionScreen(screen, [nextQuestion, nextQuestion]),
     { index: 1, remaining: 1, focus: 0, checked: [], submitAll: true });
+});
+
+test('rollout scanning requires the current native question footer at the bottom of the live screen', {
+  skip: platform() !== 'linux' || spawnSync('tmux', ['-V']).status !== 0,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-question-poll-'));
+  const socket = join(directory, 'tmux.sock');
+  const filename = join(directory, 'rollout.jsonl');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8' });
+  t.after(async () => {
+    try { tmux('kill-server'); } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  tmux('-f', '/dev/null', 'new-session', '-d', '-x', '100', '-y', '35', '-s', 'fixture', '/bin/sleep', '30');
+  await writeFile(filename, encode(event('task_started')) + encode(call));
+  const pid = Number(tmux('display-message', '-p', '-t', 'fixture', '#{pane_pid}'));
+  const node = new LocalNode({ core: '/bin/false', socket });
+  t.after(() => node.close());
+  const [current] = await node.panes();
+  const agent = { thread, pane: current };
+  let checks = 0;
+  const binding = { verify: async (file) => {
+    checks += 1;
+    return (await file.stat()).isFile();
+  } };
+  node.agentHistories.set(agent, { filename, id: thread, format: 'trae-canonical', binding });
+  node.agentProcesses.set(agent, { pid, started_at_ticks: 42 });
+  const rows = [
+    '─────────────────────────', '  Question 1/1 (1 unanswered)', '  Which fruit?', '',
+    '  ❯ [ ] 1. Apple   Choose apple', '    [ ] 2. Pear', '    [ ] 3. Cherry', '    [ ] 4. Other  Type your answer.', '',
+    '  space toggle  |  type to answer  |  tab add notes  |  enter submit answer',
+    '  esc interrupt',
+  ];
+  for (const screen of [nativeScreen(['A comment about Question 1/1', '  ◆ Working (esc to interrupt)']),
+    nativeScreen([...rows, '', '  ◆ Working (esc to interrupt)']), nativeScreen(rows, { cursorVisible: true })]) {
+    let captures = 0;
+    node.agentScreen = async () => { captures += 1; return screen; };
+    assert.equal(traeQuestionFrame(screen), undefined);
+    assert.equal(await node.observeTraeQuestion(agent), undefined);
+    assert.equal(captures, 1);
+    assert.equal(checks, 0);
+  }
+  let captures = 0;
+  node.agentScreen = async () => { captures += 1; return nativeScreen(rows); };
+  assert.deepEqual((await node.observeTraeQuestion(agent))?.pending.questions, [question]);
+  assert.equal(captures, 2, 'the active screen is checked again after reading the rollout');
+  assert.equal(checks, 2);
 });
 
 test('native answer validation enforces each question’s selection rules', () => {
