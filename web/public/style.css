@@ -1403,6 +1403,8 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .empty .plain { margin-top: 8px; }
 .terminal-screen { white-space: normal; padding: 5px; min-height: 0; }
 .side-terminal .terminal-surface { height: 100%; }
+/* Let the terminal screen scroll the full grid when it is wider than the panel. */
+.side-terminal .terminal-surface > .xterm { width: max-content; min-width: 100%; }
 .terminal-screen .xterm { min-height: 100%; }
 .terminal-screen .xterm .xterm-viewport { background-color: var(--terminal); }
 .terminal-screen .xterm-screen { max-width: none; }

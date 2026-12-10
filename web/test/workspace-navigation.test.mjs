@@ -3398,10 +3398,11 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     const term = window.testTerminal;
     const surface = term?.element?.parentElement;
     const grid = surface?.querySelector('.xterm-screen');
-    if (!grid || term.options.fontSize !== 13) return false;
+    if (!grid || term.options.fontSize !== 14) return false;
     const spareWidth = surface.clientWidth - grid.offsetWidth;
     const spareHeight = surface.clientHeight - grid.offsetHeight;
-    return spareWidth >= 0 && spareWidth <= 24 && spareHeight >= 0 && spareHeight <= 16;
+    const fitsWidth = spareWidth < 0 ? term.cols === 24 : spareWidth <= 14 + grid.offsetWidth / term.cols;
+    return fitsWidth && spareHeight >= 0 && spareHeight <= grid.offsetHeight / term.rows;
   });
   const checkScreen = async (label, size) => {
     await page.waitForFunction(({ label, size }) => {
@@ -3411,6 +3412,18 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     }, { label, size });
   };
   const terminal = page.locator('#link-panel .side-terminal');
+  const screen = terminal.locator('.terminal-screen');
+  async function checkReadableOverflow() {
+    await page.waitForFunction(() => window.testTerminal.options.fontSize === 14);
+    const [horizontal, vertical] = await screen.evaluate((element) => {
+      element.scrollTo(element.scrollWidth, element.scrollHeight);
+      const offsets = [element.scrollLeft, element.scrollTop];
+      element.scrollTo(0, 0);
+      return offsets;
+    });
+    assert.ok(horizontal > 0, 'the full-width grid can be scrolled horizontally');
+    return vertical;
+  }
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
     await page.locator('#chat-menu').click();
@@ -3430,6 +3443,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await open();
   await checkScreen('First pane');
   await separator.press('Home');
+  await checkReadableOverflow();
+  await screen.press('ArrowRight');
+  await page.waitForFunction(() => document.activeElement?.scrollLeft > 0);
   assert.deepEqual(await geometry(), [90, 34]);
   assert.deepEqual(await webGeometry(), [90, 34]);
   assert.equal(requests.length, 0);
@@ -3480,7 +3496,10 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     await waitForGrid([110, 31]);
     const sharedRequestCount = requests.length;
     await separator.press('Home');
-    await page.waitForFunction(() => window.testTerminal.options.fontSize === 9);
+    await checkReadableOverflow();
+    await page.setViewportSize({ width: 320, height: 530 });
+    assert.ok(await checkReadableOverflow() > 0, 'the narrow layout also scrolls the grid vertically');
+    await page.setViewportSize({ width: 1560, height: 900 });
     await tmux('send-keys', '-t', second.pane, 'Enter');
     await checkScreen('Second pane', '31 110');
     assert.deepEqual(await geometry(second), [110, 31]);

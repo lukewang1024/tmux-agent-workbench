@@ -5,6 +5,7 @@ const terminalKeys = {
   Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
 };
 const terminalFontSize = 13;
+const sideTerminalFontSize = 14;
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
 
@@ -77,7 +78,8 @@ export class TerminalView {
     if (this.#current?.key === key) return;
     this.close();
     const xterm = new window.Terminal({
-      cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows), fontSize: terminalFontSize,
+      cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows),
+      fontSize: this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize,
       cursorBlink: false, scrollback: 2000, theme: terminalTheme(), disableStdin: true, cursorInactiveStyle: 'outline',
     });
     const fit = new window.FitAddon.FitAddon();
@@ -88,6 +90,7 @@ export class TerminalView {
     // A second reply from xterm would be sent to the pane as keyboard input.
     xterm.parser.registerCsiHandler({ final: 'n' }, (params) => params.length === 1 && params[0] === 6);
     if (this.#options.sidePanel) {
+      this.#screen.tabIndex = 0;
       current.surface = this.#screen.appendChild(document.createElement('div'));
       current.surface.className = 'terminal-surface';
     }
@@ -223,10 +226,10 @@ export class TerminalView {
     if (!current.panelResizable || !current.writable) {
       if (!current.cell) return;
       const scale = Math.min(width / (current.cell.width * xterm.cols), height / (current.cell.height * xterm.rows));
-      xterm.options.fontSize = Math.max(9, Math.min(20, Math.floor(terminalFontSize * scale)));
+      xterm.options.fontSize = Math.max(sideTerminalFontSize, Math.min(20, Math.floor(sideTerminalFontSize * scale)));
       return;
     }
-    xterm.options.fontSize = terminalFontSize;
+    xterm.options.fontSize = sideTerminalFontSize;
     const dimensions = fitDimensions(current.fit);
     if (!dimensions) return;
     const { cols, rows } = dimensions;
