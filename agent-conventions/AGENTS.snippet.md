@@ -159,8 +159,9 @@ owners for requests the user gives directly to Inbox. An Owner who receives
 work in their direction reuses its card or runs `kanban create` for their own
 direction. Add `--executor %PANE` to assign it to one of that direction's
 Executors. An Executor brings separate requests to their direction Owner.
-Owners delegate execution to an Executor, give direction, and review the result.
-Use the shared card for Executor blockers, submitted results, and Owner
+Owners who execute a task themselves update its state when work starts, blocks,
+is ready for review, and is accepted. Owners who delegate give direction and review
+the Executor's result. Use the shared card for blockers, submitted results, and Owner
 feedback across machines. Use `direction assign` and `direction report`
 for local directions when the work has no card.
 

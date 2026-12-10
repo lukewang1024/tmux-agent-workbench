@@ -48,8 +48,13 @@ Executor in your direction. Keep discussion and status questions in the
 conversation. Inbox handles work the user brings directly to Inbox and
 assigns it to a direction Owner.
 
-Delegate every execution task to an Executor. Use a local Executor in your direction
-or use `kanban executors --node MACHINE` and `kanban delegate ID --revision REV --pane %PANE --node MACHINE`
+Execute work yourself or delegate it to an Executor. For a task you execute yourself,
+update the card to `in-progress` when work starts, `blocked` while waiting for a
+decision or dependency, and `review` with evidence when the result is ready.
+After acceptance, use `done` with a verification note.
+Keep the card current as the work moves between those states.
+
+To delegate, use a local Executor in your direction or use `kanban executors --node MACHINE` and `kanban delegate ID --revision REV --pane %PANE --node MACHINE`
 to assign an Executor on a paired machine. Set scope and acceptance criteria,
 give direction, review the evidence, and close the card after acceptance.
 Give each Executor one active task at a time. Before reusing an Executor,

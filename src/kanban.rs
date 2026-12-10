@@ -525,16 +525,14 @@ impl Task {
         }
         let previous = self.state;
         if let Some(next) = state.filter(|next| *next != previous) {
-            let execution = !primary;
+            let execution = !primary || self.executor.is_none();
             let allowed = match (self.state, next) {
                 (
                     Status::Todo | Status::InProgress | Status::Blocked,
                     Status::InProgress | Status::Blocked | Status::Review,
                 ) if execution => true,
                 (Status::Review, Status::Done) => primary,
-                (Status::Blocked | Status::Review, Status::InProgress) if primary => {
-                    self.executor.is_some() && note.is_some()
-                }
+                (Status::Blocked | Status::Review, Status::InProgress) if primary => note.is_some(),
                 _ => false,
             };
             if !allowed {
@@ -1655,6 +1653,56 @@ mod task_list_tests {
     use super::*;
 
     #[test]
+    fn direct_owner_can_submit_and_close_own_work_without_executor_notices() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.json");
+        let direction = Uuid::new_v4();
+        let mut actor = Actor {
+            role: ActorRole::Owner,
+            direction: Some(direction),
+            thread: Some(Uuid::new_v4()),
+            title: "Owner".into(),
+            node: None,
+        };
+        let owner = Owner {
+            direction,
+            name: actor.title.clone(),
+            session: String::new(),
+            node: None,
+        };
+        let mut task = create_task(
+            &path,
+            &actor,
+            "Self-run",
+            "Details",
+            None,
+            Some((owner, None)),
+        )
+        .unwrap();
+        actor.direction = Some(Uuid::new_v4());
+        assert!(
+            task.update(&actor, Some(Status::InProgress), None, false)
+                .is_err()
+        );
+        actor.direction = Some(direction);
+        for (state, note) in [
+            (Status::InProgress, None),
+            (Status::Blocked, Some("Waiting for evidence")),
+            (Status::Review, Some("Verified initial behavior")),
+            (Status::InProgress, Some("Check the device too")),
+            (Status::Review, Some("Device verified")),
+            (Status::Done, Some("Accepted")),
+        ] {
+            assert!(
+                task.update(&actor, Some(state), note.map(str::to_owned), false)
+                    .unwrap()
+            );
+            assert_eq!(task.state, state);
+            assert!(task.pending_notices().next().is_none());
+        }
+    }
+
+    #[test]
     fn executor_reports_and_owner_feedback_route_to_the_assigned_machines() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("board.json");
@@ -1687,7 +1735,7 @@ mod task_list_tests {
             node: executor.node.clone(),
         };
 
-        let mut task = create_task(
+        let task = create_task(
             &path,
             &owner_actor,
             "First",
@@ -1695,6 +1743,11 @@ mod task_list_tests {
             None,
             Some((owner.clone(), None)),
         )
+        .unwrap();
+        let mut task = edit(&path, task.id, task.revision, Some(&executor), |task| {
+            task.executor = Some(executor.clone());
+            Ok(true)
+        })
         .unwrap();
         assert!(
             task.update(&owner_actor, Some(Status::InProgress), None, false)
@@ -1710,11 +1763,6 @@ mod task_list_tests {
             .is_err()
         );
 
-        let mut task = edit(&path, task.id, task.revision, Some(&executor), |task| {
-            task.executor = Some(executor.clone());
-            Ok(true)
-        })
-        .unwrap();
         let second = create_task(
             &path,
             &owner_actor,
