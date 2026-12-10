@@ -527,11 +527,15 @@ test('bulk dismissal rechecks Owner scope and exits without modifying tasks or r
   const peerConfig = store.enroll(store.issue('node', 'peer'));
   store.enroll(store.issue('node', 'offline'));
   store.markConnected(store.enrolled('offline'));
+  store.enroll(store.issue('node', 'revoked'));
+  store.markConnected(store.enrolled('revoked'));
   const webOrigin = 'https://workbench.example';
   store.writeKeys([
     { id: 'user' },
     { id: 'local-only', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'peer-only', grant: { role: 'operator', nodes: ['peer'] } },
     { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } },
+    { id: 'revoked-key' },
   ]);
   const auth = new Auth(store, new URL(webOrigin));
   const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
@@ -550,12 +554,13 @@ test('bulk dismissal rechecks Owner scope and exits without modifying tasks or r
   });
   const assignments = [
     assigned('peer', 'peer-ended', 2000), assigned('offline', 'offline-ended', 2000),
-    assigned('offline', 'offline-unverified'),
+    assigned('offline', 'offline-unverified'), assigned('revoked', 'revoked-ended', 2000),
   ];
   const task = { id: 144, title: 'Archived task', owner: { direction: owner.direction }, history: [{ kind: 'done' }] };
   let archived = false;
   let restarted = false;
   let peerAvailable = false;
+  let onFreshCatalog;
   const bridge = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
   const local = {
     cleanup() {}, close() {}, kanbanBridgeInfo: () => bridge('gateway'), kanbanCall: () => ({ deliveries: [] }),
@@ -563,7 +568,12 @@ test('bulk dismissal rechecks Owner scope and exits without modifying tasks or r
     request(method, args) {
       if (method === 'kanban') return task;
       assert.equal(method, 'catalog');
-      if (archived && args?.fresh) restarted = true;
+      if (archived && args?.fresh) {
+        restarted = true;
+        const onRead = onFreshCatalog;
+        onFreshCatalog = undefined;
+        onRead?.();
+      }
       const record = restarted ? { ...resumed, id: 'resumed-again', state: 'working' }
         : archived ? close(resumed) : resumed;
       return { snapshotAvailable: true, agents: [owner, other, working, checking,
@@ -601,12 +611,19 @@ test('bulk dismissal rechecks Owner scope and exits without modifying tasks or r
     const gateway = nodes.find(({ id }) => id === 'local');
     return gateway.terminatedAgents.some(({ id }) => id === resumed.id) && gateway;
   });
-  assert.deepEqual(before.endedDirectionCounts, { [owner.id]: 4, [other.id]: 1 });
+  assert.deepEqual(before.endedDirectionCounts, { [owner.id]: 5, [other.id]: 1 });
   const onlyLocal = await get('/api/workspace', 'local-only');
   assert.deepEqual(onlyLocal.nodes[0].endedDirectionCounts, { [owner.id]: 2, [other.id]: 1 });
+  const dismissalPath = join(store.directory, 'direction-dismissals.json');
   assert.equal((await dismiss(owner.id, 'viewer')).status, 403);
+  assert.equal((await dismiss(owner.id, 'peer-only')).status, 403);
   assert.equal((await dismiss(working.id)).status, 409);
+  onFreshCatalog = () => store.writeKeys(store.keys().filter(({ id }) => id !== 'revoked-key'));
+  assert.equal((await dismiss(owner.id, 'revoked-key')).status, 401);
+  await assert.rejects(readFile(dismissalPath), { code: 'ENOENT' });
+
   assert.deepEqual(await (await dismiss(owner.id, 'local-only')).json(), { dismissed: 1, skipped: 1 });
+  onFreshCatalog = () => assert.equal(store.revokeNode('revoked'), true);
   assert.deepEqual(await (await dismiss()).json(), { dismissed: 1, skipped: 1 });
   peerAvailable = true;
   const retries = await Promise.all([dismiss(), dismiss()].map(async (request) => (await request).json()));
@@ -617,7 +634,7 @@ test('bulk dismissal rechecks Owner scope and exits without modifying tasks or r
 
   const { nodes } = await get('/api/workspace');
   assert.deepEqual(nodes.find(({ id }) => id === 'local').endedDirectionCounts, { [other.id]: 1 });
-  const dismissals = nodes.flatMap(({ dismissedTerminations }) => dismissedTerminations);
+  const dismissals = JSON.parse(await readFile(dismissalPath, 'utf8'));
   assert.deepEqual(dismissals.map(({ id }) => id).sort(), [ended.thread, 'offline-ended', 'peer-ended'].sort());
   assert.deepEqual(await get('/api/kanban/144'), task);
 });

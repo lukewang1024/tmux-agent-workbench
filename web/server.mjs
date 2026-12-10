@@ -1119,9 +1119,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const { node: id, agent } = await body(req);
       if (typeof agent !== 'string' || !agent || agent.length > 128) throw new Failure(400, 'Invalid Owner record.');
       grantNode(session, id, true);
-      const visibleNodes = () => {
-        const grant = access(session);
-        return (nodeId) => canReadPairedNode(grant, nodeId);
+      const mayWriteNode = (nodeId) => {
+        try { grantNode(session, nodeId, true); }
+        catch (error) {
+          if (error instanceof Failure && error.status === 403) return false;
+          throw error;
+        }
+        return nodeId === 'local' || store.isPaired(nodeId);
       };
       const readAssignments = async () => {
         try { return await local.directionAssignments?.() ?? []; }
@@ -1129,8 +1133,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       };
       const assignments = await readAssignments();
       grantNode(session, id, true);
-      const visible = visibleNodes();
-      const targets = directionRoster.endedDescendants(id, agent, assignments, visible);
+      const targets = directionRoster.endedDescendants(id, agent, assignments, mayWriteNode);
       if (!targets) throw new Failure(409, 'The Owner record changed. Refresh and try again.');
       if (!targets.length) return json(res, { dismissed: 0, skipped: 0 });
 
@@ -1144,10 +1147,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       })));
       const latestAssignments = await readAssignments();
       grantNode(session, id, true);
-      const stillVisible = visibleNodes();
       const verified = (nodeId) => {
         const check = checks.get(nodeId);
-        return check && stillVisible(nodeId) && check.machine === catalogNode(nodeId)
+        return check && mayWriteNode(nodeId) && check.machine === catalogNode(nodeId)
           && (!check.machine || check.catalog?.snapshotAvailable);
       };
       if (!verified(id)) throw new Failure(503, 'Could not verify the Owner record. Try again.');
@@ -1157,9 +1159,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
         // A single lookup during this action must not infer an exit from absence.
         return [{ ...catalog, id: nodeId, state: 'online' }];
       }), latestAssignments);
-      const current = directionRoster.endedDescendants(id, agent, latestAssignments, stillVisible);
+      const current = directionRoster.endedDescendants(id, agent, latestAssignments, mayWriteNode);
       if (!current) throw new Failure(409, 'The Owner record changed. Refresh and try again.');
-      return json(res, directionRoster.dismissEndedDescendants(targets, current, latestAssignments, (target) => {
+      // Exclude targets that lost access from both the write and the result counts.
+      const permitted = targets.filter(({ node }) => mayWriteNode(node));
+      return json(res, directionRoster.dismissEndedDescendants(permitted, current, latestAssignments, (target) => {
         if (!verified(target.node)) return false;
         const agents = checks.get(target.node).catalog?.agents || [];
         return !agents.some((item) => !item.exited && (item.id === target.instance || item.thread === target.id));
