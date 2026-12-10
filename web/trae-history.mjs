@@ -3,6 +3,8 @@ import { Failure } from './state.mjs';
 import { traeTool, traeToolResult, traeToolTypes } from './trae-tools.mjs';
 
 const pageSize = 35;
+const toolsPerGroup = 128;
+const pageToolWindow = (pageSize + 1) * toolsPerGroup;
 const maxImage = 1024 * 1024;
 const maxItem = 4 * 1024 * 1024;
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
@@ -12,12 +14,25 @@ const turnStates = new Map([
 ]);
 const messageTypes = "'userMessage', 'agentMessage'";
 const toolTypes = traeToolTypes.map((type) => "'" + type + "'").join(', ');
-const itemRows = `
+const cappedItem = `CASE WHEN length(item_json) <= ${maxItem} THEN item_json END`;
+const itemRows = (payload = cappedItem) => `
   SELECT rollout_ordinal, item_id, item_type, turn_id, created_at_ms, updated_at_ordinal,
-    CASE WHEN length(item_json) <= ${maxItem} THEN item_json END AS item_json
+    ${payload} AS item_json
   FROM thread_items
   WHERE thread_id = ?
 `;
+// Only project the fields that the summary uses. Original output is read on
+// demand, and a large result must not hide its call from the history page.
+const pageRows = itemRows(`CASE WHEN item_type IN (${toolTypes}) THEN
+  CASE WHEN json_valid(item_json) THEN json_object(
+    'id', json_extract(item_json, '$.id'),
+    'type', json_extract(item_json, '$.type'),
+    'source', substr(json_extract(item_json, '$.source'), 1, 32),
+    'command', substr(json_extract(item_json, '$.command'), 1, 32),
+    'tool', CASE WHEN json_type(item_json, '$.tool') = 'text' THEN substr(json_extract(item_json, '$.tool'), 1, 151) END,
+    'status', substr(json_extract(item_json, '$.status'), 1, 32),
+    'durationMs', CASE WHEN json_type(item_json, '$.durationMs') = 'integer' THEN json_extract(item_json, '$.durationMs') END
+  ) END ELSE ${cappedItem} END`);
 let sqlite;
 
 function inlineImage(url) {
@@ -94,53 +109,59 @@ function historyPage(db, thread, before, visibleMessage) {
   const end = Number.isSafeInteger(before) && before > 0 ? before : Number.MAX_SAFE_INTEGER;
   const messages = [];
   const attachments = new Map();
-  const rows = db.prepare(itemRows + ` AND item_type IN (${messageTypes}, ${toolTypes})
+  const rows = db.prepare(pageRows + ` AND item_type IN (${messageTypes}, ${toolTypes})
     AND rollout_ordinal BETWEEN 0 AND ? ORDER BY rollout_ordinal DESC`);
-  let tools = [];
-  let firstToolTime;
+  const tools = [];
+  let toolCount = 0;
   let turn;
-  function takeTools() {
-    const group = tools.reverse();
-    tools = [];
-    return group;
-  }
-  function finishToolGroup() {
-    if (!tools.length) return;
-    const group = takeTools();
-    // Tools before the first assistant message need an anchor that stays
-    // stable when a later refresh finally brings in that message.
-    messages.push({ id: group[0].id, role: 'assistant', text: '', time: firstToolTime, tools: group });
+  function finishToolGroups(anchor) {
+    // Chunk from the oldest call, so new calls only extend the latest group.
+    // An exclusive cursor at any group ID leaves all earlier groups intact.
+    if (!toolCount) return;
+    let size = (toolCount - 1) % toolsPerGroup + 1;
+    let offset = 0;
+    while (offset < tools.length && messages.length <= pageSize) {
+      const next = offset + size;
+      const entries = tools.slice(offset, next).reverse();
+      const group = entries.map(({ tool }) => tool);
+      if (next === toolCount && anchor) anchor.tools = group;
+      else messages.push({ id: group[0].id, role: 'assistant', text: '', time: entries[0].time, tools: group });
+      offset = next;
+      size = toolsPerGroup;
+    }
+    tools.length = 0;
+    toolCount = 0;
   }
   for (const row of rows.iterate(thread, end - 2)) {
     if (row.turn_id !== turn) {
-      finishToolGroup();
+      finishToolGroups();
       if (messages.length > pageSize) break;
       turn = row.turn_id;
     }
     const item = nativeItem(row);
     if (!item) continue;
-    const time = timeOf(row.created_at_ms);
     if (traeToolTypes.includes(item.type)) {
       const tool = traeTool(item, row);
       if (tool) {
-        tools.push(tool);
-        firstToolTime = time;
+        toolCount++;
+        if (tools.length < pageToolWindow) tools.push({ tool, time: timeOf(row.created_at_ms) });
       }
       continue;
     }
     const payload = displayItem(item);
     if (!payload) continue;
+    const time = timeOf(row.created_at_ms);
     const message = visibleMessage({ type: 'response_item', payload, timestamp: time }, 'trae');
     if (!message) continue;
-    if (message.role === 'user') finishToolGroup();
+    finishToolGroups(message.role === 'assistant' ? message : undefined);
     const imageFallback = payload.content.some(({ type, image_url }) => type === 'input_image' && image_url === 'unavailable');
     const id = row.rollout_ordinal + 1;
     if (imageFallback && payload.attachmentPaths) attachments.set(id, payload.attachmentPaths);
     messages.push({ ...message, id,
-      ...(imageFallback && { imageFallback }), ...(tools.length && { tools: takeTools() }) });
+      ...(imageFallback && { imageFallback }) });
     if (messages.length > pageSize) break;
   }
-  finishToolGroup();
+  finishToolGroups();
   const more = messages.length > pageSize;
   if (more) messages.length = pageSize;
   return { before: more ? messages.at(-1).id : null, messages: messages.reverse(), attachments };
@@ -148,7 +169,7 @@ function historyPage(db, thread, before, visibleMessage) {
 
 async function historyImage(db, thread, { message, index }, { visibleMessage, sentImages }) {
   if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) return;
-  const row = db.prepare(itemRows + " AND rollout_ordinal = ? AND item_type = 'userMessage'").get(thread, message - 1);
+  const row = db.prepare(itemRows() + " AND rollout_ordinal = ? AND item_type = 'userMessage'").get(thread, message - 1);
   const item = row && nativeItem(row);
   const payload = item && displayItem(item);
   const url = payload?.content.filter(({ type }) => type === 'input_image')[index]?.image_url;
@@ -166,7 +187,7 @@ async function historyImage(db, thread, { message, index }, { visibleMessage, se
 
 function historyTool(db, thread, { call, result }) {
   if (!Number.isSafeInteger(call) || call < 1 || result !== call) return;
-  const row = db.prepare(itemRows + ` AND rollout_ordinal = ? AND item_type IN (${toolTypes})`).get(thread, call - 1);
+  const row = db.prepare(itemRows() + ` AND rollout_ordinal = ? AND item_type IN (${toolTypes})`).get(thread, call - 1);
   const item = row && nativeItem(row);
   if (item && traeTool(item, row)) return traeToolResult(item);
 }

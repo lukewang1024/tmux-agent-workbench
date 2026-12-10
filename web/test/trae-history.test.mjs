@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { nodeReplyLimit } from '../connector.mjs';
 import { activeTraeRollouts, History } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
@@ -455,6 +456,48 @@ test('Trae canonical archive survives exit, upgrades older index entries and rea
   await rename(database, database + '.replaced');
   await writeFile(database, 'replacement');
   await assert.rejects(read(), { status: 404 });
+});
+
+test('TraeX long tool runs use stable groups and every call survives paging and refresh', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { node, session, add, user, agent } = await fixture(t, '0.221.0');
+  const read = (before) => node.transcript(session.instance_id, before, thread);
+  const start = 1_099_510_000_000;
+  const groupSize = 128;
+  const initialCount = groupSize * 36 + groupSize - 1;
+  const name = 'x'.repeat(150);
+  const turn = 'long-turn';
+  add(start - 2, user('long_prompt', 'Long turn'), turn);
+  add(start - 1, agent('long_intro', 'Starting tools'), turn);
+  function addTool(index) {
+    add(start + index, index === 0
+      ? { type: 'commandExecution', id: 'large', source: 'unifiedExecStartup', status: 'completed',
+        command: 'printf a', aggregatedOutput: 'a'.repeat(4 * 1024 * 1024) }
+      : { type: 'mcpToolCall', id: 'tool-' + index, tool: name, status: 'completed', durationMs: Number.MAX_SAFE_INTEGER }, turn);
+  }
+  for (let index = 0; index < initialCount; index++) addTool(index);
+  const first = await read();
+  const firstIds = first.messages.map(({ id }) => id);
+  assert.equal(first.messages.length, 35);
+  assert.equal(first.messages.at(-1).tools.length, groupSize - 1);
+  assert.ok(Number.isSafeInteger(first.before));
+  assert.ok(Buffer.byteLength(JSON.stringify({ id: 'response', result: first })) < nodeReplyLimit);
+
+  addTool(initialCount);
+  const filled = await read();
+  assert.deepEqual(filled.messages.map(({ id }) => id), firstIds);
+  assert.equal(filled.messages.at(-1).tools.length, groupSize);
+  addTool(initialCount + 1);
+  const refreshed = await read();
+  assert.deepEqual(refreshed.messages.slice(0, -1).map(({ id }) => id), firstIds.slice(1));
+  assert.equal(refreshed.messages.at(-1).tools.length, 1);
+  const older = await read(refreshed.before);
+  assert.equal(older.before, null);
+  assert.deepEqual(older.messages.find(({ id }) => id === start).tools[0].name, 'Bash');
+  const ids = [...older.messages, ...refreshed.messages].flatMap(({ tools }) => (tools || []).map(({ id }) => id));
+  assert.deepEqual(ids, Array.from({ length: initialCount + 2 }, (_, index) => start + index + 1));
+  await assert.rejects(node.transcriptToolResult({ agent: session.instance_id, thread, call: start + 1, result: start + 1 }), { status: 404 });
 });
 
 test('TraeX Tool use refreshes an open result and lets chat read details on older pages', {
