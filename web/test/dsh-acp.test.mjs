@@ -114,9 +114,9 @@ test('a timed-out Antigravity prompt reports the shared ACP operation', async (t
     if (request.method === 'session/new') reply(request, { sessionId: id });
   }, { ...initialize, agentInfo: { name: 'Antigravity ACP Server' } });
   const session = await connectAgentAcp({ provider: 'antigravity', input: fake.input, output: fake.output, cwd,
-    session: 'new', promptTimeoutMs: 30 });
+    session: 'new', promptTimeoutMs: 30, cancelTimeoutMs: 30 });
   await assert.rejects(session.prompt('fixture input'), { message: 'ACP request timed out (session/prompt).' });
-  assert.deepEqual(fake.calls.map(({ method }) => method), ['initialize', 'session/new', 'session/prompt']);
+  assert.deepEqual(fake.calls.map(({ method }) => method), ['initialize', 'session/new', 'session/prompt', 'session/cancel']);
 });
 
 test('prompt routes only this session’s text, declines permission, and reports the stop reason', async (t) => {
