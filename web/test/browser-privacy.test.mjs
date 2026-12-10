@@ -432,8 +432,7 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
     await openChat(page, origin);
     await input.fill('Keep typing later');
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
-    await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
     await panel.locator('.side-terminal').waitFor();
     assert.equal(await panel.getByRole('tab').count(), 2);
     assert.equal(await chat.isVisible(), true);

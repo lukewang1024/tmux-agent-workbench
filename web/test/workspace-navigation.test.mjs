@@ -1148,7 +1148,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     const close = sheet.getByRole('button', { name: 'Close Agent', exact: true });
     const confirm = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Agent', exact: true });
     await close.click();
-    await confirm.waitFor();
+    await confirm.and(sheet.locator('button:enabled')).waitFor();
     resumed = true;
     const [stale] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
     assert.equal(stale.status(), 409);
@@ -1157,7 +1157,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     resumed = false;
     await first.locator('.item-menu').click();
     await close.click();
-    await confirm.waitFor();
+    await confirm.and(sheet.locator('button:enabled')).waitFor();
     const [closed] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
     assert.ok(closed.ok());
     await page.locator('#overlay .sheet-actions').waitFor({ state: 'hidden' });
@@ -1197,6 +1197,12 @@ test('each Agent closes after one compact mobile confirmation with task and stat
   });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     serviceWorkers: 'block' });
+  const preview = Promise.withResolvers();
+  await page.route('**/api/close', async (route) => {
+    const data = route.request().postDataJSON();
+    if (data.previewAgent && data.agent === agents[0].id) await preview.promise;
+    return route.continue();
+  });
   try {
     await page.goto(origin + '/agents');
     const modal = page.locator('#overlay');
@@ -1213,11 +1219,16 @@ test('each Agent closes after one compact mobile confirmation with task and stat
       await open();
       assert.equal(requests.length, before);
       if (current.state === 'idle') {
+        assert.equal(await confirm.isDisabled(), true);
+        const pendingGeometry = await modal.locator('.sheet-actions').boundingBox();
+        preview.resolve();
         await modal.getByText('#47 Waiting for review', { exact: true }).waitFor();
+        await confirm.and(modal.locator('button:enabled')).waitFor();
+        assert.deepEqual(await modal.locator('.sheet-actions').boundingBox(), pendingGeometry);
         assert.match(await modal.locator('#close-agent-tasks-heading').textContent(), /Review 1.*To do 14/i);
         const list = modal.locator('.close-agent-tasks');
         assert.equal(await list.locator('li').count(), 15);
-        assert.ok(await list.evaluate((element) => element.scrollHeight > element.clientHeight));
+        assert.ok(await modal.locator('.close-agent-review').evaluate((element) => element.scrollHeight > element.clientHeight));
         await list.getByText('#60 Open card 0', { exact: true }).scrollIntoViewIfNeeded();
         assert.equal(await list.getByText('#60 Open card 0', { exact: true }).isVisible(), true);
         assert.equal(await modal.getByText('Old completed task', { exact: false }).count(), 0);
@@ -3361,8 +3372,7 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   try {
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
     await page.getByRole('button', { name: 'Enable input' }).click();
     await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
     await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
@@ -3393,8 +3403,7 @@ test('a short watched terminal fills the unused area with its theme background',
     try {
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-      await page.locator('#chat-menu').click();
-      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await page.locator('#chat-header-terminal').click();
       const screen = page.locator('#link-panel .terminal-screen');
       await screen.getByText('Short shell', { exact: true }).waitFor();
       const surface = await screen.evaluate((panel) => {
@@ -3495,8 +3504,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   }
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
-    await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
     await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
   };
   const enable = () => terminal.getByRole('button', { name: 'Enable input' }).click();
@@ -3584,14 +3592,14 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   assert.deepEqual(await webGeometry(), await geometry(second));
 });
 
-test('the Codex composer waits for native input and the More menu opens Terminal', {
+test('the Codex composer waits for native input and Terminal adapts to the available header width', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
   const agent = { id: 'codex-starting', kind: 'codex', title: 'Starting Codex', pane, state: 'idle', chat: true };
   for (const mobile of [false, true]) {
-    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+    const page = await browser.newPage({ viewport: mobile ? { width: 320, height: 844 } : { width: 1440, height: 900 },
       hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(7000);
     let ready = false;
@@ -3630,22 +3638,38 @@ test('the Codex composer waits for native input and the More menu opens Terminal
       await menu.waitFor();
       assert.equal(await menu.getAttribute('aria-label'), 'More actions');
       assert.equal(await menu.getAttribute('data-tooltip'), 'More actions');
-      assert.equal(await header.getByRole('button', { name: 'Open terminal', exact: true }).count(), 0);
+      const terminal = header.getByRole('button', { name: 'Open terminal', exact: true });
+      await terminal.waitFor({ state: mobile ? 'hidden' : 'visible' });
+      await menu.click();
+      const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true });
+      if (mobile) {
+        await overflowTerminal.waitFor();
+        await page.setViewportSize({ width: 390, height: 844 });
+        await terminal.waitFor();
+        await overflowTerminal.waitFor({ state: 'hidden' });
+        await page.setViewportSize({ width: 320, height: 844 });
+        await terminal.waitFor({ state: 'hidden' });
+      } else {
+        assert.equal(await overflowTerminal.count(), 0);
+        await page.keyboard.press('Escape');
+      }
       await input.fill('Saved while initializing');
       await firstRead.promise;
       assert.equal(await send.isDisabled(), true);
       await page.locator('#chat-blocked-message').getByText(/Codex message input is unavailable/).waitFor();
       await input.press('Enter');
       assert.deepEqual(writes, []);
-      await menu.click();
-      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+      if (mobile) {
+        await menu.click();
+        await overflowTerminal.click();
+      } else await terminal.click();
       await dialog.waitFor();
       ready = true;
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await dialog.waitFor({ state: 'hidden' });
       await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
-      assert.equal(await menu.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await (mobile ? menu : terminal).evaluate((button) => document.activeElement === button), true);
       assert.equal(await input.inputValue(), 'Saved while initializing');
       await send.click();
       await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
@@ -4037,8 +4061,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await queuePermission();
-    await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
     await terminal.getByRole('button', { name: 'Enable input' }).click();
     await terminal.getByRole('button', { name: 'Release input' }).waitFor();
     await terminal.locator('[data-key="Esc"]').click();
@@ -4064,8 +4087,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
       text: 'Send with queued permission', settings: { permission: 'plan' } });
     assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
     if (mobile) {
-      await page.locator('#chat-menu').click();
-      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await page.locator('#chat-header-terminal').click();
       await terminal.getByRole('button', { name: 'Enable input' }).click();
       await terminalDraft.waitFor();
     }
@@ -4406,8 +4428,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     assert.equal(await failed.count(), 0);
     assert.equal(await input.inputValue(), 'Keep this independent draft');
     assert.deepEqual(unexpected, []);
-    await page.locator('#chat-menu').click();
-    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await page.locator('#chat-header-terminal').click();
     await page.locator('#link-panel .side-terminal[data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
 });

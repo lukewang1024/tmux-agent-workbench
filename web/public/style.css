@@ -764,7 +764,8 @@ a.kanban-task-source { color: var(--accent); }
   font-size: var(--action-button-font-size, inherit);
 }
 .secondary.danger { border-color: var(--danger-line); }
-.close-agent-tasks { margin-block: 0; padding-inline-start: 0; max-block-size: min(29dvh, 230px); overflow: auto; list-style: none; }
+.close-agent-review { block-size: min(132px, 34dvh); margin-block-end: 8px; overflow: auto; overscroll-behavior: contain; }
+.close-agent-tasks { margin-block: 0; padding-inline-start: 0; list-style: none; }
 .close-agent-tasks li { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; padding: 4px 2px; overflow-wrap: anywhere; }
 .close-agent-tasks .kanban-task-state { flex: none; }
 .close-agent-state-summary { display: block; margin-top: 3px; }

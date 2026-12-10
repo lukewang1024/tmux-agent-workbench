@@ -239,6 +239,10 @@ const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
+const chatHeaderTerminal = byId('chat-header-terminal');
+const chatMenu = byId('chat-menu');
+const detailBar = chatHeaderTerminal.parentElement;
+const chatTerminalMinimumWidth = 360;
 const confirmationBoards = new Map();
 const activityTaskReads = new Map();
 let openChatActivity;
@@ -1352,11 +1356,20 @@ async function showAgentClose(title, machine, payload, action, question) {
   const label = t(action);
   const heading = t(question);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
+  const details = make('div', 'close-agent-review');
   const pending = make('p', 'sheet-copy', t('checkingAgentClose'));
+  details.append(pending);
+  details.tabIndex = 0;
   const cancel = button(t('cancel'), 'secondary', closeSheet);
-  showSheet(heading, [target, pending, sheetActions(cancel)], options);
-  cancel.focus();
   let review;
+  const submit = button(label, 'secondary danger', () => {
+    if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
+    submit.disabled = true;
+    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token });
+  });
+  submit.disabled = true;
+  showSheet(heading, [target, details, sheetActions(cancel, submit)], options);
+  cancel.focus();
   try { review = await api('/api/close', 'POST', { ...payload, previewAgent: true }); }
   catch (error) {
     if (pending.isConnected && mainSheet.isOpen) pending.textContent = error.message;
@@ -1379,7 +1392,6 @@ async function showAgentClose(title, machine, payload, action, question) {
     }
     const tasks = make('ul', 'sheet-copy close-agent-tasks');
     tasks.setAttribute('aria-labelledby', heading.id);
-    tasks.tabIndex = 0;
     for (const task of cards) {
       const item = make('li');
       const state = make('span', 'kanban-task-state', taskStateLabel(t, task.state));
@@ -1389,13 +1401,9 @@ async function showAgentClose(title, machine, payload, action, question) {
     }
     copy.push(heading, tasks);
   }
-  const submit = button(review.executorCount ? t('continueAgentClose') : label, 'secondary danger', () => {
-    if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
-    submit.disabled = true;
-    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token });
-  });
-  showSheet(heading, [target, ...copy, sheetActions(cancel, submit)], options);
-  cancel.focus();
+  details.replaceChildren(...copy);
+  if (review.executorCount) submit.textContent = t('continueAgentClose');
+  submit.disabled = false;
 }
 
 function confirmClose(title, machine, payload, { direction = false, plan = null } = {}) {
@@ -1616,7 +1624,7 @@ function openTerminatedHistory(item, trigger) {
   }
 }
 
-function showRecordMenu(item, machine, pinned, anchor, trigger) {
+function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true } = {}) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
@@ -1659,11 +1667,13 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
       add.prepend(glyph('plus'));
       actions.push(add);
     }
-    const terminal = choice(t('openTerminal'), '', () =>
-      openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
-    terminal.prepend(glyph('terminal'));
-    terminal.disabled = disconnected || machine.state !== 'online';
-    actions.push(terminal);
+    if (includeTerminal) {
+      const terminal = choice(t('openTerminal'), '', () =>
+        openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
+      terminal.prepend(glyph('terminal'));
+      terminal.disabled = disconnected || machine.state !== 'online';
+      actions.push(terminal);
+    }
   }
   if (canWrite() && machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
@@ -3548,8 +3558,7 @@ function paintMessageSelection() {
   const activity = chatActivityContext();
   chatQueue.setTarget(activity.queue ? activity.target : null);
   paintChatActivity(activity);
-  const showActions = !selecting && route === 'agents' && Boolean(active?.pane);
-  byId('chat-menu').hidden = !showActions;
+  paintChatHeaderActions();
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || chatSession.transcript?.key !== conversationKey() || !chatSession.transcript.rows.size;
   paintDetailBack();
@@ -3563,6 +3572,18 @@ function paintMessageSelection() {
   byId('copy-selection').dataset.tooltip = copyLabel;
   byId('selection-count').textContent = String(count);
   paintMessageNavigation();
+}
+
+function paintChatHeaderActions() {
+  const showActions = !chatSession.transcript?.selected && route === 'agents' && Boolean(active?.pane);
+  const terminal = showActions && active.chat && !active.exited && detailBar.clientWidth >= chatTerminalMinimumWidth;
+  const focused = document.activeElement;
+  if (chatHeaderTerminal.hidden === Boolean(terminal) && mainSheet.isMenu && mainSheet.invoker === chatMenu) closeSheet();
+  chatHeaderTerminal.hidden = !terminal;
+  chatHeaderTerminal.disabled = disconnected || machines.find(({ id }) => id === active?.node)?.state !== 'online';
+  chatMenu.hidden = !showActions || (terminal && !canWrite());
+  if (focused === chatHeaderTerminal && !chatMenu.hidden && !terminal) chatMenu.focus({ preventScroll: true });
+  if (focused === chatMenu && terminal && chatMenu.hidden) chatHeaderTerminal.focus({ preventScroll: true });
 }
 
 function chatActivityContext() {
@@ -5572,11 +5593,15 @@ kanbanBoardDialog.addEventListener('close', () => {
 });
 byId('new-agent').addEventListener('click', ({ currentTarget }) => showCreateMenu(currentTarget));
 byId('new-shell').addEventListener('click', () => shellSheet());
-byId('chat-menu').addEventListener('click', (event) => {
+new ResizeObserver(paintChatHeaderActions).observe(detailBar);
+chatHeaderTerminal.addEventListener('click', () => {
+  openPaneTerminal(active?.node, active?.pane, { takeInput: active?.state === 'blocked', title: active?.title, trigger: chatHeaderTerminal });
+});
+chatMenu.addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
-  if (byId('chat-menu').hidden || !machine) return;
+  if (chatMenu.hidden || !machine) return;
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
-  showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
+  showRecordMenu(active, machine, pinned, actionMenuAnchor(event, chatMenu), chatMenu, { includeTerminal: chatHeaderTerminal.hidden });
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
