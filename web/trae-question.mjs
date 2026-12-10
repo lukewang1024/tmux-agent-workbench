@@ -104,14 +104,15 @@ export async function pendingTraeQuestion(source, process, pane) {
 
 export function readTraeQuestionScreen(screen, questions) {
   if (screen.cursorVisible !== false) return;
-  const raw = screen.text.split('\n');
-  const rows = raw.map((line) => line.replace(ansi, '').trimEnd());
+  const rows = screen.text.split('\n').map((line) => line.replace(ansi, '').trimEnd());
   const head = rows.findLastIndex((line) => heading.test(line));
   const match = head >= 0 && heading.exec(rows[head]);
   const index = Number(match?.[1]) - 1;
   // TraeX omits the unanswered counter after the last question has a selection.
   const remaining = Number(match?.[3] ?? 0);
   if (!match || Number(match[2]) !== questions.length || !questions[index] || remaining > questions.length) return;
+  const divider = rows.slice(0, head).findLast((line) => line.trim());
+  if (!/^\s*─{8,}$/.test(divider || '')) return;
   const question = questions[index];
   const footerStart = rows.findIndex((line, at) => at > head && /\benter (?:to )?submit (?:answer|all)\b/.test(line));
   if (footerStart < 0) return;
@@ -134,9 +135,9 @@ export function readTraeQuestionScreen(screen, questions) {
     const body = option[4];
     if (label ? body !== label && !body.startsWith(label + '  ')
       : choice !== question.options.length || !/^(?:Other|None of the above)(?: {2,}|$)/.test(body)) return;
-    const focused = Boolean(option[1]);
-    if (focused && ![...raw[at].matchAll(/\x1b\[([\d;]*)m/g)].some(([, codes]) => codes.split(';').includes('7'))) return;
-    choices.push({ focused, checked: option[2] === '✓' });
+    // Some TraeX redraws preserve the focus arrow but lose the reverse-video
+    // escape sequence in tmux's capture. The arrow identifies the active row.
+    choices.push({ focused: Boolean(option[1]), checked: option[2] === '✓' });
   }
   if (choices.length < question.options.length || choices.filter(({ focused }) => focused).length !== 1) return;
   return { index, remaining, focus: choices.findIndex(({ focused }) => focused),

@@ -65,6 +65,7 @@ function nativeScreen(rows, options = {}) {
 
 test('the terminal question must be visible with native selection markers and exact option order', () => {
   const rows = [
+    '─────────────────────────',
     '  Question 1/1 (1 unanswered)',
     '  Which fruit?',
     '',
@@ -86,9 +87,27 @@ test('the terminal question must be visible with native selection markers and ex
   assert.equal(freshTraeQuestion(selected, [question]), false);
   assert.equal(readTraeQuestionScreen(nativeScreen(rows, { cursorVisible: true }), [question]), undefined);
   assert.equal(readTraeQuestionScreen(nativeScreen(rows.map((row) => row.replace('3. Cherry', '3. Other'))), [question]), undefined);
-  assert.equal(readTraeQuestionScreen(nativeScreen(rows.map((row) => row.replace('\x1b[1;7m', ''))), [question]), undefined);
+  assert.deepEqual(readTraeQuestionScreen(nativeScreen(rows.map((row) => row.replace('\x1b[1;7m', ''))), [question]), expected);
+  assert.equal(readTraeQuestionScreen(nativeScreen(rows.slice(1)), [question]), undefined);
   assert.equal(readTraeQuestionScreen(nativeScreen(rows.slice(0, 7).concat('  tab or esc clear notes | enter submit answer')), [question]), undefined);
   assert.equal(readTraeQuestionScreen(nativeScreen([...rows, 'command composer']), [question]), undefined);
+});
+
+test('Trae 0.211.1 can navigate to a second radio question without reverse-video styling', () => {
+  const screen = nativeScreen([
+    '─────────────────────────',
+    '',
+    '  Question 2/2 (1 unanswered)',
+    '  Which dessert?',
+    '',
+    '  ❯ 1. Pie',
+    '    2. Cake',
+    '    3. None of the above  Optionally, add details in notes (tab).',
+    '',
+    '  tab add notes  |  enter submit all  |  ←/→ navigate questions  |  esc interrupt',
+  ]);
+  assert.deepEqual(readTraeQuestionScreen(screen, [nextQuestion, nextQuestion]),
+    { index: 1, remaining: 1, focus: 0, checked: [], submitAll: true });
 });
 
 test('native answer validation enforces each question’s selection rules', () => {
