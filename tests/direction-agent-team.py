@@ -940,8 +940,9 @@ def main():
                 assert own['delivery']['queuedAt'] is None
                 own = success(actor(inbox, 'kanban', 'dispatch', str(own['id'])))
                 assert own['delivery']['queuedAt']
-                failure(change(expert, 'update', own, '--state', 'review', '--note', 'ready'), 'outside your ownership')
-                assert success(actor(expert, 'kanban', 'show', str(own['id'])))['executor'] is None
+                delivery = own['delivery']
+                own = success(change(expert, 'update', own, '--state', 'review', '--note', 'ready'))
+                assert own['state'] == 'review' and own['executor'] is None
                 finished = success(actor(expert, 'kanban', 'show', task_id))
                 assert finished['revision'] == task['revision'] and finished['history'] == task['history']
 
@@ -949,7 +950,8 @@ def main():
                 assert direct['id'] != int(task_id), 'Inbox and Owner use separate source namespaces'
                 assert direct['owner']['direction'] == primary['direction'] and direct['state'] == 'todo'
                 assert direct['executor'] is None and direct['delivery'] is None
-                failure(change(expert, 'update', direct, '--state', 'in-progress'), 'outside your ownership')
+                direct = success(change(expert, 'update', direct, '--state', 'in-progress'))
+                assert direct['state'] == 'in-progress' and direct['delivery'] is None
                 assert success(actor(expert, *create)) == direct
                 failure(change(expert, 'assign', direct, '--direction', primary['direction']), 'only the Inbox')
                 failure(actor(inbox, *create, '--executor', owner), 'only a task')
@@ -968,7 +970,7 @@ def main():
                 events = task_notices(assigned['id'])
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
-                print('PASS direction Owners queue work for delegation or assign a verified Executor without Inbox delivery')
+                print('PASS direction Owners execute their own work or assign a verified Executor without Inbox delivery')
 
                 # A connector resolves the live receiver, deduplicates the
                 # gateway's retry, and still accepts a legacy-only notice.
@@ -1104,6 +1106,9 @@ def main():
                     os.write(master, b'q')
                 tmux('set-option', '-g', 'status-left', old_status)
                 print('PASS real tmux legacy Kanban shortcut opens a horizontally scrollable board and task detail')
+                own = success(change(expert, 'update', own, '--state', 'done', '--note', 'verified'))
+                assert own['state'] == 'done' and own['delivery'] == delivery
+                assert [row[2] for row in task_notices(own['id'])] == [root_thread]
                 for temporary_owner in (inbox, retrospective):
                     tmux('kill-session', '-t', tmux('display-message', '-p', '-t', temporary_owner, '#{session_id}'))
                 print('PASS local Kanban intake, two-level ownership, queue retry, revision conflicts, and retrospective')
