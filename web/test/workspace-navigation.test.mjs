@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -3334,6 +3334,171 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
+test('the two-row Terminal shortcuts send Termux keys and respect the input lease', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 80, rows: 24 };
+  const shell = { id: pane.session, title: 'Shell session', pane, agentCount: 0,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const events = new EventEmitter();
+  const writes = [];
+  let watches = 0;
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'open') return { watch: ++watches, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
+    if (method === 'read') return { seq: args.after };
+    if (method === 'input') {
+      writes.push(args);
+      events.emit('input');
+    }
+    return {};
+  });
+  const phone = await browser.newPage({
+    serviceWorkers: 'block', viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true,
+  });
+  const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 } });
+  for (const page of [phone, desktop]) {
+    page.setDefaultTimeout(5000);
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [shell], agents: [agent],
+      }] } });
+      return route.fulfill({ json: {} });
+    });
+  }
+  const waitForWrites = async (total) => {
+    const signal = AbortSignal.timeout(4500);
+    while (writes.length < total) await once(events, 'input', { signal });
+  };
+  const key = (terminal, name) => terminal.locator('[data-key=' + JSON.stringify(name) + ']');
+  const primary = phone.locator('#term');
+  const side = desktop.locator('#link-panel .side-terminal');
+  const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
+  const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
+  const touch = await phone.context().newCDPSession(phone);
+  const sendTouch = (type, point) => touch.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+  const start = async (name) => {
+    const box = await key(primary, name).boundingBox();
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    await sendTouch('touchStart', point);
+    return point;
+  };
+  const swipeUp = ({ x, y }) => sendTouch('touchMove', { x, y: y - 30 });
+  try {
+    await phone.clock.install();
+    await phone.goto(origin + '/sessions');
+    await phone.locator('#groups').getByText(shell.title, { exact: true }).tap();
+    await phone.locator('#groups .pane-row').tap();
+    await enable(primary).tap();
+    await release(primary).waitFor();
+    await desktop.goto(origin + '/agents');
+    await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await desktop.locator('#chat-header-terminal').click();
+    await enable(side).waitFor();
+
+    const expected = [
+      ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
+      ['[', '[', '{'], ['↑', '\x1b[A', '\x12'], [']', ']', '}'], ['Backspace', '\x7f', '\x1b[3~'],
+      ['PageUp', '\x1b[5~', '\x18\x05'], ['ssh-connect --workbench', 'ssh-connect --workbench\r', '\x04'],
+      ['Ctrl', null, '\x17'], ['Alt', null, '\x0b'], ['Shift', null, '\x15'], ['-', '-', '_'], ['/', '/', '?'],
+      ['←', '\x1b[D', '\x1b[H'], ['↓', '\x1b[B', '\x0c'], ['→', '\x1b[C', '\x1b[F'],
+      ['Enter', '\r', ' '], ['PageDown', '\x1b[6~', '\x1a'],
+    ];
+    const boxes = await primary.locator('.keys button').evaluateAll((buttons) => buttons.map((button) => {
+      const { x, y, right } = button.getBoundingClientRect();
+      return { key: button.dataset.key, x, y, fits: right <= innerWidth && button.scrollWidth <= button.clientWidth };
+    }));
+    assert.deepEqual(boxes.map((box) => box.key), expected.map(([name]) => name));
+    assert.deepEqual(boxes.map((box) => box.y === boxes[0].y), [
+      ...Array(10).fill(true), ...Array(11).fill(false),
+    ]);
+    assert.equal(new Set(boxes.map((box) => box.y)).size, 2);
+    assert.ok(boxes.every((box) => box.x >= 0 && box.fits));
+    assert.equal(boxes.find((box) => box.key === '↑').x, boxes.find((box) => box.key === '↓').x);
+    assert.equal(await side.locator('.keys button').count(), expected.length);
+    assert.equal(await key(side, 'Esc').isDisabled(), true);
+
+    const want = [];
+    for (const [name, data, popup] of expected) {
+      if (data) {
+        await key(primary, name).tap();
+        want.push(data);
+      }
+      await swipeUp(await start(name));
+      await sendTouch('touchEnd');
+      want.push(popup);
+    }
+    await key(primary, 'Ctrl').tap();
+    await key(primary, 'Alt').tap();
+    await key(primary, '[').tap();
+    await key(primary, 'Shift').tap();
+    await key(primary, 'Tab').tap();
+    await key(primary, 'Ctrl').tap();
+    await key(primary, 'Shift').tap();
+    await key(primary, '↓').tap();
+    const textarea = primary.locator('.xterm-helper-textarea');
+    await key(primary, 'Ctrl').tap();
+    await textarea.press('s');
+    await key(primary, 'Shift').tap();
+    await textarea.press('a');
+    want.push('\x1b\x1b', '\x1b[Z', '\x1b[1;6B', '\x13', 'A');
+    await waitForWrites(want.length);
+    assert.deepEqual(writes.map(({ data }) => data), want);
+    assert.equal(await key(primary, 'Ctrl').getAttribute('aria-pressed'), 'false');
+
+    const now = await phone.evaluate(() => Date.now());
+    await phone.clock.pauseAt(now + 1000);
+    await swipeUp(await start('Backspace'));
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x1b[3~');
+    const held = await start('Backspace');
+    await phone.clock.runFor(600);
+    await swipeUp(held);
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x7f', '\x7f', '\x7f');
+    await start('PageDown');
+    await sendTouch('touchCancel');
+    await phone.clock.runFor(600);
+    await waitForWrites(want.length);
+    assert.deepEqual(writes.map(({ data }) => data), want);
+    await phone.clock.resume();
+
+    await key(primary, 'Shift').tap();
+    const shift = key(primary, 'Shift');
+    assert.equal(await shift.getAttribute('aria-pressed'), 'true');
+    await start('Backspace');
+    // Release while a touch is still down to test cancellation across lease owners.
+    await release(primary).evaluate((button) => button.click());
+    await enable(primary).waitFor();
+    await enable(side).click();
+    await release(side).waitFor();
+    await sendTouch('touchEnd');
+    assert.equal(await shift.getAttribute('aria-pressed'), 'false');
+    await key(side, '↑').press('ArrowUp');
+    await key(side, 'Enter').press('Space');
+    await waitForWrites(want.length + 2);
+    assert.deepEqual(writes.slice(-2).map(({ watch, data }) => [watch, data]), [[2, '\x12'], [2, '\r']]);
+
+    await release(side).click();
+    await enable(side).waitFor();
+    await enable(primary).tap();
+    await release(primary).waitFor();
+    await key(primary, '/').tap();
+    await waitForWrites(want.length + 3);
+    assert.deepEqual(writes.map(({ data }) => data), [...want, '\x12', '\r', '/']);
+    assert.equal(writes.at(-1).watch, 1);
+  } finally {
+    await phone.close();
+    await desktop.close();
+  }
+});
+
 test('the Web terminal leaves cursor position replies to tmux and still sends keyboard input', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -3543,7 +3708,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const phone = await geometry();
   assert.deepEqual(await webGeometry(), phone);
   assert.ok(phone[0] < wide[0] && phone[1] < wide[1]);
-  await terminal.getByRole('button', { name: 'Enter', exact: true }).click();
+  await terminal.locator('[data-terminal-form] button[type="submit"]').click();
   await checkScreen('First pane', phone[1] + ' ' + phone[0]);
 
   await terminal.getByRole('button', { name: 'Release input' }).click();
@@ -4517,6 +4682,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
     await input.waitFor();
+    assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 21);
     assert.equal(await input.getAttribute('type'), 'password');
     await input.fill(testInput);
     await input.press('Enter');
@@ -4528,7 +4694,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     assert.equal(await input.inputValue(), '');
     assert.equal((await phone.locator('#messages').innerText()).includes(testInput), false);
     assert.equal(await phone.evaluate((value) => JSON.stringify(localStorage).includes(value), testInput), false);
-    await input.press('Enter');
+    await toolPanel(phone).locator('[data-key="Enter"]').tap();
     await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor({ state: 'hidden' });
     await toolPanel(phone).waitFor({ state: 'detached' });
     await toolPanel(desktop).waitFor({ state: 'detached' });

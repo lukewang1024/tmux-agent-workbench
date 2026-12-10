@@ -726,9 +726,17 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-screen { flex: 1; margin: 0; overflow: auto; padding: 17px 13px; white-space: pre; font: 13px/1.72 var(--mono); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
 .cursor { background: var(--terminal-caret); color: var(--terminal); padding-inline: 2px; }
-.keys { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; width: min(100%, 480px); }
-.keys button { min-height: 29px; background: var(--quiet); border: 1px solid var(--outline); border-radius: 4px; padding: 0 2px; font: 600 11px/1 var(--mono); }
-.keys button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--wash); }
+.keys { display: grid; grid-template-columns: repeat(11, minmax(0, 1fr)); gap: 3px; width: min(100%, 560px); }
+/* Keep the inverted-T arrows aligned above the lower row. */
+.keys button:first-child { grid-column-start: 2; }
+.keys button {
+  display: grid; align-content: center; justify-items: center; gap: 2px; min-width: 0; min-height: 36px;
+  background: var(--quiet); border: 1px solid var(--outline); border-radius: 4px; padding: 0;
+  font: 600 15px/1 var(--mono); touch-action: none; user-select: none; -webkit-touch-callout: none;
+}
+.keys .key-popup { color: var(--muted); font-size: 9px; }
+.keys button:is(:active:not(:disabled), [aria-pressed="true"], [data-gesture]) { border-color: var(--accent); color: var(--accent); background: var(--wash); }
+.keys button[data-gesture="popup"] .key-popup { color: var(--accent); }
 .term-entry { display: flex; gap: 4px; }
 .term-entry input { width: 100%; min-width: 0; min-height: 33px; padding: 0 7px; border: 1px solid var(--line); border-radius: 6px; }
 .term-entry .secondary { flex: none; }
@@ -1291,7 +1299,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 }
 @media (max-height: 390px) {
   .terminal-panel { padding-block: 3px; }
-  .keys button { min-height: 25px; }
+  .keys button { min-height: 29px; }
 }
 .overlay[data-presentation="bottom"][open] { place-items: end center; }
 .overlay[data-presentation="bottom"][open]:not([data-menu]) > .sheet { width: 100%; border-radius: 15px 15px 0 0; }

@@ -1,9 +1,6 @@
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
 
-const terminalKeys = {
-  Esc: '\x1b', Tab: '\t', '↑': '\x1b[A', '↓': '\x1b[B', '←': '\x1b[D', '→': '\x1b[C',
-  Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
-};
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
 
@@ -44,8 +41,12 @@ export class TerminalView {
     this.#control = root.querySelector('[data-terminal-control]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
-    const keyBar = root.querySelector('.keys');
-    this.#keys = Array.from(keyBar.querySelectorAll('[data-key]'));
+    this.#keys = mountTerminalKeys(root.querySelector('.keys'), {
+      translate: options.translate,
+      retainsFocus: () => document.activeElement === this.#input
+        || document.activeElement === this.#current?.xterm.textarea,
+      onKey: (key) => this.#customKey(key),
+    });
 
     this.#control.addEventListener('click', () => {
       if (this.#current?.writable) this.releaseInput();
@@ -55,11 +56,8 @@ export class TerminalView {
       event.preventDefault();
       if (this.#sendKeys(this.#input.value, true)) this.#input.value = '';
     });
-    for (const key of this.#keys) key.addEventListener('click', () => this.#customKey(key.dataset.key));
-    for (const container of [this.#form, keyBar]) container.addEventListener('pointerdown', (event) => {
-      const retainsFocus = document.activeElement === this.#input
-        || (container === keyBar && document.activeElement === this.#current?.xterm.textarea);
-      if (retainsFocus && event.target.closest('button')) event.preventDefault();
+    this.#form.addEventListener('pointerdown', (event) => {
+      if (document.activeElement === this.#input && event.target.closest('button')) event.preventDefault();
     });
   }
 
@@ -110,7 +108,7 @@ export class TerminalView {
       cursorBlink: false, scrollback: 2000, theme: terminalTheme(), disableStdin: true, cursorInactiveStyle: 'outline',
     });
     const fit = new window.FitAddon.FitAddon();
-    const current = { key, node, pane, xterm, fit, writable: false, ready: false, ctrl: false, alt: false };
+    const current = { key, node, pane, xterm, fit, writable: false, ready: false, modifiers: {} };
     this.#current = current;
     xterm.loadAddon(fit);
     // tmux answers CSI 6 n itself, but also includes the query in control-mode output.
@@ -135,6 +133,7 @@ export class TerminalView {
     const current = this.#current;
     if (!current) return;
     this.#current = null;
+    this.#keys.update(false);
     this.#finishRelease(current, false);
     clearTimeout(current.retry);
     clearTimeout(current.resizeTimer);
@@ -152,7 +151,7 @@ export class TerminalView {
         || [WebSocket.OPEN, WebSocket.CONNECTING].includes(current.socket?.readyState)) return;
     clearTimeout(current.retry);
     this.#finishRelease(current, false);
-    current.ready = current.writable = current.taking = current.ctrl = current.alt = false;
+    current.ready = current.writable = current.taking = false;
     current.panelResizable = false;
     current.requestedSize = undefined;
     this.#paint('connecting');
@@ -226,12 +225,8 @@ export class TerminalView {
     this.#control.disabled = !current.ready || Boolean(current.release);
     this.#control.setAttribute('aria-pressed', String(writable));
     this.#form.hidden = !writable;
-    for (const key of this.#keys) {
-      key.disabled = !writable;
-      if (key.dataset.key === 'Ctrl' || key.dataset.key === 'Alt') {
-        key.setAttribute('aria-pressed', String(writable && current[key.dataset.key.toLowerCase()]));
-      }
-    }
+    if (!writable) current.modifiers = {};
+    this.#keys.update(writable, current.modifiers);
   }
 
   #fit(current) {
@@ -299,24 +294,28 @@ export class TerminalView {
   #sendKeys(data, submit = false) {
     const current = this.#current;
     if (!current?.writable) return false;
-    const control = current.ctrl && /^[a-z]$/i.test(data);
-    const alt = current.alt;
-    if (control) data = String.fromCharCode(data.toUpperCase().charCodeAt(0) - 64);
-    if (alt) data = '\x1b' + data;
-    if (!this.#send({ type: 'input', data, submit: submit && !control && !alt })) return false;
-    current.ctrl = current.alt = false;
-    this.#paint('inputEnabled');
+    const { ctrl, alt } = current.modifiers;
+    const input = terminalTextInput(data, current.modifiers);
+    return this.#writeKeys(input, submit && !alt && (!ctrl || input === data));
+  }
+
+  #writeKeys(data, submit = false) {
+    if (!this.#send({ type: 'input', data, submit })) return false;
+    this.#current.modifiers = {};
+    this.#keys.update(true);
     return true;
   }
 
   #customKey(key) {
     const current = this.#current;
-    if (!current?.writable || !this.#options.available()) return;
-    if (key === 'Ctrl' || key === 'Alt') {
-      const name = key.toLowerCase();
-      current[name] = !current[name];
-      this.#paint('inputEnabled');
-    } else this.#sendKeys(terminalKeys[key]);
+    if (!current?.writable || current.release || !this.#options.available()) return false;
+    if (!this.#keys.isModifier(key)) {
+      return this.#writeKeys(terminalKeyInput(key, current.modifiers, current.xterm.modes.applicationCursorKeysMode));
+    }
+    const name = key.toLowerCase();
+    current.modifiers[name] = !current.modifiers[name];
+    this.#keys.update(true, current.modifiers);
+    return true;
   }
 }
 
