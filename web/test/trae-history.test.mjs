@@ -115,7 +115,7 @@ for line in sys.stdin:
     target: { pane_id: pane.pane }, hook_session_id: thread,
     process: { pid: child.pid, started_at_ticks: start, proc_start_ticks: start } };
   const node = new LocalNode({ core: '/bin/false' });
-  node.history = new History(join(directory, 'codex'));
+  node.history = new History(join(directory, 'codex'), join(directory, 'history-images'));
   node.historySourcesPath = join(directory, 'history-sources.json');
   node.snapshot = async () => ({ agents: [session], sessions: [] });
   node.panes = async () => [pane];
@@ -137,6 +137,31 @@ for line in sys.stdin:
       WHERE thread_id = ? AND rollout_ordinal = ?`).run(JSON.stringify(item), ordinal + 1000, thread, ordinal),
   };
 }
+
+test('Trae canonical image history reuses only the Workbench receipt for the exact sent paths', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { directory, node, session, rollout, add } = await fixture(t, '0.221.0');
+  const localPath = join(directory, 'sent.png');
+  const sentAt = Date.parse((await node.transcript(session.instance_id, null, thread)).messages[0].time);
+  const native = (id, path, caption, provenance = 'user.image') => ({
+    id, type: 'userMessage', content: [{ type: 'localImage', path }, text('[Image #1] ' + caption)],
+    sourceContentKinds: ['user.image', 'user.image', provenance, 'user.text'],
+  });
+  await node.history.rememberImagePrompt(thread, rollout, 8, 'Workbench caption', [{ bytes: Buffer.from(png, 'base64') }],
+    sentAt, [localPath]);
+  add(8, native('accepted', localPath, 'Workbench caption'));
+  add(9, native('foreign-path', join(directory, 'elsewhere.png'), 'Workbench caption'));
+  add(10, native('private-context', localPath, 'private generated context', 'host.context'));
+  node.history = new History(join(directory, 'codex'), join(directory, 'history-images'));
+  const messages = (await node.transcript(session.instance_id, null, thread)).messages;
+  assert.deepEqual(messages.slice(-2).map(({ id, images, imageFallback }) => [id, images, imageFallback]),
+    [[9, 1, undefined], [10, 1, true]]);
+  const image = { agent: session.instance_id, thread, message: 9, index: 0 };
+  assert.deepEqual(await node.transcriptImage(image), { mime: 'image/png', content: png });
+  await assert.rejects(node.transcriptImage({ ...image, message: 10 }), { status: 404 });
+  await assert.rejects(node.transcriptImage({ ...image, thread: sibling }), { status: 404 });
+});
 
 for (const cliVersion of ['0.211.1', '0.221.0']) {
   test(`Trae ${cliVersion} canonical history reads the live projection and keeps stable pages after a new prompt`, {

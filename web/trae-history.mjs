@@ -39,20 +39,30 @@ function displayItem(item) {
   }
   if (!Array.isArray(item.content)) return;
   const kinds = item.sourceContentKinds;
-  if (kinds != null && (!Array.isArray(kinds) || kinds.length && kinds.length !== item.content.length)) return;
+  if (kinds != null && !Array.isArray(kinds)) return;
+  const parts = item.content;
+  // The native projection can collapse several user.image pipeline entries
+  // into one displayed local image. Only accept that layout for a user caption.
+  const collapsed = kinds?.length > parts.length && parts.length > 1
+    && kinds.at(-1) === 'user.text' && kinds.slice(0, -1).every((kind) => kind === 'user.image')
+    && parts.at(-1)?.type === 'text' && parts.slice(0, -1).every((part) => part?.type === 'localImage');
+  if (kinds?.length && kinds.length !== parts.length && !collapsed) return;
+  const localPaths = [];
   const content = item.content.flatMap((part, index) => {
-    const kind = kinds?.[index];
+    const kind = collapsed ? kinds.at(index === parts.length - 1 ? -1 : 0) : kinds?.[index];
     if (part?.type === 'text' && typeof part.text === 'string' && (kind === 'user.text' || !kinds?.length)) {
       return [{ type: 'input_text', text: part.text }];
     }
     if (part?.type === 'image' || part?.type === 'localImage') {
       // Trae also stores remote attachment keys and local paths. Keep their
       // place in the transcript without dereferencing either kind of locator.
+      localPaths.push(part.type === 'localImage' && kind === 'user.image' && typeof part.path === 'string' ? part.path : null);
       return [{ type: 'input_image', image_url: inlineImage(part.url) ? part.url : 'unavailable' }];
     }
     return [];
   });
-  return { type: 'message', role: 'user', content };
+  const attachmentPaths = localPaths.length && localPaths.every(Boolean) ? localPaths : null;
+  return { type: 'message', role: 'user', content, attachmentPaths };
 }
 
 function timeOf(ms) {
@@ -62,6 +72,7 @@ function timeOf(ms) {
 function historyPage(db, thread, before, visibleMessage) {
   const end = Number.isSafeInteger(before) && before > 0 ? before : Number.MAX_SAFE_INTEGER;
   const messages = [];
+  const attachments = new Map();
   const rows = db.prepare(itemRows + ` AND item_type IN (${messageTypes}, ${toolTypes})
     AND rollout_ordinal BETWEEN 0 AND ? ORDER BY rollout_ordinal DESC`);
   let tools = [];
@@ -102,23 +113,31 @@ function historyPage(db, thread, before, visibleMessage) {
     if (!message) continue;
     if (message.role === 'user') finishToolGroup();
     const imageFallback = payload.content.some(({ type, image_url }) => type === 'input_image' && image_url === 'unavailable');
-    messages.push({ ...message, id: row.rollout_ordinal + 1,
+    const id = row.rollout_ordinal + 1;
+    if (imageFallback && payload.attachmentPaths) attachments.set(id, payload.attachmentPaths);
+    messages.push({ ...message, id,
       ...(imageFallback && { imageFallback }), ...(tools.length && { tools: takeTools() }) });
     if (messages.length > pageSize) break;
   }
   finishToolGroup();
   const more = messages.length > pageSize;
   if (more) messages.length = pageSize;
-  return { before: more ? messages.at(-1).id : null, messages: messages.reverse() };
+  return { before: more ? messages.at(-1).id : null, messages: messages.reverse(), attachments };
 }
 
-function historyImage(db, thread, { message, index }) {
+async function historyImage(db, thread, { message, index }, { visibleMessage, sentImages }) {
   if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) return;
   const row = db.prepare(itemRows + " AND rollout_ordinal = ? AND item_type = 'userMessage'").get(thread, message - 1);
   const item = row && nativeItem(row);
-  const url = item && displayItem(item)?.content.filter(({ type }) => type === 'input_image')[index]?.image_url;
-  if (!inlineImage(url)) return;
-  const content = url.replace(imageData, '');
+  const payload = item && displayItem(item);
+  const url = payload?.content.filter(({ type }) => type === 'input_image')[index]?.image_url;
+  let content;
+  if (inlineImage(url)) content = url.replace(imageData, '');
+  else if (url && payload.attachmentPaths && sentImages) {
+    const entry = visibleMessage({ type: 'response_item', payload, timestamp: timeOf(row.created_at_ms) }, 'trae');
+    if (entry) content = (await sentImages({ ...entry, id: message }, payload.attachmentPaths))?.[index];
+  }
+  if (typeof content !== 'string') return;
   const bytes = Buffer.from(content, 'base64');
   const mime = imageType(bytes);
   if (mime && bytes.length <= maxImage && bytes.toString('base64') === content) return { mime, content };
@@ -145,7 +164,7 @@ export async function hasTraeProjection(database, thread) {
   } finally { db.close(); }
 }
 
-export async function readTraeCanonical(thread, binding, { before, end, image, tool, visibleMessage }) {
+export async function readTraeCanonical(thread, binding, { before, end, image, tool, visibleMessage, sentImages }) {
   const unavailable = () => new Failure(image || tool ? 404 : 409, image ? 'Image is unavailable.'
     : tool ? 'Tool result is unavailable.' : 'Trae history no longer matches this thread.');
   if (binding?.id !== thread || !await binding.verify()) throw unavailable();
@@ -158,9 +177,18 @@ export async function readTraeCanonical(thread, binding, { before, end, image, t
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);
       const offset = row.ordinal == null ? 1 : row.ordinal + 2;
       if (Number.isSafeInteger(offset)) result = offset;
-    } else if (image) result = historyImage(db, thread, image);
+    } else if (image) result = await historyImage(db, thread, image, { visibleMessage, sentImages });
     else if (tool) result = historyTool(db, thread, tool);
-    else result = historyPage(db, thread, before, visibleMessage);
+    else {
+      const { attachments, ...page } = historyPage(db, thread, before, visibleMessage);
+      if (sentImages) {
+        for (const message of page.messages) {
+          const paths = attachments.get(message.id);
+          if (paths && await sentImages(message, paths)) delete message.imageFallback;
+        }
+      }
+      result = page;
+    }
   } catch (error) {
     if (error instanceof Failure) throw error;
     throw unavailable();

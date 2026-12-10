@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import test from 'node:test';
 import { conversationAdapter, terminalSlash } from '../conversation-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
@@ -50,6 +52,70 @@ test('terminal image drafts match native attachments without treating surroundin
   assert.equal(adapter.imageCount(claude('❯ [Image #2] [Image #3]', 23)), 2);
   assert.equal(adapter.imageCount(claude('❯ Draft text [Image #2]', 23)), null);
   assert.equal(adapter.imageCount(claude('❯ /private/image.jpg', 20)), null);
+});
+
+test('TraeX recognizes colored attachments and guarded paths below a labeled composer border', () => {
+  const adapter = conversationAdapter('traex');
+  const prompt = (parts, cursor, x) => screen([line + ' \x1b[7mTitle\x1b[0m ─', ...parts, line,
+    '  Test model · /work · Context —'], cursor, x);
+  const placeholder = prompt(['❯ \x1b[2;3mFixture reply\x1b[0m'], 1, 2);
+  assert.equal(adapter.read(placeholder), 'placeholder');
+  const native = prompt(['❯ \x1b[38;5;6m[Image #1]\x1b[39m'], 1, 13);
+  assert.equal(adapter.imageCount(native), 1);
+  assert.deepEqual(adapter.ownedImageDraft(native), { labels: ['1'], literal: '' });
+  const wrapped = prompt(['❯ [Image #1] /fixture/', '  nested/1.png'], 2, 14);
+  assert.deepEqual(adapter.ownedImageDraft(wrapped), { labels: ['1'], literal: '/fixture/nested/1.png' });
+  assert.equal(adapter.imageCount(wrapped), null);
+  assert.equal(adapter.ownedImageDraft({ ...wrapped, x: 13 }), null);
+  assert.equal(adapter.ownedImageDraft({ ...native, text: native.text.replace('Context —', 'Select a provider') }), null);
+});
+
+test('TraeX clears a failed upload only when the composer still contains the exact attempted input', async (t) => {
+  const node = new LocalNode({});
+  t.after(() => node.close());
+  const entry = { id: 'fixture', thread: null, pane: { key: '1.2.3.4', pane: '%3', window: '@1', session: '$1' },
+    chat: true, conversation: 'terminal', state: 'idle', kind: 'traex' };
+  node.catalog = async () => ({ agents: [entry] });
+  const image = { mime: 'image/png', content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=' };
+  let value = '';
+  let changed = false;
+  let clears = 0;
+  let sends = 0;
+  node.agentScreen = async () => ({ ...screen([line, '❯ ' + value, line, '  Test model · /work · Context 100% left'],
+    1, value.length + 2), cols: 150 });
+  node.tmux = async (args) => {
+    assert.equal(args[0], 'if-shell');
+    assert.equal(args.at(-1), 'send-keys -t %3 C-u');
+    clears++;
+    value = '';
+  };
+  node.paste = async (_pane, bytes, options) => {
+    const text = bytes.toString();
+    const staged = !options.submit;
+    try {
+      await options.check();
+      if (options.submit) {
+        sends++;
+        return;
+      }
+      value = text + (changed ? ' typed by the person' : '');
+      throw new Error('failed native attachment');
+    } finally {
+      if (staged) await rm(dirname(text), { recursive: true, force: true });
+    }
+  };
+  const send = (text, images) => node.sendPrompt(entry.id, entry.thread, text, entry.pane.key, undefined, undefined, images);
+  await assert.rejects(send('caption', [image]), /failed native attachment/);
+  assert.equal(clears, 1);
+  await send('next message');
+  assert.equal(sends, 1);
+  changed = true;
+  await assert.rejects(send('caption', [image]), /failed native attachment/);
+  assert.equal(clears, 1);
+  assert.match(value, /typed by the person$/);
+  await assert.rejects(send('caption', [image]), { code: 'agent_terminal_draft' });
+  assert.match(value, /typed by the person$/);
+  assert.equal(clears, 1);
 });
 
 test('native settings require the provider to suggest the exact command at the live composer', () => {

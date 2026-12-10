@@ -931,7 +931,9 @@ export class LocalNode {
       const source = this.agentHistories.get(entry);
       const history = conversationAdapter(entry.kind)?.session;
       if (source && history?.page) return await history.page(source, before > 0 ? before : undefined);
-      if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
+      if (['trae', 'trae-canonical'].includes(source?.format)) {
+        await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename, source.binding).catch(() => {});
+      }
       const hideInboxBackground = entry.kind === 'codex' && entry.session === 'Inbox'
         && Boolean(entry.direction) && isDirectionOwner(entry);
       const page = await this.history.page(entry.thread, before, {
@@ -1330,12 +1332,16 @@ export class LocalNode {
     const input = Buffer.from(normalized);
     let after;
     let submittedAt;
+    const ownedImages = [];
+    let attemptedPath;
+    const sameImagePrefix = (labels) => ownedImages.every((label, index) => label === labels[index]);
     const check = async (attached = 0) => {
       const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
       if (!canSend(current) || current.kind !== entry.kind || this.terminalControls.has(entry.pane.key)) throw unavailable();
       if (attached) {
         const screen = await this.agentScreen(current.pane);
         if (!screen.bracketed || adapter.imageCount(screen) !== attached) throw draft();
+        if (adapter.ownedImageDraft && !sameImagePrefix(adapter.ownedImageDraft(screen).labels)) throw draft();
       } else {
         const before = await read();
         if (needsBracketedPaste && !before.screen.bracketed) throw unavailable();
@@ -1351,22 +1357,30 @@ export class LocalNode {
       return current;
     };
     const settingsApplied = await this.applyPromptSettings(entry, { settings, target }, () => check());
-    if (images.length) {
-      const paths = await stagePromptImages(images);
+    const paths = await stagePromptImages(images);
+    let forgetImages;
+    try {
       for (const [index, path] of paths.entries()) {
-        await this.paste(entry.pane, Buffer.from(path), { bracketed: true, check: () => check(index) });
+        await this.paste(entry.pane, Buffer.from(path), {
+          bracketed: true,
+          check: async () => {
+            await check(index);
+            attemptedPath = path;
+          },
+        });
         const until = Date.now() + 1_800;
         let attached = false;
         do {
-          attached = adapter.imageCount(await this.agentScreen(entry.pane)) === index + 1;
+          const screen = await this.agentScreen(entry.pane);
+          const state = adapter.ownedImageDraft?.(screen);
+          attached = screen.bracketed && adapter.imageCount(screen) === index + 1 && (!state || sameImagePrefix(state.labels));
+          if (attached && state) ownedImages.push(state.labels.at(-1));
           if (!attached) await delay(80);
         } while (!attached && Date.now() < until);
         if (!attached) throw new Failure(409, 'The Agent did not attach the image. Check its terminal before trying again.',
           'agent_composer_unavailable');
+        attemptedPath = undefined;
       }
-    }
-    let forgetImages;
-    try {
       await this.paste(entry.pane, input, {
         bracketed: true, submit: true,
         check: async () => {
@@ -1375,19 +1389,43 @@ export class LocalNode {
           if (source && adapter.session) after = await adapter.session.endOffset?.(source).catch(() => undefined);
           else if (source?.filename) after = await this.history.endOffset(current.thread, source.filename, source.binding).catch(() => undefined);
           submittedAt = Date.now();
-          if (retainImages && source?.format === 'trae') {
-            forgetImages = await this.history.rememberImagePrompt(current.thread, source.filename, after, normalized, images, submittedAt);
+          if (retainImages && ['trae', 'trae-canonical'].includes(source?.format)) {
+            forgetImages = await this.history.rememberImagePrompt(current.thread, source.filename, after, normalized, images, submittedAt,
+              source.format === 'trae-canonical' ? paths : undefined);
           } else if (retainImages && !source) {
-            forgetImages = await this.history.rememberFirstImagePrompt(promptImageKey(current), normalized, images, submittedAt);
+            forgetImages = await this.history.rememberFirstImagePrompt(promptImageKey(current), normalized, images, submittedAt, paths);
           }
         },
       });
     } catch (error) {
       await forgetImages?.();
+      if (adapter.ownedImageDraft && (ownedImages.length || attemptedPath)) {
+        await this.clearOwnedTraeImages(entry, (screen) => {
+          const state = adapter.ownedImageDraft(screen);
+          if (!state || !sameImagePrefix(state.labels) || (!state.labels.length && !state.literal)) return false;
+          if (state.labels.length === ownedImages.length) return !state.literal || state.literal === attemptedPath;
+          return Boolean(attemptedPath && !state.literal && state.labels.length === ownedImages.length + 1);
+        }, canSend).catch(() => {});
+      }
       throw error;
     }
     this.recentSnapshot = null;
     return { submittedAt, ...(after !== undefined && { after }), ...(settingsApplied && { settingsApplied }) };
+  }
+
+  async clearOwnedTraeImages(entry, ownsDraft, canSend) {
+    const current = await this.chatAgent(entry.id, entry.thread, entry.pane.key);
+    if (current.kind !== entry.kind || !canSend(current) || this.terminalControls.has(entry.pane.key)) return;
+    const { pane } = current;
+    const screen = await this.agentScreen(pane);
+    if (!screen.bracketed || screen.cursorVisible === false || !ownsDraft(screen)) return;
+    const [server, started, , owner] = pane.key.split('.');
+    const where = '#{session_id}.#{window_id}.#{pid}.#{start_time}.#{pane_id}.#{pane_pid}'
+      + '.#{cursor_x}.#{cursor_y}.#{pane_width}.#{bracket_paste_flag}.#{pane_in_mode}';
+    const exact = [pane.session, pane.window, server, started, pane.pane, owner, screen.x, screen.cursor, screen.cols, 1, 0].join('.');
+    await this.tmux(['if-shell', '-F', '-t', pane.pane, '#{==:' + where + ',' + exact + '}', 'send-keys -t ' + pane.pane + ' C-u']);
+    const until = Date.now() + 400;
+    while (Date.now() < until && ownsDraft(await this.agentScreen(pane))) await delay(35);
   }
 
   async interruptConversation(entry, { turnId }) {
@@ -2393,7 +2431,9 @@ export class LocalNode {
     const source = this.agentHistories.get(entry);
     const history = conversationAdapter(entry.kind)?.session;
     if (source && history?.image) return history.image(source, Number(message), Number(index));
-    if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
+    if (['trae', 'trae-canonical'].includes(source?.format)) {
+      await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename, source.binding).catch(() => {});
+    }
     return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format, source?.binding);
   }
 

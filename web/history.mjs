@@ -651,8 +651,9 @@ function archivedCaption(text, count) {
   return text.trim();
 }
 
-function promptImageReceipt(text, images, time) {
-  return { time, caption: hash(text.trim()), images: images.map(({ bytes }) => bytes.toString('base64')) };
+function promptImageReceipt(text, images, time, paths) {
+  return { time, caption: hash(text.trim()), images: images.map(({ bytes }) => bytes.toString('base64')),
+    ...(paths && { paths }) };
 }
 
 async function saveImageReceipt(path, receipt) {
@@ -760,8 +761,8 @@ export class History {
     this.attachmentRoot = attachmentRoot;
   }
 
-  async rememberImagePrompt(id, filename, offset, text, images, time) {
-    return this.#writePromptImages(id, filename, offset, promptImageReceipt(text, images, time));
+  async rememberImagePrompt(id, filename, offset, text, images, time, paths) {
+    return this.#writePromptImages(id, filename, offset, promptImageReceipt(text, images, time, paths));
   }
 
   async #writePromptImages(id, filename, offset, receipt) {
@@ -774,16 +775,16 @@ export class History {
     return saveImageReceipt(target, stored);
   }
 
-  async rememberFirstImagePrompt(key, text, images, time) {
+  async rememberFirstImagePrompt(key, text, images, time, paths) {
     const directory = join(this.attachmentRoot, 'first');
     const path = join(directory, hash(key) + '.json');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const old = await stat(path).catch(() => null);
     if (old && time - old.mtimeMs > 120_000) await unlink(path).catch(() => {});
-    return saveImageReceipt(path, promptImageReceipt(text, images, time));
+    return saveImageReceipt(path, promptImageReceipt(text, images, time, paths));
   }
 
-  async bindFirstImagePrompt(key, id, filename) {
+  async bindFirstImagePrompt(key, id, filename, binding) {
     const path = join(this.attachmentRoot, 'first', hash(key) + '.json');
     const receipt = decode(await readFile(path).catch(() => Buffer.alloc(0)));
     if (!receipt) return;
@@ -791,8 +792,9 @@ export class History {
     try {
       const header = await rolloutHeader(file);
       if (header?.metadata?.id !== id) return;
+      if (binding && (!receipt.paths || !await binding.verify(file))) return;
       try {
-        await this.#writePromptImages(id, filename, header.offset, receipt);
+        await this.#writePromptImages(id, filename, binding ? 1 : header.offset, receipt);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
       }
@@ -802,15 +804,32 @@ export class History {
 
   async #promptImages(file, id, message, count, offsets, identity) {
     const start = offsets.find((before) => before <= message.id);
-    if (!start) return null;
+    const stored = await this.#imageReceipt(id, message, count, start, identity);
+    if (stored && await isFirstPrompt(file, start, message.id)) return stored.images;
+  }
+
+  async #imageReceipt(id, message, count, start, identity) {
+    if (!start || !identity) return;
     const caption = archivedCaption(message.text, count);
     const time = Date.parse(message.time);
-    if (caption === null || !Number.isFinite(time)) return null;
+    if (caption === null || !Number.isFinite(time)) return;
     const stored = decode(await readFile(join(this.attachmentRoot, id, start + '.json')).catch(() => Buffer.alloc(0)));
     if (!Array.isArray(stored?.images) || stored.images.length !== count || stored.ino !== identity.ino || stored.dev !== identity.dev
-        || stored.caption !== hash(caption) || !Number.isFinite(stored.time) || time < stored.time - 1000 || time - stored.time > 120_000
-        || !await isFirstPrompt(file, start, message.id)) return null;
-    return stored.images;
+        || stored.caption !== hash(caption) || !Number.isFinite(stored.time) || time < stored.time - 1000 || time - stored.time > 120_000) return;
+    return stored;
+  }
+
+  #canonicalImages(id, filename) {
+    let evidence;
+    return async (message, paths) => {
+      evidence ??= Promise.all([this.#promptImageOffsets(id), fileStat(filename)]);
+      const [offsets, identity] = await evidence;
+      const start = offsets.find((before) => before <= message.id);
+      const stored = await this.#imageReceipt(id, message, paths.length, start, identity);
+      // Only saved Workbench bytes are served. The native paths are compared
+      // with the send receipt and are never opened by the history reader.
+      if (stored?.paths?.length === paths.length && paths.every((path, index) => path === stored.paths[index])) return stored.images;
+    };
   }
 
   async #promptImageOffsets(id) {
@@ -996,7 +1015,7 @@ export class History {
   }
 
   async page(id, before, { withCompletedReply = false, filename, format, binding, hideInboxBackground = false, includeSkills = false } = {}) {
-    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { before, visibleMessage });
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { before, visibleMessage, sentImages: this.#canonicalImages(id, filename) });
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -1085,7 +1104,9 @@ export class History {
   }
 
   async image(id, message, index, filename, format, binding) {
-    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { image: { message, index } });
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, {
+      image: { message, index }, visibleMessage, sentImages: this.#canonicalImages(id, filename),
+    });
     const unavailable = () => new Failure(404, 'Image is unavailable.');
     if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
     const file = await open(filename || await this.locate(id), 'r');

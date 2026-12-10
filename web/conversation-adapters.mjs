@@ -9,6 +9,7 @@ import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 const border = /^\s*─{8,}\s*$/u;
 const traeBorders = [/^\s*▄{8,}(?:\s+\S.*)?\s*$/u, /^\s*▀{8,}\s*$/u];
+const traeTop = /^\s*─{8,}(?:\s+\S.*\s+─+)?\s*$/u;
 const imagePrefix = /^❯\s*/u;
 const screenRows = ({ text }) => text.split('\n').map(stripStyle);
 const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
@@ -40,14 +41,33 @@ const traePlaceholders = new Set([
 
 function trae(screen) {
   const shaded = frame(screen, ...traeBorders);
-  const box = shaded || frame(screen);
+  const box = shaded || frame(screen, traeTop, border);
   if (!traeFooter(box)) return null;
   if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
   const text = box.lines[0].slice(1).trim();
   if (!text) return 'empty';
   if (!shaded && traePlaceholders.has(text)) return 'placeholder';
-  const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[2m/u;
+  const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[(?:0;)?2(?:;\d+)*m/u;
   return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
+}
+
+function traeImageDraft(screen) {
+  const rows = screenRows(screen);
+  const view = { rows, cursor: screen.cursor };
+  const box = frame(view, ...traeBorders) || frame(view, traeTop, border);
+  if (!traeFooter(box) || screen.cursor !== box.after - 1) return null;
+  const last = rows[screen.cursor].trimEnd();
+  const value = box.lines.map((line) => line.slice(2).trimEnd()).join('\n');
+  const labels = [];
+  let rest = value;
+  for (let image; (image = /^\[Image #(\d+)\](?:[ \n]+|$)/u.exec(rest));) {
+    labels.push(image[1]);
+    rest = rest.slice(image[0].length);
+  }
+  const literal = rest.replaceAll('\n', '');
+  // Native attachments may leave one trailing space before the caret.
+  if (screen.x !== last.length && (literal || !labels.length || screen.x !== last.length + 1)) return null;
+  return { labels, literal };
 }
 
 function pi(screen) {
@@ -87,7 +107,7 @@ function imageDraft(screen, prompt) {
 }
 
 function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
-  send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
+  ownedImageDraft, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
   return Object.freeze({
     mode: 'terminal', history, session, cursorProbe, permissions, controls,
     features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
@@ -100,6 +120,7 @@ function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, im
     },
     ...(imageCount && { imageCount }),
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
+    ...(ownedImageDraft && { ownedImageDraft }),
     send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
   });
@@ -169,13 +190,14 @@ function traeFooter(box) {
   const nativeMode = /^\s*(?:▧ (Workspace Edit)|⛉ (Auto) Mode|☢ (Full Access))(?:\s|$)/iu.exec(permissions || '');
   // With no context usage (e.g. before the first turn), the permission row
   // distinguishes Trae's workspace status from unrelated composer output.
-  if (current && (nativeMode || current[2])) return { current, nativeMode };
+  const nativeContext = / · Context (?:\d+% left|—)$/u.test(status);
+  if (current && (nativeMode || current[2] || nativeContext)) return { current, nativeMode };
 }
 
 function traeStatus(screen) {
   const rows = screenRows(screen);
   const view = { rows, cursor: screen.cursor };
-  const box = frame(view, ...traeBorders) || frame(view);
+  const box = frame(view, ...traeBorders) || frame(view, traeTop, border);
   const footer = traeFooter(box);
   if (!footer) return {};
   const { current, nativeMode } = footer;
@@ -395,7 +417,11 @@ const claudeControls = Object.freeze({
     });
   },
 });
-const traeAdapter = terminal(trae, { history: 'trae', imagePrompt: { prefix: imagePrefix, borders: traeBorders },
+const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImageDraft,
+  imageCount: (screen) => {
+    const draft = traeImageDraft(screen);
+    return draft && !draft.literal ? draft.labels.length : null;
+  },
   permissions: traePermissions, controls: traeControls, operations: { changeSettings: 'changeTerminalSettings' } });
 const codex = Object.freeze({
   mode: 'native', history: 'codex', hookThread: true,
