@@ -8,7 +8,7 @@ import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
 import { execResult, HistoryTools } from './history-tools.mjs';
 import { Failure, hash, secret, workbenchState } from './state.mjs';
-import { hasTraeProjection, readTraeCanonical } from './trae-history.mjs';
+import { readTraeCanonical, traeProjectionOffset } from './trae-history.mjs';
 import { legacyWorkbenchMessage } from './workbench-message-legacy.mjs';
 
 const maxRead = 4 * 1024 * 1024;
@@ -291,16 +291,26 @@ function traeRolloutDirectory(filename, id) {
   if (boundary > 0) return filename.slice(0, boundary);
 }
 
-async function traeProjection(directory, id) {
+async function projectionFitsRollout(file, identity, headerOffset, offset) {
+  // The projection can lag the rollout, but can only end at a committed line.
+  if (!Number.isSafeInteger(offset) || offset < headerOffset) return false;
+  const current = await file.stat();
+  if (!sameFile(current, identity) || offset > current.size) return false;
+  const byte = Buffer.alloc(1);
+  const { bytesRead } = await file.read(byte, 0, 1, offset - 1);
+  return bytesRead === 1 && byte[0] === 10;
+}
+
+async function traeProjection(directory, id, file, info, headerOffset) {
   const entries = await readdir(directory, { withFileTypes: true });
   let match;
   for (const entry of entries) {
     if (!entry.isFile() || !traeDatabase.test(entry.name)) continue;
     const name = join(directory, entry.name);
     const before = await fileStat(name);
-    if (await realpath(name).catch(() => null) !== name
-        || !await hasTraeProjection(name, id).catch(() => false)
-        || !sameFile(await fileStat(name), before)) continue;
+    if (await realpath(name).catch(() => null) !== name) continue;
+    const offset = await traeProjectionOffset(name, id).catch(() => undefined);
+    if (!await projectionFitsRollout(file, info, headerOffset, offset) || !sameFile(await fileStat(name), before)) continue;
     if (match) return;
     match = { database: name, databaseIdentity: fileIdentity(before) };
   }
@@ -317,6 +327,14 @@ async function verifyTraeFiles({ filename, rolloutIdentity, database, databaseId
     && (!rolloutFile || sameFile(await rolloutFile.stat(), rolloutIdentity));
 }
 
+async function verifyProjectionPath(record, headerOffset, offset) {
+  const file = await open(record.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
+  if (!file) return false;
+  try {
+    return await projectionFitsRollout(file, record.rolloutIdentity, headerOffset, offset);
+  } finally { await file.close(); }
+}
+
 // A registered rollout already belongs to a previously observed direction
 // member. Read its actual header before upgrading an older index entry.
 export async function archivedTraeSource(id, source) {
@@ -325,7 +343,8 @@ export async function archivedTraeSource(id, source) {
   if (!directory || await realpath(source.filename).catch(() => null) !== source.filename) return;
   const file = await open(source.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   try {
-    const [meta, info] = await Promise.all([rolloutMetadata(file), file.stat()]);
+    const [header, info] = await Promise.all([rolloutHeader(file), file.stat()]);
+    const meta = header?.metadata;
     if (!info.isFile() || !primaryRollout(meta) || !traeThreadMatches(meta, id)) return;
     if (!traePaginated(meta)) return source.format === 'trae' ? source : undefined;
     let record;
@@ -336,12 +355,17 @@ export async function archivedTraeSource(id, source) {
           || await realpath(database).catch(() => null) !== database) return;
       record = source;
     } else {
-      const projection = await traeProjection(directory, id);
+      const projection = await traeProjection(directory, id, file, info, header.offset);
       if (!projection) return;
       record = canonicalSource(id, source.filename, fileIdentity(info), projection);
     }
     if (!await verifyTraeFiles(record, file)) return;
-    return { ...record, binding: { id, database: record.database, verify: () => verifyTraeFiles(record) } };
+    if (source.format === 'trae-canonical') {
+      const offset = await traeProjectionOffset(record.database, id).catch(() => undefined);
+      if (!await projectionFitsRollout(file, record.rolloutIdentity, header.offset, offset)) return;
+    }
+    return { ...record, binding: { id, database: record.database, verify: () => verifyTraeFiles(record),
+      verifyProjection: (offset) => verifyProjectionPath(record, header.offset, offset()) } };
   } finally { await file.close(); }
 }
 
@@ -389,21 +413,21 @@ async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
     }
     return false;
   };
-  let projection;
-  if (databases.size) {
-    const [database] = databases;
-    const info = await fileStat(database);
-    if (!info?.isFile() || await realpath(database).catch(() => null) !== database) return;
-    projection = { database, databaseIdentity: fileIdentity(info) };
-  } else if (await holdsWriterLock(descriptors)) {
-    projection = await traeProjection(directory, id);
-  }
-  if (!projection) return;
-
   const file = await open(filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   try {
-    const [meta, info] = await Promise.all([rolloutMetadata(file), file.stat()]);
+    const [header, info] = await Promise.all([rolloutHeader(file), file.stat()]);
+    const meta = header?.metadata;
     if (!info.isFile() || !primaryRollout(meta) || !traeThreadMatches(meta, id) || !traePaginated(meta)) return;
+    let projection;
+    if (databases.size) {
+      const [database] = databases;
+      const info = await fileStat(database);
+      if (!info?.isFile() || await realpath(database).catch(() => null) !== database) return;
+      projection = { database, databaseIdentity: fileIdentity(info) };
+    } else if (await holdsWriterLock(descriptors)) {
+      projection = await traeProjection(directory, id, file, info, header.offset);
+    }
+    if (!projection) return;
     const record = canonicalSource(id, filename, fileIdentity(info), projection);
     const { database, databaseIdentity, rolloutIdentity } = record;
     const verify = async (rolloutFile) => {
@@ -413,7 +437,11 @@ async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
       if (!await holdsFile(current, database, databaseIdentity) && !await holdsWriterLock(current)) return false;
       return linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : sameProcess(identity);
     };
-    if (await verify(file)) return { id, database, verify, archive: record };
+    const verifyProjection = async (offset) => {
+      const current = linux ? descriptors : await inspect();
+      return await holdsFile(current, database, databaseIdentity) || verifyProjectionPath(record, header.offset, offset());
+    };
+    if (await verify(file)) return { id, database, verify, verifyProjection, archive: record };
   } finally { await file.close(); }
 }
 

@@ -199,10 +199,28 @@ export async function openTraeDatabase(database) {
   return new driver.DatabaseSync(database, { readOnly: true, enableDoubleQuotedStringLiterals: false });
 }
 
-export async function hasTraeProjection(database, thread) {
+function projectionOffset(db, thread) {
+  const cursor = db.prepare(`SELECT canonical_projection_version AS version, next_rollout_ordinal AS ordinal,
+      next_rollout_byte_offset AS offset FROM thread_history_projection_state WHERE thread_id = ?`).get(thread);
+  if (!Number.isSafeInteger(cursor?.version) || cursor.version < 1
+      || !Number.isSafeInteger(cursor.ordinal) || cursor.ordinal < 1
+      || !Number.isSafeInteger(cursor.offset) || cursor.offset < cursor.ordinal) return;
+  const foreign = db.prepare(`SELECT 1 FROM thread_turns WHERE thread_id = ? AND (
+      rollout_thread_id <> ? OR rollout_end_thread_id <> ?
+      OR rollout_raw_ordinal NOT BETWEEN 0 AND ? OR rollout_end_ordinal NOT BETWEEN 0 AND ?
+      OR rollout_byte_offset NOT BETWEEN 0 AND ? OR rollout_end_byte_offset NOT BETWEEN 0 AND ?
+    ) LIMIT 1`).get(thread, thread, thread, cursor.ordinal - 1, cursor.ordinal - 1, cursor.offset, cursor.offset);
+  if (foreign) return;
+  // Require the display projection schema before selecting a database.
+  db.prepare(itemRows() + ' LIMIT 0');
+  return cursor.offset;
+}
+
+export async function traeProjectionOffset(database, thread) {
   const db = await openTraeDatabase(database);
   try {
-    return Boolean(db.prepare('SELECT 1 FROM thread_items WHERE thread_id = ? LIMIT 1').get(thread));
+    db.exec('BEGIN');
+    return projectionOffset(db, thread);
   } finally { db.close(); }
 }
 
@@ -215,6 +233,7 @@ export async function readTraeCanonical(thread, binding, { before, end, turn, im
   try {
     db = await openTraeDatabase(binding.database);
     db.exec('BEGIN');
+    if (binding.verifyProjection && !await binding.verifyProjection(() => projectionOffset(db, thread))) throw unavailable();
     if (end) {
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);
       const offset = row.ordinal == null ? 1 : row.ordinal + 2;
