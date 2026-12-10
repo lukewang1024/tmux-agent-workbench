@@ -37,6 +37,7 @@ import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKB
 import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
+import { mountUsageSettings } from './usage-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { changeSelection, matchesSelection, mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
@@ -55,7 +56,6 @@ const { language, messages } = WORKBENCH_LOCALE;
 const autoSizeComposer = CSS.supports('field-sizing', 'content');
 const appVersion = 'WORKBENCH_CACHE_VERSION';
 const plurals = new Intl.PluralRules(language);
-const percentage = new Intl.NumberFormat(language, { style: 'percent' });
 const kanbanTime = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
 const messageTime = new Intl.DateTimeFormat(language, { timeStyle: 'short' });
 const messageTimeExact = new Intl.DateTimeFormat(language, { year: 'numeric', month: 'short', day: 'numeric',
@@ -190,7 +190,10 @@ function applyAccess(session) {
   byId('settings-passkey-management').hidden = accessRole !== 'owner';
   byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
-  if (tasksGrantChanged && signedIn) paintChatActivity();
+  if (tasksGrantChanged && signedIn) {
+    usageSettings.update();
+    paintChatActivity();
+  }
 }
 
 let directSession = false;
@@ -296,6 +299,9 @@ const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: close
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
+const usageSettings = mountUsageSettings(settingsDialog, {
+  api, t, language, canRead: () => signedIn && localAccess, canWrite: () => localAccess && canWrite(),
+});
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
   showAll: t('showAll'),
   onChange(group, state) {
@@ -382,7 +388,7 @@ const appSettings = mountSettings(settingsDialog, {
   onOpen() {
     configureSettings();
     brandingSettings.refresh();
-    if (localAccess) loadUsage();
+    usageSettings.open();
     if (!byId('settings-account').hidden && accessRole === 'owner') loadKeys();
     pushSettings.refresh();
   },
@@ -466,7 +472,7 @@ async function api(path, method = 'GET', payload = null, signal) {
     throw new DOMException('', 'AbortError');
   }
   const generation = authGeneration;
-  const timeout = AbortSignal.timeout(path === '/api/usage' ? 27_000 : 13_000);
+  const timeout = AbortSignal.timeout(path.startsWith('/api/usage') ? 27_000 : 13_000);
   const ensureCurrent = () => {
     signal?.throwIfAborted();
     if (!logout && generation !== authGeneration) throw new DOMException('', 'AbortError');
@@ -5157,38 +5163,6 @@ function configureSettings() {
   }
 }
 
-async function loadUsage(refreshNow = false) {
-  const target = byId('usage-windows');
-  byId('usage-refresh').disabled = true;
-  try {
-    const result = await api('/api/usage', refreshNow ? 'POST' : 'GET');
-    const limits = result?.payload?.rate_limits || {};
-    const windows = [limits.primary, limits.secondary, limits.individual_limit].filter(Boolean);
-    target.replaceChildren(...windows.map((window) => {
-      const remaining = Math.max(0, Math.min(100, Math.round(100 - window.used_percent)));
-      const minutes = window.window_minutes;
-      const title = minutes === 10080 ? t('weeklyWindow')
-        : minutes % 60 === 0 ? t('hourWindow', { count: minutes / 60 }) : t('minuteWindow', { count: minutes });
-      const row = make('div', 'metric');
-      const head = make('div', 'metric-head');
-      head.append(make('span', '', title), make('strong', '', t('quotaRemaining', { percent: percentage.format(remaining / 100) })));
-      const meter = make('meter');
-      meter.max = 100;
-      meter.value = remaining;
-      meter.setAttribute('aria-label', t('quotaMeter', { window: title }));
-      row.append(head, meter);
-      if (window.resets_at) {
-        const date = new Date(window.resets_at * 1000).toLocaleString(language);
-        row.append(make('p', 'reset', t('quotaReset', { date })));
-      }
-      return row;
-    }));
-    byId('usage-note').textContent = windows.length ? (result.stale ? t('lastRecordedUsage') : '') : t('noUsage');
-  } catch (error) {
-    if (signedIn) byId('usage-note').textContent = error.message;
-  } finally { byId('usage-refresh').disabled = false; }
-}
-
 async function loadKeys() {
   try {
     const keys = await api('/api/passkeys');
@@ -5356,6 +5330,7 @@ function signedOut() {
   rightPanel.reset();
   notifications.resetAccount();
   pushSettings.reset();
+  usageSettings.reset();
   taskList.reset();
   listScroll.clear();
   stateFilters.reset();
@@ -5378,7 +5353,7 @@ function signedOut() {
   direction.querySelector('span').textContent = '';
   delete chatSpeed.dataset.speed;
   paintMessageSelection();
-  for (const id of ['outgoing-messages', 'messages', 'groups', 'usage-windows', 'key-list', 'usage-note',
+  for (const id of ['outgoing-messages', 'messages', 'groups', 'key-list',
     'detail-name', 'detail-context', 'detail-empty', 'terminal-pane',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
     'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
@@ -5900,7 +5875,6 @@ document.addEventListener('click', (event) => {
   event.preventDefault();
   event.stopImmediatePropagation();
 }, true);
-byId('usage-refresh').addEventListener('click', () => loadUsage(true));
 byId('large-touch-buttons').addEventListener('change', ({ currentTarget }) => {
   const enabled = currentTarget.checked;
   document.documentElement.toggleAttribute('data-large-touch-buttons', enabled);

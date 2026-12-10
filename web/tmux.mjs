@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
-import { readFile, readlink } from 'node:fs/promises';
+import { mkdir, readFile, readlink, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -46,7 +46,13 @@ const panelResizeAllowed = '#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_link
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
   .map((field) => '#{' + field + '}').join('|');
-const limitsFile = join(workbenchState, 'usage', 'codex-limits.json');
+const usageDirectory = join(workbenchState, 'usage');
+const limitsFile = join(usageDirectory, 'codex-limits.json');
+const usageLock = join(usageDirectory, 'codex.refresh-lock');
+const webLimitsFile = join(usageDirectory, 'codex-limits.web.json');
+const webUsageLock = join(usageDirectory, 'codex-limits.web-lock');
+const usageMaxAge = 600;
+const usageRefreshInterval = 60_000;
 const maxBytes = 384 * 1024;
 const ttl = 20_000;
 const sidebarStates = ['blocked', 'done', 'working', 'idle'];
@@ -197,6 +203,53 @@ function terminalModel(models, activeModel, controls) {
   return models.find((option) => option.id !== 'default' && matches(option)) || models.find(matches);
 }
 
+function validUsage(snapshot) {
+  const limits = snapshot?.payload?.rate_limits;
+  return Number.isFinite(snapshot?.updated_at) && snapshot.updated_at > 0 && !snapshot.stale
+    && [limits?.primary, limits?.secondary].some((window) =>
+      Number.isFinite(window?.used_percent) && Number.isFinite(window.window_minutes) && window.window_minutes > 0);
+}
+
+function readUsage(path) {
+  try {
+    const snapshot = readJson(path);
+    if (validUsage(snapshot)) return snapshot;
+  } catch {}
+}
+
+function latestUsage(memory) {
+  return [readUsage(limitsFile), readUsage(webLimitsFile)].reduce((latest, snapshot) =>
+    snapshot && (!latest || snapshot.updated_at >= latest.updated_at) ? snapshot : latest, memory);
+}
+
+async function publishUsage(snapshot, path, lock, retries) {
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try { await mkdir(lock); break; } catch (error) {
+        if (error.code !== 'EEXIST' || attempt === retries) return;
+        await delay(100);
+      }
+    }
+    try {
+      const cached = latestUsage(snapshot);
+      const previous = readUsage(path);
+      if (!previous || cached.updated_at > previous.updated_at) writeJson(path, cached);
+    } finally {
+      await rmdir(lock);
+    }
+  } catch {
+    // A failed disk write can still serve the fresh snapshot in this process.
+  }
+}
+
+async function saveUsage(snapshot) {
+  await mkdir(usageDirectory, { recursive: true }).catch(() => {});
+  // The native cache may be locked while its separate token scan runs.
+  await publishUsage(snapshot, webLimitsFile, webUsageLock, 10);
+  await publishUsage(snapshot, limitsFile, usageLock, 0);
+  return latestUsage(snapshot);
+}
+
 export class LocalNode {
   watches = new Map();
   recentSnapshot = null;
@@ -214,6 +267,8 @@ export class LocalNode {
   confirmationRead = null;
   refreshingUsage = null;
   refreshedUsage = null;
+  usageRefreshFailed = false;
+  nextUsageRefresh = 0;
   history = new History();
 
   constructor({ socket, core, usage, observeSnapshot = false, sharedTasks = false }) {
@@ -2334,25 +2389,39 @@ export class LocalNode {
     for (const id of this.watches.keys()) this.watchClose(id);
   }
 
-  async usage(refresh) {
+  async usage(refresh, automatic) {
+    const cached = this.refreshedUsage = latestUsage(this.refreshedUsage);
+    const now = Date.now();
+    let attempted = false;
     if (refresh && this.usageCommand) {
-      if (!this.refreshingUsage) {
+      const due = now >= this.nextUsageRefresh
+        && (!cached || now - cached.updated_at * 1_000 >= usageRefreshInterval);
+      if (!this.refreshingUsage && (!automatic || due)) {
         this.refreshingUsage = run('python3', [this.usageCommand], { env: this.env, timeout: 23_000, maxBuffer: 200_000 })
-          .then(({ stdout }) => JSON.parse(stdout)).finally(() => { this.refreshingUsage = null; });
+          .then(async ({ stdout }) => {
+            const snapshot = JSON.parse(stdout);
+            if (!validUsage(snapshot)) throw new Error('Codex returned no quota snapshot.');
+            const previous = this.refreshedUsage;
+            this.refreshedUsage = await saveUsage(previous?.updated_at >= snapshot.updated_at ? previous : snapshot);
+          }).then(
+            () => { this.usageRefreshFailed = false; },
+            () => { this.usageRefreshFailed = true; },
+          ).finally(() => {
+            this.nextUsageRefresh = Date.now() + usageRefreshInterval;
+            this.refreshingUsage = null;
+          });
       }
-      try {
-        this.refreshedUsage = await this.refreshingUsage;
-        return { ...this.refreshedUsage, stale: false };
-      } catch {
-        // Keep the last quota supplied by Workbench's usage cache.
+      if (this.refreshingUsage) {
+        attempted = true;
+        await this.refreshingUsage;
       }
     }
-    let cached = this.refreshedUsage;
-    try {
-      const disk = JSON.parse(await readFile(limitsFile, 'utf8'));
-      if (!cached || disk.updated_at > cached.updated_at) cached = disk;
-    } catch {}
-    return cached ? { ...cached, stale: refresh || Date.now() / 1000 - cached.updated_at > 600 } : null;
+    const latest = this.refreshedUsage = latestUsage(this.refreshedUsage);
+    if (!latest) return null;
+    const age = Date.now() - latest.updated_at * 1_000;
+    const stale = (refresh && (!this.usageCommand || (this.usageRefreshFailed && (attempted || age >= usageRefreshInterval))))
+      || age > usageMaxAge * 1_000;
+    return { ...latest, stale };
   }
 
   request(method, args) {
@@ -2414,7 +2483,7 @@ export class LocalNode {
       }
       case 'resize': return this.watchResize(args.watch, args.cols, args.rows);
       case 'close': return this.watchClose(args.watch);
-      case 'usage': return this.usage(args.refresh);
+      case 'usage': return this.usage(args.refresh, args.automatic);
       default: throw unsupportedNodeOperation();
     }
   }

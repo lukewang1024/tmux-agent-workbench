@@ -246,6 +246,120 @@ async function readyImage(locator) {
   }
 }
 
+function quota(updated_at, used_percent, stale = false) {
+  return { updated_at, stale, payload: {
+    rate_limits: { primary: { used_percent, window_minutes: 10080 } },
+  } };
+}
+
+test('visible Usage refreshes by clock and by hand, preserving newer readings', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin);
+  const { page, errors } = await harness.page();
+  const start = 1_800_000_000;
+  const methods = [];
+  let cached = quota(start, 40);
+  let fetched = quota(start + 60, 66);
+  let pendingRead;
+  await page.route('**/api/usage*', async (route) => {
+    const method = route.request().method();
+    const automatic = new URL(route.request().url()).searchParams.has('automatic');
+    methods.push(automatic ? 'automatic' : method);
+    if (method === 'GET' && pendingRead) {
+      const { started, release } = pendingRead;
+      pendingRead = undefined;
+      const previous = cached;
+      started.resolve();
+      await release.promise;
+      return route.fulfill({ json: previous }).catch(() => {});
+    }
+    return route.fulfill({ json: method === 'GET' ? cached : fetched });
+  });
+  await page.clock.install({ time: new Date(start * 1_000) });
+  await page.goto(origin);
+  const settings = page.locator('#settings-trigger');
+  const refresh = page.locator('#usage-refresh');
+  const waitForQuota = (remaining) => page.locator('#usage-windows meter[value="' + remaining + '"]').waitFor();
+  await page.locator('#modules').click();
+  await settings.click();
+  await waitForQuota(60);
+  assert.deepEqual(methods, ['GET']);
+
+  await page.clock.fastForward(60_001);
+  await waitForQuota(34);
+  assert.deepEqual(methods, ['GET', 'GET', 'automatic']);
+
+  const slowRead = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  pendingRead = slowRead;
+  try {
+    await page.clock.fastForward(60_001);
+    await bounded(slowRead.started.promise);
+    fetched = quota(start + 120, 88);
+    await refresh.click();
+    await waitForQuota(12);
+    assert.equal(methods.at(-1), 'POST');
+  } finally {
+    slowRead.release.resolve();
+  }
+
+  cached = quota(start, 40, true);
+  fetched = quota(start + 120, 88, true);
+  await page.clock.fastForward(60_001);
+  await page.locator('#usage-note').getByText('Last recorded usage', { exact: true }).waitFor();
+  assert.equal(await page.locator('#usage-windows meter').getAttribute('value'), '12');
+  assert.deepEqual(methods.slice(-2), ['GET', 'automatic']);
+
+  const suspend = (hidden) => page.evaluate((hidden) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  const count = methods.length;
+  await suspend(true);
+  await page.clock.fastForward(120_001);
+  assert.equal(methods.length, count);
+
+  cached = quota(start + 300, 0);
+  await suspend(false);
+  await waitForQuota(100);
+  await page.locator('#settings-close').click();
+  const afterClose = methods.length;
+  await page.clock.fastForward(180_001);
+  assert.equal(methods.length, afterClose);
+  assert.deepEqual(errors, []);
+});
+
+test('Usage viewers and denied refreshes fall back to read-only polling', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const start = 1_800_000_000;
+  for (const role of ['viewer', 'operator']) {
+    const harness = await browserFixture(browser, origin);
+    const { page, errors } = await harness.page();
+    const methods = [];
+    let cached = quota(start - 700, 40, true);
+    await page.route('**/api/session', (route) => route.fulfill({ json: { authenticated: true, role, nodes: ['local'] } }));
+    await page.route('**/api/usage*', (route) => {
+      const method = route.request().method();
+      methods.push(method);
+      return method === 'GET' ? route.fulfill({ json: cached })
+        : route.fulfill({ status: 403, json: { error: 'Access denied' } });
+    });
+    await page.clock.install({ time: new Date(start * 1_000) });
+    await page.goto(origin);
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    await page.locator('#usage-windows meter[value="60"]').waitFor();
+    await page.locator('#usage-refresh').waitFor({ state: 'hidden' });
+    const initial = role === 'viewer' ? ['GET'] : ['GET', 'POST', 'GET'];
+    if (role === 'operator') await page.waitForFunction(() => !document.querySelector('#usage-refresh').disabled);
+    cached = quota(start + 60, 70);
+    await page.clock.fastForward(60_001);
+    await page.locator('#usage-windows meter[value="30"]').waitFor();
+    assert.deepEqual(methods, [...initial, 'GET']);
+    assert.deepEqual(errors, []);
+    await harness.context.close();
+  }
+});
+
 test('browser confirms each external image or iframe and keeps local attachments', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { browser, origin } = await fixture(t);
   const harness = await browserFixture(browser, origin);

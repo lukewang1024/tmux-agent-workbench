@@ -341,6 +341,15 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await http(port, '/api/kanban/index', { headers: operate })).status, 403);
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
+  assert.equal((await http(port, '/api/usage', { headers: view })).status, 200);
+  assert.equal((await post('/api/usage', view, {})).status, 403);
+  assert.equal((await post('/api/usage?automatic=1', view, {})).status, 403);
+  assert.equal((await http(port, '/api/usage', { headers: operate })).status, 403);
+  assert.equal((await post('/api/usage?automatic=1', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 200);
+  assert.deepEqual(requests.filter(({ method }) => method === 'usage'), [
+    { method: 'usage', args: { refresh: false } },
+    { method: 'usage', args: { refresh: true, automatic: true } },
+  ]);
   const sensitive = 'private test data';
   const correction = { revision: 3, state: 'done', note: 'Verified the result' };
   const statusRoute = '/api/kanban/17/status';

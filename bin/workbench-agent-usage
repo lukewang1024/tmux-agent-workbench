@@ -108,15 +108,22 @@ build_cache() {
   case $agent in
     codex)
       label=Cdx
-      if workbench-codex-limits > "$state_dir/codex-limits.$$.json" 2>/dev/null &&
-         jq -e '.payload.rate_limits.primary != null or .payload.rate_limits.secondary != null' "$state_dir/codex-limits.$$.json" >/dev/null 2>&1; then
-        mv "$state_dir/codex-limits.$$.json" "$state_dir/codex-limits.json"
-        limit=$(format_limits < "$state_dir/codex-limits.json")
+      limits_cache=$state_dir/codex-limits.json
+      limits_tmp=$state_dir/codex-limits.$$.json
+      if workbench-codex-limits > "$limits_tmp" 2>/dev/null &&
+         jq -e '(.updated_at | type) == "number" and
+           (.payload.rate_limits.primary != null or .payload.rate_limits.secondary != null)' "$limits_tmp" >/dev/null 2>&1; then
+        if ! jq -e --slurpfile next "$limits_tmp" '(.updated_at | type) == "number" and
+          .updated_at >= $next[0].updated_at and
+          (.payload.rate_limits.primary != null or .payload.rate_limits.secondary != null)' "$limits_cache" >/dev/null 2>&1; then
+          mv "$limits_tmp" "$limits_cache"
+        fi
+        limit=$(format_limits < "$limits_cache")
       else
-        limit=$(format_limits 2>/dev/null < "$state_dir/codex-limits.json")
+        limit=$(format_limits 2>/dev/null < "$limits_cache")
         limit="${limit:-—} (stale)"
       fi
-      rm -f "$state_dir/codex-limits.$$.json"
+      rm -f "$limits_tmp"
       ;;
     claude)
       label=Cl
