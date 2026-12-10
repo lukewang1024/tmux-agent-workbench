@@ -95,7 +95,7 @@ def main():
         socket = str(root / 'tmux.sock')
         runtime = root / 'runtime'
         runtime.mkdir(mode=0o700)
-        node = shlex.quote(shutil.which('node'))
+        node = shlex.quote(subprocess.check_output(['node', '-p', 'process.execPath'], text=True).strip())
         codex = root / 'codex'
         codex.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "codex.js"))} "$@"\n')
         codex.chmod(0o700)
@@ -526,9 +526,11 @@ def main():
                 for command in ('tmux', 'env'):
                     (direct_commands / command).symlink_to(shutil.which(command))
                 direct_path = str(root) + os.pathsep + str(direct_commands)
+                anchor = tmux('new-session', '-dPF', '#{pane_id}|#{session_id}', '-s', 'bridge-reuse-fixture',
+                              'exec sleep 45')
+                caller, target = anchor.split('|')
+                tmux('set-option', '-t', target, 'default-shell', '/bin/sh')
                 try:
-                    anchor = tmux('display-message', '-pt', 'unmanaged:', '#{pane_id}|#{session_id}')
-                    caller, target = anchor.split('|')
                     for bridge in ('opencode-trae', 'pi-trae'):
                         saved_agent.write_text(json.dumps({'tool': bridge, 'model': 'workbench-trae/DeepSeek-V4.1-Flash'}))
                         launched = success(result(run([core, 'web-launch-agent', '--pane', caller,
@@ -538,6 +540,7 @@ def main():
                         assert '--model' not in entry['argv'], entry
                         tmux('kill-pane', '-t', launched)
                 finally:
+                    tmux('kill-session', '-t', target)
                     if previous_agent is None:
                         saved_agent.unlink(missing_ok=True)
                     else:
