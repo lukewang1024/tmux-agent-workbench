@@ -1052,7 +1052,7 @@ async function assertSheetAction(button, height) {
   if (height === 44) assert.ok(width >= 44);
 }
 
-test('Agent chat opens its unfinished tasks using board cards and the shared task detail', {
+test('Agent chat opens its unfinished tasks from Activities using board cards and the shared task detail', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const agent = (index, title, direction, expert = false) => ({
@@ -1090,11 +1090,14 @@ test('Agent chat opens its unfinished tasks using board cards and the shared tas
       const link = '/#completion=' + encodeURIComponent(JSON.stringify(['local', current.id, current.pane.key, current.thread]));
       const before = reads.length;
       await page.goto(origin + link);
-      const trigger = page.locator('#chat-tasks');
+      const trigger = page.getByRole('button', { name: 'Activities', exact: true });
       await trigger.waitFor();
+      assert.equal(await page.locator('#chat-tasks').count(), 0);
       assert.equal(reads.length, before);
       await trigger.click();
-      const panel = page.locator('#overlay .chat-tasks-panel');
+      const activities = page.locator('#overlay').getByRole('heading', { name: 'Activities', exact: true });
+      await activities.waitFor();
+      const panel = page.locator('#overlay .chat-activity-tasks');
       const review = panel.locator('.kanban-card').filter({ hasText: 'Review cleanup' });
       await review.waitFor();
       assert.equal(await panel.locator('.kanban-card').count(), mobile ? 1 : 2);
@@ -1862,7 +1865,7 @@ test('mobile chat reconnects its focused composer after a suspended IME or keybo
     await page.close();
   });
 
-test('chat activity shows both lists and refresh inserts late history in recorded order',
+test('Activities shows confirmations, queued messages, and tasks while late history keeps its recorded order',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
@@ -1897,6 +1900,9 @@ test('chat activity shows both lists and refresh inserts late history in recorde
       }
       if (url.pathname === '/api/history') return route.fulfill({ json: { messages: history, before: null } });
       if (url.pathname === '/api/chat-queue') return route.fulfill({ json: { thread, items: [{ text: 'Queued separately' }] } });
+      if (url.pathname === '/api/agent-tasks') return route.fulfill({ json: { tasks: [
+        { id: 12, title: 'Finish the rollout', state: 'in-progress', description: 'Check the release.' },
+      ] } });
       if (url.pathname === '/api/confirmations') {
         if (route.request().method() === 'GET') {
           if (url.searchParams.get('resolved') === '1') resolvedReads++;
@@ -1938,7 +1944,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await tooltip.getByText(agent.title, { exact: true }).waitFor();
     await agentTitle.evaluate((element) => { element.style.removeProperty('max-inline-size'); });
     await activityTrigger.hover();
-    await tooltip.getByText(/^Conversation activity/).waitFor();
+    await tooltip.getByText(/^Activities/).waitFor();
     assert.equal(await page.locator('#outgoing-messages').isVisible(), false);
     history = [user(20, 'Authoritative text that includes Old local preview'), ...history, { id: 50, role: 'assistant', text: 'Response' }];
     await page.locator('[data-history-id="50"]').waitFor();
@@ -1972,7 +1978,8 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await reopenWhileRefreshing(card);
     await card.click();
     await queue.getByText('Queued separately').waitFor();
-    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 2);
+    await activity.getByRole('link', { name: /Finish the rollout/ }).waitFor();
+    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 3);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
     await pending.getByRole('textbox').press('Enter');
@@ -2126,7 +2133,7 @@ test('original confirmation messages load older context and Back restores the sa
   }
 });
 
-test('Conversation activity tracks live blocked Executors and opens their terminal', {
+test('Activities tracks live blocked Executors and opens their terminal', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -2163,7 +2170,7 @@ test('Conversation activity tracks live blocked Executors and opens their termin
     const prompt = page.getByRole('button', { name: 'Compile Executor Blocked · Hook review' });
     await trigger.click();
     await page.getByRole('heading', { name: /Executors need attention/ }).waitFor();
-    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await trigger.getAttribute('aria-label'), 'Activities (1)');
     assert.equal(await page.locator('#messages').getByText('Build it.').count(), 1);
     assert.equal(await page.locator('#messages').getByText('Compile Executor').count(), 0);
     assert.equal(await page.locator('.chat-activity-panel').getByText(other.title).count(), 0);
@@ -2176,10 +2183,10 @@ test('Conversation activity tracks live blocked Executors and opens their termin
     await prompt.waitFor();
     blocked = false;
     await prompt.waitFor({ state: 'hidden' });
-    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity');
+    assert.equal(await trigger.getAttribute('aria-label'), 'Activities');
     blocked = true;
     await prompt.waitFor();
-    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await trigger.getAttribute('aria-label'), 'Activities (1)');
     assert.equal(await prompt.count(), 1);
   } finally {
     await page.close();

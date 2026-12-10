@@ -217,8 +217,7 @@ button:disabled { opacity: .51; cursor: default; }
 .chat-activity-trigger[data-queued] { color: var(--accent); }
 .chat-activity-trigger[data-pending], .record-confirmation-count, .confirmation-awaiting { color: var(--state-working); }
 #overlay:popover-open:has(.chat-activity-panel) { width: min(440px, 100% - 16px); }
-#overlay:popover-open:has(.chat-tasks-panel) { width: min(440px, 100% - 16px); }
-.chat-tasks-panel { display: grid; gap: 8px; min-width: 0; }
+.chat-activity-tasks { display: grid; gap: 8px; min-width: 0; }
 .kanban-card-state { flex: none; white-space: nowrap; }
 .chat-activity-panel { display: grid; gap: 12px; }
 .chat-activity-section { display: grid; min-width: 0; gap: 6px; }

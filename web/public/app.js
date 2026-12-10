@@ -226,8 +226,6 @@ const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
-const chatTasksTrigger = byId('chat-tasks');
-let openChatTasks;
 const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
@@ -3459,8 +3457,6 @@ function paintMessageSelection() {
   chatQueue.setTarget(activity.queue ? activity.target : null);
   paintChatActivity(activity);
   const showActions = !selecting && route === 'agents' && Boolean(active?.pane);
-  chatTasksTrigger.hidden = !showActions || !supportsChat() || !active.pane.key || (!localAccess && !sharedDirections);
-  chatTasksTrigger.disabled = disconnected;
   byId('chat-menu').hidden = !showActions;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || chatSession.transcript?.key !== conversationKey() || !chatSession.transcript.rows.size;
@@ -3482,10 +3478,12 @@ function chatActivityContext() {
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
   const queue = Boolean(available && activeFeatures().queue && active.thread);
+  const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections));
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
-  const target = confirmations || queue || blocked.length ? chatTarget() : null;
-  return { confirmations, queue, blocked, target, key: target && JSON.stringify([target, active.confirmationThread, queue]) };
+  const target = confirmations || queue || tasks || blocked.length ? chatTarget() : null;
+  return { confirmations, queue, tasks, blocked, target,
+    key: target && JSON.stringify([target, active.confirmationThread, queue, tasks]) };
 }
 
 function paintChatActivity({ confirmations, queue, blocked, target, key } = chatActivityContext()) {
@@ -3737,28 +3735,22 @@ function taskPreviewText(text) {
   return content.content.textContent.replace(/\s+/g, ' ').trim();
 }
 
-function showChatTasks() {
-  if (chatTasksTrigger.hidden || disconnected) return;
-  const target = chatTarget();
-  const key = JSON.stringify(target);
-  const panel = make('div', 'chat-tasks-panel');
+function mountActivityTasks(activity, target, current) {
+  const panel = make('div', 'chat-activity-tasks');
+  const badge = chatActivitySection(activity, 'agentTasks', 'kanban', panel);
+  badge.hidden = true;
   const status = make('p', 'sheet-note', t('kanbanLoading'));
   status.setAttribute('role', 'status');
   panel.append(status);
   let fingerprint;
   let lastRead;
   let reading = false;
-  function current() {
-    return mainSheet.isOpen && mainSheet.invoker === chatTasksTrigger
-      && !chatTasksTrigger.hidden && !disconnected && panel.isConnected && active?.pane?.key
-      && JSON.stringify(chatTarget()) === key;
-  }
   const options = {
     t, machineName, openAssignee: openKanbanAssignee, previewText: taskPreviewText, showState: true,
     openTask(task) {
       if (!current()) return;
       closeSheet();
-      showKanbanTask(task, chatTasksTrigger, { scoped: true });
+      showKanbanTask(task, chatActivityTrigger, { scoped: true });
     },
   };
   async function load(force = false) {
@@ -3771,6 +3763,8 @@ function showChatTasks() {
       const next = JSON.stringify(tasks);
       if (fingerprint === next) return;
       fingerprint = next;
+      badge.textContent = tasks.length || '';
+      badge.hidden = !tasks.length;
       const focusHref = panel.contains(document.activeElement)
         ? document.activeElement.closest('a')?.getAttribute('href') : null;
       status.textContent = t('agentTasksEmpty');
@@ -3784,13 +3778,11 @@ function showChatTasks() {
       reading = false;
     }
   }
-  showSheet(t('agentTasks'), [panel], { anchor: chatTasksTrigger, trigger: chatTasksTrigger, adaptive: true });
-  openChatTasks = { current, refresh: load };
-  load(true);
+  return load;
 }
 
 function showChatActivity(confirmationId) {
-  const { confirmations, queue, target, key } = chatActivityContext();
+  const { confirmations, queue, tasks, target, key } = chatActivityContext();
   if (!target || disconnected) return;
   let board;
   if (confirmations) {
@@ -3806,13 +3798,23 @@ function showChatActivity(confirmationId) {
   const blockedBadge = chatActivitySection(panel, 'workbenchAttention', 'bell', blockedList);
   const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
   const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
-  openChatActivity = { key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, refresh: board?.refresh };
+  const current = () => openChatActivity?.panel === panel && panel.isConnected && !disconnected
+    && mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger && chatActivityContext().key === key;
+  const refreshTasks = tasks ? mountActivityTasks(panel, target, current) : null;
+  openChatActivity = {
+    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge,
+    refresh() {
+      if (!current()) return;
+      board?.refresh();
+      refreshTasks?.();
+    },
+  };
   showSheet(t('chatActivity'), [panel], {
     anchor: chatActivityTrigger, trigger: chatActivityTrigger, adaptive: true,
   });
   paintChatActivity();
   if (confirmationId) board?.focus(confirmationId);
-  board?.refresh();
+  openChatActivity?.refresh();
   if (queue) {
     chatQueue.paint();
     chatQueue.refresh(true);
@@ -5376,7 +5378,6 @@ byId('chat-menu').addEventListener('click', (event) => {
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
-chatTasksTrigger.addEventListener('click', showChatTasks);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => {
@@ -5891,8 +5892,4 @@ setInterval(() => {
     if (!disconnected) chatQueue.refresh();
   }
   if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh?.();
-  if (openChatTasks) {
-    if (openChatTasks.current()) openChatTasks.refresh();
-    else openChatTasks = null;
-  }
 }, 3000);
