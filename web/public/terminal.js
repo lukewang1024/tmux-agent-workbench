@@ -4,8 +4,15 @@ const terminalKeys = {
   Esc: '\x1b', Tab: '\t', '↑': '\x1b[A', '↓': '\x1b[B', '←': '\x1b[D', '→': '\x1b[C',
   Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
 };
+const terminalFontSize = 13;
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
+
+function fitDimensions(fit) {
+  const size = fit.proposeDimensions();
+  if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return;
+  return { cols: Math.max(24, Math.min(360, size.cols)), rows: Math.max(6, Math.min(160, size.rows)) };
+}
 
 function terminalTheme() {
   const colors = getComputedStyle(document.documentElement);
@@ -70,7 +77,7 @@ export class TerminalView {
     if (this.#current?.key === key) return;
     this.close();
     const xterm = new window.Terminal({
-      cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows), fontSize: 13,
+      cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows), fontSize: terminalFontSize,
       cursorBlink: false, scrollback: 2000, theme: terminalTheme(), disableStdin: true, cursorInactiveStyle: 'outline',
     });
     const fit = new window.FitAddon.FitAddon();
@@ -80,11 +87,16 @@ export class TerminalView {
     // tmux answers CSI 6 n itself, but also includes the query in control-mode output.
     // A second reply from xterm would be sent to the pane as keyboard input.
     xterm.parser.registerCsiHandler({ final: 'n' }, (params) => params.length === 1 && params[0] === 6);
-    xterm.open(this.#screen);
+    if (this.#options.sidePanel) {
+      current.surface = this.#screen.appendChild(document.createElement('div'));
+      current.surface.className = 'terminal-surface';
+    }
+    xterm.open(current.surface || this.#screen);
+    if (current.surface) current.grid = current.surface.querySelector('.xterm-screen');
     xterm.onData((data) => this.#sendKeys(data));
     xterm.attachCustomKeyEventHandler((event) => !shortcuts.copyTerminal(event));
-    current.observer = new ResizeObserver(() => this.#fit(current));
-    current.observer.observe(this.#screen);
+    current.observer = new ResizeObserver(() => current.surface ? this.#schedulePanelFit(current) : this.#fit(current));
+    current.observer.observe(current.surface || this.#screen);
     this.#paint('connecting');
     this.resume();
   }
@@ -94,6 +106,8 @@ export class TerminalView {
     if (!current) return;
     this.#current = null;
     clearTimeout(current.retry);
+    clearTimeout(current.resizeTimer);
+    cancelAnimationFrame(current.fitFrame);
     current.observer.disconnect();
     current.socket?.close();
     current.xterm.dispose();
@@ -107,9 +121,12 @@ export class TerminalView {
         || [WebSocket.OPEN, WebSocket.CONNECTING].includes(current.socket?.readyState)) return;
     clearTimeout(current.retry);
     current.ready = current.writable = current.ctrl = current.alt = false;
+    current.panelResizable = false;
+    current.requestedSize = undefined;
     this.#paint('connecting');
     const url = new URL('/api/terminal', location.href);
     url.search = new URLSearchParams({ node: current.node, pane: current.pane.key });
+    if (current.surface) url.searchParams.set('panel', 'preview');
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url);
     current.socket = socket;
@@ -117,6 +134,11 @@ export class TerminalView {
       if (this.#current !== current || current.socket !== socket) return;
       const packet = JSON.parse(event.data);
       if (packet.error) { this.#options.reportError(packet.error); return; }
+      if (typeof packet.panelResizable === 'boolean' && packet.panelResizable !== current.panelResizable) {
+        current.panelResizable = packet.panelResizable;
+        current.requestedSize = undefined;
+        if (current.surface) this.#schedulePanelFit(current);
+      }
       if (typeof packet.initial === 'string') {
         current.ready = true;
         current.resizable = packet.resizable;
@@ -124,6 +146,7 @@ export class TerminalView {
         current.xterm.reset();
         current.xterm.write(decode(packet.initial));
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
+        if (current.surface) this.#schedulePanelFit(current);
         if (current.takeOnReady) this.takeInput();
       }
       if (packet.data) current.xterm.write(decode(packet.data));
@@ -131,8 +154,12 @@ export class TerminalView {
         current.writable = packet.writable;
         current.xterm.options.disableStdin = !current.writable;
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
+        if (current.surface) {
+          current.requestedSize = undefined;
+          this.#schedulePanelFit(current);
+        }
         if (current.writable) {
-          this.#fit(current);
+          if (!current.surface) this.#fit(current);
           if (!this.#options.mobile.matches) current.xterm.focus();
         }
       }
@@ -142,6 +169,7 @@ export class TerminalView {
       current.writable = current.ready = false;
       current.xterm.options.disableStdin = true;
       this.#paint('disconnected');
+      if (current.surface) this.#schedulePanelFit(current);
       if (event.code === 4001) this.#options.requirePasskey();
       else current.retry = setTimeout(() => this.resume(), 2000);
     });
@@ -168,12 +196,47 @@ export class TerminalView {
 
   #fit(current) {
     if (this.#current !== current || !current.resizable || !current.writable || !this.#options.available()) return;
-    const dimensions = current.fit.proposeDimensions();
-    if (!dimensions || !Number.isFinite(dimensions.cols) || !Number.isFinite(dimensions.rows)) return;
-    const cols = Math.max(24, Math.min(360, dimensions.cols));
-    const rows = Math.max(6, Math.min(160, dimensions.rows));
+    const dimensions = fitDimensions(current.fit);
+    if (!dimensions) return;
+    const { cols, rows } = dimensions;
     if (cols === current.xterm.cols && rows === current.xterm.rows) return;
     if (this.#send({ type: 'resize', cols, rows })) current.xterm.resize(cols, rows);
+  }
+
+  #schedulePanelFit(current) {
+    cancelAnimationFrame(current.fitFrame);
+    current.fitFrame = requestAnimationFrame(() => this.#fitPanel(current));
+  }
+
+  #fitPanel(current) {
+    clearTimeout(current.resizeTimer);
+    if (this.#current !== current || !current.ready || !this.#options.available()) return;
+    const { surface, grid, xterm } = current;
+    const width = surface.clientWidth;
+    const height = surface.clientHeight;
+    if (!width || !height) return;
+    // A fixed tmux grid keeps its rows and columns. Change the cell size
+    // within readable bounds and let the panel scroll when it still overflows.
+    if (!current.cell && grid.offsetWidth && grid.offsetHeight) {
+      current.cell = { width: grid.offsetWidth / xterm.cols, height: grid.offsetHeight / xterm.rows };
+    }
+    if (!current.panelResizable || !current.writable) {
+      if (!current.cell) return;
+      const scale = Math.min(width / (current.cell.width * xterm.cols), height / (current.cell.height * xterm.rows));
+      xterm.options.fontSize = Math.max(9, Math.min(20, Math.floor(terminalFontSize * scale)));
+      return;
+    }
+    xterm.options.fontSize = terminalFontSize;
+    const dimensions = fitDimensions(current.fit);
+    if (!dimensions) return;
+    const { cols, rows } = dimensions;
+    const size = cols + 'x' + rows;
+    if (size === current.requestedSize || (cols === xterm.cols && rows === xterm.rows)) return;
+    current.resizeTimer = setTimeout(() => {
+      if (this.#current === current && current.panelResizable && this.#send({ type: 'resize', cols, rows })) {
+        current.requestedSize = size;
+      }
+    }, 80);
   }
 
   #send(packet) {
@@ -238,7 +301,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   error.setAttribute('role', 'status');
   error.hidden = true;
   page.prepend(error);
-  const view = new TerminalView(page, { ...options, reportError(message) {
+  const view = new TerminalView(page, { ...options, sidePanel: true, reportError(message) {
     error.textContent = message;
     error.hidden = false;
   } });

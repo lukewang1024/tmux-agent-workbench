@@ -34,6 +34,12 @@ const paneFormat = [
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
   '@workbench_direction_host_owner', 'pane_mode', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
+// Ordinary clients can determine the size of any window in their session.
+// Workbench's control-mode observers opt out with ignore-size.
+const sizeObserver = '#{&&:#{client_control_mode},#{m:*ignore-size*,#{client_flags}}}';
+const panelClients = '#{L:#{?#{==:#{client_session},#{session_name}},#{?' + sizeObserver + ',o,c},}}';
+// Require an observer so tmux builds without the client loop fail closed.
+const panelResizeAllowed = '#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}},#{m/r:^o+$,' + panelClients + '}}';
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
   .map((field) => '#{' + field + '}').join('|');
@@ -554,10 +560,13 @@ export class LocalNode {
     return pane;
   }
 
-  async verify(target, location = target.pane) {
+  async verify(target, location = target.pane, sidePanel = false) {
     let current;
     try {
-      current = paneFrom((await this.tmux(['display-message', '-p', '-t', location, paneFormat])).trimEnd());
+      const format = sidePanel ? panelResizeAllowed + '|' + paneFormat : paneFormat;
+      const line = (await this.tmux(['display-message', '-p', '-t', location, format])).trimEnd();
+      current = paneFrom(sidePanel ? line.slice(line.indexOf('|') + 1) : line);
+      if (current && sidePanel) current.panelResizable = line.startsWith('1|');
     } catch {
       throw new Failure(404, 'Pane closed or no longer accessible.');
     }
@@ -2034,7 +2043,7 @@ export class LocalNode {
   }
 
   async screen(watch, current) {
-    current ??= await this.verify(watch.pane);
+    current ??= await this.verify(watch.pane, undefined, watch.sidePanel);
     const capture = ['capture-pane', '-p', '-e', '-t', current.pane];
     let text;
     if (current.terminalMode && this.modeCapture !== false) {
@@ -2050,17 +2059,19 @@ export class LocalNode {
     const initial = Buffer.from('\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');
     watch.pane = current;
     watch.modeFrame = current.terminalMode ? initial : undefined;
-    return { initial, seq: watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable };
+    return { initial, seq: watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable,
+      panelResizable: current.panelResizable };
   }
 
-  async watchOpen(key) {
+  async watchOpen(key, sidePanel) {
     if (this.watches.size >= 20) throw new Failure(429, 'Too many open terminals.');
     const pane = await this.pane(key);
     const id = secret();
     const stream = spawn('tmux', this.arguments(['-C', 'attach-session', '-f', 'ignore-size', '-t', pane.session]), {
       env: this.env, stdio: ['pipe', 'pipe', 'ignore'],
     });
-    const watch = { pane, stream, frames: [], seq: 0, bytes: 0, seen: Date.now(), checked: Date.now(), closed: false, ready: false };
+    const watch = { pane, stream, sidePanel, frames: [], seq: 0, bytes: 0, seen: Date.now(), checked: Date.now(),
+      closed: false, ready: false };
     this.watches.set(id, watch);
     let remaining = Buffer.alloc(0);
     const prefix = Buffer.from('%output ' + pane.pane + ' ');
@@ -2097,23 +2108,26 @@ export class LocalNode {
 
   async watchRead(id, after) {
     const watch = this.watchFor(id);
+    let panelResizable;
     if (Date.now() - watch.checked >= 1200) {
-      const current = await this.verify(watch.pane);
+      watch.checked = Date.now();
+      const current = await this.verify(watch.pane, undefined, watch.sidePanel);
       const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols
         || current.terminalMode !== watch.pane.terminalMode;
+      if (current.panelResizable !== watch.pane.panelResizable) panelResizable = current.panelResizable;
       watch.pane = current;
-      watch.checked = Date.now();
       if (changed || current.terminalMode) {
         const previous = watch.modeFrame;
         const frame = await this.screen(watch, current);
         if (changed || frame.initial !== previous) return frame;
       }
     }
-    if (watch.pane.terminalMode) return { seq: watch.seq, data: '' };
+    if (watch.pane.terminalMode) return { seq: watch.seq, data: '', panelResizable };
     if (after < (watch.frames[0]?.seq || watch.seq + 1) - 1) return this.screen(watch);
     const frames = watch.frames.filter((frame) => frame.seq > after);
-    if (!frames.length) return { seq: watch.seq, data: '' };
-    return { seq: frames.at(-1).seq, data: Buffer.concat(frames.map((frame) => frame.chunk)).toString('base64') };
+    if (!frames.length) return { seq: watch.seq, data: '', panelResizable };
+    return { seq: frames.at(-1).seq, data: Buffer.concat(frames.map((frame) => frame.chunk)).toString('base64'),
+      panelResizable };
   }
 
   cancelPaneMode(target, mode) {
@@ -2147,17 +2161,35 @@ export class LocalNode {
   }
 
   async watchResize(id, cols, rows) {
-    const pane = await this.verify(this.watchFor(id).pane);
-    if (!pane.resizable || !Number.isInteger(cols) || !Number.isInteger(rows)
+    const watch = this.watchFor(id);
+    const pane = await this.verify(watch.pane, undefined, watch.sidePanel);
+    if (!Number.isInteger(cols) || !Number.isInteger(rows)
          || cols < 24 || cols > 360 || rows < 6 || rows > 160) return {};
-    await this.tmux(['resize-window', '-t', pane.window, '-x', String(cols), '-y', String(rows)]);
+    const resize = ['resize-window', '-t', pane.window, '-x', String(cols), '-y', String(rows)];
+    if (watch.sidePanel) {
+      if (!pane.panelResizable || (pane.cols === cols && pane.rows === rows)) return {};
+      // resize-window switches tmux to manual sizing. Reapply the prior policy
+      // so a client that later attaches can size the window normally.
+      const policy = (await this.tmux(['show-options', '-wqv', '-t', pane.window, 'window-size'])).trim();
+      if (policy && !['largest', 'smallest', 'manual', 'latest'].includes(policy)) return {};
+      const restore = policy ? ['set-option', '-w', '-t', pane.window, 'window-size', policy]
+        : ['set-option', '-wu', '-t', pane.window, 'window-size'];
+      if (watch.closed) return {};
+      // Recheck in tmux's command queue in case a client attached or the
+      // window was split while the browser's resize was in flight.
+      await this.tmux(['if-shell', '-F', '-t', pane.pane, panelResizeAllowed, [...resize, ';', ...restore].join(' ')]);
+      watch.checked = 0;
+    } else if (pane.resizable) await this.tmux(resize);
     return {};
   }
 
   watchClose(id) {
     const watch = this.watches.get(id);
     this.watches.delete(id);
-    watch?.stream.kill();
+    if (watch) {
+      watch.closed = true;
+      watch.stream.kill();
+    }
     return {};
   }
 
@@ -2240,7 +2272,7 @@ export class LocalNode {
       case 'exit-terminal-mode': return this.exitTerminalMode(args);
       case 'create': return this.create(args.split, args.session, args.anchor);
       case 'create-session': return this.createSession(args.name);
-      case 'open': return this.watchOpen(args.pane);
+      case 'open': return this.watchOpen(args.pane, args.sidePanel === true);
       case 'read': return this.watchRead(args.watch, args.after);
       case 'input': {
         const submit = args.submit === true && typeof args.data === 'string' && args.data.endsWith('\r');

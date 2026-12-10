@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -2967,6 +2968,159 @@ test('a short watched terminal fills the unused area with its theme background',
       assert.equal(surface.background, surface.themedBackground);
     } finally { await page.close(); }
   }
+});
+
+test('the side Terminal fits an independent tmux window and preserves a shared window', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-side-terminal-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => {
+    local.close();
+    await tmux('kill-server').catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  });
+  const shell = 'stty -echo; while :; do printf "\\033[2J\\033[H%s\\r\\n%s\\033[3;6H" "$1" "$(stty size)"; IFS= read -r line || exit; done';
+  await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'First', '-x', '90', '-y', '34',
+    '/bin/sh', '-c', shell, 'fixture', 'First pane');
+  await tmux('new-window', '-d', '-t', 'sandbox:1', '-n', 'Second', '/bin/sh', '-c', shell, 'fixture', 'Second pane');
+  await tmux('set-option', '-p', '-t', 'sandbox:1.0', '@workbench-web-pane', 'window');
+  await tmux('set-option', '-w', '-t', 'sandbox:1', 'window-size', 'smallest');
+  const [first, second] = (await local.panes()).sort((a, b) => a.windowIndex - b.windowIndex);
+  const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane: first };
+  const session = { id: first.session, title: 'Sandbox', pane: first, agentCount: 1,
+    windows: [first, second].map((pane) => ({ id: pane.window, index: pane.windowIndex, title: pane.windowName, panes: [pane] })) };
+  const requests = [];
+  const request = local.request.bind(local);
+  local.request = (method, args) => {
+    if (method === 'resize') requests.push([args.cols, args.rows]);
+    return ['open', 'read', 'resize', 'close', 'input'].includes(method) ? request(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const page = await browser.newPage({ viewport: { width: 1560, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+      Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+        constructor(options) {
+          super(options);
+          window.testTerminal = this;
+        }
+      } });
+    } });
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: {
+    nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }],
+  } }));
+  const geometry = async (pane = first) =>
+    (await tmux('display-message', '-p', '-t', pane.pane, '#{pane_width} #{pane_height}')).split(' ').map(Number);
+  const webGeometry = () => page.evaluate(() => [window.testTerminal.cols, window.testTerminal.rows]);
+  const waitForGrid = (expected) => page.waitForFunction(([cols, rows]) =>
+    window.testTerminal?.cols === cols && window.testTerminal?.rows === rows, expected);
+  const waitForFit = () => page.waitForFunction(() => {
+    const term = window.testTerminal;
+    const surface = term?.element?.parentElement;
+    const grid = surface?.querySelector('.xterm-screen');
+    if (!grid || term.options.fontSize !== 13) return false;
+    const spareWidth = surface.clientWidth - grid.offsetWidth;
+    const spareHeight = surface.clientHeight - grid.offsetHeight;
+    return spareWidth >= 0 && spareWidth <= 24 && spareHeight >= 0 && spareHeight <= 16;
+  });
+  const checkScreen = async (label, size) => {
+    await page.waitForFunction(({ label, size }) => {
+      const buffer = window.testTerminal?.buffer.active;
+      return buffer?.getLine(buffer.baseY)?.translateToString(true) === label && buffer.cursorX === 5 && buffer.cursorY === 2
+        && (!size || buffer.getLine(buffer.baseY + 1)?.translateToString(true) === size);
+    }, { label, size });
+  };
+  const terminal = page.locator('#link-panel .side-terminal');
+  const separator = page.locator('[data-resize-panel="preview"]');
+  const open = async () => {
+    await page.locator('#chat-menu').click();
+    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
+  };
+  const enable = () => terminal.getByRole('button', { name: 'Enable input' }).click();
+  const drag = async (delta) => {
+    const { x, y, width, height } = await separator.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2 + delta, y + height / 2, { steps: 8 });
+    await page.mouse.up();
+  };
+  await page.goto(origin + '/agents');
+  await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+  await open();
+  await checkScreen('First pane');
+  await separator.press('Home');
+  assert.deepEqual(await geometry(), [90, 34]);
+  assert.deepEqual(await webGeometry(), [90, 34]);
+  assert.equal(requests.length, 0);
+
+  await enable();
+  await waitForFit();
+  const narrow = await geometry();
+  assert.deepEqual(await webGeometry(), narrow);
+  assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
+  await drag(-270);
+  await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
+  await waitForFit();
+  const wide = await geometry();
+  assert.deepEqual(await webGeometry(), wide);
+  assert.ok(wide[0] > narrow[0]);
+  await page.setViewportSize({ width: 390, height: 710 });
+  await waitForFit();
+  const phone = await geometry();
+  assert.deepEqual(await webGeometry(), phone);
+  assert.ok(phone[0] < wide[0] && phone[1] < wide[1]);
+  await terminal.getByRole('button', { name: 'Enter', exact: true }).click();
+  await checkScreen('First pane', phone[1] + ' ' + phone[0]);
+
+  await terminal.getByRole('button', { name: 'Release input' }).click();
+  await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
+  const requestCount = requests.length;
+  await page.setViewportSize({ width: 1560, height: 900 });
+  await page.locator('#close-link-panel').click();
+  await open();
+  await checkScreen('First pane');
+  assert.deepEqual(await geometry(), phone);
+  assert.equal(requests.length, requestCount);
+  await terminal.getByRole('button', { name: /Windows and Panes/ }).click();
+  await page.locator('#picker-options').getByRole('button', { name: /Second/ }).click();
+  await checkScreen('Second pane');
+  await enable();
+  await waitForFit();
+  assert.deepEqual(await webGeometry(), await geometry(second));
+  assert.equal(await tmux('show-options', '-wqv', '-t', second.window, 'window-size'), 'smallest');
+
+  await tmux('select-window', '-t', second.window);
+  const external = spawn('tmux', ['-S', socket, '-C', 'attach-session', '-t', first.session], {
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  const exited = once(external, 'exit');
+  try {
+    external.stdin.write('refresh-client -C 110x31\n');
+    await waitForGrid([110, 31]);
+    const sharedRequestCount = requests.length;
+    await separator.press('Home');
+    await page.waitForFunction(() => window.testTerminal.options.fontSize === 9);
+    await tmux('send-keys', '-t', second.pane, 'Enter');
+    await checkScreen('Second pane', '31 110');
+    assert.deepEqual(await geometry(second), [110, 31]);
+    assert.equal(requests.length, sharedRequestCount);
+    external.stdin.write('refresh-client -C 84x23\n');
+    await waitForGrid([84, 23]);
+    assert.deepEqual(await geometry(second), [84, 23]);
+  } finally {
+    external.stdin.end();
+    await exited;
+  }
+  await waitForFit();
+  assert.deepEqual(await webGeometry(), await geometry(second));
 });
 
 test('the Codex composer waits for native input and the More menu opens Terminal', {

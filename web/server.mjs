@@ -1377,8 +1377,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const connection = randomUUID();
     const log = (event, status) => audit.record({ event: 'terminal.' + event, node: machineId, actor: principal, client: source, status });
     const pane = request.searchParams.get('pane');
+    const sidePanel = request.searchParams.get('panel') === 'preview';
     const lease = machineId + ':' + pane;
     let watch;
+    let panelResizeSupported = false;
     let closeWatch;
     let sequence = 0;
     let reading = false;
@@ -1407,7 +1409,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       try {
         const result = await node(machineId).request('read', { watch, after: sequence });
         sequence = result.seq;
-        if (valid() && (result.initial || result.data)) send(result);
+        if (valid() && (result.initial || result.data || typeof result.panelResizable === 'boolean')) send(result);
       } catch (error) {
         report(error);
         socket.close(1011, 'Terminal connection lost');
@@ -1461,7 +1463,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
             const submit = packet.submit === true && typeof packet.data === 'string';
             const data = submit ? packet.data + '\r' : packet.data;
             await node(machineId).request('input', { watch, data, bracketed: packet.bracketed === true, submit });
-          } else {
+          } else if (!sidePanel || panelResizeSupported) {
             await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });
           }
         }
@@ -1475,13 +1477,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!valid()) throw new Failure(401, 'Session expired.');
       if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid Pane.');
       const target = node(machineId);
-      const opened = await target.request('open', { pane });
+      const opened = await target.request('open', { pane, ...(sidePanel && { sidePanel: true }) });
       closeWatch = () => Promise.resolve(target.request('close', { watch: opened.watch })).catch(() => {});
       if (!valid() || socket.readyState !== WebSocket.OPEN) { closeWatch(); return; }
       watch = opened.watch;
+      panelResizeSupported = typeof opened.panelResizable === 'boolean';
       sequence = opened.seq;
       log('open', 200);
-      send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable });
+      send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable,
+        panelResizable: opened.panelResizable });
     }).catch((error) => {
       log('open', error.status || 502);
       report(error);
