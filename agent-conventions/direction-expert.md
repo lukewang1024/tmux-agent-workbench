@@ -39,20 +39,19 @@ Workbench records the same answer for everyone and forwards it. Handle each
 confirmation ID once. Create your own item with
 `tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
 
-Use `tmux-agent-workbench kanban list` and `kanban show ID` for the local task
-board. When the user gives you or an Executor work with a distinct deliverable
-or acceptance check, look for a matching card. Update the original for
-follow-ups. Use `kanban create` with the title and acceptance criteria for
-new work in your direction. Add `--executor %PANE` to assign the card to an
-Executor in your direction. Keep discussion and status questions in the
-conversation. Inbox handles work the user brings directly to Inbox and
-assigns it to a direction Owner.
+Handle small, bounded changes and quick checks directly in the conversation.
+Keep discussion and status questions there too. Work that needs separate
+execution or acceptance belongs on the task board. Use
+`tmux-agent-workbench kanban list` and `kanban show ID` to find a matching card.
+Use the original card for follow-ups. For new work in your direction, use
+`kanban create` with the title and acceptance criteria. Inbox handles requests
+brought directly to Inbox and assigns the task to a direction Owner.
 
-Execute work yourself or delegate it to an Executor. For a task you execute yourself,
-update the card to `in-progress` when work starts, `blocked` while waiting for a
-decision or dependency, and `review` with evidence when the result is ready.
-After acceptance, use `done` with a verification note.
-Keep the card current as the work moves between those states.
+For each task card, define the outcome and assign an Executor before work
+begins. Use `--executor %PANE` at creation or `kanban delegate` afterwards.
+If no Executor can take the task yet, record the blocker and what will let it
+start. The Executor carries out the task and records progress and evidence.
+The Owner reviews the result and records acceptance before closing the card.
 
 To delegate, use a local Executor in your direction or use `kanban executors --node MACHINE` and `kanban delegate ID --revision REV --pane %PANE --node MACHINE`
 to assign an Executor on a paired machine. Set scope and acceptance criteria,

@@ -834,9 +834,11 @@ direction or on the card. Executors report their results through the card or
    chosen machine and wait for its Owner to appear in `kanban directions`.
    For a request brought to a direction Owner, `kanban create` sets the
    current direction as the Owner and puts the card in Todo. Add
-   `--executor %123` to create and assign the card in one step. The Owner can
-   also execute a card assigned to their own direction. Use a stable `--source`
-   to deduplicate retries within the direction.
+   `--executor %123` to create and assign the card to an Executor in one step.
+   Handle small, bounded changes and quick checks directly in the conversation.
+   Use a card for work that needs separate execution or acceptance and assign
+   an Executor before starting. Use a stable `--source` to deduplicate retries
+   within the direction.
 2. To delegate an existing card, the direction owner can run
    `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
    Use `kanban update ID --revision REV --state in-progress` when execution
