@@ -220,9 +220,25 @@ const traePermissions = Object.freeze({
   },
 });
 
+const traeRecordedPermission = {
+  askForApproval: 'default', approveForMe: 'auto', yolo: 'full-access',
+};
+
 const traeControls = Object.freeze({
   models: (node, entry, options) => node.traeConversationModels(entry, options),
   read: traeStatus,
+  async observe(node, entry, _summary, screen) {
+    const visible = screen && traeStatus(screen);
+    if (visible?.model && visible.permission) return visible;
+    const recorded = await node.history.latestTraeSettings(node.agentHistories.get(entry)).catch(() => null);
+    if (!recorded) return visible;
+    const mode = recorded.permission?.mode;
+    const permissionId = Object.hasOwn(traeRecordedPermission, mode) ? traeRecordedPermission[mode] : undefined;
+    const permission = traeModernPermissions.find(({ id }) => id === permissionId);
+    const model = visible?.model || recorded.model;
+    const effort = visible?.effort ?? (model === recorded.model ? recorded.effort : null);
+    return { ...visible, model, effort, permission: visible?.permission || permission };
+  },
   matchesModel: (option, model) => [option.id, option.label].some((name) => name?.toLowerCase() === model.toLowerCase()),
   async changeModel(menu, { id, label, effortLabelKey }, effort) {
     const picker = await menu.open('/model', traeModelMenu);

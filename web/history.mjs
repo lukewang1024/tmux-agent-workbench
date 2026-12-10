@@ -294,7 +294,8 @@ async function bindTraeCanonical({ id, filename }, identity) {
     name, info: await stat(name).catch(() => null),
     handles: descriptors.filter((item) => item.name === name).map(({ fd }) => fd),
   })));
-  const verify = async () => {
+  const verify = async (rolloutFile) => {
+    if (rolloutFile && !sameFile(files[0].info, await rolloutFile.stat())) return false;
     const current = linux ? null : (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
     const unchanged = await Promise.all(files.map(async ({ name, info, handles }) => {
       if (!sameFile(info, await stat(name).catch(() => null))) return false;
@@ -843,18 +844,26 @@ export class History {
     return (await this.#latestContext(id))?.settings ?? null;
   }
 
+  async latestTraeSettings(source) {
+    if (source?.format !== 'trae-canonical' || source.binding?.id !== source.id) return null;
+    return (await this.#latestContext(source.id, source))?.settings ?? null;
+  }
+
   async previewRoots(id) {
     return (await this.#latestContext(id))?.roots ?? [];
   }
 
-  async #latestContext(id) {
-    const file = await open(await this.locate(id), 'r');
+  async #latestContext(id, source) {
+    const key = source ? source.filename : id;
+    const file = source ? await open(source.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+      : await open(await this.locate(id), 'r');
     try {
+      if (source && !await source.binding.verify(file)) return null;
       const { size, ino, mtimeMs } = await file.stat();
-      const cached = this.#settings.get(id);
+      const cached = this.#settings.get(key);
       if (cached?.ino === ino && cached.size === size && cached.mtimeMs === mtimeMs) return cached.value;
       const meta = await rolloutMetadata(file);
-      if (meta?.id !== id) return null;
+      if (source ? !traeThreadMatches(meta, id) : meta?.id !== id) return null;
       const start = Math.max(0, size - maxRead);
       const data = Buffer.alloc(size - start);
       const { bytesRead } = await file.read(data, 0, data.length, start);
@@ -873,7 +882,7 @@ export class History {
           context = row.payload.thread_settings;
           break;
         }
-        if (row?.type === 'turn_context' && row.payload?.model) {
+        if (!source && row?.type === 'turn_context' && row.payload?.model) {
           context = row.payload;
           break;
         }
@@ -887,7 +896,8 @@ export class History {
         const roots = [...new Set(paths.filter((path) => typeof path === 'string' && isAbsolute(path)))];
         value = { settings: context ? codexRuntimeSettings(context) : null, roots };
       }
-      this.#settings.set(id, { size, ino, mtimeMs, value });
+      if (source && !await source.binding.verify(file)) return null;
+      this.#settings.set(key, { size, ino, mtimeMs, value });
       if (this.#settings.size > 64) this.#settings.delete(this.#settings.keys().next().value);
       return value;
     } finally {

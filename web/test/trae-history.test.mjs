@@ -67,6 +67,10 @@ async function fixture(t, cliVersion, heldDatabase = true) {
       cli_version: cliVersion, history_mode: 'paginated', history_format: 'canonical_v1' } },
     { type: 'history_mutation', payload: { items: [{ type: 'message', role: 'user', text: 'Raw model context' }] } },
     { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Original answer' }] } },
+    { type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: thread, thread_settings: {
+      model: 'DeepSeek-V4-Pro', reasoning_effort: 'low', approval_policy: 'never', permission_profile: { type: 'disabled' },
+    } } },
+    { type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: sibling, thread_settings: { model: 'wrong' } } },
   ];
   await writeFile(rollout, records.map((row) => JSON.stringify(row)).join('\n') + '\n');
   const child = spawn(process.execPath, ['-e', `
@@ -108,6 +112,13 @@ for (const cliVersion of ['0.211.1', '0.221.0']) {
     const [entry] = (await node.catalog(true)).agents;
     assert.equal(entry.thread, thread);
     assert.equal(entry.conversation, 'terminal');
+    node.agentScreen = async () => ({ text: 'Native menu', cursor: 0, x: 0 });
+    node.traeConversationModels = async () => [];
+    const settings = await node.settings({ agent: entry.id, thread, pane: pane.key, summary: true });
+    assert.equal(settings.model, 'DeepSeek-V4-Pro');
+    assert.equal(settings.effort, 'low');
+    assert.equal(settings.permission.id, 'full-access');
+    assert.equal(settings.inputReady, false);
     const old = await read();
     assert.deepEqual(old.messages.map(({ role, text }) => [role, text]),
       [['user', 'Original prompt'], ['assistant', 'Original answer']]);
@@ -151,6 +162,7 @@ for (const cliVersion of ['0.211.1', '0.221.0']) {
     await rename(database, database + '.replaced');
     await writeFile(database, 'replacement');
     await assert.rejects(node.history.page(thread, undefined, source), { status: 409 });
+    assert.equal(await node.history.latestTraeSettings(source), null);
   });
 }
 
