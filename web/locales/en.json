@@ -315,6 +315,8 @@
     "messageToolCount": "Tool use · {count}",
     "toolRunning": "Running",
     "toolFinished": "Finished",
+    "toolDeclined": "Declined",
+    "toolBackgrounded": "Running in background",
     "toolUnconfirmed": "No result recorded",
     "done": "Done",
     "backgroundNotifications": "Background notifications",

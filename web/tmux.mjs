@@ -2394,8 +2394,8 @@ export class LocalNode {
     }
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
     const source = this.agentHistories.get(entry);
-    if (!thread || !entry?.thread || source?.format === 'trae-canonical') throw new Failure(404, 'Tool result is unavailable.');
-    return this.history.toolResult(entry.thread, Number(call), Number(result), source?.filename, source?.format);
+    if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
+    return this.history.toolResult(entry.thread, Number(call), Number(result), source?.filename, source?.format, source?.binding);
   }
 
   async transcriptSkill({ agent, thread, message, index, archivedKind }) {

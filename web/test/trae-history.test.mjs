@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { activeTraeRollouts, History } from '../history.mjs';
+import { startServer } from '../server.mjs';
+import { Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const sqlite = await import('node:sqlite').catch(() => null);
+const playwright = process.platform === 'linux' && await import('playwright').catch(() => null);
 const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
 const sibling = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=';
@@ -40,9 +44,9 @@ async function fixture(t, cliVersion, heldDatabase = true) {
   schema(unboundDb);
   const user = (id, value) => ({ type: 'userMessage', id, content: [text(value)], sourceContentKinds: ['user.text'] });
   const agent = (id, value) => ({ type: 'agentMessage', id, text: value, phase: 'commentary' });
-  function insert(store, id, ordinal, item, itemType = item.type) {
+  function insert(store, id, ordinal, item, itemType = item.type, turn = 'turn') {
     store.prepare(`INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal,
-      created_at_ms, item_json, item_type) VALUES (?, 'turn', ?, ?, ?, ?, ?)`).run(id, item.id, ordinal,
+      created_at_ms, item_json, item_type) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(id, turn, item.id, ordinal,
       1796906221684 + ordinal, JSON.stringify(item), itemType);
   }
   insert(db, thread, 1, {
@@ -100,7 +104,12 @@ async function fixture(t, cliVersion, heldDatabase = true) {
   node.panes = async () => [pane];
   node.tmux = async () => '';
   t.after(() => node.close());
-  return { node, session, pane, database, add: (ordinal, item) => insert(db, thread, ordinal, item), user, agent };
+  return { directory, node, session, pane, database, user, agent,
+    add: (ordinal, item, turn) => insert(db, thread, ordinal, item, item.type, turn),
+    addSibling: (ordinal, item) => insert(db, sibling, ordinal, item),
+    update: (ordinal, item) => db.prepare(`UPDATE thread_items SET item_json = ?, updated_at_ordinal = ?
+      WHERE thread_id = ? AND rollout_ordinal = ?`).run(JSON.stringify(item), ordinal + 1000, thread, ordinal),
+  };
 }
 
 for (const cliVersion of ['0.211.1', '0.221.0']) {
@@ -164,6 +173,63 @@ for (const cliVersion of ['0.211.1', '0.221.0']) {
     await assert.rejects(node.history.page(thread, undefined, source), { status: 409 });
     assert.equal(await node.history.latestTraeSettings(source), null);
   });
+
+  test(`Trae ${cliVersion} groups native tool calls, reads details and retains the same groups while paging`, {
+    skip: process.platform !== 'linux' || !sqlite,
+  }, async (t) => {
+    const { node, session, add, addSibling, update, user, agent, database } = await fixture(t, cliVersion);
+    const read = (before) => node.transcript(session.instance_id, before, thread);
+    const detail = (call, result = call, selectedThread = thread) =>
+      node.transcriptToolResult({ agent: session.instance_id, thread: selectedThread, call, result });
+    const running = { type: 'commandExecution', id: 'running', source: 'unifiedExecStartup',
+      command: 'printf "ready\\n"', status: 'inProgress', aggregatedOutput: null, exitCode: null,
+      ...(cliVersion === '0.221.0' && { description: 'A summary that is different from the command' }) };
+    add(10, user('tool-prompt', 'Use a tool'), 'tool-turn');
+    add(11, running, 'tool-turn');
+    const started = await read();
+    assert.deepEqual(started.messages.at(-1).tools.map(({ id, name, state }) => [id, name, state]),
+      [[12, 'Bash', 'running']]);
+    assert.deepEqual(await detail(12), { invocation: running.command });
+
+    update(11, { ...running, status: 'completed', aggregatedOutput: 'ready\n', exitCode: 0, durationMs: 57 });
+    add(12, { type: 'commandExecution', id: 'failed', source: 'unifiedExecStartup', command: 'exit 7', status: 'failed',
+      aggregatedOutput: null, rawOutput: { aggregated_output: 'failed\n', exit_code: 7 } }, 'tool-turn');
+    add(13, agent('continuation', 'After the shell commands'), 'tool-turn');
+    add(14, { type: 'mcpToolCall', id: 'mcp', tool: 'lookup', status: 'completed',
+      result: { content: [{ type: 'text', text: 'recorded' }] } }, 'tool-turn');
+    add(15, { type: 'commandExecution', id: 'denied', command: 'exit 9', status: 'declined' }, 'tool-turn');
+    add(16, { type: 'commandExecution', id: 'human', source: 'userShell', command: 'owner command' }, 'tool-turn');
+    add(17, { type: 'commandExecution', id: 'skill', source: 'agent', command: "'Skill(example)'", status: 'completed' }, 'tool-turn');
+    addSibling(99, { type: 'commandExecution', id: 'foreign', command: 'foreign command', status: 'completed' });
+    const complete = await read();
+    assert.deepEqual(complete.messages.slice(-2).map(({ id, tools }) =>
+      [id, tools.map(({ id, name, state }) => [id, name, state])]), [
+      [12, [[12, 'Bash', 'finished'], [13, 'Bash', 'failed']]],
+      [14, [[15, 'lookup', 'finished'], [16, 'commandExecution', 'declined'], [18, 'Skill', 'finished']]],
+    ]);
+    assert.ok(complete.messages.at(-2).tools[0].resultRevision > started.messages.at(-1).tools[0].resultRevision);
+    assert.deepEqual(await detail(12), { invocation: running.command, exitCode: 0, output: 'ready\n' });
+    assert.deepEqual(await detail(13), { invocation: 'exit 7', exitCode: 7, output: 'failed\n' });
+    assert.deepEqual(await detail(15), { output: 'recorded' });
+    assert.deepEqual(await detail(16), { invocation: 'exit 9' });
+    await assert.rejects(detail(12, 13), { status: 404 });
+    await assert.rejects(detail(12, 12, sibling), { status: 404 });
+    await assert.rejects(detail(14), { status: 404 });
+    await assert.rejects(detail(17), { status: 404 });
+    await assert.rejects(detail(100), { status: 404 });
+
+    for (let ordinal = 18; ordinal < 52; ordinal++) add(ordinal, agent('newer_' + ordinal, 'Later message'), 'later-turn');
+    const current = await read();
+    const older = await read(current.before);
+    assert.equal(current.messages.length, 35);
+    assert.deepEqual(current.messages[0], complete.messages.at(-1));
+    assert.deepEqual(older.messages, complete.messages.slice(0, -1));
+    assert.deepEqual(await read(), current);
+    assert.deepEqual(await detail(13), { invocation: 'exit 7', exitCode: 7, output: 'failed\n' });
+    const source = (await activeTraeRollouts([session])).get(session.instance_id);
+    await rename(database, database + '.replaced');
+    await assert.rejects(node.history.toolResult(thread, 12, 12, source.filename, source.format, source.binding), { status: 404 });
+  });
 }
 
 test('Trae canonical history rejects a matching database that its process does not hold', {
@@ -172,4 +238,72 @@ test('Trae canonical history rejects a matching database that its process does n
   const { node, session } = await fixture(t, '0.221.0', false);
   assert.equal((await node.catalog(true)).agents[0].thread, null);
   await assert.rejects(node.transcript(session.instance_id, null, thread), { status: 409 });
+});
+
+test('TraeX Tool use refreshes an open result and lets chat read details on older pages', {
+  skip: !sqlite || !playwright, timeout: 30_000,
+}, async (t) => {
+  const { directory, node, session, pane, add, update, user, agent } = await fixture(t, '0.221.0');
+  session.kind = 'traex';
+  session.display_state = 'working';
+  node.agentScreen = async () => ({ text: 'Native menu', cursor: 0, x: 0 });
+  node.traeConversationModels = async () => [];
+  add(7, user('earlier-prompt', 'Earlier native prompt'), 'earlier');
+  add(8, { type: 'commandExecution', id: 'earlier-command', command: 'exit 9', status: 'declined' }, 'earlier');
+  for (let ordinal = 9; ordinal < 43; ordinal++) add(ordinal, agent('message_' + ordinal, 'Filler message'), 'middle');
+  add(43, user('later-prompt', 'Latest native prompt'), 'latest');
+  const running = { type: 'commandExecution', id: 'active-command', source: 'unifiedExecStartup',
+    command: 'printf failed; exit 7', status: 'inProgress' };
+  add(44, running, 'latest');
+  const port = await new Promise((resolve, reject) => {
+    const socket = createServer();
+    socket.on('error', reject);
+    socket.listen(0, '127.0.0.1', () => {
+      const { port } = socket.address();
+      socket.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+  const origin = 'http://localhost:' + port;
+  const gateway = await startServer({ local: node, localName: 'Fixture', store: new Store(join(directory, 'web')),
+    origin, listen: '127.0.0.1:' + port });
+  let browser;
+  try {
+    browser = await playwright.chromium.launch({
+      ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+    });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    await page.goto(origin + '/agents');
+    await page.locator(`[data-record="local/${session.instance_id}/${pane.key}"]`).click();
+    const transcript = page.locator('#messages');
+    const details = page.locator('#tool-detail');
+    const openTool = async (id, name) => {
+      const row = transcript.locator(`article[data-history-id="${id}"]`);
+      await row.getByText('Tool use · 1').click();
+      await row.getByRole('button', { name }).click();
+      await details.waitFor();
+    };
+    await openTool(45, /Bash Running/);
+    await details.getByText(running.command, { exact: true }).waitFor();
+    assert.equal(await details.locator('#tool-result-exit').isHidden(), true);
+    update(44, { ...running, status: 'failed', aggregatedOutput: 'recorded stderr', exitCode: 7 });
+    await details.getByText('Exit code 7', { exact: true }).waitFor();
+    await details.getByText('recorded stderr', { exact: true }).waitFor();
+    assert.equal(await details.locator('#tool-detail-state').textContent(), 'Failed');
+    await page.keyboard.press('Escape');
+    const olderPage = page.waitForResponse((reply) => {
+      const url = new URL(reply.url());
+      return url.pathname === '/api/history' && url.searchParams.has('before') && reply.ok();
+    });
+    await page.locator('#history').evaluate((scroller) => { scroller.scrollTop = 0; scroller.dispatchEvent(new Event('scroll')); });
+    await olderPage;
+    await transcript.getByText('Earlier native prompt', { exact: true }).waitFor();
+    await openTool(9, /commandExecution Declined/);
+    await details.getByText('exit 9', { exact: true }).waitFor();
+    await details.getByText('Output is unavailable.', { exact: true }).waitFor();
+    assert.equal(await details.locator('#tool-result-exit').isHidden(), true);
+    assert.equal(await transcript.locator('article[data-history-id="45"]').count(), 1);
+  } finally {
+    await browser?.close();
+    await gateway.close();
+  }
 });

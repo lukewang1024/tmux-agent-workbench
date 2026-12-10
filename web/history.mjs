@@ -1043,7 +1043,8 @@ export class History {
     }
   }
 
-  async toolResult(id, callOffset, resultOffset, filename, format) {
+  async toolResult(id, callOffset, resultOffset, filename, format, binding) {
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { tool: { call: callOffset, result: resultOffset } });
     const unavailable = () => new Failure(404, 'Tool result is unavailable.');
     if (!Number.isSafeInteger(callOffset) || !Number.isSafeInteger(resultOffset)
         || callOffset < 1 || resultOffset <= callOffset) throw unavailable();

@@ -1,6 +1,7 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-const states = { running: 'toolRunning', finished: 'toolFinished', unconfirmed: 'toolUnconfirmed' };
+const states = { running: 'toolRunning', finished: 'toolFinished', unconfirmed: 'toolUnconfirmed',
+  failed: 'toolFailed', declined: 'toolDeclined', backgrounded: 'toolBackgrounded' };
 
 function toolStatus(t, state, duration) {
   const label = Object.hasOwn(states, state) ? states[state] : 'toolUnconfirmed';
@@ -41,8 +42,9 @@ export function mountToolDetails(popover, { t, readResult }) {
   }
   function paint({ tool, duration, context }) {
     const resultOffset = Number.isSafeInteger(tool.resultOffset) ? tool.resultOffset : null;
-    if (resultOffset !== null && read?.offset !== resultOffset) {
-      const request = { offset: resultOffset };
+    const revision = tool.resultRevision;
+    if (resultOffset !== null && (read?.offset !== resultOffset || read?.revision !== revision || read?.state !== tool.state)) {
+      const request = { offset: resultOffset, revision, state: tool.state };
       read = request;
       const settle = (result) => {
         if (read !== request || !isOpen()) return;
@@ -56,9 +58,10 @@ export function mountToolDetails(popover, { t, readResult }) {
     const failed = result?.failed || Number.isSafeInteger(result?.exitCode) && result.exitCode !== 0;
     state.textContent = failed ? [t('toolFailed'), duration].filter(Boolean).join(' · ')
       : toolStatus(t, tool.state, duration);
-    command.hidden = !tool.invocation;
-    invocation.textContent = tool.invocation || '';
-    invocationNote.hidden = !tool.invocationTruncated;
+    const invocationText = result?.invocation ?? tool.invocation;
+    command.hidden = !invocationText;
+    invocation.textContent = invocationText || '';
+    invocationNote.hidden = !(result?.invocationTruncated ?? tool.invocationTruncated);
     resultSection.hidden = command.hidden && resultOffset === null;
     exit.hidden = !Number.isSafeInteger(result?.exitCode);
     exit.textContent = exit.hidden ? '' : t('toolExitCode', { code: result.exitCode });
@@ -66,9 +69,11 @@ export function mountToolDetails(popover, { t, readResult }) {
     if (output.textContent !== text) output.textContent = text;
     output.hidden = !text;
     let reason;
-    if (result) reason = result.outputTruncated ? 'toolOutputTruncated' : !text ? 'toolOutputEmpty' : '';
+    const noOutput = ['running', 'backgrounded'].includes(tool.state) ? 'toolOutputPending' : 'toolOutputUnavailable';
+    if (result) reason = result.outputTruncated ? 'toolOutputTruncated' : !Object.hasOwn(result, 'output') ? noOutput
+      : !text ? 'toolOutputEmpty' : '';
     else if (read) reason = result === null ? 'toolOutputUnavailable' : 'toolOutputLoading';
-    else reason = tool.state === 'running' ? 'toolOutputPending' : 'toolOutputUnavailable';
+    else reason = noOutput;
     note.hidden = resultSection.hidden || !reason;
     note.textContent = note.hidden ? '' : t(reason);
   }

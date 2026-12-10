@@ -1,15 +1,18 @@
 import { imageType } from './file-preview.mjs';
 import { Failure } from './state.mjs';
+import { traeTool, traeToolResult, traeToolTypes } from './trae-tools.mjs';
 
 const pageSize = 35;
 const maxImage = 1024 * 1024;
 const maxItem = 4 * 1024 * 1024;
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
-const messageRows = `
-  SELECT rollout_ordinal, item_id, item_type, created_at_ms,
+const messageTypes = "'userMessage', 'agentMessage'";
+const toolTypes = traeToolTypes.map((type) => "'" + type + "'").join(', ');
+const itemRows = `
+  SELECT rollout_ordinal, item_id, item_type, turn_id, created_at_ms, updated_at_ordinal,
     CASE WHEN length(item_json) <= ${maxItem} THEN item_json END AS item_json
   FROM thread_items
-  WHERE thread_id = ? AND item_type IN ('userMessage', 'agentMessage')
+  WHERE thread_id = ?
 `;
 let sqlite;
 
@@ -19,10 +22,13 @@ function inlineImage(url) {
 
 // The display items record what the TUI shows. Raw history_mutation items are
 // model inputs and may contain generated context even when their role is user.
-function displayItem(row) {
+function nativeItem(row) {
   let item;
   try { item = JSON.parse(row.item_json); } catch { return; }
-  if (item?.id !== row.item_id || item.type !== row.item_type) return;
+  if (item?.id === row.item_id && item.type === row.item_type) return item;
+}
+
+function displayItem(item) {
   if (item.type === 'agentMessage') {
     if (typeof item.text === 'string') {
       return { type: 'message', role: 'assistant',
@@ -56,26 +62,61 @@ function timeOf(ms) {
 function historyPage(db, thread, before, visibleMessage) {
   const end = Number.isSafeInteger(before) && before > 0 ? before : Number.MAX_SAFE_INTEGER;
   const messages = [];
-  const rows = db.prepare(messageRows + ' AND rollout_ordinal BETWEEN 0 AND ? ORDER BY rollout_ordinal DESC');
+  const rows = db.prepare(itemRows + ` AND item_type IN (${messageTypes}, ${toolTypes})
+    AND rollout_ordinal BETWEEN 0 AND ? ORDER BY rollout_ordinal DESC`);
+  let tools = [];
+  let firstToolTime;
+  let turn;
+  function takeTools() {
+    const group = tools.reverse();
+    tools = [];
+    return group;
+  }
+  function finishToolGroup() {
+    if (!tools.length) return;
+    const group = takeTools();
+    // Tools before the first assistant message need an anchor that stays
+    // stable when a later refresh finally brings in that message.
+    messages.push({ id: group[0].id, role: 'assistant', text: '', time: firstToolTime, tools: group });
+  }
   for (const row of rows.iterate(thread, end - 2)) {
-    const payload = displayItem(row);
-    if (!payload) continue;
+    if (row.turn_id !== turn) {
+      finishToolGroup();
+      if (messages.length > pageSize) break;
+      turn = row.turn_id;
+    }
+    const item = nativeItem(row);
+    if (!item) continue;
     const time = timeOf(row.created_at_ms);
+    if (traeToolTypes.includes(item.type)) {
+      const tool = traeTool(item, row);
+      if (tool) {
+        tools.push(tool);
+        firstToolTime = time;
+      }
+      continue;
+    }
+    const payload = displayItem(item);
+    if (!payload) continue;
     const message = visibleMessage({ type: 'response_item', payload, timestamp: time }, 'trae');
     if (!message) continue;
+    if (message.role === 'user') finishToolGroup();
     const imageFallback = payload.content.some(({ type, image_url }) => type === 'input_image' && image_url === 'unavailable');
-    messages.push({ ...message, id: row.rollout_ordinal + 1, ...(imageFallback && { imageFallback }) });
+    messages.push({ ...message, id: row.rollout_ordinal + 1,
+      ...(imageFallback && { imageFallback }), ...(tools.length && { tools: takeTools() }) });
     if (messages.length > pageSize) break;
   }
+  finishToolGroup();
   const more = messages.length > pageSize;
-  if (more) messages.pop();
+  if (more) messages.length = pageSize;
   return { before: more ? messages.at(-1).id : null, messages: messages.reverse() };
 }
 
 function historyImage(db, thread, { message, index }) {
   if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) return;
-  const row = db.prepare(messageRows + " AND rollout_ordinal = ? AND item_type = 'userMessage'").get(thread, message - 1);
-  const url = row && displayItem(row)?.content.filter(({ type }) => type === 'input_image')[index]?.image_url;
+  const row = db.prepare(itemRows + " AND rollout_ordinal = ? AND item_type = 'userMessage'").get(thread, message - 1);
+  const item = row && nativeItem(row);
+  const url = item && displayItem(item)?.content.filter(({ type }) => type === 'input_image')[index]?.image_url;
   if (!inlineImage(url)) return;
   const content = url.replace(imageData, '');
   const bytes = Buffer.from(content, 'base64');
@@ -83,8 +124,16 @@ function historyImage(db, thread, { message, index }) {
   if (mime && bytes.length <= maxImage && bytes.toString('base64') === content) return { mime, content };
 }
 
-export async function readTraeCanonical(thread, binding, { before, end, image, visibleMessage }) {
-  const unavailable = () => new Failure(image ? 404 : 409, image ? 'Image is unavailable.' : 'Trae history no longer matches the running thread.');
+function historyTool(db, thread, { call, result }) {
+  if (!Number.isSafeInteger(call) || call < 1 || result !== call) return;
+  const row = db.prepare(itemRows + ` AND rollout_ordinal = ? AND item_type IN (${toolTypes})`).get(thread, call - 1);
+  const item = row && nativeItem(row);
+  if (item && traeTool(item, row)) return traeToolResult(item);
+}
+
+export async function readTraeCanonical(thread, binding, { before, end, image, tool, visibleMessage }) {
+  const unavailable = () => new Failure(image || tool ? 404 : 409, image ? 'Image is unavailable.'
+    : tool ? 'Tool result is unavailable.' : 'Trae history no longer matches the running thread.');
   if (binding?.id !== thread || !await binding.verify()) throw unavailable();
   sqlite ??= import('node:sqlite').catch(() => null);
   const driver = await sqlite;
@@ -98,9 +147,9 @@ export async function readTraeCanonical(thread, binding, { before, end, image, v
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);
       const offset = row.ordinal == null ? 1 : row.ordinal + 2;
       if (Number.isSafeInteger(offset)) result = offset;
-    } else {
-      result = image ? historyImage(db, thread, image) : historyPage(db, thread, before, visibleMessage);
-    }
+    } else if (image) result = historyImage(db, thread, image);
+    else if (tool) result = historyTool(db, thread, tool);
+    else result = historyPage(db, thread, before, visibleMessage);
   } catch {
     throw unavailable();
   } finally {

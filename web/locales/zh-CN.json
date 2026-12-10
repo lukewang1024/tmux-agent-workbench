@@ -315,6 +315,8 @@
     "messageToolCount": "工具调用 · {count}",
     "toolRunning": "运行中",
     "toolFinished": "已结束",
+    "toolDeclined": "已拒绝",
+    "toolBackgrounded": "后台运行中",
     "toolUnconfirmed": "暂无结果记录",
     "done": "已完成",
     "backgroundNotifications": "后台通知",
