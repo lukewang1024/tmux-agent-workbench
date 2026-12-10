@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { WebSocket } from 'ws';
 import { workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
@@ -3934,6 +3935,166 @@ test('a working Codex conversation shows and dismisses tmux command output witho
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
     assert.deepEqual(writes, ['Send after dismissing tmux output']);
   } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`chat send protects terminal input and keeps the queued permission on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', cols: 80, rows: 24 };
+  const agent = { id: 'agy-fixture', kind: 'antigravity', title: 'AGY fixture', state: 'done', chat: true,
+    conversation: 'terminal', chatFeatures: { permission: true }, pane, thread: randomUUID() };
+  const target = { node: 'local', agent: agent.id, pane: pane.key, thread: agent.thread };
+  const profiles = [{ id: 'default', mode: 'default', label: 'Provider default' }, { id: 'plan', mode: 'plan', label: 'Plan' }];
+  const inputStarted = Promise.withResolvers();
+  const inputFinished = Promise.withResolvers();
+  const firstTerminalClosed = Promise.withResolvers();
+  const chatStarted = Promise.withResolvers();
+  const chatFinished = Promise.withResolvers();
+  const delivered = [];
+  const terminalWrites = [];
+  let watch = 0;
+  const { origin, browser } = await fixture(t, async (method, args) => {
+    if (method === 'open') return { watch: ++watch, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
+    if (method === 'read') return { seq: args.after };
+    if (method === 'close' && args.watch === 1) firstTerminalClosed.resolve();
+    if (method === 'input') {
+      terminalWrites.push(args);
+      inputStarted.resolve(args);
+      await inputFinished.promise;
+    }
+    if (method === 'change-chat-permission') {
+      chatStarted.resolve(args);
+      await chatFinished.promise;
+    }
+    if (method === 'prompt') {
+      delivered.push(args);
+      return { submittedAt: Date.now(), settingsApplied: true };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+    viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+  page.setDefaultTimeout(4500);
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (request.method() === 'GET') {
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+        state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent] }] } });
+      if (pathname === '/api/chat-settings') return route.fulfill({ json: { settingsReady: false, inputReady: true, permission: profiles[0] } });
+      if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
+      if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+    }
+    return route.continue();
+  });
+  const terminal = page.locator('#link-panel .side-terminal');
+  const terminalDraft = terminal.locator('[data-terminal-form] input');
+  const error = page.locator('#chat-error');
+  const nextTurn = page.getByText('Next turn', { exact: true });
+  const promptRequests = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/prompt') promptRequests.push(request.postDataJSON());
+  });
+  const sent = (count) => page.waitForFunction((count) =>
+    document.querySelectorAll('#outgoing-messages [data-delivery-state="sent"]').length === count, count);
+  const retry = () => page.getByRole('button', { name: 'Retry', exact: true }).click();
+  async function queuePermission() {
+    await page.locator('#chat-permission').click();
+    const form = page.locator('#sheet-body form');
+    await form.locator('.picker-button').click();
+    await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
+    await form.locator('button[type="submit"]').click();
+    await nextTurn.waitFor();
+  }
+  let other;
+  async function socketReply(socket, packet) {
+    const reply = once(socket, 'message', { signal: AbortSignal.timeout(4500) });
+    if (packet) socket.send(JSON.stringify(packet));
+    return JSON.parse((await reply)[0]);
+  }
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await queuePermission();
+    await page.locator('#chat-menu').click();
+    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+    await terminal.getByRole('button', { name: 'Enable input' }).click();
+    await terminal.getByRole('button', { name: 'Release input' }).waitFor();
+    await terminal.locator('[data-key="Esc"]').click();
+    assert.deepEqual(await inputStarted.promise, { watch: 1, data: '\x1b', bracketed: false, submit: false });
+    await terminalDraft.fill('Unsent terminal text');
+    if (mobile) await page.locator('#back-link-panel').click();
+    await page.locator('#chat-input').fill('Send with queued permission');
+    await page.locator('#send').click();
+    if (mobile) {
+      await error.filter({ hasText: /Terminal input is still finishing/ }).waitFor();
+      assert.equal(await nextTurn.isVisible(), true);
+      inputFinished.resolve();
+      await firstTerminalClosed.promise;
+      await retry();
+    } else {
+      await terminal.getByRole('button', { name: 'Releasing input…' }).waitFor();
+      assert.deepEqual(promptRequests, []);
+      inputFinished.resolve();
+    }
+    await sent(1);
+    assert.equal(delivered.length, 1);
+    assert.deepEqual(delivered[0], { ...target, requestId: promptRequests[0].requestId,
+      text: 'Send with queued permission', settings: { permission: 'plan' } });
+    assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
+    if (mobile) {
+      await page.locator('#chat-menu').click();
+      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
+      await terminal.getByRole('button', { name: 'Enable input' }).click();
+      await terminalDraft.waitFor();
+    }
+    assert.equal(await terminalDraft.inputValue(), 'Unsent terminal text');
+    if (mobile) await page.locator('#back-link-panel').click();
+
+    other = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + pane.key, { origin });
+    await socketReply(other);
+    assert.deepEqual(await socketReply(other, { type: 'take' }), { writable: true });
+    await queuePermission();
+    await page.locator('#chat-input').fill('Keep the same request on retry');
+    await page.locator('#send').click();
+    await error.filter({ hasText: /Release it in that terminal, then retry/ }).waitFor();
+    assert.equal(await nextTurn.isVisible(), true);
+    assert.equal(await page.locator('#chat-input').inputValue(), 'Keep the same request on retry');
+    assert.equal(delivered.length, 1);
+    // A browser using the same loopback login must not release this socket's input.
+    other.send(JSON.stringify({ type: 'input', data: 'Other client still owns input' }));
+    assert.deepEqual(await socketReply(other, { type: 'release' }), { writable: false });
+    assert.equal(terminalWrites.at(-1).data, 'Other client still owns input');
+    assert.notEqual(terminalWrites.at(-1).watch, 1);
+
+    const inFlight = page.evaluate((body) => fetch('/api/chat-permission', { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((response) => response.status),
+    { ...target, permission: 'default' });
+    await chatStarted.promise;
+    await retry();
+    await error.filter({ hasText: /Another chat operation is still running/ }).waitFor();
+    assert.equal(delivered.length, 1);
+    const newerThread = await page.evaluate(async (body) => {
+      const response = await fetch('/api/prompt', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body) });
+      return { status: response.status, code: (await response.json()).code };
+    }, { ...target, thread: randomUUID(), text: 'Different thread in the same pane', requestId: randomUUID() });
+    assert.deepEqual(newerThread, { status: 409, code: 'chat_operation_busy' });
+    assert.match((await socketReply(other, { type: 'take' })).error, /Another chat operation is still running/);
+    chatFinished.resolve();
+    assert.equal(await inFlight, 200);
+    await retry();
+    await sent(2);
+    assert.equal(delivered.length, 2);
+    assert.deepEqual(promptRequests.filter(({ text }) => text === delivered[1].text), Array(3).fill(delivered[1]));
+    assert.equal(delivered[1].settings.permission, 'plan');
+    assert.equal(await nextTurn.isVisible(), false);
+  } finally {
+    inputFinished.resolve();
+    chatFinished.resolve();
+    other?.terminate();
+    await page.close();
+  }
 });
 
 test('conversation settings follow provider capabilities and use the same controls', {

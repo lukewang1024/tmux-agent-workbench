@@ -4585,6 +4585,13 @@ async function send(text = chatInput.value, retry = null) {
     paintComposer();
     paintOutgoing();
     chatScroll.follow();
+    const release = rightPanel.releaseInput(operation.target);
+    if (release) {
+      const released = await release;
+      if (!chatSession.owns(operation)) return;
+      if (!chatSession.isCurrent(operation)) throw new Error(t('chatSendTargetChanged'));
+      if (!released) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+    }
     const receipt = await api('/api/prompt', 'POST', {
       ...operation.target, text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings,
       ...(images.length && { images: images.map(({ mime, content }) => ({ mime, content })) }),

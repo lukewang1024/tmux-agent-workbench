@@ -361,6 +361,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const startingHostedExecutors = new Set();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
+  function inputConflict(holder) {
+    if (holder.chatOperation) {
+      return new Failure(409, 'Another chat operation is still running. Wait for it to finish, then retry.', 'chat_operation_busy');
+    }
+    if (holder.socket.readyState !== WebSocket.OPEN) {
+      return new Failure(409, 'Terminal input is still finishing. Wait a moment, then retry.', 'terminal_input_finishing');
+    }
+    return new Failure(409, 'A terminal has input control. Release it in that terminal, then retry.', 'terminal_input_busy');
+  }
   const browserSockets = new Set();
   const peers = new WebSocketServer({ noServer: true, maxPayload: nodeReplyLimit, perMessageDeflate: false });
   const browser = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024, perMessageDeflate: false });
@@ -1225,15 +1234,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       grantNode(session, input.node, true);
       const lease = input.node + ':' + input.pane;
       if (closingTargets.has(input.node + '/' + input.pane)) throw new Failure(409, 'This target is already closing.');
-      if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
-        ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
-      const prompt = {};
-      leases.set(lease, prompt);
+      const holder = leases.get(lease);
+      if (holder) throw inputConflict(holder);
+      const operation = { chatOperation };
+      leases.set(lease, operation);
       try {
         return json(res, await requestNode(req, session, input.node,
           attached ? 'prompt-with-images' : chatOperation, input, true));
       } finally {
-        if (leases.get(lease) === prompt) leases.delete(lease);
+        if (leases.get(lease) === operation) leases.delete(lease);
       }
     }
     if (path === '/api/panes' && method === 'POST') {
@@ -1422,8 +1431,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
       limits.forget('terminal.message', connection);
       log('close', code);
       browserSockets.delete(client);
-      release();
-      closeWatch?.();
+      // A disconnected client can still have a terminal write in progress.
+      void writes.then(() => {
+        release();
+        closeWatch?.();
+      });
     });
     socket.on('message', (data) => {
       if (!valid()) { socket.close(4001, 'Session expired'); return; }
@@ -1446,7 +1458,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
           }
         }
         if (packet.type === 'take') {
-          if (leases.has(lease) && leases.get(lease) !== client) throw new Failure(409, 'Another web client has terminal input.');
+          const holder = leases.get(lease);
+          if (holder && holder !== client) throw inputConflict(holder);
           leases.set(lease, client);
           log('input-enabled', 200);
           send({ writable: true });

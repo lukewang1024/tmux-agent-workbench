@@ -48,7 +48,7 @@ export class TerminalView {
     this.#keys = Array.from(keyBar.querySelectorAll('[data-key]'));
 
     this.#control.addEventListener('click', () => {
-      if (this.#current?.writable) this.#send({ type: 'release' });
+      if (this.#current?.writable) this.releaseInput();
       else this.takeInput();
     });
     this.#form.addEventListener('submit', (event) => {
@@ -69,8 +69,35 @@ export class TerminalView {
 
   takeInput() {
     const current = this.#current;
-    if (!current || current.writable) return;
-    current.takeOnReady = !current.ready || !this.#send({ type: 'take' });
+    if (!current || current.writable || current.taking || current.release) return;
+    current.taking = current.ready && this.#send({ type: 'take' });
+    current.takeOnReady = !current.taking;
+  }
+
+  releaseInput() {
+    const current = this.#current;
+    if (!current) return;
+    current.takeOnReady = false;
+    if (current.release) return current.release.promise;
+    if (!current.writable && !current.taking) return;
+    if (!this.#send({ type: 'release' })) return Promise.resolve(false);
+    const pending = {};
+    // Keep the release pending until the socket confirms it, even if chat stops waiting.
+    pending.promise = new Promise((resolve) => {
+      pending.resolve = resolve;
+      pending.timeout = setTimeout(() => resolve(false), 5000);
+    });
+    current.release = pending;
+    current.xterm.options.disableStdin = true;
+    this.#paint(current.writable ? 'inputEnabled' : 'watching');
+    return pending.promise;
+  }
+
+  #finishRelease(current, released) {
+    if (!current.release) return;
+    clearTimeout(current.release.timeout);
+    current.release.resolve(released);
+    current.release = null;
   }
 
   open(node, pane) {
@@ -104,17 +131,18 @@ export class TerminalView {
     this.resume();
   }
 
-  close() {
+  close({ preserveDraft = false } = {}) {
     const current = this.#current;
     if (!current) return;
     this.#current = null;
+    this.#finishRelease(current, false);
     clearTimeout(current.retry);
     clearTimeout(current.resizeTimer);
     cancelAnimationFrame(current.fitFrame);
     current.observer.disconnect();
     current.socket?.close();
     current.xterm.dispose();
-    this.#input.value = '';
+    if (!preserveDraft) this.#input.value = '';
     this.#screen.replaceChildren();
   }
 
@@ -123,7 +151,8 @@ export class TerminalView {
     if (!current || !this.#options.available()
         || [WebSocket.OPEN, WebSocket.CONNECTING].includes(current.socket?.readyState)) return;
     clearTimeout(current.retry);
-    current.ready = current.writable = current.ctrl = current.alt = false;
+    this.#finishRelease(current, false);
+    current.ready = current.writable = current.taking = current.ctrl = current.alt = false;
     current.panelResizable = false;
     current.requestedSize = undefined;
     this.#paint('connecting');
@@ -136,7 +165,11 @@ export class TerminalView {
     socket.addEventListener('message', (event) => {
       if (this.#current !== current || current.socket !== socket) return;
       const packet = JSON.parse(event.data);
-      if (packet.error) { this.#options.reportError(packet.error); return; }
+      if (packet.error) {
+        current.taking = false;
+        this.#options.reportError(packet.error);
+        return;
+      }
       if (typeof packet.panelResizable === 'boolean' && packet.panelResizable !== current.panelResizable) {
         current.panelResizable = packet.panelResizable;
         current.requestedSize = undefined;
@@ -155,13 +188,16 @@ export class TerminalView {
       if (packet.data) current.xterm.write(decode(packet.data));
       if (typeof packet.writable === 'boolean') {
         current.writable = packet.writable;
-        current.xterm.options.disableStdin = !current.writable;
-        this.#paint(current.writable ? 'inputEnabled' : 'watching');
+        current.taking = false;
+        if (!current.writable) this.#finishRelease(current, true);
+        const canInput = current.writable && !current.release;
+        current.xterm.options.disableStdin = !canInput;
+        this.#paint(canInput ? 'inputEnabled' : 'watching');
         if (current.surface) {
           current.requestedSize = undefined;
           this.#schedulePanelFit(current);
         }
-        if (current.writable) {
+        if (canInput) {
           if (!current.surface) this.#fit(current);
           if (!this.#options.mobile.matches) current.xterm.focus();
         }
@@ -169,7 +205,8 @@ export class TerminalView {
     });
     socket.addEventListener('close', (event) => {
       if (this.#current !== current || current.socket !== socket) return;
-      current.writable = current.ready = false;
+      this.#finishRelease(current, false);
+      current.writable = current.ready = current.taking = false;
       current.xterm.options.disableStdin = true;
       this.#paint('disconnected');
       if (current.surface) this.#schedulePanelFit(current);
@@ -180,13 +217,13 @@ export class TerminalView {
 
   #paint(message) {
     const current = this.#current;
-    const writable = current.writable;
+    const writable = current.writable && !current.release;
     const t = this.#options.translate;
     const dot = this.#status.ownerDocument.createElement('span');
     dot.className = current.ready ? 'dot' : 'dot off';
     this.#status.replaceChildren(dot, t(message));
-    this.#control.textContent = t(writable ? 'releaseInput' : 'enableInput');
-    this.#control.disabled = !current.ready;
+    this.#control.textContent = t(current.release ? 'releasingInput' : writable ? 'releaseInput' : 'enableInput');
+    this.#control.disabled = !current.ready || Boolean(current.release);
     this.#control.setAttribute('aria-pressed', String(writable));
     this.#form.hidden = !writable;
     for (const key of this.#keys) {
@@ -245,7 +282,7 @@ export class TerminalView {
   #send(packet) {
     const current = this.#current;
     if (!this.#options.available() || current?.socket?.readyState !== WebSocket.OPEN) return false;
-    if (!current.writable && ['input', 'resize'].includes(packet.type)) return false;
+    if ((!current.writable || current.release) && ['input', 'resize'].includes(packet.type)) return false;
     if (packet.type === 'input' && packet.data.length) {
       // Split paste into bounded chunks without bisecting Unicode code points.
       const characters = Array.from(packet.data);
@@ -309,7 +346,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
     error.hidden = false;
   } });
   let shown = false;
-  return { page, picker: tool ? null : picker, takeInput: () => view.takeInput(), show() {
+  return { page, picker: tool ? null : picker, takeInput: () => view.takeInput(), releaseInput: () => view.releaseInput(), show() {
     if (shown) return;
     shown = true;
     error.hidden = true;
@@ -317,7 +354,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   }, close() {
     if (!shown) return;
     shown = false;
-    view.close();
+    view.close({ preserveDraft: !tool });
     if (!tool) options.onClose();
   }, resume: () => view.resume(), updateTheme: () => view.updateTheme() };
 }
