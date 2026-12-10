@@ -523,7 +523,8 @@ def main():
                 previous_agent = saved_agent.read_bytes() if saved_agent.exists() else None
                 direct_commands = root / 'direct-commands'
                 direct_commands.mkdir()
-                (direct_commands / 'tmux').symlink_to(shutil.which('tmux'))
+                for command in ('tmux', 'env'):
+                    (direct_commands / command).symlink_to(shutil.which(command))
                 direct_path = str(root) + os.pathsep + str(direct_commands)
                 try:
                     anchor = tmux('display-message', '-pt', 'unmanaged:', '#{pane_id}|#{session_id}')

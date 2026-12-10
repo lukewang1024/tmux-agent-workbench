@@ -734,7 +734,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
     if (owner === undefined) {
       const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
-      return requestNode(req, session, host, 'add-subdirection', { ...input, profile }, true);
+      return requestNode(req, session, host, 'add-subdirection',
+        profile === undefined ? input : { ...input, profile }, true);
     }
     const hosted = host !== owner?.node;
     if (!owner || !hasThread(owner.direction) || (hosted && (!directionRoster || !hasThread(requestId)))
@@ -755,8 +756,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
         && isDirectionOwner(agent) && agent.id === owner.agent && agent.direction === owner.direction
         && agent.pane?.key === owner.pane && agent.pane.session === owner.session);
       if (!exact) throw new Failure(409, 'The direction changed. Reopen it and try again.');
-      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
       if (!hosted) {
+        const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
         return await requestNode(req, session, host, 'add-subdirection', {
           session: owner.session, direction: owner.direction, name, message, profile,
         }, true);
@@ -765,6 +766,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (destination.hostedSubdirectionCreation !== true || !destination.snapshotAvailable) {
         throw new Failure(503, 'This machine does not support adding subdirections yet.');
       }
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
       grantNode(session, owner.node, true);
       // Remember the host before dispatch so a lost launch reply cannot hide an Executor from Close direction.
       directionRoster.registerHost(owner.node, owner.direction, host);
@@ -1371,8 +1373,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
       if (operation === 'launch') {
-        input.profile = await resolveLaunchProfile(req, session, input.node, input.profile,
+        const profile = await resolveLaunchProfile(req, session, input.node, input.profile,
           input.role === undefined ? 'agent' : 'managed', input.role === LaunchRole.Executor);
+        if (profile !== undefined) input.profile = profile;
       }
       return json(res, await requestNode(req, session, input.node, operation, input, true),
         operation === 'launch' ? 201 : 200);

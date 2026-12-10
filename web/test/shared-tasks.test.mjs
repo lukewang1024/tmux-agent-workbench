@@ -326,6 +326,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     request(method, args) {
       if (method === 'catalog') return { hostedSubdirectionCreation: capable, snapshotAvailable: true,
         agents: launches.length ? [executor] : [] };
+      if (method === 'launch-options') return { providers: [{ id: 'codex', managed: true }] };
       assert.equal(method, 'add-subdirection');
       launches.push(args);
       return { pane: hostedPane, paneId: hostedPane.pane };
