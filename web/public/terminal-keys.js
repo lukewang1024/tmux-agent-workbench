@@ -98,6 +98,8 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
   const label = (key) => labels[key] ? translate(labels[key]) : key;
   const buttons = layout.map(([key, display, popup, hint]) => {
     const modifier = modifiers.has(key);
+    // Dispatch command submission once per press.
+    const singlePress = key === 'Enter' || key === connectWorkbench;
     const button = bar.ownerDocument.createElement('button');
     const alternate = bar.ownerDocument.createElement('span');
     const primary = bar.ownerDocument.createElement('span');
@@ -116,7 +118,11 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
     primary.textContent = display;
     button.append(alternate, primary);
     button.addEventListener('pointerdown', (event) => {
-      if (button.disabled || event.button !== 0 || gesture) return;
+      if (button.disabled || event.button !== 0) return;
+      if (gesture || !event.isPrimary) {
+        event.preventDefault();
+        return;
+      }
       if (retainsFocus()) event.preventDefault();
       button.setPointerCapture(event.pointerId);
       const press = { button, id: event.pointerId, x: event.clientX, y: event.clientY, focus: new AbortController() };
@@ -130,7 +136,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       ownerDocument.addEventListener('focusin', (event) => {
         if (!button.contains(event.target)) clearGesture();
       }, { signal });
-      if (key === connectWorkbench) return;
+      if (singlePress) return;
       const hold = () => {
         press.mode = button.dataset.gesture = 'hold';
         if (!onKey(key, event, modifier)) clearGesture();
@@ -159,7 +165,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       if (event.detail === 0 && !event.pointerType) onKey(key, event);
     });
     button.addEventListener('keydown', (event) => {
-      if (event.repeat && (event.key === 'Enter' || event.key === ' ') && (modifier || key === connectWorkbench)) {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ') && (modifier || singlePress)) {
         event.preventDefault();
       }
       if (event.key !== 'ArrowUp' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;

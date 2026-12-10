@@ -3345,6 +3345,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     conversation: 'terminal', pane };
   const events = new EventEmitter();
   const writes = [];
+  const sideClosed = Promise.withResolvers();
   let watches = 0;
   let applicationCursor = false;
   const { origin, browser } = await fixture(t, (method, args) => {
@@ -3359,6 +3360,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
       writes.push(args);
       events.emit('input');
     }
+    if (method === 'close' && args.watch === 2) sideClosed.resolve();
     return {};
   });
   const phone = await browser.newPage({
@@ -3388,15 +3390,19 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const touch = await phone.context().newCDPSession(phone);
   const sendTouch = (type, point, modifiers = 0) =>
     touch.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [], modifiers });
-  const start = async (name) => {
+  const center = async (name) => {
     const box = await key(primary, name).boundingBox();
-    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+  const start = async (name) => {
+    const point = await center(name);
     await sendTouch('touchStart', point);
     return point;
   };
   const swipeUp = ({ x, y }) => sendTouch('touchMove', { x, y: y - 30 });
   try {
     await phone.clock.install();
+    await desktop.clock.install();
     await phone.goto(origin + '/sessions');
     await phone.locator('#groups').getByText(shell.title, { exact: true }).tap();
     await phone.locator('#groups .pane-row').tap();
@@ -3478,6 +3484,10 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
     want.push('\x1b[3~');
+    const fast = await start('Esc');
+    await sendTouch('touchMove', { x: fast.x + 29, y: fast.y - 26 });
+    await sendTouch('touchEnd');
+    want.push('\x03');
     const crossed = await start('Backspace');
     await sendTouch('touchMove', { x: crossed.x + 27, y: crossed.y });
     await phone.clock.runFor(600);
@@ -3490,18 +3500,22 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
     want.push('\x7f', '\x7f', '\x7f');
-    await start('/');
+    for (const [name, data] of expected) {
+      if (data === null) continue;
+      await start(name);
+      await phone.clock.runFor(600);
+      await sendTouch('touchEnd');
+      const repeats = ['Enter', 'ssh-connect --workbench'].includes(name) ? 1 : 3;
+      const inApplicationMode = data.replace(/^\x1b\[([A-D])$/, '\x1bO$1');
+      want.push(...Array(repeats).fill(inApplicationMode));
+    }
+    const firstTouch = { ...await center('/'), id: 1 };
+    const secondTouch = { ...await center(']'), id: 2 };
+    await sendTouch('touchStart', firstTouch);
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [firstTouch, secondTouch] });
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
     want.push('/', '/', '/');
-    await start('Enter');
-    await phone.clock.runFor(600);
-    await sendTouch('touchEnd');
-    want.push('\r', '\r', '\r');
-    await start('ssh-connect --workbench');
-    await phone.clock.runFor(600);
-    await sendTouch('touchEnd');
-    want.push('ssh-connect --workbench\r');
     await swipeUp(await start('PageUp'));
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
@@ -3534,12 +3548,14 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     }
     await textarea.press('ArrowUp');
     await textarea.press('ArrowRight');
+    await textarea.press('w');
+    await textarea.press('x');
     await start('Alt');
     await sendTouch('touchEnd');
     assert.equal(await key(primary, 'Alt').getAttribute('aria-pressed'), 'false');
     await textarea.press('ArrowDown');
     await textarea.press('Alt+ArrowRight');
-    want.push('\x1b[1;8A', '\x1b[1;8C', '\x1b[1;6B', '\x1b[1;8C');
+    want.push('\x1b[1;8A', '\x1b[1;8C', '\x1b\x17', '\x1b\x18', '\x1b[1;6B', '\x1b[1;8C');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
     await phone.clock.resume();
@@ -3560,13 +3576,22 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await waitForWrites(want.length + 2);
     assert.deepEqual(writes.slice(-2).map(({ watch, data }) => [watch, data]), [[2, '\x12'], [2, '\r']]);
 
-    await release(side).click();
-    await enable(side).waitFor();
+    const desktopTime = await desktop.evaluate(() => Date.now());
+    await desktop.clock.pauseAt(desktopTime + 1000);
+    const slash = await key(side, '/').boundingBox();
+    await desktop.mouse.move(slash.x + slash.width / 2, slash.y + slash.height / 2);
+    await desktop.mouse.down();
+    await desktop.clock.runFor(450);
+    await waitForWrites(want.length + 3);
+    await desktop.locator('#close-link-panel').evaluate((button) => button.click());
+    await sideClosed.promise;
+    await desktop.clock.runFor(600);
+    await desktop.mouse.up();
     await enable(primary).tap();
     await release(primary).waitFor();
     await key(primary, '/').tap();
-    await waitForWrites(want.length + 3);
-    assert.deepEqual(writes.map(({ data }) => data), [...want, '\x12', '\r', '/']);
+    await waitForWrites(want.length + 4);
+    assert.deepEqual(writes.map(({ data }) => data), [...want, '\x12', '\r', '/', '/']);
     assert.equal(writes.at(-1).watch, 1);
   } finally {
     await phone.close();
