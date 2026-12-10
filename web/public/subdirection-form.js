@@ -1,7 +1,7 @@
 import { make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 
-export function subdirectionForm({ t, target, node, hosts, loadOptions, create, setPicker }) {
+export function subdirectionForm({ t, direction, hosts, preferred, legacyHost, loadOptions, create, setPicker }) {
   const form = make('form', 'workspace-form');
   const name = make('input');
   name.name = 'subdirection-name';
@@ -27,22 +27,24 @@ export function subdirectionForm({ t, target, node, hosts, loadOptions, create, 
     return title;
   }
 
-  let host = node;
+  let host;
   const machine = make('button', 'picker-button');
-  const update = () => { submit.disabled = !host || !name.value.trim() || busy || !fields.ready; };
+  const nameField = label('subdirectionName', name);
+  const goalField = label('subdirectionGoal', goal);
+  const legacy = () => Boolean(legacyHost && host?.id === legacyHost);
+  const update = () => { submit.disabled = !host || busy || (!legacy() && (!name.value.trim() || !fields.ready)); };
   const fields = launchFields({ t, target: 'executor', load: loadOptions, update, setPicker });
-  form.append(make('p', 'sheet-note', t(hosts ? 'subdirectionInDirection' : 'subdirectionTarget', target)));
-  if (hosts) {
-    form.append(label('machine', machine));
-    setPicker(machine, t('machine'), hosts.map(({ id, name }) => ({ value: id, label: name })), node.id, () => {
-      host = hosts.find(({ id }) => id === machine.value);
-      fields.machine(host);
-      update();
-    });
+  function selectHost() {
     host = hosts.find(({ id }) => id === machine.value);
+    nameField.hidden = goalField.hidden = name.disabled = goal.disabled = legacy();
+    fields.machine(legacy() ? null : host);
+    update();
   }
-  form.append(label('subdirectionName', name), label('subdirectionGoal', goal), fields.element, error, sheetActions(submit));
-  fields.machine(host);
+  setPicker(machine, t('subdirectionExecutionMachine'), hosts.map(({ id, name }) => ({ value: id, label: name })),
+    preferred, selectHost);
+  form.append(make('p', 'sheet-note', t('subdirectionInDirection', { direction })),
+    label('subdirectionExecutionMachine', machine), nameField, goalField, fields.element, error, sheetActions(submit));
+  selectHost();
   name.addEventListener('input', update);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -53,13 +55,14 @@ export function subdirectionForm({ t, target, node, hosts, loadOptions, create, 
     submit.textContent = t('addingSubdirection');
     try {
       const profile = fields.profile();
-      await create({ name: name.value.trim(), ...(goal.value.trim() && { message: goal.value.trim() }),
+      await create(legacy() ? null : { name: name.value.trim(), ...(goal.value.trim() && { message: goal.value.trim() }),
         ...(profile && { profile }) }, host);
     } catch (failure) {
       error.textContent = failure.message;
       error.hidden = false;
     } finally {
-      busy = name.disabled = goal.disabled = machine.disabled = fields.element.disabled = false;
+      busy = machine.disabled = fields.element.disabled = false;
+      name.disabled = goal.disabled = legacy();
       update();
       submit.textContent = t('addSubdirection');
     }

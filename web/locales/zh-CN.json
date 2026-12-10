@@ -516,6 +516,7 @@
     "directionChatUnavailable": "该会话已不在当前方向中。",
     "subdirectionTarget": "{direction} · {machine}",
     "subdirectionInDirection": "所属方向 · {direction}",
+    "subdirectionExecutionMachine": "执行机器",
     "subdirectionName": "名称",
     "subdirectionGoal": "目标（可选）",
     "subdirectionStarting": "正在启动 {name}…",

@@ -525,6 +525,7 @@
     "directionChatUnavailable": "That conversation is no longer available in this direction.",
     "subdirectionTarget": "{direction} · {machine}",
     "subdirectionInDirection": "Direction · {direction}",
+    "subdirectionExecutionMachine": "Execution machine",
     "subdirectionName": "Name",
     "subdirectionGoal": "Goal (optional)",
     "subdirectionStarting": "Starting {name}…",

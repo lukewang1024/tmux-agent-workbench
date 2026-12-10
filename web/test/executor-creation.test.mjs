@@ -81,7 +81,8 @@ test('Add Subdirection waits for a usable conversation and opens the matching Ex
           }
           if (pathname === '/api/subdirections') {
             writes++;
-            assert.deepEqual(route.request().postDataJSON(), { node: 'local', session, direction, name: 'Review' });
+            assert.deepEqual(route.request().postDataJSON(), { node: 'local', name: 'Review',
+              owner: { node: 'local', session, direction, agent: owner.id, pane: ownerPane.key } });
             if (!hookReview && writes === 1) return route.fulfill({ status: 409, json: { error: 'Creation failed' } });
             await responseDelay;
             created = true;
