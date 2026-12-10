@@ -459,17 +459,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const grant = access(session);
     if (!tasks || grant.role === 'owner') return result;
     return { ...result, tasks: result.tasks.filter((card) =>
-      [...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) };
+      [...taskNodes(card)].some((node) => canReadPairedNode(grant, node))) };
   }
 
-  function canReadTaskNode(grant, id) {
+  function canReadPairedNode(grant, id) {
     return canRead(grant, id) && (id === 'local' || store.isPaired(id));
   }
 
   async function readSharedTask(session, id) {
     const card = await local.request('kanban', { id });
     const grant = access(session);
-    if (grant.role !== 'owner' && ![...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) {
+    if (grant.role !== 'owner' && ![...taskNodes(card)].some((node) => canReadPairedNode(grant, node))) {
       throw new Failure(403, 'This passkey does not allow that operation.');
     }
     return card;
@@ -477,7 +477,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   function remoteTaskNodes(session, card) {
     const grant = access(session);
-    return [...taskNodes(card)].filter((id) => id !== 'local' && canReadTaskNode(grant, id));
+    return [...taskNodes(card)].filter((id) => id !== 'local' && canReadPairedNode(grant, id));
   }
 
   async function linkedConfirmations(req, session, nodes, task) {
@@ -1037,6 +1037,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
         result.directionAssignments = assignments.filter(({ ownerNode, executorNode }) =>
           visible.has(ownerNode) && visible.has(executorNode)
           && canRead(access(session), ownerNode) && canRead(access(session), executorNode));
+        const grant = access(session);
+        const counts = directionRoster.endedDescendantCounts(assignments, (id) => visible.has(id) && canReadPairedNode(grant, id));
+        for (const machine of result.nodes) {
+          if (counts.has(machine.id)) machine.endedDirectionCounts = Object.fromEntries(counts.get(machine.id));
+        }
       }
       return json(res, result);
     }
@@ -1055,6 +1060,56 @@ export async function startServer({ local, localName, store, listen, origin, cer
         throw new Failure(409, 'The terminated Agent record changed.');
       }
       return json(res, {});
+    }
+    if (path === '/api/direction-roster/dismiss-ended' && method === 'POST' && directionRoster) {
+      const { node: id, agent } = await body(req);
+      if (typeof agent !== 'string' || !agent || agent.length > 128) throw new Failure(400, 'Invalid Owner record.');
+      grantNode(session, id, true);
+      const visibleNodes = () => {
+        const grant = access(session);
+        return (nodeId) => canReadPairedNode(grant, nodeId);
+      };
+      const readAssignments = async () => {
+        try { return await local.directionAssignments?.() ?? []; }
+        catch { throw new Failure(503, 'Could not verify direction ownership. Try again.'); }
+      };
+      const assignments = await readAssignments();
+      grantNode(session, id, true);
+      const visible = visibleNodes();
+      const targets = directionRoster.endedDescendants(id, agent, assignments, visible);
+      if (!targets) throw new Failure(409, 'The Owner record changed. Refresh and try again.');
+      if (!targets.length) return json(res, { dismissed: 0, skipped: 0 });
+
+      const checks = new Map(await Promise.all([...new Set([id, ...targets.map(({ node }) => node)])].map(async (nodeId) => {
+        const machine = catalogNode(nodeId);
+        // An offline machine can still have a confirmed archived record.
+        let catalog;
+        try { catalog = await machine?.request('catalog', { fresh: true }); }
+        catch { /* Leave this machine's records for retry. */ }
+        return [nodeId, { machine, catalog }];
+      })));
+      const latestAssignments = await readAssignments();
+      grantNode(session, id, true);
+      const stillVisible = visibleNodes();
+      const verified = (nodeId) => {
+        const check = checks.get(nodeId);
+        return check && stillVisible(nodeId) && check.machine === catalogNode(nodeId)
+          && (!check.machine || check.catalog?.snapshotAvailable);
+      };
+      if (!verified(id)) throw new Failure(503, 'Could not verify the Owner record. Try again.');
+      directionRoster.apply([...checks].flatMap(([nodeId, { catalog }]) => {
+        if (!catalog || !verified(nodeId)) return [];
+        catalogs.invalidate(nodeId);
+        // A single lookup during this action must not infer an exit from absence.
+        return [{ ...catalog, id: nodeId, state: 'online' }];
+      }), latestAssignments);
+      const current = directionRoster.endedDescendants(id, agent, latestAssignments, stillVisible);
+      if (!current) throw new Failure(409, 'The Owner record changed. Refresh and try again.');
+      return json(res, directionRoster.dismissEndedDescendants(targets, current, latestAssignments, (target) => {
+        if (!verified(target.node)) return false;
+        const agents = checks.get(target.node).catalog?.agents || [];
+        return !agents.some((item) => !item.exited && (item.id === target.instance || item.thread === target.id));
+      }));
     }
     const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];
     if (pinScope && method === 'POST') {

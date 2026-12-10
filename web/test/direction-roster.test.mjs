@@ -65,6 +65,30 @@ test('a pending card handoff does not put its live Executor back under the sourc
   assert.equal(tree.find(({ agent }) => agent.id === nextOwner.id).children[0].agent, moved);
 });
 
+test('Owner counts include verified nested exits on offline hosts and exclude Checking Executors', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'wb-direction-ended-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const roster = new DirectionRoster(path);
+  const hosted = { ...executor, direction: owner.direction, pane: { pane: '%1', directionHostOwner: 'local' } };
+  const child = { ...hosted, id: 'child', thread: 'child-thread', pane: { pane: '%2', directionParent: '%1' } };
+  const checking = { ...child, id: 'checking', thread: 'checking-thread', pane: { pane: '%3', directionParent: '%1' } };
+  const snapshots = (agents, at, options) => [node('local', [owner], at), node('remote', agents, at, options)];
+  roster.apply(snapshots([hosted, child, checking], 1000));
+  const check = { ...checking, thread: null, stale: true, state: 'unknown' };
+  const ended = { ...child, exited: true, terminatedAt: 2000 };
+  roster.apply(snapshots([hosted, ended, check], 2000));
+  roster.apply(snapshots([hosted, ended, check], 5000));
+  const machines = roster.apply(snapshots([], 6000, { state: 'offline' }));
+  assert.deepEqual(machines[1].terminatedAgents.map(({ id }) => id), [child.id]);
+  const visible = () => true;
+  assert.deepEqual(roster.endedDescendantCounts([], visible), new Map([['local', [[owner.id, 1]]]]));
+  assert.equal(roster.endedDescendantCounts([], (id) => id === 'local').size, 0);
+  const targets = roster.endedDescendants('local', owner.id, [], visible);
+  assert.deepEqual(targets.map(({ id }) => id), [child.thread]);
+  assert.deepEqual(roster.dismissEndedDescendants(targets, targets, [], visible), { dismissed: 1, skipped: 0 });
+  assert.equal(roster.endedDescendantCounts([], visible).size, 0);
+});
+
 test('a same-node subdirection retains its tmux parent and cyclic relationships stay visible', () => {
   const parent = { ...executor, id: 'parent', direction: owner.direction, pane: { pane: '%2' } };
   const child = { ...executor, id: 'child', direction: owner.direction, pane: { pane: '%3', directionParent: '%2' } };

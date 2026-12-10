@@ -1542,6 +1542,21 @@ async function dismissTerminated(item, machine, cascade) {
   }
 }
 
+async function dismissEndedRecords(item, machine) {
+  closeSheet();
+  try {
+    const { dismissed, skipped } = await api('/api/direction-roster/dismiss-ended', 'POST', {
+      node: machine.id, agent: item.id,
+    });
+    toast(skipped ? t('dismissEndedRecordsPartial', { dismissed, skipped })
+      : dismissed ? t('dismissEndedRecordsDone', { count: dismissed }) : t('dismissEndedRecordsEmpty'));
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    await refresh(true);
+  }
+}
+
 function openTerminatedHistory(item, trigger) {
   const transcript = make('div', 'archived-transcript');
   const status = make('p', 'sheet-copy');
@@ -1603,11 +1618,16 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
+  if (canWrite() && sharedDirections && !session && item.direction && isDirectionOwner(item)) {
+    const ended = machine.endedDirectionCounts?.[item.id];
+    if (Number.isSafeInteger(ended) && ended > 0) actions.push(choice(t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
+      () => dismissEndedRecords(item, machine)));
+  }
   if (item.terminatedAt) {
     if (!canWrite()) return;
     const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
     const dismiss = choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count));
-    actionSheet(title, [dismiss], anchor, trigger);
+    actionSheet(title, [dismiss, ...actions], anchor, trigger);
     return;
   }
   if (canWrite() && session && item.pane && machine.state === 'online') {

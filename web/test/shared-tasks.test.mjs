@@ -369,6 +369,107 @@ test('hosted subdirections validate the exact Owner and are included in its clos
   }
 });
 
+test('bulk dismissal rechecks Owner scope and exits without modifying tasks or retrying completed removals', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const peerConfig = store.enroll(store.issue('node', 'peer'));
+  store.enroll(store.issue('node', 'offline'));
+  store.markConnected(store.enrolled('offline'));
+  const webOrigin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'user' },
+    { id: 'local-only', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } },
+  ]);
+  const auth = new Auth(store, new URL(webOrigin));
+  const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const owner = { id: 'owner', title: 'Owner', direction: 'direction', expert: true };
+  const other = { ...owner, id: 'other', title: 'Other Owner', direction: 'other-direction' };
+  const member = (id, extra) => ({ id, title: id, thread: id + '-thread', direction: owner.direction, ...extra });
+  const working = member('working', { state: 'working' });
+  const checking = member('checking', { state: 'unknown' });
+  const ended = member('ended');
+  const resumed = member('resumed');
+  const unrelated = member('unrelated', { direction: other.direction });
+  const close = (item) => ({ ...item, exited: true, terminatedAt: 2000 });
+  const assigned = (executorNode, executorThread, terminatedAt) => ({
+    ownerNode: 'local', ownerDirection: owner.direction, executorNode, executorThread,
+    executorTitle: executorThread, terminatedAt,
+  });
+  const assignments = [
+    assigned('peer', 'peer-ended', 2000), assigned('offline', 'offline-ended', 2000),
+    assigned('offline', 'offline-unverified'),
+  ];
+  const task = { id: 144, title: 'Archived task', owner: { direction: owner.direction }, history: [{ kind: 'done' }] };
+  let archived = false;
+  let restarted = false;
+  let peerAvailable = false;
+  const bridge = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
+  const local = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => bridge('gateway'), kanbanCall: () => ({ deliveries: [] }),
+    async directionAssignments() { return assignments; },
+    request(method, args) {
+      if (method === 'kanban') return task;
+      assert.equal(method, 'catalog');
+      if (archived && args?.fresh) restarted = true;
+      const record = restarted ? { ...resumed, id: 'resumed-again', state: 'working' }
+        : archived ? close(resumed) : resumed;
+      return { snapshotAvailable: true, agents: [owner, other, working, checking,
+        archived ? close(ended) : ended, archived ? close(unrelated) : unrelated, record] };
+    },
+  };
+  const peer = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => bridge('peer'), kanbanCall: () => ({}),
+    request(method, args) {
+      assert.equal(method, 'catalog');
+      return { snapshotAvailable: !args?.fresh || peerAvailable, agents: [] };
+    },
+  };
+  const server = await startServer({
+    local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: webOrigin,
+  });
+  const origin = 'http://127.0.0.1:' + server.address.port;
+  peerConfig.gateway = origin;
+  const controller = new AbortController();
+  t.after(async () => {
+    controller.abort();
+    try { await connector; } finally { await server.close(); }
+  });
+  const connector = runConnector(peerConfig, peer, controller.signal, { sharedTasks: true });
+  const get = (route, user = 'user') => fetch(origin + route, { headers: { cookie: cookies.get(user) } })
+    .then((response) => response.json());
+  const dismiss = (agent = owner.id, user = 'user') => fetch(origin + '/api/direction-roster/dismiss-ended', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: webOrigin, cookie: cookies.get(user) },
+    body: JSON.stringify({ node: 'local', agent }),
+  });
+  await eventually(async () => (await get('/api/workspace')).nodes.some(({ id, state }) => id === 'peer' && state === 'online'));
+  archived = true;
+  const before = await eventually(async () => {
+    const { nodes } = await get('/api/workspace');
+    const gateway = nodes.find(({ id }) => id === 'local');
+    return gateway.terminatedAgents.some(({ id }) => id === resumed.id) && gateway;
+  });
+  assert.deepEqual(before.endedDirectionCounts, { [owner.id]: 4, [other.id]: 1 });
+  const onlyLocal = await get('/api/workspace', 'local-only');
+  assert.deepEqual(onlyLocal.nodes[0].endedDirectionCounts, { [owner.id]: 2, [other.id]: 1 });
+  assert.equal((await dismiss(owner.id, 'viewer')).status, 403);
+  assert.equal((await dismiss(working.id)).status, 409);
+  assert.deepEqual(await (await dismiss(owner.id, 'local-only')).json(), { dismissed: 1, skipped: 1 });
+  assert.deepEqual(await (await dismiss()).json(), { dismissed: 1, skipped: 1 });
+  peerAvailable = true;
+  const retries = await Promise.all([dismiss(), dismiss()].map(async (request) => (await request).json()));
+  assert.deepEqual(retries.sort((a, b) => b.dismissed - a.dismissed), [
+    { dismissed: 1, skipped: 0 }, { dismissed: 0, skipped: 0 },
+  ]);
+  assert.deepEqual(await (await dismiss()).json(), { dismissed: 0, skipped: 0 });
+
+  const { nodes } = await get('/api/workspace');
+  assert.deepEqual(nodes.find(({ id }) => id === 'local').endedDirectionCounts, { [other.id]: 1 });
+  const dismissals = nodes.flatMap(({ dismissedTerminations }) => dismissedTerminations);
+  assert.deepEqual(dismissals.map(({ id }) => id).sort(), [ended.thread, 'offline-ended', 'peer-ended'].sort());
+  assert.deepEqual(await get('/api/kanban/144'), task);
+});
+
 test('Web task APIs scope queues by node and route linked confirmations to their assigned node', async (t) => {
   const path = await scratch(t);
   const store = new Store(join(path, 'web'));

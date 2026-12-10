@@ -636,6 +636,11 @@
     "archivedUser": "用户",
     "archivedAgent": "Agent",
     "dismissTerminatedAgent": "移除记录",
+    "dismissEndedRecords": "移除已结束记录",
+    "endedRecordCount": "{count} 条已结束记录",
+    "dismissEndedRecordsDone": "已移除 {count} 条记录。",
+    "dismissEndedRecordsPartial": "已移除 {dismissed} 条，另有 {skipped} 条未能移除。",
+    "dismissEndedRecordsEmpty": "没有可移除的已结束记录。",
     "agentTerminated": "已终止",
     "agentExited": "已退出",
     "noAgents": "暂无智能体。",
@@ -668,6 +673,10 @@
     "agentStarted": "已请求启动{role}。"
   },
   "errors": {
+    "Invalid Owner record.": "负责人记录无效。",
+    "The Owner record changed. Refresh and try again.": "负责人记录已变化，请刷新后重试。",
+    "Could not verify the Owner record. Try again.": "暂时无法核验负责人记录，请重试。",
+    "Could not verify direction ownership. Try again.": "暂时无法核验方向归属，请重试。",
     "Could not delete the task.": "无法删除任务。",
     "Use application/json.": "请使用 application/json 格式。",
     "Request is too large.": "请求内容过大。",

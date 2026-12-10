@@ -114,13 +114,17 @@ export function directionDescendants(machines, assignments, node, agent) {
   const pending = directionForest(machines, assignments, () => false, undefined, { separatePins: false });
   for (const entry of pending) {
     if (entry.machine.id === node && entry.agent.id === agent) {
-      // Return descendants before their parents so closing a branch leaves its
-      // Owner in place until its Executors have been closed.
-      const children = [...entry.children];
-      for (const child of children) children.push(...child.children);
-      return children.reverse();
+      return descendantsOf(entry);
     }
     pending.push(...entry.children);
   }
   return [];
+}
+
+export function descendantsOf(entry) {
+  // Return descendants before their parents so closing a branch leaves its
+  // Owner in place until its Executors have been closed.
+  const children = [...entry.children];
+  for (const child of children) children.push(...child.children);
+  return children.reverse();
 }

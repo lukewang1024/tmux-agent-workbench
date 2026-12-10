@@ -5374,6 +5374,91 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
 });
 
+test('desktop and mobile Owner menus count ended records hidden by machine filters and refresh after dismissal', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const owner = { id: 'owner', title: 'Release Owner', direction: 'release', expert: true, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
+  const local = { id: 'ended-local', title: 'Ended local', direction: owner.direction, kind: 'codex', terminatedAt: 5000 };
+  const remote = { id: 'ended-peer', thread: 'ended-peer-thread', title: 'Ended peer', kind: 'codex', terminatedAt: 6000 };
+  const working = { id: 'working', title: 'Working Executor', direction: owner.direction, kind: 'codex', state: 'working' };
+  for (const mobile of [false, true]) {
+    await t.test(mobile ? 'mobile sheet' : 'desktop context menu', async () => {
+      const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+      page.setDefaultTimeout(6500);
+      const dismissed = new Set();
+      let calls = 0;
+      const dismissals = (item) => dismissed.has(item.id) ? [{ id: item.thread || item.id, at: item.terminatedAt }] : [];
+      try {
+        await page.route('**/api/**', (route) => {
+          const { pathname } = new URL(route.request().url());
+          if (pathname === '/api/session') return route.continue();
+          if (pathname === '/api/direction-roster/dismiss-ended') {
+            assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.id });
+            calls++;
+            dismissed.add(local.id);
+            if (mobile && calls === 1) return route.fulfill({ json: { dismissed: 1, skipped: 1 } });
+            dismissed.add(remote.id);
+            return route.fulfill({ json: { dismissed: mobile ? 1 : 2, skipped: 0 } });
+          }
+          if (pathname !== '/api/workspace') return route.fulfill({ json: {} });
+          return route.fulfill({ json: { sharedTasks: true,
+            directionAssignments: [{ ownerNode: 'local', ownerDirection: owner.direction,
+              executorNode: 'peer', executorThread: remote.thread }],
+            nodes: [
+              { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner, working],
+                terminatedAgents: [local], dismissedTerminations: dismissals(local),
+                endedDirectionCounts: { [owner.id]: 2 - dismissed.size } },
+              { id: 'peer', name: 'Peer', state: 'offline',
+                terminatedAgents: [remote], dismissedTerminations: dismissals(remote) },
+            ],
+          } });
+        });
+        await page.goto(origin + '/agents');
+        const tree = page.locator('#groups');
+        const row = (item) => tree.getByText(item.title, { exact: true });
+        const ownerRow = tree.locator('.record-row').filter({ hasText: owner.title });
+        const overlay = page.locator('#overlay');
+        const choose = overlay.getByText('Dismiss ended records', { exact: true });
+        const filters = page.getByRole('button', { name: 'Filters', exact: true });
+        const peer = page.getByRole('group', { name: 'Machines', exact: true }).getByRole('button', { name: 'Peer', exact: true });
+        const openMenu = () => mobile ? ownerRow.locator('.item-menu').tap() : row(owner).click({ button: 'right' });
+        const click = (target) => mobile ? target.tap() : target.click();
+        await ownerRow.locator('.direction-toggle').click();
+        await row(remote).waitFor();
+        await click(filters);
+        await click(peer);
+        await row(remote).waitFor({ state: 'hidden' });
+        if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
+
+        await openMenu();
+        await overlay.getByText('2 ended records', { exact: true }).waitFor();
+        await click(choose);
+        await row(local).waitFor({ state: 'hidden' });
+        await row(working).waitFor();
+        if (mobile) {
+          await page.locator('#notification-title').getByText('Dismissed 1. Could not dismiss 1.', { exact: true }).waitFor();
+          await openMenu();
+          await overlay.getByText('1 ended record', { exact: true }).waitFor();
+          const [response] = await Promise.all([page.waitForResponse('**/api/direction-roster/dismiss-ended'), click(choose)]);
+          assert.ok(response.ok());
+        }
+        await page.reload();
+        await click(filters);
+        await click(peer);
+        if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
+        await row(working).waitFor();
+        assert.equal(await row(remote).count(), 0);
+        await openMenu();
+        assert.equal(await choose.count(), 0);
+        assert.equal(calls, mobile ? 2 : 1);
+      } finally { await page.close(); }
+    });
+  }
+});
+
 test('stopped direction history is read-only and stopped records are dismissed together', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
