@@ -48,8 +48,9 @@ export function terminalTextInput(data, { ctrl, alt, shift }) {
     else data = shiftedSymbols[data] ?? data;
   }
   if (ctrl && data.length === 1) {
-    const code = data.toUpperCase().charCodeAt(0);
-    if (code >= 64 && code <= 95) data = String.fromCharCode(code - 64);
+    const code = data.charCodeAt(0);
+    if (code >= 97 && code <= 122) data = String.fromCharCode(code - 96);
+    else if (code >= 64 && code <= 95) data = String.fromCharCode(code - 64);
     else if (data === ' ') data = '\0';
     else if (data === '?') data = '\x7f';
   }
@@ -77,6 +78,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
   const clearGesture = () => {
     if (!gesture) return;
     clearTimeout(gesture.timer);
+    gesture.focus.abort();
     delete gesture.button.dataset.gesture;
     gesture = undefined;
   };
@@ -115,8 +117,14 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       if (button.disabled || event.button !== 0 || gesture) return;
       if (retainsFocus()) event.preventDefault();
       button.setPointerCapture(event.pointerId);
-      const press = { button, id: event.pointerId, x: event.clientX, y: event.clientY };
+      const press = { button, id: event.pointerId, x: event.clientX, y: event.clientY, focus: new AbortController() };
       gesture = press;
+      const { ownerDocument } = bar;
+      const { signal } = press.focus;
+      ownerDocument.defaultView.addEventListener('blur', clearGesture, { signal });
+      ownerDocument.addEventListener('visibilitychange', () => {
+        if (ownerDocument.hidden) clearGesture();
+      }, { signal });
       if (key === connectWorkbench) return;
       const hold = () => {
         press.mode = button.dataset.gesture = 'hold';

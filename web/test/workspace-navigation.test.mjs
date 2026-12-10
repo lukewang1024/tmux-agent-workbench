@@ -3484,6 +3484,12 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await start('PageDown');
     await sendTouch('touchCancel');
     await phone.clock.runFor(600);
+    await start('/');
+    await phone.clock.runFor(450);
+    await phone.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('/');
     for (const modifier of ['Ctrl', 'Alt', 'Shift']) {
       await start(modifier);
       await phone.clock.runFor(600);
