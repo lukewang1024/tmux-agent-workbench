@@ -485,7 +485,8 @@ export class LocalNode {
     }
     const sources = agents.flatMap((agent) => {
       const source = this.agentHistories.get(agent);
-      return agent.direction && hasThread(agent.thread) && source ? [[agent.thread, { kind: agent.kind, source }]] : [];
+      return agent.direction && hasThread(agent.thread) && source && source.format !== 'trae-canonical'
+        ? [[agent.thread, { kind: agent.kind, source }]] : [];
     });
     if (sources.length) this.rememberHistorySources(sources);
     const sessions = (data?.sessions || []).map((session) => {
@@ -1300,7 +1301,7 @@ export class LocalNode {
           const current = await check(images.length);
           const source = this.agentHistories.get(current);
           if (source && adapter.session) after = await adapter.session.endOffset?.(source).catch(() => undefined);
-          else if (source?.filename) after = await this.history.endOffset(current.thread, source.filename).catch(() => undefined);
+          else if (source?.filename) after = await this.history.endOffset(current.thread, source.filename, source.binding).catch(() => undefined);
           submittedAt = Date.now();
           if (retainImages && source?.format === 'trae') {
             forgetImages = await this.history.rememberImagePrompt(current.thread, source.filename, after, normalized, images, submittedAt);
@@ -2319,17 +2320,18 @@ export class LocalNode {
     const history = conversationAdapter(entry.kind)?.session;
     if (source && history?.image) return history.image(source, Number(message), Number(index));
     if (source?.format === 'trae') await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename).catch(() => {});
-    return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format);
+    return this.history.image(entry.thread, Number(message), Number(index), source?.filename, source?.format, source?.binding);
   }
 
   async transcriptToolResult({ agent, thread, call, result, archivedKind }) {
     if (archivedKind) {
       const source = this.archivedSource(thread, archivedKind);
-      return this.history.toolResult(thread, Number(call), Number(result), source.filename);
+      return this.history.toolResult(thread, Number(call), Number(result), source.filename, source.format);
     }
     const entry = (await this.catalog(true)).agents.find((item) => item.id === agent && item.chat && matchesThread(item, thread));
-    if (!thread || !entry?.thread) throw new Failure(404, 'Tool result is unavailable.');
-    return this.history.toolResult(entry.thread, Number(call), Number(result), this.agentHistories.get(entry)?.filename);
+    const source = this.agentHistories.get(entry);
+    if (!thread || !entry?.thread || source?.format === 'trae-canonical') throw new Failure(404, 'Tool result is unavailable.');
+    return this.history.toolResult(entry.thread, Number(call), Number(result), source?.filename, source?.format);
   }
 
   async transcriptSkill({ agent, thread, message, index, archivedKind }) {

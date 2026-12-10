@@ -8,6 +8,7 @@ import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
 import { execResult, HistoryTools } from './history-tools.mjs';
 import { Failure, hash, secret, workbenchState } from './state.mjs';
+import { readTraeCanonical } from './trae-history.mjs';
 
 const maxRead = 4 * 1024 * 1024;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -71,25 +72,35 @@ async function rolloutMetadata(file) { return (await rolloutHeader(file))?.metad
 
 async function rolloutId(file) { return (await rolloutMetadata(file))?.id; }
 
-async function openRollouts(pids) {
+const traeThreadMatches = (meta, id) => meta?.id === id && (meta.session_id == null || meta.session_id === id);
+const traePaginated = (meta) => meta?.history_mode === 'paginated' || meta?.history_format === 'canonical_v1';
+
+async function openHistoryFiles(pids, accepts) {
   const files = new Map(pids.map((pid) => [pid, []]));
   if (process.platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
       const directory = '/proc/' + pid + '/fd';
       const descriptors = await readdir(directory).catch(() => []);
-      const names = await Promise.all(descriptors.map((fd) => readlink(join(directory, fd)).catch(() => '')));
-      files.set(pid, names.filter((name) => rolloutPattern.test(basename(name)) && name.startsWith(sep)));
+      const names = await Promise.all(descriptors.map(async (number) => {
+        const fd = join(directory, number);
+        return { fd, name: await readlink(fd).catch(() => '') };
+      }));
+      files.set(pid, names.filter(({ name }) => isAbsolute(name) && accepts(name)));
     }));
   } else if (process.platform === 'darwin') {
     // macOS has no procfs. Limit lsof to the Workbench-identified processes.
-    const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-Fpn0'], {
+    const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-FpfnDi0'], {
       timeout: 2000, maxBuffer: 2 * 1024 * 1024,
     }).catch(() => ({ stdout: '' }));
     let paths;
+    let file;
     for (const value of stdout.split('\0')) {
       const field = value.trimStart();
       if (field.startsWith('p')) paths = files.get(Number(field.slice(1)));
-      if (paths && field.startsWith('n' + sep) && rolloutPattern.test(basename(field.slice(1)))) paths.push(field.slice(1));
+      else if (field.startsWith('f')) file = {};
+      else if (file && field.startsWith('D')) file.dev = Number(field.slice(1));
+      else if (file && field.startsWith('i')) file.ino = Number(field.slice(1));
+      else if (paths && field.startsWith('n' + sep) && accepts(field.slice(1))) paths.push({ ...file, name: field.slice(1) });
     }
   }
   return files;
@@ -151,7 +162,7 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
   const rollouts = new Map();
   if (!candidates.length) return rollouts;
   const pids = [...new Set(candidates.map(({ process }) => process.pid))];
-  const files = await openRollouts(pids);
+  const files = await openHistoryFiles(pids, (name) => rolloutPattern.test(basename(name)));
   const observed = pids.filter((pid) => files.get(pid).length);
   if (!observed.length) return rollouts;
   // Compare the native Unix process fingerprint before trusting its descriptors.
@@ -162,7 +173,7 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
     const roots = await rootsForProcess(pid);
     const hint = agent.hook_session_id;
     const matches = new Map();
-    for (const name of new Set(files.get(pid))) {
+    for (const name of new Set(files.get(pid).map(({ name }) => name))) {
       const id = basename(name).match(rolloutPattern)?.[1];
       if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
       const filename = await realpath(name).catch(() => null);
@@ -172,7 +183,9 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
       try {
         const meta = await rolloutMetadata(file);
         const primary = meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
-        if (meta?.id === id && (!interactiveOnly || primary)) matches.set(id, { id, filename, primary, hint });
+        if (meta?.id === id && (!interactiveOnly || primary && traeThreadMatches(meta, id))) {
+          matches.set(id, { id, filename, primary, hint, paginated: traePaginated(meta) });
+        }
       } catch {
         // The process can replace or close the rollout during observation.
       } finally { await file.close(); }
@@ -198,6 +211,12 @@ async function claudeTranscriptMatches(file, id) {
   const end = bytes.lastIndexOf(10);
   if (end < 0) return false;
   return bytes.subarray(0, end).toString('utf8').split('\n').some((line) => decode(line)?.sessionId === id);
+}
+
+async function historyFileMatches(file, id, format) {
+  if (format === 'claude') return claudeTranscriptMatches(file, id);
+  const meta = await rolloutMetadata(file);
+  return format === 'trae' ? traeThreadMatches(meta, id) && !traePaginated(meta) : meta?.id === id;
 }
 
 async function claudeTranscriptPath(root, project, id) {
@@ -246,8 +265,52 @@ export async function activeTraeRollouts(agents) {
     // Launchers may set TRAECLI_HOME to either the CLI directory or the profile root.
     return Promise.all(['sessions', 'cli/sessions'].map((name) => realpath(join(root, name)).catch(() => null)));
   }, true);
-  for (const rollout of rollouts.values()) rollout.format = 'trae';
-  return rollouts;
+  const matches = await Promise.all(agents.map(async ({ instance_id, process }) => {
+    const rollout = rollouts.get(instance_id);
+    if (!rollout || hasThread(rollout.hint) && rollout.id !== rollout.hint) return;
+    if (!rollout.paginated) return [instance_id, { ...rollout, format: 'trae' }];
+    const binding = await bindTraeCanonical(rollout, process).catch(() => null);
+    if (binding) return [instance_id, { ...rollout, format: 'trae-canonical', binding }];
+  }));
+  return new Map(matches.filter(Boolean));
+}
+
+const traeDatabase = /^thread_history_\d+\.sqlite$/;
+const sameFile = (first, second) => first?.isFile() && second?.isFile() && first.dev === second.dev && first.ino === second.ino;
+
+async function bindTraeCanonical({ id, filename }, identity) {
+  const linux = process.platform === 'linux';
+  const start = linux && (await procStartTimes([identity.pid])).get(identity.pid);
+  if ((linux && !start) || !await sameProcess(identity)) return;
+  // The rollout and the database must come from the same runtime profile and
+  // both must be held open by the Workbench-observed process.
+  const directory = filename.slice(0, filename.lastIndexOf(sep + 'sessions' + sep));
+  const accept = (name) => name === filename || traeDatabase.test(basename(name)) && join(directory, basename(name)) === name;
+  const descriptors = (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
+  const databases = new Set(descriptors.map(({ name }) => name).filter((name) => name !== filename));
+  if (databases.size !== 1 || !descriptors.some(({ name }) => name === filename)) return;
+  const [database] = databases;
+  const files = await Promise.all([filename, database].map(async (name) => ({
+    name, info: await stat(name).catch(() => null),
+    handles: descriptors.filter((item) => item.name === name).map(({ fd }) => fd),
+  })));
+  const verify = async () => {
+    const current = linux ? null : (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
+    const unchanged = await Promise.all(files.map(async ({ name, info, handles }) => {
+      if (!sameFile(info, await stat(name).catch(() => null))) return false;
+      if (current) return current.some((item) => item.name === name && item.dev === info.dev && item.ino === info.ino);
+      const openFiles = await Promise.all(handles.map((fd) => stat(fd).catch(() => null)));
+      return openFiles.some((held) => sameFile(info, held));
+    }));
+    return unchanged.every(Boolean) && (linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : await sameProcess(identity));
+  };
+  const file = await open(filename, 'r');
+  try {
+    const meta = await rolloutMetadata(file);
+    if (sameFile(files[0].info, await file.stat()) && traeThreadMatches(meta, id) && traePaginated(meta) && await verify()) {
+      return { id, database, verify };
+    }
+  } finally { await file.close(); }
 }
 
 export function stripGoalContext(text) {
@@ -476,6 +539,7 @@ function visibleMessage(row, format, includeSkills) {
   });
   const text = parts
     .filter((part, index) => userKinds[index] !== selectedSkillKind
+      && (format !== 'trae' || !userKinds.length || userKinds[index] === 'user.text')
       && ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
     .filter((part) => !/^# AGENTS\.md instructions\b|^<environment_context>|^<permissions instructions>/.test(part))
@@ -764,7 +828,8 @@ export class History {
     return filename;
   }
 
-  async endOffset(id, filename) {
+  async endOffset(id, filename, binding) {
+    if (binding) return readTraeCanonical(id, binding, { end: true });
     try {
       return (await stat(filename || await this.locate(id))).size;
     } catch (error) {
@@ -830,7 +895,8 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false, includeSkills = false } = {}) {
+  async page(id, before, { withCompletedReply = false, filename, format, binding, hideInboxBackground = false, includeSkills = false } = {}) {
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { before, visibleMessage });
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -840,7 +906,7 @@ export class History {
       throw new Failure(404, filename ? 'Agent history moved. Refresh to reopen it.' : 'Codex history moved. Refresh to reopen it.');
     }
     try {
-      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      const matches = await historyFileMatches(file, id, format);
       if (!matches) {
         throw new Failure(409, filename ? 'Agent history does not match the running thread.' : 'Codex history does not match the running thread.');
       }
@@ -918,12 +984,13 @@ export class History {
     }
   }
 
-  async image(id, message, index, filename, format) {
+  async image(id, message, index, filename, format, binding) {
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { image: { message, index } });
     const unavailable = () => new Failure(404, 'Image is unavailable.');
     if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
     const file = await open(filename || await this.locate(id), 'r');
     try {
-      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      const matches = await historyFileMatches(file, id, format);
       if (!matches) throw unavailable();
       const identity = await file.stat();
       const entry = await rolloutRecord(file, message, identity.size);
@@ -966,13 +1033,14 @@ export class History {
     }
   }
 
-  async toolResult(id, callOffset, resultOffset, filename) {
+  async toolResult(id, callOffset, resultOffset, filename, format) {
     const unavailable = () => new Failure(404, 'Tool result is unavailable.');
     if (!Number.isSafeInteger(callOffset) || !Number.isSafeInteger(resultOffset)
         || callOffset < 1 || resultOffset <= callOffset) throw unavailable();
     const file = await open(filename || await this.locate(id), 'r');
     try {
-      if (await rolloutId(file) !== id) throw unavailable();
+      const matches = format === 'trae' ? await historyFileMatches(file, id, format) : await rolloutId(file) === id;
+      if (!matches) throw unavailable();
       const { size } = await file.stat();
       const call = await rolloutRecord(file, callOffset, size);
       const output = await rolloutRecord(file, resultOffset, size);

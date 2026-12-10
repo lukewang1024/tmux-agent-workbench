@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { activeTraeRollouts, History } from '../history.mjs';
+import { LocalNode } from '../tmux.mjs';
+
+const sqlite = await import('node:sqlite').catch(() => null);
+const thread = 'c5a27de3-936f-446e-9de1-797eaa1cfc00';
+const sibling = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=';
+const text = (value) => ({ type: 'text', text: value });
+
+async function fixture(t, cliVersion, heldDatabase = true) {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-canonical-'));
+  const sessions = join(directory, 'sessions', '2026', '12', '10');
+  await mkdir(sessions, { recursive: true });
+  const rollout = join(sessions, `rollout-fixture-${thread}.jsonl`);
+  const database = join(directory, 'thread_history_1.sqlite');
+  const otherDatabase = join(directory, 'other', 'thread_history_1.sqlite');
+  await mkdir(join(directory, 'other'));
+  const db = new sqlite.DatabaseSync(database);
+  const unboundDb = new sqlite.DatabaseSync(otherDatabase);
+  function schema(store) {
+    store.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE thread_items (
+        thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL,
+        rollout_ordinal INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, item_json TEXT NOT NULL,
+        started_at_ms INTEGER, completed_at_ms INTEGER, updated_at_ordinal INTEGER NOT NULL DEFAULT 0,
+        item_type TEXT NOT NULL DEFAULT '', PRIMARY KEY (thread_id, turn_id, item_id)
+      );
+      CREATE UNIQUE INDEX idx_thread_items_page ON thread_items(thread_id, rollout_ordinal);
+    `);
+  }
+  schema(db);
+  schema(unboundDb);
+  const user = (id, value) => ({ type: 'userMessage', id, content: [text(value)], sourceContentKinds: ['user.text'] });
+  const agent = (id, value) => ({ type: 'agentMessage', id, text: value, phase: 'commentary' });
+  function insert(store, id, ordinal, item, itemType = item.type) {
+    store.prepare(`INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal,
+      created_at_ms, item_json, item_type) VALUES (?, 'turn', ?, ?, ?, ?, ?)`).run(id, item.id, ordinal,
+      1796906221684 + ordinal, JSON.stringify(item), itemType);
+  }
+  insert(db, thread, 1, {
+    ...user('user', 'Original prompt'),
+    content: [
+      text('Original prompt'), text('Generated skill contents'), text('Generated host context'),
+      { type: 'image', url: 'data:image/png;base64,' + png },
+      { type: 'localImage', path: '/private/path' },
+    ],
+    sourceContentKinds: ['user.text', 'skills.selected_skill_instructions', 'host.context', 'user.image', 'user.image'],
+  });
+  insert(db, thread, 2, agent('assistant', 'Original answer'));
+  insert(db, thread, 3, { type: 'reasoning', id: 'reasoning', text: 'Private reasoning' });
+  insert(db, thread, 4, { ...user('host', 'Generated context'), sourceContentKinds: ['host.context'] });
+  insert(db, thread, 5, { ...user('mislabeled', 'Mislabeled input'), type: 'functionCallOutput' }, 'userMessage');
+  insert(db, thread, 6, { ...user('misaligned', 'Misaligned provenance'), sourceContentKinds: ['host.context', 'user.text'] });
+  insert(db, sibling, 1, user('user', 'Different thread in the same database'));
+  insert(unboundDb, thread, 1, user('user', 'Same thread ID in an unheld database'));
+
+  const records = [
+    { type: 'session_meta', payload: { id: thread, session_id: thread, source: 'cli', thread_source: 'user',
+      cli_version: cliVersion, history_mode: 'paginated', history_format: 'canonical_v1' } },
+    { type: 'history_mutation', payload: { items: [{ type: 'message', role: 'user', text: 'Raw model context' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Original answer' }] } },
+  ];
+  await writeFile(rollout, records.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const child = spawn(process.execPath, ['-e', `
+    for (const name of process.argv.slice(1)) require('node:fs').openSync(name, 'r');
+    console.log('ready'); setInterval(() => {}, 1000);
+  `, rollout, heldDatabase ? database : otherDatabase], {
+    env: { ...process.env, TRAECLI_HOME: directory }, stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const closed = once(child, 'close');
+  t.after(async () => {
+    child.kill();
+    await closed;
+    db.close();
+    unboundDb.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await once(child.stdout, 'data');
+  const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
+  const start = Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]);
+  const pane = { pane: '%9', key: '1.2.9.4' };
+  const session = { instance_id: 'trae', kind: 'trae', display_state: 'idle',
+    target: { pane_id: pane.pane }, hook_session_id: thread,
+    process: { pid: child.pid, started_at_ticks: start, proc_start_ticks: start } };
+  const node = new LocalNode({ core: '/bin/false' });
+  node.history = new History(join(directory, 'codex'));
+  node.snapshot = async () => ({ agents: [session], sessions: [] });
+  node.panes = async () => [pane];
+  node.tmux = async () => '';
+  t.after(() => node.close());
+  return { node, session, pane, database, add: (ordinal, item) => insert(db, thread, ordinal, item), user, agent };
+}
+
+for (const cliVersion of ['0.211.1', '0.221.0']) {
+  test(`Trae ${cliVersion} canonical history reads the live projection and keeps stable pages after a new prompt`, {
+    skip: process.platform !== 'linux' || !sqlite,
+  }, async (t) => {
+    const { node, session, pane, database, add, user, agent } = await fixture(t, cliVersion);
+    const read = (before) => node.transcript(session.instance_id, before, thread);
+    const [entry] = (await node.catalog(true)).agents;
+    assert.equal(entry.thread, thread);
+    assert.equal(entry.conversation, 'terminal');
+    const old = await read();
+    assert.deepEqual(old.messages.map(({ role, text }) => [role, text]),
+      [['user', 'Original prompt'], ['assistant', 'Original answer']]);
+    assert.equal(old.messages[0].images, 2);
+    assert.equal(old.messages[0].imageFallback, true);
+    const image = { agent: entry.id, thread, message: old.messages[0].id, index: 0 };
+    assert.deepEqual(await node.transcriptImage(image), { mime: 'image/png', content: png });
+    await assert.rejects(node.transcriptImage({ ...image, thread: sibling }), { status: 404 });
+    await assert.rejects(node.transcriptImage({ ...image, index: 1 }), { status: 404 });
+    await assert.rejects(node.transcript(entry.id, null, sibling), { status: 409 });
+
+    for (let ordinal = 7; ordinal < 42; ordinal++) add(ordinal, agent('message_' + ordinal, 'Same visible text'));
+    const page = await read();
+    const earlier = await read(page.before);
+    assert.equal(page.messages.length, 35);
+    assert.deepEqual(earlier, old);
+    assert.ok(earlier.messages.at(-1).id < page.messages[0].id);
+    assert.deepEqual(await read(), page);
+
+    node.agentScreen = async () => ({ text: '────────\n❯\n────────\nDeepSeek · Context 100% left', cursor: 1, x: 2 });
+    node.paste = async (target, bytes, { check, submit }) => {
+      assert.equal(target, pane);
+      assert.equal(submit, true);
+      await check();
+      add(42, user('new_prompt', bytes.toString()));
+      add(43, agent('new_answer', 'New answer'));
+    };
+    const receipt = await node.sendPrompt(entry.id, thread, 'New prompt', pane.key);
+    const refreshed = await read();
+    assert.equal(refreshed.messages.at(-2).id, receipt.after);
+    assert.deepEqual(refreshed.messages.slice(-2).map(({ text }) => text), ['New prompt', 'New answer']);
+    assert.equal(refreshed.messages.filter(({ text }) => text === 'New prompt').length, 1);
+
+    const source = (await activeTraeRollouts([session])).get(entry.id);
+    await assert.rejects(node.history.page(sibling, undefined, source), { status: 409 });
+    await assert.rejects(node.history.page(thread, undefined, { filename: source.filename, format: 'trae' }), { status: 409 });
+    assert.equal((await activeTraeRollouts([{ ...session, hook_session_id: sibling }])).size, 0);
+    assert.equal((await activeTraeRollouts([{ ...session, process: {
+      ...session.process, proc_start_ticks: session.process.proc_start_ticks + 1,
+    } }])).size, 0);
+    await rename(database, database + '.replaced');
+    await writeFile(database, 'replacement');
+    await assert.rejects(node.history.page(thread, undefined, source), { status: 409 });
+  });
+}
+
+test('Trae canonical history rejects a matching database that its process does not hold', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { node, session } = await fixture(t, '0.221.0', false);
+  assert.equal((await node.catalog(true)).agents[0].thread, null);
+  await assert.rejects(node.transcript(session.instance_id, null, thread), { status: 409 });
+});
