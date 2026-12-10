@@ -103,11 +103,11 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     || a.agent.title.localeCompare(b.agent.title);
 
   function visible(entry) {
-    entry.children = entry.children.sort(sort).filter(visible);
-    return entry.children.length || (!entry.dismissed
-      && (entry.pin !== undefined || entry.agent.terminatedAt || !isHidden(entry.agent.state)));
+    entry.children = entry.children.sort(sort).flatMap(visible);
+    if (isHidden(entry.agent.state)) return entry.children;
+    return !entry.dismissed || entry.children.length ? [entry] : [];
   }
-  return roots.sort(sort).filter(visible);
+  return roots.sort(sort).flatMap(visible);
 }
 
 export function directionDescendants(machines, assignments, node, agent) {

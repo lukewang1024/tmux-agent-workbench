@@ -1056,7 +1056,14 @@ button { touch-action: manipulation; }
 }
 .view-option-section .subheading { margin: 8px 7px 2px; }
 .filter-section + .filter-section { border-top: 1px solid var(--line); }
-.filter-section .subheading { margin: 8px 7px 2px; }
+.filter-section-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.filter-section-header .subheading { margin: 0; min-inline-size: 0; }
+.filter-reset { flex: none; min-block-size: 34px; padding-inline: 7px; border: 0; border-radius: 6px; background: transparent; color: var(--accent); font-size: 12px; white-space: nowrap; }
+.filter-reset:not([aria-disabled="true"]):is(:hover, :focus-visible) { background: var(--hover); }
+.filter-reset[aria-disabled="true"] { color: var(--muted); cursor: default; }
+@media (pointer: coarse) {
+  :root[data-large-touch-buttons] .filter-reset { min-block-size: 44px; }
+}
 .state-filter-popover {
   --filter-max: min(288px, calc(100vw - 16px));
   --filter-end: clamp(8px, calc(100vw - var(--filter-anchor)), calc(100vw - var(--filter-max) - 8px));

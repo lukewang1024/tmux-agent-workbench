@@ -38,7 +38,7 @@ import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
-import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
+import { changeSelection, matchesSelection, mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSideTerminal, TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
@@ -154,6 +154,7 @@ const agentSortOptions = {
 };
 
 const states = ['blocked', 'done', 'working', 'idle'];
+const sessionStates = [...states, 'unknown'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
 
@@ -209,9 +210,11 @@ let pendingWorkspaceView;
 const selection = new Map();
 const selectedPane = new Map();
 const workspaceChanges = new WorkspaceChanges();
-const hiddenStates = new Set();
-const hiddenMachines = new Set();
-const hiddenSessionStates = new Set();
+const selectedAgentStates = new Set();
+const selectedMachines = new Set();
+const selectedSessionStates = new Set();
+const selectedTaskStates = new Set();
+const legacyHiddenMachines = new Set();
 let onlyUnsent = false;
 let unsentPaintScheduled = false;
 let agentTreeMode;
@@ -278,9 +281,16 @@ const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
-  onToggle(group, state) {
+  showAll: t('showAll'),
+  onChange(group, state) {
     if (group === 'machine') {
-      if (!hiddenMachines.delete(state)) hiddenMachines.add(state);
+      // Translate old exclusions only when the user edits the machine filter.
+      // Until then, newly discovered machines still follow the old preference.
+      if (legacyHiddenMachines.size) {
+        for (const { id } of scopedMachines()) selectedMachines.add(id);
+        legacyHiddenMachines.clear();
+      }
+      changeSelection(selectedMachines, state);
       saveWorkspaceOptions();
       if (route === 'kanban') {
         taskList.render();
@@ -290,20 +300,18 @@ const stateFilters = mountStateFilters(byId('state-filter-slot'), {
       return;
     }
     if (group === 'message') {
-      onlyUnsent = !onlyUnsent;
+      onlyUnsent = state !== undefined && !onlyUnsent;
       saveWorkspaceOptions();
       paintStateFilters();
       paintCollection();
       return;
     }
-    if (route === 'kanban') return taskList.toggleState(state);
-    const exclusions = route === 'sessions' ? hiddenSessionStates : hiddenStates;
-    if (!exclusions.delete(state)) exclusions.add(state);
-    if (route === 'sessions') paintWorkspace();
-    else {
-      paintStateFilters();
-      refresh(true);
-    }
+    const selected = route === 'kanban' ? selectedTaskStates : route === 'sessions' ? selectedSessionStates : selectedAgentStates;
+    changeSelection(selected, state);
+    saveWorkspaceOptions();
+    if (route === 'kanban') taskList.render();
+    else paintWorkspace();
+    if (route === 'agents') refresh(true);
   },
 });
 const toolDetails = mountToolDetails(byId('tool-detail'), {
@@ -339,10 +347,11 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   openRecord: openSearchResult,
   machines: scopedMachines,
   canSearchTasks: () => localAccess,
-  taskScope: () => JSON.stringify([taskMachineScope(), [...hiddenMachines].sort()]),
+  taskScope: () => JSON.stringify([taskMachineScope(), [...selectedMachines].sort(), [...legacyHiddenMachines].sort()]),
   readTasks(scopeKey) {
-    const [node, hidden] = JSON.parse(scopeKey);
+    const [node, selected, hidden] = JSON.parse(scopeKey);
     const query = new URLSearchParams(node === 'all' ? {} : { node });
+    for (const id of selected) query.append('showMachine', id);
     for (const id of hidden) query.append('hideMachine', id);
     return api('/api/kanban/index' + (query.size ? '?' + query : ''));
   },
@@ -374,7 +383,7 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onError: toast,
 });
 const taskList = mountTaskList(byId('task-rows'), {
-  t,
+  t, selectedStates: selectedTaskStates,
   read: () => api('/api/tasks'),
   includesTask,
   writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
@@ -620,7 +629,7 @@ function unsentKey(item) {
 }
 
 function matchesUnsent(item) {
-  return !hiddenStates.has(item.state) && chatState.hasUnsent(unsentKey(item));
+  return matchesSelection(selectedAgentStates, item.state) && chatState.hasUnsent(unsentKey(item));
 }
 
 function refreshUnsentAgents() {
@@ -758,8 +767,18 @@ function selectWorkspaceLocation(url) {
   const previousExpansion = options.sidebarExpansion ?? (pendingWorkspaceView?.sessions && pendingWorkspaceView);
   restoreSidebarExpansion(savedExpansion ?? previousExpansion ?? undefined);
   if (!savedExpansion && previousExpansion) saveSidebarExpansion();
-  hiddenMachines.clear();
-  for (const id of Array.isArray(options.hiddenMachines) ? options.hiddenMachines : []) hiddenMachines.add(id);
+  const explicitMachines = Array.isArray(options.selectedMachines);
+  for (const [target, saved, valid] of [
+    [selectedMachines, options.selectedMachines],
+    [legacyHiddenMachines, explicitMachines ? undefined : options.hiddenMachines],
+    [selectedAgentStates, options.selectedAgentStates, states],
+    [selectedSessionStates, options.selectedSessionStates, sessionStates],
+    [selectedTaskStates, options.selectedTaskStates, taskStates],
+  ]) {
+    target.clear();
+    if (!Array.isArray(saved)) continue;
+    for (const value of saved) if (typeof value === 'string' && value && (!valid || valid.includes(value))) target.add(value);
+  }
   agentTreeMode = ['unified', 'machines'].includes(options.agentTreeMode) ? options.agentTreeMode : undefined;
   onlyUnsent = options.onlyUnsent === true;
   opened = false;
@@ -876,7 +895,11 @@ function paintHeader() {
 }
 
 function saveWorkspaceOptions() {
-  writeWorkspaceOptions(accessView, { hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent });
+  writeWorkspaceOptions(accessView, {
+    ...(legacyHiddenMachines.size ? { hiddenMachines: [...legacyHiddenMachines] } : { selectedMachines: [...selectedMachines] }),
+    selectedAgentStates: [...selectedAgentStates], selectedSessionStates: [...selectedSessionStates],
+    selectedTaskStates: [...selectedTaskStates], agentTreeMode, onlyUnsent,
+  });
 }
 
 function saveSidebarExpansion() {
@@ -886,17 +909,18 @@ function saveSidebarExpansion() {
   });
 }
 
-function scopedMachines() {
-  return machines.filter(({ id }) => !hiddenMachines.has(id));
-}
+const machineFilterActive = () => Boolean(selectedMachines.size || legacyHiddenMachines.size);
+const matchesMachine = (id) => matchesSelection(selectedMachines, id) && !legacyHiddenMachines.has(id);
+
+function scopedMachines() { return machines.filter(({ id }) => matchesMachine(id)); }
 
 function includesTask(task) {
-  return task.node === null || !hiddenMachines.has(task.node || 'local');
+  return task.node === null || matchesMachine(task.node || 'local');
 }
 
 function taskMachineScope() {
   const visible = scopedMachines();
-  return hiddenMachines.size && visible.length === 1 ? visible[0].id : 'all';
+  return machineFilterActive() && visible.length === 1 && visible[0].state !== 'pending' ? visible[0].id : 'all';
 }
 
 function agentTreeLayout() {
@@ -988,32 +1012,34 @@ function records(machine) {
     const pinned = (machine.sidebar?.pinnedSessions || []).map((id) => sessions.get(id)).filter(Boolean)
       .map((item) => ({ ...item, pinOrderKey: sessionPinKey(item) }));
     return {
-      rows: ids.map((id) => sessions.get(id)).filter((session) => session && !hiddenSessionStates.has(session.state || 'unknown')),
-      pinned: (edit ? placePin(pinned, edit) : pinned).filter((session) => !hiddenSessionStates.has(session.state || 'unknown')),
+      rows: ids.map((id) => sessions.get(id)).filter((session) => session && matchesSelection(selectedSessionStates, session.state || 'unknown')),
+      pinned: (edit ? placePin(pinned, edit) : pinned).filter((session) => matchesSelection(selectedSessionStates, session.state || 'unknown')),
     };
   }
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
   const ordered = machine.pinnedAgents || [];
-  const pinned = (edit ? placePin(ordered, edit) : ordered).map((item) => withMachine(item, machine));
+  const pinned = (edit ? placePin(ordered, edit) : ordered)
+    .filter((item) => matchesSelection(selectedAgentStates, item.state)).map((item) => withMachine(item, machine));
   const pinsById = new Map(pinned.map((item) => [item.id, item]));
   const pinnedMembers = new Map();
   const rows = [];
   let team;
   let heading;
-  for (const item of machine.sidebar?.agentRows || [...agents.values()].filter(({ state }) => !hiddenStates.has(state))) {
+  for (const item of machine.sidebar?.agentRows || agents.values()) {
     if (item.group !== undefined) {
       heading = item;
       team = undefined;
       continue;
     }
+    const agent = agents.get(item.id);
+    const matching = agent && matchesSelection(selectedAgentStates, agent.state);
     if (!item.worker) {
       const pin = pinsById.get(item.id);
       if (pin && item.team) pin.team = item.team;
-      team = item.team && { id: item.id, pinned: Boolean(pin), open: expandedTeams.has(machine.id + '/' + item.id) };
+      team = matching && item.team && { id: item.id, pinned: Boolean(pin), open: expandedTeams.has(machine.id + '/' + item.id) };
     }
-    const agent = agents.get(item.id);
-    if (!agent || pinsById.has(item.id)) continue;
-    const row = { ...agent, ...item };
+    if (!matching || pinsById.has(item.id)) continue;
+    const row = { ...agent, ...item, ...(selectedAgentStates.size && !team && { worker: undefined }) };
     if (item.worker && team) {
       if (!team.open) continue;
       if (team.pinned) {
@@ -1097,8 +1123,9 @@ function paintWorkspace({ revealDirection = false } = {}) {
 }
 
 function paintStateFilters() {
-  const group = { key: 'machine', label: t('machines'), entries: machines.map((machine) => ({
-    state: machine.id, name: machine.name, enabled: !hiddenMachines.has(machine.id),
+  const active = machineFilterActive();
+  const group = { key: 'machine', label: t('machines'), active, entries: machines.map((machine) => ({
+    state: machine.id, name: machine.name, selected: active && matchesMachine(machine.id),
     color: machine.state === 'online' ? 'var(--state-idle)' : 'var(--muted)',
   })) };
   if (route === 'kanban') {
@@ -1107,13 +1134,13 @@ function paintStateFilters() {
   }
   const sessionView = route === 'sessions';
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
-  const exclusions = sessionView ? hiddenSessionStates : hiddenStates;
-  const entries = (sessionView ? [...states, 'unknown'] : states).map((state) => {
+  const selected = sessionView ? selectedSessionStates : selectedAgentStates;
+  const entries = (sessionView ? sessionStates : states).map((state) => {
     const count = nodes.reduce((sum, machine) => sum + (sessionView
       ? (machine.sessions?.filter((item) => (item.state || 'unknown') === state).length ?? 0)
       : (machine.sidebar?.stats?.find((item) => item.state === state)?.count
         ?? machine.agents?.filter((item) => item.state === state).length ?? 0)), 0);
-    return { state, name: stateNames[state] || stateNames.unknown, count, color: stateToken(state, nodes[0]), enabled: !exclusions.has(state) };
+    return { state, name: stateNames[state] || stateNames.unknown, count, color: stateToken(state, nodes[0]), selected: selected.has(state) };
   });
   const filters = [group, { key: 'state', label: t(sessionView ? 'sessionStates' : 'agentStates'), entries }];
   if (route === 'agents') {
@@ -1130,7 +1157,7 @@ function paintStateFilters() {
     }
     filters.push({ key: 'message', label: t('agentMessageFilters'), entries: [{
       state: 'unsent', name: t('onlyUnsentAgents'), count: pending.size, color: 'var(--warn)',
-      enabled: onlyUnsent, filtering: onlyUnsent,
+      selected: onlyUnsent,
     }] });
   }
   stateFilters.render(filters);
@@ -1805,7 +1832,7 @@ function buildDirectionForest(machinesToPaint) {
     return edit ? { ...machine, pinnedAgents: placePin(machine.pinnedAgents || [], edit) } : machine;
   });
   const sort = commonSidebarSort(machinesToPaint.filter(({ sidebar }) => sidebar));
-  const forest = directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state), sort);
+  const forest = directionForest(scoped, directionAssignments, (state) => !matchesSelection(selectedAgentStates, state), sort);
   if (!onlyUnsent) return forest;
 
   // List matching Agents directly so a draft is visible even under a collapsed Owner.
@@ -1883,6 +1910,11 @@ function paintCollection() {
   }
   groups.replaceChildren();
   const scoped = scopedMachines();
+  if (!scoped.length) {
+    groups.append(make('div', 'empty', t(machines.length ? 'noMatchingMachines' : 'loadingWorkspace')));
+    restoreFocus();
+    return;
+  }
   const useForest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified' || onlyUnsent);
   const forest = useForest ? buildDirectionForest(scoped) : [];
   if (route === 'agents' && agentTreeLayout() === 'unified') {
@@ -1948,7 +1980,8 @@ function paintCollection() {
     group.append(header);
     if (!rows.length && !pinned.length) {
       const message = machine.state === 'pending' ? 'waitingForPairing' : machine.state === 'offline' ? 'nodeReconnect'
-        : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions' ? 'noSessions'
+        : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions'
+          ? (machine.sessions?.length ? 'noMatchingSessions' : 'noSessions')
           : machine.agents?.length ? 'noMatchingAgents' : 'noAgents';
       group.append(make('div', 'empty', t(message)));
     }
@@ -1967,7 +2000,6 @@ function paintCollection() {
     if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
   groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
-  if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
   restoreFocus();
 }
 
@@ -4867,7 +4899,7 @@ async function refresh(force = false) {
   const revision = ++refreshing;
   syncing = true;
   try {
-    const query = new URLSearchParams([...hiddenStates].map((state) => ['hide', state]));
+    const query = new URLSearchParams(states.filter((state) => !matchesSelection(selectedAgentStates, state)).map((state) => ['hide', state]));
     const result = await api('/api/workspace' + (query.size ? '?' + query : ''));
     if (!signedIn || revision !== refreshing) return;
     const fingerprint = JSON.stringify(result);
@@ -5083,7 +5115,8 @@ function signedOut() {
   sharedDirections = executorPlacements = false;
   directionAssignments = [];
   workspaceSearch.reset();
-  for (const state of [selection, selectedPane, hiddenStates, hiddenMachines, hiddenSessionStates, expandedTeams, expandedSessions,
+  for (const state of [selection, selectedPane, selectedAgentStates, selectedMachines, selectedSessionStates, selectedTaskStates,
+    legacyHiddenMachines, expandedTeams, expandedSessions,
     expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests, terminalModeRequests]) state.clear();
   onlyUnsent = false;
   chatState.forget();
@@ -5307,7 +5340,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
     paged: () => mobile.matches,
     showEmpty: showEmptyKanbanLanes,
     scopeName: () => taskMachineScope() !== 'all' ? machineName(taskMachineScope())
-      : hiddenMachines.size ? t('selectedMachines', { count: scopedMachines().length }) : t('allMachines'),
+      : machineFilterActive() ? t('selectedMachines', { count: scopedMachines().length }) : t('allMachines'),
     machineName,
     async readPage({ state, before }) {
       const node = taskMachineScope();

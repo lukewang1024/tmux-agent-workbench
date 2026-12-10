@@ -74,7 +74,7 @@ test('a same-node subdirection retains its tmux parent and cyclic relationships 
   assert.equal(cycle.length, 2);
 });
 
-test('pinned Executors and pin-only records remain visible in their saved order', () => {
+test('pinned Executors and pin-only records preserve their saved order within the selected states', () => {
   const pinnedOnly = { id: 'standalone-pin', title: 'Terminal', state: 'unknown' };
   const pinnedExecutor = { ...executor, pinOrderKey: 'executor-pin' };
   const machines = [
@@ -82,8 +82,10 @@ test('pinned Executors and pin-only records remain visible in their saved order'
     node('remote', [executor], 1, { pinnedAgents: [pinnedOnly, pinnedExecutor] }),
   ];
   for (const scope of [machines, machines.slice(1)]) {
-    const tree = directionForest(scope, [assignment], () => true, 'prioritized');
-    assert.deepEqual(tree.map(({ agent, pin }) => [agent.id, pin]), [[pinnedOnly.id, 0], [executor.id, 1]]);
+    const pins = (hidden) => directionForest(scope, [assignment], hidden, 'prioritized')
+      .filter(({ pin }) => pin !== undefined).map(({ agent, pin }) => [agent.id, pin]);
+    assert.deepEqual(pins(() => false), [[pinnedOnly.id, 0], [executor.id, 1]]);
+    assert.deepEqual(pins((state) => state !== 'idle'), [[executor.id, 1]]);
   }
 });
 

@@ -46,7 +46,7 @@ async function fixture(t, request = () => ({}), options = {}) {
     directionAssignments: options.directionAssignments,
   }) };
   const previousLocale = process.env.LOCALE;
-  process.env.LOCALE = 'en-US';
+  process.env.LOCALE = options.locale || 'en-US';
   try {
     gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory), origin, listen: '127.0.0.1:' + port, ...options });
   } finally {
@@ -190,11 +190,14 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     const filterTrigger = filterSlot.locator('#state-filter-trigger');
     await filterTrigger.tap();
     const filter = filterSlot.locator('[data-filter="working"]:visible');
-    assert.equal(await filter.getAttribute('aria-pressed'), 'true');
-    const filtered = page.waitForRequest((request) => new URL(request.url()).searchParams.get('hide') === 'working');
+    assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+    const filtered = page.waitForRequest((request) => {
+      const hidden = new URL(request.url()).searchParams.getAll('hide');
+      return hidden.includes('idle') && !hidden.includes('working');
+    });
     await filter.tap();
     await filtered;
-    assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+    assert.equal(await filter.getAttribute('aria-pressed'), 'true');
     if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
 
     await page.locator('#modules').tap();
@@ -219,7 +222,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     assert.equal(await filterSlot.locator('[data-filter="working"]').count(), 0);
     const review = filterSlot.locator('[data-filter="review"]:visible');
     await review.tap();
-    assert.equal(await review.getAttribute('aria-pressed'), 'false');
+    assert.equal(await review.getAttribute('aria-pressed'), 'true');
     await review.tap();
     if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
     await openBoard.tap();
@@ -287,7 +290,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await filterTrigger.tap();
     await page.reload();
     await filterTrigger.tap();
-    assert.equal(await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).getAttribute('aria-pressed'), 'false');
+    assert.equal(await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).getAttribute('aria-pressed'), 'true');
     await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).tap();
     await filterTrigger.tap();
 
@@ -312,6 +315,184 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await filterSlot.getByRole('group', { name: 'Machines', exact: true }).waitFor();
     assert.deepEqual(errors, []);
   });
+
+for (const mobile of [false, true]) {
+  test(`workspace filters compose and reset each dimension on ${mobile ? 'Chinese touch' : 'English desktop'}`, {
+    skip: !playwright, timeout: 40_000,
+  }, async (t) => {
+    const { origin, browser } = await fixture(t, undefined, { locale: mobile ? 'zh-CN' : 'en-US' });
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    const agent = (id, title, state) => ({ id, title, state, kind: 'codex', thread: randomUUID(),
+      pane: { key: '1.2.3.' + id, session: '$2', window: '@3', pane: '%' + id } });
+    const lead = { ...agent('1', 'Quiet lead', 'idle'), expert: true, direction: 'release' };
+    const working = { ...agent('2', 'Working Executor', 'working'), direction: 'release' };
+    const done = agent('3', 'Pinned result', 'done');
+    const nodes = [
+      { id: 'local', name: 'Local fixture', agents: [lead, working],
+        sessions: [{ id: '$2', title: 'Local session', state: 'idle' }] },
+      { id: 'peer', name: 'Peer fixture', agents: [done], pinnedAgents: [done],
+        sessions: [{ id: '$3', title: 'Peer session', state: 'working' }] },
+    ].map((node) => ({ ...node, state: 'online', snapshotAvailable: true }));
+    const tasks = [
+      { id: 11, title: 'Local review', node: 'local', state: 'review' },
+      { id: 12, title: 'Peer todo', node: 'peer', state: 'todo' },
+    ];
+    await page.addInitScript((thread) => {
+      localStorage.setItem('workbench-chat-v1/draft/local/thread/' + thread, JSON.stringify({ text: 'Local draft' }));
+    }, working.thread);
+    await page.route('**/api/**', (intercept) => {
+      const { pathname } = new URL(intercept.request().url());
+      if (pathname === '/api/session') return intercept.continue();
+      if (pathname === '/api/workspace') return intercept.fulfill({ json: { nodes, sharedTasks: true } });
+      if (pathname === '/api/tasks') return intercept.fulfill({ json: { tasks } });
+      return intercept.fulfill({ json: {} });
+    });
+    const act = (control) => mobile ? control.tap() : control.click();
+    const trigger = page.locator('#state-filter-trigger');
+    const popover = page.locator('#state-filter-popover');
+    const option = (key) => popover.locator('[data-filter-key="' + key + '"]');
+    const reset = (group) => popover.locator('[data-filter-reset="' + group + '"]');
+    const chosen = () => popover.locator('.filter-option[aria-pressed="true"]').evaluateAll((items) =>
+      items.map(({ dataset }) => dataset.filterKey));
+    const agentRows = page.locator('#groups .record-row');
+    const taskRows = page.locator('#task-rows .record-row');
+    const row = (name) => agentRows.getByText(name, { exact: true });
+    const visibleTasks = () => taskRows.evaluateAll((rows) => rows.map(({ dataset }) => dataset.task));
+    async function switchTo(name) {
+      if (await popover.isVisible()) await act(trigger);
+      await act(page.locator('#modules'));
+      await act(page.locator('#sheet-body').getByRole('button', { name, exact: true }));
+      await act(trigger);
+    }
+    async function expectResetLayout(height) {
+      const bounds = await popover.boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= (mobile ? 320 : 1440));
+      for (const group of ['machine', 'state', 'message']) {
+        const button = reset(group);
+        await button.scrollIntoViewIfNeeded();
+        const heading = await button.locator('..').boundingBox();
+        const box = await button.boundingBox();
+        assert.ok(Math.abs(box.x + box.width - heading.x - heading.width) < 1);
+        assert.equal(box.height, height);
+      }
+    }
+
+    await page.goto(origin + '/agents');
+    await row(lead.title).waitFor();
+    assert.equal(await trigger.getAttribute('data-filtered'), null);
+    if (mobile) await act(trigger);
+    else await trigger.press('Enter');
+    assert.deepEqual(await chosen(), []);
+    assert.equal(await reset('state').textContent(), mobile ? '显示全部' : 'Show all');
+    assert.equal(await reset('state').getAttribute('aria-disabled'), 'true');
+    await expectResetLayout(34);
+    if (mobile) {
+      await act(trigger);
+      await act(page.locator('#modules'));
+      await act(page.locator('#settings-trigger'));
+      const preference = page.getByRole('checkbox', { name: '放大触屏按钮' });
+      assert.equal(await preference.isChecked(), false);
+      await preference.check();
+      await act(page.locator('#settings-close'));
+      await act(trigger);
+      await expectResetLayout(44);
+    }
+
+    if (mobile) await act(option('state/working'));
+    else await option('state/working').press('Space');
+    await row(working.title).waitFor();
+    assert.equal(await row(lead.title).count(), 0);
+    assert.equal(await row(done.title).count(), 0);
+    assert.deepEqual(await chosen(), ['state/working']);
+    await act(option('state/done'));
+    await row(done.title).waitFor();
+    assert.deepEqual(await chosen(), ['state/done', 'state/working']);
+    await act(option('message/unsent'));
+    await row(done.title).waitFor({ state: 'hidden' });
+    await act(option('machine/peer'));
+    await row(working.title).waitFor({ state: 'hidden' });
+    assert.equal(await agentRows.count(), 0);
+    assert.deepEqual(await chosen(), ['machine/peer', 'state/done', 'state/working', 'message/unsent']);
+    await act(reset('message'));
+    await row(done.title).waitFor();
+    assert.deepEqual(await chosen(), ['machine/peer', 'state/done', 'state/working']);
+    if (mobile) await act(reset('state'));
+    else {
+      await reset('state').press('Enter');
+      assert.equal(await reset('state').evaluate((button) => document.activeElement === button), true);
+    }
+    assert.deepEqual(await chosen(), ['machine/peer']);
+
+    await switchTo(mobile ? '任务' : 'Tasks');
+    await taskRows.getByText('Peer todo', { exact: true }).waitFor();
+    assert.deepEqual(await visibleTasks(), ['12']);
+    await act(option('state/review'));
+    await page.locator('#task-rows .empty').waitFor();
+    assert.deepEqual(await visibleTasks(), []);
+    assert.equal(await option('state/review').locator('.filter-count').textContent(), '0');
+    await act(reset('machine'));
+    assert.deepEqual(await visibleTasks(), ['11']);
+    assert.equal(await option('state/review').locator('.filter-count').textContent(), '1');
+    await page.reload();
+    await taskRows.getByText('Local review', { exact: true }).waitFor();
+    assert.deepEqual(await visibleTasks(), ['11']);
+    await act(trigger);
+    assert.deepEqual(await chosen(), ['state/review']);
+    assert.notEqual(await trigger.getAttribute('data-filtered'), null);
+
+    await switchTo(mobile ? '会话' : 'Sessions');
+    await row('Local session').waitFor();
+    assert.deepEqual(await chosen(), []);
+    await act(option('state/working'));
+    await row('Local session').waitFor({ state: 'hidden' });
+    await row('Peer session').waitFor();
+    await switchTo(mobile ? '任务' : 'Tasks');
+    assert.deepEqual(await chosen(), ['state/review']);
+    await switchTo(mobile ? '会话' : 'Sessions');
+    assert.deepEqual(await chosen(), ['state/working']);
+    await act(option('state/working'));
+    await row('Local session').waitFor();
+    assert.deepEqual(await chosen(), []);
+    assert.equal(await trigger.getAttribute('data-filtered'), null);
+  });
+}
+
+test('old per-tab machine exclusions survive refresh until an explicit selection replaces them', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const nodes = ['local', 'peer'].map((id) => ({ id, name: id, agents: [], state: 'online', snapshotAvailable: true }));
+  await page.addInitScript(() => {
+    const key = 'workbench.navigation-v1/options';
+    if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify({ access: 'loopback',
+      options: { hiddenMachines: ['local', 'peer'], onlyUnsent: true, agentTreeMode: 'machines' } }));
+  });
+  await page.route('**/api/workspace*', (request) => request.fulfill({ json: { nodes } }));
+  const trigger = page.locator('#state-filter-trigger');
+  const empty = page.getByText('No machines match these filters.', { exact: true });
+  const local = page.locator('[data-filter-key="machine/local"]');
+  const peer = page.locator('[data-filter-key="machine/peer"]');
+  const message = page.locator('[data-filter-key="message/unsent"]');
+  await page.goto(origin + '/agents');
+  await empty.waitFor();
+  await page.reload();
+  await empty.waitFor();
+  await trigger.click();
+  assert.equal(await local.getAttribute('aria-pressed'), 'false');
+  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
+  assert.equal(await message.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('[data-filter-reset="machine"]').getAttribute('aria-disabled'), 'false');
+  await peer.click();
+  await page.locator('#groups .group-name').getByText('peer', { exact: true }).waitFor();
+  await page.reload();
+  await page.locator('#groups .group-name').getByText('peer', { exact: true }).waitFor();
+  assert.equal(await page.locator('#groups .group-name').getByText('local', { exact: true }).count(), 0);
+  await trigger.click();
+  assert.equal(await peer.getAttribute('aria-pressed'), 'true');
+  assert.equal(await message.getAttribute('aria-pressed'), 'true');
+});
 
 test('Tasks header filters independently, shares pin state, and restores a detail path', {
   skip: !playwright, timeout: 30_000,
@@ -412,7 +593,7 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   assert.ok((await search.boundingBox()).x < (await board.boundingBox()).x);
   await filterSlot.locator('#state-filter-trigger').click();
   await filter.click();
-  assert.deepEqual(await taskIds(), ['12', '11']);
+  assert.deepEqual(await taskIds(), ['13']);
   await page.setViewportSize({ width: 1024, height: 850 });
   await filter.click();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
@@ -2094,7 +2275,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       assert.equal(indexReads, 4);
 
       await page.locator('#state-filter-trigger').click();
-      await page.locator('#state-filter-popover').getByRole('button', { name: 'Fixture', exact: true }).click();
+      await page.locator('#state-filter-popover [data-filter-key="machine/remote"]').click();
       await page.locator('#state-filter-trigger').click();
       const scopedIndex = page.waitForResponse((response) => {
         const url = new URL(response.url());
@@ -2197,9 +2378,7 @@ for (const mobile of [false, true]) {
     const chooseMachine = async (name) => {
       await page.locator('#state-filter-trigger').click();
       const machines = page.locator('#state-filter-popover').getByRole('group', { name: 'Machines', exact: true });
-      for (const machine of nodes.filter((item) => item.name !== name)) {
-        await machines.getByRole('button', { name: machine.name, exact: true }).click();
-      }
+      await machines.getByRole('button', { name, exact: true }).click();
       await page.locator('#state-filter-trigger').click();
     };
     const openAgent = async (node, target, action) => {
@@ -4244,7 +4423,7 @@ test('machine headings count visible Agent rows and keep Session counts and conn
       const count = group.locator('.group-count');
       const pin = group.locator('.pinned-records');
       const expectCount = async (number) => {
-        await count.filter({ hasText: number + ' Agents' }).waitFor({ timeout: 3500 });
+        await count.filter({ hasText: number === 1 ? '1 Agent' : number + ' Agents' }).waitFor({ timeout: 3500 });
         assert.equal(await group.locator('.record-row').count(), number);
       };
       await expectCount(2);
@@ -4255,7 +4434,7 @@ test('machine headings count visible Agent rows and keep Session counts and conn
       assert.equal(await pin.locator('.record-row').count(), 2);
       await page.getByRole('button', { name: 'Filters', exact: true }).click();
       await page.getByRole('group', { name: 'Agent states' }).getByRole('button', { name: /^Done,/ }).click();
-      await expectCount(2);
+      await expectCount(1);
       catalogStale = true;
       await page.reload();
       await count.filter({ hasText: 'Snapshot delayed' }).waitFor();
@@ -4324,15 +4503,15 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       assert.equal(await row(clean.title).count(), 0);
       assert.equal(await row(owner.title).count(), 0);
 
-      const working = states.getByRole('button', { name: /^Working,/ });
-      await working.click();
+      const done = states.getByRole('button', { name: /^Done,/ });
+      await done.click();
       await row(worker.title).waitFor({ state: 'detached' });
-      await working.click();
+      await done.click();
       await badge(worker.title).waitFor();
-      const peer = machines.getByRole('button', { name: 'Peer', exact: true });
-      await peer.click();
+      const local = machines.getByRole('button', { name: 'Gateway', exact: true });
+      await local.click();
       await row(pinned.title).waitFor({ state: 'detached' });
-      await peer.click();
+      await local.click();
       await badge(pinned.title).waitFor();
 
       await page.reload();
@@ -4422,8 +4601,8 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   await filters.click();
   const machines = page.getByRole('group', { name: 'Machines', exact: true });
   const peer = machines.getByRole('button', { name: 'Executor machine', exact: true });
-  assert.equal(await peer.getAttribute('aria-pressed'), 'true');
-  await peer.click();
+  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
+  await machines.getByRole('button', { name: 'Gateway', exact: true }).click();
   assert.equal(await peer.getAttribute('aria-pressed'), 'false');
   await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
 });

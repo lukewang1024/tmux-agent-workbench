@@ -348,6 +348,8 @@
     "online": "Online",
     "requestFailed": "Couldn’t complete the request.",
     "allMachines": "All machines",
+    "noMatchingMachines": "No machines match these filters.",
+    "showAll": "Show all",
     "allShort": "All",
     "agentCount": {
       "one": "{count} Agent",
@@ -358,6 +360,7 @@
     "snapshotUnavailable": "The Workbench snapshot is currently unavailable.",
     "snapshotDelayed": "Snapshot delayed",
     "noSessions": "No sessions yet.",
+    "noMatchingSessions": "No sessions in the selected states.",
     "loadingWorkspace": "Loading machines and sessions…",
     "readingHistory": "Loading conversation history…",
     "stopCurrentTurn": "Stop the current turn",

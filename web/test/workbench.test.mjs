@@ -2418,6 +2418,8 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   assert.deepEqual(await (await read('/api/kanban?node=remote&state=blocked&before=8')).json(),
     { tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
   assert.deepEqual(await (await read('/api/kanban/index')).json(), { tasks: [card, older] });
+  assert.deepEqual(await (await read('/api/kanban/index?showMachine=remote')).json(), { tasks: [] });
+  assert.deepEqual(await (await read('/api/kanban/index?showMachine=remote&showMachine=local')).json(), { tasks: [card, older] });
   assert.deepEqual(await (await read('/api/kanban/5')).json(), { ...card, description: 'Confirm the source.' });
   assert.equal((await read('/api/kanban/9')).status, 404);
   const pin = (id, pinned, requestOrigin = origin) => fetch(address + '/api/tasks/' + id + '/pin', {
@@ -2442,6 +2444,10 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   assert.equal((await (await read('/api/tasks')).json()).sort, 'priority');
   assert.deepEqual(calls, [
     ['web-kanban', '--state', 'blocked', '--before', '8'],
+    ['web-kanban'],
+    ['web-kanban', '--before', '5'],
+    ['web-kanban'],
+    ['web-kanban', '--before', '5'],
     ['web-kanban'],
     ['web-kanban', '--before', '5'],
     ['web-kanban', '--id', '5'],
