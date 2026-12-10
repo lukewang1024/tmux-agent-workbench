@@ -3,6 +3,7 @@ import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './termin
 
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
+const physicalArrows = new Map([['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowLeft', '←'], ['ArrowRight', '→']]);
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
 
@@ -45,7 +46,7 @@ export class TerminalView {
       translate: options.translate,
       retainsFocus: () => document.activeElement === this.#input
         || document.activeElement === this.#current?.xterm.textarea,
-      onKey: (key) => this.#customKey(key),
+      onKey: (key, lock) => this.#customKey(key, lock),
     });
 
     this.#control.addEventListener('click', () => {
@@ -122,7 +123,7 @@ export class TerminalView {
     xterm.open(current.surface || this.#screen);
     if (current.surface) current.grid = current.surface.querySelector('.xterm-screen');
     xterm.onData((data) => this.#sendKeys(data));
-    xterm.attachCustomKeyEventHandler((event) => !shortcuts.copyTerminal(event));
+    xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.observer = new ResizeObserver(() => current.surface ? this.#schedulePanelFit(current) : this.#fit(current));
     current.observer.observe(current.surface || this.#screen);
     this.#paint('connecting');
@@ -301,19 +302,38 @@ export class TerminalView {
 
   #writeKeys(data, submit = false) {
     if (!this.#send({ type: 'input', data, submit })) return false;
-    this.#current.modifiers = {};
-    this.#keys.update(true);
+    const { modifiers } = this.#current;
+    for (const key of Object.keys(modifiers)) {
+      if (modifiers[key] !== 'locked') delete modifiers[key];
+    }
+    this.#keys.update(true, modifiers);
     return true;
   }
 
-  #customKey(key) {
+  #physicalKey(current, event) {
+    if (shortcuts.copyTerminal(event)) return false;
+    const key = physicalArrows.get(event.key);
+    if (event.type !== 'keydown' || !key || event.metaKey || !Object.keys(current.modifiers).length) return true;
+    const modifiers = {
+      ctrl: event.ctrlKey || current.modifiers.ctrl,
+      alt: event.altKey || current.modifiers.alt,
+      shift: event.shiftKey || current.modifiers.shift,
+    };
+    if (!this.#writeKeys(terminalKeyInput(key, modifiers, current.xterm.modes.applicationCursorKeysMode))) return true;
+    event.preventDefault();
+    return false;
+  }
+
+  #customKey(key, lock) {
     const current = this.#current;
     if (!current?.writable || current.release || !this.#options.available()) return false;
     if (!this.#keys.isModifier(key)) {
       return this.#writeKeys(terminalKeyInput(key, current.modifiers, current.xterm.modes.applicationCursorKeysMode));
     }
     const name = key.toLowerCase();
-    current.modifiers[name] = !current.modifiers[name];
+    if (lock) current.modifiers[name] = 'locked';
+    else if (current.modifiers[name]) delete current.modifiers[name];
+    else current.modifiers[name] = 'once';
     this.#keys.update(true, current.modifiers);
     return true;
   }

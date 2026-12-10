@@ -246,6 +246,7 @@
     "paneOutput": "Pane 输出",
     "terminalShortcuts": "终端快捷键",
     "terminalShortcutPopup": "上滑或按向上方向键可输入 {action}",
+    "terminalModifierLocked": "{key} 已锁定",
     "terminalEscape": "Esc 键",
     "terminalBackspace": "退格",
     "terminalDelete": "删除键",

@@ -3445,7 +3445,10 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await textarea.press('s');
     await key(primary, 'Shift').tap();
     await textarea.press('a');
-    want.push('\x1b\x1b', '\x1b[Z', '\x1b[1;6B', '\x13', 'A');
+    await key(primary, 'Ctrl').tap();
+    await textarea.press('ArrowLeft');
+    await textarea.press('ArrowLeft');
+    want.push('\x1b\x1b', '\x1b[Z', '\x1b[1;6B', '\x13', 'A', '\x1b[1;5D', '\x1b[D');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
     assert.equal(await key(primary, 'Ctrl').getAttribute('aria-pressed'), 'false');
@@ -3462,14 +3465,44 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
     want.push('\x7f', '\x7f', '\x7f');
+    await start('/');
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('/', '/', '/');
+    await start('Enter');
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\r', '\r', '\r');
+    await start('ssh-connect --workbench');
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('ssh-connect --workbench\r');
+    await swipeUp(await start('PageUp'));
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x18\x05');
     await start('PageDown');
     await sendTouch('touchCancel');
     await phone.clock.runFor(600);
+    for (const modifier of ['Ctrl', 'Alt', 'Shift']) {
+      await start(modifier);
+      await phone.clock.runFor(600);
+      await sendTouch('touchEnd');
+      assert.equal(await key(primary, modifier).getAttribute('aria-pressed'), 'true');
+      assert.equal(await key(primary, modifier).getAttribute('data-locked'), '');
+    }
+    await textarea.press('ArrowUp');
+    await textarea.press('ArrowRight');
+    await start('Alt');
+    await sendTouch('touchEnd');
+    assert.equal(await key(primary, 'Alt').getAttribute('aria-pressed'), 'false');
+    await textarea.press('ArrowDown');
+    await textarea.press('Alt+ArrowRight');
+    want.push('\x1b[1;8A', '\x1b[1;8C', '\x1b[1;6B', '\x1b[1;8C');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
     await phone.clock.resume();
 
-    await key(primary, 'Shift').tap();
     const shift = key(primary, 'Shift');
     assert.equal(await shift.getAttribute('aria-pressed'), 'true');
     await start('Backspace');
@@ -3480,6 +3513,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await release(side).waitFor();
     await sendTouch('touchEnd');
     assert.equal(await shift.getAttribute('aria-pressed'), 'false');
+    assert.equal(await shift.getAttribute('data-locked'), null);
     await key(side, '↑').press('ArrowUp');
     await key(side, 'Enter').press('Space');
     await waitForWrites(want.length + 2);

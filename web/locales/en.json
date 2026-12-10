@@ -246,6 +246,7 @@
     "paneOutput": "Pane output",
     "terminalShortcuts": "Terminal shortcuts",
     "terminalShortcutPopup": "Swipe up or press Up Arrow for {action}",
+    "terminalModifierLocked": "{key} locked",
     "terminalEscape": "Escape",
     "terminalBackspace": "Backspace",
     "terminalDelete": "Delete",
