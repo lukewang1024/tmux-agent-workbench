@@ -664,9 +664,11 @@ pub fn create(
     if name.contains(';') {
         return Err("direction names cannot contain semicolons".into());
     }
-    let defaults = LaunchSettings::installed_direction_default();
-    let profile = profile.unwrap_or(&defaults);
-    direction_command(paths, "", EXPERT_PROMPT, profile)?;
+    let profile = profile
+        .cloned()
+        .unwrap_or_else(LaunchSettings::installed_direction_default)
+        .for_new_launch();
+    direction_command(paths, "", EXPERT_PROMPT, &profile)?;
     let _lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let direction = Uuid::new_v4().to_string();
@@ -999,9 +1001,11 @@ fn start_member(
             |brief| format!("{SUBAGENT_PROMPT} Carry out the assignment below.\n\n{brief}"),
         )
     };
-    let defaults = LaunchSettings::installed_direction_default();
-    let profile = profile.unwrap_or(&defaults);
-    let launch = direction_command(paths, "", &prompt, profile)?;
+    let profile = profile
+        .cloned()
+        .unwrap_or_else(LaunchSettings::installed_direction_default)
+        .for_new_launch();
+    let launch = direction_command(paths, "", &prompt, &profile)?;
     let directory = paths
         .state_dir
         .join("directions")

@@ -2713,6 +2713,9 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true, explicitLaunchSpeed: true },
     { id: 'claude', name: 'Claude Code', managed: true, controls: ['speed'],
       models: [{ id: 'sonnet', label: 'Sonnet', efforts: ['low', 'high'] }] },
+    { id: 'claude-trae', name: 'Claude Code (Trae)', managed: true },
+    { id: 'opencode-trae', name: 'OpenCode (Trae)', managed: true },
+    { id: 'pi-trae', name: 'Pi (Trae)', managed: true },
     { id: 'antigravity', name: 'Antigravity', managed: true,
       models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
   ];
@@ -2809,7 +2812,9 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
     const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
     assert.equal(await submit.isDisabled(), true);
-    await pick(/^CLI · /, 'Antigravity');
+    await editor.getByRole('button', { name: /^CLI · / }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Codex', 'Claude Code', 'Antigravity']);
+    await page.locator('#picker-options').getByRole('button', { name: 'Antigravity', exact: true }).click();
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
     await pick(/^CLI · /, 'Codex');
     assert.equal(await editor.getByRole('button', { name: 'Speed · Default', exact: true }).isVisible(), true);
@@ -2827,9 +2832,9 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     await page.close();
   }
 
-  options.lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol' };
   for (const { width, height, expected } of [{ width: 390, height: 844, expected: 'bottom' },
     { width: 800, height: 1024, expected: 'centered' }]) {
+    options.lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol' };
     const touch = await browser.newPage({ viewport: { width, height }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
     const largeButtons = expected === 'centered';
     if (largeButtons) await touch.addInitScript(() => localStorage.setItem('workbench.appearance.large-touch-buttons', 'true'));
@@ -2855,6 +2860,14 @@ test('Owner and Executor expand launch fields inline with independent saved conf
       assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
       await form.getByRole('button', { name: 'Use this configuration' }).tap();
       await parent.getByText(/Custom · Codex · CLI default/).waitFor();
+      options.lastDirection = { tool: 'claude-trae', preset: 'single', model: 'DeepSeek-V4.1-Flash', effort: 'high' };
+      await touch.goto(origin + '/agents');
+      await touch.locator('#new-agent').tap();
+      await parent.getByRole('button', { name: 'Owner', exact: true }).tap();
+      await parent.getByText(/Last used · Claude Code · CLI default/).waitFor();
+      await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
+      await form.getByRole('button', { name: 'CLI · Claude Code', exact: true }).tap();
+      assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Codex', 'Claude Code', 'Antigravity']);
     } finally { await touch.close(); }
   }
 });

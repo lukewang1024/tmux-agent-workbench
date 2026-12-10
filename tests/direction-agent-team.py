@@ -56,7 +56,8 @@ if (argv[0] === 'app-server') {
 }
 const pane = process.env.TMUX_PANE;
 const ready = join(root, 'ready-' + pane + '.json');
-writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid }));
+writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid,
+  tool: process.env.WB_FIXTURE_TOOL }));
 const request = join(root, 'request-' + pane + '.json');
 setInterval(() => {
   let data;
@@ -98,8 +99,10 @@ def main():
         codex = root / 'codex'
         codex.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "codex.js"))} "$@"\n')
         codex.chmod(0o700)
-        for tool in ('claude', 'claude-trae'):
-            (root / tool).symlink_to(codex)
+        for tool in ('claude', 'claude-trae', 'opencode', 'opencode-trae', 'pi', 'pi-trae', 'traex'):
+            launcher = root / tool
+            launcher.write_text(f'#!/bin/sh\nWB_FIXTURE_TOOL={tool} exec {shlex.quote(str(codex))} "$@"\n')
+            launcher.chmod(0o700)
         (root / 'codex.js').write_text(MOCK)
         (root / 'runtime.js').write_text(RUNTIME)
         config = root / 'config/tmux-agent-workbench'
@@ -480,7 +483,8 @@ def main():
                                              '--name', 'Claude member',
                                              '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
                                              '--message=fixture initial goal'])))['pane']
-                assert ready(member)['argv'][:3] == ['--model', 'DeepSeek-V4.1-Flash', '--']
+                assert ready(member)['tool'] == 'claude'
+                assert ready(member)['argv'][0] == '--'
                 assert 'fixture initial goal' in ready(member)['argv'][-1]
                 assert tmux('display-message', '-p', '-t', member,
                             '#{@workbench_direction_subdirection_owner}') == direction_id
@@ -497,6 +501,47 @@ def main():
                     else:
                         path.write_bytes(previous)
                 print('PASS both direction roles launch and restore the selected CLI and model')
+                catalog = success(result(run([core, 'web-launch-profiles'])))
+                ids = {provider['id'] for provider in catalog['providers']}
+                assert {'claude', 'opencode', 'pi', 'traex'} <= ids
+                assert not {'claude-trae', 'opencode-trae', 'pi-trae'} & ids
+                with attached_client('unmanaged', 28):
+                    caller = tmux('display-message', '-pt', 'unmanaged:', '#{pane_id}')
+                    client = wait(lambda: tmux('list-clients', '-t', 'unmanaged', '-F', '#{client_name}'),
+                                  'launch menu fixture did not attach')
+                    menu = [core, 'status-menu', 'menu', '--pane', caller, '--client', client, '--json']
+                    for view in ('launch', 'direction-tool'):
+                        listing = success(result(run([*menu, '--view', view])))
+                        choices = {item['id'] for item in listing['items']}
+                        assert {'claude', 'opencode', 'pi', 'traex'} <= choices, listing
+                        assert not {'claude-trae', 'opencode-trae', 'pi-trae'} & choices, listing
+                    hidden = success(result(run([*menu, '--view', 'configure', '--tool', 'opencode-trae',
+                                                 '--model', 'workbench-trae/DeepSeek-V4.1-Flash'])))
+                    assert 'opencode-trae' not in json.dumps(hidden), hidden
+                    assert 'DeepSeek-V4.1-Flash' not in json.dumps(hidden), hidden
+                saved_agent = state / 'last-agent-launch.json'
+                previous_agent = saved_agent.read_bytes() if saved_agent.exists() else None
+                direct_commands = root / 'direct-commands'
+                direct_commands.mkdir()
+                (direct_commands / 'tmux').symlink_to(shutil.which('tmux'))
+                direct_path = str(root) + os.pathsep + str(direct_commands)
+                try:
+                    anchor = tmux('display-message', '-pt', 'unmanaged:', '#{pane_id}|#{session_id}')
+                    caller, target = anchor.split('|')
+                    for bridge in ('opencode-trae', 'pi-trae'):
+                        saved_agent.write_text(json.dumps({'tool': bridge, 'model': 'workbench-trae/DeepSeek-V4.1-Flash'}))
+                        launched = success(result(run([core, 'web-launch-agent', '--pane', caller,
+                                                       '--session', target], env={'PATH': direct_path})))['pane']
+                        entry = ready(launched)
+                        assert entry['tool'] == bridge.removesuffix('-trae'), entry
+                        assert '--model' not in entry['argv'], entry
+                        tmux('kill-pane', '-t', launched)
+                finally:
+                    if previous_agent is None:
+                        saved_agent.unlink(missing_ok=True)
+                    else:
+                        saved_agent.write_bytes(previous_agent)
+                print('PASS menus omit bridge variants and old launch callbacks and preferences use native defaults')
                 assert uuid.UUID(new_direction)
                 expert = success(result(run([core, 'direction', 'create', '--name', 'integration'])))['pane']
                 assert tmux('show-options', '-pqv', '-t', expert, 'remain-on-exit') == 'on'

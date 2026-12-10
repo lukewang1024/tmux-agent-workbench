@@ -49,16 +49,28 @@ pub enum Tool {
     #[default]
     Codex,
     Claude,
+    #[value(hide = true)]
     ClaudeTrae,
     Traex,
     Opencode,
+    #[value(hide = true)]
     OpencodeTrae,
     Antigravity,
     Pi,
+    #[value(hide = true)]
     PiTrae,
     Dsh,
 }
 impl Tool {
+    fn native_replacement(self) -> Option<Self> {
+        match self {
+            Self::ClaudeTrae => Some(Self::Claude),
+            Self::OpencodeTrae => Some(Self::Opencode),
+            Self::PiTrae => Some(Self::Pi),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -416,6 +428,18 @@ fn install_terminal_helper(
 }
 
 impl LaunchSettings {
+    // Existing directions read their own profile to resume. Only fresh
+    // launches and reusable preferences move to the native CLI defaults.
+    pub(crate) fn for_new_launch(self) -> Self {
+        match self.tool.native_replacement() {
+            Some(tool) => Self {
+                tool,
+                ..Self::default()
+            },
+            None => self,
+        }
+    }
+
     fn from_options(options: &MenuOptions) -> Self {
         Self {
             tool: options.tool,
@@ -484,7 +508,7 @@ impl LaunchSettings {
                 {
                     return Ok(None);
                 }
-                let settings: Self = serde_json::from_slice(&bytes)?;
+                let settings = serde_json::from_slice::<Self>(&bytes)?.for_new_launch();
                 if target == LaunchTarget::Agent {
                     launch_argv_with_agent_team(
                         &settings.options(&MenuOptions::default()),
@@ -736,7 +760,7 @@ impl LaunchSettings {
     }
 
     pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
-        if let Err(error) = self.save_for(
+        if let Err(error) = self.clone().for_new_launch().save_for(
             paths,
             if executor {
                 LaunchTarget::Executor
@@ -1173,6 +1197,15 @@ pub fn run(
     page: usize,
     options: &MenuOptions,
 ) -> Result<()> {
+    // A tmux popup that predates the upgrade can still send an old callback.
+    let native_options = options.tool.native_replacement().map(|tool| {
+        LaunchSettings {
+            tool,
+            ..LaunchSettings::default()
+        }
+        .options(options)
+    });
+    let options = native_options.as_ref().unwrap_or(options);
     if options.json && (action.is_some() || options.focus_agent) {
         return Err("JSON menu reads cannot execute an action or change focus".into());
     }
@@ -3263,6 +3296,9 @@ fn launch_argv_with_agent_team(
     options: &MenuOptions,
     agent_team_available: impl FnOnce() -> bool,
 ) -> Result<Vec<String>> {
+    if options.tool.native_replacement().is_some() {
+        return Err("Choose the native CLI for a new Agent".into());
+    }
     if options.tool == Tool::Dsh {
         if options.preset.is_team()
             || options.panes
@@ -3375,16 +3411,13 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         }))
 }
 
-const TOOL_CHOICES: [(Tool, char); 10] = [
+const TOOL_CHOICES: [(Tool, char); 7] = [
     (Tool::Codex, 'x'),
     (Tool::Claude, 'c'),
-    (Tool::ClaudeTrae, 'b'),
     (Tool::Traex, 't'),
     (Tool::Opencode, 'o'),
-    (Tool::OpencodeTrae, 'u'),
     (Tool::Antigravity, 'g'),
     (Tool::Pi, 'i'),
-    (Tool::PiTrae, 'k'),
     (Tool::Dsh, 'd'),
 ];
 
@@ -3487,6 +3520,7 @@ pub fn launch_web_agent(
     session: &str,
     settings: Option<LaunchSettings>,
 ) -> Result<Option<String>> {
+    let settings = settings.map(LaunchSettings::for_new_launch);
     validate_pane(pane)?;
     let context = Context::read_launch(pane)?;
     if context.session != session {
@@ -4456,7 +4490,7 @@ mod tests {
                 ..Default::default()
             };
             let direct = [executable, "--model", "workbench-trae/DeepSeek-V4.1-Flash"];
-            assert_eq!(launch_argv(&options).unwrap(), direct);
+            assert!(launch_argv(&options).is_err());
             assert_eq!(
                 LaunchSettings::from_options(&options)
                     .direction_argv("", "first message")
@@ -4473,6 +4507,53 @@ mod tests {
             .unwrap()
             .contains(&"--yolo".into())
         );
+    }
+
+    #[test]
+    fn saved_bridge_profiles_use_native_cli_defaults_for_new_launches() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("runtime"),
+        };
+        std::fs::create_dir(&paths.state_dir).unwrap();
+        for (bridge, native) in [
+            (Tool::ClaudeTrae, Tool::Claude),
+            (Tool::OpencodeTrae, Tool::Opencode),
+            (Tool::PiTrae, Tool::Pi),
+        ] {
+            assert!(!launch_tools().any(|tool| tool == bridge));
+            let previous = LaunchSettings {
+                tool: bridge,
+                model: Some("workbench-trae/DeepSeek-V4.1-Flash".into()),
+                effort: Some("high".into()),
+                ..LaunchSettings::default()
+            };
+            for target in [
+                LaunchTarget::Agent,
+                LaunchTarget::Direction,
+                LaunchTarget::Executor,
+            ] {
+                previous.save_for(&paths, target).unwrap();
+                let saved = LaunchSettings::load_with_agent_team(&paths, target, || false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    saved,
+                    LaunchSettings {
+                        tool: native,
+                        ..LaunchSettings::default()
+                    }
+                );
+                let options = saved.options(&MenuOptions::default());
+                assert_eq!(
+                    launch_argv_with_agent_team(&options, || false).unwrap(),
+                    [native.name()]
+                );
+            }
+        }
     }
 
     #[test]

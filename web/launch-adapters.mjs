@@ -113,11 +113,6 @@ export async function readTraeConversationModels(env, executable) {
   return [...models.values()];
 }
 
-async function bridgeModels(tool, env) {
-  const output = JSON.parse(await command(tool, ['--workbench-models'], env));
-  return Array.isArray(output) ? output : [];
-}
-
 async function opencodeModels(env) {
   const output = await command('opencode', ['models', '--pure'], env)
     .catch(() => command('opencode', ['models'], env));
@@ -170,9 +165,6 @@ async function piModels(env) {
 const adapters = {
   codex: { load: (_, readCodex) => readCodex() },
   claude: { load: (env) => claudeModels(env) },
-  'claude-trae': { load: (env) => bridgeModels('claude-trae', env) },
-  'opencode-trae': { load: (env) => bridgeModels('opencode-trae', env) },
-  'pi-trae': { load: (env) => bridgeModels('pi-trae', env) },
   opencode: { load: opencodeModels },
   antigravity: { load: (env) => antigravityModels(env) },
   pi: { load: piModels },

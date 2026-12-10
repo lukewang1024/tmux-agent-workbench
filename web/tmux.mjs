@@ -14,6 +14,7 @@ import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
   readClaudeConversationModels, readTraeConversationModels } from './launch-adapters.mjs';
+import { legacyLaunchFallback, nativeLaunchProfile } from './launch-options.mjs';
 import { CoreCapabilities, coreSnapshot, unknownCoreCommand, unsupportedNodeOperation } from './node-compat.mjs';
 import { conversationAdapter, terminalCommandDraft, terminalSlash } from './conversation-adapters.mjs';
 import { codexControlSocket, readCodexGoal, readCodexQueue } from './codex-control.mjs';
@@ -665,12 +666,26 @@ export class LocalNode {
     return {};
   }
 
-  async launchOptions({ target }) {
-    const options = JSON.parse(await this.coreCommand(['web-launch-profiles'], { useTmux: false }));
-    return this.launchCatalog(options, target);
+  async coreLaunchOptions() {
+    return JSON.parse(await this.coreCommand(['web-launch-profiles'], { useTmux: false }));
   }
 
-  async launchProfile(profile, target) {
+  async launchOptions({ target }) {
+    return this.launchCatalog(await this.coreLaunchOptions(), target);
+  }
+
+  async launchProfile(profile, target, legacyExecutor = false) {
+    profile = nativeLaunchProfile(profile);
+    if (profile === undefined || legacyExecutor) {
+      const options = await this.coreLaunchOptions().catch((error) => {
+        if (!unknownCoreCommand(error)) throw error;
+      });
+      const native = legacyLaunchFallback(options, target);
+      if (native && legacyExecutor) {
+        throw new Failure(409, 'Update Workbench on this machine before creating an Executor.');
+      }
+      if (profile === undefined) profile = native;
+    }
     const args = launchProfileArgs(profile);
     if (profile?.effort != null) {
       const { providers } = await this.launchOptions({ target });
@@ -684,7 +699,8 @@ export class LocalNode {
   }
 
   async launch({ session, pane, newSession, role, profile }) {
-    const options = await this.launchProfile(profile, role === undefined ? 'agent' : 'managed');
+    const options = await this.launchProfile(profile, role === undefined ? 'agent' : 'managed',
+      role === LaunchRole.Executor);
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
       return this.launchDirection(['create', '--name', newSessionName(newSession), ...options]);

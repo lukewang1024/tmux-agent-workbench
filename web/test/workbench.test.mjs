@@ -2130,6 +2130,7 @@ test('direct subdirection creation checks the live direction and allows independ
   const ready = Promise.withResolvers();
   node.coreCommand = async (args) => {
     if (args[0] === 'web-confirmations') return '{}';
+    if (args[0] === 'web-launch-profiles') return JSON.stringify({ providers: [{ id: 'codex' }] });
     if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
     commands.push(args);
     if (commands.length === 2) ready.resolve();
@@ -2181,6 +2182,7 @@ test('Agent launch can create a named tmux session and only removes its temporar
   tmux('-f', '/dev/null', 'new-session', '-ds', 'existing', 'exec sleep 30');
   const node = new LocalNode({ socket });
   node.coreCommand = async ([command, paneOption, anchor, sessionOption, session]) => {
+    if (command === 'web-launch-profiles') return JSON.stringify({ providers: [{ id: 'codex' }] });
     assert.deepEqual([command, paneOption, sessionOption], ['web-launch-agent', '--pane', '--session']);
     assert.equal(tmux('display-message', '-p', '-t', anchor, '#{session_id}'), session);
     const name = tmux('display-message', '-p', '-t', anchor, '#{session_name}');

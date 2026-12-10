@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
 import { readTaskCards, unfinishedAgentTasks } from './agent-tasks.mjs';
-import { isDirectionOwner } from './public/agent-roles.js';
+import { LaunchRole, isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
 import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoot, executorDispositions } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
@@ -17,7 +17,7 @@ import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
 import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
-import { normalizeLaunchOptions } from './launch-options.mjs';
+import { legacyLaunchFallback, nativeLaunchProfile, normalizeLaunchOptions } from './launch-options.mjs';
 import { isUnsupportedNodeOperation } from './node-compat.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
@@ -314,6 +314,23 @@ export async function startServer({ local, localName, store, listen, origin, cer
     } finally {
       if (write && catalogMutations.has(method) && catalogNode(id) === machine) catalogs.invalidate(id);
     }
+  }
+
+  async function resolveLaunchProfile(req, session, id, profile, target, legacyExecutor = false) {
+    const explicit = nativeLaunchProfile(profile);
+    if (id === 'local' || (explicit !== undefined && !legacyExecutor)) return explicit;
+    // An older connector may still use a bridge for a launch without a profile.
+    const options = await requestNode(req, session, id, 'launch-options', { target }, true)
+      .catch((error) => {
+        if (!isUnsupportedNodeOperation(error)) throw error;
+      });
+    const native = legacyLaunchFallback(options, target);
+    if (!native) return explicit;
+    if (legacyExecutor) {
+      // The legacy spawn operation ignores profiles.
+      throw new Failure(409, 'Update Workbench on this machine before creating an Executor.');
+    }
+    return native;
   }
 
   async function historyArchive(session, id, { agent, thread, terminatedAt, task = null }) {
@@ -713,10 +730,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function addWorkspaceSubdirection(req, session, input) {
-    const { node: host, owner, name, message, profile, requestId } = input;
+    const { node: host, owner, name, message, requestId } = input;
     if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
     if (owner === undefined) {
-      return requestNode(req, session, host, 'add-subdirection', input, true);
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
+      return requestNode(req, session, host, 'add-subdirection', { ...input, profile }, true);
     }
     const hosted = host !== owner?.node;
     if (!owner || !hasThread(owner.direction) || (hosted && (!directionRoster || !hasThread(requestId)))
@@ -737,6 +755,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         && isDirectionOwner(agent) && agent.id === owner.agent && agent.direction === owner.direction
         && agent.pane?.key === owner.pane && agent.pane.session === owner.session);
       if (!exact) throw new Failure(409, 'The direction changed. Reopen it and try again.');
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
       if (!hosted) {
         return await requestNode(req, session, host, 'add-subdirection', {
           session: owner.session, direction: owner.direction, name, message, profile,
@@ -1351,6 +1370,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
+      if (operation === 'launch') {
+        input.profile = await resolveLaunchProfile(req, session, input.node, input.profile,
+          input.role === undefined ? 'agent' : 'managed', input.role === LaunchRole.Executor);
+      }
       return json(res, await requestNode(req, session, input.node, operation, input, true),
         operation === 'launch' ? 201 : 200);
     }
