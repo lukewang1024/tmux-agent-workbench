@@ -221,7 +221,6 @@ const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
 const chatTasksTrigger = byId('chat-tasks');
 let openChatTasks;
-const chatTerminalButton = byId('chat-provider-terminal');
 const confirmationBoards = new Map();
 let openChatActivity;
 let openKanbanBoard;
@@ -498,7 +497,6 @@ function setDisconnected(value) {
   }
   connectionOverlay.hidden = !value;
   disconnectedSignOut.hidden = !signedIn || directSession;
-  chatTerminalButton.disabled = value;
   paintChatActivity();
   if (route === 'agents' && supportsChat()) paintComposer();
 }
@@ -3427,7 +3425,6 @@ function paintMessageSelection() {
   chatTasksTrigger.hidden = !showActions || !supportsChat() || !active.pane.key || (!localAccess && !sharedDirections);
   chatTasksTrigger.disabled = disconnected;
   byId('chat-menu').hidden = !showActions;
-  chatTerminalButton.hidden = !showActions || !canWrite() || !supportsChat() || !active.pane.key;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || chatSession.transcript?.key !== conversationKey() || !chatSession.transcript.rows.size;
   paintDetailBack();
@@ -5492,7 +5489,6 @@ byId('chat-exit-mode').addEventListener('click', async () => {
   }
 });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
-chatTerminalButton.addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);

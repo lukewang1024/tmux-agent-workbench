@@ -2649,7 +2649,8 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   try {
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.locator('#chat-provider-terminal').click();
+    await page.locator('#chat-menu').click();
+    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
     await page.getByRole('button', { name: 'Enable input' }).click();
     await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
     await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
@@ -2680,7 +2681,8 @@ test('a short watched terminal fills the unused area with its theme background',
     try {
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-      await page.locator('#chat-provider-terminal').click();
+      await page.locator('#chat-menu').click();
+      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
       const screen = page.locator('#link-panel .terminal-screen');
       await screen.getByText('Short shell', { exact: true }).waitFor();
       const surface = await screen.evaluate((panel) => {
@@ -2698,7 +2700,7 @@ test('a short watched terminal fills the unused area with its theme background',
   }
 });
 
-test('the Codex composer waits for native input and the detail header opens Terminal', {
+test('the Codex composer waits for native input and the More menu opens Terminal', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -2737,31 +2739,27 @@ test('the Codex composer waits for native input and the detail header opens Term
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
       const chatPath = new URL(page.url()).pathname;
       const header = page.locator('#detail > header');
-      const opener = header.getByRole('button', { name: 'Open terminal', exact: true });
+      const menu = header.locator('#chat-menu');
       const dialog = page.locator('#link-panel .side-terminal');
       const input = page.locator('#chat-input');
       const send = page.locator('#send');
-      await opener.waitFor();
-      assert.equal(await opener.evaluate((button) => button.nextElementSibling?.id), 'chat-menu');
-      const terminalPosition = await opener.boundingBox();
-      const menuPosition = await header.locator('#chat-menu').boundingBox();
-      assert.ok(terminalPosition.x + terminalPosition.width <= menuPosition.x);
-      assert.equal(terminalPosition.y, menuPosition.y);
-      assert.equal(await page.locator('#composer-label #chat-provider-terminal').count(), 0);
+      await menu.waitFor();
+      assert.equal(await header.getByRole('button', { name: 'Open terminal', exact: true }).count(), 0);
       await input.fill('Saved while initializing');
       await firstRead.promise;
       assert.equal(await send.isDisabled(), true);
       await page.locator('#chat-blocked-message').getByText(/Codex message input is unavailable/).waitFor();
       await input.press('Enter');
       assert.deepEqual(writes, []);
-      await opener.click();
+      await menu.click();
+      await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
       await dialog.waitFor();
       ready = true;
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await dialog.waitFor({ state: 'hidden' });
       await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
-      assert.equal(await opener.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await menu.evaluate((button) => document.activeElement === button), true);
       assert.equal(await input.inputValue(), 'Saved while initializing');
       await send.click();
       await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
@@ -3303,7 +3301,8 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     assert.equal(await failed.count(), 0);
     assert.equal(await input.inputValue(), 'Keep this independent draft');
     assert.deepEqual(unexpected, []);
-    await page.locator('#chat-provider-terminal').click();
+    await page.locator('#chat-menu').click();
+    await page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true }).click();
     await page.locator('#link-panel .side-terminal[data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
 });
