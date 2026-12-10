@@ -24,6 +24,10 @@ async function fixture(t, origin, listen = '127.0.0.1:0', options = {}) {
   const cookies = Object.fromEntries(keys.map(({ id }) => [id, cookieFor(id)]));
   const requests = [];
   const local = {
+    kanbanCall(args) {
+      requests.push({ method: 'kanban-call', args });
+      return { revision: args.revision + 1, state: args.state };
+    },
     cleanup() {}, close() {}, request(method, args) {
       requests.push({ method, args });
       if (method === 'open') return { watch: 'fixture', initial: 'QQ==', seq: 0, rows: 24, cols: 80 };
@@ -338,6 +342,20 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
   const sensitive = 'private test data';
+  const correction = { revision: 3, state: 'done', note: 'Verified the result' };
+  const statusRoute = '/api/kanban/17/status';
+  for (const headers of [view, operate, { Cookie: cookies['local-operator-key'], Origin: origin }]) {
+    assert.equal((await post(statusRoute, headers, correction)).status, 403);
+  }
+  assert.equal(requests.some(({ method }) => method === 'kanban-call'), false);
+  const administrator = { Cookie: cookie, Origin: origin };
+  assert.equal((await post(statusRoute, administrator, { ...correction, note: '' })).status, 400);
+  assert.equal((await post(statusRoute, administrator, { ...correction, actor: 'impersonated' })).status, 400);
+  assert.deepEqual((await post(statusRoute, administrator, correction)).data, { revision: 4, state: 'done' });
+  assert.deepEqual(requests.at(-1), { method: 'kanban-call', args: {
+    ...correction, mode: 'set-status', task: 17, actor: requests.at(-1).args.actor,
+  } });
+  assert.match(requests.at(-1).args.actor, /^Workbench administrator \(passkey:[a-f0-9]+\)$/);
   const preview = { node: 'local', path: sensitive, allowOutsideWorkspace: true };
   for (const headers of [view, { Cookie: cookies['local-operator-key'], Origin: origin }]) {
     assert.equal((await post('/api/file-preview', headers, preview)).status, 200);

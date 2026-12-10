@@ -59,6 +59,91 @@ async function fixture(t, request = () => ({}), options = {}) {
   return { origin, browser };
 }
 
+test('task details preserve the Executor link and let an administrator adjust status', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const executor = { title: 'Stopped Executor', thread: randomUUID(), node: 'local' };
+  let task = { id: 72, title: 'Count rows', revision: 3, state: 'in-progress', owner: { name: 'Owner', direction: randomUUID() },
+    executor, history: [] };
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: {
+      nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [] }],
+    } });
+    if (url.pathname === '/api/tasks') return route.fulfill({ json: { tasks: [task] } });
+    if (url.pathname === '/api/kanban/72') return route.fulfill({ json: task });
+    if (url.pathname === '/api/history') {
+      assert.equal(url.searchParams.get('thread'), executor.thread);
+      assert.equal(url.searchParams.get('task'), '72');
+      return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: 'Archived acceptance evidence' }] } });
+    }
+    if (url.pathname === '/api/kanban/72/status') {
+      const data = route.request().postDataJSON();
+      assert.deepEqual(data, { revision: 3, state: 'done', note: 'Accepted the verified count' });
+      task = { ...task, revision: 4, state: 'done',
+        history: [{ kind: 'status-corrected', actor: 'Administrator', state: 'done', note: data.note }] };
+      return route.fulfill({ json: { revision: 4, state: 'done' } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/kanban/72');
+  const taskDialog = page.locator('#kanban-task-dialog');
+  await taskDialog.getByRole('link', { name: /Stopped Executor/ }).click();
+  const overlay = page.locator('#overlay');
+  await overlay.getByText('Archived acceptance evidence', { exact: true }).waitFor();
+  await overlay.locator('#close').click();
+  await taskDialog.getByRole('button', { name: 'Adjust status' }).click();
+  await overlay.getByRole('button', { name: /Task status.*In progress/ }).click();
+  await page.locator('#picker-options').getByRole('button', { name: 'Done', exact: true }).click();
+  assert.equal(await overlay.getByRole('button', { name: 'Save status' }).isDisabled(), true);
+  await overlay.getByRole('textbox', { name: 'Reason for the change' }).fill('Accepted the verified count');
+  await overlay.getByRole('button', { name: 'Save status' }).click();
+  await taskDialog.getByText('Status adjusted', { exact: true }).waitFor();
+  await taskDialog.getByRole('link', { name: /Stopped Executor/ }).waitFor();
+});
+
+test('settings action text fits and larger touch buttons are opt-in', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? { agents: [], snapshotAvailable: true } : {});
+  async function openSettings(page) {
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    await page.locator('#push-toggle').waitFor();
+  }
+  function buttonSize(page) {
+    return page.locator('#push-toggle').evaluate((button) => {
+      button.textContent = 'Disable';
+      const range = document.createRange();
+      range.selectNodeContents(button);
+      const box = button.getBoundingClientRect();
+      return { height: box.height, fits: range.getBoundingClientRect().right < box.right };
+    });
+  }
+  const desktop = await browser.newPage({ viewport: { width: 1100, height: 840 }, serviceWorkers: 'block' });
+  await desktop.goto(origin);
+  await openSettings(desktop);
+  const standard = await buttonSize(desktop);
+  assert.equal(standard.fits, true);
+  const mobile = await browser.newPage({ viewport: { width: 320, height: 715 }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+  await mobile.goto(origin);
+  await openSettings(mobile);
+  const preference = mobile.getByRole('checkbox', { name: 'Larger touch buttons' });
+  assert.equal(await preference.isChecked(), false);
+  assert.deepEqual(await buttonSize(mobile), standard);
+  await preference.check();
+  const large = await buttonSize(mobile);
+  assert.equal(large.fits, true);
+  assert.ok(large.height > standard.height);
+  await mobile.reload();
+  await openSettings(mobile);
+  assert.equal(await preference.isChecked(), true);
+  assert.deepEqual(await buttonSize(mobile), large);
+});
+
 test('mobile Kanban skips empty lanes and shares a header filter with Agents',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);
@@ -900,7 +985,7 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
-test('each Agent closes after one touch-sized confirmation with task and state warnings', {
+test('each Agent closes after one compact mobile confirmation with task and state warnings', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
@@ -935,7 +1020,7 @@ test('each Agent closes after one touch-sized confirmation with task and state w
       const open = async () => {
         await row.locator('.item-menu').tap();
         await close.tap();
-        await assertSheetAction(confirm, 44);
+        await assertSheetAction(confirm, 34);
       };
       const before = requests.length;
       await open();
@@ -2349,6 +2434,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   for (const { width, height, expected } of [{ width: 390, height: 844, expected: 'bottom' },
     { width: 800, height: 1024, expected: 'centered' }]) {
     const touch = await browser.newPage({ viewport: { width, height }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+    const largeButtons = expected === 'centered';
+    if (largeButtons) await touch.addInitScript(() => localStorage.setItem('workbench.appearance.large-touch-buttons', 'true'));
     touch.setDefaultTimeout(6000);
     try {
       await installRoutes(touch);
@@ -2360,8 +2447,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
       await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
-      await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), 44);
-      await assertSheetAction(parent.getByRole('button', { name: 'New Direction', exact: true }), 44);
+      await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), largeButtons ? 44 : 34);
+      await assertSheetAction(parent.getByRole('button', { name: 'New Direction', exact: true }), largeButtons ? 44 : 34);
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);

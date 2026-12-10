@@ -899,15 +899,19 @@ def main():
                 assert task['state'] == 'blocked'
                 assert task['delivery']['to'] == 'window-subagent' and task['delivery']['queuedAt']
                 assert success(change(owner, 'update', task, '--note', 'Check the staging configuration')) == task
-                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'))
+                failure(change(owner, 'update', task, '--state', 'review', '--note', 'ready for verification'),
+                        'outside your ownership')
+                task = success(change(owner, 'update', task, '--note', 'ready for verification'))
                 assert task['delivery']['to'] == 'direction-owner' and task['delivery']['queuedAt']
+                task = success(change(expert, 'update', task, '--state', 'review', '--note', 'Review the result'))
                 failure(change(owner, 'update', task, '--state', 'done', '--note', 'premature close'), 'outside your ownership')
                 task = success(change(expert, 'update', task, '--state', 'in-progress', '--note', 'Verify the artifact'))
                 assert task['state'] == 'todo' and task['delivery']['to'] == 'window-subagent'
                 assert task['delivery']['queuedAt']
                 task = success(change(owner, 'update', task, '--state', 'in-progress'))
                 assert task['state'] == 'in-progress'
-                task = success(change(owner, 'update', task, '--state', 'review', '--note', 'Verification attached'))
+                task = success(change(owner, 'update', task, '--note', 'Verification attached'))
+                task = success(change(expert, 'update', task, '--state', 'review', '--note', 'Review evidence attached'))
                 assert success(actor(retrospective, 'kanban', 'list', '--unreviewed'))['tasks'] == []
                 task = success(change(expert, 'update', task, '--state', 'done', '--note', 'verified', '--reflect'))
                 assert task['state'] == 'done'
@@ -926,7 +930,7 @@ def main():
                 notices = task_notices(task_id)
                 assert [row[2] for row in notices] == [
                     root_thread, child_thread, root_thread, root_thread, child_thread,
-                    root_thread, child_thread, root_thread, root_thread, child_thread,
+                    root_thread, child_thread, child_thread, root_thread, root_thread, child_thread, child_thread,
                 ], notices
                 assert all('Deploy after review' not in row[4] and
                            'Do not reply or update the card just to acknowledge this notice.' in row[4]

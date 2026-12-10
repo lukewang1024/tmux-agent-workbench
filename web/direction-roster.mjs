@@ -47,6 +47,14 @@ export class DirectionRoster {
     return assignment && { node, id, thread: id, kind: 'codex', terminatedAt: at };
   }
 
+  taskExecutorHistory(node, { thread, direction }) {
+    const member = this.#members.find((entry) => entry.node === node && entry.thread === thread
+      && (!direction || entry.direction === direction));
+    if (!member) return null;
+    const closed = this.#dismissals.some((entry) => entry.node === node && entry.instance === member.id);
+    return member.terminatedAt || closed ? member : null;
+  }
+
   dismiss(node, id, at, assignments, { cascade, authorize = () => {} } = {}) {
     const owner = this.terminated(node, id, at, assignments);
     if (!owner) return false;

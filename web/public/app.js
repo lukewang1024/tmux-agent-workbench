@@ -27,7 +27,7 @@ import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refr
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
 import { kanbanAssignee, kanbanBoard, kanbanCard, kanbanTaskDetails, kanbanTaskHref,
-  taskAssigneeNode, taskHref, taskStateLabel } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+  taskAssigneeNode, taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption, mountPicker } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
@@ -108,9 +108,13 @@ fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.
 let linkMode = linkPreference();
 const kanbanEmptyLanesKey = 'workbench.kanban.show-empty-lanes';
 const unfoldedTurnsKey = 'workbench.chat.unfolded-turns';
+const largeTouchButtonsKey = 'workbench.appearance.large-touch-buttons';
 let showEmptyKanbanLanes = false;
 let unfoldedTurns = defaultUnfoldedTurns;
 try { showEmptyKanbanLanes = localStorage.getItem(kanbanEmptyLanesKey) === 'true'; } catch {}
+try {
+  document.documentElement.toggleAttribute('data-large-touch-buttons', localStorage.getItem(largeTouchButtonsKey) === 'true');
+} catch {}
 try {
   const saved = localStorage.getItem(unfoldedTurnsKey);
   if (saved !== null && /^\d+$/.test(saved) && Number.isSafeInteger(Number(saved))) unfoldedTurns = Math.max(1, Number(saved));
@@ -1494,7 +1498,8 @@ function openTerminatedHistory(item, trigger) {
   const transcript = make('div', 'archived-transcript');
   const status = make('p', 'sheet-copy');
   status.setAttribute('role', 'status');
-  const context = { node: item.node, agent: item.thread, thread: item.thread, terminatedAt: item.terminatedAt };
+  const context = { node: item.node, agent: item.thread, thread: item.thread,
+    ...(item.task ? { task: item.task } : { terminatedAt: item.terminatedAt }) };
   let before;
   const older = button(t('olderArchivedMessages'), 'secondary', load);
   older.hidden = true;
@@ -3879,6 +3884,7 @@ function taskDetail(task, heading, split = false) {
     t,
     href: split ? taskHref : kanbanTaskHref,
     readTask: (id) => api('/api/kanban/' + id),
+    adjustStatus: accessRole === 'owner' ? showTaskStatusEditor : null,
     isCurrent: () => signedIn && !disconnected && (split
       ? route === 'kanban' && taskSelection === String(task.id)
       : kanbanTaskSheet.isOpen),
@@ -3905,6 +3911,51 @@ function taskDetail(task, heading, split = false) {
       return body;
     },
   });
+}
+
+function showTaskStatusEditor(task, trigger, reload) {
+  const form = make('form', 'workspace-form');
+  const picker = make('button', 'picker-button');
+  const note = make('textarea');
+  note.required = true;
+  note.rows = 3;
+  note.maxLength = 6000;
+  const reason = make('label', '', t('kanbanStatusReason'));
+  reason.append(note);
+  const status = make('p', 'sheet-note');
+  status.setAttribute('role', 'status');
+  const submit = make('button', 'primary', t('kanbanSaveStatus'));
+  submit.type = 'submit';
+  submit.disabled = true;
+  let selected = task.state;
+  const valid = taskStates.filter((state) => state === 'done' || (task.owner ? state !== 'backlog' : state === 'backlog'));
+  function sync() {
+    submit.disabled = selected === task.state || !note.value.trim();
+  }
+  setPicker(picker, t('kanbanTaskStatus'), valid.map((value) => ({ value, label: taskStateLabel(t, value) })),
+    selected, (value) => { selected = value; sync(); });
+  note.addEventListener('input', sync);
+  form.append(picker, reason, status, sheetActions(button(t('cancel'), 'secondary', () => mainSheet.close()), submit));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    picker.disabled = note.disabled = submit.disabled = true;
+    status.textContent = '';
+    try {
+      const updated = await api('/api/kanban/' + task.id + '/status', 'POST', {
+        revision: task.revision, state: selected, note: note.value.trim(),
+      });
+      if (form.isConnected) mainSheet.close();
+      void reload(updated);
+      void refresh(true);
+    } catch (error) {
+      if (form.isConnected) status.textContent = error.message;
+    } finally {
+      picker.disabled = note.disabled = false;
+      sync();
+    }
+  });
+  showSheet(t('kanbanAdjustStatus'), [form], { trigger });
 }
 
 function refreshTaskSummaries(tasks) {
@@ -3975,7 +4026,7 @@ function onlineMachine(node) {
   return machines.find(({ id, state }) => id === node && state === 'online');
 }
 
-async function openKanbanAssignee(owner, executor, trigger) {
+async function openKanbanAssignee(owner, executor, trigger, task) {
   const node = taskAssigneeNode(owner, executor);
   let machine = onlineMachine(node);
   let agent = kanbanAssignee(machine?.agents || [], owner, executor);
@@ -3984,6 +4035,10 @@ async function openKanbanAssignee(owner, executor, trigger) {
     if (trigger && (!trigger.isConnected || (trigger.closest('dialog') && !trigger.closest('dialog[open]')))) return true;
     machine = onlineMachine(node);
     agent = kanbanAssignee(machine?.agents || [], owner, executor);
+  }
+  if (!agent && executor?.thread && task && machines.some((entry) => entry.id === node)) {
+    openTerminatedHistory({ node, thread: executor.thread, title: executor.title || t('archivedAgent'), task }, trigger);
+    return true;
   }
   if (!agent) return false;
   openKanbanAgent(machine, agent);
@@ -4022,12 +4077,13 @@ function openWorkbenchLink(url, trigger) {
   const direction = url.searchParams.get('direction');
   const thread = url.searchParams.get('executor');
   const node = url.searchParams.get('node');
+  const taskSource = url.searchParams.get('fromTask');
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (!uuid.test(direction || '') || (thread && !uuid.test(thread))) return false;
   const owner = { direction };
   const executor = thread ? { thread } : null;
   if (node) (executor || owner).node = node;
-  openKanbanAssignee(owner, executor, trigger)
+  openKanbanAssignee(owner, executor, trigger, /^[1-9]\d*$/.test(taskSource || '') ? taskSource : null)
     .then((opened) => { if (!opened) toast(t('kanbanAssigneeUnavailable')); });
   return true;
 }
@@ -4834,6 +4890,7 @@ async function refresh(force = false) {
 function configureSettings() {
   byId('kanban-empty-lanes').checked = showEmptyKanbanLanes;
   byId('unfolded-chat-turns').value = unfoldedTurns;
+  byId('large-touch-buttons').checked = document.documentElement.hasAttribute('data-large-touch-buttons');
   const choices = linkModes.map((value) => ({ value, label: t('linkMode_' + value) }));
   setPicker(byId('link-preference'), t('openLinks'), choices, linkMode, (mode) => {
     linkMode = mode;
@@ -4991,7 +5048,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   restoreBoardLocation(url);
   if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
     const destination = new URL(location.href);
-    for (const key of ['direction', 'executor', 'node', 'task']) destination.searchParams.delete(key);
+    for (const key of ['direction', 'executor', 'node', 'task', 'fromTask']) destination.searchParams.delete(key);
     history.replaceState(history.state, '', destination);
   }
 }
@@ -5564,7 +5621,7 @@ chatInput.addEventListener('keydown', (event) => {
     selected.scrollIntoView({ block: 'nearest' });
   }
 });
-byId('close').addEventListener('click', closeSheet);
+byId('close').addEventListener('click', mainSheet.close);
 overlay.addEventListener('close', () => {
   const selection = window.getSelection();
   if (!mainSheet.isOpen && selection?.anchorNode?.parentElement?.closest('.message-text-selection')) selection.removeAllRanges();
@@ -5583,6 +5640,11 @@ document.addEventListener('click', (event) => {
   event.stopImmediatePropagation();
 }, true);
 byId('usage-refresh').addEventListener('click', () => loadUsage(true));
+byId('large-touch-buttons').addEventListener('change', ({ currentTarget }) => {
+  const enabled = currentTarget.checked;
+  document.documentElement.toggleAttribute('data-large-touch-buttons', enabled);
+  try { localStorage.setItem(largeTouchButtonsKey, String(enabled)); } catch {}
+});
 byId('unfolded-chat-turns').addEventListener('change', ({ currentTarget }) => {
   const turns = currentTarget.valueAsNumber;
   if (!currentTarget.validity.valid || !Number.isSafeInteger(turns)) {

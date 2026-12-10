@@ -262,6 +262,9 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
+      if (input.mode === 'set-status' && reason?.includes('current revision')) {
+        throw new Failure(409, 'The task changed. Refresh and try again.');
+      }
       if (input.mode === 'transfer-executor' && reason === 'the task or Executor changed; refresh and try again') {
         throw new Failure(409, 'The task or Executor changed. Refresh the list and try again.');
       }

@@ -834,19 +834,21 @@ direction or on the card. Executors report their results through the card or
    chosen machine and wait for its Owner to appear in `kanban directions`.
    For a request brought to a direction Owner, `kanban create` sets the
    current direction as the Owner and puts the card in Todo. Add
-   `--executor %123` to create and assign the card in one step. A Todo
-   card without an Executor is waiting for delegation. Use a stable `--source`
+   `--executor %123` to create and assign the card in one step. The Owner can
+   also execute a card assigned to their own direction. Use a stable `--source`
    to deduplicate retries within the direction.
 2. To delegate an existing card, the direction owner can run
    `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
    Use `kanban update ID --revision REV --state in-progress` when execution
-   begins. A blocker or a submission for review needs a `--note` and
+   begins. Mark blockers with `--state blocked --note 'Blocker'` and submit
+   results with `--note 'Evidence'`. Both updates
    notifies the Owner. An Executor can hold one open assignment, including
    while blocked or awaiting review.
 3. The direction owner gives guidance with
    `kanban update ID --revision REV --note 'Guidance'`. This notifies the
    assigned Executor. Use `--state in-progress` with a note to return blocked
-   work or a review to the Executor's Todo. Close accepted work with
+   work or a review to the Executor's Todo. Move work to review with
+   `--state review --note 'Result under review'`. Close accepted work with
    `kanban update ID --revision REV --state done --note 'Verification'`. Add
    `--reflect` when the Executor should reflect and exit. The Executor
    records its reflection with `kanban retire ID --revision REV --note 'Reflection'`
@@ -859,7 +861,10 @@ direction or on the card. Executors report their results through the card or
 
 Commands emit JSON. Inbox assigns backlog cards across directions. A direction
 Owner creates cards for their own direction. Current task owners can write
-progress, and the direction Owner closes the card. Each state-changing command checks the revision it was given.
+progress, and the direction Owner owns review and closure. Each state-changing
+command checks the revision it was given. A Workbench administrator can use
+**Adjust status** in Web task details. The new state and reason are recorded
+in the card's history and its Owner and Executor assignments are retained.
 
 #### Shared Tasks across paired machines
 

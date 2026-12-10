@@ -8,11 +8,11 @@ export function kanbanTaskHref(id) {
   return '/kanban/' + id;
 }
 
-function assigneeHref(owner, executor) {
+function assigneeHref(owner, executor, task) {
   const node = taskAssigneeNode(owner, executor);
   return '/?' + new URLSearchParams({
     direction: owner.direction,
-    ...(executor && { executor: executor.thread }),
+    ...(executor && { executor: executor.thread, fromTask: task }),
     ...(node !== 'local' && { node }),
   });
 }
@@ -42,7 +42,7 @@ function assignee(task, t, openAssignee, machineName, executor) {
   const display = node === 'local' ? label : label + ' · ' + machineName(node);
   let feedback;
   const action = make('a', 'kanban-assignee report-author-link');
-  action.href = assigneeHref(task.owner, executor);
+  action.href = assigneeHref(task.owner, executor, task.id);
   action.append(glyph(executor ? 'terminal' : 'grouped-sort'), make('span', '', display));
   action.addEventListener('click', async (event) => {
     event.stopPropagation();
@@ -52,7 +52,7 @@ function assignee(task, t, openAssignee, machineName, executor) {
     feedback?.remove();
     action.setAttribute('aria-busy', 'true');
     try {
-      if (!(await openAssignee(task.owner, executor, action))) {
+      if (!(await openAssignee(task.owner, executor, action, task.id))) {
         feedback = make('span', 'kanban-assignee-error', t('kanbanAssigneeUnavailable'));
         feedback.setAttribute('role', 'status');
         action.after(feedback);
@@ -95,7 +95,7 @@ function taskTime(timestamp, formatTime) {
 
 export function kanbanTaskDetails(id, {
   t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
-  isCurrent = () => true,
+  adjustStatus, isCurrent = () => true,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
@@ -130,6 +130,10 @@ export function kanbanTaskDetails(id, {
     permalink.href = href(task.id);
     permalink.setAttribute('aria-label', t('kanbanOpenTask', { id: task.id }));
     header.append(permalink, state);
+    if (adjustStatus && Number.isSafeInteger(task.revision)) {
+      header.append(button(t('kanbanAdjustStatus'), 'plain', (event) =>
+        adjustStatus(task, event.currentTarget, refresh)));
+    }
     const grid = make('div', 'kanban-task-layout');
     const main = make('div', 'kanban-task-content');
     const fields = make('dl', 'kanban-task-fields');
@@ -155,7 +159,7 @@ export function kanbanTaskDetails(id, {
     }
 
     const history = (task.history || []).slice().reverse();
-    const latest = history.find((entry) => entry.kind === 'updated' && entry.note?.trim());
+    const latest = history.find((entry) => ['updated', 'status-corrected'].includes(entry.kind) && entry.note?.trim());
     if (latest) {
       const update = make('section', 'kanban-task-section kanban-latest-update');
       update.append(make('h3', '', t('kanbanLatestUpdate')), activity(latest, '', latest.state !== task.state));
@@ -182,6 +186,7 @@ export function kanbanTaskDetails(id, {
       const list = make('ol', 'kanban-history');
       const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
         delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated',
+        'status-corrected': 'kanbanEventStatusCorrected',
         'execution-idle': 'kanbanExecutionIdle',
         'executor-unavailable': task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable' };
       for (const entry of history) {

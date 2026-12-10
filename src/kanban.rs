@@ -375,7 +375,7 @@ impl Task {
 
     fn latest_update(&self) -> Option<&Event> {
         self.history.iter().rev().find(|entry| {
-            entry.kind == "updated"
+            matches!(entry.kind.as_str(), "updated" | "status-corrected")
                 && entry
                     .note
                     .as_ref()
@@ -529,8 +529,9 @@ impl Task {
             let allowed = match (self.state, next) {
                 (
                     Status::Todo | Status::InProgress | Status::Blocked,
-                    Status::InProgress | Status::Blocked | Status::Review,
+                    Status::InProgress | Status::Blocked,
                 ) if execution => true,
+                (Status::Todo | Status::InProgress | Status::Blocked, Status::Review) => primary,
                 (Status::Review, Status::Done) => primary,
                 (Status::Blocked | Status::Review, Status::InProgress) if primary => note.is_some(),
                 _ => false,
@@ -1755,7 +1756,7 @@ mod task_list_tests {
         );
         assert!(
             task.update(
-                &owner_actor,
+                &executor_actor,
                 Some(Status::Review),
                 Some("Result".into()),
                 false
@@ -1814,17 +1815,19 @@ mod task_list_tests {
         )
         .unwrap();
         assert_eq!(task.state, Status::Todo);
-        task.update(
-            &executor_actor,
-            Some(Status::Review),
-            Some("Verified".into()),
-            false,
-        )
-        .unwrap();
+        task.update(&executor_actor, None, Some("Verified".into()), false)
+            .unwrap();
         assert_eq!(
             json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "owner-host"
         );
+        task.update(
+            &owner_actor,
+            Some(Status::Review),
+            Some("Reviewing the submitted result".into()),
+            false,
+        )
+        .unwrap();
         assert!(
             task.update(
                 &executor_actor,

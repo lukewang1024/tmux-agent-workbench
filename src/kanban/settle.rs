@@ -33,7 +33,7 @@ impl Pause {
     fn note(self) -> &'static str {
         match self {
             Self::Idle => {
-                "The assigned Agent ended its turn without submitting the task for review. Resume the task or submit the current result for review."
+                "The assigned Agent ended its turn. Resume the task or ask the Owner to review the current result."
             }
             Self::Unavailable => {
                 "The assigned Agent is unavailable. Resume its session or assign a new executor."

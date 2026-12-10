@@ -311,7 +311,8 @@ button:disabled { opacity: .51; cursor: default; }
 .kanban-task-sheet > .sheet-head .icon { flex: none; }
 #kanban-task-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 22px max(20px, env(safe-area-inset-bottom)); }
 .kanban-task-details { min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; }
-.kanban-task-meta { display: flex; align-items: center; gap: 10px; margin-block-end: 16px; }
+.kanban-task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-block-end: 16px; }
+.kanban-task-meta .plain { min-block-size: var(--action-button-height, 34px); font-size: 13px; }
 .kanban-task-id { color: var(--muted); font-variant-numeric: tabular-nums; }
 .kanban-task-state { display: inline-flex; align-items: center; gap: 6px; border-radius: 5px; padding: 1px 7px; background: var(--quiet); font-size: 12px; }
 .kanban-task-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--lane-status, var(--muted)); }
@@ -738,7 +739,7 @@ a.kanban-task-source { color: var(--accent); }
   border-radius: 17px 17px 0 0; background: var(--paper); box-shadow: 0 -10px 28px var(--shadow);
 }
 @media (pointer: coarse) {
-  .sheet { --action-button-height: 44px; --action-button-min-width: 44px; }
+  :root[data-large-touch-buttons] .sheet { --action-button-height: 44px; --action-button-min-width: 44px; }
 }
 .sheet-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
 .sheet-head h2 { font-size: 20px; font-weight: 730; }
@@ -1192,6 +1193,13 @@ button { touch-action: manipulation; }
 .metric meter::-moz-meter-bar { background: var(--meter-fill); border-radius: 8px; }
 .metric .reset { color: var(--muted); font-size: 11px; }
 .preference-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-block-size: 42px; font-size: 13px; }
+.touch-button-preference { display: none; }
+@media (pointer: coarse) {
+  .touch-button-preference { display: flex; }
+}
+.settings-action-row { flex-wrap: wrap; gap: 4px 8px; }
+.settings-action-row > p { flex: 1 1 10em; min-inline-size: 0; overflow-wrap: anywhere; }
+.settings-action-row > button { flex: none; max-inline-size: 100%; margin-inline-start: auto; overflow-wrap: anywhere; }
 .preference-row .picker-button { max-inline-size: 62%; }
 .settings-sheet .preference-row > input[type="number"] { flex: none; inline-size: 56px; padding: 0 5px; }
 .settings-sheet input[type="number"]::-webkit-inner-spin-button { opacity: 1; }
@@ -1275,8 +1283,8 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 .overlay[data-presentation="centered"][open] > .sheet::before { display: none; }
 @media (pointer: coarse) {
   .composer-goal { min-block-size: 36px; }
-  .overlay:is([data-presentation="bottom"], [data-presentation="centered"])
-    :is(.workspace-form :is(.picker-button, .launch-profile-edit, .launch-profile-reset), .sheet-row) { min-height: 44px; }
+  :root[data-large-touch-buttons] .overlay:is([data-presentation="bottom"], [data-presentation="centered"])
+    .workspace-form :is(.picker-button, .launch-profile-edit, .launch-profile-reset) { min-height: 44px; }
 }
 .overlay[data-position] { padding: calc(var(--toolbar-height) + env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); }
 .overlay[data-position="start"] { place-items: start start; }

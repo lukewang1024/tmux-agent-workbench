@@ -316,7 +316,20 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }
 
-  async function historyArchive(session, id, { agent, thread, terminatedAt }) {
+  async function historyArchive(session, id, { agent, thread, terminatedAt, task = null }) {
+    if (task !== null) {
+      grantNode(session, id);
+      if (!/^[1-9]\d*$/.test(task) || !Number.isSafeInteger(Number(task))
+          || !hasThread(thread) || agent !== thread || terminatedAt !== null) {
+        throw new Failure(400, 'Invalid task history target.');
+      }
+      const { executor } = await readSharedTask(session, task);
+      grantNode(session, id);
+      const archived = executor?.thread === thread && (executor.node ?? 'local') === id
+        && directionRoster?.taskExecutorHistory(id, executor);
+      if (!archived?.kind) throw new Failure(404, 'Archived history is unavailable.');
+      return { archivedKind: archived.kind };
+    }
     if (terminatedAt === null) return {};
     grantNode(session, id);
     const at = Number(terminatedAt);
@@ -1096,6 +1109,24 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (kanbanTask && method === 'GET') {
       return json(res, await taskDetail(req, session, kanbanTask[1]));
     }
+    const taskStatus = path.match(/^\/api\/kanban\/([1-9][0-9]*)\/status$/);
+    if (taskStatus && method === 'POST') {
+      requireOwner(session);
+      const input = await body(req);
+      const task = Number(taskStatus[1]);
+      const { revision, state, note } = input;
+      if (!Number.isSafeInteger(task) || !Number.isSafeInteger(revision) || revision < 1
+          || typeof state !== 'string' || typeof note !== 'string' || !note.trim()
+          || Buffer.byteLength(note.trim()) > 6000 || Object.keys(input).some((key) => !['revision', 'state', 'note'].includes(key))) {
+        throw new Failure(400, 'Choose a task status and enter a reason.');
+      }
+      requireOwner(session);
+      const result = await local.kanbanCall({
+        mode: 'set-status', task, revision, state, note, actor: 'Workbench administrator (' + actor(session) + ')',
+      });
+      requireOwner(session);
+      return json(res, result);
+    }
     const taskConfirmation = path.match(/^\/api\/kanban\/([0-9]+)\/confirmations$/);
     if (taskConfirmation && method === 'POST') {
       const input = await body(req);
@@ -1108,7 +1139,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const id = request.searchParams.get('node') || 'local';
       const before = Number(request.searchParams.get('before'));
       const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
-      const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       const includeSkills = request.searchParams.get('includeSkills') === '1';
       const page = await requestNode(req, session, id, 'history', {
         agent, before, thread, ...archive, ...(includeSkills && { includeSkills }),
@@ -1141,7 +1173,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
       const id = request.searchParams.get('node') || 'local';
-      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       const image = await requestNode(req, session, id, 'history-image', { ...args, ...archive });
       if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mime)) throw new Failure(404, 'Image is unavailable.');
       const content = Buffer.from(image.content, 'base64');
@@ -1151,7 +1184,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/history-tool-result' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'call', 'result'].map((key) => [key, request.searchParams.get(key)]));
       const id = request.searchParams.get('node') || 'local';
-      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       return json(res, await requestNode(req, session, id, 'history-tool-result', { ...args, ...archive }));
     }
     if (path === '/api/history-skill' && method === 'GET') {
@@ -1159,7 +1193,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!args.agent || !hasThread(args.thread) || !/^[1-9]\d*$/.test(args.message || '')
           || !/^\d+$/.test(args.index || '')) throw new Failure(400, 'Invalid recorded skill reference.');
       const id = request.searchParams.get('node') || 'local';
-      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       return json(res, await requestNode(req, session, id, 'history-skill', { ...args, ...archive }));
     }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {

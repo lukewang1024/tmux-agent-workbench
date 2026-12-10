@@ -347,6 +347,10 @@
               <span>{{reduceMotion}}</span>
               <button class="picker-button" type="button" id="motion-preference"></button>
             </div>
+            <label class="preference-row touch-button-preference">
+              <span>{{largeTouchButtons}}</span>
+              <input id="large-touch-buttons" type="checkbox">
+            </label>
             <div class="preference-row">
               <span>{{openLinks}}</span>
               <button class="picker-button" type="button" id="link-preference"></button>
@@ -381,7 +385,7 @@
           </section>
           <section class="settings-section" aria-labelledby="push-heading">
             <h3 id="push-heading">{{backgroundNotifications}}</h3>
-            <div class="preference-row">
+            <div class="preference-row settings-action-row">
               <p id="push-status" class="quota-note" role="status">{{pushChecking}}</p>
               <button class="secondary" id="push-toggle" type="button" aria-describedby="push-status" disabled>{{pushEnable}}</button>
             </div>

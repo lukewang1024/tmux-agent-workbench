@@ -63,7 +63,9 @@ close or explicitly reassign its current task.
 For work tracked on a shared card, use `kanban update ID --revision REV --note 'Guidance'`
 to send feedback. To resume a blocked task or request changes on submitted work,
 add `--state in-progress` with the next action. Executors report blockers and
-submit results for review on the same card. To accept the result and ask the Executor to record lessons and
+add the result as a note on the same card. The Owner moves the card to
+`review` with a note when reviewing that result, then records acceptance in
+`done` with verification. To also ask the Executor to record lessons and
 end its session, close the card with `--state done --note 'Verification' --reflect`.
 Respond to an Executor's task update when you have new guidance, a decision,
 or a request for changes. Skip acknowledgement-only replies and task updates.

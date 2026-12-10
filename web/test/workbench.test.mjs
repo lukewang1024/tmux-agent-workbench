@@ -2335,6 +2335,49 @@ test('Kanban assignees resolve by direction and thread with same-name Agents', (
   assert.equal(kanbanAssignee([...agents, { ...expert, pane: { key: '2' } }], owner), null);
 });
 
+test('only the saved task Executor can open a manually closed history through a task link', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const thread = '00000000-0000-4000-8000-000000000072';
+  const direction = '11111111-2222-4444-8888-111111111111';
+  const archived = { id: 'closed-agent', node: 'local', kind: 'codex', thread, direction };
+  await writeFile(join(directory, 'direction-roster.json'), JSON.stringify([archived]));
+  await writeFile(join(directory, 'direction-dismissals.json'), JSON.stringify([{ id: thread, node: 'local', instance: archived.id }]));
+  const reads = [];
+  const local = {
+    cleanup() {}, close() {},
+    kanbanBridgeInfo: () => ({ socket: join(directory, 'bridge.sock'), marker: join(directory, 'bridge.json') }),
+    kanbanCall: () => ({ deliveries: [] }),
+    request(method, args) {
+      if (method === 'kanban') {
+        return { id: Number(args.id), executor: { thread, direction: args.id === '72' ? direction : 'other-direction' } };
+      }
+      if (method === 'history') {
+        reads.push(args);
+        return { messages: [{ id: 1, role: 'assistant', text: 'Archived result' }] };
+      }
+      return {};
+    },
+  };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin, sharedTasks: true });
+  t.after(() => gateway.close());
+  const page = (fields) => fetch('http://127.0.0.1:' + gateway.address.port + '/api/history?' + new URLSearchParams({
+    agent: thread, thread, ...fields,
+  }), { headers: { Cookie: cookie } });
+  const result = await page({ task: '72' });
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).messages[0].text, 'Archived result');
+  assert.equal(reads[0].archivedKind, 'codex');
+  assert.equal((await page({ task: '73' })).status, 404);
+  const other = '00000000-0000-4000-8000-000000000073';
+  assert.equal((await page({ task: '72', agent: other, thread: other })).status, 404);
+  assert.equal((await page({ task: '72', terminatedAt: '1000' })).status, 400);
+  assert.equal(reads.length, 1);
+});
+
 test('the authenticated Kanban API reads, filters, and pages the local board', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'http://localhost:7080';

@@ -122,6 +122,13 @@ pub(super) enum Request {
         #[serde(default)]
         skip: bool,
     },
+    SetStatus {
+        task: u64,
+        revision: u64,
+        state: super::Status,
+        actor: String,
+        note: String,
+    },
     Handoff {
         id: Uuid,
         thread: Uuid,
@@ -813,6 +820,49 @@ fn validate_actor(actor: &Actor) -> Result<(), String> {
     Ok(())
 }
 
+fn set_status(
+    paths: &Paths,
+    id: u64,
+    revision: u64,
+    state: Status,
+    actor: &str,
+    note: &str,
+) -> Result<Value, String> {
+    if route(paths)? == Some(Route::Connector) {
+        return Err("task status must be changed on the board host".into());
+    }
+    let actor = text(actor, 128, "an administrator identity")?;
+    let note = text(note, 6000, "a status change reason")?;
+    let _lock = lock_task(paths, id)?;
+    let path = board_path(paths);
+    let board: State = state_file::read(&path)?;
+    let executor = board
+        .tasks
+        .get(&id)
+        .filter(|task| task.state == Status::Done && state != Status::Done)
+        .and_then(|task| task.executor.as_ref());
+    let task = edit(&path, id, revision, executor, |task| {
+        if task.state == state {
+            return Ok(false);
+        }
+        if (state == Status::Backlog && task.owner.is_some())
+            || (task.owner.is_none() && state != Status::Done && state != Status::Backlog)
+        {
+            return Err("this status does not match the task's assignment".into());
+        }
+        task.state = state;
+        task.history.push(Event {
+            at: now(),
+            actor,
+            kind: "status-corrected".into(),
+            state,
+            note: Some(note),
+        });
+        Ok(true)
+    })?;
+    Ok(json!({ "revision": task.revision, "state": task.state }))
+}
+
 pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
     let request: Request = serde_json::from_str(input).map_err(|error| error.to_string())?;
     let server = ServerIdentity::discover();
@@ -877,6 +927,13 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                 skip
             )?
         )),
+        Request::SetStatus {
+            task,
+            revision,
+            state,
+            actor,
+            note,
+        } => set_status(paths, task, revision, state, &actor, &note),
         Request::Handoff {
             id,
             thread,
@@ -963,6 +1020,66 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrator_can_adjust_status_without_the_executor_or_a_notice() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: directory.path().join("state"),
+            config_dir: directory.path().join("config"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("runtime"),
+        };
+        let actor = Actor::observer();
+        let owner = Owner {
+            direction: Uuid::new_v4(),
+            name: "Direction".into(),
+            session: String::new(),
+            node: None,
+        };
+        let executor = Executor {
+            thread: Uuid::new_v4(),
+            title: "Closed Executor".into(),
+            node: Some("paired-node".into()),
+            direction: Some(owner.direction),
+        };
+        let path = board_path(&paths);
+        let task = create_task(
+            &path,
+            &actor,
+            "Task",
+            "Evidence",
+            None,
+            Some((owner, Some(executor.clone()))),
+        )
+        .unwrap();
+        let update = |revision, state, note| {
+            run_bridge(
+                &paths,
+                &json!({
+                    "mode": "set-status", "task": task.id, "revision": revision,
+                    "state": state, "actor": "Workbench administrator", "note": note
+                })
+                .to_string(),
+            )
+        };
+        assert!(update(task.revision, "done", " ").is_err());
+        assert!(update(task.revision + 1, "done", "Stale").is_err());
+        assert!(update(task.revision, "backlog", "Keep the assignment").is_err());
+        let done = update(task.revision, "done", "Verified the deployed change").unwrap();
+        assert_eq!(done["state"], "done");
+        let board: State = state_file::read(&path).unwrap();
+        let saved = &board.tasks[&task.id];
+        assert_eq!(saved.executor.as_ref().unwrap().thread, executor.thread);
+        let event = saved.history.last().unwrap();
+        assert_eq!(event.kind, "status-corrected");
+        assert_eq!(event.note.as_deref(), Some("Verified the deployed change"));
+        assert_eq!(
+            saved.pending_notices().count(),
+            task.pending_notices().count()
+        );
+        assert_eq!(saved.revision, task.revision + 1);
+    }
 
     #[test]
     fn handoff_transfers_an_active_card_and_retries_three_addressed_notices() {
@@ -1396,12 +1513,19 @@ mod tests {
                 .unwrap_err()
                 .contains("current revision")
         );
-        let review = run(
+        assert!(
+            run(
+                &worker,
+                json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified"}),
+            )
+            .is_err()
+        );
+        let result = run(
             &worker,
-            json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified"}),
+            json!({"command":"update","id":id,"revision":4,"note":"Verified"}),
         )
         .unwrap();
-        assert_eq!(review["state"], "review");
+        assert_eq!(result["state"], "in-progress");
         let worker_notices = pending();
         assert_eq!(worker_notices.as_array().unwrap().len(), 2);
         for (index, item) in worker_notices.as_array().unwrap().iter().enumerate() {
@@ -1435,8 +1559,10 @@ mod tests {
                 .unwrap()
                 .contains("Verified")
         );
-        let feedback = json!({"command":"update","id":id,"revision":5,"note":"Review follow-up"});
-        assert_eq!(run(&owner, feedback).unwrap()["revision"], 6);
+        let feedback = json!({"command":"update","id":id,"revision":5,"state":"review","note":"Review follow-up"});
+        let review = run(&owner, feedback).unwrap();
+        assert_eq!(review["revision"], 6);
+        assert_eq!(review["state"], "review");
         let cross_updates = pending();
         assert_eq!(cross_updates.as_array().unwrap().len(), 3);
         assert_eq!(cross_updates[0], worker_notices[0]);
