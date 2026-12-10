@@ -5423,13 +5423,13 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
         const overlay = page.locator('#overlay');
         const choose = overlay.getByText('Dismiss ended records', { exact: true });
         const filters = page.getByRole('button', { name: 'Filters', exact: true });
-        const peer = page.getByRole('group', { name: 'Machines', exact: true }).getByRole('button', { name: 'Peer', exact: true });
+        const gateway = page.getByRole('group', { name: 'Machines', exact: true }).getByRole('button', { name: 'Gateway', exact: true });
         const openMenu = () => mobile ? ownerRow.locator('.item-menu').tap() : row(owner).click({ button: 'right' });
         const click = (target) => mobile ? target.tap() : target.click();
         await ownerRow.locator('.direction-toggle').click();
         await row(remote).waitFor();
         await click(filters);
-        await click(peer);
+        await click(gateway);
         await row(remote).waitFor({ state: 'hidden' });
         if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
 
@@ -5447,7 +5447,7 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
         }
         await page.reload();
         await click(filters);
-        await click(peer);
+        await click(gateway);
         if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
         await row(working).waitFor();
         assert.equal(await row(remote).count(), 0);
