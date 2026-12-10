@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { WebSocket } from 'ws';
 import { Auth } from '../auth.mjs';
 import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
+import { directionForest } from '../public/direction-forest.js';
 import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
 import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
@@ -367,6 +370,155 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     controller.abort();
     try { await connector; } finally { await server.close(); }
   }
+});
+
+test('automatic close archives only verified completed Executors until they are dismissed', { timeout: 15_000 }, async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const webOrigin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner' }]);
+  const cookie = new Auth(store, new URL(webOrigin)).issueSession('owner').split(';')[0];
+  const member = (index, title, options = {}) => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: randomUUID(), title, kind: 'codex',
+    direction: 'direction', state: 'done', canClose: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index }, ...options,
+  });
+  const owner = member(1, 'Owner', { expert: true });
+  const other = member(2, 'Other Owner', { expert: true, direction: 'other' });
+  const first = member(3, 'First Executor');
+  const second = member(4, 'Second Executor', { state: 'idle',
+    pane: { key: '1.2.4.4', pane: '%4', directionSubowner: true, directionComplete: true } });
+  const manual = member(5, 'Manual close');
+  const otherExecutor = member(6, 'Other Executor', { direction: 'other' });
+  const parent = member(7, 'Parent', { pane: { key: '1.2.7.4', pane: '%7', directionSubowner: true } });
+  const child = member(8, 'Running child', { state: 'working',
+    pane: { key: '1.2.8.4', pane: '%8', directionParent: parent.pane.pane } });
+  const idle = member(9, 'Idle Executor', { state: 'idle' });
+  const agents = new Map([owner, other, first, second, manual, otherExecutor, parent, child, idle]
+    .map((agent) => [agent.id, agent]));
+  const cards = [{ id: 150, state: 'review', executor: { thread: first.thread } }];
+  const closed = [];
+  const endedAt = 2000;
+  let kanbanAvailable = true;
+  let changeOnBoardRead = false;
+  let pendingBoard;
+  const local = {
+    cleanup() {}, close() {}, directionAssignments: async () => [],
+    kanbanBridgeInfo: () => ({ socket: join(path, 'gateway.sock'), marker: join(path, 'gateway.json') }),
+    kanbanCall: () => ({ deliveries: [] }),
+    request(method, { agent, pane, thread, archivedKind } = {}) {
+      switch (method) {
+        case 'catalog': return { snapshotAvailable: true, agents: [...agents.values()] };
+        case 'kanban':
+          if (!kanbanAvailable) throw new Error('Task board unavailable');
+          if (changeOnBoardRead) agents.set(first.id, { ...first, state: 'working' });
+          if (pendingBoard) {
+            pendingBoard.started.resolve();
+            return pendingBoard.reply.promise;
+          }
+          return { tasks: cards };
+        case 'close-target': {
+          const record = agents.get(agent);
+          assert.equal(pane, record.pane.key);
+          closed.push(agent);
+          agents.set(agent, { ...record, exited: true, terminatedAt: endedAt });
+          return {};
+        }
+        case 'history':
+          assert.equal(archivedKind, 'codex');
+          assert.equal(thread, first.thread);
+          return { messages: [{ role: 'assistant', id: 1, text: 'Recorded result' }] };
+        case 'open': return { watch: 1, seq: 0, initial: '' };
+        case 'read': return { seq: 0 };
+        case 'close': return {};
+        default: assert.fail('Unexpected request ' + method);
+      }
+    },
+  };
+  const server = await startServer({ local, localName: 'Fixture', store, sharedTasks: true,
+    listen: '127.0.0.1:0', origin: webOrigin });
+  t.after(() => server.close());
+  const origin = 'http://127.0.0.1:' + server.address.port;
+  const get = (route) => fetch(origin + route, { headers: { cookie } });
+  const post = (route, body) => fetch(origin + route, {
+    method: 'POST', headers: { origin: webOrigin, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ node: 'local', ...body }),
+  });
+  const workspace = async () => {
+    const reply = await get('/api/workspace');
+    const result = await reply.json();
+    assert.equal(reply.status, 200, result.error);
+    return result.nodes;
+  };
+  const close = ({ id: agent, pane }, options = { inactiveOnly: true }) =>
+    post('/api/close', { scope: 'agent', agent, pane: pane.key, ...options });
+  const history = () => get('/api/history?' + new URLSearchParams({
+    agent: first.thread, thread: first.thread, terminatedAt: String(endedAt),
+  }));
+  for (const agent of [owner, parent, child, idle, first, { ...first, pane: second.pane }]) {
+    assert.equal((await close(agent)).status, 409, agent.title);
+  }
+  kanbanAvailable = false;
+  assert.equal((await close(second)).status, 503);
+  kanbanAvailable = true;
+  cards[0].state = 'done';
+  changeOnBoardRead = true;
+  assert.equal((await close(first)).status, 409);
+  changeOnBoardRead = false;
+  agents.set(first.id, first);
+
+  const socket = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + first.pane.key,
+    { origin: webOrigin, headers: { cookie } });
+  try {
+    await once(socket, 'message');
+    const input = async (type) => {
+      const reply = once(socket, 'message');
+      socket.send(JSON.stringify({ type }));
+      return JSON.parse((await reply)[0]);
+    };
+    assert.deepEqual(await input('take'), { writable: true });
+    assert.equal((await close(first)).status, 409);
+    assert.deepEqual(await input('release'), { writable: false });
+
+    pendingBoard = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
+    const automatic = close(first);
+    await pendingBoard.started.promise;
+    assert.match((await input('take')).error, /already closing/);
+    assert.deepEqual(closed, []);
+    pendingBoard.reply.resolve({ tasks: cards });
+    pendingBoard = undefined;
+    assert.equal((await automatic).status, 200);
+  } finally {
+    pendingBoard?.reply.resolve({ tasks: cards });
+    socket.terminate();
+  }
+
+  assert.equal((await close(second)).status, 200);
+  assert.equal((await close(otherExecutor)).status, 200);
+  const review = await (await close(manual, { previewAgent: true })).json();
+  assert.equal((await close(manual, { agentConfirmation: review.token })).status, 200);
+  assert.equal((await close(first)).status, 409);
+  assert.deepEqual(closed, [first.id, second.id, otherExecutor.id, manual.id]);
+  const nodes = await workspace();
+  assert.deepEqual(nodes[0].endedDirectionCounts, { [owner.id]: 2, [other.id]: 1 });
+  const tree = directionForest(nodes, [], () => false);
+  const ownerChildren = tree.find(({ agent }) => agent.id === owner.id).children;
+  assert.deepEqual(ownerChildren.filter(({ agent }) => agent.terminatedAt).map(({ agent }) => agent.id).sort(),
+    [first.id, second.id]);
+  assert.equal(ownerChildren.find(({ agent }) => agent.id === parent.id).children[0].agent.id, child.id);
+  const archiveReply = await history();
+  const archive = await archiveReply.json();
+  assert.equal(archiveReply.status, 200, archive.error);
+  assert.equal(archive.messages[0].text, 'Recorded result');
+
+  assert.equal((await post('/api/direction-roster/dismiss', { agent: first.thread, terminatedAt: endedAt })).status, 200);
+  assert.equal((await workspace())[0].endedDirectionCounts[owner.id], 1);
+  const dismissAll = () => post('/api/direction-roster/dismiss-ended', { agent: owner.id }).then((reply) => reply.json());
+  assert.deepEqual(await dismissAll(), { dismissed: 1, skipped: 0 });
+  assert.deepEqual(await dismissAll(), { dismissed: 0, skipped: 0 });
+  const [after] = await workspace();
+  assert.deepEqual(after.endedDirectionCounts, { [other.id]: 1 });
+  assert.ok(after.agents.some(({ id, exited }) => id === child.id && !exited));
 });
 
 test('bulk dismissal rechecks Owner scope and exits without modifying tasks or retrying completed removals', async (t) => {

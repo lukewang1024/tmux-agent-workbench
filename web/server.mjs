@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
 import { readTaskCards, unfinishedAgentTasks } from './agent-tasks.mjs';
-import { LaunchRole, isDirectionOwner } from './public/agent-roles.js';
+import { AgentRole, LaunchRole, agentRole, isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
 import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoot, executorDispositions } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
@@ -615,6 +615,41 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return { tasks: unfinishedAgentTasks(cards, id, record) };
   }
 
+  function inactiveExecutor(catalog, target) {
+    const agents = agentsClosedBy(catalog, target);
+    const [agent] = agents;
+    if (catalog.snapshotAvailable !== true || catalog.catalogStale || agents.length !== 1 || agent.canClose !== true
+        || !agent.direction || agentRole(agent) !== AgentRole.Executor || !hasThread(agent.thread)
+        || (agent.state !== 'done' && !(agent.state === 'idle' && agent.pane.directionComplete))) {
+      throw new Failure(409, 'The Executor changed or is not complete.');
+    }
+    return agent;
+  }
+
+  async function closeInactiveExecutor(req, session, target, catalog) {
+    if (!directionRoster) throw new Failure(503, 'Executor history is unavailable.');
+    const original = inactiveExecutor(catalog, target);
+    const lease = target.node + ':' + target.pane;
+    if (leases.has(lease)) throw inputConflict(leases.get(lease));
+    const [cards, assignments] = await Promise.all([
+      closeReviewTasks(target, original),
+      local.directionAssignments?.() ?? [],
+    ]);
+    if (!cards) throw new Failure(503, 'Could not read the task board.');
+    const fresh = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+    const agent = inactiveExecutor(fresh, target);
+    if (agent.thread !== original.thread || agent.direction !== original.direction
+        || unfinishedAgentTasks(cards, target.node, agent).length) {
+      throw new Failure(409, 'The Executor changed or still has unfinished tasks.');
+    }
+    const plan = await planDirectionClose(req, session, target, fresh, agent, assignments);
+    if (plan.executors.length) throw new Failure(409, 'The Executor still has running subordinates.');
+    if (leases.has(lease)) throw inputConflict(leases.get(lease));
+    // The roster observed the live Executor above. Its next verified exit is
+    // archived in place through the same path as a natural exit.
+    return requestNode(req, session, target.node, 'close-target', target, true);
+  }
+
   async function closeWorkspaceTarget(req, session, input) {
     const { previewDirection, directionConfirmation, inactiveOnly, previewAgent, agentConfirmation, executorDisposition, ...target } = input;
     grantNode(session, target.node, true);
@@ -654,12 +689,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (!readOnly) reserveClose(target.node, target.pane);
     try {
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+      if (inactiveOnly) return await closeInactiveExecutor(req, session, target, catalog);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
-      if (inactiveOnly && (catalog.snapshotAvailable !== true || owner || agents.length !== 1 || !['idle', 'done'].includes(agents[0].state)
-          || leases.has(target.node + ':' + target.pane))) {
-        throw new Failure(409, 'The Agent state changed or cannot be verified. Open its menu again before closing.');
-      }
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
         throw new Failure(409, 'An Executor is starting. Try again.');
       }
@@ -1540,6 +1572,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
           }
         }
         if (packet.type === 'take') {
+          if (closingTargets.has(machineId + '/' + pane)) throw new Failure(409, 'This target is already closing.');
           const holder = leases.get(lease);
           if (holder && holder !== client) throw inputConflict(holder);
           leases.set(lease, client);

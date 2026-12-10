@@ -639,7 +639,7 @@
     "archivedUser": "用户",
     "archivedAgent": "Agent",
     "dismissTerminatedAgent": "移除记录",
-    "dismissEndedRecords": "移除已结束记录",
+    "dismissEndedRecords": "移除所有已结束记录",
     "endedRecordCount": "{count} 条已结束记录",
     "dismissEndedRecordsDone": "已移除 {count} 条记录。",
     "dismissEndedRecordsPartial": "已移除 {dismissed} 条，另有 {skipped} 条未能移除。",

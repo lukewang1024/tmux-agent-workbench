@@ -5509,7 +5509,7 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
         const row = (item) => tree.getByText(item.title, { exact: true });
         const ownerRow = tree.locator('.record-row').filter({ hasText: owner.title });
         const overlay = page.locator('#overlay');
-        const choose = overlay.getByText('Dismiss ended records', { exact: true });
+        const choose = overlay.getByText('Dismiss all ended records', { exact: true });
         const filters = page.getByRole('button', { name: 'Filters', exact: true });
         const gateway = page.getByRole('group', { name: 'Machines', exact: true }).getByRole('button', { name: 'Gateway', exact: true });
         const openMenu = () => mobile ? ownerRow.locator('.item-menu').tap() : row(owner).click({ button: 'right' });
