@@ -813,17 +813,23 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     const pinned = page.locator('.pinned-records');
     const first = pinned.locator('.record-row').filter({ hasText: agent.title });
     await first.locator('.item-menu').click();
-    const close = page.locator('#overlay').getByRole('button', { name: 'Close Agent', exact: true });
+    const sheet = page.locator('#overlay');
+    const close = sheet.getByRole('button', { name: 'Close Agent', exact: true });
+    const confirm = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Agent', exact: true });
+    await close.click();
+    await confirm.waitFor();
     resumed = true;
-    const [stale] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    const [stale] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
     assert.equal(stale.status(), 409);
     assert.equal(stage, 'live');
     await first.waitFor();
     resumed = false;
     await first.locator('.item-menu').click();
-    const [closed] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    await close.click();
+    await confirm.waitFor();
+    const [closed] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
     assert.ok(closed.ok());
-    assert.equal(await page.locator('#overlay .sheet-actions').count(), 0);
+    await page.locator('#overlay .sheet-actions').waitFor({ state: 'hidden' });
     await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
     assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
     assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
@@ -835,18 +841,23 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
-test('idle and done Agents close directly while higher-risk stops keep touch-sized confirmations', {
+test('each Agent closes after one touch-sized confirmation with task and state warnings', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
   const agents = states.map((state, index) => ({ id: 'agent-' + String(index).padStart(24, '0'),
-    title: 'Agent ' + state, state, kind: state === 'unknown' ? 'antigravity' : 'codex', canClose: true,
+    title: 'Agent ' + state, state, kind: state === 'unknown' ? 'antigravity' : 'codex',
+    thread: 'thread-' + index, canClose: true,
     pane: { key: '1.2.' + (3 + index) + '.4', pane: '%' + (3 + index), session: '$2', window: '@6' },
   }));
   const requests = [];
   const { origin, browser } = await fixture(t, (method, input) => {
     if (method === 'catalog') return { snapshotAvailable: true, agents: agents.filter((agent) =>
       !requests.some((request) => request.agent === agent.id)), sidebar: {} };
+    if (method === 'kanban') return { tasks: [
+      { id: 47, title: 'Waiting for review', state: 'review', executor: { thread: agents[0].thread } },
+      { id: 48, title: 'Old completed task', state: 'done', executor: { thread: agents[0].thread } },
+    ] };
     assert.equal(method, 'close-target');
     requests.push(input);
     return {};
@@ -857,35 +868,33 @@ test('idle and done Agents close directly while higher-risk stops keep touch-siz
     await page.goto(origin + '/agents');
     const modal = page.locator('#overlay');
     const close = modal.getByRole('button', { name: 'Close Agent', exact: true });
-    const closeAnyway = modal.getByRole('button', { name: 'Close anyway', exact: true });
+    const confirm = modal.locator('.sheet-actions').getByRole('button', { name: 'Close Agent', exact: true });
     for (const current of agents) {
       const row = page.locator('#groups .record-row').filter({ hasText: current.title });
       const open = async () => {
         await row.locator('.item-menu').tap();
         await close.tap();
+        await assertSheetAction(confirm, 44);
       };
       const before = requests.length;
-      if (current.state === 'idle' || current.state === 'done') {
-        const [response] = await Promise.all([page.waitForResponse('**/api/close'), open()]);
-        assert.ok(response.ok());
-        assert.equal(requests.length, before + 1);
-        assert.equal(requests.at(-1).agent, current.id);
-        assert.equal(await modal.locator('.sheet-actions').count(), 0);
-        continue;
-      }
       await open();
-      await assertSheetAction(close, 44);
-      await close.tap();
-      await closeAnyway.waitFor();
       assert.equal(requests.length, before);
-      if (current.state === 'unknown') {
-        assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
+      if (current.state === 'idle') {
+        await modal.getByText('#47 Waiting for review', { exact: true }).waitFor();
+        assert.equal(await modal.getByText('Old completed task', { exact: false }).count(), 0);
         await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
         assert.equal(requests.length, before);
         await open();
-        await close.tap();
       }
-      const [response] = await Promise.all([page.waitForResponse('**/api/close'), closeAnyway.tap()]);
+      const warning = {
+        idle: /This ends the running Agent/,
+        done: /This ends the running Agent/,
+        working: /interrupts the current work/,
+        blocked: /an unresolved prompt or error/,
+        unknown: /current state is unverified/,
+      }[current.state];
+      assert.match(await modal.locator('.sheet-copy').first().textContent(), warning);
+      const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
       assert.ok(response.ok());
       assert.equal(requests.length, before + 1);
       assert.equal(requests.at(-1).agent, current.id);
@@ -936,8 +945,11 @@ test('closing a direction confirms its current Executors and hides only manually
   const startClose = async (title) => {
     await row(title).locator('.item-menu').click();
     await close('Close direction').click();
-    await close('Close direction').click();
+    await close('Continue').click();
+    await sheet.getByRole('heading', { name: 'What should happen to the Executors?' }).waitFor();
   };
+  const closeAll = sheet.getByRole('button', { name: /^Close all/ });
+  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close direction' });
   const loaded = page.waitForResponse('**/api/workspace');
   await page.goto(origin + '/agents');
   const workspace = await loaded;
@@ -946,25 +958,26 @@ test('closing a direction confirms its current Executors and hides only manually
   remaining[remaining.indexOf(stopped)] = { ...stopped, exited: true, terminatedAt: 1000 };
   remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
   await startClose(owner.title);
-  await sheet.getByText(/Also closes 2 active Executors/).waitFor();
-  await assertSheetAction(close('Close direction'), 34);
+  await closeAll.waitFor();
+  await assertSheetAction(finish, 34);
+  assert.equal(await sheet.getByRole('button', { name: /^Keep all/ }).getAttribute('aria-current'), 'true');
   await close('Cancel').click();
   assert.deepEqual(requests, []);
   assert.equal(await row(owner.title).isVisible(), true);
   assert.equal(await row('Pinned executor').isVisible(), true);
 
   await startClose(owner.title);
-  await sheet.getByText(/Also closes 2 active Executors/).waitFor();
+  await closeAll.click();
   remaining.push(newExecutor);
   const changed = page.waitForResponse((response) => response.url().endsWith('/api/close') && response.status() === 409);
-  await close('Close direction').click();
+  await finish.click();
   await changed;
   await row(owner.title).waitFor();
   assert.deepEqual(requests, []);
 
   await startClose(owner.title);
-  await sheet.getByText(/Also closes 3 active Executors/).waitFor();
-  await close('Close direction').click();
+  await closeAll.click();
+  await finish.click();
   await row(owner.title).waitFor({ state: 'hidden' });
   await row('Pinned executor').waitFor({ state: 'hidden' });
   assert.deepEqual(new Set(requests.slice(0, -1)), new Set([first.id, second.id, newExecutor.id]));
@@ -976,8 +989,10 @@ test('closing a direction confirms its current Executors and hides only manually
 
   // Closing the remaining Owner dismisses its already-stopped Executor on the first confirmation.
   const lastClosed = page.waitForResponse((response) => response.url().endsWith('/api/close')
-    && response.ok() && response.request().postDataJSON().directionConfirmation);
-  await startClose(otherOwner.title);
+    && response.ok() && response.request().postDataJSON().agentConfirmation);
+  await row(otherOwner.title).locator('.item-menu').click();
+  await close('Close direction').click();
+  await finish.click();
   await lastClosed;
   await row('Other owner').waitFor({ state: 'hidden' });
   assert.equal(requests.at(-1), otherOwner.id);
@@ -987,6 +1002,64 @@ test('closing a direction confirms its current Executors and hides only manually
   await reloaded;
   await row(moved.title).filter({ has: page.getByText(moved.title, { exact: true }) }).waitFor();
   await row(unassigned.title).waitFor();
+});
+
+test('Owners can preserve every Executor or close only completed Executors without unfinished cards', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = (index, title, direction, state, expert = false) => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert,
+    state, kind: 'codex', canClose: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
+  });
+  const keep = agent(3, 'Keep direction', 'keep', 'idle', true);
+  const keepExecutor = agent(4, 'Kept Executor', 'keep', 'working');
+  const partial = agent(5, 'Partial direction', 'partial', 'idle', true);
+  const done = agent(6, 'Completed Executor', 'partial', 'done');
+  const review = agent(7, 'Awaiting review', 'partial', 'done');
+  const blocked = agent(8, 'Blocked Executor', 'partial', 'blocked');
+  const cards = [{ id: 29, title: 'A card still in review', state: 'review',
+    owner: { direction: 'partial' }, executor: { thread: review.thread, direction: 'partial' } }];
+  const agents = [keep, keepExecutor, partial, done, review, blocked];
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sidebar: {},
+      agents: agents.filter((value) => !requests.includes(value.id)) };
+    if (method === 'kanban') return { tasks: cards };
+    assert.equal(method, 'close-target');
+    requests.push(input.agent);
+    return {};
+  }, { sharedTasks: true, directionAssignments: async () => [] });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  t.after(() => page.close());
+  await page.goto(origin + '/agents');
+  const sheet = page.locator('#overlay');
+  const row = (item) => page.locator('#groups .record-row').filter({ hasText: item.title });
+  const label = sheet.getByRole('button', { name: 'Close direction', exact: true });
+  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close direction', exact: true });
+  async function prepare(owner) {
+    await row(owner).locator('.item-menu').click();
+    await label.click();
+    if (owner === partial) await sheet.getByText('#29 A card still in review', { exact: true }).waitFor();
+    await sheet.getByRole('button', { name: 'Continue', exact: true }).click();
+  }
+  await prepare(keep);
+  assert.equal(await sheet.getByRole('button', { name: /^Close completed only/ }).isEnabled(), false);
+  await finish.click();
+  await row(keep).waitFor({ state: 'hidden' });
+  await row(keepExecutor).waitFor();
+  assert.deepEqual(requests, [keep.id]);
+
+  await prepare(partial);
+  await sheet.getByRole('button', { name: /^Close completed only Close 1$/ }).click();
+  await finish.click();
+  await row(partial).waitFor({ state: 'hidden' });
+  await row(review).waitFor();
+  await row(blocked).waitFor();
+  assert.deepEqual(requests, [keep.id, done.id, partial.id]);
+  await page.reload();
+  for (const item of [keepExecutor, review, blocked]) await row(item).waitFor();
+  assert.equal(await row(done).count(), 0);
 });
 
 test('closing an old Session with a transferred Executor uses the Owner action and preserves its Window', {
@@ -1028,7 +1101,7 @@ test('closing an old Session with a transferred Executor uses the Owner action a
   const close = sheet.getByRole('button', { name: 'Close direction', exact: true });
   await close.click();
   const accepted = page.waitForResponse((r) => r.url().endsWith('/api/close')
-    && r.ok() && r.request().postDataJSON().directionConfirmation);
+    && r.ok() && r.request().postDataJSON().agentConfirmation);
   await close.click();
   await accepted;
   assert.deepEqual(requests, [{ node: 'local', scope: 'agent', agent: owner.id, pane: rootPane.key }]);

@@ -10,7 +10,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
 import { isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
-import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
+import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoot, executorDispositions } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
@@ -548,13 +548,39 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return plan;
   }
 
+  async function closeReviewTasks(target, agent, plan) {
+    const members = [{ node: target.node, agent }, ...(plan?.executors || [])];
+    if (!members.some(({ node, agent }) => (tasks || node === 'local') && (agent.direction || agent.thread))) return [];
+    const cards = [];
+    try {
+      let before;
+      do {
+        const page = await local.request('kanban', { before });
+        if (!Array.isArray(page?.tasks)) return;
+        cards.push(...page.tasks);
+        if (page.next == null) return cards;
+        if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) return;
+        before = String(page.next);
+      } while (before);
+    } catch { /* The confirmation names an unavailable task board explicitly. */ }
+  }
+
   async function closeWorkspaceTarget(req, session, input) {
-    const { previewDirection, directionConfirmation, inactiveOnly, ...target } = input;
+    const { previewDirection, directionConfirmation, inactiveOnly, previewAgent, agentConfirmation, executorDisposition, ...target } = input;
     grantNode(session, target.node, true);
-    if (inactiveOnly !== undefined && (inactiveOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation)) {
+    const agentReview = previewAgent === true || agentConfirmation !== undefined;
+    const readOnly = previewDirection === true || previewAgent === true;
+    if (inactiveOnly !== undefined && (inactiveOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation || agentReview)) {
       throw new Failure(400, 'Invalid close request.');
     }
-    if (!directionRoster && !previewDirection && !directionConfirmation && !inactiveOnly) {
+    if ((previewAgent !== undefined || agentConfirmation !== undefined || executorDisposition !== undefined)
+        && (target.scope !== 'agent' || previewDirection !== undefined || directionConfirmation !== undefined
+          || (previewAgent !== undefined && (previewAgent !== true || agentConfirmation !== undefined))
+          || (agentConfirmation !== undefined && (typeof agentConfirmation !== 'string' || !/^[0-9a-f]{64}$/.test(agentConfirmation)))
+          || (executorDisposition !== undefined && (!agentConfirmation || !executorDispositions.includes(executorDisposition))))) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    if (!directionRoster && !previewDirection && !directionConfirmation && !inactiveOnly && !agentReview) {
       return requestNode(req, session, target.node, 'close-target', target, true);
     }
     if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
@@ -575,7 +601,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       closingTargets.add(member);
       reserved.push(member);
     }
-    if (!previewDirection) reserveClose(target.node, target.pane);
+    if (!readOnly) reserveClose(target.node, target.pane);
     try {
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
       const agents = agentsClosedBy(catalog, target);
@@ -587,7 +613,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
         throw new Failure(409, 'An Executor is starting. Try again.');
       }
-      if (!previewDirection) {
+      if (agentReview && (!catalog.snapshotAvailable || agents.length !== 1 || agents[0].canClose === false)) {
+        throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+      }
+      if (!readOnly) {
         for (const agent of agents) reserveClose(target.node, agent.pane.key);
         if (owner) {
           if ([...movingAgents.values()].some((move) => movesThroughDirection(move, target.node, owner))) {
@@ -615,12 +644,25 @@ export async function startServer({ local, localName, store, listen, origin, cer
         throw new Failure(409, 'The close target changed. Refresh the list and try again.');
       }
       if (previewDirection) return { executorCount: plan.executors.length, token: plan.token };
-      if ((directionConfirmation || plan?.executors.length) && directionConfirmation !== plan?.token) {
+      const executors = plan?.executors || [];
+      let toClose = executors;
+      if (agentReview) {
+        const cards = await closeReviewTasks(target, agents[0], plan);
+        grantNode(session, target.node, true);
+        for (const { node } of executors) grantNode(session, node, true);
+        const review = agentCloseReview(target.node, agents[0], plan, cards);
+        if (previewAgent) return review.summary;
+        if (agentConfirmation !== review.token || Boolean(executors.length) !== Boolean(executorDisposition)) {
+          throw new Failure(409, 'The close details changed. Open Close again to review them.');
+        }
+        if (executorDisposition === 'keep-all') toClose = [];
+        if (executorDisposition === 'close-done') toClose = review.completed;
+      } else if ((directionConfirmation || executors.length) && directionConfirmation !== plan?.token) {
         throw new Failure(409, 'The direction changed. Open Close direction again to confirm its Executors.');
       }
-      for (const { node, agent } of plan?.executors || []) reserveClose(node, agent.pane.key);
+      for (const { node, agent } of toClose) reserveClose(node, agent.pane.key);
       const alreadyCovered = new Set(agents.map(({ id }) => id));
-      for (const { node, agent } of plan?.executors || []) {
+      for (const { node, agent } of toClose) {
         if (node === target.node && alreadyCovered.has(agent.id)) continue;
         await requestNode(req, session, node, 'close-target',
           { node, scope: 'agent', agent: agent.id, pane: agent.pane.key }, true);
@@ -629,11 +671,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const result = await requestNode(req, session, target.node, 'close-target', target, true);
       directionRoster?.recordClose(target.node, agents.length || target.scope !== 'agent' ? agents : [{ id: target.agent }]);
       for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
-      if (owner?.expert) directionRoster?.clearHosts(target.node, owner.direction);
+      if (owner?.expert && toClose.length === executors.length) directionRoster?.clearHosts(target.node, owner.direction);
       return result;
     } finally {
       for (const member of reserved) closingTargets.delete(member);
-      if (!previewDirection) closingDirections.delete(key);
+      if (!readOnly) closingDirections.delete(key);
     }
   }
 

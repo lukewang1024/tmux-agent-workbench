@@ -1235,16 +1235,6 @@ const closeLabels = {
   session: ['closeSession', 'confirmSessionClose'],
 };
 
-function agentCloseWarning({ node, agent, pane }) {
-  const machine = machines.find((machine) => machine.id === node);
-  const record = machine?.state === 'online' && !machine.catalogStale
-    && [...(machine.agents || []), ...(machine.pinnedAgents || [])]
-      .find((item) => item.id === agent && item.pane?.key === pane && !item.exited && !item.stale);
-  if (record?.state === 'idle' || record?.state === 'done') return null;
-  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked' };
-  return t(warnings[record?.state] || 'closeAgentChecking');
-}
-
 async function closeWorkspaceRecord(payload) {
   const agent = payload.scope === 'agent';
   const currentAgent = agent && route === 'agents' && active?.node === payload.node
@@ -1277,29 +1267,84 @@ async function closeWorkspaceRecord(payload) {
   }
 }
 
-function confirmClose(title, machine, payload, { direction = false, risk = null, plan = null } = {}) {
-  const agent = payload.scope === 'agent';
+function chooseExecutorDisposition(target, label, review, payload, options) {
+  let disposition = 'keep-all';
+  const choices = [
+    ['keep-all', 'keepCloseExecutors', 'keepCloseExecutorsDetail', review.executorCount],
+    ['close-done', 'closeCompletedExecutors', 'closeCompletedExecutorsDetail', review.completedCount],
+    ['close-all', 'closeAllExecutors', 'closeAllExecutorsDetail', review.executorCount],
+  ].map(([value, title, detail, count]) => {
+    const row = choice(t(title), t(detail, { count }), () => {
+      disposition = value;
+      for (const [key, option] of choices) option.setAttribute('aria-current', String(key === disposition));
+    });
+    row.setAttribute('aria-current', String(value === disposition));
+    row.disabled = value === 'close-done' && count === 0;
+    if (value === 'close-all') row.classList.add('danger');
+    return [value, row];
+  });
+  const cancel = button(t('cancel'), 'secondary', closeSheet);
+  const submit = button(label, 'secondary danger', () => {
+    submit.disabled = true;
+    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token, executorDisposition: disposition });
+  });
+  showSheet(t('chooseCloseExecutors'), [
+    target, make('p', 'sheet-copy', t('closeExecutorsChoicesHint')),
+    ...choices.map(([, row]) => row), sheetActions(cancel, submit),
+  ], options);
+  cancel.focus();
+}
+
+async function showAgentClose(title, machine, payload, direction) {
+  const options = { anchor: mainSheet.anchor, trigger: mainSheet.invoker };
+  const label = t(direction ? 'closeDirection' : 'closeAgent');
+  const heading = t(direction ? 'confirmDirectionCloseAgain' : 'askCloseAgent');
+  const target = make('p', 'sheet-target', title + ' · ' + machine);
+  const pending = make('p', 'sheet-copy', t('checkingAgentClose'));
+  const cancel = button(t('cancel'), 'secondary', closeSheet);
+  showSheet(heading, [target, pending, sheetActions(cancel)], options);
+  cancel.focus();
+  let review;
+  try { review = await api('/api/close', 'POST', { ...payload, previewAgent: true }); }
+  catch (error) {
+    if (pending.isConnected && mainSheet.isOpen) pending.textContent = error.message;
+    return;
+  }
+  if (!pending.isConnected || !mainSheet.isOpen) return;
+  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked', idle: null, done: null };
+  const risk = Object.hasOwn(warnings, review.state) ? warnings[review.state] : 'closeAgentChecking';
+  const copy = [make('p', 'sheet-copy', t(risk || 'confirmAgentClose'))];
+  if (review.taskCount === undefined) copy.push(make('p', 'sheet-copy', t('closeAgentTasksUnavailable')));
+  if (review.taskCount > 0) {
+    copy.push(make('p', 'sheet-copy', t('closeAgentUnfinishedTasks', { count: review.taskCount })));
+    const tasks = make('ul', 'sheet-copy close-agent-tasks');
+    for (const task of review.tasks || []) tasks.append(make('li', '', '#' + task.id + ' ' + task.title));
+    copy.push(tasks);
+  }
+  const submit = button(review.executorCount ? t('continueAgentClose') : label, 'secondary danger', () => {
+    if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
+    submit.disabled = true;
+    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token });
+  });
+  showSheet(heading, [target, ...copy, sheetActions(cancel, submit)], options);
+  cancel.focus();
+}
+
+function confirmClose(title, machine, payload, { direction = false, plan = null } = {}) {
   const group = payload.scope === 'window' || payload.scope === 'session';
   const [action, warning] = closeLabels[payload.scope];
-  const label = t(direction && agent ? 'closeDirection' : action);
+  const label = t(action);
   const executorCount = plan?.executorCount || 0;
   const cancel = button(t('cancel'), 'secondary', closeSheet);
-  const submit = button(executorCount ? label : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
+  const submit = button(label, 'secondary danger', async () => {
     submit.disabled = true;
     let confirmed = plan;
     if (direction && !confirmed) {
       try { confirmed = await api('/api/close', 'POST', { ...payload, previewDirection: true }); }
       catch (error) { submit.disabled = false; toast(error.message); return; }
       if (!mainSheet.isOpen || !form.isConnected) return;
-      const warning = agent ? agentCloseWarning(payload) : null;
-      if (confirmed.executorCount || warning) {
-        confirmClose(title, machine, payload, { direction, risk: warning, plan: confirmed });
-        return;
-      }
-    } else if (agent && !risk && !confirmed) {
-      const warning = agentCloseWarning(payload);
-      if (warning) {
-        confirmClose(title, machine, payload, { risk: warning });
+      if (confirmed.executorCount) {
+        confirmClose(title, machine, payload, { direction, plan: confirmed });
         return;
       }
     }
@@ -1321,23 +1366,18 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
   });
   const form = sheetActions(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
-  const copy = [];
-  if (executorCount) copy.push(make('p', 'sheet-copy', t('confirmCloseExecutors', { count: executorCount })));
-  if (risk || !executorCount) copy.push(make('p', 'sheet-copy', risk || t(payload.linked ? 'confirmLinkedWindowClose' : warning)));
-  showSheet(executorCount ? t('confirmDirectionCloseAgain') : risk ? t('confirmAgentCloseAgain') : label,
-    [target, ...copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
+  const copy = executorCount ? t('confirmCloseExecutors', { count: executorCount })
+    : t(payload.linked ? 'confirmLinkedWindowClose' : warning);
+  showSheet(executorCount ? t('confirmDirectionCloseAgain') : label,
+    [target, make('p', 'sheet-copy', copy), form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
   cancel.focus();
 }
 
 function closeChoice(title, machine, payload, allowed, exited = false, direction = false) {
   const row = choice(t(direction && payload.scope === 'agent' ? 'closeDirection' : closeLabels[payload.scope][0]),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
-    () => {
-      if (payload.scope === 'agent' && !direction && !agentCloseWarning(payload)) {
-        return closeWorkspaceRecord({ ...payload, inactiveOnly: true });
-      }
-      return confirmClose(title, machine, payload, { direction });
-    });
+    () => payload.scope === 'agent' ? showAgentClose(title, machine, payload, direction)
+      : confirmClose(title, machine, payload, { direction }));
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
