@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
+import { readTaskCards, unfinishedAgentTasks } from './agent-tasks.mjs';
 import { isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
 import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoot, executorDispositions } from './direction-close.mjs';
@@ -28,7 +29,7 @@ import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.m
 import { Failure, hash, parseOrigin, readJson, writeJson } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 import { taskConfirmationAction } from './tmux.mjs';
-import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
+import { AccessAudit, IngressLimits, RequestTraffic, auditActor, auditRoute, browserRequestPolicy, clientAddress, httpLimitFailure } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 import { makeInstanceIcon } from './instance-icon.mjs';
 import { profiles } from './instances.mjs';
@@ -272,6 +273,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const localSession = Symbol('loopback session');
   const limits = new IngressLimits();
   const audit = new AccessAudit(store.directory);
+  const traffic = new RequestTraffic(audit);
   const auditEvents = new WeakMap();
   const localAccess = Object.freeze({ role: 'owner', nodes: null });
 
@@ -551,18 +553,27 @@ export async function startServer({ local, localName, store, listen, origin, cer
   async function closeReviewTasks(target, agent, plan) {
     const members = [{ node: target.node, agent }, ...(plan?.executors || [])];
     if (!members.some(({ node, agent }) => (tasks || node === 'local') && (agent.direction || agent.thread))) return [];
-    const cards = [];
-    try {
-      let before;
-      do {
-        const page = await local.request('kanban', { before });
-        if (!Array.isArray(page?.tasks)) return;
-        cards.push(...page.tasks);
-        if (page.next == null) return cards;
-        if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) return;
-        before = String(page.next);
-      } while (before);
-    } catch { /* The confirmation names an unavailable task board explicitly. */ }
+    try { return await readTaskCards(local); }
+    catch { /* The confirmation names an unavailable task board explicitly. */ }
+  }
+
+  async function readAgentTasks(req, session, query) {
+    const id = query.get('node') || 'local';
+    grantNode(session, id);
+    const agent = query.get('agent');
+    const pane = query.get('pane');
+    const thread = query.get('thread') || null;
+    if (!/^agent-[0-9a-f]{24}$/.test(agent || '') || !/^\d+(?:\.\d+){3}$/.test(pane || '')
+        || (thread && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(thread))) throw new Failure(400, 'Invalid Agent task target.');
+    if (!tasks && id !== 'local') return { tasks: [] };
+    const catalog = await requestNode(req, session, id, 'catalog', {});
+    const [record] = agentsClosedBy(catalog, { scope: 'agent', agent, pane });
+    if (!record || !catalog.snapshotAvailable || (record.thread || null) !== thread) {
+      throw new Failure(409, 'The active Agent changed. Reopen the conversation.');
+    }
+    const cards = await readTaskCards(local);
+    grantNode(session, id);
+    return { tasks: unfinishedAgentTasks(cards, id, record) };
   }
 
   async function closeWorkspaceTarget(req, session, input) {
@@ -763,6 +774,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const method = req.method;
     if (method === 'GET' && path === '/healthz') return json(res, { ok: true });
     const event = auditRoute(path, method);
+    const assetPath = workspacePathPattern.test(path) ? '/' : path;
+    const staticAsset = method === 'GET' && staticFiles.has(assetPath);
+    const policy = browserRequestPolicy(path, method, staticAsset);
+    res.once('finish', () => traffic.observe(policy.route, res.statusCode));
     const entry = event && { event };
     if (event) {
       auditEvents.set(req, entry);
@@ -770,9 +785,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const client = clientAddress(req, url, trustedProxy);
     if (entry) entry.client = client;
-    limits.consume('http.client', client, 600);
-    const assetPath = workspacePathPattern.test(path) ? '/' : path;
-    if (method === 'GET' && staticFiles.has(assetPath)) {
+    limits.consume('http.client.' + policy.bucket, client, policy.client);
+    if (staticAsset) {
       const file = staticFiles.get(assetPath);
       if (path === diagramRenderer) {
         // This frame has an opaque origin even when its URL is opened directly.
@@ -846,7 +860,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
     if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
     const session = authorized(req, loopback);
-    if (session !== localSession) limits.consume('http.credential', actor(session), 900);
+    if (session !== localSession && policy.credential) {
+      limits.consume('http.credential.' + policy.bucket, actor(session), policy.credential);
+    }
     if (path === '/api/branding' && method === 'GET') return json(res, { ...branding, appId });
     if (path === '/api/branding' && method === 'PUT') {
       requireOwner(session);
@@ -1024,6 +1040,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
       return json(res, await requestNode(req, session, 'local', 'usage', { refresh: method === 'POST' }, method === 'POST'));
+    }
+    if (path === '/api/agent-tasks' && method === 'GET') {
+      return json(res, await readAgentTasks(req, session, request.searchParams));
     }
     if (path === '/api/tasks' && method === 'GET') {
       return json(res, await requestNode(req, session, 'local', 'tasks', {}));
@@ -1295,6 +1314,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (res.destroyed) return;
     if (res.headersSent) { res.destroy(); return; }
     const status = error instanceof Failure ? error.status : 502;
+    const limit = httpLimitFailure(error);
+    if (limit) {
+      res.setHeader('Retry-After', String(limit.retryAfter));
+      const entry = auditEvents.get(req);
+      if (entry) Object.assign(entry, limit);
+      else {
+        const path = new URL(req.url, url).pathname;
+        const isAsset = req.method === 'GET' && staticFiles.has(workspacePathPattern.test(path) ? '/' : path);
+        audit.record({ event: 'http.rate-limit', route: browserRequestPolicy(path, req.method, isAsset).route,
+          status: 429, ...limit });
+      }
+    }
     json(res, { error: errorMessage(error, 'Workbench could not complete the operation.'),
       code: error instanceof Failure ? error.code : undefined }, status);
   });
@@ -1482,6 +1513,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const tick = setInterval(() => {
     auth.cleanup();
     limits.cleanup();
+    traffic.flush();
     local.cleanup();
     for (const peer of remote.values()) {
       if (!peer.authorized() || !peer.heartbeat) peer.socket.terminate();
@@ -1503,6 +1535,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       taskHandoffs.stop();
       push.close();
       clearInterval(tick);
+      traffic.flush(true);
       for (const connection of peers.clients) connection.terminate();
       for (const connection of browser.clients) connection.terminate();
       peers.close();

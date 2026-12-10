@@ -287,9 +287,31 @@ test('the local bypass can be turned off and trusted proxy clients have independ
   assert.equal((await http(port, '/api/session', { headers: { ...headers, 'X-Real-IP': '192.0.2.1, 192.0.2.2' } })).status, 403);
   const attempt = (values) => http(port, '/api/auth/browser/start', { headers: values, method: 'POST' });
   for (let count = 0; count < 35; count++) assert.equal((await attempt(headers)).status, 200);
-  assert.equal((await attempt(headers)).status, 429);
+  const limited = await attempt(headers);
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers['retry-after']) > 0);
   assert.equal((await attempt({ ...headers, 'X-Real-IP': '192.0.2.2' })).status, 200);
   assert.equal((await http(port, '/api/workspace', { headers })).status, 401);
+});
+
+test('cold assets and background reads do not exhaust the close action budget', async (t) => {
+  const { port, requests } = await fixture(t, 'http://localhost:17097');
+  const headers = { Host: 'localhost:17097' };
+  // On the old shared client limit, 600 shell requests also blocked the next action.
+  for (let count = 0; count < 620; count += 20) {
+    const replies = await Promise.all(Array.from({ length: 20 }, () => http(port, '/manifest.webmanifest', { headers })));
+    assert.ok(replies.every((response) => response.status === 200));
+  }
+  for (let count = 0; count < 240; count += 20) {
+    const replies = await Promise.all(Array.from({ length: 20 }, () => http(port, '/api/session', { headers })));
+    assert.ok(replies.every((response) => response.status === 200));
+  }
+  const close = await http(port, '/api/close', {
+    method: 'POST', headers: { ...headers, Origin: 'http://localhost:17097', 'Content-Type': 'application/json' },
+    input: { node: 'local', scope: 'agent', agent: 'agent-123456789012345678901234', pane: '1.2.3.4' },
+  });
+  assert.equal(close.status, 200);
+  assert.equal(requests.at(-1).method, 'close-target');
 });
 
 test('scoped passkeys limit HTTP and terminal access, and changing a grant ends the session', async (t) => {

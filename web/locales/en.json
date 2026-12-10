@@ -118,6 +118,8 @@
     "selectMessageTextHint": "Touch and hold a word, then drag the handles to select a passage.",
     "selectMessages": "Select messages",
     "messageActions": "Message actions",
+    "agentTasks": "Current tasks",
+    "agentTasksEmpty": "No unfinished tasks are assigned to this Agent.",
     "chatActivity": "Conversation activity",
     "chatActivityCount": "Conversation activity ({count})",
     "chatQueue": "Message queue",

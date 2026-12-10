@@ -118,6 +118,8 @@
     "selectMessageTextHint": "长按文字，再拖动选区手柄选取需要的内容。",
     "selectMessages": "选择多条消息",
     "messageActions": "消息操作",
+    "agentTasks": "当前任务",
+    "agentTasksEmpty": "该智能体没有未完成任务。",
     "chatActivity": "会话活动",
     "chatActivityCount": "会话活动（{count}）",
     "chatQueue": "消息队列",

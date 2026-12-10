@@ -784,6 +784,65 @@ async function assertSheetAction(button, height) {
   if (height === 44) assert.ok(width >= 44);
 }
 
+test('Agent chat opens its unfinished tasks using board cards and the shared task detail', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = (index, title, direction, expert = false) => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert,
+    state: 'idle', kind: 'codex', canClose: true, structured: true, chat: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
+  });
+  const owner = agent(3, 'Workbench Owner', 'direction', true);
+  const executor = agent(4, 'Review Executor', 'direction');
+  const other = agent(5, 'Different owner', 'other', true);
+  const assignment = { direction: 'direction', name: owner.title };
+  const cards = [
+    { id: 1, title: 'Review cleanup', state: 'review', owner: assignment, revision: 2,
+      executor: { thread: executor.thread, direction: executor.direction, title: executor.title },
+      latestUpdate: { text: 'Verification passed.', state: 'review' }, description: 'Review the earlier verification.' },
+    { id: 2, title: 'Owner follow-up', state: 'todo', owner: assignment, revision: 1, description: 'Follow up.' },
+    { id: 3, title: 'Finished task', state: 'done', owner: assignment, revision: 2 },
+    { id: 4, title: 'Another direction task', state: 'blocked', owner: { direction: 'other', name: other.title } },
+  ];
+  const reads = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [owner, executor, other], sidebar: {} };
+    if (method === 'kanban' && args.id) return cards.find((task) => task.id === Number(args.id));
+    if (method === 'kanban') { reads.push(args); return { tasks: cards }; }
+    if (method === 'history') return { messages: [] };
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5500);
+    page.on('pageerror', (error) => t.diagnostic(error.message));
+    try {
+      const current = mobile ? executor : owner;
+      const link = '/#completion=' + encodeURIComponent(JSON.stringify(['local', current.id, current.pane.key, current.thread]));
+      const before = reads.length;
+      await page.goto(origin + link);
+      const trigger = page.locator('#chat-tasks');
+      await trigger.waitFor();
+      assert.equal(reads.length, before);
+      await trigger.click();
+      const panel = page.locator('#overlay .chat-tasks-panel');
+      const review = panel.locator('.kanban-card').filter({ hasText: 'Review cleanup' });
+      await review.waitFor();
+      assert.equal(await panel.locator('.kanban-card').count(), mobile ? 1 : 2);
+      assert.match(await review.locator('.kanban-card-state').textContent(), /review/i);
+      assert.match(await review.textContent(), /Verification passed/);
+      assert.equal(await panel.getByText('Finished task', { exact: true }).count(), 0);
+      assert.equal(await panel.getByText('Another direction task', { exact: true }).count(), 0);
+      await review.getByRole('link', { name: /Review cleanup/ }).click();
+      await page.locator('#kanban-task-body .kanban-task-details').getByText('Review the earlier verification.').waitFor();
+    } finally { await page.close(); }
+  }
+  const stale = await fetch(origin + '/api/agent-tasks?' + new URLSearchParams({ agent: owner.id,
+    pane: owner.pane.key, thread: executor.thread }));
+  assert.equal(stale.status, 409);
+});
+
 test('closing a pinned Agent never flashes its Terminal fallback', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -857,6 +916,8 @@ test('each Agent closes after one touch-sized confirmation with task and state w
     if (method === 'kanban') return { tasks: [
       { id: 47, title: 'Waiting for review', state: 'review', executor: { thread: agents[0].thread } },
       { id: 48, title: 'Old completed task', state: 'done', executor: { thread: agents[0].thread } },
+      ...Array.from({ length: 14 }, (_, index) => ({ id: 60 + index, title: 'Open card ' + index,
+        state: 'todo', executor: { thread: agents[0].thread } })),
     ] };
     assert.equal(method, 'close-target');
     requests.push(input);
@@ -881,6 +942,12 @@ test('each Agent closes after one touch-sized confirmation with task and state w
       assert.equal(requests.length, before);
       if (current.state === 'idle') {
         await modal.getByText('#47 Waiting for review', { exact: true }).waitFor();
+        assert.match(await modal.locator('#close-agent-tasks-heading').textContent(), /Review 1.*To do 14/i);
+        const list = modal.locator('.close-agent-tasks');
+        assert.equal(await list.locator('li').count(), 15);
+        assert.ok(await list.evaluate((element) => element.scrollHeight > element.clientHeight));
+        await list.getByText('#60 Open card 0', { exact: true }).scrollIntoViewIfNeeded();
+        assert.equal(await list.getByText('#60 Open card 0', { exact: true }).isVisible(), true);
         assert.equal(await modal.getByText('Old completed task', { exact: false }).count(), 0);
         await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
         assert.equal(requests.length, before);

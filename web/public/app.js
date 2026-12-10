@@ -26,8 +26,8 @@ import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSIO
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
 import { canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
-import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
-  taskAssigneeNode, taskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanAssignee, kanbanBoard, kanbanCard, kanbanTaskDetails, kanbanTaskHref,
+  taskAssigneeNode, taskHref, taskStateLabel } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption, mountPicker } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
@@ -219,6 +219,8 @@ const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
+const chatTasksTrigger = byId('chat-tasks');
+let openChatTasks;
 const chatTerminalButton = byId('chat-provider-terminal');
 const confirmationBoards = new Map();
 let openChatActivity;
@@ -1316,10 +1318,26 @@ async function showAgentClose(title, machine, payload, direction) {
   const copy = [make('p', 'sheet-copy', t(risk || 'confirmAgentClose'))];
   if (review.taskCount === undefined) copy.push(make('p', 'sheet-copy', t('closeAgentTasksUnavailable')));
   if (review.taskCount > 0) {
-    copy.push(make('p', 'sheet-copy', t('closeAgentUnfinishedTasks', { count: review.taskCount })));
+    const heading = make('p', 'sheet-copy', t('closeAgentUnfinishedTasks', { count: review.taskCount }));
+    heading.id = 'close-agent-tasks-heading';
+    const cards = review.tasks || [];
+    const totals = new Map();
+    for (const task of cards) totals.set(task.state, (totals.get(task.state) || 0) + 1);
+    if (totals.size > 1) {
+      heading.append(make('small', 'close-agent-state-summary', [...totals].map(([state, count]) =>
+        taskStateLabel(t, state) + ' ' + count).join(' · ')));
+    }
     const tasks = make('ul', 'sheet-copy close-agent-tasks');
-    for (const task of review.tasks || []) tasks.append(make('li', '', '#' + task.id + ' ' + task.title));
-    copy.push(tasks);
+    tasks.setAttribute('aria-labelledby', heading.id);
+    tasks.tabIndex = 0;
+    for (const task of cards) {
+      const item = make('li');
+      const state = make('span', 'kanban-task-state', taskStateLabel(t, task.state));
+      state.dataset.state = task.state;
+      item.append(make('span', '', '#' + task.id + ' ' + task.title), state);
+      tasks.append(item);
+    }
+    copy.push(heading, tasks);
   }
   const submit = button(review.executorCount ? t('continueAgentClose') : label, 'secondary danger', () => {
     if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
@@ -3406,6 +3424,8 @@ function paintMessageSelection() {
   chatQueue.setTarget(activity.queue ? activity.target : null);
   paintChatActivity(activity);
   const showActions = !selecting && route === 'agents' && Boolean(active?.pane);
+  chatTasksTrigger.hidden = !showActions || !supportsChat() || !active.pane.key || (!localAccess && !sharedDirections);
+  chatTasksTrigger.disabled = disconnected;
   byId('chat-menu').hidden = !showActions;
   chatTerminalButton.hidden = !showActions || !canWrite() || !supportsChat() || !active.pane.key;
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
@@ -3677,6 +3697,64 @@ function chatActivitySection(panel, label, icon, content) {
   return badge;
 }
 
+function taskPreviewText(text) {
+  const content = document.createElement('template');
+  content.innerHTML = markdown.render(text);
+  return content.content.textContent.replace(/\s+/g, ' ').trim();
+}
+
+function showChatTasks() {
+  if (chatTasksTrigger.hidden || disconnected) return;
+  const target = chatTarget();
+  const key = JSON.stringify(target);
+  const panel = make('div', 'chat-tasks-panel');
+  const status = make('p', 'sheet-note', t('kanbanLoading'));
+  status.setAttribute('role', 'status');
+  panel.append(status);
+  let fingerprint;
+  let lastRead;
+  let reading = false;
+  function current() {
+    return mainSheet.isOpen && mainSheet.invoker === chatTasksTrigger
+      && !chatTasksTrigger.hidden && !disconnected && panel.isConnected && active?.pane?.key
+      && JSON.stringify(chatTarget()) === key;
+  }
+  const options = {
+    t, machineName, openAssignee: openKanbanAssignee, previewText: taskPreviewText, showState: true,
+    openTask(task) {
+      if (!current()) return;
+      closeSheet();
+      showKanbanTask(task, chatTasksTrigger, { scoped: true });
+    },
+  };
+  async function load(force = false) {
+    if (!current() || reading || (!force && Date.now() - lastRead < 15000)) return;
+    reading = true;
+    lastRead = Date.now();
+    try {
+      const { tasks } = await api(pathWith('/api/agent-tasks', chatQuery(target)));
+      if (!current()) return;
+      const next = JSON.stringify(tasks);
+      if (fingerprint === next) return;
+      fingerprint = next;
+      const focusHref = panel.contains(document.activeElement)
+        ? document.activeElement.closest('a')?.getAttribute('href') : null;
+      status.textContent = t('agentTasksEmpty');
+      panel.replaceChildren(...(tasks.length ? tasks.map((task) => kanbanCard(task, options)) : [status]));
+      if (focusHref) panel.querySelector('a[href="' + CSS.escape(focusHref) + '"]')?.focus({ preventScroll: true });
+    } catch {
+      if (!current() || fingerprint) return;
+      status.textContent = t('kanbanError');
+      panel.replaceChildren(status, button(t('refresh'), 'secondary', () => load(true)));
+    } finally {
+      reading = false;
+    }
+  }
+  showSheet(t('agentTasks'), [panel], { anchor: chatTasksTrigger, trigger: chatTasksTrigger, adaptive: true });
+  openChatTasks = { current, refresh: load };
+  load(true);
+}
+
 function showChatActivity(confirmationId) {
   const { confirmations, queue, target, key } = chatActivityContext();
   if (!target || disconnected) return;
@@ -3872,8 +3950,8 @@ function paintTasks(title) {
   }
 }
 
-function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse } = {}) {
-  if (!localAccess) { toast(t('kanbanTaskError')); return; }
+function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse, scoped = false } = {}) {
+  if (!localAccess && !(scoped && sharedDirections)) { toast(t('kanbanTaskError')); return; }
   kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
   const taskBody = byId('kanban-task-body');
   if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
@@ -5186,11 +5264,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
     },
     openTask: showKanbanTask,
     openAssignee: openKanbanAssignee,
-    previewText(text) {
-      const content = document.createElement('template');
-      content.innerHTML = markdown.render(text);
-      return content.content.textContent.replace(/\s+/g, ' ').trim();
-    },
+    previewText: taskPreviewText,
   });
   byId('kanban-content').replaceChildren(openKanbanBoard.panel);
   kanbanBoardSheet.open({ trigger, drawer: mobile.matches });
@@ -5215,6 +5289,7 @@ byId('chat-menu').addEventListener('click', (event) => {
   showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
+chatTasksTrigger.addEventListener('click', showChatTasks);
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
 byId('kanban-task-close').addEventListener('click', () => kanbanTaskSheet.close());
 kanbanTaskDialog.addEventListener('close', () => {
@@ -5725,4 +5800,8 @@ setInterval(() => {
     if (!disconnected) chatQueue.refresh();
   }
   if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh?.();
+  if (openChatTasks) {
+    if (openChatTasks.current()) openChatTasks.refresh();
+    else openChatTasks = null;
+  }
 }, 3000);

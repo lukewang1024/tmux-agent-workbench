@@ -251,6 +251,63 @@ export function kanbanTaskDetails(id, {
   } };
 }
 
+export function kanbanCard(task, { t, openTask, openAssignee, machineName, previewText, showState = false }) {
+  const card = make('article', 'kanban-card');
+  card.dataset.noTooltip = '';
+  const open = () => openTask(task, trigger);
+  const trigger = make('a', 'kanban-open-task');
+  trigger.href = kanbanTaskHref(task.id);
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.addEventListener('click', (event) => {
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open();
+  });
+  const heading = make('span', 'kanban-card-title');
+  heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
+  trigger.append(heading);
+  if (showState) {
+    const state = make('span', 'kanban-task-state kanban-card-state', taskStateLabel(t, task.state));
+    state.dataset.state = task.state;
+    trigger.append(state);
+  }
+  trigger.append(glyph('next'));
+  card.append(trigger);
+  if (task.owner) {
+    const links = make('div', 'kanban-owner');
+    links.append(assignee(task, t, openAssignee, machineName));
+    if (task.executor) links.append(assignee(task, t, openAssignee, machineName, task.executor));
+    card.append(links);
+  }
+  const update = task.latestUpdate;
+  const paused = task.executionPause === 'execution-idle' ? 'kanbanExecutionIdle'
+    : task.executionPause === 'executor-unavailable'
+      ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
+  const text = previewText(update?.text || task.preview || '');
+  const pending = taskDeliveryPending(task);
+  if (paused || text || pending) {
+    const preview = make('div', 'kanban-card-preview');
+    if (paused) preview.append(make('b', 'kanban-preview-label', t(paused)));
+    if (text) {
+      if (update && !paused) {
+        const needsAction = update.state === task.state && ['blocked', 'review'].includes(task.state);
+        preview.append(make('b', 'kanban-preview-label', needsAction
+          ? t(task.state === 'blocked' ? 'kanbanBlocker' : 'kanbanNeedsReview')
+          : t('kanbanLatestUpdate')));
+      }
+      preview.append(make('p', '', text));
+    }
+    if (pending) {
+      const delivery = make('span', 'kanban-task-delivery', t('kanbanNoticePending'));
+      delivery.dataset.pending = '';
+      preview.append(delivery);
+    }
+    card.append(preview);
+  }
+  card.addEventListener('click', (event) => { if (!event.target.closest('button, a')) open(); });
+  return card;
+}
+
 export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machineName, readPage, openTask, openAssignee, previewText }) {
   const panel = make('div', 'kanban-board');
   const toolbar = make('div', 'kanban-toolbar');
@@ -294,57 +351,6 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
   let boardError = false;
   const displayedState = () => paged() ? current : filter.value;
 
-  function card(task) {
-    const card = make('article', 'kanban-card');
-    card.dataset.noTooltip = '';
-    const open = () => openTask(task, trigger);
-    const trigger = make('a', 'kanban-open-task');
-    trigger.href = kanbanTaskHref(task.id);
-    trigger.setAttribute('aria-haspopup', 'dialog');
-    trigger.addEventListener('click', (event) => {
-      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      open();
-    });
-    const heading = make('span', 'kanban-card-title');
-    heading.append(make('small', '', '#' + task.id), make('b', '', task.title));
-    trigger.append(heading, glyph('next'));
-    card.append(trigger);
-    if (task.owner) {
-      const links = make('div', 'kanban-owner');
-      links.append(assignee(task, t, openAssignee, machineName));
-      if (task.executor) links.append(assignee(task, t, openAssignee, machineName, task.executor));
-      card.append(links);
-    }
-    const update = task.latestUpdate;
-    const paused = task.executionPause === 'execution-idle' ? 'kanbanExecutionIdle'
-      : task.executionPause === 'executor-unavailable'
-        ? (task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable') : null;
-    const text = previewText(update?.text || task.preview || '');
-    const pending = taskDeliveryPending(task);
-    if (paused || text || pending) {
-      const preview = make('div', 'kanban-card-preview');
-      if (paused) preview.append(make('b', 'kanban-preview-label', t(paused)));
-      if (text) {
-        if (update && !paused) {
-          const needsAction = update.state === task.state && ['blocked', 'review'].includes(task.state);
-          preview.append(make('b', 'kanban-preview-label', needsAction
-            ? t(task.state === 'blocked' ? 'kanbanBlocker' : 'kanbanNeedsReview')
-            : t('kanbanLatestUpdate')));
-        }
-        preview.append(make('p', '', text));
-      }
-      if (pending) {
-        const delivery = make('span', 'kanban-task-delivery', t('kanbanNoticePending'));
-        delivery.dataset.pending = '';
-        preview.append(delivery);
-      }
-      card.append(preview);
-    }
-    card.addEventListener('click', (event) => { if (!event.target.closest('button, a')) open(); });
-    return card;
-  }
-
   function paintFooter() {
     const page = pages.get(displayedState());
     feedback.textContent = preparing || page?.loading ? t('kanbanLoading') : boardError || page?.error ? t('kanbanError') : '';
@@ -352,9 +358,10 @@ export function kanbanBoard({ t, setPicker, paged, showEmpty, scopeName, machine
     more.hidden = preparing || !page || page.loading || (!page.next && !page.error);
   }
 
+  const cardOptions = { t, openTask, openAssignee, machineName, previewText };
   function appendTasks(tasks, state) {
     for (const task of tasks) {
-      if (!state || task.state === state) lanes.get(task.state)?.items.append(card(task));
+      if (!state || task.state === state) lanes.get(task.state)?.items.append(kanbanCard(task, cardOptions));
     }
     for (const [key, { lane }] of lanes) {
       if (!state || state === key) lane.dataset.loaded = '';

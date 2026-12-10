@@ -1,3 +1,4 @@
+import { unfinishedAgentTasks } from './agent-tasks.mjs';
 import { DirectionMemberKind, directionMemberKind } from './public/agent-roles.js';
 import { directionDescendants } from './public/direction-forest.js';
 import { Failure, hash } from './state.mjs';
@@ -39,19 +40,11 @@ export function directionClosePlan(nodes, assignments, node, owner) {
 
 export const executorDispositions = ['keep-all', 'close-done', 'close-all'];
 
-function unfinishedTasks(tasks, { node, agent }) {
-  return tasks?.filter(({ state, owner, executor }) => state !== 'done' && (
-    (agent.expert && agent.direction && owner?.direction === agent.direction && (owner.node ?? 'local') === node)
-    || (agent.thread && executor?.thread === agent.thread && (executor.node ?? 'local') === node
-      && (!executor.direction || !agent.direction || executor.direction === agent.direction))
-  ));
-}
-
 export function agentCloseReview(node, agent, plan, tasks) {
-  const unfinished = unfinishedTasks(tasks, { node, agent });
+  const unfinished = tasks && unfinishedAgentTasks(tasks, node, agent);
   const completed = [];
   const executors = (plan?.executors || []).map((member) => {
-    const active = unfinishedTasks(tasks, member);
+    const active = tasks && unfinishedAgentTasks(tasks, member.node, member.agent);
     if (member.agent.state === 'done' && active?.length === 0) completed.push(member);
     return [member.node, member.agent.id, member.agent.state, active?.map(({ id }) => id).sort()];
   });
@@ -61,7 +54,7 @@ export function agentCloseReview(node, agent, plan, tasks) {
     token, completed,
     summary: {
       token, state: agent.state, taskCount: unfinished?.length,
-      tasks: unfinished?.slice(0, 3).map(({ id, title }) => ({ id, title })),
+      tasks: unfinished?.map(({ id, title, state }) => ({ id, title, state })),
       executorCount: executors.length, completedCount: completed.length,
     },
   };
