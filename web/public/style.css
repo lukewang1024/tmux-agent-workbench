@@ -726,7 +726,7 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-screen { flex: 1; margin: 0; overflow: auto; padding: 17px 13px; white-space: pre; font: 13px/1.72 var(--mono); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
 .cursor { background: var(--terminal-caret); color: var(--terminal); padding-inline: 2px; }
-.keys { display: grid; grid-template-columns: repeat(11, minmax(0, 1fr)); gap: 3px; width: min(100%, 560px); }
+.keys { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 3px; width: min(100%, 560px); }
 .keys button {
   display: grid; grid-template-rows: 9px 15px; align-content: center; justify-items: center; gap: 2px; min-width: 0; min-height: 36px;
   background: var(--quiet); border: 1px solid var(--outline); border-radius: 4px; padding: 0;

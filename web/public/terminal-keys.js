@@ -1,9 +1,5 @@
-const connectWorkbench = 'ssh-connect --workbench';
-
-// From dotfiles config/termux/termux.properties. Keep SSH in its upper-left
-// slot, and leave the Android keyboard slot empty to align the arrows.
+// From dotfiles config/termux/termux.properties, starting at the second column.
 const layout = [
-  [connectWorkbench, '🖥'],
   ['Esc', '⎋', 'Ctrl+C', '^c'],
   ['Tab', '↹', 'Ctrl+Y', '^y'],
   ['`', '`', '~', '~'],
@@ -14,7 +10,6 @@ const layout = [
   [']', ']', '}', '}'],
   ['Backspace', '⌫', 'Delete', '⌦'],
   ['PageUp', '⇞', 'Ctrl+Z', '^z'],
-  null,
   ['Ctrl', '⌃', 'Ctrl+D', '^d'],
   ['Alt', '⌥', 'Ctrl+K', '^k'],
   ['Shift', '⇧', 'Ctrl+U', '^u'],
@@ -60,7 +55,6 @@ export function terminalTextInput(data, { ctrl, alt, shift }) {
 }
 
 export function terminalKeyInput(key, state, applicationCursor) {
-  if (key === connectWorkbench) return key + '\r';
   if (key.startsWith('Ctrl+')) return terminalTextInput(key.slice(5), { ctrl: true });
   const { ctrl, alt, shift } = state;
   const modifier = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
@@ -82,7 +76,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
     delete gesture.button.dataset.gesture;
     gesture = undefined;
   };
-  const trackMovement = (event, popup) => {
+  const trackMovement = (event) => {
     const rise = gesture.y - event.clientY;
     const drift = Math.abs(event.clientX - gesture.x);
     if (gesture.mode === 'popup' || (Math.abs(rise) < swipeDistance && drift < swipeDistance)) return;
@@ -92,43 +86,31 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
     }
     clearTimeout(gesture.timer);
     // Keep tracking the original key if the pointer crosses a neighboring key before moving up.
-    gesture.mode = popup && rise >= swipeDistance ? 'popup' : 'moved';
+    gesture.mode = rise >= swipeDistance ? 'popup' : 'moved';
     if (gesture.mode === 'popup') gesture.button.dataset.gesture = 'popup';
   };
   const label = (key) => labels[key] ? translate(labels[key]) : key;
-  const keys = [];
-  const cells = layout.map((cell) => {
-    const doc = bar.ownerDocument;
-    if (!cell) {
-      const gap = doc.createElement('span');
-      gap.setAttribute('aria-hidden', 'true');
-      return gap;
-    }
-    const [key, display, popup, hint] = cell;
+  const doc = bar.ownerDocument;
+  const keys = layout.map(([key, display, popup, hint]) => {
     const modifier = modifiers.has(key);
-    const singlePress = key === connectWorkbench;
     const button = doc.createElement('button');
+    const alternate = doc.createElement('span');
     const primary = doc.createElement('span');
+    const description = translate('terminalShortcutPopup', { action: label(popup) });
     button.type = 'button';
     button.disabled = true;
     button.dataset.key = key;
-    button.dataset.tooltip = label(key);
+    button.dataset.tooltip = label(key) + '\n' + description;
     button.setAttribute('aria-label', label(key));
-    if (popup) {
-      const description = translate('terminalShortcutPopup', { action: label(popup) });
-      const alternate = doc.createElement('span');
-      button.dataset.tooltip += '\n' + description;
-      button.setAttribute('aria-description', description);
-      button.setAttribute('aria-keyshortcuts', 'ArrowUp');
-      alternate.className = 'key-popup';
-      alternate.setAttribute('aria-hidden', 'true');
-      alternate.textContent = hint;
-      button.append(alternate);
-    }
+    button.setAttribute('aria-description', description);
+    button.setAttribute('aria-keyshortcuts', 'ArrowUp');
     if (modifier) button.setAttribute('aria-pressed', 'false');
+    alternate.className = 'key-popup';
+    alternate.setAttribute('aria-hidden', 'true');
+    alternate.textContent = hint;
     primary.className = 'key-primary';
     primary.textContent = display;
-    button.append(primary);
+    button.append(alternate, primary);
     button.addEventListener('pointerdown', (event) => {
       if (button.disabled || event.button !== 0) return;
       if (gesture || !event.isPrimary) {
@@ -148,7 +130,6 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       ownerDocument.addEventListener('focusin', (event) => {
         if (!button.contains(event.target)) clearGesture();
       }, { signal });
-      if (singlePress) return;
       const hold = () => {
         press.mode = button.dataset.gesture = 'hold';
         if (!onKey(key, event, modifier)) clearGesture();
@@ -157,11 +138,11 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       press.timer = setTimeout(hold, repeatDelay);
     });
     button.addEventListener('pointermove', (event) => {
-      if (gesture?.id === event.pointerId) trackMovement(event, popup);
+      if (gesture?.id === event.pointerId) trackMovement(event);
     });
     button.addEventListener('pointerup', (event) => {
       if (gesture?.id !== event.pointerId) return;
-      trackMovement(event, popup);
+      trackMovement(event);
       if (!gesture) return;
       const { mode } = gesture;
       clearGesture();
@@ -177,17 +158,16 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       if (event.detail === 0 && !event.pointerType) onKey(key, event);
     });
     button.addEventListener('keydown', (event) => {
-      if (event.repeat && (event.key === 'Enter' || event.key === ' ') && (modifier || singlePress)) {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ') && modifier) {
         event.preventDefault();
       }
-      if (!popup || event.key !== 'ArrowUp' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key !== 'ArrowUp' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
       if (!event.repeat) onKey(popup, event);
     });
-    keys.push(button);
     return button;
   });
-  bar.replaceChildren(...cells);
+  bar.replaceChildren(...keys);
   return {
     update(writable, state = {}) {
       if (!writable) clearGesture();

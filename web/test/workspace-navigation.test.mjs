@@ -3423,7 +3423,6 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await enable(side).waitFor();
 
     const expected = [
-      ['ssh-connect --workbench', 'ssh-connect --workbench\r', null],
       ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
       ['[', '[', '{'], ['↑', '\x1b[A', '\x12'], [']', ']', '}'], ['Backspace', '\x7f', '\x1b[3~'],
       ['PageUp', '\x1b[5~', '\x1a'], ['Ctrl', null, '\x04'], ['Alt', null, '\x0b'], ['Shift', null, '\x15'],
@@ -3437,14 +3436,14 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     }));
     assert.deepEqual(boxes.map((box) => box.key), expected.map(([name]) => name));
     assert.deepEqual(boxes.map((box) => box.y === boxes[0].y), [
-      ...Array(11).fill(true), ...Array(10).fill(false),
+      ...Array(10).fill(true), ...Array(10).fill(false),
     ]);
     assert.equal(new Set(boxes.map((box) => box.y)).size, 2);
     assert.ok(boxes.every((box) => box.x >= 0 && box.fits));
+    assert.equal(boxes[0].x, boxes[10].x);
     assert.equal(boxes.find((box) => box.key === '↑').x, boxes.find((box) => box.key === '↓').x);
     assert.equal(await side.locator('.keys button').count(), expected.length);
     assert.equal(await key(side, 'Esc').isDisabled(), true);
-    assert.equal(await key(primary, 'ssh-connect --workbench').getAttribute('aria-keyshortcuts'), null);
     assert.equal(await key(primary, 'Tab').locator('.key-popup').textContent(), '^y');
     assert.equal(await key(primary, 'PageUp').locator('.key-popup').textContent(), '^z');
     assert.equal(await key(primary, 'PageDown').locator('.key-popup').textContent(), '📋');
@@ -3457,7 +3456,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
       }
       await swipeUp(await start(name));
       await sendTouch('touchEnd');
-      if (popup !== null) want.push(popup);
+      want.push(popup);
     }
     await key(primary, 'Ctrl').tap();
     await key(primary, 'Alt').tap();
@@ -3524,9 +3523,8 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
       await start(name);
       await phone.clock.runFor(600);
       await sendTouch('touchEnd');
-      const repeats = name === 'ssh-connect --workbench' ? 1 : 3;
       const inApplicationMode = data.replace(/^\x1b\[([A-D])$/, '\x1bO$1');
-      want.push(...Array(repeats).fill(inApplicationMode));
+      want.push(...Array(3).fill(inApplicationMode));
     }
     const firstTouch = { ...await center('/'), id: 1 };
     const secondTouch = { ...await center(']'), id: 2 };
@@ -4812,7 +4810,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
     await input.waitFor();
-    assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 21);
+    assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 20);
     assert.equal(await input.getAttribute('type'), 'password');
     await input.fill(testInput);
     await input.press('Enter');
