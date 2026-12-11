@@ -512,6 +512,8 @@ def main():
             failure(actor(trae, 'kanban', 'show', mixed_id), 'task not found')
             failure(change(trae, 'update', mixed, '--note', 'old Executor'), 'current owners')
             wait(lambda: agy_messages(agy_executor, mixed_id), 'new Executor did not receive the handoff')
+            inherited = success(actor(agy_executor, 'kanban', 'show', mixed_id))['confirmations']
+            assert inherited[0]['id'] == question['id'] and inherited[0]['resolution']['message'] == 'Approved'
             before = len(agy_messages(agy_executor, mixed_id))
             success(actor(agy_owner, 'kanban', 'dispatch', mixed_id))
             assert len(agy_messages(agy_executor, mixed_id)) == before

@@ -628,7 +628,7 @@ fn edit(
     })
 }
 
-fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+pub(crate) fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
     state_file::lock(
         &paths
             .state_dir
@@ -1440,6 +1440,9 @@ fn run_as(
                 let confirmations = crate::confirmations::Board::new(paths, server);
                 let items = match (actor.role, actor.thread) {
                     (ActorRole::Observer, _) if actor.node.is_none() => {
+                        confirmations.for_task(id, None)?
+                    }
+                    (ActorRole::Owner | ActorRole::Worker, _) => {
                         confirmations.for_task(id, None)?
                     }
                     (_, Some(thread)) => confirmations.for_task(id, Some(&thread.to_string()))?,
