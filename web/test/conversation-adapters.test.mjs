@@ -67,6 +67,7 @@ test('TraeX sign-in blocks the live chooser and leaves prior output, drafts and 
   const agent = { id: 'fixture', kind: 'trae', state: 'idle', chat: true, conversation: 'terminal', pane, thread: null };
   const args = { agent: agent.id, pane: pane.key, summary: true };
   node.catalog = async () => ({ agents: [agent] });
+  node.traeConversationModels = async () => [];
   let visible = { ...trae, text: picker };
   node.agentScreen = async () => visible;
   node.tmux = async () => assert.fail('The sign-in blocker must not send terminal input.');

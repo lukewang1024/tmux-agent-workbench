@@ -18,7 +18,7 @@ const sibling = 'd5a27de3-936f-446e-9de1-797eaa1cfc00';
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=';
 const text = (value) => ({ type: 'text', text: value });
 
-async function fixture(t, cliVersion, { heldDatabase = true, writerLock = false } = {}) {
+async function fixture(t, cliVersion, { heldDatabase = true, writerLock = false, customProfile = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-trae-canonical-'));
   const sessions = join(directory, 'sessions', '2026', '12', '10');
   await mkdir(sessions, { recursive: true });
@@ -77,7 +77,7 @@ async function fixture(t, cliVersion, { heldDatabase = true, writerLock = false 
     { type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: sibling, thread_settings: { model: 'wrong' } } },
   ];
   await writeFile(rollout, records.map((row) => JSON.stringify(row)).join('\n') + '\n');
-  const env = { ...process.env, TRAECLI_HOME: directory };
+  const env = { ...process.env, TRAECLI_HOME: customProfile ? join(directory, 'connector-default') : directory };
   const stdio = ['pipe', 'pipe', 'inherit'];
   const lock = join(directory, 'thread-writer-locks', thread + '.lock');
   if (writerLock) await mkdir(join(directory, 'thread-writer-locks'));
@@ -289,6 +289,28 @@ test('Trae canonical history rejects a matching database that its process does n
   const { node, session } = await fixture(t, '0.221.0', { heldDatabase: false });
   assert.equal((await node.catalog(true)).agents[0].thread, null);
   await assert.rejects(node.transcript(session.instance_id, null, thread), { status: 409 });
+});
+
+test('the native Trae profile locates canonical history and scopes the model catalog', {
+  skip: process.platform !== 'linux' || !sqlite,
+}, async (t) => {
+  const { directory, node, session } = await fixture(t, '0.221.0', { customProfile: true });
+  assert.equal((await node.catalog(true)).agents[0].thread, null);
+
+  const profile = { HOME: join(directory, 'user'), TRAECLI_HOME: directory };
+  node.readTraeProfiles = async (agents) => {
+    assert.deepEqual(agents.map(({ process }) => process), [session.process]);
+    return { [session.process.pid]: profile };
+  };
+  const [entry] = (await node.catalog(true)).agents;
+  assert.equal(entry.thread, thread);
+  assert.equal(JSON.stringify(entry).includes(directory), false);
+  assert.equal((await node.transcript(entry.id, null, thread)).messages[0].text, 'Original prompt');
+  // Darwin has no /proc executable override. The fixture's Linux child is Node.
+  node.agentProcesses.delete(entry);
+  node.terminalCatalog = async (key) => JSON.parse(key);
+  node.env.TRAE_HOME = join(directory, 'connector-default');
+  assert.deepEqual((await node.traeConversationModels(entry)).slice(2), [profile.HOME, null, profile.TRAECLI_HOME]);
 });
 
 test('Trae canonical history survives SQLite descriptor release and requires the live writer lock', {

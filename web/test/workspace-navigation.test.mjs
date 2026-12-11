@@ -4541,6 +4541,7 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
   const agent = { id: 'traex-fixture', kind: 'trae', title: 'TraeX fixture', pane,
     state: 'idle', chat: true, thread: null, conversation: 'terminal', chatFeatures: conversationAdapter('trae').features };
   peer.catalog = async () => ({ agents: [agent], snapshotAvailable: true, chatInputReadiness: true });
+  peer.traeConversationModels = async () => [];
   const { origin, browser, store } = await fixture(t,
     (method) => method === 'catalog' ? { agents: [], snapshotAvailable: true } : {});
   const config = { ...store.enroll(store.issue('node', 'traex-peer')), gateway: origin };

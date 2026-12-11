@@ -333,6 +333,8 @@ enum Command {
     #[command(hide = true)]
     WebLaunchProfiles,
     #[command(hide = true)]
+    WebTraeProfiles,
+    #[command(hide = true)]
     WebMoveAgent {
         #[arg(long)]
         pane: String,
@@ -1957,6 +1959,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         println!("{total} {idle}");
         return Ok(());
     }
+    if matches!(&cli.command, Command::WebTraeProfiles) {
+        use std::io::Read;
+        let mut input = Vec::new();
+        std::io::stdin().take(65_537).read_to_end(&mut input)?;
+        if input.len() > 65_536 {
+            return Err("Trae process profile request is too large".into());
+        }
+        let identities: Vec<tmux_agent_workbench::model::ProcessFingerprint> =
+            serde_json::from_slice(&input)?;
+        let profiles = tmux_agent_workbench::process::live_trae_profiles(&identities);
+        println!("{}", serde_json::to_string(&profiles)?);
+        return Ok(());
+    }
     let paths = if matches!(
         &cli.command,
         Command::Snapshot { observe: true, .. }
@@ -1972,7 +1987,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Paths::discover()?
     };
     match cli.command {
-        Command::HostCpuCounters => unreachable!(),
+        Command::HostCpuCounters | Command::WebTraeProfiles => unreachable!(),
         Command::AutoSplit { command } => match command {
             AutoSplitCommand::Status => println!(
                 "{}",

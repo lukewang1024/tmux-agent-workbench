@@ -255,9 +255,10 @@ function claudeRecord(row, id) {
   return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content, imagePlaceholderIds } };
 }
 
-export async function activeTraeRollouts(agents) {
+export async function activeTraeRollouts(agents, profiles = {}, env = process.env) {
   const rollouts = await liveRollouts(agents, async (pid) => {
-    const get = await processEnvironment(pid);
+    const profile = profiles[pid];
+    const get = profile ? (name) => profile[name] : await processEnvironment(pid, env);
     const cli = get('TRAECLI_HOME');
     const base = get('TRAE_HOME');
     const home = get('HOME');

@@ -113,12 +113,70 @@ fn matches_live_process(agent: &AgentProcess, matches: impl FnOnce(&Process) -> 
             .with_exe(UpdateKind::Always)
             .with_cmd(UpdateKind::Always),
     );
-    system.process(pid).is_some_and(|process| {
-        live_identity_ticks(process, &agent.fingerprint) == Some(agent.fingerprint.identity_ticks())
-            && process.exe().unwrap_or_else(|| Path::new(process.name()))
-                == Path::new(&agent.fingerprint.executable)
-            && matches(process)
-    })
+    system
+        .process(pid)
+        .is_some_and(|process| matches_fingerprint(process, &agent.fingerprint) && matches(process))
+}
+
+fn matches_fingerprint(process: &Process, expected: &ProcessFingerprint) -> bool {
+    live_identity_ticks(process, expected) == Some(expected.identity_ticks())
+        && process.exe().unwrap_or_else(|| Path::new(process.name()))
+            == Path::new(&expected.executable)
+}
+
+/// Read only the path variables needed to locate a live Trae profile.
+pub fn live_trae_profiles(
+    identities: &[ProcessFingerprint],
+) -> HashMap<u32, HashMap<&'static str, String>> {
+    if identities.is_empty() {
+        return HashMap::new();
+    }
+    let pids: Vec<_> = identities
+        .iter()
+        .map(|item| Pid::from_u32(item.pid))
+        .collect();
+    let uid = unsafe { libc::geteuid() };
+    let aliases = agent_aliases();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_user(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    identities
+        .iter()
+        .zip(pids)
+        .filter_map(|(item, pid)| {
+            let process = system.process(pid)?;
+            if process.user_id().map(|id| **id) != Some(uid)
+                || process.effective_user_id().map(|id| **id) != Some(uid)
+                || !matches_fingerprint(process, item)
+                || identify(process, &aliases) != Some(AgentKind::Trae)
+                || !interactive_command(AgentKind::Trae, process.cmd())
+                || process.environ().is_empty()
+            {
+                return None;
+            }
+            let profile = ["HOME", "TRAE_HOME", "TRAECLI_HOME"]
+                .into_iter()
+                .filter_map(|key| {
+                    let value = process.environ().iter().find_map(|entry| {
+                        let (name, value) = entry.to_str()?.split_once('=')?;
+                        (name == key).then_some(value)
+                    })?;
+                    Path::new(value)
+                        .is_absolute()
+                        .then(|| (key, value.to_owned()))
+                })
+                .collect();
+            Some((item.pid, profile))
+        })
+        .collect()
 }
 
 fn interactive_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {

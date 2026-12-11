@@ -263,6 +263,7 @@ export class LocalNode {
   terminalCatalog = modelCatalogCache();
   terminalControls = new Set();
   agentHistories = new WeakMap();
+  agentTraeProfiles = new WeakMap();
   promptReceipts = new Map();
   queueReads = new Map();
   conversationGoals = new Map();
@@ -516,19 +517,23 @@ export class LocalNode {
     if (threadCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
+        const profiles = this.readTraeProfiles(traeCandidates);
         task = Promise.all([
           this.history.activeThreads(threadCandidates).catch(() => new Map()),
-          activeTraeRollouts(traeCandidates).catch(() => new Map()),
+          profiles.then((profiles) => activeTraeRollouts(traeCandidates, profiles, this.env)).catch(() => new Map()),
           claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
           Promise.all(sessionCandidates.map(async ([agent, session]) => {
             const source = await session.discover(agent, this.env, { socket: this.socket }).catch(() => null);
             return [agent.instance_id, source];
           })).then((sessions) => new Map(sessions)),
+          profiles,
         ]);
         this.recentThreads.set(data, task);
       }
-      const [threads, rollouts, claude, sessions] = await task;
+      const [threads, rollouts, claude, sessions, profiles] = await task;
       for (const agent of agents) {
+        const profile = agent.kind === 'trae' && profiles[this.agentProcesses.get(agent)?.pid];
+        if (profile) this.agentTraeProfiles.set(agent, profile);
         const rollout = rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
         const thread = threads.get(agent.id) || rollout?.id;
         if (!thread) continue;
@@ -1672,7 +1677,8 @@ export class LocalNode {
 
   async traeConversationModels(entry, { refreshLoad = false } = {}) {
     const pid = this.agentProcesses.get(entry)?.pid;
-    const get = await processEnvironment(pid, this.env);
+    const profile = this.agentTraeProfiles.get(entry);
+    const get = profile ? (key) => profile[key] : await processEnvironment(pid, this.env);
     const executable = process.platform === 'linux' && pid
       ? await readlink('/proc/' + pid + '/exe').catch(() => null) : null;
     if (executable && (!isAbsolute(executable) || !/^trae(?:x|cli)?(?:-[a-z0-9._-]+)?$/i.test(basename(executable)))) return [];
@@ -1684,6 +1690,15 @@ export class LocalNode {
     }
     return this.terminalCatalog(JSON.stringify(['trae', executable, env.HOME, env.TRAE_HOME, env.TRAECLI_HOME]),
       () => readTraeConversationModels(env, executable || undefined), refreshLoad ? modelLoadMaxAge : undefined);
+  }
+
+  async readTraeProfiles(agents) {
+    if (process.platform !== 'darwin' || !agents.length) return {};
+    // Older native cores lack this local-only command. Keep their existing
+    // profile fallback while a connector and core are upgraded independently.
+    return this.coreCommand(['web-trae-profiles'], {
+      useTmux: false, input: JSON.stringify(agents.map(({ process }) => process)),
+    }).then(JSON.parse).catch(() => ({}));
   }
 
   async claudeConversationProfile(entry) {

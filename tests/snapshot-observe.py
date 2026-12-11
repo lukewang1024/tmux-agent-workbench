@@ -311,6 +311,8 @@ def main():
             trae = root / "traex"
             shutil.copyfile(agent, trae)
             trae.chmod(0o700)
+            trae_home = root / "profile home"
+            trae_cli = root / "profile cli"
             picker = (Path(__file__).resolve().parents[1] / "web/test/fixtures/trae-sign-in.txt").read_text()
             editor = "  ┃\n  ┃  Build · Fixture model\n  ╹" + "▀" * 45 + "\n"
             for command, screen, expected, allowed in (
@@ -327,8 +329,12 @@ def main():
             ):
                 pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, "exec /bin/sh -i")
                 terminal = r"\033[2J\033[H" + screen.replace("\n", r"\n")
+                launch = shlex.quote(str(root / command))
+                if command == "traex":
+                    launch = (f"HOME={shlex.quote(str(trae_home))} TRAECLI_HOME={shlex.quote(str(trae_cli))} "
+                              f"TRAE_HOME=relative TRAE_TOKEN=fixture-secret {launch}")
                 tmux("send-keys", "-t", pane, "-l",
-                     "printf %b " + shlex.quote(terminal) + "; " + shlex.quote(str(root / command)))
+                     "printf %b " + shlex.quote(terminal) + "; " + launch)
                 tmux("send-keys", "-t", pane, "Enter")
                 for _ in range(40):
                     row = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
@@ -339,6 +345,18 @@ def main():
                     raise AssertionError((expected, row))
                 if expected == "trae-authentication":
                     assert row["display_state"] == "blocked" and row["reason_category"] == "authentication", row
+                    fingerprint = row["process"]
+                    def profiles(*identities):
+                        return json.loads(subprocess.check_output(
+                            [core, "web-trae-profiles"], env=env, input=json.dumps(identities), text=True, timeout=5
+                        ))
+
+                    assert profiles(fingerprint, agents[first]["process"]) == {
+                        str(fingerprint["pid"]): {"HOME": str(trae_home), "TRAECLI_HOME": str(trae_cli)}
+                    }
+                    clock = "proc_start_ticks" if "proc_start_ticks" in fingerprint else "started_at_ticks"
+                    assert profiles({**fingerprint, clock: fingerprint[clock] + 1}) == {}
+                    assert profiles({**fingerprint, "executable": str(root / "other-trae")}) == {}
                 if command == "agy" and allowed and sys.platform.startswith("linux"):
                     renamed = (root / command).rename(root / "agy.12345.old")
                     changed = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
