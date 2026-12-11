@@ -58,7 +58,6 @@ const ttl = 20_000;
 const sidebarStates = ['blocked', 'done', 'working', 'idle'];
 const promptStates = ['idle', 'done', 'working'];
 const closeStates = ['idle', 'done'];
-const fixedDirectionRanks = new Map([['Inbox', 1], ['Retrospective', 2]]);
 const webCommands = ['model', 'permissions', 'skills'].map((name) => ({ name, label: '/' + name, description: '' }));
 const terminalModes = new Set(['copy-mode', 'view-mode']);
 const terminalNavigationKeys = new Map([
@@ -576,16 +575,19 @@ export class LocalNode {
       };
     });
     const fixedExperts = agents.filter((agent) => agent.direction && isDirectionOwner(agent) && !agent.exited && !agent.stale
-      && fixedDirectionRanks.has(agent.session))
-      .sort((a, b) => fixedDirectionRanks.get(a.session) - fixedDirectionRanks.get(b.session));
+      && agent.session === 'Inbox');
     const fixedWindows = new Set(fixedExperts.map((agent) => agent.pane.window));
     for (const agent of agents) {
       if (fixedWindows.has(agent.pane.window)) agent.fixedPin = true;
     }
-    const pinnedAgents = (sidebar?.pinnedAgents || []).map((card) => {
+    const pinnedAgents = (await Promise.all((sidebar?.pinnedAgents || []).map(async (card) => {
       const agent = agents.find((entry) => entry.id === card.agent);
       const pane = agent?.pane || byLocation.get(card.session + '/' + card.pane)
         || raw.find((target) => target.session === card.session && target.window === card.window);
+      const session = sessions.find(({ id }) => id === card.session)?.title;
+      // Older cores include a synthetic Retrospective pin without an order key.
+      if (session === 'Retrospective' && isDirectionOwner(agent) && !card.orderKey && !card.assistant
+          && (await this.tmux(['show-option', '-wqv', '-t', pane.window, '@agent_focus']).catch(() => '')).trim() !== '1') return null;
       return {
         id: agent?.id || card.window, title: agent?.title || card.title, pane,
         ...(pane && card.orderKey && { pinOrderKey: card.orderKey }),
@@ -594,14 +596,14 @@ export class LocalNode {
         ...(agent?.directionMemberKind && { directionMemberKind: agent.directionMemberKind }),
         state: (agent && (isDirectionOwner(agent) || agent.blockedReason || agent.conversation)) ? agent.state : card.state,
         ...(agent?.blockedReason && { blockedReason: agent.blockedReason }),
-        kind: agent?.kind || 'shell', session: sessions.find(({ id }) => id === card.session)?.title,
+        kind: agent?.kind || 'shell', session,
         structured: agent?.structured, chat: agent?.chat, conversation: agent?.conversation, canClose: agent?.canClose, thread: agent?.thread,
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
         direction: agent?.direction,
       };
-    });
+    }))).filter(Boolean);
     const fixedPins = fixedExperts.map((agent) => pinnedAgents.find((item) => item.id === agent.id) || agent);
     const terminals = agents.filter(({ pane }) => !pane.owned)
       .map((agent) => ({ pane: agent.pane, title: agent.title, session: agent.session, kind: agent.kind }));

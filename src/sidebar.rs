@@ -2703,23 +2703,16 @@ fn sidebar_state(
     })
 }
 
-fn fixed_direction_pin_rank(name: &str) -> Option<u8> {
-    match name {
-        "Inbox" => Some(0),
-        "Retrospective" => Some(1),
-        _ => None,
-    }
-}
-
 fn add_fixed_direction_pins(
     snapshot: &Snapshot,
     roles: &[crate::direction::PaneRole],
     data: &mut SharedSidebarData,
 ) {
-    for session in &snapshot.sessions {
-        let Some(rank) = fixed_direction_pin_rank(&session.session_name) else {
-            continue;
-        };
+    for session in snapshot
+        .sessions
+        .iter()
+        .filter(|session| session.session_name == "Inbox")
+    {
         let roles = roles.iter().filter(|role| {
             role.session == session.session_id && uuid::Uuid::parse_str(&role.direction).is_ok()
         });
@@ -2754,7 +2747,7 @@ fn add_fixed_direction_pins(
                 pane: expert.pane.clone(),
                 state: agent.display_state,
                 assistant,
-                fixed_rank: Some(rank),
+                fixed_rank: Some(0),
             },
         );
     }
@@ -6422,7 +6415,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_inbox_and_retrospective_only_force_agent_pins() {
+    fn only_managed_inbox_is_forced_into_agent_pins() {
         let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../tests/golden/snapshot-v1.json")).unwrap();
         let session = snapshot.sessions[0].clone();
@@ -6467,7 +6460,7 @@ mod tests {
         .unwrap();
         group_directions(&snapshot, &roles, &mut data.teams);
         add_fixed_direction_pins(&snapshot, &roles, &mut data);
-        let cards = |view| {
+        let cards = |data: &SharedSidebarData, view| {
             build_pinned_cards(
                 view,
                 false,
@@ -6483,16 +6476,34 @@ mod tests {
             .collect::<Vec<_>>()
         };
         assert_eq!(
-            cards(SidebarView::Agents),
-            ["@2", "@1", "@0"].map(|id| Action::Focus(id.into()))
+            cards(&data, SidebarView::Agents),
+            ["@2", "@0"].map(|id| Action::Focus(id.into()))
         );
         assert_eq!(
-            cards(SidebarView::Sessions),
+            cards(&data, SidebarView::Sessions),
             ["$0", "$1"].map(|id| Action::FocusSession(id.into()))
         );
         assert_eq!(data.sessions.len(), 2);
         assert!(data.focused["@2"].fixed_rank.is_some());
         assert!(data.focused["@0"].fixed_rank.is_none());
+        assert!(!data.focused.contains_key("@1"));
+        data.focused.insert(
+            "@1".into(),
+            FocusWindow {
+                id: "@1".into(),
+                session_id: "$1".into(),
+                session_name: "Retrospective".into(),
+                name: "Retrospective".into(),
+                pane: "%1".into(),
+                ..data.focused["@0"].clone()
+            },
+        );
+        add_fixed_direction_pins(&snapshot, &roles, &mut data);
+        assert!(data.focused["@1"].fixed_rank.is_none());
+        assert_eq!(
+            cards(&data, SidebarView::Agents),
+            ["@2", "@0", "@1"].map(|id| Action::Focus(id.into()))
+        );
     }
 
     #[test]

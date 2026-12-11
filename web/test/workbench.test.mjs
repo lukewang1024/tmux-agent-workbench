@@ -2065,7 +2065,7 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
-test('Inbox and Retrospective stay first in Agents while Sessions honors manual pins', async (t) => {
+test('only Inbox stays pinned in Agents while Sessions and Retrospective honor manual pins', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
   const node = new LocalNode({ socket });
@@ -2102,16 +2102,16 @@ test('Inbox and Retrospective stay first in Agents while Sessions honors manual 
     } });
     const catalog = await node.catalog();
     assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[0].session_id, sessions[1].session_id]);
-    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'Retrospective', 'worker', 'Other']);
-    assert.deepEqual(catalog.pinnedAgents[2].worker, worker);
+    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'worker', 'Other']);
+    assert.deepEqual(catalog.pinnedAgents[1].worker, worker);
     const blocked = catalog.agents.find(({ id }) => id === 'worker');
     assert.deepEqual(blocked.worker, worker);
     assert.equal(blocked.thread, null);
     assert.equal(blocked.chat, true);
     assert.equal(blocked.blockedReason, 'hook_review');
-    assert.equal(catalog.pinnedAgents[2].state, 'blocked');
-    assert.equal(catalog.pinnedAgents[2].blockedReason, 'hook_review');
-    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[2].worker,
+    assert.equal(catalog.pinnedAgents[1].state, 'blocked');
+    assert.equal(catalog.pinnedAgents[1].blockedReason, 'hook_review');
+    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[1].worker,
       { direction: true, title: 'Worker window' });
     const [inbox] = catalog.pinnedAgents;
     assert.equal(inbox.fixedPin, true);
@@ -2119,6 +2119,13 @@ test('Inbox and Retrospective stay first in Agents while Sessions honors manual 
     for (const pinned of [true, false]) {
       await node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned });
       assert.equal(tmux('show-option', '-qv', '-t', inbox.pane.session, '@workbench_session_focus'), pinned ? '1' : '');
+    }
+    const retrospective = catalog.agents.find(({ id }) => id === 'Retrospective');
+    assert.equal(retrospective.fixedPin, undefined);
+    for (const pinned of [true, false]) {
+      await node.pin({ scope: 'agent', target: retrospective.pane.window, pane: retrospective.pane.key, pinned });
+      const current = await node.catalog();
+      assert.equal(current.pinnedAgents.some(({ id }) => id === 'Retrospective'), pinned);
     }
   } finally {
     node.close();
@@ -2232,7 +2239,7 @@ test('locale follows LOCALE, the Workbench override, and system message settings
   ]) assert.equal(resolveLanguage(env), language, JSON.stringify(env));
 });
 
-test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows', async (t) => {
+test('manual Agent pins reorder below Inbox and old automatic Retrospective pins are ignored', async (t) => {
   const directory = await scratch(t);
   const store = new Store(directory);
   const origin = 'http://localhost:7080';
@@ -2242,9 +2249,11 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
     id: title, title, session: title,
     expert: ['Inbox', 'Retrospective'].includes(title), pane: { key: '1.2.3.' + index },
   }));
+  const oldAutomatic = { ...pins[1], id: 'old-auto-retrospective', fixedPin: true, pane: { key: '1.2.3.5' } };
+  pins.push(oldAutomatic);
   const local = { cleanup() {}, close() {}, request(method) {
     assert.equal(method, 'catalog');
-    return { pinnedAgents: pins };
+    return { agents: [oldAutomatic], pinnedAgents: pins };
   } };
   const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
   t.after(() => gateway.close());
@@ -2256,14 +2265,16 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
     body: JSON.stringify({ node: 'local', source, target, before: true }),
   });
   const initial = await read();
-  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo']);
-  assert.ok(initial.slice(0, 2).every((pin) => pin.fixedPin && !pin.pinOrderKey));
+  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Alpha', 'Retrospective', 'Bravo']);
+  assert.equal(initial[0].fixedPin, true);
+  assert.equal(initial[0].pinOrderKey, undefined);
+  assert.equal(initial[2].fixedPin, undefined);
   assert.equal((await move('pane/1.2.3.3', initial[2].pinOrderKey)).status, 409);
   assert.equal((await move(initial[3].pinOrderKey, 'pane/1.2.3.3')).status, 409);
-  assert.equal((await move(initial[3].pinOrderKey, initial[2].pinOrderKey)).status, 200);
-  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
+  assert.equal((await move(initial[2].pinOrderKey, initial[1].pinOrderKey)).status, 200);
+  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[2].pinOrderKey, initial[1].pinOrderKey, initial[3].pinOrderKey] });
   pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
-  assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
+  assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo', 'Charlie']);
 });
 
 test('the gateway migrates legacy pin keys once and uses the native order on refresh', async (t) => {

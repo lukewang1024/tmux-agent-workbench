@@ -92,7 +92,7 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     else roots.push(entry);
   }
   const priority = ({ agent, pin }) => agent.fixedPin && agent.session === 'Inbox' ? 0
-    : agent.fixedPin && agent.session === 'Retrospective' ? 1 : pin !== undefined ? 2 : 3;
+    : pin !== undefined ? 1 : 2;
   const rank = ({ agent, children }) => children.reduce((max, child) => Math.max(max, rank(child)), ranks[agent.state] || 0);
   const sort = (a, b) => priority(a) - priority(b)
     || (a.pin ?? Infinity) - (b.pin ?? Infinity)
