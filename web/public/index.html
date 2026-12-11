@@ -263,15 +263,18 @@
             <div class="terminal">
               <div class="terminal-bar">
                 <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state" data-terminal-state>{{connecting}}</span>
-                <button type="button" class="control" id="control" data-terminal-control aria-pressed="false" disabled>{{enableInput}}</button>
               </div>
               <div class="terminal-screen" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
             </div>
-            <div class="keys" role="group" aria-label="{{terminalShortcuts}}"></div>
-            <form class="term-entry" id="term-form" data-terminal-form hidden>
-              <input id="term-input" autocomplete="off" aria-label="{{terminalText}}" placeholder="{{terminalText}}">
-              <button class="secondary" type="submit">{{enter}}</button>
-            </form>
+            <div class="keys" role="group" aria-label="{{terminalShortcuts}}" hidden></div>
+            <div class="terminal-input-row">
+              <form class="term-entry" id="term-form" data-terminal-form hidden>
+                <input id="term-input" autocomplete="off" enterkeyhint="send" aria-label="{{terminalText}}" placeholder="{{terminalText}}">
+                <button class="primary" type="submit">{{send}}</button>
+              </form>
+              <button type="button" class="secondary terminal-input-toggle" id="control" data-terminal-control
+                      aria-pressed="false" disabled>{{enableInput}}</button>
+            </div>
           </div>
           <div class="detail-empty" id="detail-empty" hidden></div>
           <section class="screen" id="task-view" aria-labelledby="task-view-title" hidden>

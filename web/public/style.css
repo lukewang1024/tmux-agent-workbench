@@ -718,10 +718,7 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-bar { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 2px 6px; border-bottom: 1px solid var(--terminal-line); font-size: 11px; }
 .terminal-bar .picker-button { min-height: 27px; margin-right: auto; padding: 0 4px; border-color: var(--terminal-line); color: var(--terminal-ink); background: var(--terminal); font: 600 12px/1.4 var(--mono); }
 .terminal-bar .picker-button .glyph { flex: none; color: inherit; }
-.terminal-bar .control { min-height: 28px; padding: 0 7px; border: 1px solid var(--terminal-line); border-radius: 5px; background: var(--terminal-control); color: var(--terminal-ink); font-size: 11px; font-weight: 650; white-space: nowrap; }
-.terminal-bar .control[aria-pressed="true"] { background: var(--terminal-line); }
 .terminal-state { display: flex; align-items: center; gap: 6px; }
-.side-terminal[data-tool] .terminal-state { margin-inline-end: auto; }
 .side-terminal-error { margin: 0; }
 .terminal-screen { flex: 1; margin: 0; overflow: auto; padding: 17px 13px; white-space: pre; font: 13px/1.72 var(--mono); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
@@ -737,9 +734,14 @@ a.kanban-task-source { color: var(--accent); }
 .keys button:is(:active:not(:disabled), [aria-pressed="true"], [data-gesture]) { border-color: var(--accent); color: var(--accent); background: var(--wash); }
 .keys button[data-gesture="popup"] .key-popup { color: var(--accent); }
 .keys button[data-locked] { box-shadow: inset 0 -2px var(--accent); }
-.term-entry { display: flex; gap: 4px; }
+.terminal-input-row, .term-entry { display: flex; gap: 4px; }
+.terminal-input-toggle { flex: none; min-height: 36px; padding-inline: 9px; white-space: nowrap; }
+.terminal-input-toggle[aria-pressed="false"] {
+  flex: 1; min-height: 44px; color: var(--light-ink); background: var(--primary-fill); border-color: var(--primary-fill);
+}
+.term-entry { flex: 1; min-width: 0; }
 .term-entry input { width: 100%; min-width: 0; min-height: 33px; padding: 0 7px; border: 1px solid var(--line); border-radius: 6px; }
-.term-entry .secondary { flex: none; }
+.term-entry button { flex: none; padding-inline: 9px; }
 .login { justify-content: center; padding: 28px; background: linear-gradient(165deg, var(--login-wash) 0%, var(--paper) 61%); }
 .login .brand { align-self: flex-start; margin: 0 0 34px; }
 .login h1 { font-size: 31px; line-height: 1.2; letter-spacing: -.035em; }
@@ -1447,7 +1449,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 }
 :root[data-motion="full"] .connection-progress { animation: sending 950ms linear infinite; }
 
-[data-workbench-access="viewer"] :is(#new-agent, #new-shell, [data-terminal-control], [data-terminal-form], .keys,
+[data-workbench-access="viewer"] :is(#new-agent, #new-shell, .terminal-input-row, .keys,
   #chat-form, .composer-controls, #usage-refresh) {
   display: none;
 }

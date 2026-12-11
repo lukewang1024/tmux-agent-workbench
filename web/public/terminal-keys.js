@@ -171,6 +171,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
   return {
     update(writable, state = {}) {
       if (!writable) clearGesture();
+      bar.hidden = !writable;
       for (const button of keys) {
         button.disabled = !writable;
         const key = button.dataset.key;

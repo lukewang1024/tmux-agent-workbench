@@ -149,6 +149,7 @@ export class TerminalView {
     if (!current) return;
     this.#current = null;
     this.#keys.update(false);
+    this.#form.hidden = true;
     this.#finishRelease(current, false);
     clearTimeout(current.retry);
     clearTimeout(current.resizeTimer);

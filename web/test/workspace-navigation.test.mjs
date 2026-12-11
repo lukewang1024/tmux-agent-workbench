@@ -3396,6 +3396,26 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const side = desktop.locator('#link-panel .side-terminal');
   const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
   const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
+  const checkInputLayout = async (terminal, writable) => {
+    const row = terminal.locator('.terminal-input-row');
+    const keyboard = terminal.locator('.keys');
+    assert.equal(await terminal.locator('.terminal-bar [data-terminal-control]').count(), 0);
+    assert.equal(await keyboard.isVisible(), writable);
+    assert.equal(await row.locator('form').isVisible(), writable);
+    const rowBounds = await row.boundingBox();
+    const toggle = await (writable ? release(terminal) : enable(terminal)).boundingBox();
+    assert.equal(toggle.x + toggle.width, rowBounds.x + rowBounds.width);
+    if (writable) {
+      const keyboardBounds = await keyboard.boundingBox();
+      const send = await row.getByRole('button', { name: 'Send', exact: true }).boundingBox();
+      assert.ok(keyboardBounds.y + keyboardBounds.height <= rowBounds.y);
+      assert.equal(send.y, toggle.y);
+      assert.ok(send.x + send.width <= toggle.x);
+    } else {
+      assert.equal(toggle.width, rowBounds.width);
+      assert.ok(toggle.height >= 44);
+    }
+  };
   const touch = await phone.context().newCDPSession(phone);
   const sendTouch = (type, point, modifiers = 0) =>
     touch.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [], modifiers });
@@ -3415,12 +3435,16 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.goto(origin + '/sessions');
     await phone.locator('#groups').getByText(shell.title, { exact: true }).tap();
     await phone.locator('#groups .pane-row').tap();
+    await enable(primary).waitFor();
+    await checkInputLayout(primary, false);
     await enable(primary).tap();
     await release(primary).waitFor();
+    await checkInputLayout(primary, true);
     await desktop.goto(origin + '/agents');
     await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
     await desktop.locator('#chat-header-terminal').click();
     await enable(side).waitFor();
+    await checkInputLayout(side, false);
 
     const expected = [
       ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
@@ -3597,8 +3621,10 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     // Release while a touch is still down to test cancellation across lease owners.
     await release(primary).evaluate((button) => button.click());
     await enable(primary).waitFor();
+    await checkInputLayout(primary, false);
     await enable(side).click();
     await release(side).waitFor();
+    await checkInputLayout(side, true);
     await sendTouch('touchEnd');
     assert.equal(await shift.getAttribute('aria-pressed'), 'false');
     assert.equal(await shift.getAttribute('data-locked'), null);
@@ -4832,13 +4858,14 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
+    assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);
     await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
     await input.waitFor();
     assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 20);
     assert.equal(await input.getAttribute('type'), 'password');
     await input.fill(testInput);
-    await input.press('Enter');
+    await toolPanel(phone).getByRole('button', { name: 'Send', exact: true }).tap();
     await screen(phone).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
     await screen(desktop).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
     assert.equal(await readFile(receipt, 'utf8'), 'accepted');
