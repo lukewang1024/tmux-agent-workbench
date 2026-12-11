@@ -3746,6 +3746,201 @@ test('a short watched terminal fills the unused area with its theme background',
   }
 });
 
+function lastVisibleTerminalRow(screen) {
+  const terminal = window.testTerminal;
+  const buffer = terminal.buffer.active;
+  const grid = terminal.element.querySelector('.xterm-screen').getBoundingClientRect();
+  const bottom = Math.min(grid.bottom, screen.getBoundingClientRect().top + screen.clientTop + screen.clientHeight);
+  const visibleRows = Math.floor((bottom - grid.top) / (grid.height / terminal.rows) + 0.001);
+  return buffer.getLine(buffer.viewportY + Math.max(0, visibleRows - 1))?.translateToString(true);
+}
+
+function settleTerminalLayout(page) {
+  return page.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+}
+
+test('the main Terminal keeps a wrapped history line through resize snapshots', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 85, rows: 36,
+    windowName: 'Fixture shell', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Terminal fixture', pane,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const page = await browser.newPage({ viewport: { width: 1350, height: 840 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5500);
+  const base64 = (data) => Buffer.from(data).toString('base64');
+  const output = Array.from({ length: 200 }, (_, i) => ('row-' + String(i + 1).padStart(3, '0') + ' ').repeat(15));
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+          constructor(options) { super(options); window.testTerminal = this; }
+        } });
+      } });
+    });
+    let terminalSocket;
+    let resizeCount = 0;
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      terminalSocket = socket;
+      socket.send(JSON.stringify({ initial: '', cols: pane.cols, rows: pane.rows, resizable: true }));
+      socket.onMessage((message) => {
+        const { type, cols, rows } = JSON.parse(message);
+        if (type === 'take') socket.send(JSON.stringify({ writable: true }));
+        if (type === 'resize') socket.send(JSON.stringify({
+          initial: base64('\x1b[2J\x1b[HRepaint ' + ++resizeCount + '\x1b[' + rows + ';1H'),
+          resizable: true, cols, rows,
+        }));
+      });
+    });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [],
+    }] } }));
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    await page.locator('#groups .pane-row').click();
+    await page.locator('#term').getByRole('button', { name: 'Enable input' }).click();
+    const screen = page.locator('#term-screen');
+    const waitForRepaint = (count) => page.waitForFunction((label) => {
+      const buffer = window.testTerminal?.buffer.active;
+      return buffer?.getLine(buffer.baseY)?.translateToString(true) === label;
+    }, 'Repaint ' + count);
+    await waitForRepaint(1);
+    terminalSocket.send(JSON.stringify({ data: base64('\x1b[2J\x1b[H' + output.join('\r\n')) }));
+    await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 100);
+    await page.evaluate(() => window.testTerminal.scrollToLine(80));
+    await settleTerminalLayout(page);
+    const anchor = (await screen.evaluate(lastVisibleTerminalRow))?.match(/row-\d{3}/)?.[0];
+    assert.match(anchor, /^row-\d{3}$/);
+    for (const dimensions of [{ width: 920, height: 680 }, { width: 1600, height: 930 }]) {
+      const nextRepaint = resizeCount + 1;
+      await page.setViewportSize(dimensions);
+      await waitForRepaint(nextRepaint);
+      await settleTerminalLayout(page);
+      assert.match(await screen.evaluate(lastVisibleTerminalRow), new RegExp(anchor));
+      assert.ok(await page.evaluate(() => window.testTerminal.buffer.active.baseY > 100));
+    }
+  } finally { await page.close(); }
+});
+
+test('a fixed side Terminal keeps the bottom visible line and follows new output at the live edge', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 90, rows: 58 };
+  const agent = { id: 'fixture', title: 'Terminal history', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const line = (index) => 'Terminal history ' + String(index).padStart(3, '0');
+  const base64 = (data) => Buffer.from(data).toString('base64');
+  for (const mobile of [false, true]) {
+    const width = mobile ? 390 : 1440;
+    const page = await browser.newPage({ viewport: { width, height: 690 }, isMobile: mobile, hasTouch: mobile,
+      serviceWorkers: 'block' });
+    page.setDefaultTimeout(5500);
+    try {
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+          Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+            constructor(options) { super(options); window.testTerminal = this; }
+          } });
+        } });
+      });
+      let terminalSocket;
+      const sent = [];
+      await page.routeWebSocket('**/api/terminal?*', (socket) => {
+        terminalSocket = socket;
+        socket.onMessage((message) => {
+          const { type } = JSON.parse(message);
+          sent.push(type);
+          if (type === 'take' || type === 'release') socket.send(JSON.stringify({ writable: type === 'take' }));
+        });
+        socket.send(JSON.stringify({
+          initial: base64(Array.from({ length: 240 }, (_, i) => line(i + 1)).join('\r\n')),
+          writable: false, cols: pane.cols, rows: pane.rows, panelResizable: false,
+        }));
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+      }] } }));
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+      else {
+        await page.locator('#chat-menu').filter({ visible: true }).first().click();
+        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+      }
+      const panel = page.locator('#link-panel .side-terminal');
+      const screen = panel.locator('.terminal-screen');
+      await page.waitForFunction(() => window.testTerminal?.buffer.active.baseY > 170);
+      await screen.evaluate((element) => {
+        window.testTerminal.scrollToLine(60);
+        element.scrollTop = 160;
+      });
+      await settleTerminalLayout(page);
+      const anchor = await screen.evaluate(lastVisibleTerminalRow);
+      assert.match(anchor, /^Terminal history \d{3}$/);
+      for (const change of [
+        () => page.setViewportSize({ width, height: 540 }),
+        () => page.setViewportSize({ width, height: 740 }),
+        async () => {
+          await panel.getByRole('button', { name: 'Enable input' }).click();
+          await panel.getByRole('button', { name: 'Release input' }).waitFor();
+        },
+        async () => {
+          await panel.getByRole('button', { name: 'Release input' }).click();
+          await panel.getByRole('button', { name: 'Enable input' }).waitFor();
+        },
+      ]) {
+        await change();
+        await settleTerminalLayout(page);
+        assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+      }
+      if (mobile) {
+        const initialHeight = await screen.evaluate((element) => element.clientHeight);
+        const keyboard = (height) => page.evaluate((height) => {
+          if (height) Object.defineProperty(visualViewport, 'height', { value: height, configurable: true });
+          else delete visualViewport.height;
+          visualViewport.dispatchEvent(new Event('resize'));
+        }, height);
+        await keyboard(520);
+        await settleTerminalLayout(page);
+        assert.ok(await screen.evaluate((element) => element.clientHeight) < initialHeight);
+        assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+        await keyboard(0);
+        await settleTerminalLayout(page);
+        assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+      }
+      await screen.evaluate((element) => {
+        window.testTerminal.scrollToBottom();
+        element.scrollTop = element.scrollHeight;
+      });
+      await settleTerminalLayout(page);
+      await page.setViewportSize({ width, height: 620 });
+      await settleTerminalLayout(page);
+      assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(240));
+      terminalSocket.send(JSON.stringify({ data: base64('\r\n' + line(241)) }));
+      await screen.getByText(line(241), { exact: true }).waitFor();
+      assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(241));
+
+      const alternate = Array.from({ length: pane.rows }, (_, i) => 'Alternate row ' + (i + 1));
+      terminalSocket.send(JSON.stringify({ data: base64('\x1b[?1049h\x1b[H' + alternate.join('\r\n')) }));
+      await page.waitForFunction(() => {
+        const buffer = window.testTerminal.buffer.active;
+        return buffer.type === 'alternate' && buffer.cursorY === 57;
+      });
+      await screen.evaluate((element) => { element.scrollTop = 360; });
+      await settleTerminalLayout(page);
+      const alternateRow = await screen.evaluate(lastVisibleTerminalRow);
+      assert.match(alternateRow, /^Alternate row \d+$/);
+      await page.setViewportSize({ width, height: 545 });
+      await settleTerminalLayout(page);
+      assert.equal(await screen.evaluate(lastVisibleTerminalRow), alternateRow);
+      assert.deepEqual(sent, ['take', 'release']);
+    } finally { await page.close(); }
+  }
+});
+
 test('the side Terminal fits an independent tmux window and preserves a shared window', {
   skip: !playwright, timeout: 35_000,
 }, async (t) => {
@@ -3759,7 +3954,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     await tmux('kill-server').catch(() => {});
     await rm(directory, { recursive: true, force: true });
   });
-  const shell = 'stty -echo; while :; do printf "\\033[2J\\033[H%s\\r\\n%s\\033[3;6H" "$1" "$(stty size)"; IFS= read -r line || exit; done';
+  const shell = 'stty -echo; while :; do printf "\\033[2J\\033[H%s\\r\\n%s\\033[3;6H" "$1" "$(stty size)";'
+    + ' IFS= read -r line || exit; if [ "$line" = history ]; then i=0; while [ "$i" -lt 160 ]; do'
+    + ' i=$((i + 1)); printf "\\r\\nHistory line %03d" "$i"; done; fi; done';
   await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'First', '-x', '90', '-y', '34',
     '/bin/sh', '-c', shell, 'fixture', 'First pane');
   await tmux('new-window', '-d', '-t', 'sandbox:1', '-n', 'Second', '/bin/sh', '-c', shell, 'fixture', 'Second pane');
@@ -3857,23 +4054,35 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const narrow = await geometry();
   assert.deepEqual(await webGeometry(), narrow);
   assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
+  await terminal.locator('[data-terminal-form] input').fill('history');
+  await terminal.locator('[data-terminal-form] button[type="submit"]').click();
+  await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 75);
+  await page.evaluate(() => window.testTerminal.scrollToLine(25));
+  const anchor = await screen.evaluate(lastVisibleTerminalRow);
+  assert.match(anchor, /^History line \d{3}$/);
   await drag(-270);
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
   await waitForFit();
   const wide = await geometry();
+  await settleTerminalLayout(page);
+  assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
   assert.deepEqual(await webGeometry(), wide);
   assert.ok(wide[0] > narrow[0]);
   await page.setViewportSize({ width: 390, height: 710 });
   await waitForFit();
   const phone = await geometry();
+  await settleTerminalLayout(page);
+  assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
   assert.deepEqual(await webGeometry(), phone);
   assert.ok(phone[0] < wide[0] && phone[1] < wide[1]);
+  await page.evaluate(() => window.testTerminal.scrollToBottom());
   await terminal.locator('[data-terminal-form] button[type="submit"]').click();
   await checkScreen('First pane', phone[1] + ' ' + phone[0]);
 
   await terminal.getByRole('button', { name: 'Release input' }).click();
   await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
   const requestCount = requests.length;
+  await page.evaluate(() => window.testTerminal.scrollToTop());
   await page.setViewportSize({ width: 1560, height: 900 });
   await page.locator('#close-link-panel').click();
   await open();
@@ -3883,6 +4092,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await terminal.getByRole('button', { name: /Windows and Panes/ }).click();
   await page.locator('#picker-options').getByRole('button', { name: /Second/ }).click();
   await checkScreen('Second pane');
+  assert.deepEqual(await screen.evaluate((element) => [window.testTerminal.buffer.active.viewportY, element.scrollTop]), [0, 0]);
   await enable();
   await waitForFit();
   assert.deepEqual(await webGeometry(), await geometry(second));

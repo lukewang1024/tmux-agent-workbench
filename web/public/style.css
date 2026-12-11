@@ -1132,7 +1132,7 @@ button { touch-action: manipulation; }
 .message.human { margin-left: clamp(24px, 15%, 132px); }
 .message.human .bubble { width: fit-content; max-width: 100%; margin-left: auto; }
 .composer-wrap { padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right)); }
-.terminal-screen { overscroll-behavior: contain; }
+.terminal-screen { overscroll-behavior: contain; overflow-anchor: none; }
 .terminal-screen:focus-visible { outline-offset: -4px; }
 .terminal-state { white-space: nowrap; }
 .detail-empty { flex: 1; display: grid; place-content: center; padding: 25px; text-align: center; font-size: 14px; color: var(--muted); }

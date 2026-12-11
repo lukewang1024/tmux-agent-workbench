@@ -1,5 +1,6 @@
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
+import { TerminalViewport } from './terminal-viewport.js?v=WORKBENCH_CACHE_VERSION';
 
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
@@ -125,7 +126,8 @@ export class TerminalView {
       current.surface.className = 'terminal-surface';
     }
     xterm.open(current.surface || this.#screen);
-    if (current.surface) current.grid = current.surface.querySelector('.xterm-screen');
+    current.grid = xterm.element.querySelector('.xterm-screen');
+    current.viewport = new TerminalViewport(this.#screen, current.grid, xterm);
     xterm.onData((data) => {
       if (this.#current !== current) return;
       if (current.pastingClipboard) this.#writeKeys(data, { literal: true });
@@ -138,8 +140,12 @@ export class TerminalView {
       this.#pasteText(current, event.clipboardData.getData('text/plain'));
     }, { capture: true });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
-    current.observer = new ResizeObserver(() => current.surface ? this.#schedulePanelFit(current) : this.#fit(current));
-    current.observer.observe(current.surface || this.#screen);
+    current.observer = new ResizeObserver(() => {
+      current.viewport.layoutChanging();
+      if (current.surface) this.#schedulePanelFit(current);
+      else this.#fit(current);
+    });
+    current.observer.observe(this.#screen);
     this.#paint('connecting');
     this.resume();
   }
@@ -155,10 +161,12 @@ export class TerminalView {
     clearTimeout(current.resizeTimer);
     cancelAnimationFrame(current.fitFrame);
     current.observer.disconnect();
+    current.viewport.dispose();
     current.socket?.close();
     current.xterm.dispose();
     if (!preserveDraft) this.#input.value = '';
     this.#screen.replaceChildren();
+    this.#screen.scrollTo(0, 0);
   }
 
   resume() {
@@ -191,11 +199,19 @@ export class TerminalView {
         if (current.surface) this.#schedulePanelFit(current);
       }
       if (typeof packet.initial === 'string') {
+        const redraw = current.ready;
         current.ready = true;
         current.resizable = packet.resizable;
+        if (redraw) current.viewport.layoutChanging();
+        else current.viewport.reset();
         current.xterm.resize(Math.max(1, packet.cols), Math.max(1, packet.rows));
-        current.xterm.reset();
-        current.xterm.write(decode(packet.initial));
+        // In-place tmux screen captures repaint the live rows without discarding
+        // the browser's scrollback. A new socket still starts a fresh terminal.
+        if (redraw) current.xterm.write('\x1b[!p\x1b[2J\x1b[H');
+        else current.xterm.reset();
+        current.xterm.write(decode(packet.initial), () => {
+          if (this.#current === current) current.viewport.layoutChanging();
+        });
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
         if (current.surface) this.#schedulePanelFit(current);
         if (current.takeOnReady) this.takeInput();
@@ -255,7 +271,10 @@ export class TerminalView {
     if (!dimensions) return;
     const { cols, rows } = dimensions;
     if (cols === current.xterm.cols && rows === current.xterm.rows) return;
-    if (this.#send({ type: 'resize', cols, rows })) current.xterm.resize(cols, rows);
+    if (this.#send({ type: 'resize', cols, rows })) {
+      current.viewport.layoutChanging();
+      current.xterm.resize(cols, rows);
+    }
   }
 
   #schedulePanelFit(current) {
@@ -278,10 +297,17 @@ export class TerminalView {
     if (!current.panelResizable || !current.writable) {
       if (!current.cell) return;
       const scale = Math.min(width / (current.cell.width * xterm.cols), height / (current.cell.height * xterm.rows));
-      xterm.options.fontSize = Math.max(sideTerminalFontSize, Math.min(20, Math.floor(sideTerminalFontSize * scale)));
+      const fontSize = Math.max(sideTerminalFontSize, Math.min(20, Math.floor(sideTerminalFontSize * scale)));
+      if (xterm.options.fontSize !== fontSize) {
+        current.viewport.layoutChanging();
+        xterm.options.fontSize = fontSize;
+      }
       return;
     }
-    xterm.options.fontSize = sideTerminalFontSize;
+    if (xterm.options.fontSize !== sideTerminalFontSize) {
+      current.viewport.layoutChanging();
+      xterm.options.fontSize = sideTerminalFontSize;
+    }
     const dimensions = fitDimensions(current.fit);
     if (!dimensions) return;
     const { cols, rows } = dimensions;
