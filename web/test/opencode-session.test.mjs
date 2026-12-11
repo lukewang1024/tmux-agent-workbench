@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
-import { activeOpenCodeSessions, openCodeSessionAdapter, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from '../opencode-session.mjs';
+import { activeOpenCodeSessions, archiveOpenCodeBinding, archivedOpenCodeSource, openCodeSessionAdapter, openCodeSettings, readOpenCodeHistory, readOpenCodeImage } from '../opencode-session.mjs';
 
 const run = promisify(execFile);
 const sqlite = await import('node:sqlite').catch(() => null);
@@ -189,4 +189,23 @@ test('confirms native OpenCode image badges in the active bracketed composer', (
   assert.equal(openCodeSessionAdapter.imageCount(screen(badge(2))), null);
   assert.equal(openCodeSessionAdapter.imageCount(screen(images, 4)), null);
   assert.equal(openCodeSessionAdapter.imageCount({ ...screen(images), bracketed: false }), null);
+});
+
+
+test('ended OpenCode history reopens only the database and session previously bound to its live terminal', { skip: !canBind }, async (t) => {
+  const { agent, socket, active, message } = await fixture(t);
+  message('msg_AA', session, time, 'user', [['1', { type: 'text', text: 'Original prompt' }]]);
+  message('msg_BB', sibling, time + 1, 'user', [['1', { type: 'text', text: 'Different thread' }]]);
+  const live = (await active()).get(agent.instance_id);
+  const binding = archiveOpenCodeBinding(live);
+  assert.equal(binding.id, session);
+  assert.equal(archivedOpenCodeSource(binding, sibling), null);
+  await run('tmux', ['-S', socket, 'kill-server']);
+  await assert.rejects(readOpenCodeHistory(live), { status: 409 });
+  const archived = archivedOpenCodeSource(binding, session);
+  assert.deepEqual((await readOpenCodeHistory(archived)).messages.map(({ text }) => text), ['Original prompt']);
+  const moved = binding.filename + '.moved';
+  await rename(binding.filename, moved);
+  await symlink(moved, binding.filename);
+  await assert.rejects(readOpenCodeHistory(archived), { status: 409 });
 });

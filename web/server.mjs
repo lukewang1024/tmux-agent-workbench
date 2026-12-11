@@ -1,3 +1,4 @@
+import { openCodeSessionId } from './opencode-session.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -352,12 +353,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (terminatedAt === null) return {};
     grantNode(session, id);
     const at = Number(terminatedAt);
-    if (!Number.isSafeInteger(at) || at < 1 || !hasThread(thread) || agent !== thread) {
+    if (!Number.isSafeInteger(at) || at < 1 || !(hasThread(thread) || openCodeSessionId(thread)) || agent !== thread) {
       throw new Failure(400, 'Invalid archived history target.');
     }
     const archived = directionRoster?.terminated(id, agent, at)
       || directionRoster?.terminated(id, agent, at, await local.directionAssignments?.().catch(() => []) || []);
-    if (!archived || archived.thread !== thread) throw new Failure(404, 'Archived history is unavailable.');
+    if (!archived || archived.thread !== thread || (openCodeSessionId(thread) && archived.kind !== 'opencode')) {
+      throw new Failure(404, 'Archived history is unavailable.');
+    }
     return { archivedKind: archived.kind };
   }
 

@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
 import { archivedAcpSource } from './acp-workbench-session.mjs';
+import { archiveOpenCodeBinding, archivedOpenCodeSource, openCodeSessionId } from './opencode-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
@@ -70,7 +71,7 @@ const terminalNavigationKeys = new Map([
 ]);
 
 function workflowThread(kind, id) {
-  if (kind === 'codex') return hasThread(id) ? id : null;
+  if (kind === 'codex') return hasThread(id) ? id.toLowerCase() : null;
   if (!/^(?:antigravity|claude|dsh|opencode|pi|trae)$/.test(kind)
       || !/^[A-Za-z0-9_-]{1,128}$/.test(id || '')) return null;
   const hash = createHash('sha256').update('workbench-session:' + kind + ':' + id).digest();
@@ -571,9 +572,13 @@ export class LocalNode {
     }
     const sources = agents.flatMap((agent) => {
       const source = this.agentHistories.get(agent);
-      const archived = source?.format === 'trae-canonical' ? source.binding.archive : source;
-      return agent.direction && hasThread(agent.thread) && archived
-        ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
+      if (!agent.direction || !source) return [];
+      if (agent.kind === 'opencode') {
+        const binding = archiveOpenCodeBinding(source);
+        return binding ? [[agent.thread, { kind: agent.kind, source: binding }]] : [];
+      }
+      const archived = source.format === 'trae-canonical' ? source.binding.archive : source;
+      return hasThread(agent.thread) && archived ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
     });
     if (sources.length) this.rememberHistorySources(sources);
     const sessions = (data?.sessions || []).map((session) => {
@@ -984,8 +989,15 @@ export class LocalNode {
   }
 
   async archivedSource(thread, kind) {
-    if (!hasThread(thread)) throw new Failure(404, 'Archived history is unavailable.');
+    if (kind === 'opencode' ? !openCodeSessionId(thread) : !hasThread(thread)) {
+      throw new Failure(404, 'Archived history is unavailable.');
+    }
     const indexed = readJson(this.historySourcesPath, {})[thread];
+    if (kind === 'opencode') {
+      const source = indexed?.kind === kind && archivedOpenCodeSource(indexed.source, thread);
+      if (!source) throw new Failure(404, 'Archived history is unavailable.');
+      return source;
+    }
     if (indexed?.kind === kind) {
       if (conversationAdapter(kind)?.history !== 'trae') {
         return archivedAcpSource(indexed.source, thread, kind) || indexed.source;
@@ -1279,7 +1291,7 @@ export class LocalNode {
 
   async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry, skip }, update) {
     const action = update ? confirmationAction({ message, retry, skip }) : 'list';
-    if (!hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
+    if (!(hasThread(thread) || openCodeSessionId(thread)) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
         || (update && (!hasThread(id) || !action))) {
       throw new Failure(400, 'Invalid confirmation request.');
     }
