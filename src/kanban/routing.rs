@@ -366,16 +366,26 @@ fn codex_models() -> Result<Vec<Model>, String> {
         .ok_or_else(unavailable)
 }
 
+fn dispatch_release_helper(executable: &Path, web_dir: Option<&Path>) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .map(|root| root.join("web/dispatch-release.mjs"))
+        .chain(
+            web_dir
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("dispatch-release.mjs")),
+        )
+        .find(|path| path.is_file())
+}
+
 pub(crate) fn require_empty_codex_queue(socket: &Path, thread: Uuid) -> Result<(), String> {
     let unavailable = || "could not verify the current Executor's live Codex queue".to_owned();
     let executable = std::env::current_exe().map_err(|_| unavailable())?;
-    let helper = executable
-        .ancestors()
-        .skip(2)
-        .take(2)
-        .map(|root| root.join("web/dispatch-release.mjs"))
-        .find(|path| path.is_file())
-        .ok_or_else(unavailable)?;
+    let web_dir = std::env::var_os("TMUX_AGENT_WORKBENCH_WEB_DIR").map(PathBuf::from);
+    let helper =
+        dispatch_release_helper(&executable, web_dir.as_deref()).ok_or_else(unavailable)?;
     let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
     let mut command = crate::command::new(&node);
     command.arg(helper).arg(socket).arg(thread.to_string());
@@ -509,6 +519,32 @@ mod tests {
             actual: Some(profile),
             idle,
         }
+    }
+
+    #[test]
+    fn resolves_the_queue_helper_in_staged_and_separately_installed_web_layouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let package = directory.path().join("package");
+        let web = package.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let helper = web.join("dispatch-release.mjs");
+        std::fs::write(&helper, "").unwrap();
+        assert_eq!(
+            dispatch_release_helper(&package.join("tmux-agent-workbench"), None),
+            Some(helper.clone())
+        );
+        assert_eq!(
+            dispatch_release_helper(&package.join("target/debug/tmux-agent-workbench"), None),
+            Some(helper.clone())
+        );
+        let installed_core = directory
+            .path()
+            .join("installed/bin/tmux-agent-workbench-core");
+        assert_eq!(dispatch_release_helper(&installed_core, None), None);
+        assert_eq!(
+            dispatch_release_helper(&installed_core, Some(&web)),
+            Some(helper)
+        );
     }
 
     #[test]

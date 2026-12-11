@@ -70,6 +70,7 @@ if [ -z "${TMUX_AGENT_WORKBENCH_BIN:-}" ]; then
   esac
 fi
 export WB_SHIM_CALL=1
+export TMUX_AGENT_WORKBENCH_WEB_DIR="$plugin_dir/web"
 case $command_name in
   conventions)
     [ $# -eq 0 ] || { usage >&2; exit 2; }
