@@ -863,6 +863,8 @@ fn set_status(
             kind: "status-corrected".into(),
             state,
             note: Some(note),
+            actor_address: None,
+            previous_executor: None,
         });
         Ok(true)
     })?;
