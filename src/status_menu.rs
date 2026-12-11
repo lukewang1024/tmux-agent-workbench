@@ -407,7 +407,7 @@ fn agy_has_custom_statusline() -> bool {
     }
 }
 
-fn install_terminal_helper(
+pub(crate) fn install_terminal_helper(
     directory: &std::path::Path,
     filename: &str,
     bytes: &[u8],

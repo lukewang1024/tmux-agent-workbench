@@ -68,6 +68,18 @@ const terminalNavigationKeys = new Map([
   ['\x7f', 'BSpace'], ['\b', 'BSpace'],
 ]);
 
+function workflowThread(kind, id) {
+  if (kind === 'codex') return hasThread(id) ? id : null;
+  if (!/^(?:antigravity|claude|dsh|opencode|pi|trae)$/.test(kind)
+      || !/^[A-Za-z0-9_-]{1,128}$/.test(id || '')) return null;
+  const hash = createHash('sha256').update('workbench-session:' + kind + ':' + id).digest();
+  // UUID version 8 with the RFC variant, matching Core's custom UUID.
+  hash[6] = (hash[6] & 15) | 128;
+  hash[8] = (hash[8] & 63) | 128;
+  const hex = hash.subarray(0, 16).toString('hex');
+  return hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+}
+
 function validTaskId(value) {
   return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 }
@@ -473,8 +485,12 @@ export class LocalNode {
       const worker = direction && !expert && !agent.exited && !agent.stale
         && (workers.get(agent.instance_id) || (directionSessions.has(location.session)
           && { direction: true, title: agent.thread_name?.trim() || title }));
+      const taskThread = !agent.exited && !agent.stale && observedProcess
+        ? workflowThread(agent.kind, agent.verified_session_id) : null;
+      const confirmationThread = taskThread || thread;
       const record = {
         id: agent.instance_id, title,
+        ...(taskThread && { taskThread }),
         ...(direction && { direction }),
         ...(expert && { expert: true }),
         ...(worker && { worker }),
@@ -490,7 +506,9 @@ export class LocalNode {
         structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
         ...(adapter && { chatFeatures: adapter.features }),
-        ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
+        ...(confirmationThread && confirmationCounts && {
+          confirmationThread, confirmationCount: confirmationCounts[confirmationThread] || 0,
+        }),
       };
       const memberKind = directionMemberKind(record);
       if (memberKind) record.directionMemberKind = memberKind;
@@ -536,6 +554,16 @@ export class LocalNode {
     for (const agent of agents) {
       const session = conversationAdapter(agent.kind)?.session;
       const source = this.agentHistories.get(agent);
+      if (source?.socket && source.id === agent.thread) {
+        const taskThread = workflowThread(agent.kind, source.id);
+        if (taskThread) {
+          agent.taskThread = taskThread;
+          if (confirmationCounts) {
+            agent.confirmationThread = taskThread;
+            agent.confirmationCount = confirmationCounts[taskThread] || 0;
+          }
+        }
+      }
       const features = session?.features?.(source);
       if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
       if (session?.required && !source) agent.chat = false;
@@ -588,6 +616,7 @@ export class LocalNode {
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
+        ...(agent?.taskThread && { taskThread: agent.taskThread }),
         direction: agent?.direction,
       };
     });
@@ -887,7 +916,7 @@ export class LocalNode {
   async executorHandoffSource({ agent, pane, session, thread, direction }) {
     if (!hasThread(thread) || !hasThread(direction)) throw new Failure(400, 'Choose an Executor with a verified thread.');
     const entry = (await this.catalog(true)).agents.find((item) =>
-      item.id === agent && item.kind === 'codex' && item.canMove && item.thread === thread
+      item.id === agent && item.canMove && (item.taskThread || item.thread) === thread
       && item.direction === direction && item.pane?.key === pane && item.pane.session === session);
     if (!entry) throw new Failure(409, 'The source Executor changed. Refresh the list and try again.');
     const executor = await this.kanbanCall({ mode: 'handoff-executor', pane: entry.pane.pane, direction });

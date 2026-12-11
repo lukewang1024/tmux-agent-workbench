@@ -18,7 +18,10 @@ use crate::status_menu::{LaunchSettings, shell_quote};
 use crate::tmux::Tmux;
 
 mod reports;
+mod workflow;
 pub use reports::stage_report;
+use workflow::Session;
+pub(crate) use workflow::observed_thread as workflow_thread;
 
 pub const SESSION_OPTION: &str = "@workbench_direction";
 pub const EXPERT_OPTION: &str = "@workbench_direction_expert";
@@ -136,7 +139,7 @@ struct VerifiedCaller {
     identity: Identity,
     title: String,
     instance: String,
-    codex_thread: Option<Uuid>,
+    thread: Option<Uuid>,
     panes: Vec<PaneRole>,
     snapshot: Snapshot,
 }
@@ -1216,7 +1219,7 @@ fn live(agent: &AgentSnapshot) -> bool {
 
 fn interactive(agent: &AgentSnapshot) -> bool {
     agent.process.as_ref().is_some_and(|fingerprint| {
-        process::accepts_terminal_input(&AgentProcess {
+        process::accepts_workflow_commands(&AgentProcess {
             kind: agent.kind,
             fingerprint: fingerprint.clone(),
             resume_session_id: None,
@@ -1243,7 +1246,7 @@ fn resolve_agent<'a>(
                 }
                 DirectionCaller::CodexTool(thread) => {
                     agent.kind == AgentKind::Codex
-                        && agent.hook_session_id.as_deref() == Some(thread)
+                        && agent.verified_session_id.as_deref() == Some(thread)
                 }
             });
     let caller = matches
@@ -1303,10 +1306,7 @@ fn verified_caller(
         identity,
         title: title.clone(),
         instance: caller.instance_id.clone(),
-        codex_thread: (caller.kind == AgentKind::Codex)
-            .then_some(caller.hook_session_id.as_deref())
-            .flatten()
-            .and_then(|thread| Uuid::parse_str(thread).ok()),
+        thread: Session::verify(paths, caller).map(|session| session.thread),
         panes,
         snapshot,
     })
@@ -1342,7 +1342,9 @@ pub(crate) fn kanban_actor(
     Ok(Actor {
         role,
         direction: Uuid::parse_str(&identity.direction).ok(),
-        thread: caller.codex_thread,
+        thread: Some(caller.thread.ok_or(
+            "Workbench has not verified the calling Agent's session. Finish CLI login or open its terminal and retry.",
+        )?),
         title: caller.title,
         node: None,
     })
@@ -1422,26 +1424,15 @@ pub(crate) fn verified_kanban_executor(
         })
         .ok_or("choose an independent Window Subagent in this task's direction")?;
     let snapshot = snapshot(paths, server)?;
-    let agent = snapshot
-        .agents
-        .iter()
-        .find(|agent| {
-            live(agent)
-                && agent.kind == AgentKind::Codex
-                && agent.target.session_id == role.session
-                && agent.target.pane_id == role.pane
-                && agent.target.window_id == role.window
-        })
-        .filter(|agent| interactive(agent))
-        .ok_or("the Window Subagent needs a live Codex session")?;
-    let thread = agent
-        .hook_session_id
-        .as_ref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or("the Window Subagent has no verified Codex thread yet")?;
+    let session = Session::by_pane(paths, &snapshot, &role)
+        .filter(|session| !session.agent.needs_hook_review())
+        .ok_or("Workbench has not verified this Executor's session. Finish CLI login or open its terminal and retry.")?;
+    if Session::by_thread(paths, &snapshot, session.thread).is_none() {
+        return Err("the Executor session is present in more than one pane".into());
+    }
     Ok(Executor {
-        thread,
-        title: agent.label.clone(),
+        thread: session.thread,
+        title: session.agent.label.clone(),
         direction: Uuid::parse_str(&role.direction).ok(),
         node: None,
     })
@@ -1456,12 +1447,12 @@ pub(crate) fn kanban_executors(
     for agent in snapshot
         .agents
         .iter()
-        .filter(|agent| live(agent) && interactive(agent) && agent.kind == AgentKind::Codex)
+        .filter(|agent| live(agent) && !agent.needs_hook_review())
     {
         let pane = &agent.target.pane_id;
         if let Ok(executor) = verified_kanban_executor(paths, server, None, pane) {
             executors.push(json!({
-                "pane": pane, "thread": executor.thread, "title": executor.title, "direction": executor.direction,
+                "pane": pane, "thread": executor.thread, "title": executor.title, "direction": executor.direction, "provider": agent.kind,
             }));
         }
     }
@@ -1481,24 +1472,20 @@ pub(crate) fn kanban_owner_thread(
         .filter(|_| matches.next().is_none())
         .ok_or("the direction owner is unavailable")?;
     let target = owner_target(server, &owner.session)?;
-    let snapshot = snapshot(paths, server)?;
-    let agent = snapshot
-        .agents
-        .iter()
-        .find(|agent| {
-            live(agent)
-                && agent.kind == AgentKind::Codex
-                && agent.target.session_id == target.session_id
-                && agent.target.pane_id == target.pane_id
-                && agent.target.window_id == target.window_id
+    let tmux_command = Tmux::new(server.clone());
+    let role = panes(&tmux_command, &target.session_id)?
+        .into_iter()
+        .find(|role| {
+            role.is_expert() && role.pane == target.pane_id && role.window == target.window_id
         })
-        .filter(|agent| interactive(agent) && !agent.needs_hook_review())
-        .ok_or("the direction owner is unavailable")?;
-    agent
-        .hook_session_id
-        .as_ref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or("the direction owner has no verified Codex thread yet".into())
+        .ok_or("the direction Owner is unavailable")?;
+    let snapshot = snapshot(paths, server)?;
+    let session = Session::by_pane(paths, &snapshot, &role)
+        .filter(|session| !session.agent.needs_hook_review())
+        .ok_or("Workbench has not verified the Owner's session. Finish CLI login or open its terminal and retry.")?;
+    Session::by_thread(paths, &snapshot, session.thread)
+        .map(|session| session.thread)
+        .ok_or_else(|| "the Owner session is present in more than one pane".into())
 }
 
 pub(crate) fn kanban_executor_available(
@@ -1510,17 +1497,10 @@ pub(crate) fn kanban_executor_available(
     let Ok(snapshot) = snapshot(paths, server) else {
         return false;
     };
-    let thread_text = thread.to_string();
-    let mut matches = snapshot.agents.iter().filter(|agent| {
-        live(agent)
-            && agent.kind == AgentKind::Codex
-            && agent.hook_session_id.as_deref() == Some(&thread_text)
-            && !agent.needs_hook_review()
-    });
-    let Some(agent) = matches.next().filter(|_| matches.next().is_none()) else {
+    let Some(session) = Session::by_thread(paths, &snapshot, thread) else {
         return false;
     };
-    verified_kanban_executor(paths, server, direction, &agent.target.pane_id)
+    verified_kanban_executor(paths, server, direction, &session.agent.target.pane_id)
         .is_ok_and(|executor| executor.thread == thread)
 }
 
@@ -1532,22 +1512,20 @@ pub(crate) fn confirmation_participants(
     let snapshot = snapshot(paths, server)?;
     let source = process::direction_caller()?.ok_or("run from a Workbench agent pane")?;
     let caller = resolve_agent(&snapshot, &source)?;
-    let participant = |agent: &AgentSnapshot| {
-        let thread = agent
-            .hook_session_id
-            .as_deref()
-            .filter(|id| Uuid::parse_str(id).is_ok())?;
-        (agent.kind == AgentKind::Codex).then(|| Participant {
-            thread: thread.to_owned(),
-            title: if agent.label.trim().is_empty() {
-                agent.target.window_name.clone()
-            } else {
-                agent.label.clone()
-            },
-        })
+    let participant = |session: Session<'_>| Participant {
+        thread: session.thread.to_string(),
+        title: if session.agent.label.trim().is_empty() {
+            session.agent.target.window_name.clone()
+        } else {
+            session.agent.label.clone()
+        },
     };
-    let mut parties =
-        vec![participant(caller).ok_or("the calling agent needs a verified Codex thread")?];
+    let caller_session = Session::verify(paths, caller)
+        .ok_or("Workbench has not verified the calling Agent's session yet")?;
+    if Session::by_thread(paths, &snapshot, caller_session.thread).is_none() {
+        return Err("the calling Agent session is present in more than one pane".into());
+    }
+    let mut parties = vec![participant(caller_session)];
     let live = crate::task_placement::target(server, &caller.target.pane_id)?;
     if caller.target.session_id != live.session_id || caller.target.window_id != live.window_id {
         return Err("the calling agent moved; retry after Workbench refreshes".into());
@@ -1579,25 +1557,9 @@ pub(crate) fn confirmation_participants(
         .flatten()
         .filter(|owner| owner.pane != live.pane_id)
     {
-        let party = snapshot
-            .agents
-            .iter()
-            .find(|agent| {
-                !agent.exited
-                    && !agent.stale
-                    && agent.target.session_id == live.session_id
-                    && agent.kind == AgentKind::Codex
-                    && agent.target.pane_id == owner.pane
-                    && agent.target.window_id == owner.window
-            })
-            .and_then(participant)
-            .or_else(|| {
-                Uuid::parse_str(&owner.thread).ok().map(|id| Participant {
-                    thread: id.to_string(),
-                    title: crate::task_placement::target(server, &owner.pane)
-                        .map_or_else(|_| owner.pane.clone(), |target| target.window_name),
-                })
-            });
+        let party = Session::by_pane(paths, &snapshot, owner)
+            .filter(|session| Session::by_thread(paths, &snapshot, session.thread).is_some())
+            .map(participant);
         if let Some(party) = party.filter(|party| {
             !parties
                 .iter()
@@ -1680,30 +1642,9 @@ pub fn send(
             );
         }
     };
-    let recipient = caller
-        .snapshot
-        .agents
-        .iter()
-        .find(|agent| {
-            live(agent)
-                && agent.kind == AgentKind::Codex
-                && agent.target.session_id == identity.session
-                && agent.target.pane_id == destination.pane
-                && agent.target.window_id == destination.window
-        })
-        .filter(|agent| interactive(agent))
-        .ok_or("the recipient needs a live Codex session")?;
-    if recipient.needs_hook_review() {
-        return Err(format!(
-            "the recipient is waiting for Codex hook review in terminal {}",
-            destination.pane
-        ));
-    }
-    let thread = recipient
-        .hook_session_id
-        .as_deref()
-        .and_then(|thread| Uuid::parse_str(thread).ok())
-        .ok_or("the recipient has no verified Codex thread yet")?;
+    let recipient = Session::by_pane(paths, &caller.snapshot, destination)
+        .ok_or("Workbench has not verified the recipient's session yet")?;
+    let thread = recipient.thread;
     use crate::agent_message::{Address, Content, Envelope, Role as SenderRole, Sender};
     let direction = Uuid::parse_str(&identity.direction).map_err(|error| error.to_string())?;
     Envelope::new(
@@ -1713,7 +1654,7 @@ pub fn send(
             title: caller.title,
             address: Address {
                 direction: Some(direction),
-                thread: caller.codex_thread,
+                thread: caller.thread,
                 node: None,
             },
             pane: Some(identity.pane.clone()),
@@ -1727,12 +1668,12 @@ pub fn send(
         message.to_owned(),
         None,
     )
-    .queue(thread)?;
+    .queue(paths, server, thread)?;
     let title_applied = if let Some(title) = title {
         match crate::task_title::set_direction_title(
             paths,
             server,
-            &recipient.target,
+            &recipient.agent.target,
             &identity.direction,
             title,
         ) {
@@ -1777,41 +1718,17 @@ fn assignment(pane: &str, message: &str) -> String {
     format!("[Workbench direction · Expert assignment · {pane}]\n{message}")
 }
 
-pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {
-    queue_with("codex", thread, body)
-}
-
 pub(crate) fn queue_verified(
     paths: &Paths,
     server: &ServerIdentity,
     thread: Uuid,
     body: &str,
+    delivery: Option<&str>,
 ) -> Result<(), String> {
-    let thread = thread.to_string();
-    let observed = snapshot(paths, server).ok();
-    let mut matches = observed
-        .iter()
-        .flat_map(|snapshot| &snapshot.agents)
-        .filter(|agent| {
-            live(agent)
-                && agent.kind == AgentKind::Codex
-                && agent.hook_session_id.as_deref() == Some(thread.as_str())
-                && interactive(agent)
-        });
-    let executable = matches
-        .next()
-        .filter(|_| matches.next().is_none())
-        .and_then(|agent| agent.process.as_ref())
-        .map(|process| &process.executable);
-    // An interactive launcher may inject TUI-only flags. Use the native
-    // executable of the verified live thread for its queue operation.
-    queue_with(
-        executable
-            .filter(|path| is_native_codex_path(path))
-            .map_or("codex", String::as_str),
-        &thread,
-        body,
-    )
+    let snapshot = snapshot(paths, server)?;
+    let session = Session::by_thread(paths, &snapshot, thread)
+        .ok_or("Workbench could not verify one live Agent for this session")?;
+    session.send(paths, server, body, delivery)
 }
 
 fn is_native_codex_path(path: &str) -> bool {
@@ -1828,13 +1745,39 @@ fn is_native_codex_path(path: &str) -> bool {
             })
 }
 
-fn queue_with(program: &str, thread: &str, body: &str) -> Result<(), String> {
+fn queue_with(
+    program: &str,
+    thread: &str,
+    body: &str,
+    environment: &[(String, String)],
+    kind: AgentKind,
+) -> Result<(), String> {
     let mut command = crate::command::new(program);
     command.args(["queue", "--thread", thread, "--message", body]);
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
+        "TRAE_HOME",
+        "TRAECLI_HOME",
+    ] {
+        command.env_remove(key);
+    }
+    command.envs(environment.iter().map(|(key, value)| (key, value)));
     let output = crate::manager_session::command_output(&mut command, Duration::from_secs(6))
         .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return Err("Codex could not queue the direction message".into());
+        return Err(if kind == AgentKind::Codex {
+            "Codex could not queue the direction message".into()
+        } else {
+            format!(
+                "{} could not queue the message in its current profile",
+                kind.display_name()
+            )
+        });
     }
     Ok(())
 }

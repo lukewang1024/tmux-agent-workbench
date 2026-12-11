@@ -99,6 +99,7 @@ impl Tracked {
         }
         self.active_hook_session_id = Some(session.into());
         self.snapshot.hook_session_id = Some(session.into());
+        self.snapshot.verified_session_id = Some(session.into());
         if let Some(name) = initial_name {
             // A CLI can name a discovered process before its first hook binds
             // the session. That initial binding is still the same task.
@@ -192,6 +193,7 @@ impl StateMachine {
         tracked.seen_seq = checkpoint.seen_seq;
         tracked.active_hook_session_id = checkpoint.hook_session_id.clone();
         tracked.snapshot.hook_session_id = checkpoint.hook_session_id.clone();
+        tracked.snapshot.verified_session_id = checkpoint.hook_session_id.clone();
         tracked.conversation_identity = checkpoint
             .visible_session_id
             .clone()
@@ -330,6 +332,7 @@ impl StateMachine {
                     manifest_version: observation.manifest_version,
                     rule_id: observation.rule_id.clone(),
                     hook_session_id: observation.hook_session_id.clone(),
+                    verified_session_id: None,
                     relay_focus: None,
                     exited: false,
                     exited_at_unix_ms: None,

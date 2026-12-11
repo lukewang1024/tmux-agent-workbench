@@ -8,7 +8,7 @@ export function unfinishedAgentTasks(tasks, node, agent) {
     (isDirectionOwner(agent) && agent.direction && owner?.direction === agent.direction && (owner.node ?? 'local') === node)
     || (executor?.thread && (executor.node ?? 'local') === node
       && (!executor.direction || !agent.direction || executor.direction === agent.direction)
-      && (executor.thread === agent.thread || (node === 'local' && !executor.node && (owner?.node ?? 'local') === 'local'
+      && (executor.thread === (agent.taskThread || agent.thread) || (node === 'local' && !executor.node && (owner?.node ?? 'local') === 'local'
         && owner?.direction === agent.direction && executor.thread === agent.threadAlias)))
   )).sort((left, right) => priority.indexOf(left.state) - priority.indexOf(right.state) || right.id - left.id);
 }

@@ -27,7 +27,7 @@ const mobilePriority = ['blocked', 'review', 'in-progress', 'todo', 'backlog', '
 export function kanbanAssignee(agents, owner, executor) {
   if (!owner?.direction || (executor && !executor.thread)) return null;
   const live = agents.filter((agent) => agent.pane?.key && !agent.exited && !agent.stale);
-  let matches = live.filter((agent) => executor ? agent.thread === executor.thread
+  let matches = live.filter((agent) => executor ? (agent.taskThread || agent.thread) === executor.thread
     : agent.direction === owner.direction && isDirectionOwner(agent));
   if (!matches.length && executor && !executor.node && taskAssigneeNode(owner) === 'local') {
     // Older local tasks can predate the Agent's canonical thread ID.

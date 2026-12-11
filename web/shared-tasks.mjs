@@ -208,7 +208,22 @@ export class SharedTasks {
           call.executor = { thread, title, direction, node: actor.node };
         }
       }
-      if (command.command === 'delegate') {
+      if (command.command === 'reassign') {
+        const previous = await this.local.kanbanCall({ mode: 'run', actor, command: { command: 'show', id: command.id } });
+        if (actor.role !== 'owner' || previous.owner?.direction !== actor.direction
+            || (previous.owner.node ?? null) !== (actor.node ?? null) || previous.revision !== command.revision) {
+          throw new Failure(409, 'Only the current Owner can continue the active task. Refresh its card and retry.');
+        }
+        if (previous.executor?.node) {
+          const { items } = await this.#call(previous.executor.node, { mode: 'confirmations', task: command.id });
+          if (!Array.isArray(items) || items.some((item) => !item.skippedAt
+              && (!item.resolution || item.resolution.awaitingDelivery?.length !== 0))) {
+            throw new Failure(409, 'Resolve or skip the task’s pending confirmations before changing its Executor.');
+          }
+          call.previous_executor_checked = true;
+        }
+      }
+      if (command.command === 'delegate' || command.command === 'reassign') {
         const { thread, title, direction } = await this.#call(target, {
           mode: 'executor', pane: command.pane, ...(target === actor.node && actor.direction && { direction: actor.direction }),
         });

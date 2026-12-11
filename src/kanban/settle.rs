@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{Event, State, Status, Task, board_path, now};
 use crate::direction::PaneRole;
-use crate::model::{AgentKind, AgentSnapshot, BaseState, DisplayState, Snapshot};
+use crate::model::{AgentSnapshot, BaseState, DisplayState, Snapshot};
 use crate::{paths::Paths, state_file};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
@@ -59,7 +59,12 @@ enum Execution<'a> {
     Unknown,
 }
 
-fn execution<'a>(task: &Task, snapshot: &'a Snapshot, roles: &[PaneRole]) -> Execution<'a> {
+fn execution<'a>(
+    paths: &Paths,
+    task: &Task,
+    snapshot: &'a Snapshot,
+    roles: &[PaneRole],
+) -> Execution<'a> {
     let Some(owner) = &task.owner else {
         return Execution::Unknown;
     };
@@ -82,19 +87,12 @@ fn execution<'a>(task: &Task, snapshot: &'a Snapshot, roles: &[PaneRole]) -> Exe
         return Execution::Unknown;
     }
     let mut matches = snapshot.agents.iter().filter(|agent| {
-        if agent.kind != AgentKind::Codex
-            || agent.target.session_id != expert.session
-            || agent.exited
-        {
+        if agent.target.session_id != expert.session || agent.exited {
             return false;
         }
         if let Some(executor) = &task.executor {
             agent.target.window_id != expert.window
-                && agent
-                    .hook_session_id
-                    .as_deref()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    == Some(executor.thread)
+                && crate::direction::workflow_thread(paths, agent) == Some(executor.thread)
                 && roles.iter().any(|role| {
                     !role.dead
                         && role.session == expert.session
@@ -105,6 +103,7 @@ fn execution<'a>(task: &Task, snapshot: &'a Snapshot, roles: &[PaneRole]) -> Exe
             !expert.dead
                 && agent.target.pane_id == expert.pane
                 && agent.target.window_id == expert.window
+                && crate::direction::workflow_thread(paths, agent).is_some()
         }
     });
     match (matches.next(), matches.next()) {
@@ -197,7 +196,7 @@ impl ExecutionChecks {
                 continue;
             }
             let key = (task.id, task.revision);
-            match execution(task, snapshot, roles) {
+            match execution(paths, task, snapshot, roles) {
                 Execution::Known(agent)
                     if matches!(agent.display_state, DisplayState::Idle | DisplayState::Done)
                         && agent.base_state == BaseState::Idle
@@ -241,6 +240,8 @@ impl ExecutionChecks {
                 task.history.push(Event {
                     at: now(),
                     actor: "Workbench".into(),
+                    actor_address: None,
+                    previous_executor: None,
                     kind: reason.kind().into(),
                     state: Status::Blocked,
                     note: Some(reason.note().into()),
@@ -283,6 +284,8 @@ mod tests {
                 state,
                 kind: "updated".into(),
                 actor: "Executor".into(),
+                actor_address: None,
+                previous_executor: None,
                 note: Some("The user still needs to provide an acceptance sample.".into()),
             }],
         }
@@ -309,8 +312,12 @@ mod tests {
         worker.target.session_id = "$3".into();
         worker.target.window_id = "@4".into();
         worker.target.pane_id = "%5".into();
-        worker.hook_session_id = Some(worker_thread.to_string());
-        worker.kind = AgentKind::Codex;
+        worker.kind = crate::model::AgentKind::Trae;
+        worker.verified_session_id = Some(worker_thread.to_string());
+        let worker_thread = worker
+            .kind
+            .workflow_thread(&worker_thread.to_string())
+            .unwrap();
         worker.stale = false;
         worker.exited = false;
         worker.base_state = BaseState::Working;

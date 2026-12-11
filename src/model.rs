@@ -71,6 +71,36 @@ impl AgentKind {
         matches!(self, Self::Pi | Self::Antigravity | Self::Dsh)
     }
 
+    pub(crate) fn workflow_thread(self, native_id: &str) -> Option<uuid::Uuid> {
+        if self == Self::Codex {
+            return uuid::Uuid::parse_str(native_id).ok();
+        }
+        // The task and message protocols already use UUIDs. Scope all other
+        // providers' native IDs so they cannot alias a legacy Codex thread.
+        if native_id.is_empty()
+            || native_id.len() > 128
+            || !native_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return None;
+        }
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let provider = match self {
+            Self::Codex => unreachable!(),
+            Self::Claude => "claude",
+            Self::Trae => "trae",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
+            Self::Dsh => "dsh",
+        };
+        hash.update(format!("workbench-session:{provider}:{native_id}").as_bytes());
+        let bytes = hash.finalize()[..16].try_into().expect("SHA-256 length");
+        Some(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+    }
+
     pub(crate) fn display_name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
@@ -245,6 +275,10 @@ pub struct AgentSnapshot {
     // hook_health still describe whether lifecycle authority came from hooks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_session_id: Option<String>,
+    // Lifecycle evidence for formal Workbench commands. The legacy hook
+    // field can also display UI metadata, which cannot authorize a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_focus: Option<RelayFocus>,
     pub exited: bool,

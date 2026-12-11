@@ -479,7 +479,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   function remoteTaskNodes(session, card) {
     const grant = access(session);
-    return [...taskNodes(card)].filter((id) => id !== 'local' && canReadPairedNode(grant, id));
+    const nodes = taskNodes(card);
+    for (const event of card.history || []) {
+      if (event.kind === 'executor-reassigned' && event.previous_executor?.node) {
+        nodes.add(event.previous_executor.node);
+      }
+    }
+    return [...nodes].filter((id) => id !== 'local' && canReadPairedNode(grant, id));
   }
 
   async function linkedConfirmations(req, session, nodes, task) {

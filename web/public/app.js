@@ -1100,7 +1100,7 @@ function revealTeam(key) {
 function executorOwner(node, agent, pane = agent?.pane) {
   const assignment = agent?.thread && agent.direction && !isDirectionOwner(agent)
     && directionAssignments.find((entry) => entry.executorNode === node
-      && entry.executorThread === agent.thread && entry.executorDirection === agent.direction);
+      && entry.executorThread === (agent.taskThread || agent.thread) && entry.executorDirection === agent.direction);
   if (assignment) return { node: assignment.ownerNode, direction: assignment.ownerDirection };
   if (pane?.directionHostOwner) return { node: pane.directionHostOwner, direction: agent?.direction || pane.direction };
 }
@@ -1485,7 +1485,7 @@ function closeChoice(title, machine, payload, allowed, { exited = false, directi
 function moveDestinations(item, machine) {
   if (!canWrite() || item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
   const assignment = directionAssignments.find((entry) =>
-    entry.executorNode === machine.id && entry.executorThread === item.thread
+    entry.executorNode === machine.id && entry.executorThread === (item.taskThread || item.thread)
     && entry.executorDirection === item.direction && (entry.active || executorPlacements)
     && Number.isSafeInteger(entry.revision));
   const ownerNode = assignment?.ownerNode ?? machine.id;
@@ -1525,7 +1525,7 @@ async function moveAgent(item, machine, destination) {
       const { task, revision, ownerNode, ownerDirection, executorDirection } = destination.assignment;
       request.destinationNode = destination.node;
       request.transfer = { task, revision, ownerNode, ownerDirection, executorDirection,
-        thread: item.thread, requestId: crypto.randomUUID() };
+        thread: item.taskThread || item.thread, requestId: crypto.randomUUID() };
     }
     await api('/api/move-agent', 'POST', request).catch((error) => {
       if (error.code !== 'agent-handoff-pending' && ![502, 504].includes(error.status)) throw error;

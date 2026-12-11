@@ -52,7 +52,7 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
         session: identity.session,
         pane: identity.pane,
         instance: caller.instance,
-        thread: caller.codex_thread,
+        thread: caller.thread,
         title: caller.title,
         message: message.to_owned(),
         submitted,
@@ -64,7 +64,7 @@ pub fn stage_report(paths: &Paths, server: &ServerIdentity, message: &str) -> Re
     })
 }
 
-fn ready(report: &Report, snapshot: &Snapshot, roles: &[PaneRole]) -> bool {
+fn ready(paths: &Paths, report: &Report, snapshot: &Snapshot, roles: &[PaneRole]) -> bool {
     let Some(sender) = roles.iter().find(|pane| {
         !pane.dead
             && !pane.is_expert()
@@ -82,47 +82,27 @@ fn ready(report: &Report, snapshot: &Snapshot, roles: &[PaneRole]) -> bool {
             && agent.target.session_id == sender.session
             && agent.base_state == BaseState::Idle
             && report.thread.is_none_or(|thread| {
-                agent
-                    .hook_session_id
-                    .as_deref()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    == Some(thread)
+                Session::verify(paths, agent).is_some_and(|session| session.thread == thread)
             })
             && agent.state_entered_at_unix_ms >= report.submitted
     })
 }
 
-fn owner_thread<'a>(
+fn owner_thread(
+    paths: &Paths,
     report: &Report,
-    snapshot: &'a Snapshot,
+    snapshot: &Snapshot,
     roles: &[PaneRole],
-) -> Option<&'a str> {
+) -> Option<Uuid> {
     let mut owners = roles.iter().filter(|pane| {
         !pane.dead
             && pane.is_expert()
             && pane.session == report.session
             && pane.direction == report.direction
     });
-    let owner = owners.next()?;
-    if owners.next().is_some() {
-        return None;
-    }
-    let agent = snapshot
-        .agents
-        .iter()
-        .find(|agent| {
-            live(agent)
-                && agent.kind == AgentKind::Codex
-                && agent.target.pane_id == owner.pane
-                && agent.target.window_id == owner.window
-                && agent.target.session_id == owner.session
-                && !agent.needs_hook_review()
-        })
-        .filter(|agent| interactive(agent))?;
-    agent
-        .hook_session_id
-        .as_deref()
-        .filter(|thread| Uuid::parse_str(thread).is_ok())
+    let owner = owners.next().filter(|_| owners.next().is_none())?;
+    let session = Session::by_pane(paths, snapshot, owner)?;
+    (!session.agent.needs_hook_review()).then_some(session.thread)
 }
 
 #[derive(Default)]
@@ -167,7 +147,7 @@ impl Delivery {
             .collect();
         let finished: HashSet<_> = pending
             .values()
-            .filter(|report| !report.finished && ready(report, snapshot, roles))
+            .filter(|report| !report.finished && ready(paths, report, snapshot, roles))
             .map(|report| report.id)
             .collect();
         if !expired.is_empty() || !finished.is_empty() {
@@ -197,7 +177,7 @@ impl Delivery {
                     && !self.retry.contains_key(&report.id)
             })
             .filter_map(|report| {
-                owner_thread(report, snapshot, roles).map(|thread| (report, thread))
+                owner_thread(paths, report, snapshot, roles).map(|thread| (report, thread))
             })
             .min_by_key(|(report, _)| report.submitted);
         let Some((pending, thread)) = next else {
@@ -208,7 +188,6 @@ impl Delivery {
                 .get(&pending.pane)
                 .is_some_and(|report| report.id == pending.id)
             {
-                let thread = Uuid::parse_str(thread).map_err(|error| error.to_string())?;
                 let direction =
                     Some(Uuid::parse_str(&pending.direction).map_err(|error| error.to_string())?);
                 Envelope::new(
@@ -232,7 +211,7 @@ impl Delivery {
                     pending.message.clone(),
                     None,
                 )
-                .queue(thread)?;
+                .queue(paths, server, thread)?;
                 saved.remove(&pending.pane);
             }
             Ok(())

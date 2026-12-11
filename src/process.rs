@@ -102,6 +102,59 @@ pub(crate) fn can_close_foreground(agent: &AgentProcess) -> bool {
         })
 }
 
+pub(crate) fn accepts_workflow_commands(agent: &AgentProcess) -> bool {
+    let aliases = agent_aliases();
+    matches_live_process(agent, |process| {
+        identify(process, &aliases) == Some(agent.kind)
+            && workflow_command(agent.kind, process.cmd())
+    })
+}
+
+fn workflow_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
+    match kind {
+        AgentKind::Antigravity => crate::dsh::is_antigravity_workbench_process(args),
+        AgentKind::Dsh => crate::dsh::is_workbench_process(args),
+        AgentKind::Pi => !args.iter().skip(1).any(|arg| {
+            let arg = arg.to_string_lossy();
+            matches!(
+                arg.as_ref(),
+                "-p" | "--print" | "--mode" | "--prompt" | "--export"
+            ) || arg.starts_with("--mode=")
+        }),
+        _ => interactive_command(kind, args),
+    }
+}
+
+pub(crate) fn agent_environment(
+    agent: &AgentProcess,
+    keys: &[&str],
+) -> Option<Vec<(String, String)>> {
+    let pid = Pid::from_u32(agent.fingerprint.pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_environ(UpdateKind::Always),
+    );
+    let process = system.process(pid)?;
+    if process_started_at(process) != agent.fingerprint.started_at_ticks {
+        return None;
+    }
+    Some(
+        process
+            .environ()
+            .iter()
+            .filter_map(|entry| {
+                let (key, value) = entry.to_str()?.split_once('=')?;
+                keys.contains(&key)
+                    .then(|| (key.to_owned(), value.to_owned()))
+            })
+            .collect(),
+    )
+}
+
 fn matches_live_process(agent: &AgentProcess, matches: impl FnOnce(&Process) -> bool) -> bool {
     let pid = Pid::from_u32(agent.fingerprint.pid);
     let mut system = System::new();
@@ -408,6 +461,7 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
     let mut system = System::new();
     let mut pid = Pid::from_u32(std::process::id());
     let mut child = None;
+    let mut managed_acp_backend = false;
     for _ in 0..64 {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
@@ -421,6 +475,9 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
             break;
         };
         if let Some(kind) = identify(process, &aliases) {
+            if managed_acp_backend && !crate::dsh::is_antigravity_workbench_process(process.cmd()) {
+                return Err("the Antigravity ACP tool has no verified Workbench terminal");
+            }
             if kind == AgentKind::Codex && is_shared_backend(kind, process.cmd()) {
                 // Shared servers own many threads. Read the environment of
                 // their immediate tool process, not a later shell's overrides.
@@ -439,7 +496,21 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
                     .map(|id| Some(DirectionCaller::CodexTool(id)))
                     .ok_or("could not verify the Codex tool thread");
             }
-            if !interactive_command(kind, process.cmd()) {
+            // AGY tools are children of the provider ACP process. Only its
+            // Workbench terminal wrapper owns a session. A standalone ACP
+            // process must never inherit a different caller's authority.
+            if kind == AgentKind::Antigravity
+                && process.cmd().get(1).is_some_and(|arg| arg == "acp")
+            {
+                let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
+                    break;
+                };
+                managed_acp_backend = true;
+                child = Some(pid);
+                pid = parent;
+                continue;
+            }
+            if !workflow_command(kind, process.cmd()) {
                 return Err("could not verify the calling agent");
             }
             return Ok(Some(DirectionCaller::Agent {
@@ -452,6 +523,9 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
         };
         child = Some(pid);
         pid = parent;
+    }
+    if managed_acp_backend {
+        return Err("the Antigravity ACP tool has no verified Workbench terminal");
     }
     Ok(None)
 }
