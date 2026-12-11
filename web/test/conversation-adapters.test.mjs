@@ -46,6 +46,26 @@ test('terminal adapters use the active cursor and reject drafts and startup over
   }
 });
 
+test('TraeX recognizes only the live working or thinking composer', () => {
+  const adapter = conversationAdapter('trae');
+  const prefix = '✦ Working… (5s • esc to interrupt)\n└ Tip: Use /review\n';
+  const active = { ...trae, text: prefix + trae.text, cursor: trae.cursor + 2 };
+  assert.equal(adapter.runningComposer(active), 'empty');
+  const thinking = active.text.replace('Working… (5s • esc to interrupt)',
+    'Thinking… (2m 31s · ↑ 10K tokens · esc to\n interrupt · thought for 1s)');
+  assert.equal(adapter.runningComposer({ ...active, text: thinking, cursor: active.cursor + 1 }), 'empty');
+  const draft = { ...active, text: active.text.replace('❯', '❯ Terminal draft'), x: 15 };
+  assert.equal(adapter.runningComposer(draft), 'draft');
+  const nativeQueue = draft.text.replace('  GPT · Context 100% left · /work', '  tab to queue message');
+  assert.equal(adapter.runningComposer({ ...draft, text: nativeQueue }), 'draft');
+  const clipped = active.text.replace('GPT · Context 100% left · /work', 'GPT · /work · Context 100…');
+  assert.equal(adapter.runningComposer({ ...active, text: clipped }), 'empty');
+  for (const state of [trae, { ...active, bracketed: false }, { ...active, cursorVisible: false },
+    { ...active, cursor: 1 }, { ...active, text: active.text.replace('❯', 'Approve command?') }]) {
+    assert.equal(adapter.runningComposer(state), null);
+  }
+});
+
 test('TraeX sign-in blocks the live chooser and leaves prior output, drafts and Hook Trust alone', async (t) => {
   const picker = await readFile(new URL('./fixtures/trae-sign-in.txt', import.meta.url), 'utf8');
   const wrapped = picker.replace('TRAE CLI', 'TRAE\n CLI').replace('ByteDance Employee', 'ByteDance\n Employee')

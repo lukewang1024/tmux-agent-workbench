@@ -6,6 +6,10 @@ const pageSize = 35;
 const maxImage = 1024 * 1024;
 const maxItem = 4 * 1024 * 1024;
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
+const turnId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const turnStates = new Map([
+  ['inProgress', 'running'], ['completed', 'finished'], ['failed', 'finished'], ['interrupted', 'stopped'],
+]);
 const messageTypes = "'userMessage', 'agentMessage'";
 const toolTypes = traeToolTypes.map((type) => "'" + type + "'").join(', ');
 const itemRows = `
@@ -67,6 +71,23 @@ function displayItem(item) {
 
 function timeOf(ms) {
   return Number.isSafeInteger(ms) && ms > 0 && ms <= 8.64e15 ? new Date(ms).toISOString() : undefined;
+}
+
+function latestTurn(db, thread) {
+  let row;
+  try {
+    row = db.prepare(`SELECT turn_id, rollout_ordinal, status FROM thread_turns
+      WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1`).get(thread);
+  } catch (error) {
+    // Some earlier projections only recorded thread_items.
+    if (/no such (?:table|column):/.test(error.message)) return null;
+    throw error;
+  }
+  const state = turnStates.get(row?.status);
+  if (!state || !turnId.test(row.turn_id)) return null;
+  const offset = row.rollout_ordinal * 2 + (state === 'running' ? 0 : 1);
+  if (Number.isSafeInteger(offset) && offset >= 0) return { id: row.turn_id, state, offset };
+  return null;
 }
 
 function historyPage(db, thread, before, visibleMessage) {
@@ -164,7 +185,7 @@ export async function hasTraeProjection(database, thread) {
   } finally { db.close(); }
 }
 
-export async function readTraeCanonical(thread, binding, { before, end, image, tool, visibleMessage, sentImages }) {
+export async function readTraeCanonical(thread, binding, { before, end, turn, image, tool, visibleMessage, sentImages }) {
   const unavailable = () => new Failure(image || tool ? 404 : 409, image ? 'Image is unavailable.'
     : tool ? 'Tool result is unavailable.' : 'Trae history no longer matches this thread.');
   if (binding?.id !== thread || !await binding.verify()) throw unavailable();
@@ -177,7 +198,8 @@ export async function readTraeCanonical(thread, binding, { before, end, image, t
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);
       const offset = row.ordinal == null ? 1 : row.ordinal + 2;
       if (Number.isSafeInteger(offset)) result = offset;
-    } else if (image) result = await historyImage(db, thread, image, { visibleMessage, sentImages });
+    } else if (turn) result = latestTurn(db, thread);
+    else if (image) result = await historyImage(db, thread, image, { visibleMessage, sentImages });
     else if (tool) result = historyTool(db, thread, tool);
     else {
       const { attachments, ...page } = historyPage(db, thread, before, visibleMessage);
@@ -187,7 +209,8 @@ export async function readTraeCanonical(thread, binding, { before, end, image, t
           if (paths && await sentImages(message, paths)) delete message.imageFallback;
         }
       }
-      result = page;
+      const latest = !before && latestTurn(db, thread);
+      result = latest ? { ...page, turn: latest } : page;
     }
   } catch (error) {
     if (error instanceof Failure) throw error;

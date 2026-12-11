@@ -152,6 +152,26 @@ for line in sys.stdin:
   };
 }
 
+test('Trae canonical history reports the bound turn and advances when interrupted', {
+  skip: !sqlite || !['linux', 'darwin'].includes(process.platform),
+}, async (t) => {
+  const { node, session, database } = await fixture(t, '0.221.0');
+  const page = () => node.transcript(session.instance_id, null, thread);
+  assert.equal((await page()).turn, undefined);
+  const db = new sqlite.DatabaseSync(database);
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE thread_turns (
+    thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL
+  )`);
+  const id = 'f7a27de3-936f-446e-9de1-797eaa1cfc00';
+  db.prepare('INSERT INTO thread_turns VALUES (?, ?, ?, ?)').run(thread, id, 1, 'inProgress');
+  db.prepare('INSERT INTO thread_turns VALUES (?, ?, ?, ?)').run(sibling, sibling, 12, 'inProgress');
+  const running = (await page()).turn;
+  assert.deepEqual(running, { id, state: 'running', offset: 2 });
+  db.prepare('UPDATE thread_turns SET status = ? WHERE turn_id = ?').run('interrupted', id);
+  assert.deepEqual((await page()).turn, { id, state: 'stopped', offset: running.offset + 1 });
+});
+
 test('Trae canonical image history reuses only the Workbench receipt for the exact sent paths', {
   skip: process.platform !== 'linux' || !sqlite,
 }, async (t) => {

@@ -2588,7 +2588,8 @@ function paintComposer() {
   const features = activeFeatures();
   const question = view.transcript.question;
   paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected });
-  const { inputBlock, inputReady, error: statusError, loading: statusLoading } = view.status || {};
+  const { inputBlock, inputReady, interruptReady, queueReady, terminalDraft, error: statusError, loading: statusLoading } = view.status || {};
+  const trae = active.kind === 'trae';
   const statusNotice = byId('chat-status-error');
   const statusMessage = byId('chat-status-error-message');
   const errorText = statusError ? t('chatStatusLoadFailed', { error: statusError }) : '';
@@ -2599,17 +2600,27 @@ function paintComposer() {
   const terminalInMode = active.pane.inMode;
   const terminalModeLabel = terminalInMode && terminalModeLabels.get(active.pane.terminalMode);
   const checksReadiness = checksComposerReadiness();
-  const hasDraft = Boolean(chatInput.value.trim() || chatState.draftImages(key).length);
+  const draftImages = chatState.draftImages(key);
+  const hasDraft = Boolean(chatInput.value.trim() || draftImages.length);
+  const traeTurn = view.transcript.turn;
+  const pending = chatState.settings(key).pending;
+  const queueableTrae = trae && active.state === 'working' && queueReady === true
+    && traeTurn?.state === 'running' && Boolean(traeTurn.id) && !draftImages.length && !pending;
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
-  const ready = !question && !inputBlock && (!checksReadiness || (inputReady === true && !statusError))
-    && writableStates.includes(active.state) && !terminalInMode;
-  if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
+  const ready = !question && !inputBlock && !terminalInMode
+    && (queueableTrae && !statusError || writableStates.includes(active.state)
+      && (!checksReadiness || (inputReady === true && !statusError)));
+  if (stopRequests.get(key)?.delivered && (!trae || stopRequests.get(key).finished)
+      && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
   const state = question || inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
   const working = state === 'working';
   const sendButton = byId('send');
   const changingSpeed = speedRequests.has(key);
+  const sendLabel = t(queueableTrae ? 'traeQueueNext' : 'send');
+  sendButton.setAttribute('aria-label', sendLabel);
+  sendButton.dataset.tooltip = sendLabel;
   sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
     || submitting || changingSpeed || disconnected || composerImages.pending(key);
   composerImages.paint(imageContext());
@@ -2619,18 +2630,24 @@ function paintComposer() {
   if (display.textContent !== label) display.textContent = label;
   const blocked = state === 'blocked';
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
-  const traeSignIn = active.kind === 'trae'
+  const traeSignIn = trae
     && (inputBlock === 'trae_sign_in' || (blocked && active.blockedReason === 'authentication'));
   const explanation = traeSignIn ? chatInputBlocks.trae_sign_in
     : Object.hasOwn(chatInputBlocks, inputBlock) ? chatInputBlocks[inputBlock] : null;
   const alreadyExplained = explanation && failed?.errorCode === explanation.error;
   const unreadableCodexInput = active.kind === 'codex' && checksReadiness && inputReady === false
     && !blocked && !statusError && !failed && writableStates.includes(active.state) && hasDraft;
-  byId('chat-blocked').hidden = Boolean(question) || !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput);
-  if (terminalInMode || blocked || unreadableCodexInput) {
+  const canStopTrae = !statusError && interruptReady === true && traeTurn?.state === 'running' && Boolean(traeTurn.id);
+  const waitingForTrae = trae && working && hasDraft && !queueableTrae && !pendingStop && !statusError && !disconnected;
+  const traeDraftInTerminal = trae && terminalDraft && hasDraft && !working && !blocked && !statusError;
+  byId('chat-blocked').hidden = Boolean(question)
+    || !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput || waitingForTrae || traeDraftInTerminal);
+  if (terminalInMode || blocked || unreadableCodexInput || waitingForTrae || traeDraftInTerminal) {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? terminalModeLabel || 'agentTerminalMode'
       : unreadableCodexInput ? 'agentCodexInputUnavailable'
+      : waitingForTrae ? canStopTrae ? 'traeWaitOrStop' : 'traeWaitOrTerminal'
+      : traeDraftInTerminal ? 'traeDraftInTerminal'
       : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
         account_ineligible: 'agentAccountIneligible', acp_unavailable: 'agentAcpUnavailable' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
@@ -2638,7 +2655,8 @@ function paintComposer() {
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() && !terminalModeLabel && inputBlock !== 'preview_focus'
-    && !traeSignIn && !unreadableCodexInput && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
+    && !traeSignIn && !unreadableCodexInput && !waitingForTrae && !traeDraftInTerminal
+    && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
   const exitMode = byId('chat-exit-mode');
   exitMode.hidden = !canWrite() || !terminalModeLabel;
   exitMode.disabled = disconnected || terminalModeRequests.has(active.node + '/' + active.pane.key);
@@ -2646,7 +2664,7 @@ function paintComposer() {
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
   stop.hidden = !features.interrupt || (!working && !pendingStop) || terminalInMode;
-  stop.disabled = pendingStop || submitting || disconnected;
+  stop.disabled = pendingStop || submitting || disconnected || (trae && !canStopTrae);
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
   stop.dataset.tooltip = stopLabel;
@@ -2785,6 +2803,9 @@ function refreshChatStatus(force = false) {
       observed.settingsReady = settings.settingsReady;
       if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
+      observed.interruptReady = settings.interruptReady;
+      observed.queueReady = settings.queueReady;
+      observed.terminalDraft = settings.terminalDraft;
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
     .catch((error) => {
@@ -2803,19 +2824,35 @@ function resizeComposer() {
   chatInput.style.height = chatInput.scrollHeight + 'px';
 }
 
-async function stopAgent() {
+function stopAgent() {
   const stop = byId('stop-agent');
   if (stop.hidden || stop.disabled || !active) return;
+  const target = chatTarget();
+  const view = chatSession.view;
   const key = conversationKey();
-  if (stopRequests.has(key)) return;
   const turn = chatSession.transcript?.key === key ? chatSession.transcript.turn : null;
+  const trae = active.kind === 'trae';
+  const current = () => signedIn && route === 'agents' && supportsChat() && conversationKey() === key
+    && (!trae || chatSession.view === view && active.id === target.agent && active.pane.key === target.pane);
+  const sameTurn = () => current() && !disconnected && canWrite() && view.transcript.turn?.id === turn.id
+    && view.transcript.turn?.state === 'running';
+  if (trae && (!turn?.id || !sameTurn())) return;
+  return submitStop({ key, target, turn, current, sameTurn, trae });
+}
+
+async function submitStop({ key, target, turn, current, sameTurn, trae }) {
+  if (stopRequests.has(key)) return;
   const request = { turn, delivered: false, finished: false };
-  const current = () => signedIn && route === 'agents' && supportsChat() && conversationKey() === key;
   stopRequests.set(key, request);
   paintComposer();
   let receipt;
   try {
-    receipt = await api('/api/interrupt', 'POST', { ...chatTarget(), turnId: turn?.state === 'running' ? turn.id : undefined });
+    if (trae) {
+      const release = rightPanel.releaseInput(target);
+      if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+      if (!sameTurn()) throw new Error(t('chatSendTargetChanged'));
+    }
+    receipt = await api('/api/interrupt', 'POST', { ...target, turnId: turn?.state === 'running' ? turn.id : undefined });
   } catch (error) {
     if (stopRequests.get(key) !== request) return;
     stopRequests.delete(key);
@@ -2823,6 +2860,7 @@ async function stopAgent() {
       paintComposer();
       toast(error.message);
       loadHistory();
+      if (trae) refreshChatStatus(true);
     }
     return;
   }
@@ -2834,6 +2872,7 @@ async function stopAgent() {
     paintComposer();
     refresh();
     loadHistory();
+    if (trae) refreshChatStatus(true);
   }
   setTimeout(() => {
     if (stopRequests.get(key) !== request) return;
@@ -4460,8 +4499,9 @@ function discardFailedDelivery(entry, event) {
 
 function paintDelivery(article, entry) {
   const slot = article.querySelector('.delivery-slot');
-  if (article.dataset.deliveryState !== entry.state) {
-    article.dataset.deliveryState = entry.state;
+  const state = entry.state === 'sent' && entry.queued ? 'queued' : entry.state;
+  if (article.dataset.deliveryState !== state) {
+    article.dataset.deliveryState = state;
     slot.replaceChildren();
     if (entry.state === 'failed') {
       const retry = button(t('retrySend'), 'plain delivery-retry', () => send(entry.text, entry));
@@ -4474,6 +4514,8 @@ function paintDelivery(article, entry) {
       indicator.setAttribute('aria-label', t('messageSending'));
       indicator.dataset.tooltip = t('messageSending');
       slot.append(indicator);
+    } else if (state === 'queued') {
+      slot.append(make('span', 'delivery-queued', t('traeMessageQueued')));
     }
   }
   const retry = slot.querySelector('.delivery-retry');
@@ -4491,7 +4533,8 @@ function paintOutgoing() {
   status('chat-error', failed?.error);
   byId('chat-delivery-error').hidden = !failed;
   byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable',
-    'agent_terminal_draft', 'agent_composer_unavailable', ...chatInputBlockErrors].includes(failed?.errorCode);
+    'agent_terminal_draft', 'agent_composer_unavailable', 'trae_queue_unavailable', 'trae_queue_unconfirmed',
+    ...chatInputBlockErrors].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -4670,6 +4713,8 @@ async function send(text = chatInput.value, retry = null) {
   if (!retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text, view);
 
+  const queueTurnId = active.kind === 'trae' && active.state === 'working'
+    && view.status?.queueReady === true && view.transcript.turn?.state === 'running' ? view.transcript.turn.id : undefined;
   const operation = chatSession.begin(view);
   if (!operation) return;
   hideSuggestions();
@@ -4684,7 +4729,7 @@ async function send(text = chatInput.value, retry = null) {
     const { pending } = chatState.settings(operation.key);
     const now = chatSession.transcript;
     const delivery = chatState.beginDelivery(operation.key, {
-      text, images, quote, previous, settings: (features.model || features.permission) ? pending : undefined,
+      text, images, quote, previous, queueTurnId, settings: (features.model || features.permission) ? pending : undefined,
       after: operation.target.thread && now.loaded ? now.latest + 1 : null,
       replaceDraft: !retry && chatState.draftVersion(operation.key) === draftVersion && chatInput.value === text,
     });
@@ -4704,8 +4749,9 @@ async function send(text = chatInput.value, retry = null) {
       if (!chatSession.isCurrent(operation)) throw new Error(t('chatSendTargetChanged'));
       if (!released) throw new Error(t('chatTerminalReleaseUnconfirmed'));
     }
-    const receipt = await api('/api/prompt', 'POST', {
+    const receipt = await api(entry.queueTurnId ? '/api/queue-prompt' : '/api/prompt', 'POST', {
       ...operation.target, text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings,
+      ...(entry.queueTurnId && { queueTurnId: entry.queueTurnId }),
       ...(images.length && { images: images.map(({ mime, content }) => ({ mime, content })) }),
     });
     if (!chatSession.owns(operation)) return;
@@ -4720,7 +4766,7 @@ async function send(text = chatInput.value, retry = null) {
   } catch (error) {
     if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code)) return;
     if (chatSession.isCurrent(operation)) {
-      if (chatInputBlockErrors.includes(error.code)) refreshChatStatus(true);
+      if (chatInputBlockErrors.includes(error.code) || error.code?.startsWith('trae_queue_')) refreshChatStatus(true);
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();
@@ -5715,7 +5761,8 @@ function mountChatTerminal(source) {
     onClose() {
       const settings = activeChatStatus();
       if (active?.pane.inMode) refresh();
-      if (settings?.inputBlock || (checksComposerReadiness() && settings?.inputReady !== true)) refreshChatStatus(true);
+      if (settings?.inputBlock || settings?.terminalDraft || (active?.kind === 'trae' && active?.state === 'working')
+          || (checksComposerReadiness() && settings?.inputReady !== true)) refreshChatStatus(true);
     },
   }, source);
   if (terminal.picker) {

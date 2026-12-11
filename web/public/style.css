@@ -614,7 +614,9 @@ a.kanban-task-source { color: var(--accent); }
 .delivery-slot { position: absolute; inset-inline-end: 100%; inset-block-end: 0; display: grid; justify-items: center; inline-size: 24px; }
 .delivery-pending { display: grid; place-items: center; flex: none; width: 18px; height: 18px; margin-block-end: 5px; border-radius: 50%; }
 :is(.delivery-pending, .operation-pending)::before { content: ""; width: 13px; height: 13px; border: 1.5px solid var(--muted); border-inline-end-color: transparent; border-radius: 50%; }
-[data-delivery-state="failed"] .delivery-slot { position: static; display: flex; justify-content: flex-end; gap: 4px; inline-size: auto; }
+[data-delivery-state="failed"] .delivery-slot,
+[data-delivery-state="queued"] .delivery-slot { position: static; display: flex; justify-content: flex-end; gap: 4px; inline-size: auto; }
+.delivery-queued { padding: 2px 8px; color: var(--muted); font-size: 11px; }
 .delivery-slot .plain { min-height: 28px; font-size: 12px; }
 .delivery-slot .delivery-delete { color: var(--danger); }
 @media (pointer: coarse) {

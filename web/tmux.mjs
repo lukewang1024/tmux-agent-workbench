@@ -12,6 +12,8 @@ import { sessionControl } from './local-agent-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
+import { readTraeCanonical } from './trae-history.mjs';
+import { enqueueTraePrompt } from './trae-queue.mjs';
 import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
   traeQuestionAnswers, traeQuestionFailure, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
@@ -135,11 +137,15 @@ function matchesThread(agent, thread) {
   return agent.thread === (thread ?? null) || Boolean(agent.threadAlias && agent.threadAlias === thread);
 }
 
-function promptFingerprint(text, images, settings) {
+function promptFingerprint(text, images, settings, queueTurnId) {
   // Labels belong to the browser's presentation. These are the settings the node can apply.
   const { model, effort, permission } = settings ?? {};
-  return createHash('sha256').update(JSON.stringify([text, imageFingerprint(images), model, effort, permission])).digest('hex');
+  return createHash('sha256').update(JSON.stringify([text, imageFingerprint(images), model, effort, permission, queueTurnId])).digest('hex');
 }
+
+const traeQueueVersions = new Set(['0.211.1', '0.221.0']);
+const traeQueueUnavailable = () => new Failure(409, 'TraeX cannot queue this draft now. Wait for the turn to finish or check the terminal.', 'trae_queue_unavailable');
+const traeComposerCanStop = (composer) => composer === 'empty' || composer === 'placeholder';
 
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
@@ -261,6 +267,7 @@ export class LocalNode {
   agentProcesses = new WeakMap();
   terminalCatalog = modelCatalogCache();
   terminalControls = new Set();
+  traeStopReceipts = new Map();
   agentHistories = new WeakMap();
   agentTraeProfiles = new WeakMap();
   promptReceipts = new Map();
@@ -280,6 +287,7 @@ export class LocalNode {
     this.core = core || 'tmux-agent-workbench';
     const socketId = createHash('sha256').update(this.socket || '').digest('hex').slice(0, 16);
     this.historySourcesPath = join(workbenchState, 'direction-history-' + socketId + '.json');
+    this.traeQueueReceipts = join(workbenchState, 'trae-queue-receipts');
     this.usageCommand = usage;
     this.observeSnapshot = observeSnapshot;
     this.sharedTasks = sharedTasks;
@@ -1280,17 +1288,20 @@ export class LocalNode {
     }
   }
 
-  async sendPrompt(agentId, thread, text, paneKey, requestId, settings, encodedImages) {
+  async sendPrompt(agentId, thread, text, paneKey, requestId, settings, encodedImages, queueTurnId) {
     const images = decodePromptImages(encodedImages);
     if (typeof text !== 'string' || (!text.trim() && !images.length) || Buffer.byteLength(text) > 16_384
         || /[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]/.test(text)) {
       throw new Failure(400, 'Enter a text message under 16 KB.');
     }
     if (requestId != null && !hasThread(requestId)) throw new Failure(400, 'Invalid message request ID.');
+    if (queueTurnId !== undefined && (!hasThread(queueTurnId) || !hasThread(requestId))) {
+      throw new Failure(400, 'Invalid TraeX queue request.');
+    }
     if (!requestId) return this.deliverPrompt(agentId, thread, text, paneKey, settings, images);
     const receiptKey = requestId.toLowerCase();
     const target = { agentId, paneKey, thread: thread ?? null };
-    const fingerprint = promptFingerprint(text, images, settings);
+    const fingerprint = promptFingerprint(text, images, settings, queueTurnId);
     const previous = this.promptReceipts.get(receiptKey);
     if (previous) {
       if (previous.target.agentId !== agentId || previous.target.paneKey !== paneKey || previous.fingerprint !== fingerprint
@@ -1302,7 +1313,7 @@ export class LocalNode {
     const receipt = { target, fingerprint, complete: false };
     const delivery = this.deliverPrompt(agentId, thread, text, paneKey, settings, images, (entry) => {
       if (!target.thread && !entry.thread) receipt.unboundProcess = this.agentProcesses.get(entry);
-    });
+    }, queueTurnId && { turnId: queueTurnId, requestId, fingerprint });
     receipt.delivery = delivery;
     this.promptReceipts.set(receiptKey, receipt);
     try {
@@ -1335,11 +1346,15 @@ export class LocalNode {
     return receipt.boundThread === thread;
   }
 
-  async deliverPrompt(agentId, thread, text, paneKey, settings, images, bind) {
+  async deliverPrompt(agentId, thread, text, paneKey, settings, images, bind, queue) {
     const entry = await this.chatAgent(agentId, thread, paneKey);
     bind?.(entry);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');
+    if (queue) {
+      if (adapter.history !== 'trae' || images.length || settings?.model || settings?.permission) throw traeQueueUnavailable();
+      return this.queueTraeTurn(entry, text, queue, adapter);
+    }
     const features = entry.chatFeatures || adapter.features;
     if (images.length && !features.images || settings?.model && !features.model || settings?.permission && !features.permission) {
       throw new Failure(400, 'Use the Agent terminal for this attachment or setting.');
@@ -1514,6 +1529,107 @@ export class LocalNode {
     return turn?.state === 'running' ? { turn } : {};
   }
 
+  async interruptTraeTurn(entry, { turnId }, adapter) {
+    const unavailable = () => new Failure(409, 'This TraeX turn can no longer be stopped from chat. Check the Agent terminal.', 'trae_stop_unavailable');
+    const unconfirmed = () => new Failure(503, 'Could not confirm the TraeX stop request. Check the Agent terminal before trying again.', 'trae_stop_unconfirmed');
+    const { pane, thread } = entry;
+    if (!hasThread(turnId) || !hasThread(thread) || pane.inMode || this.terminalControls.has(pane.key)) throw unavailable();
+    const key = [entry.id, pane.key, thread, turnId].join('/');
+    const previous = this.traeStopReceipts.get(key);
+    if (previous) {
+      if (!previous.delivered) throw unconfirmed();
+      return { turn: previous.turn };
+    }
+    if (entry.state !== 'working') throw unavailable();
+    const process = this.agentProcesses.get(entry);
+    this.terminalControls.add(pane.key);
+    try {
+      const current = await this.chatAgent(entry.id, thread, pane.key);
+      if (current.state !== 'working' || current.kind !== entry.kind || current.pane.inMode
+          || !sameProcessFingerprint(this.agentProcesses.get(current), process)) throw unavailable();
+      const source = this.agentHistories.get(current);
+      if (source?.format !== 'trae-canonical') throw unavailable();
+      const turn = await readTraeCanonical(thread, source.binding, { turn: true }).catch(() => null);
+      if (turn?.id !== turnId || turn.state !== 'running') throw unavailable();
+      const screen = await this.agentScreen(current.pane).catch(() => null);
+      if (!screen || !screen.bracketed || !traeComposerCanStop(adapter.runningComposer(screen))) throw unavailable();
+      // Recheck the active turn after reading the screen. The tmux format
+      // guards the pane, terminal mode and editor position at delivery time.
+      const latest = await readTraeCanonical(thread, source.binding, { turn: true }).catch(() => null);
+      if (latest?.id !== turn.id || latest.state !== 'running') throw unavailable();
+      const target = current.pane;
+      const [server, started, , owner] = target.key.split('.');
+      const where = '#{session_id}.#{window_id}.#{pid}.#{start_time}.#{pane_id}.#{pane_pid}'
+        + '.#{cursor_x}.#{cursor_y}.#{pane_width}.#{bracket_paste_flag}.#{pane_in_mode}';
+      const exact = [target.session, target.window, server, started, target.pane, owner, screen.x, screen.cursor, screen.cols, 1, 0].join('.');
+      const receipt = { turn, delivered: false };
+      this.traeStopReceipts.set(key, receipt);
+      if (this.traeStopReceipts.size > 256) this.traeStopReceipts.delete(this.traeStopReceipts.keys().next().value);
+      const result = await this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:' + where + ',' + exact + '}',
+        'send-keys -t ' + target.pane + ' Escape ; display-message -p workbench-stop-sent',
+        'display-message -p workbench-stop-skipped']).catch(() => '');
+      if (result.trim() === 'workbench-stop-skipped') {
+        this.traeStopReceipts.delete(key);
+        throw unavailable();
+      }
+      if (result.trim() !== 'workbench-stop-sent') throw unconfirmed();
+      receipt.delivered = true;
+      return { turn };
+    } finally {
+      this.terminalControls.delete(pane.key);
+      this.recentSnapshot = null;
+    }
+  }
+
+  traeQueueExecutable(entry) {
+    const process = this.agentProcesses.get(entry);
+    const source = this.agentHistories.get(entry);
+    const executable = process?.executable;
+    if (source?.format === 'trae-canonical' && traeQueueVersions.has(source.cliVersion) && executable
+        && isAbsolute(executable) && /^trae(?:x|cli)?(?:-[a-z0-9._-]+)?$/i.test(basename(executable))) return executable;
+  }
+
+  async queueTraeTurn(entry, text, { turnId, requestId, fingerprint }, adapter) {
+    const { pane, thread } = entry;
+    if (!hasThread(thread) || this.terminalControls.has(pane.key)) {
+      throw new Failure(409, 'The TraeX target is unavailable or already has an input operation.');
+    }
+    this.terminalControls.add(pane.key);
+    try {
+      return await enqueueTraePrompt({
+        directory: this.traeQueueReceipts, requestId, thread, text,
+        fingerprint: [entry.id, pane.key, thread, fingerprint].join('/'),
+        prepare: async () => {
+          const process = this.agentProcesses.get(entry);
+          const source = this.agentHistories.get(entry);
+          const executable = this.traeQueueExecutable(entry);
+          if (!executable) throw traeQueueUnavailable();
+          const current = await this.chatAgent(entry.id, thread, pane.key);
+          const live = this.agentHistories.get(current);
+          if (current.thread !== thread || current.state !== 'working' || current.pane.inMode
+              || !sameProcessFingerprint(this.agentProcesses.get(current), process)
+              || this.traeQueueExecutable(current) !== executable || live.binding.database !== source.binding.database) throw traeQueueUnavailable();
+          const cwd = dirname(live.binding.database);
+          const profile = this.agentTraeProfiles.get(current);
+          const env = { ...this.env, TRAECLI_HOME: cwd };
+          const get = profile ? (key) => profile[key] : await processEnvironment(process.pid, this.env);
+          const home = get('TRAE_HOME');
+          if (home && isAbsolute(home)) env.TRAE_HOME = home;
+          else delete env.TRAE_HOME;
+          const after = await this.history.endOffset(thread, live.filename, live.binding).catch(() => undefined);
+          const screen = await this.agentScreen(current.pane).catch(() => null);
+          if (!screen || !adapter.runningComposer(screen)) throw traeQueueUnavailable();
+          const turn = await readTraeCanonical(thread, live.binding, { turn: true }).catch(() => null);
+          if (turn?.id !== turnId || turn.state !== 'running') throw traeQueueUnavailable();
+          return { executable, cwd, env, after };
+        },
+      });
+    } finally {
+      this.terminalControls.delete(pane.key);
+      this.recentSnapshot = null;
+    }
+  }
+
   models() {
     if (this.recentModels?.until > Date.now()) return this.recentModels.task;
     const task = readModels(this.env).catch((error) => {
@@ -1597,7 +1713,11 @@ export class LocalNode {
     const effort = current?.effortLabelKey === 'modelMode' ? status?.variant : status?.effort ?? status?.variant;
     const model = profile?.fixedModel || current?.id || status?.model;
     const speedModes = observation?.speedModes ?? adapter.controls?.speeds?.(status, current, profile);
-    return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
+    const composer = screen && adapter.read(screen);
+    const running = entry.state === 'working' && screen && adapter.runningComposer?.(screen);
+    return { inputReady: observation?.inputReady ?? Boolean(composer != null && (!adapter.runningComposer || composer !== 'draft')),
+      ...(adapter.runningComposer && { interruptReady: traeComposerCanStop(running), queueReady: Boolean(running && this.traeQueueExecutable(entry)),
+        terminalDraft: composer === 'draft' }),
       ...(inputBlock !== undefined && { inputBlock }),
       ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
         effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
@@ -2503,6 +2623,10 @@ export class LocalNode {
       case 'file-download': return this.previewFile({ ...args, download: { offset: args.offset, version: args.version } });
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
       case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
+      case 'queue-prompt': {
+        if (!hasThread(args.queueTurnId)) throw new Failure(400, 'Invalid TraeX queue request.');
+        return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images, args.queueTurnId);
+      }
       case 'interrupt': return this.interrupt(args);
       case 'chat-settings': return this.settings(args);
       case 'change-chat-settings': return this.changeSettings(args);

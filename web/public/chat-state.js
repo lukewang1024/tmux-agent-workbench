@@ -375,7 +375,7 @@ export class ChatState {
     // Codex may record several inputs as one user message. Keep unmatched
     // receipts for reconciliation, but do not leave them below later history.
     const time = Date.parse(lastUser.time);
-    return entries.filter((entry) => entry.state !== 'sent' ||
+    return entries.filter((entry) => entry.state !== 'sent' || entry.queued ||
       (Number.isSafeInteger(entry.after) ? lastUser.id < entry.after : !(time >= entry.startedAt)));
   }
 
@@ -385,11 +385,16 @@ export class ChatState {
       entry.state === 'failed' && entry.text === text && entry.match === match && sameImages(entry.images, images));
   }
 
-  beginDelivery(key, { text, images = [], quote, previous, settings, after, replaceDraft }) {
+  beginDelivery(key, { text, images = [], quote, previous, settings, queueTurnId, after, replaceDraft }) {
     const entries = this.deliveries(key);
     if (previous && (previous.state !== 'failed' || !entries.includes(previous))) return null;
     const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
-      ...(images.length && { images }), ...(quote && { quote }) };
+      ...(images.length && { images }), ...(quote && { quote }), ...(queueTurnId && { queueTurnId }) };
+    if (entry.queueUnavailable) {
+      if (queueTurnId) entry.queueTurnId = queueTurnId;
+      else delete entry.queueTurnId;
+      delete entry.queueUnavailable;
+    }
     // A retry uses the original payload even if a newer setting is queued.
     if (!Object.hasOwn(entry, 'settings')) entry.settings = settings ? { ...settings } : null;
     entry.state = 'sending';
@@ -404,9 +409,10 @@ export class ChatState {
     return { entry, clearDraft };
   }
 
-  sent(entry, { after, submittedAt }) {
+  sent(entry, { after, submittedAt, queued }) {
     if (!this.deliveries(entry.key).includes(entry)) return;
     entry.state = 'sent';
+    if (queued === true) entry.queued = true;
     if (Number.isSafeInteger(after) && after >= 0) entry.after = after;
     if (Number.isFinite(submittedAt)) entry.startedAt = submittedAt;
     this.#persist(deliveryPrefix + entry.id, entry);
@@ -418,6 +424,9 @@ export class ChatState {
     entry.state = 'failed';
     entry.error = message;
     entry.errorCode = code;
+    // The connector only reports this code before creating a native queue
+    // attempt. Keep the turn and request ID for every ambiguous outcome.
+    if (entry.queueTurnId && code === 'trae_queue_unavailable') entry.queueUnavailable = true;
     this.#persist(deliveryPrefix + entry.id, entry);
     if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
     else this.#syncUnsent(entry.key);

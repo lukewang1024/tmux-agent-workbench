@@ -61,6 +61,25 @@ function trae(screen) {
   return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
 }
 
+function traeRunningComposer(screen) {
+  const { text, cursor, x, cursorVisible, bracketed } = screen;
+  if (!bracketed || cursorVisible === false || !Number.isInteger(cursor) || !Number.isInteger(x)) return null;
+  const raw = text.split('\n');
+  const view = { raw, rows: raw.map(stripStyle), cursor, x };
+  const box = frame(view, ...traeBorders) || frame(view, traeTop, border);
+  if (!box) return null;
+  // Trae replaces its usual model footer with the native queue shortcut
+  // while the editor contains a draft.
+  const composer = trae(view) || (imagePrefix.test(box.lines[0])
+    && /^[ \t]*tab to queue message\s*$/i.test(box.footer) ? 'draft' : null);
+  if (!composer) return null;
+  // The active turn hint directly precedes the live editor. A mention in
+  // history, the shortcuts list or a question/approval overlay is insufficient.
+  const status = view.rows.slice(Math.max(0, box.before - 4), box.before).join('\n').trimEnd();
+  return /(?:^|\n)[ \t]*[◆◈❖⋄✧✦][ \t]+(?:Working|Thinking)(?:…|\.\.\.)[ \t]*\([^()]*\besc\s+to\s+interrupt\b[^()]*\)(?:\n[ \t]*└ Tip:[^\n]*(?:\n[ \t]+[^\n]+)*)?$/i.test(status)
+    ? composer : null;
+}
+
 function traeImageDraft(screen) {
   const rows = screenRows(screen);
   const view = { rows, cursor: screen.cursor };
@@ -117,7 +136,7 @@ function imageDraft(screen, prompt) {
 }
 
 function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
-  ownedImageDraft, inputBlock, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
+  ownedImageDraft, inputBlock, runningComposer, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
   operations = {}, features = {} } = {}) {
   return Object.freeze({
     mode: 'terminal', history, session, cursorProbe, permissions, controls,
@@ -133,6 +152,7 @@ function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, im
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
     ...(ownedImageDraft && { ownedImageDraft }),
     ...(inputBlock && { inputBlock }),
+    ...(runningComposer && { runningComposer }),
     send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
   });
@@ -202,7 +222,7 @@ function traeFooter(box) {
   const nativeMode = /^\s*(?:▧ (Workspace Edit)|⛉ (Auto) Mode|☢ (Full Access))(?:\s|$)/iu.exec(permissions || '');
   // With no context usage (e.g. before the first turn), the permission row
   // distinguishes Trae's workspace status from unrelated composer output.
-  const nativeContext = / · Context (?:\d+% left|—)$/u.test(status);
+  const nativeContext = / · Context (?:\d+% left|—|[\d%a-z ]*…)$/u.test(status);
   if (current && (nativeMode || current[2] || nativeContext)) return { current, nativeMode };
 }
 
@@ -435,7 +455,8 @@ const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImage
     const draft = traeImageDraft(screen);
     return draft && !draft.literal ? draft.labels.length : null;
   },
-  permissions: traePermissions, controls: traeControls, operations: { changeSettings: 'changeTerminalSettings' } });
+  permissions: traePermissions, controls: traeControls, runningComposer: traeRunningComposer,
+  features: { interrupt: true }, operations: { changeSettings: 'changeTerminalSettings', interrupt: 'interruptTraeTurn' } });
 const codex = Object.freeze({
   mode: 'native', history: 'codex', hookThread: true,
   features: Object.freeze({ images: true, model: true, permission: true, speed: true,

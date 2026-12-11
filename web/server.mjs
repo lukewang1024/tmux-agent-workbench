@@ -49,7 +49,7 @@ const diagramLibrary = '/vendor/mermaid.js';
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
   'acknowledge-done', 'add-subdirection', 'answer-chat-question', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
-  'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
+  'pin', 'prompt', 'prompt-with-images', 'queue-prompt', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
 
@@ -1342,7 +1342,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', operation, { agent, thread, pane, kind, summary }));
     }
     const chatOperation = {
-      '/api/prompt': 'prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
+      '/api/prompt': 'prompt', '/api/queue-prompt': 'queue-prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
       '/api/chat-question': 'answer-chat-question',
       '/api/chat-permission': 'change-chat-permission', '/api/chat-command': 'slash-command', '/api/chat-speed': 'change-chat-speed',
       '/api/chat-commands': 'chat-capabilities', '/api/terminal-mode': 'exit-terminal-mode',

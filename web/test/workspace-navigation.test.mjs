@@ -15,7 +15,7 @@ import { runConnector } from '../connector.mjs';
 import { conversationAdapter } from '../conversation-adapters.mjs';
 import { workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
-import { Store } from '../state.mjs';
+import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const require = createRequire(import.meta.url);
@@ -4778,6 +4778,126 @@ test('recorded skills open in the side panel on demand on desktop and touch', {
       await messages.getByText('Use $example to run the original check.').waitFor();
     } finally { await page.close(); }
   }
+});
+
+for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or resends a draft on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'trae-runtime', kind: 'trae', title: 'Trae runtime fixture', chat: true, conversation: 'terminal',
+    chatFeatures: { interrupt: true }, thread: randomUUID(), pane };
+  let turn = { id: randomUUID(), state: 'running', offset: 10 };
+  let interruptReady = true;
+  let queueReady = true;
+  let queueFailure = 'trae_queue_unconfirmed';
+  let stopFailure = true;
+  let terminalDraft = false;
+  const queues = [];
+  const stops = [];
+  const sends = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'queue-prompt') {
+      queues.push(args);
+      if (queueFailure) throw new Failure(503, 'Queue was not confirmed', queueFailure);
+      return { queued: true, submittedAt: Date.now() };
+    }
+    if (method === 'interrupt') {
+      stops.push(args);
+      if (stopFailure) throw new Failure(409, 'Check the Agent terminal before stopping', 'trae_stop_unavailable');
+      const interrupted = turn;
+      turn = { ...turn, state: 'stopped', offset: turn.offset + 1 };
+      terminalDraft = mobile;
+      return { turn: interrupted };
+    }
+    if (method === 'prompt') {
+      sends.push(args);
+      return { submittedAt: Date.now() };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (['/api/session', '/api/interrupt', '/api/queue-prompt', '/api/prompt'].includes(path)) return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
+      agents: [{ ...agent, state: turn.state === 'running' ? 'working' : 'done' }],
+    }] } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null, turn } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !terminalDraft, interruptReady, queueReady, terminalDraft } });
+    return route.fulfill({ json: {} });
+  });
+  const input = page.locator('#chat-input');
+  const stop = page.locator('#stop-agent');
+  const send = page.locator('#send');
+  const click = (button) => mobile ? button.tap() : button.click();
+  const open = async () => {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+  };
+  try {
+    await open();
+    await page.locator('#stop-agent:enabled').waitFor();
+    assert.equal(await send.isVisible(), false);
+    await input.fill('Queue me once');
+    await page.locator('#send:enabled').waitFor();
+    assert.equal(await send.getAttribute('aria-label'), 'Queue for the next turn');
+    assert.equal(await stop.isEnabled(), true);
+    await click(send);
+    await page.getByText('Queue was not confirmed', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Queue me once');
+
+    turn = { ...turn, state: 'finished', offset: 11 };
+    queueReady = false;
+    await open();
+    await page.locator('#send:enabled').waitFor();
+    queueFailure = '';
+    await click(page.getByRole('button', { name: 'Retry', exact: true }));
+    await page.getByText('Queued in TraeX', { exact: true }).waitFor();
+    assert.equal(queues.length, 2);
+    assert.equal(queues[0].requestId, queues[1].requestId);
+    assert.equal(queues[0].queueTurnId, turn.id);
+    assert.equal(queues[1].queueTurnId, turn.id);
+    assert.equal(sends.length, 0);
+
+    turn = { id: randomUUID(), state: 'running', offset: 18 };
+    await open();
+    await page.locator('#stop-agent:enabled').waitFor();
+    await input.fill('Continue after Stop');
+    assert.equal(await send.isDisabled(), true);
+    await page.getByText('Wait for this TraeX turn to finish, or stop it to send your draft.').waitFor();
+    await click(stop);
+    await page.getByText('Check the Agent terminal before stopping', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Continue after Stop');
+    assert.equal(await send.isDisabled(), true);
+    stopFailure = false;
+    await click(stop);
+    if (mobile) {
+      await page.getByText('TraeX has a draft in Terminal. Save or clear it there, then send your chat draft.').waitFor();
+      assert.equal(await page.locator('#chat-open-terminal').isVisible(), true);
+      assert.equal(await send.isDisabled(), true);
+      terminalDraft = false;
+    }
+    await page.locator('#send:enabled').waitFor();
+    assert.equal(await input.inputValue(), 'Continue after Stop');
+    assert.deepEqual(stops.map(({ turnId }) => turnId), [turn.id, turn.id]);
+    assert.ok(stops.every(({ thread, pane: key }) => thread === agent.thread && key === pane.key));
+    await click(send);
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+    assert.deepEqual(sends.map(({ text }) => text), ['Continue after Stop']);
+
+    turn = { id: randomUUID(), state: 'running', offset: 24 };
+    interruptReady = false;
+    await open();
+    await input.fill('Keep while terminal has focus');
+    await page.getByText('Wait for this TraeX turn to finish, or check its input in Terminal. Your draft is saved.').waitFor();
+    assert.equal(await stop.isDisabled(), true);
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(stops.length, 2);
+  } finally { await page.close(); }
 });
 
 test('a working Codex conversation shows and dismisses tmux command output without losing its draft', {

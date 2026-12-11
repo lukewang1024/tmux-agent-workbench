@@ -186,7 +186,7 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
         const meta = await rolloutMetadata(file);
         const primary = primaryRollout(meta);
         if (meta?.id === id && (!interactiveOnly || primary && traeThreadMatches(meta, id))) {
-          matches.set(id, { id, filename, primary, hint, paginated: traePaginated(meta) });
+          matches.set(id, { id, filename, primary, hint, paginated: traePaginated(meta), cliVersion: meta.cli_version });
         }
       } catch {
         // The process can replace or close the rollout during observation.
