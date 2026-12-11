@@ -695,6 +695,7 @@
     "exitTerminalMode": "退出 tmux 模式",
     "agentTerminalMode": "退出 tmux 的终端模式后即可发送。如果正在查看终端历史，请在终端点 Esc 退出。",
     "agentAuthentication": "此会话需要登录或配置 API 凭据。请在终端查看具体要求。",
+    "agentTraeSignIn": "请在终端登录 TraeX 后继续。",
     "agentAccountIneligible": "当前账号未通过服务商的资格检查。请在终端查看详情。",
     "agentAcpUnavailable": "此 ACP 会话已转为只读。请打开一个新智能体继续。",
     "agentHookReview": "请到 Agent 终端确认新增或变更的 Hook。",

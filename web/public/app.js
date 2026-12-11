@@ -2563,11 +2563,12 @@ function checksComposerReadiness() {
   return machines.some((node) => node.id === active?.node && node.chatInputReadiness);
 }
 
-const codexInputBlocks = {
+const chatInputBlocks = {
   goal_resume: { label: 'agentGoalResume', error: 'codex_goal_resume_required' },
   preview_focus: { label: 'agentCodexPreviewFocus', error: 'codex_preview_focused' },
+  trae_sign_in: { label: 'agentTraeSignIn', error: 'trae_sign_in_required' },
 };
-const codexInputBlockErrors = Object.values(codexInputBlocks).map(({ error }) => error);
+const chatInputBlockErrors = Object.values(chatInputBlocks).map(({ error }) => error);
 const terminalModeLabels = new Map([
   ['copy-mode', 'agentTerminalScrollback'],
   ['view-mode', 'agentTerminalOutput'],
@@ -2618,7 +2619,10 @@ function paintComposer() {
   if (display.textContent !== label) display.textContent = label;
   const blocked = state === 'blocked';
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
-  const explanation = Object.hasOwn(codexInputBlocks, inputBlock) ? codexInputBlocks[inputBlock] : null;
+  const traeSignIn = active.kind === 'trae'
+    && (inputBlock === 'trae_sign_in' || (blocked && active.blockedReason === 'authentication'));
+  const explanation = traeSignIn ? chatInputBlocks.trae_sign_in
+    : Object.hasOwn(chatInputBlocks, inputBlock) ? chatInputBlocks[inputBlock] : null;
   const alreadyExplained = explanation && failed?.errorCode === explanation.error;
   const unreadableCodexInput = active.kind === 'codex' && checksReadiness && inputReady === false
     && !blocked && !statusError && !failed && writableStates.includes(active.state) && hasDraft;
@@ -2634,7 +2638,7 @@ function paintComposer() {
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() && !terminalModeLabel && inputBlock !== 'preview_focus'
-    && !unreadableCodexInput && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
+    && !traeSignIn && !unreadableCodexInput && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
   const exitMode = byId('chat-exit-mode');
   exitMode.hidden = !canWrite() || !terminalModeLabel;
   exitMode.disabled = disconnected || terminalModeRequests.has(active.node + '/' + active.pane.key);
@@ -4487,7 +4491,7 @@ function paintOutgoing() {
   status('chat-error', failed?.error);
   byId('chat-delivery-error').hidden = !failed;
   byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable',
-    'agent_terminal_draft', 'agent_composer_unavailable', ...codexInputBlockErrors].includes(failed?.errorCode);
+    'agent_terminal_draft', 'agent_composer_unavailable', ...chatInputBlockErrors].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -4716,7 +4720,7 @@ async function send(text = chatInput.value, retry = null) {
   } catch (error) {
     if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code)) return;
     if (chatSession.isCurrent(operation)) {
-      if (codexInputBlockErrors.includes(error.code)) refreshChatStatus(true);
+      if (chatInputBlockErrors.includes(error.code)) refreshChatStatus(true);
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();

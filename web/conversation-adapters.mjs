@@ -13,6 +13,16 @@ const traeTop = /^\s*─{8,}(?:\s+\S.*\s+─+)?\s*$/u;
 const imagePrefix = /^❯\s*/u;
 const screenRows = ({ text }) => text.split('\n').map(stripStyle);
 const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+// Match the active chooser through the end of the viewport. Keep its shape
+// aligned with trae-authentication in the native manifest.
+const traeSignIn = new RegExp([
+  /(?:^|\n)[ \t]*Sign\s+in\s+to\s+use\s+TRAE\s+CLI[ \t]*\n\s*/.source,
+  /(?:[❯›>▸●○◉]\s*)?(?:1[.)]\s*)?ByteDance\s+Employee[ \t]*\n\s*/.source,
+  /(?:Sign\s+in\s+with\s+Codebase\s+Git\s+or\s+ByteDance\s+SSO[ \t]*\n\s*)?/.source,
+  /(?:[❯›>▸●○◉]\s*)?(?:2[.)]\s*)?Enterprise\s+User[ \t]*\n\s*/.source,
+  /(?:Sign\s+in\s+with\s+email,\s+a\s+custom\s+domain,\s+or\s+a\s+PAT[ \t]*\n\s*)?/.source,
+  /(?:Press\s+)?Enter\s+(?:to\s+)?(?:select|continue|confirm)[.!]?\s*$/.source,
+].join(''), 'i');
 
 function frame({ rows, cursor }, top = border, bottom = top) {
   const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
@@ -107,7 +117,8 @@ function imageDraft(screen, prompt) {
 }
 
 function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
-  ownedImageDraft, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
+  ownedImageDraft, inputBlock, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
+  operations = {}, features = {} } = {}) {
   return Object.freeze({
     mode: 'terminal', history, session, cursorProbe, permissions, controls,
     features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
@@ -121,6 +132,7 @@ function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, im
     ...(imageCount && { imageCount }),
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
     ...(ownedImageDraft && { ownedImageDraft }),
+    ...(inputBlock && { inputBlock }),
     send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
   });
@@ -418,6 +430,7 @@ const claudeControls = Object.freeze({
   },
 });
 const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImageDraft,
+  inputBlock: (screen) => traeSignIn.test(screenRows(screen).join('\n')) ? 'trae_sign_in' : null,
   imageCount: (screen) => {
     const draft = traeImageDraft(screen);
     return draft && !draft.literal ? draft.labels.length : null;

@@ -118,6 +118,10 @@ function needsHookReview(agent) {
     || agent.kind === 'trae' && agent.rule_id === 'trae-hook-review');
 }
 
+function needsTraeSignIn(agent) {
+  return agent.kind === 'trae' && agent.display_state === 'blocked' && agent.rule_id === 'trae-authentication';
+}
+
 function hasAgentCloseTarget(agent) {
   return !agent.exited && !agent.stale && Boolean(agent.process);
 }
@@ -480,6 +484,7 @@ export class LocalNode {
         ...(worker && { worker }),
         kind: agent.kind, state: agent.display_state, session: agent.target.session_name, pane: target,
         ...(!agent.exited && !agent.stale && needsHookReview(agent) ? { blockedReason: 'hook_review' }
+          : !agent.exited && !agent.stale && needsTraeSignIn(agent) ? { blockedReason: 'authentication' }
           : ['authentication', 'account_ineligible', 'acp_unavailable'].includes(agent.reason_category)
             && { blockedReason: agent.reason_category }),
         exited: agent.exited, stale: agent.stale, canClose: hasAgentCloseTarget(agent), thread,
@@ -1372,10 +1377,13 @@ export class LocalNode {
       && ['idle', 'done', 'unknown'].includes(candidate.state);
     const unavailable = () => new Failure(409, 'Check the Agent terminal before trying again.', 'agent_composer_unavailable');
     const draft = () => new Failure(409, 'Finish the draft in the Agent terminal before sending this message.', 'agent_terminal_draft');
+    const signIn = () => new Failure(409, 'Sign in to TraeX in the terminal before sending this message.', 'trae_sign_in_required');
     const adapter = conversationAdapter(entry.kind);
+    if (entry.kind === 'trae' && entry.state === 'blocked' && entry.blockedReason === 'authentication') throw signIn();
     if (!adapter || !canSend(entry) || this.terminalControls.has(entry.pane.key)) throw unavailable();
     const read = async () => {
       const screen = await this.agentScreen(entry.pane);
+      if (adapter.inputBlock?.(screen) === 'trae_sign_in') throw signIn();
       const composer = adapter.read(screen);
       if (composer === 'draft') throw draft();
       if (!composer) throw unavailable();
@@ -1569,6 +1577,8 @@ export class LocalNode {
       this.agentScreen(entry.pane).catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
+    const inputBlock = screen ? adapter.inputBlock?.(screen) : undefined;
+    if (inputBlock) return { inputBlock, inputReady: false, modelWritable: false, permissionWritable: false };
     const observation = await adapter.controls?.observe?.(this, entry, summary, screen);
     const status = observation || (screen && adapter.controls?.read(screen));
     const permission = (!bound && screen && adapter.permissions?.read(screen)) || status?.permission;
@@ -1580,6 +1590,7 @@ export class LocalNode {
     const model = profile?.fixedModel || current?.id || status?.model;
     const speedModes = observation?.speedModes ?? adapter.controls?.speeds?.(status, current, profile);
     return { inputReady: observation?.inputReady ?? Boolean(screen && adapter.read(screen) != null),
+      ...(inputBlock !== undefined && { inputBlock }),
       ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,
         effort: profile?.fixedModel ? null : effort, ...(speedModes?.length && { speed: status.speed }) }),
       ...((observation?.modelWritable === false || profile?.fixedModel || !operations.changeSettings

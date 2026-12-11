@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
+import { runConnector } from '../connector.mjs';
+import { conversationAdapter } from '../conversation-adapters.mjs';
 import { workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
@@ -48,9 +50,10 @@ async function fixture(t, request = () => ({}), options = {}) {
     directionAssignments: options.directionAssignments,
   }) };
   const previousLocale = process.env.LOCALE;
+  const store = new Store(directory);
   process.env.LOCALE = options.locale || 'en-US';
   try {
-    gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory), origin, listen: '127.0.0.1:' + port, ...options });
+    gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port, ...options });
   } finally {
     if (previousLocale === undefined) delete process.env.LOCALE;
     else process.env.LOCALE = previousLocale;
@@ -58,7 +61,7 @@ async function fixture(t, request = () => ({}), options = {}) {
   browser = await playwright.chromium.launch({
     ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
   });
-  return { origin, browser };
+  return { origin, browser, store };
 }
 
 test('task details preserve the Executor link and let an administrator adjust status', {
@@ -4496,6 +4499,101 @@ test('the composer explains the paused-goal decision and preserves a draft when 
     goal = null;
     await page.locator('#chat-goal').waitFor({ state: 'hidden' });
   } finally { await page.close(); }
+});
+
+test('paired TraeX chat follows the visible sign-in picker on desktop and mobile', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-sign-in-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const peer = new LocalNode({ socket });
+  const controller = new AbortController();
+  let connection;
+  t.after(async () => {
+    controller.abort();
+    try { await connection; }
+    finally {
+      peer.close();
+      await tmux('kill-server').catch(() => {});
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  const picker = await readFile(new URL('./fixtures/trae-sign-in.txt', import.meta.url), 'utf8');
+  const wrapped = picker.replace('TRAE CLI', 'TRAE\n CLI').replace('ByteDance Employee', 'ByteDance\n Employee')
+    .replace('a custom domain,', 'a custom\n domain,').replace('Enter to continue', 'Enter to\n continue');
+  const border = '──────────────────────────';
+  const composer = (text) => [border, '❯ ' + text, border, '  GPT · Context 100% left · /work', ''].join('\n');
+  const cursor = (row, column) => `\x1b[${row};${column}H`;
+  const scenes = {
+    picker, wrapped: 'Session expired.\n\n' + wrapped,
+    ready: picker + composer('') + cursor(picker.split('\n').length + 1, 3),
+    draft: composer('A native draft') + cursor(2, 16),
+    hooks: 'Hooks need review\n❯ 1. Review hooks\n2. Trust all and continue\nenter confirm | esc go back\n',
+  };
+  await Promise.all(Object.entries(scenes).map(([name, contents]) => writeFile(join(directory, name), contents)));
+  const shell = 'stty -echo; cd "$1" || exit; state=picker; '
+    + 'while :; do case "$state" in picker|wrapped|ready|draft|hooks) '
+    + 'printf "\\033[2J\\033[H"; cat "$state";; esac; IFS= read -r state || exit; done';
+  await tmux('-f', '/dev/null', 'new-session', '-d', '-x', '90', '-y', '34', '/bin/sh', '-c', shell, 'fixture', directory);
+  const [pane] = await peer.panes();
+  const agent = { id: 'traex-fixture', kind: 'trae', title: 'TraeX fixture', pane,
+    state: 'idle', chat: true, thread: null, conversation: 'terminal', chatFeatures: conversationAdapter('trae').features };
+  peer.catalog = async () => ({ agents: [agent], snapshotAvailable: true, chatInputReadiness: true });
+  const { origin, browser, store } = await fixture(t,
+    (method) => method === 'catalog' ? { agents: [], snapshotAvailable: true } : {});
+  const config = { ...store.enroll(store.issue('node', 'traex-peer')), gateway: origin };
+  const input = [];
+  const request = peer.request.bind(peer);
+  peer.request = (method, args) => {
+    if (method === 'input' || method === 'prompt') input.push(method);
+    return request(method, args);
+  };
+  connection = runConnector(config, peer, controller.signal);
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(7000);
+    const show = (name) => tmux('send-keys', '-t', pane.pane, name, 'Enter');
+    const status = (name) => page.locator('#chat-status').getByText(name, { exact: true }).waitFor();
+    const signIn = () => page.getByText('Sign in to TraeX in the terminal to continue.', { exact: true }).waitFor();
+    const send = page.locator('#send');
+    try {
+      agent.state = 'idle';
+      delete agent.blockedReason;
+      await show('picker');
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await status('Blocked');
+      await signIn();
+      await page.locator('#chat-input').fill('Keep the web draft');
+      assert.equal(await send.isDisabled(), true);
+      const terminal = page.locator('#chat-blocked').getByRole('button', { name: 'Open terminal', exact: true });
+      await terminal.click();
+      await page.locator('#link-panel .side-terminal .xterm').waitFor();
+      await show('ready');
+      await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+      await status('Idle');
+      await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => !document.querySelector('#send').disabled);
+      assert.equal(await page.locator('#chat-input').inputValue(), 'Keep the web draft');
+      await show('draft');
+      await status('Idle');
+      await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
+      await show('wrapped');
+      await status('Blocked');
+      await signIn();
+      assert.equal(await send.isDisabled(), true);
+      if (mobile) {
+        await show('hooks');
+        agent.state = 'blocked';
+        agent.blockedReason = 'hook_review';
+        await page.locator('#chat-blocked-message').getByText(/hooks/i).waitFor();
+      }
+    } finally { await page.close(); }
+  }
+  assert.deepEqual(input, []);
 });
 
 test('the composer explains file preview focus, including a focus change during send', {

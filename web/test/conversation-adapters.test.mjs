@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import test from 'node:test';
 import { conversationAdapter, terminalSlash } from '../conversation-adapters.mjs';
@@ -44,6 +44,46 @@ test('terminal adapters use the active cursor and reject drafts and startup over
   ]) {
     assert.equal(conversationAdapter(kind).read(state), expected, kind);
   }
+});
+
+test('TraeX sign-in blocks the live chooser and leaves prior output, drafts and Hook Trust alone', async (t) => {
+  const picker = await readFile(new URL('./fixtures/trae-sign-in.txt', import.meta.url), 'utf8');
+  const wrapped = picker.replace('TRAE CLI', 'TRAE\n CLI').replace('ByteDance Employee', 'ByteDance\n Employee')
+    .replace('Codebase Git or ByteDance', 'Codebase Git\n or ByteDance')
+    .replace('a custom domain,', 'a custom\n domain,').replace('Enter to continue', 'Enter to\n continue');
+  const selected = picker.replace('> 1.', '  1.').replace('  2.', '\x1b[32m> 2.\x1b[0m');
+  const adapter = conversationAdapter('trae');
+  for (const text of [picker, wrapped, selected, 'Session expired.\n\n' + picker]) {
+    assert.equal(adapter.inputBlock({ text }), 'trae_sign_in');
+  }
+  for (const text of ['Sign in to use TRAE CLI is the command prompt in the manual.', picker + trae.text,
+    picker + '\nMore output is being written', 'Hooks need review\n> 1. Review hooks\n2. Trust all and continue',
+    picker.replace('Press Enter to continue', '')]) {
+    assert.equal(adapter.inputBlock({ text }), null);
+  }
+  const node = new LocalNode({});
+  t.after(() => node.close());
+  const pane = { key: '1.2.3.4', pane: '%3' };
+  const agent = { id: 'fixture', kind: 'trae', state: 'idle', chat: true, conversation: 'terminal', pane, thread: null };
+  const args = { agent: agent.id, pane: pane.key, summary: true };
+  node.catalog = async () => ({ agents: [agent] });
+  let visible = { ...trae, text: picker };
+  node.agentScreen = async () => visible;
+  node.tmux = async () => assert.fail('The sign-in blocker must not send terminal input.');
+  node.paste = async (_pane, _text, { check }) => {
+    await check();
+    assert.fail('The sign-in blocker must not paste terminal input.');
+  };
+  assert.deepEqual(await node.settings(args), {
+    inputBlock: 'trae_sign_in', inputReady: false, modelWritable: false, permissionWritable: false,
+  });
+  await assert.rejects(node.sendPrompt(agent.id, null, 'fixture prompt', pane.key), { code: 'trae_sign_in_required' });
+  visible = { ...trae, text: picker + trae.text, cursor: picker.split('\n').length + trae.cursor - 1 };
+  const ready = await node.settings(args);
+  assert.equal(ready.inputBlock, null);
+  assert.equal(ready.inputReady, true);
+  visible = { ...trae, text: wrapped };
+  assert.equal((await node.settings(args)).inputBlock, 'trae_sign_in');
 });
 
 test('terminal image drafts match native attachments without treating surrounding text as empty', () => {

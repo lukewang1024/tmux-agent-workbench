@@ -308,6 +308,10 @@ def main():
             opencode = root / "opencode"
             shutil.copyfile(agent, opencode)
             opencode.chmod(0o700)
+            trae = root / "traex"
+            shutil.copyfile(agent, trae)
+            trae.chmod(0o700)
+            picker = (Path(__file__).resolve().parents[1] / "web/test/fixtures/trae-sign-in.txt").read_text()
             editor = "  ┃\n  ┃  Build · Fixture model\n  ╹" + "▀" * 45 + "\n"
             for command, screen, expected, allowed in (
                 ("opencode", editor, "opencode-framed-composer", True),
@@ -318,6 +322,8 @@ def main():
                  "agy-ineligible", True),
                 ("agy", "Do you trust the contents of this project?\nYes, I trust this folder\n",
                  "agy-trust", False),
+                ("traex", picker, "trae-authentication", True),
+                ("traex", picker + "\n❯ Draft about sign-in\n", "trae-idle", True),
             ):
                 pane = tmux("new-window", "-dPF", "#{pane_id}", "-t", session, "exec /bin/sh -i")
                 terminal = r"\033[2J\033[H" + screen.replace("\n", r"\n")
@@ -331,6 +337,8 @@ def main():
                     time.sleep(.05)
                 else:
                     raise AssertionError((expected, row))
+                if expected == "trae-authentication":
+                    assert row["display_state"] == "blocked" and row["reason_category"] == "authentication", row
                 if command == "agy" and allowed and sys.platform.startswith("linux"):
                     renamed = (root / command).rename(root / "agy.12345.old")
                     changed = next((item for item in observe()["agents"] if item["target"]["pane_id"] == pane), None)
