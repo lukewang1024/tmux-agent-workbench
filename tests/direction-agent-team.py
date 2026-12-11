@@ -219,6 +219,15 @@ def main():
             return [row for row in queue_records()
                     if parse_message(row[4])[0].get('task', {}).get('id') == int(task_id)]
 
+        def handoff_notices(notice, thread):
+            legacy_header, body = notice['body'].split('\n', 1)
+            assert legacy_header == ('[Workbench Executor handoff · Task #%d]' % notice['task']
+                                     if notice['task'] else '[Workbench Executor handoff]')
+            delivered = [parse_message(row[4]) for row in queue_records() if row[2] == thread]
+            return [text for header, text in delivered if header.get('id') == notice['key']
+                    and header['type'] == 'executor.handoff' and header['recipient']['thread'] == thread
+                    and header.get('taskId', 0) == notice['task'] and text == body]
+
         def roster_updates(thread):
             prefix = '[Workbench direction · subagent updates]\n'
             return [json.loads(body.split('\n', 2)[1])
@@ -583,7 +592,10 @@ def main():
                 register(product)
                 launched = ready(product)
                 assert launched['argv'][0] == '--yolo' and '--no-alt-screen' not in launched['argv']
-                assert f'[Workbench direction · User assignment]\n{product_task}' in launched['argv'][1]
+                header, body = parse_message(launched['argv'][1])
+                assert header['type'] == 'direction.launch-assigned' and header['sender']['role'] == 'operator', header
+                assert header['title'] == product_name and header['recipient']['direction'] == primary['direction'], header
+                assert 'adopt the subdirection owner role' in header['instruction'] and body == product_task
                 assert (Path(launched['cwd']) / 'AGENTS.md').is_file()
                 assert tmux('display-message', '-p', '-t', product, '#{window_name}') == product_name
                 assert success(actor(product, 'identity')) == {
@@ -598,14 +610,17 @@ def main():
                 selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"',
                             '--yolo', '-c', 'service_tier="fast"']
                 assert ready(menu_pane)['argv'][:-1] == selected
-                assert f'[Workbench direction · User assignment]\n{menu_task}' in ready(menu_pane)['argv'][-1]
+                header, body = parse_message(ready(menu_pane)['argv'][-1])
+                assert header['type'] == 'direction.launch-assigned' and body == menu_task
                 assert tmux('show-option', '-pqv', '-t', menu_pane,
                             '@workbench_direction_subdirection_owner') == primary['direction']
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
                 assert ready(no_task)['argv'][:-1] == selected
-                assert 'Wait for user guidance' in ready(no_task)['argv'][-1]
+                header, body = parse_message(ready(no_task)['argv'][-1])
+                assert header['type'] == 'lifecycle.ready' and 'Wait for user guidance' in header['instruction']
+                assert body == 'Waiting for user guidance or an assignment.'
                 print('PASS native Create menu opens Owner and Executor forms and keeps the original launch paths')
                 assignment = "Complete the fixture's scope.\nKeep results in this direction."
                 owner = success(actor(expert, 'spawn', '--owner', '--name', 'Independent owner', '--message', assignment))['pane']
@@ -617,12 +632,18 @@ def main():
                 assert Path(ready(owner)['cwd']) != Path(ready(expert)['cwd'])
                 assert ready(owner)['argv'][0] == '--yolo'
                 assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][1]
+                header, body = parse_message(ready(owner)['argv'][1])
+                assert header['type'] == 'direction.launch-assigned' and header['sender']['pane'] == expert
+                assert header['sender']['role'] == 'owner' and body == assignment
                 failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
                 failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden', '--session', primary['session']),
                         'only the direction owner')
                 failure(actor(owner, 'spawn', '--session', primary['session']), 'only the direction owner')
 
                 sibling = success(actor(expert, 'spawn', '--session', primary['session']))['pane']
+                header, body = parse_message(ready(sibling)['argv'][-1])
+                assert header['type'] == 'lifecycle.ready' and 'Stay idle for an assignment' in header['instruction']
+                assert body == 'Waiting for an assignment.'
                 sibling_title = '中文 "标题" \\路径 [Workbench report metadata] {"title":"测试"}'
                 sibling_thread = register(sibling, thread_name=sibling_title)
                 assert hook(sibling, sibling_thread, 'UserPromptSubmit') == {}
@@ -650,6 +671,8 @@ def main():
                 titled_thread = register(titled, thread_name='Provider title')
                 assert success(actor(titled, 'identity')) == {**primary, 'pane': titled, 'role': 'subagent'}
                 assert assignment in ready(titled)['argv'][1]
+                header, body = parse_message(ready(titled)['argv'][1])
+                assert 'Carry out the assignment below.' in header['instruction'] and body == assignment
 
                 def member_title():
                     members = success(actor(expert, 'status'))['members']
@@ -1067,6 +1090,9 @@ def main():
 
                 assigned = success(change(owner, 'update', assigned, '--state', 'in-progress'))
                 target = success(result(run([core, 'direction', 'create', '--name', 'Transfer target'])))
+                header, body = parse_message(ready(target['pane'])['argv'][-1])
+                assert header['type'] == 'lifecycle.ready' and 'adopt the direction expert role' in header['instruction']
+                assert body == 'Waiting for user guidance or a Workbench message.'
                 target_thread = register(target['pane'])
                 target_session = tmux('display-message', '-p', '-t', target['pane'], '#{session_id}')
                 target_direction = tmux('show-option', '-qv', '-t', target_session, '@workbench_direction')
@@ -1092,7 +1118,7 @@ def main():
                     failure(bridge(queue, {'WB_FIXTURE_REJECT_QUEUE': '1'}), 'Codex could not queue')
                     assert success(bridge(queue)) == {'queued': True}
                     assert success(bridge(queue)) == {'queued': True}
-                    assert len([row for row in queue_records() if row[2] == recipient and row[4] == notice['body']]) == 1
+                    assert len(handoff_notices(notice, recipient)) == 1
                     success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
                 assert success(bridge(transfer)) == {'task': assigned['id']}
                 assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
@@ -1118,7 +1144,7 @@ def main():
                     assert notice['task'] == 0
                     queue = {'mode': 'queue', 'notice': notice}
                     assert success(bridge(queue)) == success(bridge(queue)) == {'queued': True}
-                    assert len([row for row in queue_records() if row[2] == recipient and row[4] == notice['body']]) == 1
+                    assert len(handoff_notices(notice, recipient)) == 1
                     success(bridge({'mode': 'ack-handoff', 'key': notice['key']}))
                 assert not any(notice.get('handoff') for notice in success(bridge({'mode': 'pending'}))['deliveries'])
                 assert tmux('display-message', '-p', '-t', sibling, physical_format) == original

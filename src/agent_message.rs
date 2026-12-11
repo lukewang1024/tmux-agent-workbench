@@ -26,6 +26,17 @@ pub(crate) struct Sender {
     pub pane: Option<String>,
 }
 
+impl Sender {
+    pub(crate) fn workbench() -> Self {
+        Self {
+            role: Role::Operator,
+            title: "Workbench".into(),
+            address: Address::default(),
+            pane: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Address {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,8 +59,24 @@ pub(crate) struct TaskRef {
 pub(crate) enum Content {
     #[serde(rename = "direction.assigned")]
     DirectionAssigned,
+    #[serde(rename = "direction.launch-assigned")]
+    DirectionLaunchAssigned {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     #[serde(rename = "direction.reported")]
     DirectionReported,
+    #[serde(rename = "agent.handoff")]
+    AgentHandoff { title: String },
+    #[serde(rename = "executor.handoff")]
+    ExecutorHandoff {
+        #[serde(rename = "taskId", default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<u64>,
+    },
+    #[serde(rename = "manager.ticket")]
+    ManagerTicket,
+    #[serde(rename = "lifecycle.ready")]
+    LifecycleReady,
     #[serde(rename = "task.assigned")]
     TaskAssigned { task: TaskRef },
     #[serde(rename = "task.updated")]
@@ -97,6 +124,22 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
+    pub(crate) fn ready(
+        recipient: Address,
+        instruction: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        Self::new(
+            Uuid::new_v4(),
+            Sender::workbench(),
+            recipient,
+            Content::LifecycleReady,
+            body.to_owned(),
+            Some(instruction.to_owned()),
+        )
+        .text()
+    }
+
     pub(crate) fn new(
         id: impl ToString,
         sender: Sender,
@@ -118,27 +161,54 @@ impl Envelope {
         }
     }
 
-    fn queue_text(&self, thread: Uuid) -> Result<String, String> {
+    fn text_for(&self, thread: Option<Uuid>) -> Result<String, String> {
         if self.header.version != VERSION
-            || self
-                .header
-                .recipient
-                .thread
-                .is_some_and(|expected| expected != thread)
+            || thread.is_some_and(|thread| {
+                self.header
+                    .recipient
+                    .thread
+                    .is_some_and(|expected| expected != thread)
+            })
             || self.body.trim().is_empty()
             || self.body.contains('\0')
         {
             return Err("invalid Workbench Agent message".into());
         }
         let mut header = self.header.clone();
-        header.recipient.thread = Some(thread);
+        if thread.is_some() {
+            header.recipient.thread = thread;
+        }
         let header = serde_json::to_string(&header).map_err(|error| error.to_string())?;
         Ok(format!("{HEADER}{header}\n{}", self.body))
+    }
+
+    pub(crate) fn text(&self) -> Result<String, String> {
+        self.text_for(None)
+    }
+
+    pub(crate) fn queue_text(&self, thread: Uuid) -> Result<String, String> {
+        self.text_for(Some(thread))
     }
 
     pub(crate) fn queue(&self, thread: Uuid) -> Result<(), String> {
         crate::direction::queue(&thread.to_string(), &self.queue_text(thread)?)
     }
+}
+
+pub fn format_agent_handoff(
+    title: String,
+    instruction: String,
+    body: String,
+) -> Result<String, String> {
+    Envelope::new(
+        Uuid::new_v4(),
+        Sender::workbench(),
+        Address::default(),
+        Content::AgentHandoff { title },
+        body,
+        Some(instruction),
+    )
+    .text()
 }
 
 #[cfg(test)]

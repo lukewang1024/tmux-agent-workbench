@@ -449,7 +449,8 @@ function agentMessage(message, thread) {
       || !text.trim() || message.text.includes('\0')) return message;
   const { id: messageId, type, sender, recipient } = header;
   const launch = type === 'direction.launch-assigned';
-  if (recipient.thread !== undefined ? !hasThread(recipient.thread) || (thread && thread !== recipient.thread) : !launch) return message;
+  const startup = launch || type === 'agent.handoff' || type === 'lifecycle.ready';
+  if (recipient.thread !== undefined ? !hasThread(recipient.thread) || (thread && thread !== recipient.thread) : !startup) return message;
   const metadata = { messageId, type };
   const project = (workbench) => ({ ...message, role: 'workbench', text, workbench: { ...metadata, ...workbench } });
 
@@ -467,6 +468,18 @@ function agentMessage(message, thread) {
     return Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(revision) && revision > 0 && title
       ? project({ kind: 'task', id, revision, title }) : message;
   }
+  if (type === 'agent.handoff') {
+    const title = reportTitle(header.title);
+    return sender.role === 'operator' ? project({ kind: 'handoff', ...(title && { title }) }) : message;
+  }
+  if (type === 'executor.handoff') {
+    const { taskId } = header;
+    if (sender.role !== 'operator' || !hasThread(recipient.direction)
+        || (taskId !== undefined && !(Number.isSafeInteger(taskId) && taskId > 0))) return message;
+    return project({ kind: 'handoff', ...(taskId && { taskId }) });
+  }
+  if (type === 'manager.ticket') return sender.role === 'operator' ? project({ kind: 'managerTicket' }) : message;
+  if (type === 'lifecycle.ready') return sender.role === 'operator' ? project({ kind: 'system' }) : message;
   if (launch && sender.role === 'operator' && hasThread(recipient.direction)) return project({ kind: 'assignment', source: 'user' });
   if (type !== 'direction.assigned' && type !== 'direction.reported' && !launch) return project({ kind: 'system' });
   if (typeof sender.pane !== 'string' || !/^%\d+$/.test(sender.pane)

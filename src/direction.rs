@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::agent_message::{
+    Address as MessageAddress, Content as MessageContent, Envelope as MessageEnvelope,
+    Role as MessageRole, Sender as MessageSender,
+};
 use crate::model::{AgentKind, AgentSnapshot, Snapshot};
 use crate::paths::Paths;
 use crate::process::{self, AgentProcess, DirectionCaller};
@@ -371,7 +375,16 @@ fn launch(
     let directory = directory
         .to_str()
         .ok_or("invalid direction state directory")?;
-    let command = direction_command(paths, thread, EXPERT_PROMPT, &profile)?;
+    let prompt = MessageEnvelope::ready(
+        MessageAddress {
+            direction: Some(Uuid::parse_str(direction).map_err(|error| error.to_string())?),
+            thread: Uuid::parse_str(thread).ok(),
+            ..MessageAddress::default()
+        },
+        EXPERT_PROMPT,
+        "Waiting for user guidance or a Workbench message.",
+    )?;
+    let command = direction_command(paths, thread, &prompt, &profile)?;
     respawn(tmux_command, pane, directory, &command, None)
 }
 
@@ -618,7 +631,7 @@ fn ensure_expert(
     if Uuid::parse_str(token).is_err() {
         let directory = instruction_directory(paths, &direction)?;
         let profile = LaunchSettings::installed_direction_default();
-        direction_command(paths, "", EXPERT_PROMPT, &profile)?;
+        direction_command(paths, "", "", &profile)?;
         crate::state_file::update(&directory.join("launch-profile.json"), |stored| {
             *stored = Some(profile);
             Ok(())
@@ -668,7 +681,7 @@ pub fn create(
         .cloned()
         .unwrap_or_else(LaunchSettings::installed_direction_default)
         .for_new_launch();
-    direction_command(paths, "", EXPERT_PROMPT, &profile)?;
+    direction_command(paths, "", "", &profile)?;
     let _lock = lock(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let direction = Uuid::new_v4().to_string();
@@ -761,7 +774,8 @@ pub fn spawn(
     if let Some(message) = message {
         validate_message(message)?;
     }
-    let caller = require_caller(paths, server)?.identity;
+    let source = require_caller(paths, server)?;
+    let caller = source.identity;
     if caller.role != Role::DirectionOwner
         || session.is_some_and(|session| session != caller.session)
     {
@@ -774,7 +788,16 @@ pub fn spawn(
     if caller.pane != expert.pane_id || caller.direction != token {
         return Err("the direction owner changed before launch".into());
     }
-    let brief = message.map(|message| assignment(&caller.pane, message));
+    let sender = MessageSender {
+        role: MessageRole::Owner,
+        title: source.title,
+        address: MessageAddress {
+            direction: Some(Uuid::parse_str(&caller.direction).map_err(|error| error.to_string())?),
+            thread: source.codex_thread,
+            node: None,
+        },
+        pane: Some(caller.pane),
+    };
     start_member(
         paths,
         &tmux_command,
@@ -783,7 +806,8 @@ pub fn spawn(
         MemberLaunch {
             owner,
             name,
-            brief: brief.as_deref(),
+            brief: message,
+            sender,
             profile: None,
             request: None,
         },
@@ -810,8 +834,6 @@ pub fn add_subdirection(
     if !host_owner(&tmux_command, &session)?.is_empty() {
         return Err("the selected Workbench direction changed or is no longer managed here".into());
     }
-    let brief =
-        message.map(|message| format!("[Workbench direction · User assignment]\n{message}"));
     start_member(
         paths,
         &tmux_command,
@@ -820,7 +842,8 @@ pub fn add_subdirection(
         MemberLaunch {
             owner: true,
             name: Some(name),
-            brief: brief.as_deref(),
+            brief: message,
+            sender: MessageSender::workbench(),
             profile,
             request: None,
         },
@@ -945,8 +968,6 @@ pub fn add_hosted_subdirection(
                 };
             }
         }
-        let brief =
-            message.map(|message| format!("[Workbench direction · User assignment]\n{message}"));
         start_member(
             paths,
             &tmux_command,
@@ -955,7 +976,8 @@ pub fn add_hosted_subdirection(
             MemberLaunch {
                 owner: true,
                 name: Some(name),
-                brief: brief.as_deref(),
+                brief: message,
+                sender: MessageSender::workbench(),
                 profile,
                 request: Some(&request),
             },
@@ -971,6 +993,7 @@ struct MemberLaunch<'a> {
     owner: bool,
     name: Option<&'a str>,
     brief: Option<&'a str>,
+    sender: MessageSender,
     profile: Option<&'a LaunchSettings>,
     request: Option<&'a str>,
 }
@@ -986,20 +1009,44 @@ fn start_member(
         owner,
         name,
         brief,
+        sender,
         profile,
         request,
     } = launch;
     let title = name.map(member_title).transpose()?;
-    let prompt = if owner {
-        brief.map_or_else(
-            || SUBDIRECTION_PROMPT.into(),
-            |brief| format!("{ASSIGNED_SUBDIRECTION_PROMPT}\n\n{brief}"),
+    let recipient = MessageAddress {
+        direction: Some(Uuid::parse_str(direction).map_err(|error| error.to_string())?),
+        ..MessageAddress::default()
+    };
+    let prompt = if let Some(brief) = brief {
+        let instruction = if owner {
+            ASSIGNED_SUBDIRECTION_PROMPT.into()
+        } else {
+            format!("{SUBAGENT_PROMPT} Carry out the assignment below.")
+        };
+        MessageEnvelope::new(
+            Uuid::new_v4(),
+            sender,
+            recipient,
+            MessageContent::DirectionLaunchAssigned {
+                title: title.map(str::to_owned),
+            },
+            brief.to_owned(),
+            Some(instruction),
         )
+        .text()?
+    } else if owner {
+        MessageEnvelope::ready(
+            recipient,
+            SUBDIRECTION_PROMPT,
+            "Waiting for user guidance or an assignment.",
+        )?
     } else {
-        brief.map_or_else(
-            || format!("{SUBAGENT_PROMPT} Stay idle for an assignment."),
-            |brief| format!("{SUBAGENT_PROMPT} Carry out the assignment below.\n\n{brief}"),
-        )
+        MessageEnvelope::ready(
+            recipient,
+            &format!("{SUBAGENT_PROMPT} Stay idle for an assignment."),
+            "Waiting for an assignment.",
+        )?
     };
     let profile = profile
         .cloned()
@@ -1771,10 +1818,6 @@ fn validate_message(message: &str) -> Result<(), String> {
         return Err("enter a message of up to 16 KB without null bytes".into());
     }
     Ok(())
-}
-
-fn assignment(pane: &str, message: &str) -> String {
-    format!("[Workbench direction · Expert assignment · {pane}]\n{message}")
 }
 
 pub(crate) fn queue(thread: &str, body: &str) -> Result<(), String> {

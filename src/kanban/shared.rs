@@ -753,8 +753,14 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
             || envelope.body.trim().is_empty()
             || envelope.body.contains('\0')
     });
+    let (heading, body) = notice.body.split_once('\n').unwrap_or_default();
     let header_ok = if notice.handoff {
-        notice.body.starts_with("[Workbench Executor handoff")
+        let expected = if notice.task == 0 {
+            "[Workbench Executor handoff]".to_owned()
+        } else {
+            format!("[Workbench Executor handoff · Task #{}]", notice.task)
+        };
+        heading == expected && !body.trim().is_empty()
     } else {
         notice
             .body
@@ -787,7 +793,23 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                 None => direction::kanban_owner_thread(paths, server, notice.direction)?,
             };
             if notice.handoff {
-                direction::queue_verified(paths, server, thread, &notice.body)?;
+                // The fabric keeps the legacy body for old receivers. Only
+                // project it to the chat wire format after validating the notice.
+                let envelope = agent_message::Envelope::new(
+                    notice.key,
+                    agent_message::Sender::workbench(),
+                    agent_message::Address {
+                        node: (notice.node != "local").then(|| notice.node.clone()),
+                        direction: Some(notice.direction),
+                        thread: Some(thread),
+                    },
+                    agent_message::Content::ExecutorHandoff {
+                        task_id: (notice.task != 0).then_some(notice.task),
+                    },
+                    body.to_owned(),
+                    None,
+                );
+                direction::queue_verified(paths, server, thread, &envelope.queue_text(thread)?)?;
             } else if let Some(envelope) = &notice.envelope {
                 if envelope.header.sender.address.thread != Some(thread)
                     || envelope.header.sender.address.node.as_deref() != Some(notice.node.as_str())

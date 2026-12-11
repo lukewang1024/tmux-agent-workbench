@@ -1,4 +1,5 @@
 mod agent_message;
+pub use agent_message::format_agent_handoff;
 pub mod attachment;
 pub mod auto_split;
 pub mod checkpoint;

@@ -72,6 +72,7 @@ export function normalizeHistoryMessage(message) {
 
 const noticeLabels = {
   system: 'workbenchSystemMessage',
+  managerTicket: 'workbenchManagerTicket',
   inbox: 'workbenchInboxNotice',
   watch: 'workbenchWatch',
   workspaceNotice: 'workbenchWorkspaceNotice',
@@ -98,7 +99,8 @@ export function workbenchMessage(message, direction, agents, t) {
   if (kind === 'confirmation') return metadata;
   if (kind === 'watch' && !(typeof metadata.title === 'string' && metadata.title)) return null;
   if (Object.hasOwn(noticeLabels, kind)) return {
-    kind: 'notice', labelKey: noticeLabels[kind], title: metadata.title,
+    kind: 'notice', labelKey: noticeLabels[kind], title: kind === 'handoff' && metadata.taskId
+      ? t('kanbanNotice', { id: metadata.taskId }) : metadata.title,
     ...(kind === 'inbox' && { author: 'Inbox', fromLabelKey: 'workbenchNoticeFrom' }),
   };
   if (!['report', 'assignment', 'directionNotice'].includes(kind)) return null;

@@ -335,6 +335,13 @@ enum Command {
     #[command(hide = true)]
     WebTraeProfiles,
     #[command(hide = true)]
+    FormatAgentHandoff {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        context: PathBuf,
+    },
+    #[command(hide = true)]
     WebTraeWriterLock {
         #[arg(long)]
         path: PathBuf,
@@ -1987,6 +1994,17 @@ fn trae_writer_lock_held(path: &std::path::Path, device: u64, inode: u64) -> boo
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if let Command::FormatAgentHandoff { title, context } = &cli.command {
+        use std::io::Read;
+        let instruction = fs::read_to_string(context)?;
+        let mut body = String::new();
+        std::io::stdin().read_to_string(&mut body)?;
+        print!(
+            "{}",
+            tmux_agent_workbench::format_agent_handoff(title.clone(), instruction, body)?
+        );
+        return Ok(());
+    }
     // Status sampling must not create or inspect workbench state directories.
     if matches!(&cli.command, Command::HostCpuCounters) {
         let (total, idle) = tmux_agent_workbench::host_metrics::cpu_counters()?;
@@ -2030,7 +2048,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Paths::discover()?
     };
     match cli.command {
-        Command::HostCpuCounters | Command::WebTraeProfiles | Command::WebTraeWriterLock { .. } => {
+        Command::HostCpuCounters
+        | Command::WebTraeProfiles
+        | Command::WebTraeWriterLock { .. }
+        | Command::FormatAgentHandoff { .. } => {
             unreachable!()
         }
         Command::AutoSplit { command } => match command {

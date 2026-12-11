@@ -5696,6 +5696,57 @@ test('Settings opens with the platform shortcut and restores composer focus', {
   }
 });
 
+test('Workbench projects old and new launch assignments on desktop and mobile', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', windowIndex: 1, index: 0 };
+  const agent = { id: 'fixture', title: 'Launch assignment fixture', kind: 'codex', state: 'idle', pane, chat: true,
+    thread: randomUUID(), direction: randomUUID() };
+  const header = { version: 1, id: randomUUID(), sender: { role: 'operator', title: 'Workbench' },
+    recipient: { direction: agent.direction }, type: 'direction.launch-assigned', instruction: 'Private setup instruction' };
+  const wire = (fields) => '[Workbench message] ' + JSON.stringify(fields);
+  const rows = [
+    { id: 1, role: 'user', text: 'Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.\n\n'
+      + '[Workbench direction · User assignment]\nReview the legacy request.' },
+    { id: 2, role: 'user', text: wire(header) + '\nReview the new request.\n\nSecond paragraph.\n' },
+    { id: 3, role: 'user', text: wire({ ...header, type: 'future.ready', recipient: { thread: agent.thread }, taskId: 72 })
+      + '\nAn extension without a task action.' },
+    { id: 4, role: 'user', text: '[Topic]\nOrdinary note' },
+    { id: 5, role: 'assistant', text: wire(header) + '\nAssistant example' },
+    { id: 6, role: 'user', text: wire({ ...header, version: 99 }) + '\nUnsupported version' },
+  ];
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') return { messages: rows, before: null };
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const first = page.locator('[data-history-id="1"]');
+      const second = page.locator('[data-history-id="2"]');
+      for (const [card, text] of [[first, 'Review the legacy request.'], [second, 'Review the new request.']]) {
+        await card.getByText(text, { exact: true }).waitFor();
+        assert.equal(await card.getAttribute('aria-label'), 'User assignment');
+        assert.doesNotMatch(await card.innerText(), /Read AGENTS|Private setup instruction|Workbench message\]/);
+      }
+      assert.equal(await second.locator('.message-content p').count(), 2);
+      const generic = page.getByRole('article', { name: 'Workbench message' });
+      await generic.getByText('An extension without a task action.').waitFor();
+      assert.equal(await generic.locator('a, button').count(), 0);
+      for (const id of [4, 5, 6]) {
+        const ordinary = page.locator(`[data-history-id="${id}"]`);
+        await ordinary.waitFor();
+        assert.equal(await ordinary.evaluate((element) => element.classList.contains('workbench-message')), false);
+      }
+    } finally { await page.close(); }
+  }
+});
+
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

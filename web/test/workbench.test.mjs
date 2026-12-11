@@ -2883,13 +2883,45 @@ test('versioned collaboration messages keep Markdown separate from protocol meta
   assert.equal(workbenchMessageSender(cards[0], { id: 'recipient', ...recipient }, [{ ...agent, thread: recipient.thread }]), null);
   const raw = [
     input('task.updated', { version: 2, task }),
-    input('task.unknown', { task }),
     input('task.updated', { task: { ...task, revision: 0 } }),
     input('direction.assigned', { recipient: { ...recipient, thread: sender.thread } }),
     { role: 'user', text: '[Workbench message] {\nExample' },
     { ...rows[0], images: 1 },
   ];
   assert.deepEqual(workbenchHistoryMessages(raw, { thread: recipient.thread }), raw);
+  assert.deepEqual(workbenchHistoryMessages([input('task.unknown', { task })], { thread: recipient.thread }),
+    [{ role: 'workbench', text, workbench: { messageId, type: 'task.unknown', kind: 'system' } }]);
+});
+
+test('Workbench envelopes preserve their body and only project a valid first line', () => {
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const direction = '28ed0471-72fb-4fe9-9611-db0d9ce784b1';
+  const id = '01944000-1111-7777-aaaa-444444444444';
+  const sender = { role: 'operator', title: 'Workbench' };
+  const launch = { version: 1, id, sender, recipient: { direction }, type: 'direction.launch-assigned',
+    instruction: 'Read AGENTS.md and take the Executor role.' };
+  const body = 'First line\r\n\r\n[Workbench Task · 17 · revision 1]\n[Workbench message] {"type":"nested"}\n\n';
+  const text = (header = launch) => '[Workbench message] ' + JSON.stringify(header) + '\n' + body;
+  const row = (content, more = {}) => ({ role: 'user', text: content, ...more });
+  const project = (messages) => workbenchHistoryMessages(messages, { thread });
+  const [assigned, handoff, future, manager] = project([
+    row(text()), row(text({ ...launch, type: 'agent.handoff', title: 'Release' })),
+    row(text({ ...launch, type: 'future.changed', recipient: { thread }, taskId: 17 })),
+    row(text({ ...launch, type: 'manager.ticket', recipient: { thread } })),
+  ]);
+  assert.deepEqual(assigned, { role: 'workbench', text: body,
+    workbench: { messageId: id, type: launch.type, kind: 'assignment', source: 'user' } });
+  assert.deepEqual(handoff.workbench, { messageId: id, type: 'agent.handoff', kind: 'handoff', title: 'Release' });
+  assert.deepEqual(future.workbench, { messageId: id, type: 'future.changed', kind: 'system' });
+  assert.equal(workbenchMessage(future, direction, [], roleText).labelKey, 'workbenchSystemMessage');
+  assert.equal(workbenchMessage(manager, direction, [], roleText).labelKey, 'workbenchManagerTicket');
+  const ordinary = [row(text({ ...launch, version: 2 })), row(text({ ...launch, id: 'invalid' })),
+    row(text({ ...launch, recipient: { direction, thread: id } })), row(text({ ...launch, sender: { ...sender, role: 'false' } })),
+    row(text({ ...launch, recipient: { thread }, type: 'task.assigned' })), row('[Workbench message] {\n' + body),
+    row('\n' + text()), row('Ordinary prose\n' + text()), row(text(), { role: 'assistant' }),
+    row(text(), { images: 1 }), row(text(), { attachments: [{}] }), row(text(), { quote: { id: 3 } }),
+    row('[Workbench quote v1: user message 4]\n> ' + text()), row('Read AGENTS.md first.\n\n[Workbench direction · User assignment]\nExample')];
+  assert.deepEqual(project(ordinary), ordinary);
 });
 
 test('history recognizes structured collaboration notices and leaves quoted or incomplete text as user messages', () => {
