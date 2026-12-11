@@ -235,7 +235,12 @@ impl Target {
         if !self.idle {
             return Some("the Executor must be idle with its composer open before routing");
         }
-        if self.actual.as_ref() != Some(selected) {
+        let Some(actual) = self.actual.as_ref() else {
+            return Some(
+                "could not verify the Executor's live model, thinking level and speed from its Codex status line",
+            );
+        };
+        if actual != selected {
             return Some(
                 "the Executor's live model, thinking level and speed must match the selection; update its settings or choose a matching Executor",
             );
@@ -507,7 +512,17 @@ mod tests {
             parse_codex_footer("GPT-6.2 Sol xhigh ⚡ Fast · workspace", &models),
             Some(sol)
         );
+        for (footer, speed) in [
+            ("GPT-6.2-Sol high", "standard"),
+            ("GPT-6.2-Sol high fast", "fast"),
+            ("GPT-6.2-Sol high ultrafast", "ultrafast"),
+        ] {
+            let mut actual = Profile::codex("gpt-6.2-sol", "high");
+            actual.speed = speed.into();
+            assert_eq!(parse_codex_footer(footer, &models), Some(actual));
+        }
         assert_eq!(parse_codex_footer("GPT-6.2 Sol · workspace", &models), None);
+        assert_eq!(parse_codex_footer("GPT-6.2-Sol high ultra…", &models), None);
         assert_eq!(
             parse_codex_footer("GPT-6.1 Terra low · workspace", &models),
             None
@@ -606,6 +621,13 @@ mod tests {
             .unwrap_err()
             .contains("idle")
         );
+        let mut unverified = target(&executor, Tier::Luna, true);
+        unverified.actual = None;
+        assert!(
+            run(assign.clone(), Some(unverified), actor())
+                .unwrap_err()
+                .contains("could not verify")
+        );
         let assigned = run(
             assign.clone(),
             Some(target(&executor, Tier::Luna, true)),
@@ -641,6 +663,31 @@ mod tests {
         );
         let totals = run(json!({"command": "dispatch-stats"}), None, actor()).unwrap();
         assert_eq!(totals["verifiedDispatches"], 2);
+        assert_eq!(totals["stageTransitions"], 1);
+        assert_eq!(totals["tierUpgrades"], 1);
         assert_eq!(totals["upgradeRate"], 1.0);
+        assert!(totals["reviewReturnRate"].is_null());
+
+        let mut revision = resumed["revision"].as_u64().unwrap();
+        for state in [
+            Status::Review,
+            Status::Review,
+            Status::Todo,
+            Status::Review,
+            Status::Done,
+        ] {
+            revision = edit(&board_path, card.id, revision, None, |task| {
+                task.state = state;
+                task.record(&actor(), "updated", None);
+                Ok(true)
+            })
+            .unwrap()
+            .revision;
+        }
+        let totals = run(json!({"command": "dispatch-stats"}), None, actor()).unwrap();
+        assert_eq!(totals["stageTransitions"], 1);
+        assert_eq!(totals["reviewExits"], 2);
+        assert_eq!(totals["reviewReturns"], 1);
+        assert_eq!(totals["reviewReturnRate"], 0.5);
     }
 }

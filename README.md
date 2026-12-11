@@ -900,6 +900,9 @@ thread can be verified as idle or exited. For an override, provide
 `--cli`, `--model`, `--effort`, `--speed`, and `--override-reason` together.
 An existing Codex session needs the **Current model name with reasoning
 level** status-line item for Workbench to confirm its active profile.
+A complete model-and-effort line without a speed suffix indicates Standard.
+The `fast` and `ultrafast` suffixes identify the corresponding tiers.
+Routing is blocked if the target's live status line cannot verify the profile.
 
 `kanban dispatch-policy` shows the effective defaults. A machine that owns
 the board may override a tier in Workbench's existing `config.toml`.
@@ -914,8 +917,18 @@ speed = "standard"
 
 The board records the recommendation, observed profile, override reason,
 and previous tier in card history. `kanban dispatch-stats` counts verified
-dispatches by tier and profile and reports tier upgrades and returns from
-review. Use provider usage records to measure token consumption separately.
+dispatches by tier and profile and reports two rates for visible cards.
+
+- `upgradeRate` divides upward recommended-tier changes (`tierUpgrades`) by
+  dispatches with a recorded previous tier (`stageTransitions`).
+- `reviewReturnRate` divides transitions from Review to Todo, In Progress,
+  or Blocked (`reviewReturns`) by all transitions out of Review
+  (`reviewExits`), including completion. A return signals possible rework.
+  Older cards may lack a reason for the return, so the rate measures state
+  changes. Use reason-coded events to measure actual rework.
+
+Rates with a zero denominator are `null`. Use provider usage records to
+measure token consumption separately.
 Graded routing requires a capable Core and Connector on paired machines.
 This version verifies Codex Executors. Legacy clients can continue using
 `kanban delegate` and `kanban create --executor` on cards without a dispatch
