@@ -3932,15 +3932,18 @@ function mountActivityTasks(activity, target, current) {
     panel.replaceChildren(activityStatus(t('kanbanError'), { retry: button(t('refresh'), 'secondary', () => load(true)) }));
   }
   async function load(force = false) {
-    if (!current() || request || (!force && (failed || Date.now() - lastRead < 15000))) return;
-    if (failed) loading();
-    failed = false;
+    if (!current() || request || (!force && Date.now() - lastRead < 15000)) return;
+    if (force && failed) {
+      failed = false;
+      loading();
+    }
     const read = request = new AbortController();
     lastRead = Date.now();
     try {
       const { tasks } = await api(pathWith('/api/agent-tasks', chatQuery(target)), 'GET', null, read.signal);
       if (read.signal.aborted || !current()) return;
       if (!Array.isArray(tasks)) throw new Error(t('kanbanError'));
+      failed = false;
       activityTaskReads.set(key, { node: target.node, tasks });
       render(tasks);
     } catch (error) {
@@ -3951,7 +3954,7 @@ function mountActivityTasks(activity, target, current) {
         badge.hidden = true;
         badge.textContent = '';
       }
-      if (!activityTaskReads.has(key)) showError();
+      if (!activityTaskReads.has(key) && !failed) showError();
     } finally {
       if (request === read) request = undefined;
     }

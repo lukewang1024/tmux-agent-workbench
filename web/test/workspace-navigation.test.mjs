@@ -2286,16 +2286,17 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
           const ready = Promise.withResolvers();
           const complete = Promise.withResolvers();
           const items = content(group);
+          const code = typeof status === 'function' ? status(group) : status;
           plans.set(id, async (route) => {
             started.resolve();
             await ready.promise;
-            try { await route.fulfill({ status, json: status === 200
+            try { await route.fulfill({ status: code, json: code === 200
               ? endpoint(group.path, target.thread, items) : { error: group.error } }); }
             catch {}
             finally { complete.resolve(); }
           });
           return { started: started.promise, finish({ remember = true } = {}) {
-            if (remember && status === 200) data.set(id, items);
+            if (remember && code === 200) data.set(id, items);
             ready.resolve();
             return complete.promise;
           } };
@@ -2451,7 +2452,8 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
         await Promise.all(beforeLogout.map((read) => read.finish({ remember: false })));
         assert.equal(await panel.count(), 0);
 
-        const afterLogin = hold(first, () => []);
+        const queueGroup = groups.find(({ path }) => path === 'chat-queue');
+        const afterLogin = hold(first, () => [], (group) => group === queueGroup ? 502 : 200);
         session = { authenticated: true, loopback: true };
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         await select(first);
@@ -2459,7 +2461,10 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
         await started(afterLogin);
         await show('loading');
         await Promise.all(afterLogin.map((read) => read.finish()));
-        await show('empty');
+        await section(queueGroup).getByText(queueGroup.error, { exact: true }).waitFor();
+        await close();
+        data.set(key(queueGroup.path, first), queueGroup.data);
+        await page.getByRole('button', { name: 'Activities (4)', exact: true }).waitFor();
       } finally {
         await page.close();
       }

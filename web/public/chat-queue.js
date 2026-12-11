@@ -30,11 +30,11 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
   }
 
   async function refresh(force = false) {
-    if (!state || document.hidden || state.request || (!force && (state.error || Date.now() < state.next))) return;
+    if (!state || document.hidden || state.request || (!force && Date.now() < state.next)) return;
     const current = state;
     const request = current.request = new AbortController();
     current.next = Date.now() + 2500;
-    if (current.error) {
+    if (force && current.error) {
       current.error = false;
       paint();
     }
@@ -43,6 +43,7 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
       if (state !== current || request.signal.aborted) return;
       if (result.thread !== current.target.thread || !Array.isArray(result.items)) throw new Error('Invalid queue response');
       const fingerprint = JSON.stringify(result.items);
+      current.error = false;
       if (current.saved?.fingerprint === fingerprint) return;
       current.saved = { node: current.target.node, items: result.items, fingerprint };
       cache.set(key, current.saved);
@@ -54,7 +55,7 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
         for (const [id, saved] of cache) if (saved.node === current.target.node) cache.delete(id);
         current.saved = undefined;
       }
-      if (current.saved) return;
+      if (current.saved || current.error) return;
       current.error = true;
       paint();
       changed();

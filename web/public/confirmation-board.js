@@ -110,7 +110,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     if (!current?.length) {
       if (read && !current) {
         list.replaceChildren(readError
-          ? activityStatus(readError.message, { retry: button(t('refresh'), 'secondary', () => load()) })
+          ? activityStatus(readError.message, { retry: button(t('refresh'), 'secondary', () => load(undefined, true)) })
           : activityStatus(t('confirmationLoading'), { loading: true }));
       } else {
         list.replaceChildren(make('p', 'sheet-note', t(current ? 'confirmationNoPending' : 'confirmationLoading')));
@@ -129,11 +129,11 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
 
   const visible = () => panel.isConnected && (!isCurrent || isCurrent());
 
-  async function load(before) {
+  async function load(before, force = false) {
     if (busy || request || !visible()) return;
     const version = ++revision;
     const reading = request = new AbortController();
-    if (readError) {
+    if (force && readError) {
       readError = undefined;
       paint();
     }
@@ -165,6 +165,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       next = page.next;
       const hadDenial = denied;
       denied = false;
+      readError = undefined;
       report();
       if (!unchanged) paintKeepingFocus();
       if (hadDenial || !unchanged) changed?.();
@@ -179,6 +180,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         changed?.();
       }
       if (!current) {
+        if (readError?.message === error.message) return;
         readError = error;
         report();
         paint();
@@ -280,6 +282,6 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     replaceItems,
     focus(id) { focusId = id; reveal(); },
     pause,
-    refresh(reopen = false) { if (read && (reopen || !readError)) load(); },
+    refresh(reopen = false) { if (read) load(undefined, reopen); },
   };
 }
