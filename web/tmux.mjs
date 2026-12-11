@@ -2338,13 +2338,13 @@ export class LocalNode {
     if (this.terminalControls.has(watch.pane.key)) throw new Failure(409, 'The Agent terminal is already in use.');
     const keypress = !bracketed && !submit && !literal;
     const key = keypress && terminalNavigationKeys.get(data);
-    const control = keypress && /^\x1b?[\x00-\x1f]$/.test(data);
+    const control = keypress && /[\x00-\x1f\x7f]/.test(data);
     if (key || control) {
       const target = await this.verify(watch.pane);
       if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
       else {
-        // The paste path quotes control bytes such as Ctrl+C.
-        const args = key ? [key] : ['-H', ...Array.from(data, (byte) => byte.charCodeAt(0).toString(16).padStart(2, '0'))];
+        // Native input preserves every byte of a sequence. Paste quotes control characters.
+        const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data), (byte) => byte.toString(16).padStart(2, '0'))];
         await this.tmux(['send-keys', '-t', target.pane, ...args]);
       }
       if (target.terminalMode) watch.checked = 0;

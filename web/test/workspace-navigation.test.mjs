@@ -4774,7 +4774,14 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     }
     await desktop.locator('#chat-input').focus();
     const receipt = join(directory, 'receipt');
+    const shortcutBytes = join(directory, 'shortcut-bytes');
     const testInput = 'fixture-sensitive-input';
+    const swipes = [
+      ['Esc', '\x03'], ['Tab', '\x19'], ['↑', '\x12'], ['PageUp', '\x1a'],
+      ['Ctrl', '\x04'], ['Alt', '\x0b'], ['Shift', '\x15'], ['↓', '\x0c'],
+      ['Backspace', '\x1b[3~'], ['←', '\x1b[H'], ['→', '\x1b[F'],
+    ];
+    const expectedShortcuts = Buffer.from(swipes.map(([, data]) => data).join('') + '\x1b[5~\x1b[6~\x1b[Z');
     const script = [
       'trap "stty echo" EXIT',
       'stty -echo',
@@ -4786,6 +4793,11 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
       'printf "\\r\\nAccepted. Waiting for shortcut keys.\\n"',
       'IFS= read -r keys',
       'test "$keys" = "$(printf "[\\033[C")" || exit 1',
+      'saved=$(stty -g)',
+      'stty raw -echo',
+      'printf "\r\nReady for control sequences.\r\n"',
+      'dd bs=1 count=' + expectedShortcuts.length + ' of="$3" 2>/dev/null',
+      'stty "$saved"',
       'count=0',
       "trap 'count=$((count + 1)); printf \"\\r\\nInterrupted %s\\n\" \"$count\"; printf interrupt >> \"$2\"' INT",
       'printf "Ready for interrupt.\\n"',
@@ -4793,7 +4805,8 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
       'printf complete >> "$2"',
     ].join('; ');
     const inspect = fileURLToPath(new URL('../../bin/wb-inspect', import.meta.url));
-    const { stdout } = await run(inspect, [directory, '--web', '--', '/bin/sh', '-c', script, 'fixture', testInput, receipt],
+    const { stdout } = await run(inspect,
+      [directory, '--web', '--', '/bin/sh', '-c', script, 'fixture', testInput, receipt, shortcutBytes],
       { env: { ...process.env, TMUX: socket + ',' + server + ',0', TMUX_PANE: owner }, timeout: 6000 });
     const paneId = stdout.trim();
     const ownerKey = (await local.panes()).find(({ pane }) => pane === owner).key;
@@ -4837,14 +4850,25 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await toolPanel(phone).locator('[data-key="["]').tap();
     await toolPanel(phone).locator('[data-key="→"]').tap();
     await toolPanel(phone).locator('[data-key="Enter"]').tap();
-    await screen(phone).getByText('Ready for interrupt.', { exact: false }).waitFor();
-    const escape = await toolPanel(phone).locator('[data-key="Esc"]').boundingBox();
-    const x = escape.x + escape.width / 2;
-    const y = escape.y + escape.height / 2;
+    await screen(phone).getByText('Ready for control sequences.', { exact: false }).waitFor();
+    const key = (name) => toolPanel(phone).locator('[data-key=' + JSON.stringify(name) + ']');
     const touch = await phone.context().newCDPSession(phone);
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 30 }] });
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    const swipe = async (name) => {
+      const box = await key(name).boundingBox();
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 30 }] });
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+    for (const [name] of swipes) await swipe(name);
+    await key('PageUp').tap();
+    await key('PageDown').tap();
+    await key('Shift').tap();
+    await key('Tab').tap();
+    await screen(phone).getByText('Ready for interrupt.', { exact: false }).waitFor();
+    assert.deepEqual(await readFile(shortcutBytes), expectedShortcuts);
+    await swipe('Esc');
     await screen(phone).getByText('Interrupted 1', { exact: false }).waitFor();
     await toolPanel(phone).locator('[data-key="Ctrl"]').tap();
     const terminalInput = toolPanel(phone).locator('.xterm-helper-textarea');
