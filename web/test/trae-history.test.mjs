@@ -348,10 +348,11 @@ test('Trae canonical archive survives exit, upgrades older index entries and rea
   restart.historySourcesPath = node.historySourcesPath;
   t.after(() => restart.close());
   const read = (before) => restart.archivedTranscript(thread, before, 'trae');
-  assert.deepEqual(await read(), latest);
-  assert.deepEqual(await read(latest.before), older);
+  const taskThread = '9bb49078-3abd-8ee6-8073-711b7a630372';
+  assert.deepEqual(await read(), { ...latest, taskThread });
+  assert.deepEqual(await read(latest.before), { ...older, taskThread });
   node.rememberHistorySources([[thread, { kind: 'trae', source: { id: thread, format: 'trae', filename: rollout } }]]);
-  assert.deepEqual(await read(latest.before), older);
+  assert.deepEqual(await read(latest.before), { ...older, taskThread });
   assert.deepEqual(JSON.parse(await readFile(node.historySourcesPath, 'utf8'))[thread].source, registered);
 
   const image = { thread, message: older.messages[0].id, index: 0, archivedKind: 'trae' };
