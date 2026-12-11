@@ -5713,7 +5713,7 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const owner = { id: 'owner', title: 'Release Owner', direction: 'release', expert: true, kind: 'codex',
-    state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
+    state: 'idle', canClose: true, pane: { key: '1.2.3.4', pane: '%4' } };
   const local = { id: 'ended-local', title: 'Ended local', direction: owner.direction, kind: 'codex', terminatedAt: 5000 };
   const remote = { id: 'ended-peer', thread: 'ended-peer-thread', title: 'Ended peer', kind: 'codex', terminatedAt: 6000 };
   const working = { id: 'working', title: 'Working Executor', direction: owner.direction, kind: 'codex', state: 'working' };
@@ -5769,6 +5769,13 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
 
         await openMenu();
         await overlay.getByText('2 ended records', { exact: true }).waitFor();
+        const menuRows = overlay.locator('.sheet-row');
+        const menuLabels = await menuRows.locator('.choice').allTextContents();
+        const dismissIndex = menuLabels.indexOf('Dismiss all ended records');
+        assert.ok(dismissIndex > 0);
+        assert.equal(menuLabels[dismissIndex + 1], 'Close Owner');
+        const dismissAction = menuRows.nth(dismissIndex);
+        assert.equal(await dismissAction.locator('svg.glyph use').getAttribute('href'), '#icon-dismiss-records');
         await click(choose);
         await row(local).waitFor({ state: 'hidden' });
         await row(working).waitFor();

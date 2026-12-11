@@ -1634,16 +1634,20 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
+  let dismissRecords;
   if (canWrite() && sharedDirections && !session && item.direction && isDirectionOwner(item)) {
     const ended = machine.endedDirectionCounts?.[item.id];
-    if (Number.isSafeInteger(ended) && ended > 0) actions.push(choice(t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
-      () => dismissEndedRecords(item, machine)));
+    if (Number.isSafeInteger(ended) && ended > 0) {
+      dismissRecords = choice(t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
+        () => dismissEndedRecords(item, machine));
+      dismissRecords.prepend(glyph('dismiss-records'));
+    }
   }
   if (item.terminatedAt) {
     if (!canWrite()) return;
     const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
     const dismiss = choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count));
-    actionSheet(title, [dismiss, ...actions], anchor, trigger);
+    actionSheet(title, dismissRecords ? [dismiss, dismissRecords] : [dismiss], anchor, trigger);
     return;
   }
   if (canWrite() && session && item.pane && machine.state === 'online') {
@@ -1694,6 +1698,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
     pin.disabled = Boolean(assistant) || workspaceChanges.pinPending(payload);
     actions.push(pin);
   }
+  let closeAgent;
   if (canWrite() && !session && item.pane && item.kind !== 'shell') {
     if (moveDestinations(item, machine).length) {
       const move = choice(t('moveAgent'), '', () => showMoveDestinations(item, machine, title, anchor, trigger));
@@ -1702,8 +1707,10 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
       actions.push(move);
     }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
-    actions.push(closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited, role: agentRole(item) }));
+    closeAgent = closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited, role: agentRole(item) });
   }
+  if (dismissRecords) actions.push(dismissRecords);
+  if (closeAgent) actions.push(closeAgent);
   if (actions.length) actionSheet(title, actions, anchor, trigger);
 }
 
