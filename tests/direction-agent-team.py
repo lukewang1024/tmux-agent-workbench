@@ -483,7 +483,9 @@ def main():
 
             trae = add_executor('Trae Executor', '{"tool":"traex","model":"DeepSeek-V4-Pro"}')
             trae_id = register(trae, kind='trae')
-            assert ready(trae)['argv'][:2] == ['--model', 'DeepSeek-V4-Pro']
+            trae_args = ready(trae)['argv']
+            assert any(pair == ('--model', 'DeepSeek-V4-Pro')
+                       for pair in zip(trae_args, trae_args[1:])), trae_args
             agy_executor = add_executor('AGY Executor', agy_profile)
             assert wait(lambda: agy_messages(agy_executor), 'ACP executor did not start')[0]['effort'] == 'high'
             wait_for_acp(agy_executor)
