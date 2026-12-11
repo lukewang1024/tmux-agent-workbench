@@ -3524,7 +3524,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
       await start(name);
       await phone.clock.runFor(600);
       await sendTouch('touchEnd');
-      const repeats = ['Enter', 'ssh-connect --workbench'].includes(name) ? 1 : 3;
+      const repeats = name === 'ssh-connect --workbench' ? 1 : 3;
       const inApplicationMode = data.replace(/^\x1b\[([A-D])$/, '\x1bO$1');
       want.push(...Array(repeats).fill(inApplicationMode));
     }

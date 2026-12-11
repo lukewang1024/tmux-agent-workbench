@@ -106,8 +106,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
     }
     const [key, display, popup, hint] = cell;
     const modifier = modifiers.has(key);
-    // Dispatch command submission once per press.
-    const singlePress = key === 'Enter' || key === connectWorkbench;
+    const singlePress = key === connectWorkbench;
     const button = doc.createElement('button');
     const primary = doc.createElement('span');
     button.type = 'button';
