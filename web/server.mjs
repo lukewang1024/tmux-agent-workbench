@@ -1594,7 +1594,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
             // wire bytes and let newer ones deliver it as a separate key.
             const submit = packet.submit === true && typeof packet.data === 'string';
             const data = submit ? packet.data + '\r' : packet.data;
-            await node(machineId).request('input', { watch, data, bracketed: packet.bracketed === true, submit });
+            await node(machineId).request('input', {
+              watch, data, bracketed: packet.bracketed === true, submit,
+              ...(packet.literal === true && { literal: true }),
+            });
           } else if (!sidePanel || panelResizeSupported) {
             await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });
           }

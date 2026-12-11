@@ -3483,6 +3483,12 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await start('-');
     await sendTouch('touchEnd', undefined, 8);
     want.push('G', '\x1b[3;3~', '_');
+    await textarea.evaluate((field) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', '\x03');
+      field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    });
+    want.push('\x03');
     applicationCursor = true;
     await primary.getByText('Application cursor', { exact: true }).waitFor();
     await key(primary, '↑').tap();
@@ -3494,6 +3500,8 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     want.push('\x1b[200~first line\rsecond line\x1b[201~');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
+    assert.deepEqual(writes.filter(({ literal }) => literal).map(({ data }) => data),
+      ['fixture paste', '\x03', '\x1b[200~first line\rsecond line\x1b[201~']);
     assert.equal(await key(primary, 'Ctrl').getAttribute('aria-pressed'), 'false');
 
     const now = await phone.evaluate(() => Date.now());
@@ -4778,6 +4786,10 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
       'printf "\\r\\nAccepted. Waiting for shortcut keys.\\n"',
       'IFS= read -r keys',
       'test "$keys" = "$(printf "[\\033[C")" || exit 1',
+      'count=0',
+      "trap 'count=$((count + 1)); printf \"\\r\\nInterrupted %s\\n\" \"$count\"; printf interrupt >> \"$2\"' INT",
+      'printf "Ready for interrupt.\\n"',
+      'while [ "$count" -lt 3 ]; do IFS= read -r ignored || :; done',
       'printf complete >> "$2"',
     ].join('; ');
     const inspect = fileURLToPath(new URL('../../bin/wb-inspect', import.meta.url));
@@ -4825,10 +4837,24 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await toolPanel(phone).locator('[data-key="["]').tap();
     await toolPanel(phone).locator('[data-key="→"]').tap();
     await toolPanel(phone).locator('[data-key="Enter"]').tap();
+    await screen(phone).getByText('Ready for interrupt.', { exact: false }).waitFor();
+    const escape = await toolPanel(phone).locator('[data-key="Esc"]').boundingBox();
+    const x = escape.x + escape.width / 2;
+    const y = escape.y + escape.height / 2;
+    const touch = await phone.context().newCDPSession(phone);
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 30 }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await screen(phone).getByText('Interrupted 1', { exact: false }).waitFor();
+    await toolPanel(phone).locator('[data-key="Ctrl"]').tap();
+    const terminalInput = toolPanel(phone).locator('.xterm-helper-textarea');
+    await terminalInput.press('c');
+    await screen(phone).getByText('Interrupted 2', { exact: false }).waitFor();
+    await terminalInput.press('Control+c');
     await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor({ state: 'hidden' });
     await toolPanel(phone).waitFor({ state: 'detached' });
     await toolPanel(desktop).waitFor({ state: 'detached' });
-    assert.equal(await readFile(receipt, 'utf8'), 'acceptedcomplete');
+    assert.equal(await readFile(receipt, 'utf8'), 'acceptedinterruptinterruptinterruptcomplete');
     assert.equal((await local.panes()).some(({ pane }) => pane === paneId), false);
     assert.ok((await local.panes()).some(({ key }) => key === ownerKey));
   } finally {

@@ -1918,11 +1918,11 @@ test('terminal composer delivers the pasted text followed by one Enter', async (
   }
 });
 
-test('terminal navigation and Backspace reach the pane as native keys', async (t) => {
+test('terminal navigation, Backspace, and control bytes reach the pane as native keys', async (t) => {
   const directory = await scratch(t);
   const socket = join(directory, 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
-  const expected = Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r\x7f\x7f');
+  const expected = Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r\x7f\x7f\x03\x04\x1a\x1b\x03');
   const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
     "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=" + expected.length + " of=input 2>/dev/null; exec sleep 20");
   const node = new LocalNode({ socket });
@@ -1963,7 +1963,7 @@ test('terminal navigation and Backspace reach the pane as native keys', async (t
     assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_mode}'), 'copy-mode');
     await node.request('input', { watch, data: '\x1b' });
     assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}'), '0');
-    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r', '\x7f', '\b']) {
+    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r', '\x7f', '\b', '\x03', '\x04', '\x1a', '\x1b\x03']) {
       await node.request('input', { watch, data });
     }
     let delivered;

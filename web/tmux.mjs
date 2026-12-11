@@ -2330,18 +2330,23 @@ export class LocalNode {
     return {};
   }
 
-  async watchInput(id, data, { bracketed = false, submit = false } = {}) {
+  async watchInput(id, data, { bracketed = false, submit = false, literal = false } = {}) {
     if (typeof data !== 'string' || (!data.length && !submit) || Buffer.byteLength(data) > 12_288) {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
     const watch = this.watchFor(id);
     if (this.terminalControls.has(watch.pane.key)) throw new Failure(409, 'The Agent terminal is already in use.');
-    const key = !bracketed && !submit && terminalNavigationKeys.get(data);
-    if (key) {
-      // tmux encodes the key for the pane's current cursor mode.
+    const keypress = !bracketed && !submit && !literal;
+    const key = keypress && terminalNavigationKeys.get(data);
+    const control = keypress && /^\x1b?[\x00-\x1f]$/.test(data);
+    if (key || control) {
       const target = await this.verify(watch.pane);
       if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
-      else await this.tmux(['send-keys', '-t', target.pane, key]);
+      else {
+        // The paste path quotes control bytes such as Ctrl+C.
+        const args = key ? [key] : ['-H', ...Array.from(data, (byte) => byte.charCodeAt(0).toString(16).padStart(2, '0'))];
+        await this.tmux(['send-keys', '-t', target.pane, ...args]);
+      }
       if (target.terminalMode) watch.checked = 0;
     } else await this.paste(watch.pane, Buffer.from(data), { bracketed: bracketed || submit, submit });
     return {};
@@ -2479,7 +2484,7 @@ export class LocalNode {
       case 'input': {
         const submit = args.submit === true && typeof args.data === 'string' && args.data.endsWith('\r');
         const data = submit ? args.data.slice(0, -1) : args.data;
-        return this.watchInput(args.watch, data, { bracketed: args.bracketed === true, submit });
+        return this.watchInput(args.watch, data, { bracketed: args.bracketed === true, submit, literal: args.literal === true });
       }
       case 'resize': return this.watchResize(args.watch, args.cols, args.rows);
       case 'close': return this.watchClose(args.watch);

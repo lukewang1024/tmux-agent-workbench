@@ -128,9 +128,15 @@ export class TerminalView {
     if (current.surface) current.grid = current.surface.querySelector('.xterm-screen');
     xterm.onData((data) => {
       if (this.#current !== current) return;
-      if (current.pastingClipboard) this.#writeKeys(data);
+      if (current.pastingClipboard) this.#writeKeys(data, { literal: true });
       else this.#sendKeys(data);
     });
+    xterm.element.addEventListener('paste', (event) => {
+      if (!event.clipboardData) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.#pasteText(current, event.clipboardData.getData('text/plain'));
+    }, { capture: true });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.observer = new ResizeObserver(() => current.surface ? this.#schedulePanelFit(current) : this.#fit(current));
     current.observer.observe(current.surface || this.#screen);
@@ -298,6 +304,7 @@ export class TerminalView {
         current.socket.send(JSON.stringify({
           type: 'input', data: characters.slice(offset, offset + 2500).join(''),
           bracketed: packet.submit, submit: packet.submit && offset + 2500 >= characters.length,
+          ...(packet.literal && { literal: true }),
         }));
       }
     } else if (packet.type !== 'input' || packet.submit) current.socket.send(JSON.stringify(packet));
@@ -309,11 +316,11 @@ export class TerminalView {
     if (!current?.writable) return false;
     const { ctrl, alt } = current.modifiers;
     const input = terminalTextInput(data, current.modifiers);
-    return this.#writeKeys(input, submit && !alt && (!ctrl || input === data));
+    return this.#writeKeys(input, { submit: submit && !alt && (!ctrl || input === data) });
   }
 
-  #writeKeys(data, submit = false) {
-    if (!this.#send({ type: 'input', data, submit })) return false;
+  #writeKeys(data, { submit = false, literal = false } = {}) {
+    if (!this.#send({ type: 'input', data, submit, literal })) return false;
     const { modifiers } = this.#current;
     for (const key of Object.keys(modifiers)) {
       if (modifiers[key] !== 'locked') delete modifiers[key];
@@ -341,19 +348,22 @@ export class TerminalView {
     return terminalKeyInput(key, modifiers, current.xterm.modes.applicationCursorKeysMode);
   }
 
+  #pasteText(current, text) {
+    if (!text || this.#current !== current || !current.inputLease) return;
+    current.pastingClipboard = true;
+    try { current.xterm.paste(text); }
+    finally { current.pastingClipboard = false; }
+  }
+
   async #pasteFromClipboard(current) {
     const lease = current.inputLease;
     const canPaste = () => this.#current === current && current.inputLease === lease && this.#options.available();
     try {
       const text = await navigator.clipboard.readText();
       // Clipboard permission can outlast the input lease or the view itself.
-      if (!text || !canPaste()) return;
-      current.pastingClipboard = true;
-      current.xterm.paste(text);
+      if (canPaste()) this.#pasteText(current, text);
     } catch {
       if (canPaste()) this.#options.reportError(this.#options.translate('terminalClipboardUnavailable'));
-    } finally {
-      current.pastingClipboard = false;
     }
   }
 
