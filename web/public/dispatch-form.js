@@ -39,7 +39,9 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
   let requestId = crypto.randomUUID();
 
   function label(key, input) {
-    const field = make('label', '', t(key));
+    const title = t(key);
+    const field = make('label', '', title);
+    input.setAttribute('aria-label', title);
     field.append(input);
     return field;
   }

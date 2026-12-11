@@ -110,6 +110,55 @@ test('task details preserve the Executor link and let an administrator adjust st
   await taskDialog.getByRole('link', { name: /Stopped Executor/ }).waitFor();
 });
 
+test('graded task routing checks the target before enabling confirmation', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const profile = { cli: 'codex', model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' };
+  const direction = randomUUID();
+  const executor = { title: 'Fixture Executor', thread: randomUUID(), pane: '%9', direction };
+  let task = { id: 72, title: 'Route a fixed task', revision: 3, state: 'todo', owner: { name: 'Owner', direction }, history: [] };
+  const decisions = [];
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: {
+      nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [] }],
+    } });
+    if (path === '/api/kanban/72') return route.fulfill({ json: task });
+    if (path === '/api/tasks') return route.fulfill({ json: { tasks: [task] } });
+    if (path !== '/api/kanban/72/dispatch') return route.fulfill({ json: {} });
+    if (route.request().method() === 'GET') return route.fulfill({ json: { executors: [executor] } });
+    const decision = route.request().postDataJSON();
+    decisions.push(decision);
+    if (decision.preview) return route.fulfill({ json: {
+      ready: true, actual: profile, models: [{ id: profile.model, label: 'Sol', efforts: ['high'] }],
+      plan: { recommended: profile },
+    } });
+    task = { ...task, revision: 4, executor,
+      history: [{ kind: 'dispatch-routed', actor: 'Administrator', state: 'todo',
+        dispatch: { tier: decision.tier, reason: decision.reason, actual: profile, recommended: profile } }] };
+    return route.fulfill({ json: task });
+  });
+  await page.goto(origin + '/tasks/72');
+  await page.getByRole('button', { name: 'Route task', exact: true }).click();
+  const overlay = page.locator('#overlay');
+  const executorField = overlay.getByLabel('Executor', { exact: true });
+  assert.equal(await overlay.isVisible(), true, await page.locator('body').innerText());
+  await executorField.selectOption(executor.thread, { timeout: 5000 });
+  await overlay.getByLabel('Next-stage tier', { exact: true }).selectOption('sol');
+  await overlay.getByLabel('Reason for the tier', { exact: true }).fill('Review a cross-system decision.');
+  assert.equal(await overlay.getByRole('button', { name: 'Confirm dispatch' }).isDisabled(), true);
+  await overlay.getByRole('button', { name: 'Check target' }).click();
+  await overlay.getByText('Live profile · codex · gpt-6.2-sol · high · standard').waitFor();
+  await overlay.getByRole('button', { name: 'Assign task' }).click();
+  await page.getByText('Dispatch decision', { exact: true }).waitFor();
+  assert.deepEqual(decisions.map(({ preview }) => preview), [true, false]);
+  assert.equal(decisions[0].requestId, decisions[1].requestId);
+  assert.equal(decisions[1].expectedThread, executor.thread);
+});
+
 test('settings action text fits and larger touch buttons are opt-in', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
