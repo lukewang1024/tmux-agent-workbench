@@ -4185,8 +4185,7 @@ function showTaskDispatch(task, trigger, reload) {
   const hosts = machines.filter(({ id, state }) => state === 'online'
     && (sharedDirections || id === ownerNode));
   if (!hosts.some(({ id }) => id === executorNode)) {
-    toast(t('dispatchNoExecutors'));
-    return;
+    hosts.unshift({ id: executorNode, name: machineName(executorNode) });
   }
   const path = '/api/kanban/' + task.id + '/dispatch';
   const form = dispatchForm({ task, hosts, t,

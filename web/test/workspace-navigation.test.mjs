@@ -123,9 +123,7 @@ test('graded task routing checks the target before enabling confirmation', {
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/session') return route.continue();
-    if (path === '/api/workspace') return route.fulfill({ json: {
-      nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [] }],
-    } });
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
     if (path === '/api/kanban/72') return route.fulfill({ json: task });
     if (path === '/api/tasks') return route.fulfill({ json: { tasks: [task] } });
     if (path !== '/api/kanban/72/dispatch') return route.fulfill({ json: {} });
