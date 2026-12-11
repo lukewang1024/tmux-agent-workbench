@@ -517,7 +517,11 @@ def main():
             before = len(agy_messages(agy_executor, mixed_id))
             success(actor(agy_owner, 'kanban', 'dispatch', mixed_id))
             assert len(agy_messages(agy_executor, mixed_id)) == before
-            mixed = success(change(agy_executor, 'update', mixed, '--state', 'review', '--note', 'Fixture complete'))
+            mixed = success(change(agy_executor, 'update', mixed, '--state', 'in-progress'))
+            mixed = success(change(agy_executor, 'update', mixed, '--note', 'Fixture complete'))
+            failure(change(agy_executor, 'update', mixed, '--state', 'review', '--note', 'Fixture complete'),
+                    'outside your ownership or workflow')
+            mixed = success(change(agy_owner, 'update', mixed, '--state', 'review', '--note', 'Review fixture result'))
             mixed = success(change(agy_owner, 'update', mixed, '--state', 'done', '--note', 'Verified'))
             assert mixed['state'] == 'done'
             assert success(result(run([core, 'web-kanban', '--id', mixed_id])))['confirmations'][0]['id'] == question['id']
