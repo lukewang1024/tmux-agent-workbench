@@ -1205,8 +1205,90 @@ pub fn calling_session(server: &ServerIdentity) -> Result<String, String> {
     Ok(crate::task_placement::target(server, &pane)?.session_id)
 }
 
+enum Caller {
+    Local(DirectionCaller),
+    Host(ObservedCaller),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ObservedCaller {
+    instance: String,
+    thread: Option<Uuid>,
+}
+
+pub(crate) fn observe_peer(
+    paths: &Paths,
+    snapshot: &Snapshot,
+    pid: u32,
+) -> Result<Option<ObservedCaller>, String> {
+    let Some(source) = process::direction_caller_from(pid)? else {
+        return Ok(None);
+    };
+    let agent = resolve_local_agent(snapshot, &source)?;
+    let thread = Session::verify(paths, agent)
+        .filter(|session| Session::by_thread(paths, snapshot, session.thread).is_some())
+        .map(|session| session.thread);
+    Ok(Some(ObservedCaller {
+        instance: agent.instance_id.clone(),
+        thread,
+    }))
+}
+
+fn direction_caller(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+) -> Result<Option<Caller>, String> {
+    // Trae and other sandboxes can give tools a private PID namespace. When
+    // the socket is permitted, the daemon checks the kernel-authenticated
+    // peer and its host snapshot without trusting identities from the tool.
+    if let Some(value) = caller_rpc(paths, server, "direction.caller", Value::Null)? {
+        let observed: Option<ObservedCaller> =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        return Ok(observed.map(Caller::Host));
+    }
+    process::direction_caller()
+        .map(|value| value.map(Caller::Local))
+        .map_err(str::to_owned)
+}
+
+pub(crate) fn caller_rpc(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    method: &str,
+    params: Value,
+) -> Result<Option<Value>, String> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return Ok(None);
+    }
+    let Some(server) = server else {
+        return Ok(None);
+    };
+    let result = crate::ipc::call(
+        &paths.socket_for_server(&server.key),
+        &crate::ipc::Request::new(method, params),
+        // Running an existing command on the host can include a paired node
+        // dispatch, which has its own bounded deadline.
+        Duration::from_secs(if method == "kanban.run" { 38 } else { 3 }),
+    );
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(crate::ipc::ClientError::Remote { message, .. })
+            if message == format!("unknown method: {method}") => Ok(None),
+        Err(crate::ipc::ClientError::Connect { source, .. })
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            Err("The CLI tool cannot reach the Workbench socket under its current permissions. Allow local socket access for this Workbench command and retry.".into())
+        }
+        Err(crate::ipc::ClientError::Connect { source, .. }) if matches!(
+            source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) => Ok(None),
+        Err(crate::ipc::ClientError::Remote { message, .. }) => Err(message),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn status_session(paths: &Paths, server: &ServerIdentity) -> Result<String, String> {
-    if let Some(source) = process::direction_caller()? {
+    if let Some(source) = direction_caller(paths, Some(server))? {
         let snapshot = snapshot(paths, server)?;
         return Ok(resolve_agent(&snapshot, &source)?.target.session_id.clone());
     }
@@ -1227,7 +1309,7 @@ fn interactive(agent: &AgentSnapshot) -> bool {
     })
 }
 
-fn resolve_agent<'a>(
+fn resolve_local_agent<'a>(
     snapshot: &'a Snapshot,
     source: &DirectionCaller,
 ) -> Result<&'a AgentSnapshot, String> {
@@ -1258,10 +1340,37 @@ fn resolve_agent<'a>(
     Ok(caller)
 }
 
+fn resolve_agent<'a>(snapshot: &'a Snapshot, source: &Caller) -> Result<&'a AgentSnapshot, String> {
+    match source {
+        Caller::Local(source) => resolve_local_agent(snapshot, source),
+        Caller::Host(source) => snapshot
+            .agents
+            .iter()
+            .find(|agent| live(agent) && agent.instance_id == source.instance)
+            .ok_or_else(|| "the calling Agent changed; retry after Workbench refreshes".into()),
+    }
+}
+
+fn caller_thread(
+    paths: &Paths,
+    snapshot: &Snapshot,
+    caller: &AgentSnapshot,
+    source: &Caller,
+) -> Option<Uuid> {
+    match source {
+        Caller::Host(observed) => observed
+            .thread
+            .filter(|thread| workflow_thread(paths, caller) == Some(*thread)),
+        Caller::Local(_) => Session::verify(paths, caller)
+            .filter(|session| Session::by_thread(paths, snapshot, session.thread).is_some())
+            .map(|session| session.thread),
+    }
+}
+
 fn verified_caller(
     paths: &Paths,
     server: &ServerIdentity,
-    source: DirectionCaller,
+    source: Caller,
 ) -> Result<VerifiedCaller, String> {
     let snapshot = snapshot(paths, server)?;
     let caller = resolve_agent(&snapshot, &source)?;
@@ -1302,9 +1411,7 @@ fn verified_caller(
     } else {
         &caller.label
     };
-    let thread = Session::verify(paths, caller)
-        .filter(|session| Session::by_thread(paths, &snapshot, session.thread).is_some())
-        .map(|session| session.thread);
+    let thread = caller_thread(paths, &snapshot, caller, &source);
     Ok(VerifiedCaller {
         identity,
         title: title.clone(),
@@ -1316,7 +1423,7 @@ fn verified_caller(
 }
 
 fn require_caller(paths: &Paths, server: &ServerIdentity) -> Result<VerifiedCaller, String> {
-    let source = process::direction_caller()?.ok_or("run from a Workbench agent pane")?;
+    let source = direction_caller(paths, Some(server))?.ok_or("run from a Workbench agent pane")?;
     verified_caller(paths, server, source)
 }
 
@@ -1328,8 +1435,25 @@ pub(crate) fn kanban_actor(
     paths: &Paths,
     server: Option<&ServerIdentity>,
 ) -> Result<crate::kanban::Actor, String> {
+    kanban_actor_for(paths, server, direction_caller(paths, server)?)
+}
+
+pub(crate) fn kanban_peer_actor(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+) -> Result<crate::kanban::Actor, String> {
+    let source = process::direction_caller_from(peer)?.map(Caller::Local);
+    kanban_actor_for(paths, Some(server), source)
+}
+
+fn kanban_actor_for(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    source: Option<Caller>,
+) -> Result<crate::kanban::Actor, String> {
     use crate::kanban::{Actor, ActorRole};
-    let Some(source) = process::direction_caller()? else {
+    let Some(source) = source else {
         return Ok(Actor::observer());
     };
     let server = server.ok_or("the calling agent has no Workbench tmux server")?;
@@ -1521,24 +1645,47 @@ pub(crate) fn confirmation_participants(
     paths: &Paths,
     server: &ServerIdentity,
 ) -> Result<Vec<crate::confirmations::Participant>, String> {
+    if let Some(value) = caller_rpc(
+        paths,
+        Some(server),
+        "direction.confirmation-participants",
+        Value::Null,
+    )? {
+        return serde_json::from_value(value).map_err(|error| error.to_string());
+    }
+    let source = direction_caller(paths, Some(server))?.ok_or("run from a Workbench agent pane")?;
+    confirmation_participants_for(paths, server, source)
+}
+
+pub(crate) fn peer_confirmation_participants(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+) -> Result<Value, String> {
+    let source = process::direction_caller_from(peer)?.ok_or("run from a Workbench agent pane")?;
+    let parties = confirmation_participants_for(paths, server, Caller::Local(source))?;
+    serde_json::to_value(parties).map_err(|error| error.to_string())
+}
+
+fn confirmation_participants_for(
+    paths: &Paths,
+    server: &ServerIdentity,
+    source: Caller,
+) -> Result<Vec<crate::confirmations::Participant>, String> {
     use crate::confirmations::Participant;
     let snapshot = snapshot(paths, server)?;
-    let source = process::direction_caller()?.ok_or("run from a Workbench agent pane")?;
     let caller = resolve_agent(&snapshot, &source)?;
-    let participant = |session: Session<'_>| Participant {
-        thread: session.thread.to_string(),
-        title: if session.agent.label.trim().is_empty() {
-            session.agent.target.window_name.clone()
+    let participant = |agent: &AgentSnapshot, thread: Uuid| Participant {
+        thread: thread.to_string(),
+        title: if agent.label.trim().is_empty() {
+            agent.target.window_name.clone()
         } else {
-            session.agent.label.clone()
+            agent.label.clone()
         },
     };
-    let caller_session = Session::verify(paths, caller)
+    let thread = caller_thread(paths, &snapshot, caller, &source)
         .ok_or("Workbench has not verified the calling Agent's session yet")?;
-    if Session::by_thread(paths, &snapshot, caller_session.thread).is_none() {
-        return Err("the calling Agent session is present in more than one pane".into());
-    }
-    let mut parties = vec![participant(caller_session)];
+    let mut parties = vec![participant(caller, thread)];
     let live = crate::task_placement::target(server, &caller.target.pane_id)?;
     if caller.target.session_id != live.session_id || caller.target.window_id != live.window_id {
         return Err("the calling agent moved; retry after Workbench refreshes".into());
@@ -1572,7 +1719,7 @@ pub(crate) fn confirmation_participants(
     {
         let party = Session::by_pane(paths, &snapshot, owner)
             .filter(|session| Session::by_thread(paths, &snapshot, session.thread).is_some())
-            .map(participant);
+            .map(|session| participant(session.agent, session.thread));
         if let Some(party) = party.filter(|party| {
             !parties
                 .iter()

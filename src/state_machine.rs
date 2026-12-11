@@ -1302,6 +1302,27 @@ mod tests {
     }
 
     #[test]
+    fn display_metadata_does_not_establish_a_formal_agent_session() {
+        let mut machine = StateMachine::default();
+        let mut update = observation(BaseState::Idle, 0);
+        update.hook_session_id = Some("display-only".into());
+        let agent = machine.observe(update);
+        assert_eq!(agent.hook_session_id.as_deref(), Some("display-only"));
+        assert!(agent.verified_session_id.is_none());
+
+        let event = event(
+            "trusted-event",
+            "live-session",
+            AgentEventType::SessionStart,
+            10,
+        );
+        let updated = machine
+            .report_event(&agent.instance_id, &event, false)
+            .unwrap();
+        assert_eq!(updated.verified_session_id.as_deref(), Some("live-session"));
+    }
+
+    #[test]
     fn initial_idle_does_not_create_done() {
         let mut machine = StateMachine::default();
         let result = machine.observe(observation(BaseState::Idle, 0));

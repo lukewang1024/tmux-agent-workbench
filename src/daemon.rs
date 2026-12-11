@@ -539,29 +539,36 @@ fn serve_loop(
                         // A stalled or malformed client is connection-local and
                         // must not hold up snapshots for every other sidebar.
                         let mut stream = stream;
-                        let response = match crate::ipc::prepare_connection(&mut stream) {
-                            Ok(mut request_stream) => {
-                                Some(match read_request(&mut request_stream) {
-                                    Ok(request) => handle(
-                                        request,
-                                        &state,
-                                        &snapshot,
-                                        &shutdown,
-                                        &metrics,
-                                        &interactive_waiters,
-                                        &paths,
-                                        &server,
-                                        &sidebar_cache,
-                                    ),
-                                    Err(error) => Response::error(
-                                        String::new(),
-                                        "invalid_request",
-                                        error.to_string(),
-                                    ),
-                                })
+                        let request = crate::ipc::prepare_connection(&mut stream)
+                            .ok()
+                            .map(|mut input| read_request(&mut input));
+                        let response = request.map(|request| match request {
+                            Ok(request) => {
+                                let peer = matches!(
+                                    request.method.as_str(),
+                                    "direction.caller"
+                                        | "direction.confirmation-participants"
+                                        | "kanban.run"
+                                )
+                                .then(|| crate::ipc::peer_pid(&stream))
+                                .flatten();
+                                handle(
+                                    request,
+                                    &state,
+                                    &snapshot,
+                                    &shutdown,
+                                    &metrics,
+                                    &interactive_waiters,
+                                    &paths,
+                                    &server,
+                                    &sidebar_cache,
+                                    peer,
+                                )
                             }
-                            Err(_) => None,
-                        };
+                            Err(error) => {
+                                Response::error(String::new(), "invalid_request", error.to_string())
+                            }
+                        });
                         if let Some(response) = response
                             && let Ok(mut response_stream) =
                                 crate::ipc::prepare_response_connection(&mut stream)
@@ -1240,6 +1247,7 @@ fn handle(
     paths: &Paths,
     server: &ServerIdentity,
     sidebar_cache: &SharedSurfaceCache,
+    peer: Option<u32>,
 ) -> Response {
     if request.protocol_version != crate::IPC_PROTOCOL_VERSION {
         return Response::error(
@@ -1270,6 +1278,15 @@ fn handle(
             })
             .map_err(|error| error.to_string())
         }
+        "direction.caller" if request.params.is_null() => peer
+            .ok_or_else(|| "the local socket could not verify the calling process".to_owned())
+            .and_then(|pid| crate::direction::observe_peer(paths, &snapshot.read().expect("snapshot poisoned"), pid))
+            .and_then(|caller| serde_json::to_value(caller).map_err(|error| error.to_string())),
+        "direction.confirmation-participants" if request.params.is_null() => peer
+            .ok_or_else(|| "the local socket could not verify the calling process".to_owned())
+            .and_then(|pid| crate::direction::peer_confirmation_participants(paths, server, pid)),
+        "kanban.run" => peer.ok_or_else(|| "the local socket could not verify the calling process".to_owned())
+            .and_then(|pid| crate::kanban::run_on_host(paths, server, pid, request.params)),
         "snapshot.get" => (|| -> Result<Value, String> {
             let cached = if request.params.get("include_surface").and_then(Value::as_bool) == Some(true) {
                 if request.params.get("refresh_surface").and_then(Value::as_bool) == Some(true) {

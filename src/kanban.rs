@@ -881,19 +881,53 @@ fn update_instruction(id: u64) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct HostCommand {
+    client_pid: u32,
+    command: Command,
+}
+
+pub(crate) fn run_on_host(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+    params: Value,
+) -> Result<Value, String> {
+    let request: HostCommand = serde_json::from_value(params).map_err(|error| error.to_string())?;
+    // Equal PIDs take the normal CLI path. The supplied PID only decides
+    // execution placement. The kernel peer always determines authorization.
+    if request.client_pid == peer {
+        return Ok(Value::Null);
+    }
+    let actor = direction::kanban_peer_actor(paths, server, peer)?;
+    run_command(paths, Some(server), request.command, actor)
+}
+
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
     let server = ServerIdentity::discover().ok();
+    if let Some(result) = direction::caller_rpc(
+        paths,
+        server.as_ref(),
+        "kanban.run",
+        json!({ "client_pid": std::process::id(), "command": &command }),
+    )? && !result.is_null()
+    {
+        return Ok(result);
+    }
     let actor = direction::kanban_actor(paths, server.as_ref())?;
+    run_command(paths, server.as_ref(), command, actor)
+}
+
+fn run_command(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    command: Command,
+    actor: Actor,
+) -> Result<Value, String> {
     if shared::routes_command(paths, &command)? {
         return shared::proxy(paths, shared::Request::command(actor, command));
     }
-    run_as(
-        paths,
-        command,
-        actor,
-        server.as_ref(),
-        shared::Inputs::default(),
-    )
+    run_as(paths, command, actor, server, shared::Inputs::default())
 }
 
 pub fn read_operator(

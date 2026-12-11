@@ -305,28 +305,12 @@ fn local_request(socket: &Path, pid: u32, message: &Value) -> Result<Value, Stri
     serde_json::from_str(&response).map_err(|_| unavailable.into())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn socket_owner_matches(connection: &UnixStream, pid: u32) -> bool {
-    use std::os::fd::AsRawFd;
-    let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            connection.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            peer.as_mut_ptr().cast(),
-            &mut length,
-        )
-    };
-    if result != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
-        return false;
-    }
-    let peer = unsafe { peer.assume_init() };
-    peer.pid as u32 == pid && peer.uid == unsafe { libc::geteuid() }
+    crate::ipc::peer_pid(connection) == Some(pid)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn socket_owner_matches(_connection: &UnixStream, _pid: u32) -> bool {
     // The private socket, process start time and session marker have already
     // been verified. Linux can additionally compare the accepting process PID.

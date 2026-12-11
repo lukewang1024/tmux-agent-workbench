@@ -110,6 +110,17 @@ pub(crate) fn accepts_workflow_commands(agent: &AgentProcess) -> bool {
     })
 }
 
+fn sandbox_tool_helper(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
+    matches!(kind, AgentKind::Codex | AgentKind::Trae)
+        && args
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .is_some_and(|name| name == "codex-linux-sandbox" || name == "trae-linux-sandbox")
+        && args
+            .get(1)
+            .is_some_and(|arg| arg == "--sandbox-policy-cwd" || arg == "--daemon-control-directory")
+}
+
 fn workflow_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
     match kind {
         AgentKind::Antigravity => crate::dsh::is_antigravity_workbench_process(args),
@@ -434,7 +445,7 @@ pub fn current_agent_ancestor(kind: AgentKind) -> Option<u32> {
                 .with_cmd(UpdateKind::OnlyIfNotSet),
         );
         let process = system.process(pid)?;
-        if identify(process, &aliases) == Some(kind) {
+        if identify(process, &aliases) == Some(kind) && !sandbox_tool_helper(kind, process.cmd()) {
             // A TUI can proxy to one app-server shared by several panes. That
             // backend PID is not evidence of the owning terminal's identity.
             if is_shared_backend(kind, process.cmd()) {
@@ -457,11 +468,16 @@ pub(crate) enum DirectionCaller {
 }
 
 pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str> {
+    direction_caller_from(std::process::id())
+}
+
+pub(crate) fn direction_caller_from(start: u32) -> Result<Option<DirectionCaller>, &'static str> {
     let aliases = agent_aliases();
     let mut system = System::new();
-    let mut pid = Pid::from_u32(std::process::id());
+    let mut pid = Pid::from_u32(start);
     let mut child = None;
     let mut managed_acp_backend = false;
+    let mut sandbox_provider = None;
     for _ in 0..64 {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
@@ -475,6 +491,18 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
             break;
         };
         if let Some(kind) = identify(process, &aliases) {
+            if sandbox_provider.is_some_and(|provider| provider != kind) {
+                return Err("the sandbox tool has no verified Agent parent");
+            }
+            if sandbox_tool_helper(kind, process.cmd()) {
+                let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
+                    break;
+                };
+                sandbox_provider = Some(kind);
+                child = Some(pid);
+                pid = parent;
+                continue;
+            }
             if managed_acp_backend && !crate::dsh::is_antigravity_workbench_process(process.cmd()) {
                 return Err("the Antigravity ACP tool has no verified Workbench terminal");
             }
@@ -526,6 +554,9 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
     }
     if managed_acp_backend {
         return Err("the Antigravity ACP tool has no verified Workbench terminal");
+    }
+    if sandbox_provider.is_some() {
+        return Err("the sandbox tool has no verified Agent parent");
     }
     Ok(None)
 }
@@ -762,6 +793,35 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_named_native_sandbox_runner_is_a_transparent_tool_parent() {
+        use super::{AgentKind, sandbox_tool_helper};
+        let argv = |name: &str, option: &str| [name.into(), option.into()];
+        assert!(sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv("codex-linux-sandbox", "--sandbox-policy-cwd")
+        ));
+        assert!(sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv(
+                "/profile/tmp/codex-linux-sandbox",
+                "--daemon-control-directory"
+            )
+        ));
+        assert!(!sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv("traex", "--sandbox-policy-cwd")
+        ));
+        assert!(!sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv("codex-linux-sandbox", "--help")
+        ));
+        assert!(!sandbox_tool_helper(
+            AgentKind::Antigravity,
+            &argv("codex-linux-sandbox", "--sandbox-policy-cwd")
+        ));
+    }
+
     #[test]
     fn proc_identity_reads_start_ticks_after_the_complete_comm_field() {
         let tail = (4..=21)
