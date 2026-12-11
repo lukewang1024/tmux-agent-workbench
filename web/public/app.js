@@ -3349,12 +3349,18 @@ async function readHistory(target, query, older) {
     const page = await api(pathWith('/api/history', query));
     if (target !== chatSession.transcript) return;
     const { before } = page;
+    const recentBefore = Number.isSafeInteger(before) && before > 0 ? before : null;
+    const firstMessageTime = page.messages[0]?.time;
+    const recentChanged = !older && (!target.loaded || recentBefore !== target.recentBefore
+      || firstMessageTime !== target.firstMessageTime);
     const messages = page.messages.map(normalizeHistoryMessage);
     const stopped = new Set(page.stopped);
     const timings = new Map((page.turnTimings || []).map((timing) => [timing.id, timing]));
     for (const id of stopped) if (!timings.has(id)) timings.set(id, { id });
     for (const timing of timings.values()) messages.push({ ...timing, role: stopped.has(timing.id) ? 'stopped' : 'completed' });
     if (!older) {
+      target.recentBefore = recentBefore;
+      target.firstMessageTime = firstMessageTime;
       const question = page.question && page.question.id !== target.answeredQuestion ? page.question : null;
       const changed = target.question?.id !== question?.id;
       target.question = question;
@@ -3377,7 +3383,8 @@ async function readHistory(target, query, older) {
       if (Number.isSafeInteger(message.id)) target.latest = Math.max(target.latest, message.id);
       if (message.role === 'user' && (!target.lastUser || message.id > target.lastUser.id)) target.lastUser = message;
     }
-    if (added.length || !previous) renderHistory(target, added, older);
+    const deliveriesChanged = (added.length || !previous) && renderHistory(target, added, older);
+    if (recentChanged || deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
     pageLoaded = true;
   } catch (error) {
     if (target !== chatSession.transcript || !signedIn) return;
@@ -4525,8 +4532,11 @@ function paintDelivery(article, entry) {
 function paintOutgoing() {
   const container = byId('outgoing-messages');
   const key = conversationKey();
-  const lastUser = chatSession.transcript?.key === key ? chatSession.transcript.lastUser : null;
-  const entries = chatState.visibleDeliveries(key, lastUser);
+  const target = chatSession.transcript?.key === key ? chatSession.transcript : null;
+  const entries = chatState.visibleDeliveries(key, target?.lastUser, {
+    before: target?.recentBefore, firstMessageTime: Date.parse(target?.firstMessageTime),
+    loading: Boolean(target && !target.loaded),
+  });
   container.hidden = !entries.length;
   byId('messages').toggleAttribute('data-outgoing', Boolean(entries.length));
   const failed = entries.findLast((entry) => entry.state === 'failed');
@@ -4590,7 +4600,7 @@ function renderHistory(target, added, older) {
   paintMessageSelection();
   if (!target.rows.size) {
     messages.replaceChildren(make('div', 'empty', t('noMessages')));
-    return;
+    return deliveriesChanged;
   }
   if (target.rows.size === added.length) messages.replaceChildren();
   const machine = machines.find(({ id }) => id === active.node);
@@ -4696,7 +4706,7 @@ function renderHistory(target, added, older) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
     else scroller.scrollTop = top + scroller.scrollHeight - height;
   }
-  if (deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
+  return deliveriesChanged;
 }
 
 async function send(text = chatInput.value, retry = null) {

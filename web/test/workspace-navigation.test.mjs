@@ -4900,6 +4900,81 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
   } finally { await page.close(); }
 });
 
+test('old send previews stay out of a chat whose latest page only has replies and cards', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'receipt-history', kind: 'codex', title: 'Delivery history', state: 'idle', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const key = 'local/thread/' + agent.thread;
+  const startedAt = Date.parse('2026-01-01T12:00:00Z');
+  const stored = [
+    { text: 'Old delivered prompt', after: 20 },
+    { text: 'Old receipt without an offset', after: null },
+    { text: 'Recently delivered prompt', after: 300 },
+    { text: 'Unsent draft with a failed request', after: 30, state: 'failed' },
+    { text: 'Still in the native queue', after: 40, queued: true },
+  ].map(({ text, ...receipt }) => {
+    const id = randomUUID();
+    return { name: 'workbench-chat-v1/delivery/' + id,
+      value: JSON.stringify({ id, key, text, match: text, startedAt, state: 'sent', ...receipt }) };
+  });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
+    serviceWorkers: 'block', storageState: { cookies: [], origins: [{ origin, localStorage: stored }] } });
+  const latestRequested = Promise.withResolvers();
+  const latestReady = Promise.withResolvers();
+  const olderReady = Promise.withResolvers();
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } });
+    if (url.pathname !== '/api/history') return route.fulfill({ json: {} });
+    if (url.searchParams.has('before')) {
+      await olderReady.promise;
+      return route.fulfill({ json: { before: null, messages: [
+        { id: 22, role: 'user', text: 'Old delivered prompt', time: '2026-01-01T12:00:01Z' },
+        { id: 24, role: 'user', text: 'Old receipt without an offset', time: '2026-01-01T12:00:02Z' },
+      ] } });
+    }
+    latestRequested.resolve();
+    await latestReady.promise;
+    return route.fulfill({ json: { before: 200, messages: [
+      { id: 200, role: 'assistant', text: 'Reply from recent history.\n\n'.repeat(22), time: '2026-01-02T12:00:00Z' },
+      { id: 230, role: 'workbench', text: 'Recent task report', workbench: { kind: 'report', title: 'Executor' } },
+    ] } });
+  });
+  const outgoing = page.locator('#outgoing-messages');
+  const sentTexts = async () => (await outgoing.locator('[data-delivery-state="sent"] .message-content')
+    .allTextContents()).map((text) => text.trim());
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await latestRequested.promise;
+    const whileLoading = await sentTexts();
+    await outgoing.getByText('Unsent draft with a failed request', { exact: true }).waitFor();
+    await outgoing.getByText('Still in the native queue', { exact: true }).waitFor();
+
+    latestReady.resolve();
+    await page.locator('#messages').getByText('Recent task report', { exact: true }).waitFor();
+    assert.deepEqual(await sentTexts(), ['Recently delivered prompt']);
+    assert.deepEqual(whileLoading, []);
+    assert.equal(await outgoing.getByRole('button', { name: 'Retry', exact: true }).count(), 1);
+
+    olderReady.resolve();
+    await page.locator('#history').evaluate((node) => { node.scrollTop = 0; });
+    await page.locator('#messages').getByText('Old delivered prompt', { exact: true }).waitFor();
+    assert.equal(await page.getByText('Old delivered prompt', { exact: true }).count(), 1);
+    assert.equal(await page.getByText('Old receipt without an offset', { exact: true }).count(), 1);
+    assert.deepEqual(await sentTexts(), ['Recently delivered prompt']);
+  } finally {
+    latestReady.resolve();
+    olderReady.resolve();
+    await page.close();
+  }
+});
+
 test('a working Codex conversation shows and dismisses tmux command output without losing its draft', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {

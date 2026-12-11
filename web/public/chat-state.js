@@ -163,6 +163,7 @@ export class ChatState {
   #onUnsentChange;
   #drafts = new Map();
   #deliveries = new Map();
+  #restoredSent = new WeakSet();
   #unsent = new Set();
   #pendingSettings = new Map();
   #models = new Map();
@@ -229,6 +230,7 @@ export class ChatState {
           value.state = 'failed';
           value.error = unconfirmedMessage;
         }
+        if (value.state === 'sent') this.#restoredSent.add(value);
         this.#queue(value.key).entries.push(value);
       }
       for (const [key, queue] of this.#deliveries) {
@@ -369,14 +371,17 @@ export class ChatState {
 
   deliveries(key) { return this.#deliveries.get(key)?.entries || []; }
 
-  visibleDeliveries(key, lastUser) {
-    const entries = this.deliveries(key);
-    if (!lastUser) return entries;
+  visibleDeliveries(key, lastUser, { before, firstMessageTime, loading } = {}) {
     // Codex may record several inputs as one user message. Keep unmatched
-    // receipts for reconciliation, but do not leave them below later history.
-    const time = Date.parse(lastUser.time);
-    return entries.filter((entry) => entry.state !== 'sent' || entry.queued ||
-      (Number.isSafeInteger(entry.after) ? lastUser.id < entry.after : !(time >= entry.startedAt)));
+    // receipts for reconciliation when older pages are opened. The latest page
+    // can contain only replies and notices, with no user row to compare against.
+    const userTime = Date.parse(lastUser?.time);
+    return this.deliveries(key).filter((entry) => {
+      if (entry.state !== 'sent' || entry.queued) return true;
+      if (loading && this.#restoredSent.has(entry)) return false;
+      if (Number.isSafeInteger(entry.after)) return !(lastUser?.id >= entry.after || before > entry.after);
+      return !(userTime >= entry.startedAt || (before > 0 && firstMessageTime > entry.startedAt));
+    });
   }
 
   failedDelivery(key, text, images, quote) {
