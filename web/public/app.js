@@ -17,7 +17,7 @@ import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBE
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
-import { bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
@@ -165,7 +165,7 @@ let signedIn = false;
 let accessRole = 'owner';
 let accessView = null;
 let accessNodes = null;
-let activityTaskGrant;
+let activityGrant;
 let localAccess = true;
 const canWrite = () => accessRole !== 'viewer';
 
@@ -179,11 +179,11 @@ function applyAccess(session) {
   accessRole = session.role || 'owner';
   const nodes = session.nodes?.slice().sort();
   const grant = JSON.stringify([accessView, accessRole, nodes]);
-  const tasksGrantChanged = grant !== activityTaskGrant;
-  if (tasksGrantChanged) {
-    activityTaskGrant = grant;
+  const grantChanged = grant !== activityGrant;
+  if (grantChanged) {
+    activityGrant = grant;
     accessNodes = nodes ? new Set(nodes) : null;
-    invalidateActivityTasks();
+    clearActivityAccess();
   }
   localAccess = !accessNodes || accessNodes.has('local');
   document.documentElement.dataset.workbenchAccess = accessRole;
@@ -191,10 +191,12 @@ function applyAccess(session) {
   byId('settings-passkey-management').hidden = accessRole !== 'owner';
   byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
-  if (tasksGrantChanged && signedIn) {
+  if (grantChanged && signedIn) {
     usageSettings.update();
     favorites.availabilityChanged();
-    paintChatActivity();
+    const activity = chatActivityContext();
+    chatQueue.setTarget(activity.queue ? activity.target : null);
+    paintChatActivity(activity);
   }
 }
 
@@ -259,7 +261,7 @@ let kanbanConfirmationReturn;
 let visibleConfirmationContext;
 const chatQueue = mountChatQueue({
   t,
-  read: (target) => api(pathWith('/api/chat-queue', target)),
+  read: (target, signal) => api(pathWith('/api/chat-queue', target), 'GET', null, signal),
   changed: paintChatActivity,
   renderItem: renderQueuedMessage,
 });
@@ -461,7 +463,7 @@ function sessionMarker(key, value) {
 
 function nextAuthGeneration() {
   authGeneration++;
-  activityTaskReads.clear();
+  clearActivityAccess();
   reconnectWorkspace = false;
   sessionRequests.abort();
   sessionRequests = new AbortController();
@@ -599,6 +601,7 @@ function pathWith(path, query) {
 }
 
 function showSheet(title, contents, { navigation = false, wide = false, ...options } = {}) {
+  closeChatActivity();
   workspaceSearch.close();
   pickerSheet.close();
   byId('sheet-title').textContent = title;
@@ -622,6 +625,7 @@ function actionSheet(title, actions, anchor, trigger, { position } = {}) {
 }
 
 function closeSheet() {
+  closeChatActivity();
   if (kanbanTaskSheet.isOpen) {
     kanbanTaskSheet.close();
     setKanbanTaskLocation(null);
@@ -3610,12 +3614,12 @@ function paintChatHeaderActions() {
 }
 
 function chatActivityContext() {
-  const available = route === 'agents' && active?.pane?.key && (opened || !mobile.matches) && !chatSession.transcript?.selected;
+  const available = signedIn && route === 'agents' && active?.pane?.key && (opened || !mobile.matches)
+    && !chatSession.transcript?.selected && (!accessNodes || accessNodes.has(active.node));
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
   const queue = Boolean(available && activeFeatures().queue && active.thread);
-  const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections)
-    && (!accessNodes || accessNodes.has(active.node)));
+  const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections));
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
   const target = confirmations || queue || tasks || blocked.length ? chatTarget() : null;
@@ -3624,6 +3628,7 @@ function chatActivityContext() {
 }
 
 function paintChatActivity({ confirmations, queue, blocked, target, key } = chatActivityContext()) {
+  const board = confirmations && confirmationBoards.get(JSON.stringify([target, active.confirmationThread]));
   const pending = confirmations ? active.confirmationCount || 0 : 0;
   const queued = queue ? chatQueue.count || 0 : 0;
   const count = pending + queued + blocked.length;
@@ -3638,14 +3643,12 @@ function paintChatActivity({ confirmations, queue, blocked, target, key } = chat
 
   if (!openChatActivity) return;
   if (openChatActivity.key !== key || !openChatActivity.panel.isConnected) {
-    if (openChatActivity.panel.isConnected) {
-      if (mainSheet.isOpen) mainSheet.close();
-      openChatActivity.panel.remove();
-    }
-    openChatActivity = null;
+    if (mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger) mainSheet.close();
+    closeChatActivity();
     return;
   }
-  for (const [badge, total] of [[openChatActivity.confirmationBadge, pending], [openChatActivity.queueBadge, queued]]) {
+  for (const [badge, total] of [[openChatActivity.confirmationBadge, board?.pendingCount ?? pending],
+    [openChatActivity.queueBadge, queued]]) {
     if (!badge) continue;
     badge.textContent = total || '';
     badge.hidden = !total;
@@ -3834,15 +3837,15 @@ async function jumpToConfirmationRequest(context) {
 }
 
 function createConfirmationBoard(target) {
-  return confirmationBoard({
-    t,
+  const board = confirmationBoard({
+    t, isCurrent: () => openChatActivity?.board === board && openChatActivity.current(), changed: paintChatActivity,
     canSkip: () => machines.some(({ id, confirmationSkip }) => id === target.node && confirmationSkip),
     taskAction(requester, item) {
       const machine = machines.find(({ id }) => id === target.node);
       return confirmationTaskButton(confirmationTask(machine, requester, item), item.id);
     },
-    read(before) {
-      return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }));
+    read(before, signal) {
+      return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }), 'GET', null, signal);
     },
     update: canWrite() ? async (id, fields) => {
       const item = await api('/api/confirmations', 'POST', { ...target, id, ...fields });
@@ -3854,6 +3857,7 @@ function createConfirmationBoard(target) {
       openConfirmationContext(machine, requester, item, { activity: true });
     },
   });
+  return board;
 }
 
 function chatActivitySection(panel, label, icon, content) {
@@ -3872,12 +3876,24 @@ function taskPreviewText(text) {
   return content.content.textContent.replace(/\s+/g, ' ').trim();
 }
 
-function invalidateActivityTasks(node) {
-  if (node === undefined) activityTaskReads.clear();
-  else for (const [key, read] of activityTaskReads) {
-    if (read.node === node) activityTaskReads.delete(key);
+function closeChatActivity() {
+  const activity = openChatActivity;
+  if (!activity) return;
+  openChatActivity = null;
+  activity.board?.pause();
+  activity.tasks?.pause();
+  if (activity.queue) chatQueue.pause();
+  activity.panel.remove();
+}
+
+function clearActivityAccess() {
+  if (openChatActivity) {
+    mainSheet.close();
+    closeChatActivity();
   }
-  openChatActivity?.tasks?.invalidate(node);
+  activityTaskReads.clear();
+  confirmationBoards.clear();
+  chatQueue.reset();
 }
 
 function mountActivityTasks(activity, target, current) {
@@ -3885,12 +3901,12 @@ function mountActivityTasks(activity, target, current) {
   const panel = make('div', 'chat-activity-tasks');
   const badge = chatActivitySection(activity, 'agentTasks', 'kanban', panel);
   badge.hidden = true;
-  const status = make('p', 'sheet-note', t('kanbanLoading'));
-  status.setAttribute('role', 'status');
-  panel.append(status);
+  const loading = () => panel.replaceChildren(activityStatus(t('kanbanLoading'), { loading: true }));
+  loading();
   let fingerprint;
   let lastRead;
   let request;
+  let failed = false;
   const options = {
     t, machineName, openAssignee: openKanbanAssignee, previewText: taskPreviewText, showState: true,
     openTask(task) {
@@ -3907,31 +3923,35 @@ function mountActivityTasks(activity, target, current) {
     badge.hidden = !tasks.length;
     const focusHref = panel.contains(document.activeElement)
       ? document.activeElement.closest('a')?.getAttribute('href') : null;
-    status.textContent = t('agentTasksEmpty');
-    panel.replaceChildren(...(tasks.length ? tasks.map((task) => kanbanCard(task, options)) : [status]));
+    panel.replaceChildren(...(tasks.length ? tasks.map((task) => kanbanCard(task, options))
+      : [activityStatus(t('agentTasksEmpty'))]));
     if (focusHref) panel.querySelector('a[href="' + CSS.escape(focusHref) + '"]')?.focus({ preventScroll: true });
   }
   function showError() {
-    status.textContent = t('kanbanError');
-    panel.replaceChildren(status, button(t('refresh'), 'secondary', () => load(true)));
+    failed = true;
+    panel.replaceChildren(activityStatus(t('kanbanError'), { retry: button(t('refresh'), 'secondary', () => load(true)) }));
   }
   async function load(force = false) {
-    if (!current() || request || (!force && Date.now() - lastRead < 15000)) return;
-    // Reopening can start a new read while the previous panel's request is still pending.
-    const read = { node: target.node, tasks: activityTaskReads.get(key)?.tasks };
-    activityTaskReads.set(key, read);
-    request = read;
+    if (!current() || request || (!force && (failed || Date.now() - lastRead < 15000))) return;
+    if (failed) loading();
+    failed = false;
+    const read = request = new AbortController();
     lastRead = Date.now();
     try {
-      const { tasks } = await api(pathWith('/api/agent-tasks', chatQuery(target)));
-      if (activityTaskReads.get(key) !== read) return;
+      const { tasks } = await api(pathWith('/api/agent-tasks', chatQuery(target)), 'GET', null, read.signal);
+      if (read.signal.aborted || !current()) return;
       if (!Array.isArray(tasks)) throw new Error(t('kanbanError'));
-      read.tasks = tasks;
-      if (current()) render(tasks);
+      activityTaskReads.set(key, { node: target.node, tasks });
+      render(tasks);
     } catch (error) {
-      if (activityTaskReads.get(key) !== read) return;
-      if (error.status === 403) invalidateActivityTasks(target.node);
-      else if (current() && !read.tasks) showError();
+      if (read.signal.aborted || !current()) return;
+      if (error.status === 403) {
+        for (const [id, saved] of activityTaskReads) if (saved.node === target.node) activityTaskReads.delete(id);
+        fingerprint = undefined;
+        badge.hidden = true;
+        badge.textContent = '';
+      }
+      if (!activityTaskReads.has(key)) showError();
     } finally {
       if (request === read) request = undefined;
     }
@@ -3940,24 +3960,14 @@ function mountActivityTasks(activity, target, current) {
   if (cached) render(cached);
   return {
     load,
-    invalidate(node) {
-      if (node !== undefined && node !== target.node) return;
-      request = fingerprint = undefined;
-      badge.hidden = true;
-      badge.textContent = '';
-      if (node !== undefined) showError();
-      else {
-        lastRead = undefined;
-        status.textContent = t('kanbanLoading');
-        panel.replaceChildren(status);
-      }
-    },
+    pause() { request?.abort(); },
   };
 }
 
 function showChatActivity(confirmationId) {
   const { confirmations, queue, tasks, target, key } = chatActivityContext();
   if (!target || disconnected) return;
+  closeChatActivity();
   let board;
   if (confirmations) {
     const confirmationKey = JSON.stringify([target, active.confirmationThread]);
@@ -3975,20 +3985,20 @@ function showChatActivity(confirmationId) {
   const current = () => openChatActivity?.panel === panel && panel.isConnected && !disconnected
     && mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger && chatActivityContext().key === key;
   const activityTasks = tasks ? mountActivityTasks(panel, target, current) : null;
-  openChatActivity = {
-    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, tasks: activityTasks,
-    refresh() {
-      if (!current()) return;
-      board?.refresh();
-      activityTasks?.load();
-    },
-  };
   showSheet(t('chatActivity'), [panel], {
     anchor: chatActivityTrigger, trigger: chatActivityTrigger, adaptive: true,
   });
+  openChatActivity = {
+    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, board, queue, tasks: activityTasks, current,
+    refresh(reopen = false) {
+      if (!current()) return;
+      board?.refresh(reopen);
+      activityTasks?.load();
+    },
+  };
   paintChatActivity();
   if (confirmationId) board?.focus(confirmationId);
-  openChatActivity?.refresh();
+  openChatActivity?.refresh(true);
   if (queue) {
     chatQueue.paint();
     chatQueue.refresh(true);
@@ -5303,7 +5313,7 @@ function signedOut() {
   nextAuthGeneration();
   clearSidebarExpansion(accessView);
   accessView = null;
-  activityTaskGrant = undefined;
+  activityGrant = undefined;
   accessNodes = null;
   sessionMarker(sessionViewKey, null);
   signedIn = false;
@@ -5323,7 +5333,6 @@ function signedOut() {
   agentDrag = highlightedDirection = undefined;
   composingPrompt = false;
   settingsEditor = openChatActivity = null;
-  confirmationBoards.clear();
   kanbanTaskView = null;
   kanbanConfirmationReturn = null;
   workspaceChanges.clear();
@@ -5336,7 +5345,6 @@ function signedOut() {
     expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests, terminalModeRequests]) state.clear();
   onlyUnsent = false;
   chatState.forget();
-  chatQueue.setTarget(null);
   byId('chat-goal').hidden = true;
   byId('chat-goal-status').textContent = byId('chat-goal-objective').textContent = '';
   invalidateComposerFocus();
@@ -5877,7 +5885,9 @@ chatInput.addEventListener('keydown', (event) => {
   }
 });
 byId('close').addEventListener('click', mainSheet.close);
+overlay.addEventListener('beforetoggle', ({ newState }) => { if (newState === 'closed') closeChatActivity(); });
 overlay.addEventListener('close', () => {
+  if (!mainSheet.isOpen) closeChatActivity();
   const selection = window.getSelection();
   if (!mainSheet.isOpen && selection?.anchorNode?.parentElement?.closest('.message-text-selection')) selection.removeAllRanges();
 });

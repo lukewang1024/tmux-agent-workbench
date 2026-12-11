@@ -2246,6 +2246,227 @@ test('Activities shows cached current tasks while revalidating on desktop and mo
   }
 });
 
+test('Activities keeps its async groups in place and only reuses confirmed data in the same grant', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (title, pane) => {
+    const thread = randomUUID();
+    return { id: title.toLowerCase(), title, thread, kind: 'codex', state: 'idle', chat: true,
+      confirmationThread: thread, confirmationCount: 1,
+      pane: { key: '1.2.' + pane + '.' + pane, session: '$2', window: '@' + pane, pane: '%' + pane } };
+  };
+  const first = agent('First', 4);
+  const second = agent('Second', 6);
+  const groups = [
+    { path: 'confirmations', label: 'Confirmations', loading: 'Loading confirmations…', empty: 'Nothing needs confirmation.',
+      error: 'Confirmation read failed', row: 'Check delivery', data: [{ id: randomUUID(), title: 'Check delivery',
+        message: 'Can we proceed?', participants: [{ title: first.title, thread: first.thread }] }] },
+    { path: 'chat-queue', label: 'Message queue', loading: 'Reading the message queue…', empty: 'No queued messages.',
+      error: 'Could not read this conversation’s queue.', row: 'Queued separately', data: [{ text: 'Queued separately' }] },
+    { path: 'agent-tasks', label: 'Current tasks', loading: 'Loading tasks…', empty: 'No unfinished tasks are assigned to this Agent.',
+      error: 'Could not load the task board.', row: 'Check task', data: [{ id: 12, title: 'Check task', state: 'review' }] },
+  ];
+  const endpoint = (path, thread, items) => path === 'agent-tasks' ? { tasks: items } : { items, thread };
+  for (const [label, viewport, isMobile] of [['desktop', { width: 1440, height: 900 }, false],
+    ['phone', { width: 390, height: 844 }, true]]) {
+    await t.test(label, async () => {
+      const page = await browser.newPage({ viewport, isMobile, hasTouch: isMobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+      page.setDefaultTimeout(6500);
+      let session = { authenticated: true, viewId: 'activity-fixture', role: 'operator', nodes: ['local'] };
+      let firstConfirmationCount = 1;
+      const plans = new Map();
+      const data = new Map();
+      const key = (path, target) => path + '/' + target.id;
+      function hold(target, content, status = 200) {
+        return groups.map((group) => {
+          const id = key(group.path, target);
+          assert.equal(plans.has(id), false);
+          const started = Promise.withResolvers();
+          const ready = Promise.withResolvers();
+          const complete = Promise.withResolvers();
+          const items = content(group);
+          plans.set(id, async (route) => {
+            started.resolve();
+            await ready.promise;
+            try { await route.fulfill({ status, json: status === 200
+              ? endpoint(group.path, target.thread, items) : { error: group.error } }); }
+            catch {}
+            finally { complete.resolve(); }
+          });
+          return { started: started.promise, finish({ remember = true } = {}) {
+            if (remember && status === 200) data.set(id, items);
+            ready.resolve();
+            return complete.promise;
+          } };
+        });
+      }
+      await page.route('**/api/**', (route) => {
+        const url = new URL(route.request().url());
+        const path = url.pathname.slice('/api/'.length);
+        if (path === 'session') return route.fulfill({ json: session });
+        if (path === 'workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online',
+          snapshotAvailable: true, chatQueue: true,
+          agents: [{ ...first, confirmationCount: firstConfirmationCount }, second] }], sharedTasks: true } });
+        const target = [first, second].find(({ id }) => id === url.searchParams.get('agent'));
+        if (target && groups.some((group) => group.path === path)) {
+          const id = key(path, target);
+          const plan = plans.get(id);
+          plans.delete(id);
+          if (plan) return plan(route);
+          return route.fulfill({ json: endpoint(path, target.thread, data.get(id) || []) });
+        }
+        return route.fulfill({ json: { messages: [] } });
+      });
+      const panel = page.locator('.chat-activity-panel');
+      const section = (group) => panel.locator('.chat-activity-section').filter({ has: page.getByRole('heading', { name: group.label }) });
+      const open = () => page.locator('#chat-activity').click();
+      const close = () => page.locator('#overlay #close').click();
+      const select = async (target) => {
+        if (isMobile && await page.locator('#back').isVisible()) await page.locator('#back').click();
+        await page.locator('#groups').getByText(target.title, { exact: true }).click();
+      };
+      const started = (reads) => Promise.all(reads.map((read) => read.started));
+      const show = async (state) => {
+        for (const group of groups) await section(group).getByText(group[state], { exact: true }).waitFor();
+      };
+      const geometry = () => panel.locator('.chat-activity-section:not([hidden])').evaluateAll((sections) =>
+        sections.map((section) => {
+          const { y, height } = section.getBoundingClientRect();
+          return { y: Math.round(y), height: Math.round(height) };
+        }));
+      async function sameGeometry(expected) {
+        const actual = await geometry();
+        assert.equal(actual.length, expected.length);
+        for (const [index, size] of actual.entries()) {
+          assert.equal(size.height, expected[index].height);
+          assert.ok(Math.abs(size.y - expected[index].y) <= 1, JSON.stringify({ size, expected: expected[index] }));
+        }
+      }
+      try {
+        await page.goto(origin + '/agents');
+        const cold = hold(first, () => []);
+        await select(first);
+        await open();
+        await started(cold);
+        await show('loading');
+        for (const group of groups) {
+          assert.equal(await section(group).getByRole('status').textContent(), group.loading);
+          assert.equal(await section(group).getByText(group.empty, { exact: true }).count(), 0);
+        }
+        const coldSize = await geometry();
+        for (const read of cold) await read.finish();
+        await show('empty');
+        await sameGeometry(coldSize);
+        await close();
+
+        const nonEmpty = hold(first, (group) => group.data);
+        await open();
+        await started(nonEmpty);
+        await show('empty');
+        await sameGeometry(coldSize);
+        await Promise.all(nonEmpty.map((read) => read.finish()));
+        await show('row');
+        const fullSize = await geometry();
+        await sameGeometry(coldSize);
+        await close();
+        firstConfirmationCount = 3;
+        await page.getByRole('button', { name: 'Activities (4)', exact: true }).waitFor();
+
+        const backgroundError = hold(first, () => [], 502);
+        await open();
+        await started(backgroundError);
+        await show('row');
+        await Promise.all(backgroundError.map((read) => read.finish()));
+        await sameGeometry(fullSize);
+        for (const group of groups) assert.equal(await section(group).locator('.chat-activity-count').textContent(), '1');
+        await close();
+
+        const stale = hold(first, () => []);
+        await open();
+        await started(stale);
+        await close();
+        const failed = hold(second, () => [], 502);
+        await select(second);
+        await open();
+        await started(failed);
+        await show('loading');
+        await Promise.all(stale.map((read) => read.finish({ remember: false })));
+        await sameGeometry(coldSize);
+        for (const read of failed) await read.finish();
+        await show('error');
+        await sameGeometry(coldSize);
+        const recovered = hold(second, () => []);
+        for (const group of groups) await section(group).getByRole('button', { name: 'Refresh', exact: true }).click();
+        await started(recovered);
+        await show('loading');
+        await Promise.all(recovered.map((read) => read.finish()));
+        await show('empty');
+        await close();
+
+        await select(first);
+        const denied = hold(first, () => [], 403);
+        await open();
+        await started(denied);
+        await show('row');
+        await Promise.all(denied.map((read) => read.finish()));
+        await show('error');
+        for (const group of groups) {
+          assert.equal(await section(group).getByText(group.row, { exact: true }).count(), 0);
+          assert.equal(await section(group).locator('.chat-activity-count').isHidden(), true);
+        }
+        await close();
+        const restore = hold(first, (group) => group.data);
+        await open();
+        await started(restore);
+        await show('loading');
+        await Promise.all(restore.map((read) => read.finish()));
+        await show('row');
+        await close();
+
+        const beforeGrant = hold(first, (group) => group.data);
+        await open();
+        await started(beforeGrant);
+        await show('row');
+        session = { ...session, role: 'viewer' };
+        const afterGrant = hold(first, () => []);
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.locator('html[data-workbench-access="viewer"]').waitFor();
+        assert.equal(await panel.count(), 0);
+        await open();
+        await started(afterGrant);
+        await show('loading');
+        await Promise.all(beforeGrant.map((read) => read.finish({ remember: false })));
+        await show('loading');
+        await Promise.all(afterGrant.map((read) => read.finish()));
+        await show('empty');
+        await close();
+
+        const beforeLogout = hold(first, (group) => group.data);
+        await open();
+        await started(beforeLogout);
+        session = { authenticated: false };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.locator('#passkey').waitFor();
+        await Promise.all(beforeLogout.map((read) => read.finish({ remember: false })));
+        assert.equal(await panel.count(), 0);
+
+        const afterLogin = hold(first, () => []);
+        session = { authenticated: true, loopback: true };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await select(first);
+        await open();
+        await started(afterLogin);
+        await show('loading');
+        await Promise.all(afterLogin.map((read) => read.finish()));
+        await show('empty');
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
+
 test('original confirmation messages load older context and Back restores the same open confirmation', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
