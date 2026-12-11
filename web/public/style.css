@@ -736,6 +736,7 @@ a.kanban-task-source { color: var(--accent); }
 .keys button[data-locked] { box-shadow: inset 0 -2px var(--accent); }
 .terminal-input-row, .term-entry { display: flex; gap: 4px; }
 .terminal-input-toggle { flex: none; min-height: 36px; padding-inline: 9px; white-space: nowrap; }
+.terminal-input-toggle[aria-pressed="true"] { font-size: 12px; }
 .terminal-input-toggle[aria-pressed="false"] {
   flex: 1; min-height: 44px; color: var(--light-ink); background: var(--primary-fill); border-color: var(--primary-fill);
 }

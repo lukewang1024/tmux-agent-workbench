@@ -401,7 +401,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   if (tool) {
     input.type = 'password';
     input.setAttribute('aria-label', options.translate('hiddenTerminalInput'));
-    input.placeholder = options.translate('hiddenTerminalInput');
+    input.placeholder = options.translate('terminalHiddenPlaceholder');
   }
   const error = page.ownerDocument.createElement('p');
   error.className = 'message-error side-terminal-error';
