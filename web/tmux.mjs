@@ -1618,7 +1618,7 @@ export class LocalNode {
           else delete env.TRAE_HOME;
           const after = await this.history.endOffset(thread, live.filename, live.binding).catch(() => undefined);
           const screen = await this.agentScreen(current.pane).catch(() => null);
-          if (!screen || !adapter.runningComposer(screen)) throw traeQueueUnavailable();
+          if (!screen || adapter.inputBlock?.(screen)) throw traeQueueUnavailable();
           const turn = await readTraeCanonical(thread, live.binding, { turn: true }).catch(() => null);
           if (turn?.id !== turnId || turn.state !== 'running') throw traeQueueUnavailable();
           return { executable, cwd, env, after };
@@ -1714,9 +1714,12 @@ export class LocalNode {
     const model = profile?.fixedModel || current?.id || status?.model;
     const speedModes = observation?.speedModes ?? adapter.controls?.speeds?.(status, current, profile);
     const composer = screen && adapter.read(screen);
-    const running = entry.state === 'working' && screen && adapter.runningComposer?.(screen);
+    const workingScreen = entry.state === 'working' && screen;
+    const running = workingScreen && adapter.runningComposer?.(workingScreen);
+    // Native queueing targets the verified thread and never edits the terminal.
     return { inputReady: observation?.inputReady ?? Boolean(composer != null && (!adapter.runningComposer || composer !== 'draft')),
-      ...(adapter.runningComposer && { interruptReady: traeComposerCanStop(running), queueReady: Boolean(running && this.traeQueueExecutable(entry)),
+      ...(adapter.runningComposer && { interruptReady: traeComposerCanStop(running),
+        queueReady: Boolean(workingScreen && this.traeQueueExecutable(entry)),
         terminalDraft: composer === 'draft' }),
       ...(inputBlock !== undefined && { inputBlock }),
       ...(model && { model, label: profile?.fixedModel || current?.label || status?.label || status?.model,

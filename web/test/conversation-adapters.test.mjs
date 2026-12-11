@@ -76,10 +76,45 @@ test('TraeX recognizes only the live working or thinking composer', () => {
   assert.equal(adapter.runningComposer({ ...trae, text: withTool + trae.text, cursor: trae.cursor + 3 }), 'empty');
   const withApproval = withShells.text.replace('    ✔ Review results', '    Approve this command before proceeding');
   assert.equal(adapter.runningComposer({ ...withShells, text: withApproval }), null);
+  const compacting = [
+    '◆ Compacting context… (2m 02s • ↓ 6.79K tokens • esc to interrupt)',
+    '  21 tasks (0 done, 0 in progress, 21 open)',
+    '  └ Inspect fixture',
+    '    □ Read fixture',
+    '    □ Verify output',
+    '   … +17 more',
+  ];
+  const shaded = traeShaded();
+  const withOpenTasks = { ...shaded, text: [...compacting, shaded.text].join('\n'),
+    cursor: shaded.cursor + compacting.length };
+  assert.equal(adapter.runningComposer(withOpenTasks), 'placeholder');
+  assert.equal(adapter.runningComposer({ ...withOpenTasks,
+    text: withOpenTasks.text.replace(compacting[1], '  Approve this action before proceeding') }), null);
+  const workingOnTask = withOpenTasks.text.replace(compacting[0],
+    '◈ Verify fixture output (2m 02s • ↓ 6.79K tokens • esc to interrupt • thought for 41s)')
+    .replace(compacting[1], '  21 tasks (16 done, 5 open)');
+  assert.equal(adapter.runningComposer({ ...withOpenTasks, text: workingOnTask }), 'placeholder');
+  assert.equal(adapter.runningComposer({ ...withOpenTasks, text: workingOnTask.replace('  21 tasks (16 done, 5 open)', '') }), null);
   for (const state of [trae, { ...active, bracketed: false }, { ...active, cursorVisible: false },
     { ...active, cursor: 1 }, { ...active, text: active.text.replace('❯', 'Approve command?') }]) {
     assert.equal(adapter.runningComposer(state), null);
   }
+});
+
+test('TraeX can queue on a working thread even when Stop cannot verify the terminal prompt', async (t) => {
+  const node = new LocalNode({});
+  t.after(() => node.close());
+  const entry = { id: 'fixture', kind: 'trae', state: 'working', pane: { key: '1.2.3.4' } };
+  node.traeConversationModels = async () => [];
+  node.traeQueueExecutable = () => '/fixture/traex';
+  node.agentScreen = async () => ({ ...trae, text: 'Tool progress without an interrupt shortcut\n' + trae.text,
+    cursor: trae.cursor + 1 });
+  const settings = await node.readTerminalSettings(entry, { summary: true });
+  assert.equal(settings.queueReady, true);
+  assert.equal(settings.interruptReady, false);
+  assert.equal((await node.readTerminalSettings({ ...entry, state: 'done' }, { summary: true })).queueReady, false);
+  node.traeQueueExecutable = () => undefined;
+  assert.equal((await node.readTerminalSettings(entry, { summary: true })).queueReady, false);
 });
 
 test('TraeX sign-in blocks the live chooser and leaves prior output, drafts and Hook Trust alone', async (t) => {

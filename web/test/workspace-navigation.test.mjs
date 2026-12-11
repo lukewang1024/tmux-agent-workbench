@@ -4787,7 +4787,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
   const agent = { id: 'trae-runtime', kind: 'trae', title: 'Trae runtime fixture', chat: true, conversation: 'terminal',
     chatFeatures: { interrupt: true }, thread: randomUUID(), pane };
   let turn = { id: randomUUID(), state: 'running', offset: 10 };
-  let interruptReady = true;
+  let interruptReady = false;
   let queueReady = true;
   let queueFailure = 'trae_queue_unconfirmed';
   let stopFailure = true;
@@ -4840,12 +4840,12 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
   };
   try {
     await open();
-    await page.locator('#stop-agent:enabled').waitFor();
+    await stop.waitFor();
     assert.equal(await send.isVisible(), false);
     await input.fill('Queue me once');
     await page.locator('#send:enabled').waitFor();
     assert.equal(await send.getAttribute('aria-label'), 'Queue for the next turn');
-    assert.equal(await stop.isEnabled(), true);
+    assert.equal(await stop.isEnabled(), false);
     await click(send);
     await page.getByText('Queue was not confirmed', { exact: true }).waitFor();
     assert.equal(await input.inputValue(), 'Queue me once');
@@ -4864,6 +4864,7 @@ for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or 
     assert.equal(sends.length, 0);
 
     turn = { id: randomUUID(), state: 'running', offset: 18 };
+    interruptReady = true;
     await open();
     await page.locator('#stop-agent:enabled').waitFor();
     await input.fill('Continue after Stop');

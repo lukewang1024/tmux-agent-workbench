@@ -79,21 +79,28 @@ function traeRunningComposer(screen) {
   const start = status.findLastIndex((line) => /^[ \t]*[◆◈❖⋄✧✦][ \t]+\S/u.test(line));
   if (start < 0) return null;
   const progress = status.slice(start).join('\n').trimEnd();
-  const hint = /^[ \t]*[◆◈❖⋄✧✦][ \t]+\S[^\n]*?(?:…|\.\.\.)\s*\([^()]*\besc\s+to\s+interrupt\b[^()]*\)(?:\s+·\s+\d+ shells? running(?:…|\.\.\.)\s+·\s+\/ps\s+to\s+manage)?/iu.exec(progress);
+  const hint = /^[ \t]*([◆◈❖⋄✧✦])[ \t]+(\S[^\n]*?)\s*\([^()]*\besc\s+to\s+interrupt\b[^()]*\)(?:\s+·\s+\d+ shells? running(?:…|\.\.\.)\s+·\s+\/ps\s+to\s+manage)?/iu.exec(progress);
   if (!hint) return null;
+  const spinner = /(?:…|\.\.\.)$/u.test(hint[2].trimEnd());
+  if (!spinner && hint[1] !== '◈') return null;
   const details = progress.slice(hint[0].length).split('\n');
   if (details.shift().trim()) return null;
-  const nativeDetail = /^(?:[ \t]+\d+ tasks? \(\d+ done, \d+ in progress, \d+ open\)[ \t]*|[ \t]*└ \S[^\n]*|[ \t]+(?:[✔✓…]|\.\.\.)[^\n]*)$/iu;
+  const taskSummary = /^[ \t]+\d+ tasks? \(\d+ (?:done|in progress|open)(?:, \d+ (?:done|in progress|open)){0,2}\)[ \t]*$/iu;
+  const openTask = /^[ \t]{4,}□[ \t]+\S/u;
+  const nativeDetail = /^(?:[ \t]*└ \S[^\n]*|[ \t]+(?:[✔✓…]|\.\.\.)[^\n]*)$/u;
+  let hasTaskSummary = false;
   let wraps = false;
   for (const row of details) {
     if (!row.trim()) continue;
-    if (nativeDetail.test(row)) {
+    const summary = taskSummary.test(row);
+    if (summary || nativeDetail.test(row) || (hasTaskSummary && openTask.test(row))) {
+      hasTaskSummary ||= summary;
       wraps = /^[ \t]*└ /u.test(row);
       continue;
     }
     if (!(wraps && /^[ \t]{4,}\S/u.test(row))) return null;
   }
-  return composer;
+  return spinner || hasTaskSummary ? composer : null;
 }
 
 function traeImageDraft(screen) {
