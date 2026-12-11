@@ -244,6 +244,7 @@ impl ExecutionChecks {
                     kind: reason.kind().into(),
                     state: Status::Blocked,
                     note: Some(reason.note().into()),
+                    dispatch: None,
                 });
             }
             Ok(())
@@ -284,6 +285,7 @@ mod tests {
                 kind: "updated".into(),
                 actor: "Executor".into(),
                 note: Some("The user still needs to provide an acceptance sample.".into()),
+                dispatch: None,
             }],
         }
     }

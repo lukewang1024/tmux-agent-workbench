@@ -46,6 +46,19 @@ if (argv[0] === 'queue') {
   process.exit(reject ? 1 : 0);
 }
 if (argv[0] === 'app-server') {
+  if (argv[1] === '-c') {
+    const readline = require('node:readline').createInterface({ input: process.stdin });
+    readline.on('line', (line) => {
+      const request = JSON.parse(line);
+      if (request.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
+      if (request.id === 2) {
+        const data = [['gpt-6-luna', 'medium'], ['gpt-6.1-terra', 'high'], ['gpt-6.2-sol', 'high']]
+          .map(([model, reasoningEffort]) => ({ model, displayName: model, supportedReasoningEfforts: [{ reasoningEffort }] }));
+        console.log(JSON.stringify({ id: 2, result: { data } }));
+      }
+    });
+    return;
+  }
   const input = JSON.parse(argv[1]);
   const result = spawnSync(process.execPath, [
     join(root, 'runtime.js'), JSON.stringify(input),
@@ -59,7 +72,23 @@ const ready = join(root, 'ready-' + pane + '.json');
 writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid,
   tool: process.env.WB_FIXTURE_TOOL }));
 const request = join(root, 'request-' + pane + '.json');
+const profile = join(root, 'profile-' + pane);
+const graded = argv.some((arg) => arg.includes('tui.status_line'));
+function footer(value) {
+  process.stdout.write('\x1b[H\x1b[J› \r\n' + value + '\x1b[1A\x1b[3G');
+}
+if (graded) {
+  const model = argv[argv.indexOf('--model') + 1];
+  const effort = argv.find((arg) => arg.startsWith('model_reasoning_effort='))?.split('"')[1];
+  footer(model + ' ' + effort + ' Standard');
+}
 setInterval(() => {
+  if (graded) {
+    try {
+      footer(readFileSync(profile, 'utf8'));
+      unlinkSync(profile);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   let data;
   try { data = JSON.parse(readFileSync(request, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return; throw error; }
@@ -1049,6 +1078,68 @@ def main():
                 assert [row[2] for row in events] == [child_thread], events
                 failure(actor(sibling, 'kanban', 'show', str(assigned['id'])), 'task not found')
                 print('PASS direction Owners execute their own work or assign a verified Executor without Inbox delivery')
+
+                def staged_executor(tier):
+                    pane = success(actor(expert, 'spawn', '--owner', '--name', f'Fixture {tier}',
+                                         '--dispatch-tier', tier))['pane']
+                    thread = register(pane)
+                    hook(pane, thread, 'Stop')
+                    return pane, thread
+
+                policy = success(actor(expert, 'kanban', 'dispatch-policy'))
+                assert policy == {
+                    'luna': {'cli': 'codex', 'model': 'gpt-6-luna', 'effort': 'medium', 'speed': 'standard'},
+                    'terra': {'cli': 'codex', 'model': 'gpt-6.1-terra', 'effort': 'high', 'speed': 'standard'},
+                    'sol': {'cli': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'speed': 'standard'},
+                }
+                routes = {}
+                for tier in policy:
+                    pane, thread = staged_executor(tier)
+                    card = success(actor(expert, 'kanban', 'create', '--title', f'Budget fixture {tier}',
+                                         '--description', 'Exercise the scoped dispatch workflow.'))
+                    args = ['--pane', pane, '--expected-thread', thread, '--request-id', str(uuid.uuid4()),
+                            '--tier', tier, '--reason', 'Fixture next stage']
+                    preview = success(change(expert, 'route', card, *args, '--preview'))
+                    assert preview['ready'] and preview['actual'] == policy[tier], preview
+                    assert success(actor(expert, 'kanban', 'show', str(card['id']))) == card
+                    failure(change(sibling, 'route', card, *args), "only this task's direction owner")
+                    if tier == 'luna':
+                        missing = ['--cli', 'codex', '--model', 'missing-model', '--effort', 'high',
+                                   '--speed', 'standard', '--override-reason', 'Exercise unavailable model']
+                        unavailable = success(change(expert, 'route', card, *args, *missing, '--preview'))
+                        assert not unavailable['ready'] and 'does not advertise' in unavailable['issue']
+                        failure(change(expert, 'route', card, *args, *missing), 'does not advertise')
+                    routed = success(change(expert, 'route', card, *args))
+                    receipt = routed['history'][-1]['dispatch']
+                    assert receipt['actual'] == policy[tier] and receipt['thread'] == thread
+                    assert routed['state'] == card['state'] and len(task_notices(card['id'])) == 1
+                    assert success(change(expert, 'route', card, *args)) == routed
+                    assert len(task_notices(card['id'])) == 1
+                    routes[tier] = (pane, thread, routed)
+
+                pane, thread, card = routes['terra']
+                overridden = success(change(expert, 'route', card, '--action', 'resume', '--pane', pane,
+                                            '--tier', 'luna', '--reason', 'The remaining inputs are fixed',
+                                            '--cli', 'codex', '--model', policy['terra']['model'], '--effort', 'high',
+                                            '--speed', 'standard', '--override-reason', 'Use the requested model'))
+                receipt = overridden['history'][-1]['dispatch']
+                assert receipt['tier'] == 'luna' and receipt['overrideReason'] == 'Use the requested model'
+                assert receipt['actual'] == policy['terra'] and len(task_notices(card['id'])) == 1
+
+                pane, thread, card = routes['luna']
+                resume = ['--action', 'resume', '--pane', pane, '--expected-thread', thread, '--tier', 'sol',
+                          '--reason', 'The next step requires a cross-system decision']
+                failure(change(expert, 'route', card, *resume), 'must match')
+                (root / f'profile-{pane}').write_text('gpt-6.2-sol high Standard')
+                wait(lambda: 'gpt-6.2-sol high Standard' in tmux('capture-pane', '-pt', pane), 'phase upgrade not rendered')
+                card = success(change(expert, 'route', card, *resume))
+                receipt = card['history'][-1]['dispatch']
+                assert receipt['previousTier'] == 'luna' and receipt['actual'] == policy['sol']
+                assert card['executor']['thread'] == thread and card['state'] == 'todo'
+                assert len(task_notices(card['id'])) == 1, 'Resume should not enqueue another assignment'
+                stats = success(actor(expert, 'kanban', 'dispatch-stats'))
+                assert stats['verifiedDispatches'] == 5 and stats['tierUpgrades'] == 1
+                print('PASS live target routing supports all tiers, override, missing model, old cards, ACL, retry and phase upgrade')
 
                 # A connector resolves the live receiver, deduplicates the
                 # gateway's retry, and still accepts a legacy-only notice.

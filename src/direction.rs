@@ -770,6 +770,7 @@ pub fn spawn(
     owner: bool,
     name: Option<&str>,
     message: Option<&str>,
+    dispatch_tier: Option<crate::kanban::DispatchTier>,
 ) -> Result<String, String> {
     if let Some(message) = message {
         validate_message(message)?;
@@ -798,6 +799,14 @@ pub fn spawn(
         },
         pane: Some(caller.pane),
     };
+    let profile = dispatch_tier
+        .map(|tier| {
+            let policy = crate::kanban::run(paths, crate::kanban::Command::DispatchPolicy)?;
+            serde_json::from_value::<crate::kanban::routing::Policy>(policy)
+                .map_err(|error| error.to_string())?
+                .launch_profile(tier)
+        })
+        .transpose()?;
     start_member(
         paths,
         &tmux_command,
@@ -808,7 +817,7 @@ pub fn spawn(
             name,
             brief: message,
             sender,
-            profile: None,
+            profile: profile.as_ref(),
             request: None,
         },
     )
@@ -1513,6 +1522,89 @@ pub(crate) fn kanban_executors(
         }
     }
     Ok(executors)
+}
+
+fn dispatch_idle(agent: &crate::model::AgentSnapshot) -> bool {
+    live(agent)
+        && !agent.needs_hook_review()
+        && agent.base_state == crate::model::BaseState::Idle
+        && matches!(
+            agent.display_state,
+            crate::model::DisplayState::Idle | crate::model::DisplayState::Done
+        )
+}
+
+pub(crate) fn dispatch_executor_screen(
+    paths: &Paths,
+    server: &ServerIdentity,
+    direction: Option<Uuid>,
+    pane: &str,
+) -> Result<(crate::kanban::Executor, bool, String), String> {
+    let executor = verified_kanban_executor(paths, server, direction, pane)?;
+    let thread = executor.thread.to_string();
+    let snapshot = snapshot(paths, server)?;
+    let idle = snapshot.agents.iter().any(|agent| {
+        agent.target.pane_id == pane
+            && agent.hook_session_id.as_deref() == Some(&thread)
+            && dispatch_idle(agent)
+    });
+    let tmux_command = Tmux::new(server.clone());
+    let format = "#{cursor_y} #{pane_in_mode}";
+    let read_position = || {
+        tmux(
+            &tmux_command,
+            &["display-message", "-p", "-t", pane, format],
+        )
+    };
+    let before = read_position()?;
+    let screen = tmux_command
+        .capture_visible(pane, 65_536)
+        .map_err(|error| error.to_string())?;
+    let after = read_position()?;
+    let cursor = before
+        .split_whitespace()
+        .next()
+        .and_then(|line| line.parse::<usize>().ok());
+    let Some(cursor) = cursor.filter(|_| before == after && before.trim_end().ends_with(" 0"))
+    else {
+        return Ok((executor, false, String::new()));
+    };
+    let mut lines = screen.lines();
+    let composer = lines
+        .nth(cursor)
+        .is_some_and(|line| line.trim_start().starts_with('›'));
+    let footer = lines.collect::<Vec<_>>().join("\n");
+    Ok((executor, idle && composer, footer))
+}
+
+pub(crate) fn verify_dispatch_release(
+    paths: &Paths,
+    server: &ServerIdentity,
+    thread: Uuid,
+) -> Result<crate::kanban::Executor, String> {
+    let thread_id = thread.to_string();
+    let snapshot = snapshot(paths, server)?;
+    let mut agents = snapshot.agents.iter().filter(|agent| {
+        agent.kind == AgentKind::Codex && agent.hook_session_id.as_deref() == Some(&thread_id)
+    });
+    if let Some(agent) = agents.next().filter(|_| agents.next().is_none()) {
+        if agent.exited {
+            return Ok(crate::kanban::Executor {
+                thread,
+                title: agent.label.clone(),
+                node: None,
+                direction: None,
+            });
+        }
+        if dispatch_idle(agent)
+            && let Ok((executor, true, _)) =
+                dispatch_executor_screen(paths, server, None, &agent.target.pane_id)
+            && executor.thread == thread
+        {
+            return Ok(executor);
+        }
+    }
+    Err("the current Executor must be verified idle or exited before reassignment".into())
 }
 
 pub(crate) fn kanban_owner_thread(

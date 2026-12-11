@@ -389,6 +389,8 @@ pub struct LaunchSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     yolo: Option<bool>,
     panes: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    show_model_status: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -467,6 +469,7 @@ impl LaunchSettings {
                 || (options.tool == Tool::Codex && options.yolo))
                 .then_some(options.yolo),
             panes: options.preset.is_team() && options.panes,
+            show_model_status: false,
         }
     }
 
@@ -592,6 +595,12 @@ impl LaunchSettings {
         let mut args = vec![self.tool.executable().into()];
         let resume = uuid::Uuid::parse_str(thread).is_ok();
         if self.tool == Tool::Codex {
+            if self.show_model_status {
+                args.extend([
+                    "-c".into(),
+                    r#"tui.status_line=["model-with-reasoning"]"#.into(),
+                ]);
+            }
             if self.yolo == Some(true) && resume {
                 args.push("--yolo".into());
             }
@@ -774,6 +783,31 @@ impl LaunchSettings {
             self.yolo.get_or_insert(true);
         }
         self
+    }
+
+    pub(crate) fn for_dispatch(
+        profile: &crate::kanban::routing::Profile,
+    ) -> std::result::Result<Self, String> {
+        let speed = match profile.speed.as_str() {
+            "standard" => None,
+            "fast" => Some(CodexSpeed::Fast),
+            "ultrafast" => Some(CodexSpeed::Ultrafast),
+            _ => {
+                return Err(
+                    "the configured speed cannot be set when starting this Executor".into(),
+                );
+            }
+        };
+        Ok(Self {
+            tool: Tool::Codex,
+            model: Some(profile.model.clone()),
+            effort: Some(profile.effort.clone()),
+            no_fast: speed.is_none(),
+            speed,
+            show_model_status: true,
+            yolo: Some(true),
+            ..Self::default()
+        })
     }
 
     pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
@@ -3534,6 +3568,7 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "providers": providers,
+        "dispatchRouting": true,
         "recommendations": codex_radar_menu_recommendations().into_iter().filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
             let label = entry.get("label")?.as_str()?;

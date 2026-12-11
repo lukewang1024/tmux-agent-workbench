@@ -5,7 +5,8 @@ import { Failure, nodeName, readJson, writeJson } from './state.mjs';
 
 export const taskRequestLimit = 16 * 1024;
 const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
-const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations', 'answer-confirmation']);
+const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations', 'answer-confirmation',
+  'dispatch-target', 'dispatch-release', 'dispatch-owner']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function isObject(value) {
@@ -214,10 +215,33 @@ export class SharedTasks {
         });
         call.executor = { thread, title, direction, ...(target && { node: target }) };
       }
+      if (command.command === 'route') {
+        const { executor, recorded } = await this.local.kanbanCall({
+          mode: 'dispatch-authorize', actor, task: command.id, requestId: command.preview ? undefined : command.requestId,
+        });
+        const observeTarget = !recorded && (target !== undefined || actor.node);
+        const dispatch = observeTarget && this.#dispatchCheck(target, {
+          mode: 'dispatch-target', pane: command.pane, ...(target === actor.node && { direction: actor.direction }),
+        });
+        const checks = !recorded && command.action === 'reassign' && executor?.node
+          && this.#dispatchCheck(executor.node, { mode: 'dispatch-release', thread: executor.thread });
+        const [profile, idle] = await Promise.all([dispatch, checks]);
+        if (profile) call.dispatch = profile;
+        if (idle) call.priorIdle = { ...idle, node: executor.node };
+      }
     }
     const result = await this.local.kanbanCall(call);
-    this.schedule();
+    if (call.command?.command !== 'route' || !call.command.preview) this.schedule();
     return result;
+  }
+
+  async #dispatchCheck(target, input) {
+    try {
+      return await this.#call(target, input);
+    } catch (error) {
+      if (!target || !/unsupported|unknown variant|does not support/i.test(error.message)) throw error;
+      throw new Failure(409, 'Update the target Workbench Connector and Core before routing a graded assignment.');
+    }
   }
 
   pendingHandoff(key) {

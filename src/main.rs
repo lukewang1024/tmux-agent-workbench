@@ -58,6 +58,9 @@ enum DirectionCommand {
         name: Option<String>,
         #[arg(long, requires = "name")]
         message: Option<String>,
+        /// Choose a configured model tier when starting an Executor.
+        #[arg(long, value_enum, requires_all = ["owner", "name"], conflicts_with = "message")]
+        dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
     },
     /// Add a named subdirection from a Workbench product surface.
     AddSubdirection {
@@ -2468,6 +2471,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     owner,
                     name,
                     message,
+                    dispatch_tier,
                 } => {
                     let pane = direction::spawn(
                         &paths,
@@ -2476,6 +2480,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         owner,
                         name.as_deref(),
                         message.as_deref(),
+                        dispatch_tier,
                     )?;
                     serde_json::json!({ "pane": pane, "launchState": "starting" })
                 }

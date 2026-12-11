@@ -65,6 +65,7 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     let requested = match command {
         Command::Assign { node, .. }
         | Command::Delegate { node, .. }
+        | Command::Route { node, .. }
         | Command::Executors { node } => node.as_deref(),
         _ => None,
     };
@@ -74,7 +75,8 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     match route(paths)? {
         Some(Route::Connector) => Ok(true),
         Some(Route::Gateway) => Ok(requested.is_some_and(|node| node != "local")
-            || matches!(command, Command::Directions) && bridge_socket(paths).exists()),
+            || matches!(command, Command::Directions | Command::Route { .. })
+                && bridge_socket(paths).exists()),
         None if requested.is_some_and(|node| node != "local") => {
             Err("enable the shared Tasks gateway before choosing another machine".into())
         }
@@ -87,6 +89,8 @@ pub(super) struct Inputs {
     pub owner: Option<Owner>,
     pub executor: Option<Executor>,
     pub node: Option<String>,
+    pub dispatch: Option<routing::Target>,
+    pub prior_idle: Option<Executor>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +102,10 @@ pub(super) enum Request {
         command: Command,
         owner: Option<Owner>,
         executor: Option<Executor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<routing::Target>,
+        #[serde(default, rename = "priorIdle", skip_serializing_if = "Option::is_none")]
+        prior_idle: Option<Executor>,
     },
     Confirm {
         actor: Actor,
@@ -111,6 +119,22 @@ pub(super) enum Request {
     Executor {
         pane: String,
         direction: Option<Uuid>,
+    },
+    DispatchTarget {
+        pane: String,
+        direction: Option<Uuid>,
+    },
+    DispatchAuthorize {
+        actor: Actor,
+        task: u64,
+        #[serde(rename = "requestId")]
+        request_id: Option<Uuid>,
+    },
+    DispatchRelease {
+        thread: Uuid,
+    },
+    DispatchOwner {
+        direction: Uuid,
     },
     Confirmations {
         task: u64,
@@ -176,6 +200,8 @@ impl Request {
             command,
             owner: None,
             executor: None,
+            dispatch: None,
+            prior_idle: None,
         }
     }
 
@@ -879,6 +905,7 @@ fn set_status(
             kind: "status-corrected".into(),
             state,
             note: Some(note),
+            dispatch: None,
         });
         Ok(true)
     })?;
@@ -895,6 +922,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             command,
             owner,
             executor,
+            dispatch,
+            prior_idle,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -909,6 +938,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     owner,
                     executor,
                     node: None,
+                    dispatch,
+                    prior_idle,
                 },
             )
         }
@@ -928,6 +959,42 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             direction,
             &pane
         )?)),
+        Request::DispatchTarget { pane, direction } => Ok(json!(routing::Target::inspect(
+            paths,
+            tmux()?,
+            direction,
+            &pane
+        )?)),
+        Request::DispatchAuthorize {
+            actor,
+            task,
+            request_id,
+        } => {
+            validate_actor(&actor)?;
+            let board: State = state_file::read(&board_path(paths))?;
+            let card = board
+                .tasks
+                .get(&task)
+                .filter(|card| card.primary(&actor))
+                .ok_or("only this task's direction owner can route it")?;
+            let recorded = request_id.is_some_and(|id| {
+                card.history.iter().any(|event| {
+                    event
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.request_id == id)
+                })
+            });
+            Ok(json!({ "executor": card.executor, "recorded": recorded }))
+        }
+        Request::DispatchRelease { thread } => Ok(json!(direction::verify_dispatch_release(
+            paths,
+            tmux()?,
+            thread
+        )?)),
+        Request::DispatchOwner { direction } => {
+            Ok(json!({ "thread": direction::kanban_owner_thread(paths, tmux()?, direction)? }))
+        }
         Request::Confirmations { task } => {
             let items = crate::confirmations::Board::new(paths, tmux()?)
                 .for_task(task, None)?

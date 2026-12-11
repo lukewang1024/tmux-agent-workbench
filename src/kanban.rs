@@ -12,9 +12,11 @@ use uuid::Uuid;
 use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
 mod popup;
+pub(crate) mod routing;
 mod settle;
 mod shared;
 pub use popup::open as open_popup;
+pub use routing::Tier as DispatchTier;
 pub(crate) use settle::ExecutionChecks;
 pub(crate) use shared::valid_node;
 pub use shared::{bridge_info, run_bridge};
@@ -82,6 +84,34 @@ pub enum Command {
         #[arg(long)]
         node: Option<String>,
     },
+    /// Preview or confirm a graded Executor assignment for the card's next stage.
+    Route {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, value_enum, default_value = "assign")]
+        action: routing::Action,
+        /// Read the recommendation and live target without making changes.
+        #[arg(long)]
+        preview: bool,
+        /// Reuse this ID when retrying an assignment whose reply was lost.
+        #[arg(long)]
+        request_id: Option<Uuid>,
+        /// Verify the pane still contains this previewed thread.
+        #[arg(long)]
+        expected_thread: Option<Uuid>,
+        #[command(flatten)]
+        #[serde(flatten)]
+        choice: routing::Choice,
+    },
+    /// Read the effective Workbench dispatch defaults and tier criteria.
+    DispatchPolicy,
+    /// Read dispatch and review-return counts for visible cards.
+    DispatchStats,
     /// Update progress, report a blocker, submit work, or close after review.
     Update {
         id: u64,
@@ -189,7 +219,7 @@ pub(crate) struct Owner {
     pub node: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Executor {
     pub thread: Uuid,
     pub title: String,
@@ -234,6 +264,8 @@ struct Event {
     kind: String,
     state: Status,
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<routing::Receipt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -370,7 +402,15 @@ impl Task {
             kind: kind.into(),
             state: self.state,
             note,
+            dispatch: None,
         });
+    }
+
+    fn latest_dispatch(&self) -> Option<&routing::Receipt> {
+        self.history
+            .iter()
+            .rev()
+            .find_map(|event| event.dispatch.as_ref())
     }
 
     fn latest_update(&self) -> Option<&Event> {
@@ -1346,6 +1386,128 @@ fn run_as(
         Ok(value)
     };
     match command {
+        Command::DispatchPolicy => Ok(json!(routing::Policy::load(paths)?)),
+        Command::DispatchStats => Ok(routing::stats(&load()?, &actor)),
+        Command::Route {
+            id,
+            revision,
+            pane,
+            node,
+            action,
+            preview,
+            request_id,
+            expected_thread,
+            choice,
+        } => {
+            let _lock = if preview { None } else { Some(lock(id)?) };
+            let board = load()?;
+            let task = board
+                .tasks
+                .get(&id)
+                .filter(|task| task.primary(&actor))
+                .ok_or("only this task's direction owner can route it")?;
+            let target_node = shared::target_node(node.as_deref(), &actor)?;
+            let plan = choice.plan(&routing::Policy::load(paths)?)?;
+            if !preview
+                && let Some(receipt) = task
+                    .history
+                    .iter()
+                    .filter_map(|event| event.dispatch.as_ref())
+                    .find(|receipt| Some(receipt.request_id) == request_id)
+            {
+                if receipt.from_revision == revision
+                    && receipt.action == action
+                    && receipt.node == target_node.unwrap_or("local")
+                    && receipt.plan == plan
+                    && receipt.pane == pane
+                    && expected_thread.is_none_or(|thread| receipt.thread == thread)
+                {
+                    return as_json(task.clone());
+                }
+                return Err("this dispatch request ID already belongs to another decision".into());
+            }
+            if task.revision != revision {
+                return Err(
+                    "task changed; run kanban show and retry with the current revision".into(),
+                );
+            }
+            if matches!(task.state, Status::Done | Status::Backlog) {
+                return Err("choose an unfinished task with a direction owner".into());
+            }
+            let owner = task.owner.as_ref().expect("verified task Owner");
+            let target = match inputs.dispatch {
+                Some(target) => target,
+                None if target_node.is_none() => {
+                    routing::Target::inspect(paths, tmux()?, Some(owner.direction), &pane)?
+                }
+                None => {
+                    return Err("the target node has not verified its dispatch capabilities".into());
+                }
+            };
+            let mut executor = target.executor.clone();
+            executor.node = target_node.map(str::to_owned);
+            if expected_thread.is_some_and(|thread| executor.thread != thread) {
+                return Err("the selected pane contains a different Executor thread".into());
+            }
+            if executor.direction.is_none()
+                || (executor.node == owner.node && executor.direction != Some(owner.direction))
+            {
+                return Err("the selected Executor does not belong to the task direction".into());
+            }
+            board.ensure_executor_available(&executor, Some(id))?;
+            let same = task
+                .executor
+                .as_ref()
+                .is_some_and(|old| old.node == executor.node && old.thread == executor.thread);
+            match (action, task.executor.as_ref(), same) {
+                (routing::Action::Assign, None, _) | (routing::Action::Resume, Some(_), true) => {}
+                (routing::Action::Reassign, Some(old), false) => {
+                    if old.node.is_none() {
+                        direction::verify_dispatch_release(paths, tmux()?, old.thread)?;
+                    } else if !inputs.prior_idle.is_some_and(|prior| prior.thread == old.thread
+                        && prior.node == old.node
+                        && prior.direction.is_none_or(|direction| direction == old.direction.unwrap_or(owner.direction)))
+                    {
+                        return Err("the previous node has not verified that its Executor is idle or exited".into());
+                    }
+                }
+                _ => return Err("choose Assign for a new card, Resume for the current Executor, or Reassign for a different Executor".into()),
+            }
+            if preview {
+                return Ok(target.preview(&plan));
+            }
+            let receipt = routing::Receipt {
+                actual: target.verify(&plan.selected)?,
+                plan,
+                action,
+                node: target_node.unwrap_or("local").into(),
+                thread: executor.thread,
+                pane,
+                request_id: request_id.unwrap_or_else(Uuid::new_v4),
+                from_revision: revision,
+                previous_tier: task.latest_dispatch().map(|receipt| receipt.plan.tier),
+                previous_executor: (action == routing::Action::Reassign)
+                    .then(|| task.executor.clone())
+                    .flatten(),
+            };
+            let task = edit(&path, id, revision, Some(&executor), |task| {
+                if action != routing::Action::Resume {
+                    task.clear_executor_notices();
+                    task.executor = Some(executor.clone());
+                    task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
+                }
+                task.record(&actor, "dispatch-routed", None);
+                task.history
+                    .last_mut()
+                    .expect("just recorded dispatch")
+                    .dispatch = Some(receipt);
+                Ok(true)
+            })?;
+            if action == routing::Action::Resume {
+                return as_json(task);
+            }
+            as_json(dispatch(&path, paths, server, task)?)
+        }
         Command::List {
             state,
             before,
@@ -1530,6 +1692,9 @@ fn run_as(
                 .remove(&id)
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can delegate it")?;
+            if task.latest_dispatch().is_some() {
+                return Err("use kanban route to reassign a card with a dispatch receipt".into());
+            }
             let owner = task.owner.as_ref().ok_or("task is unassigned")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
             let executor = if let Some(executor) = inputs.executor {
