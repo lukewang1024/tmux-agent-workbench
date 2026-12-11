@@ -401,6 +401,8 @@
     "traeWaitOrTerminal": "等待当前 TraeX 回合结束，或在终端查看输入状态。草稿已保存。",
     "stoppingTurn": "正在停止…",
     "turnStopped": "已停止",
+    "workbenchTurnInterrupted": "回合已中断",
+    "workbenchTurnInterruptedDetail": "命令可能仍在后台运行，也可能已执行了一部分。",
     "turnElapsed": "耗时 {duration}",
     "turnUnderSecond": "不到 1 秒",
     "stopUnconfirmed": "无法确认这一轮已停止。",

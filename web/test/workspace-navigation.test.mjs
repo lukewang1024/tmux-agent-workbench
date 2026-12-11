@@ -13,7 +13,7 @@ import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { runConnector } from '../connector.mjs';
 import { conversationAdapter } from '../conversation-adapters.mjs';
-import { workbenchHistoryMessages } from '../history.mjs';
+import { History, workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
@@ -5942,6 +5942,65 @@ test('Workbench projects old and new launch assignments on desktop and mobile', 
   }
 });
 
+test('Codex renders a native turn interruption as a system card and leaves pasted text alone', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'interrupted', title: 'Interruption fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const turn = randomUUID();
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-interruption-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'rollout.jsonl');
+  const time = '2026-12-11T14:56:19Z';
+  const body = 'Any running unified exec processes may still be running in the background.';
+  const wrapped = `<turn_aborted>\n${body}\n</turn_aborted>`;
+  const prompt = (text, kind) => ({ type: 'response_item', timestamp: time, payload: {
+    type: 'message', role: 'user', content: [{ type: 'input_text', text }],
+    internal_chat_message_metadata_passthrough: { content_item_kinds: [kind], turn_id: turn },
+  } });
+  const event = { type: 'event_msg', timestamp: time, payload: {
+    type: 'turn_aborted', reason: 'interrupted', turn_id: turn, duration_ms: 5400,
+  } };
+  await writeFile(filename, [
+    { type: 'session_meta', payload: { id: agent.thread } }, prompt(wrapped, 'user.text'),
+    prompt(wrapped, 'generic.turn_aborted'), event,
+  ].map((row) => JSON.stringify(row) + '\n').join(''));
+  const history = new History(directory);
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') return history.page(args.thread, args.before, { filename });
+    return {};
+  }, { locale: 'zh-CN' });
+  const query = new URLSearchParams({ agent: agent.id, thread: agent.thread });
+  const response = await fetch(origin + '/api/history?' + query);
+  assert.equal(response.status, 200);
+  const pageData = await response.json();
+  assert.deepEqual(pageData.messages.map(({ role, text, workbench }) => ({ role, text, workbench })), [
+    { role: 'user', text: wrapped, workbench: undefined },
+    { role: 'workbench', text: body, workbench: { kind: 'turnInterrupted' } },
+  ]);
+  assert.equal(pageData.turn.state, 'stopped');
+  assert.equal(pageData.turnTimings[0].durationMs, 5400);
+
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const card = page.getByRole('article', { name: '回合已中断', exact: true });
+      await card.getByText('命令可能仍在后台运行，也可能已执行了一部分。', { exact: true }).waitFor();
+      assert.equal(await card.count(), 1);
+      assert.doesNotMatch(await card.innerText(), /turn_aborted|unified exec/);
+      const human = page.locator('#messages article.human');
+      assert.equal(await human.count(), 1);
+      assert.match(await human.innerText(), /<turn_aborted>/);
+      assert.match(await page.locator('#messages .turn-timing').innerText(), /已停止/);
+    } finally { await page.close(); }
+  }
+});
+
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -6732,7 +6791,8 @@ test('stopped direction history is read-only and stopped records are dismissed t
       assert.equal(url.searchParams.get('thread'), owner.thread);
       const older = url.searchParams.has('before');
       return route.fulfill({ json: { before: older ? null : 11,
-        messages: [{ id: older ? 3 : 14, role: 'assistant', text: older ? 'Initial analysis' : 'Final conclusions' }] } });
+        messages: [{ id: older ? 3 : 14, role: 'assistant', text: older ? 'Initial analysis' : 'Final conclusions' },
+          ...(!older ? [{ id: 15, role: 'workbench', text: 'Raw Codex text', workbench: { kind: 'turnInterrupted' } }] : [])] } });
     }
     if (url.pathname === '/api/direction-roster/dismiss') {
       assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.thread, terminatedAt: 5000, cascade: 1 });
@@ -6758,6 +6818,9 @@ test('stopped direction history is read-only and stopped records are dismissed t
   await sheet.getByText('Read-only history', { exact: true }).waitFor();
   assert.ok((await sheet.locator('.sheet').boundingBox()).width > 650);
   await sheet.getByText('Final conclusions', { exact: true }).waitFor();
+  const interruption = sheet.getByRole('article', { name: 'Turn interrupted' });
+  await interruption.getByText('Commands may still be running in the background or may have partially completed.').waitFor();
+  assert.doesNotMatch(await interruption.innerText(), /Raw Codex text/);
   await sheet.getByRole('button', { name: 'Load older messages' }).click();
   await sheet.getByText('Initial analysis', { exact: true }).waitFor();
   assert.deepEqual(await sheet.locator('.archived-message .markdown').allTextContents(),

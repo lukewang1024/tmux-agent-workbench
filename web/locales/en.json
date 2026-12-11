@@ -404,6 +404,8 @@
     "traeWaitOrTerminal": "Wait for this TraeX turn to finish, or check its input in Terminal. Your draft is saved.",
     "stoppingTurn": "Stopping…",
     "turnStopped": "Stopped",
+    "workbenchTurnInterrupted": "Turn interrupted",
+    "workbenchTurnInterruptedDetail": "Commands may still be running in the background or may have partially completed.",
     "turnElapsed": "Worked for {duration}",
     "turnUnderSecond": "<1s",
     "stopUnconfirmed": "Could not confirm that the turn stopped.",

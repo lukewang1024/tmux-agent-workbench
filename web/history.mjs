@@ -20,6 +20,8 @@ const contextEnd = '</codex_internal_context>';
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
 const maxHistoryImage = 1024 * 1024;
 const selectedSkillKind = 'skills.selected_skill_instructions';
+const turnAbortedKind = 'generic.turn_aborted';
+const turnAbortedBlock = /^<turn_aborted>\r?\n([\s\S]+)\r?\n<\/turn_aborted>$/;
 const selectedSkillHeader = /^<skill>\r?\n<name>([^<>\r\n]{1,160})<\/name>\r?\n<path>[^<>\r\n]+<\/path>\r?\n/;
 const selectedSkillEnd = '\n</skill>';
 // Even text that expands sixfold under JSON escaping fits the paired-node reply.
@@ -536,6 +538,13 @@ function visibleMessage(row, format, includeSkills) {
   // Codex records selected skill instructions as user content. Use its
   // per-part provenance so a user-pasted <skill> example stays visible.
   const userKinds = userContentKinds(content, parts);
+  if ((format == null || format === 'codex') && parts.length === 1 && userKinds[0] === turnAbortedKind
+      && parts[0]?.type === 'input_text' && typeof parts[0].text === 'string') {
+    const interruption = turnAbortedBlock.exec(parts[0].text);
+    if (interruption?.[1].trim()) return {
+      role: 'workbench', text: interruption[1].slice(0, 32_000), time: row.timestamp, workbench: { kind: 'turnInterrupted' },
+    };
+  }
   const skills = includeSkills && parts.flatMap((part, index) => {
     const skill = userKinds[index] === selectedSkillKind && selectedSkill(part?.text);
     return skill ? [{ name: skill.name, index }] : [];

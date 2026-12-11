@@ -1615,6 +1615,15 @@ function openTerminatedHistory(item, trigger) {
         const { role, text, time, images, id, tools, skills } = normalizeHistoryMessage(message);
         const skillLinks = skills && historySkillLinks(skills, id, context, trigger);
         if (role === 'skill') return skillLinks;
+        if (message.workbench?.kind === 'turnInterrupted') {
+          const notice = workbenchMessage(message, null, [], t);
+          const card = make('article', 'message archived-message');
+          paintWorkbenchMessage(card, notice, message);
+          const clock = messageClock(time);
+          if (clock) card.querySelector('.message-meta').append(clock);
+          card.append(messageContent(workbenchNoticeText(notice, text), false));
+          return card;
+        }
         const row = make('article', 'archived-message');
         const heading = make('div', 'subheading', role === 'user' ? t('archivedUser') : t('archivedAgent'));
         const clock = messageClock(time);
@@ -4120,9 +4129,10 @@ function workbenchNoticeStyle({ kind, source, id, title, labelKey, fromLabelKey 
   };
 }
 
-function workbenchNoticeText({ question, headerLength }, text) {
+function workbenchNoticeText({ kind, question, headerLength }, text) {
   if (question) return t('workbenchQuestion') + '\n' + question + '\n\n' + t('workbenchAnswer') + '\n' + text;
   if (headerLength) return text.slice(headerLength).trimEnd();
+  if (kind === 'turnInterrupted') return t('workbenchTurnInterruptedDetail');
   return text;
 }
 
