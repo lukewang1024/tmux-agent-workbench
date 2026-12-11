@@ -520,7 +520,8 @@ export class LocalNode {
         const profiles = this.readTraeProfiles(traeCandidates);
         task = Promise.all([
           this.history.activeThreads(threadCandidates).catch(() => new Map()),
-          profiles.then((profiles) => activeTraeRollouts(traeCandidates, profiles, this.env)).catch(() => new Map()),
+          profiles.then((profiles) => activeTraeRollouts(traeCandidates, { profiles, env: this.env,
+            writerLockHeld: (path, info) => this.traeWriterLockHeld(path, info) })).catch(() => new Map()),
           claudeCandidates.length ? this.history.activeClaudeTranscripts(claudeCandidates, this.env).catch(() => new Map()) : new Map(),
           Promise.all(sessionCandidates.map(async ([agent, session]) => {
             const source = await session.discover(agent, this.env, { socket: this.socket }).catch(() => null);
@@ -1699,6 +1700,11 @@ export class LocalNode {
     return this.coreCommand(['web-trae-profiles'], {
       useTmux: false, input: JSON.stringify(agents.map(({ process }) => process)),
     }).then(JSON.parse).catch(() => ({}));
+  }
+
+  async traeWriterLockHeld(path, { dev, ino }) {
+    return this.coreCommand(['web-trae-writer-lock', '--path', path, '--device', String(dev), '--inode', String(ino)],
+      { useTmux: false }).then((result) => result.trim() === 'true').catch(() => false);
   }
 
   async claudeConversationProfile(entry) {

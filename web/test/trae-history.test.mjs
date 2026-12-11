@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { activeTraeRollouts, History } from '../history.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
@@ -19,7 +20,7 @@ const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAus
 const text = (value) => ({ type: 'text', text: value });
 
 async function fixture(t, cliVersion, { heldDatabase = true, writerLock = false, customProfile = false } = {}) {
-  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-canonical-'));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'wb-trae-canonical-')));
   const sessions = join(directory, 'sessions', '2026', '12', '10');
   await mkdir(sessions, { recursive: true });
   const rollout = join(sessions, `rollout-fixture-${thread}.jsonl`);
@@ -94,6 +95,10 @@ for line in sys.stdin:
         database.close()
     elif line.strip() == 'unlock':
         fcntl.flock(writer, fcntl.LOCK_UN)
+    elif line.strip() == 'share':
+        fcntl.flock(writer, fcntl.LOCK_SH)
+    elif line.strip() == 'lock':
+        fcntl.flock(writer, fcntl.LOCK_EX)
     print('done')
 `, rollout, database, lock], { env, stdio }) : spawn(process.execPath, ['-e', `
     for (const name of process.argv.slice(1)) require('node:fs').openSync(name, 'r');
@@ -108,12 +113,21 @@ for line in sys.stdin:
     await rm(directory, { recursive: true, force: true });
   });
   await once(child.stdout, 'data');
-  const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
-  const start = Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]);
+  const processIdentity = { pid: child.pid };
+  if (process.platform === 'darwin') {
+    const start = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    }).trim();
+    processIdentity.started_at_ticks = Date.parse(start + ' UTC') / 1000;
+  } else {
+    const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
+    const start = Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]);
+    Object.assign(processIdentity, { started_at_ticks: start, proc_start_ticks: start });
+  }
   const pane = { pane: '%9', key: '1.2.9.4' };
   const session = { instance_id: 'trae', kind: 'trae', display_state: 'idle',
     target: { pane_id: pane.pane }, hook_session_id: thread,
-    process: { pid: child.pid, started_at_ticks: start, proc_start_ticks: start } };
+    process: processIdentity };
   const node = new LocalNode({ core: '/bin/false' });
   node.history = new History(join(directory, 'codex'), join(directory, 'history-images'));
   node.historySourcesPath = join(directory, 'history-sources.json');
@@ -130,7 +144,7 @@ for line in sys.stdin:
     child.kill();
     await closed;
   };
-  return { directory, node, session, pane, rollout, database, command, stop, user, agent,
+  return { directory, node, session, pane, rollout, database, lock, command, stop, user, agent,
     add: (ordinal, item, turn) => insert(db, thread, ordinal, item, item.type, turn),
     addSibling: (ordinal, item) => insert(db, sibling, ordinal, item),
     update: (ordinal, item) => db.prepare(`UPDATE thread_items SET item_json = ?, updated_at_ordinal = ?
@@ -348,6 +362,42 @@ test('Trae canonical history survives SQLite descriptor release and requires the
   assert.equal(await idle.binding.verify(), false);
   assert.equal((await node.catalog(true)).agents[0].thread, null);
   await assert.rejects(read(), { status: 409 });
+});
+
+test('macOS idle Trae history requires an exclusive lock held only by the rollout owner', {
+  skip: process.platform !== 'darwin' || !sqlite,
+}, async (t) => {
+  const core = process.env.WORKBENCH_WEB_CORE || fileURLToPath(new URL('../../target/debug/tmux-agent-workbench', import.meta.url));
+  if (!await access(core).then(() => true, () => false)) return t.skip('Build the local workbench core to exercise flock.');
+  const { directory, node, session, lock, command } = await fixture(t, '0.221.0', { writerLock: true });
+  node.core = core;
+  const profiles = { [session.process.pid]: { TRAECLI_HOME: directory } };
+  node.readTraeProfiles = async () => profiles;
+  const writerLockHeld = node.traeWriterLockHeld.bind(node);
+  const bindings = () => activeTraeRollouts([session], { profiles, writerLockHeld });
+  assert.equal((await node.catalog(true)).agents[0].thread, thread);
+  await command('close-db');
+  const held = (await bindings()).get(session.instance_id);
+  assert.equal(held?.id, thread);
+  assert.equal((await node.transcript(session.instance_id, null, thread)).messages[0].text, 'Original prompt');
+  await command('share');
+  assert.equal(await held.binding.verify(), false);
+  assert.equal((await bindings()).size, 0);
+  await command('lock');
+  assert.equal((await bindings()).size, 1);
+
+  const foreign = spawn(process.execPath, ['-e', `
+    require('node:fs').openSync(process.argv[1], 'r');
+    console.log('ready'); setInterval(() => {}, 1000);
+  `, lock], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const closed = once(foreign, 'close');
+  try {
+    await once(foreign.stdout, 'data');
+    assert.equal((await bindings()).size, 0);
+  } finally {
+    foreign.kill();
+    await closed;
+  }
 });
 
 test('Trae canonical archive survives exit, upgrades older index entries and reads related history', {

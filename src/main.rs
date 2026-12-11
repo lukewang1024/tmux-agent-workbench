@@ -335,6 +335,15 @@ enum Command {
     #[command(hide = true)]
     WebTraeProfiles,
     #[command(hide = true)]
+    WebTraeWriterLock {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        device: u64,
+        #[arg(long)]
+        inode: u64,
+    },
+    #[command(hide = true)]
     WebMoveAgent {
         #[arg(long)]
         pane: String,
@@ -1952,6 +1961,31 @@ fn termux_external_apps_enabled(path: &std::path::Path) -> bool {
     })
 }
 
+fn trae_writer_lock_held(path: &std::path::Path, device: u64, inode: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.dev() != device
+        || metadata.ino() != inode
+    {
+        return false;
+    }
+    // A shared lock is denied only while another open holds an exclusive lock.
+    FileExt::try_lock_shared(&file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Status sampling must not create or inspect workbench state directories.
     if matches!(&cli.command, Command::HostCpuCounters) {
@@ -1972,6 +2006,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string(&profiles)?);
         return Ok(());
     }
+    if let Command::WebTraeWriterLock {
+        path,
+        device,
+        inode,
+    } = &cli.command
+    {
+        println!("{}", trae_writer_lock_held(path, *device, *inode));
+        return Ok(());
+    }
     let paths = if matches!(
         &cli.command,
         Command::Snapshot { observe: true, .. }
@@ -1987,7 +2030,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Paths::discover()?
     };
     match cli.command {
-        Command::HostCpuCounters | Command::WebTraeProfiles => unreachable!(),
+        Command::HostCpuCounters | Command::WebTraeProfiles | Command::WebTraeWriterLock { .. } => {
+            unreachable!()
+        }
         Command::AutoSplit { command } => match command {
             AutoSplitCommand::Status => println!(
                 "{}",
@@ -3616,6 +3661,29 @@ fn running_executable_matches(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trae_writer_probe_requires_an_exclusive_lock_on_the_expected_inode() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("thread.lock");
+        let file = fs::File::create(&path).unwrap();
+        let inode = file.metadata().unwrap();
+        let (dev, ino) = (inode.dev(), inode.ino());
+        assert!(!trae_writer_lock_held(&path, dev, ino));
+        FileExt::lock_shared(&file).unwrap();
+        assert!(!trae_writer_lock_held(&path, dev, ino));
+        FileExt::unlock(&file).unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        assert!(trae_writer_lock_held(&path, dev, ino));
+        assert!(!trae_writer_lock_held(&path, dev, ino + 1));
+        let alias = scratch.path().join("alias.lock");
+        symlink(&path, &alias).unwrap();
+        assert!(!trae_writer_lock_held(&alias, dev, ino));
+        FileExt::unlock(&file).unwrap();
+        assert!(!trae_writer_lock_held(&path, dev, ino));
+    }
 
     #[test]
     fn route_core_override_is_scoped_to_the_selected_route() {

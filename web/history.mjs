@@ -255,7 +255,7 @@ function claudeRecord(row, id) {
   return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content, imagePlaceholderIds } };
 }
 
-export async function activeTraeRollouts(agents, profiles = {}, env = process.env) {
+export async function activeTraeRollouts(agents, { profiles = {}, env = process.env, writerLockHeld } = {}) {
   const rollouts = await liveRollouts(agents, async (pid) => {
     const profile = profiles[pid];
     const get = profile ? (name) => profile[name] : await processEnvironment(pid, env);
@@ -271,7 +271,7 @@ export async function activeTraeRollouts(agents, profiles = {}, env = process.en
     const rollout = rollouts.get(instance_id);
     if (!rollout || hasThread(rollout.hint) && rollout.id !== rollout.hint) return;
     if (!rollout.paginated) return [instance_id, { ...rollout, format: 'trae' }];
-    const binding = await bindTraeCanonical(rollout, process).catch(() => null);
+    const binding = await bindTraeCanonical(rollout, process, writerLockHeld).catch(() => null);
     if (binding) return [instance_id, { ...rollout, format: 'trae-canonical', binding }];
   }));
   return new Map(matches.filter(Boolean));
@@ -342,13 +342,14 @@ export async function archivedTraeSource(id, source) {
   } finally { await file.close(); }
 }
 
-async function bindTraeCanonical({ id, filename }, identity) {
+async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
   const linux = process.platform === 'linux';
+  const darwin = process.platform === 'darwin';
   const start = linux && (await procStartTimes([identity.pid])).get(identity.pid);
   if ((linux && !start) || !await sameProcess(identity)) return;
   const directory = traeRolloutDirectory(filename, id);
   if (!directory) return;
-  const writerLock = linux && join(directory, 'thread-writer-locks', id + '.lock');
+  const writerLock = join(directory, 'thread-writer-locks', id + '.lock');
   const isDatabase = (name) => traeDatabase.test(basename(name)) && join(directory, basename(name)) === name;
   const accept = (name) => name === filename || name === writerLock || isDatabase(name);
   const inspect = async () => (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
@@ -361,13 +362,21 @@ async function bindTraeCanonical({ id, filename }, identity) {
     const opened = await Promise.all(handles.map(({ fd }) => fileStat(fd)));
     return opened.some((entry) => sameFile(entry, info));
   };
-  // Trae releases the SQLite descriptor while idle. Its exclusive, per-thread
-  // writer lock is retained by the rollout owner and can be verified via procfs.
-  const holdsWriterLock = async () => {
-    if (!linux || await realpath(writerLock).catch(() => null) !== writerLock) return false;
+  // Trae releases the SQLite descriptor while idle and retains its per-thread writer lock.
+  const holdsWriterLock = async (current) => {
+    if ((!linux && !(darwin && writerLockHeld)) || await realpath(writerLock).catch(() => null) !== writerLock) return false;
     const info = await fileStat(writerLock);
     if (!info?.isFile()) return false;
-    for (const { fd, name } of descriptors) {
+    if (darwin) {
+      if (!await holdsFile(current, writerLock, info) || !await writerLockHeld(writerLock, info)) return false;
+      // Darwin does not report flock ownership. Check all holders of this
+      // exact inode between exclusive-lock observations.
+      const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-t', writerLock], {
+        timeout: 2000, maxBuffer: 64 * 1024,
+      }).catch(() => ({ stdout: '' }));
+      return stdout.trim() === String(identity.pid) && await writerLockHeld(writerLock, info);
+    }
+    for (const { fd, name } of current) {
       if (name !== writerLock || !sameFile(await fileStat(fd), info)) continue;
       const fdInfo = await readFile(join('/proc', String(identity.pid), 'fdinfo', basename(fd)), 'utf8').catch(() => '');
       const locks = fdInfo.matchAll(/^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\s+\S+:(\d+)\s+0\s+EOF$/gm);
@@ -383,7 +392,7 @@ async function bindTraeCanonical({ id, filename }, identity) {
     const info = await fileStat(database);
     if (!info?.isFile() || await realpath(database).catch(() => null) !== database) return;
     projection = { database, databaseIdentity: fileIdentity(info) };
-  } else if (await holdsWriterLock()) {
+  } else if (await holdsWriterLock(descriptors)) {
     projection = await traeProjection(directory, id);
   }
   if (!projection) return;
@@ -398,7 +407,7 @@ async function bindTraeCanonical({ id, filename }, identity) {
       if (!await verifyTraeFiles(record, rolloutFile)) return false;
       const current = linux ? descriptors : await inspect();
       if (!await holdsFile(current, filename, rolloutIdentity)) return false;
-      if (!await holdsFile(current, database, databaseIdentity) && !await holdsWriterLock()) return false;
+      if (!await holdsFile(current, database, databaseIdentity) && !await holdsWriterLock(current)) return false;
       return linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : sameProcess(identity);
     };
     if (await verify(file)) return { id, database, verify, archive: record };
