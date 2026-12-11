@@ -60,6 +60,22 @@ test('TraeX recognizes only the live working or thinking composer', () => {
   assert.equal(adapter.runningComposer({ ...draft, text: nativeQueue }), 'draft');
   const clipped = active.text.replace('GPT · Context 100% left · /work', 'GPT · /work · Context 100…');
   assert.equal(adapter.runningComposer({ ...active, text: clipped }), 'empty');
+  const shells = [
+    '⋄ 继续核对结果… (4m 05s • ↑ 10K tokens • esc to interrupt) · 3 shell running… · /ps to manage',
+    '  6 tasks (4 done, 1 in progress, 1 open)',
+    '  └ ■ Inspect command output',
+    '    ✔ Read fixture',
+    '    ✔ Check summary',
+    '    ✔ Verify output',
+    '    ✔ Review results',
+    '   … +2 more',
+  ];
+  const withShells = { ...trae, text: [...shells, trae.text].join('\n'), cursor: trae.cursor + shells.length };
+  assert.equal(adapter.runningComposer(withShells), 'empty');
+  const withTool = `${shells[0].split(' · 3 shell')[0]}\n  └ Read a fixture file\n    continuing a wrapped description\n`;
+  assert.equal(adapter.runningComposer({ ...trae, text: withTool + trae.text, cursor: trae.cursor + 3 }), 'empty');
+  const withApproval = withShells.text.replace('    ✔ Review results', '    Approve this command before proceeding');
+  assert.equal(adapter.runningComposer({ ...withShells, text: withApproval }), null);
   for (const state of [trae, { ...active, bracketed: false }, { ...active, cursorVisible: false },
     { ...active, cursor: 1 }, { ...active, text: active.text.replace('❯', 'Approve command?') }]) {
     assert.equal(adapter.runningComposer(state), null);

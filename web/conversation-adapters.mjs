@@ -73,11 +73,27 @@ function traeRunningComposer(screen) {
   const composer = trae(view) || (imagePrefix.test(box.lines[0])
     && /^[ \t]*tab to queue message\s*$/i.test(box.footer) ? 'draft' : null);
   if (!composer) return null;
-  // The active turn hint directly precedes the live editor. A mention in
-  // history, the shortcuts list or a question/approval overlay is insufficient.
-  const status = view.rows.slice(Math.max(0, box.before - 4), box.before).join('\n').trimEnd();
-  return /(?:^|\n)[ \t]*[◆◈❖⋄✧✦][ \t]+(?:Working|Thinking)(?:…|\.\.\.)[ \t]*\([^()]*\besc\s+to\s+interrupt\b[^()]*\)(?:\n[ \t]*└ Tip:[^\n]*(?:\n[ \t]+[^\n]+)*)?$/i.test(status)
-    ? composer : null;
+  // The spinner has a dynamic label. Only accept its interrupt shortcut above
+  // the live editor, followed by native task, shell or tip rows.
+  const status = view.rows.slice(Math.max(0, box.before - 16), box.before);
+  const start = status.findLastIndex((line) => /^[ \t]*[◆◈❖⋄✧✦][ \t]+\S/u.test(line));
+  if (start < 0) return null;
+  const progress = status.slice(start).join('\n').trimEnd();
+  const hint = /^[ \t]*[◆◈❖⋄✧✦][ \t]+\S[^\n]*?(?:…|\.\.\.)\s*\([^()]*\besc\s+to\s+interrupt\b[^()]*\)(?:\s+·\s+\d+ shells? running(?:…|\.\.\.)\s+·\s+\/ps\s+to\s+manage)?/iu.exec(progress);
+  if (!hint) return null;
+  const details = progress.slice(hint[0].length).split('\n');
+  if (details.shift().trim()) return null;
+  const nativeDetail = /^(?:[ \t]+\d+ tasks? \(\d+ done, \d+ in progress, \d+ open\)[ \t]*|[ \t]*└ \S[^\n]*|[ \t]+(?:[✔✓…]|\.\.\.)[^\n]*)$/iu;
+  let wraps = false;
+  for (const row of details) {
+    if (!row.trim()) continue;
+    if (nativeDetail.test(row)) {
+      wraps = /^[ \t]*└ /u.test(row);
+      continue;
+    }
+    if (!(wraps && /^[ \t]{4,}\S/u.test(row))) return null;
+  }
+  return composer;
 }
 
 function traeImageDraft(screen) {
