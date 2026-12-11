@@ -126,7 +126,11 @@ export class TerminalView {
     }
     xterm.open(current.surface || this.#screen);
     if (current.surface) current.grid = current.surface.querySelector('.xterm-screen');
-    xterm.onData((data) => this.#sendKeys(data));
+    xterm.onData((data) => {
+      if (this.#current !== current) return;
+      if (current.pastingClipboard) this.#writeKeys(data);
+      else this.#sendKeys(data);
+    });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.observer = new ResizeObserver(() => current.surface ? this.#schedulePanelFit(current) : this.#fit(current));
     current.observer.observe(current.surface || this.#screen);
@@ -230,7 +234,11 @@ export class TerminalView {
     this.#control.disabled = !current.ready || Boolean(current.release);
     this.#control.setAttribute('aria-pressed', String(writable));
     this.#form.hidden = !writable;
-    if (!writable) current.modifiers = {};
+    if (writable) current.inputLease ??= {};
+    else {
+      current.inputLease = null;
+      current.modifiers = {};
+    }
     this.#keys.update(writable, current.modifiers);
   }
 
@@ -333,9 +341,29 @@ export class TerminalView {
     return terminalKeyInput(key, modifiers, current.xterm.modes.applicationCursorKeysMode);
   }
 
+  async #pasteFromClipboard(current) {
+    const lease = current.inputLease;
+    const canPaste = () => this.#current === current && current.inputLease === lease && this.#options.available();
+    try {
+      const text = await navigator.clipboard.readText();
+      // Clipboard permission can outlast the input lease or the view itself.
+      if (!text || !canPaste()) return;
+      current.pastingClipboard = true;
+      current.xterm.paste(text);
+    } catch {
+      if (canPaste()) this.#options.reportError(this.#options.translate('terminalClipboardUnavailable'));
+    } finally {
+      current.pastingClipboard = false;
+    }
+  }
+
   #customKey(key, event, lock) {
     const current = this.#current;
     if (!current?.writable || current.release || !this.#options.available()) return false;
+    if (key === 'Paste') {
+      void this.#pasteFromClipboard(current);
+      return true;
+    }
     if (!this.#keys.isModifier(key)) {
       return this.#writeKeys(this.#keyInput(current, key, event));
     }

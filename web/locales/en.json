@@ -253,6 +253,8 @@
     "terminalHome": "Home",
     "terminalEnd": "End",
     "terminalSpace": "Space",
+    "terminalPaste": "Paste from clipboard",
+    "terminalClipboardUnavailable": "Clipboard unavailable. Use your device’s Paste command in the terminal.",
     "arrowUp": "Up arrow",
     "arrowDown": "Down arrow",
     "arrowLeft": "Left arrow",

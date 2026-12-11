@@ -3352,7 +3352,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     if (method === 'open') return { watch: ++watches, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
     if (method === 'read') {
       if (applicationCursor && args.watch === 1 && args.after === 0) {
-        return { seq: 1, data: Buffer.from('\x1b[?1hApplication cursor').toString('base64') };
+        return { seq: 1, data: Buffer.from('\x1b[?1h\x1b[?2004hApplication cursor').toString('base64') };
       }
       return { seq: args.after };
     }
@@ -3367,6 +3367,15 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     serviceWorkers: 'block', viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true,
   });
   const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 } });
+  await phone.addInitScript(() => {
+    window.clipboardFixture = { read: async () => 'fixture paste' };
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: () => window.clipboardFixture.read() } });
+  });
+  await desktop.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { async readText() {
+      throw new DOMException('Clipboard access denied', 'NotAllowedError');
+    } } });
+  });
   for (const page of [phone, desktop]) {
     page.setDefaultTimeout(5000);
     await page.route('**/api/**', (route) => {
@@ -3414,12 +3423,13 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await enable(side).waitFor();
 
     const expected = [
+      ['ssh-connect --workbench', 'ssh-connect --workbench\r', null],
       ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
       ['[', '[', '{'], ['↑', '\x1b[A', '\x12'], [']', ']', '}'], ['Backspace', '\x7f', '\x1b[3~'],
-      ['PageUp', '\x1b[5~', '\x18\x05'], ['ssh-connect --workbench', 'ssh-connect --workbench\r', '\x04'],
-      ['Ctrl', null, '\x17'], ['Alt', null, '\x0b'], ['Shift', null, '\x15'], ['-', '-', '_'], ['/', '/', '?'],
+      ['PageUp', '\x1b[5~', '\x1a'], ['Ctrl', null, '\x04'], ['Alt', null, '\x0b'], ['Shift', null, '\x15'],
+      ['-', '-', '_'], ['/', '/', '?'],
       ['←', '\x1b[D', '\x1b[H'], ['↓', '\x1b[B', '\x0c'], ['→', '\x1b[C', '\x1b[F'],
-      ['Enter', '\r', ' '], ['PageDown', '\x1b[6~', '\x1a'],
+      ['Enter', '\r', ' '], ['PageDown', '\x1b[6~', 'fixture paste'],
     ];
     const boxes = await primary.locator('.keys button').evaluateAll((buttons) => buttons.map((button) => {
       const { x, y, right } = button.getBoundingClientRect();
@@ -3427,13 +3437,17 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     }));
     assert.deepEqual(boxes.map((box) => box.key), expected.map(([name]) => name));
     assert.deepEqual(boxes.map((box) => box.y === boxes[0].y), [
-      ...Array(10).fill(true), ...Array(11).fill(false),
+      ...Array(11).fill(true), ...Array(10).fill(false),
     ]);
     assert.equal(new Set(boxes.map((box) => box.y)).size, 2);
     assert.ok(boxes.every((box) => box.x >= 0 && box.fits));
     assert.equal(boxes.find((box) => box.key === '↑').x, boxes.find((box) => box.key === '↓').x);
     assert.equal(await side.locator('.keys button').count(), expected.length);
     assert.equal(await key(side, 'Esc').isDisabled(), true);
+    assert.equal(await key(primary, 'ssh-connect --workbench').getAttribute('aria-keyshortcuts'), null);
+    assert.equal(await key(primary, 'Tab').locator('.key-popup').textContent(), '^y');
+    assert.equal(await key(primary, 'PageUp').locator('.key-popup').textContent(), '^z');
+    assert.equal(await key(primary, 'PageDown').locator('.key-popup').textContent(), '📋');
 
     const want = [];
     for (const [name, data, popup] of expected) {
@@ -3443,7 +3457,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
       }
       await swipeUp(await start(name));
       await sendTouch('touchEnd');
-      want.push(popup);
+      if (popup !== null) want.push(popup);
     }
     await key(primary, 'Ctrl').tap();
     await key(primary, 'Alt').tap();
@@ -3474,6 +3488,11 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await primary.getByText('Application cursor', { exact: true }).waitFor();
     await key(primary, '↑').tap();
     want.push('\x1bOA');
+    await phone.evaluate(() => { window.clipboardFixture.read = async () => 'first line\nsecond line'; });
+    await key(primary, 'Alt').tap();
+    await swipeUp(await start('PageDown'));
+    await sendTouch('touchEnd');
+    want.push('\x1b[200~first line\rsecond line\x1b[201~');
     await waitForWrites(want.length);
     assert.deepEqual(writes.map(({ data }) => data), want);
     assert.equal(await key(primary, 'Ctrl').getAttribute('aria-pressed'), 'false');
@@ -3519,7 +3538,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await swipeUp(await start('PageUp'));
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
-    want.push('\x18\x05');
+    want.push('\x1a');
     await start('PageDown');
     await sendTouch('touchCancel');
     await phone.clock.runFor(600);
@@ -3560,6 +3579,12 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     assert.deepEqual(writes.map(({ data }) => data), want);
     await phone.clock.resume();
 
+    await phone.evaluate(() => {
+      window.clipboardFixture.read = () => new Promise((resolve) => { window.clipboardFixture.resolve = resolve; });
+    });
+    await swipeUp(await start('PageDown'));
+    await sendTouch('touchEnd');
+    await phone.waitForFunction(() => Boolean(window.clipboardFixture.resolve));
     const shift = key(primary, 'Shift');
     assert.equal(await shift.getAttribute('aria-pressed'), 'true');
     await start('Backspace');
@@ -3573,6 +3598,8 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     assert.equal(await shift.getAttribute('data-locked'), null);
     await key(side, '↑').press('ArrowUp');
     await key(side, 'Enter').press('Space');
+    await key(side, 'PageDown').press('ArrowUp');
+    await side.getByText('Clipboard unavailable.', { exact: false }).waitFor();
     await waitForWrites(want.length + 2);
     assert.deepEqual(writes.slice(-2).map(({ watch, data }) => [watch, data]), [[2, '\x12'], [2, '\r']]);
 
@@ -3589,6 +3616,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await desktop.mouse.up();
     await enable(primary).tap();
     await release(primary).waitFor();
+    await phone.evaluate(() => window.clipboardFixture.resolve('stale clipboard'));
     await key(primary, '/').tap();
     await waitForWrites(want.length + 4);
     assert.deepEqual(writes.map(({ data }) => data), [...want, '\x12', '\r', '/', '/']);

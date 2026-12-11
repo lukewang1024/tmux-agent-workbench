@@ -1,9 +1,11 @@
 const connectWorkbench = 'ssh-connect --workbench';
 
-// The Termux extra-keys layout, with the device Keyboard/Drawer cell omitted.
+// From dotfiles config/termux/termux.properties. Keep SSH in its upper-left
+// slot, and leave the Android keyboard slot empty to align the arrows.
 const layout = [
+  [connectWorkbench, '🖥'],
   ['Esc', '⎋', 'Ctrl+C', '^c'],
-  ['Tab', '↹', 'Ctrl+Y', '^Y'],
+  ['Tab', '↹', 'Ctrl+Y', '^y'],
   ['`', '`', '~', '~'],
   ['$', '$', '%', '%'],
   ['\\', '＼', '|', '|'],
@@ -11,9 +13,9 @@ const layout = [
   ['↑', '↑', 'Ctrl+R', '^r'],
   [']', ']', '}', '}'],
   ['Backspace', '⌫', 'Delete', '⌦'],
-  ['PageUp', '⇞', 'Ctrl+X Ctrl+E', 'Vim'],
-  [connectWorkbench, '🖥', 'Ctrl+D', '^d'],
-  ['Ctrl', '⌃', 'Ctrl+W', '^w'],
+  ['PageUp', '⇞', 'Ctrl+Z', '^z'],
+  null,
+  ['Ctrl', '⌃', 'Ctrl+D', '^d'],
   ['Alt', '⌥', 'Ctrl+K', '^k'],
   ['Shift', '⇧', 'Ctrl+U', '^u'],
   ['-', '-', '_', '_'],
@@ -22,14 +24,14 @@ const layout = [
   ['↓', '↓', 'Ctrl+L', '^l'],
   ['→', '→', 'End', '↦'],
   ['Enter', '⏎', 'Space', '␣'],
-  ['PageDown', '⇟', 'Ctrl+Z', '^Z'],
+  ['PageDown', '⇟', 'Paste', '📋'],
 ];
 
 const labels = {
   Esc: 'terminalEscape', Backspace: 'terminalBackspace', Delete: 'terminalDelete',
   Home: 'terminalHome', End: 'terminalEnd', Space: 'terminalSpace', Enter: 'enter',
   '↑': 'arrowUp', '↓': 'arrowDown', '←': 'arrowLeft', '→': 'arrowRight',
-  PageUp: 'pageUp', PageDown: 'pageDown',
+  PageUp: 'pageUp', PageDown: 'pageDown', Paste: 'terminalPaste',
 };
 const modifiers = new Set(['Ctrl', 'Alt', 'Shift']);
 const cursorKeys = { '↑': 'A', '↓': 'B', '←': 'D', '→': 'C', Home: 'H', End: 'F' };
@@ -59,9 +61,7 @@ export function terminalTextInput(data, { ctrl, alt, shift }) {
 
 export function terminalKeyInput(key, state, applicationCursor) {
   if (key === connectWorkbench) return key + '\r';
-  if (key.startsWith('Ctrl+')) {
-    return key.split(' ').map((chord) => terminalTextInput(chord.slice(5), { ctrl: true })).join('');
-  }
+  if (key.startsWith('Ctrl+')) return terminalTextInput(key.slice(5), { ctrl: true });
   const { ctrl, alt, shift } = state;
   const modifier = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
   if (cursorKeys[key]) {
@@ -82,7 +82,7 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
     delete gesture.button.dataset.gesture;
     gesture = undefined;
   };
-  const trackMovement = (event) => {
+  const trackMovement = (event, popup) => {
     const rise = gesture.y - event.clientY;
     const drift = Math.abs(event.clientX - gesture.x);
     if (gesture.mode === 'popup' || (Math.abs(rise) < swipeDistance && drift < swipeDistance)) return;
@@ -92,31 +92,44 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
     }
     clearTimeout(gesture.timer);
     // Keep tracking the original key if the pointer crosses a neighboring key before moving up.
-    gesture.mode = rise >= swipeDistance ? 'popup' : 'moved';
+    gesture.mode = popup && rise >= swipeDistance ? 'popup' : 'moved';
     if (gesture.mode === 'popup') gesture.button.dataset.gesture = 'popup';
   };
   const label = (key) => labels[key] ? translate(labels[key]) : key;
-  const buttons = layout.map(([key, display, popup, hint]) => {
+  const keys = [];
+  const cells = layout.map((cell) => {
+    const doc = bar.ownerDocument;
+    if (!cell) {
+      const gap = doc.createElement('span');
+      gap.setAttribute('aria-hidden', 'true');
+      return gap;
+    }
+    const [key, display, popup, hint] = cell;
     const modifier = modifiers.has(key);
     // Dispatch command submission once per press.
     const singlePress = key === 'Enter' || key === connectWorkbench;
-    const button = bar.ownerDocument.createElement('button');
-    const alternate = bar.ownerDocument.createElement('span');
-    const primary = bar.ownerDocument.createElement('span');
-    const description = translate('terminalShortcutPopup', { action: label(popup) });
+    const button = doc.createElement('button');
+    const primary = doc.createElement('span');
     button.type = 'button';
     button.disabled = true;
     button.dataset.key = key;
-    button.dataset.tooltip = label(key) + '\n' + description;
+    button.dataset.tooltip = label(key);
     button.setAttribute('aria-label', label(key));
-    button.setAttribute('aria-description', description);
-    button.setAttribute('aria-keyshortcuts', 'ArrowUp');
+    if (popup) {
+      const description = translate('terminalShortcutPopup', { action: label(popup) });
+      const alternate = doc.createElement('span');
+      button.dataset.tooltip += '\n' + description;
+      button.setAttribute('aria-description', description);
+      button.setAttribute('aria-keyshortcuts', 'ArrowUp');
+      alternate.className = 'key-popup';
+      alternate.setAttribute('aria-hidden', 'true');
+      alternate.textContent = hint;
+      button.append(alternate);
+    }
     if (modifier) button.setAttribute('aria-pressed', 'false');
-    alternate.className = 'key-popup';
-    alternate.setAttribute('aria-hidden', 'true');
-    alternate.textContent = hint;
+    primary.className = 'key-primary';
     primary.textContent = display;
-    button.append(alternate, primary);
+    button.append(primary);
     button.addEventListener('pointerdown', (event) => {
       if (button.disabled || event.button !== 0) return;
       if (gesture || !event.isPrimary) {
@@ -145,11 +158,11 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       press.timer = setTimeout(hold, repeatDelay);
     });
     button.addEventListener('pointermove', (event) => {
-      if (gesture?.id === event.pointerId) trackMovement(event);
+      if (gesture?.id === event.pointerId) trackMovement(event, popup);
     });
     button.addEventListener('pointerup', (event) => {
       if (gesture?.id !== event.pointerId) return;
-      trackMovement(event);
+      trackMovement(event, popup);
       if (!gesture) return;
       const { mode } = gesture;
       clearGesture();
@@ -168,17 +181,18 @@ export function mountTerminalKeys(bar, { translate, retainsFocus, onKey }) {
       if (event.repeat && (event.key === 'Enter' || event.key === ' ') && (modifier || singlePress)) {
         event.preventDefault();
       }
-      if (event.key !== 'ArrowUp' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (!popup || event.key !== 'ArrowUp' || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
       if (!event.repeat) onKey(popup, event);
     });
+    keys.push(button);
     return button;
   });
-  bar.replaceChildren(...buttons);
+  bar.replaceChildren(...cells);
   return {
     update(writable, state = {}) {
       if (!writable) clearGesture();
-      for (const button of buttons) {
+      for (const button of keys) {
         button.disabled = !writable;
         const key = button.dataset.key;
         if (!modifiers.has(key)) continue;
