@@ -12,6 +12,7 @@ import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatSession, sameChatTarget } from './chat-session.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, chatFeatures, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
+import { mountFavorites } from './favorites.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
@@ -192,6 +193,7 @@ function applyAccess(session) {
   document.querySelector('.settings-section.usage').hidden = !localAccess;
   if (tasksGrantChanged && signedIn) {
     usageSettings.update();
+    favorites.availabilityChanged();
     paintChatActivity();
   }
 }
@@ -280,7 +282,14 @@ const terminalView = new TerminalView(terminalPanel, {
   reportError: toast,
 });
 let suppressHoldClick = false;
-const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast });
+const favoriteTrigger = byId('favorites-trigger');
+const favorites = mountFavorites(favoriteTrigger, {
+  dialog: overlay, api, t, notify: toast, canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
+  show: (panel) => anchoredSheet(favoriteTrigger, t('favorites'), panel),
+  close: mainSheet.close,
+  isOpen: () => mainSheet.isOpen && mainSheet.invoker === favoriteTrigger,
+});
+const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites });
 const rightPanelElement = byId('link-panel');
 const detailElement = byId('detail');
 const rightPanel = mountRightPanel(rightPanelElement, byId('toggle-link-panel'), {
@@ -520,6 +529,7 @@ function placeConnectionOverlay() {
 function setDisconnected(value) {
   if (disconnected === value) return;
   disconnected = value;
+  favorites.availabilityChanged();
   if (value) {
     hideTooltip();
     notifications.hide();
@@ -5272,6 +5282,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   sessionMarker(sessionViewKey, accessView);
   nextAuthGeneration();
   signedIn = true;
+  favorites.availabilityChanged();
   directSession = direct;
   browserSignInRequested = false;
   disconnectedSignOut.hidden = direct;
@@ -5336,6 +5347,7 @@ function signedOut() {
   appSettings.close();
   rightPanel.reset();
   notifications.resetAccount();
+  favorites.reset();
   pushSettings.reset();
   usageSettings.reset();
   taskList.reset();

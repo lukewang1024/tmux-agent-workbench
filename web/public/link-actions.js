@@ -1,6 +1,7 @@
 import { openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
+import { favoriteNameLimit, favoriteURL } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 
 function linkAddress(link) {
   const href = link.getAttribute('href') || '';
@@ -9,7 +10,7 @@ function linkAddress(link) {
   return null;
 }
 
-export function createLinkActions({ t, showMenu, closeMenu, notify }) {
+export function createLinkActions({ t, showMenu, closeMenu, notify, favorites }) {
   function prepare(link) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -23,11 +24,11 @@ export function createLinkActions({ t, showMenu, closeMenu, notify }) {
     if (!link) return false;
     const address = linkAddress(link);
     if (!address) return false;
-    menu(event, link, t('linkActions'), linkItems(address));
+    menu(event, link, t('linkActions'), linkItems(address, link.textContent));
     return true;
   }
 
-  function linkItems(address) {
+  function linkItems(address, title) {
     const copy = button('', 'sheet-row', async () => {
       closeMenu();
       try {
@@ -47,6 +48,15 @@ export function createLinkActions({ t, showMenu, closeMenu, notify }) {
       browser.append(glyph('external'), make('span', 'choice', t('openInBrowser')));
       browser.addEventListener('click', () => setTimeout(closeMenu, 0));
       actions.push(browser);
+      const url = title !== undefined && favorites.enabled() && favoriteURL(address.browser);
+      if (url) {
+        const save = button('', 'sheet-row', () => {
+          closeMenu();
+          void favorites.save(url.href, title.trim().replace(/\s+/g, ' ').slice(0, favoriteNameLimit));
+        });
+        save.append(glyph('priority-sort'), make('span', 'choice', t('favoriteSaveLink')));
+        actions.push(save);
+      }
     }
     return actions;
   }

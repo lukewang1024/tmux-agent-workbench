@@ -34,10 +34,11 @@ import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 import { makeInstanceIcon } from './instance-icon.mjs';
 import { profiles } from './instances.mjs';
 import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
+import { Favorites } from './favorites.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-viewport.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
@@ -270,6 +271,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     for (const [path, file] of updated) staticFiles.set(path, file);
   }
   const auth = new Auth(store, url);
+  const favorites = new Favorites(store.directory);
   const localSession = Symbol('loopback session');
   const limits = new IngressLimits();
   const audit = new AccessAudit(store.directory);
@@ -937,6 +939,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const session = authorized(req, loopback);
     if (session !== localSession && policy.credential) {
       limits.consume('http.credential.' + policy.bucket, actor(session), policy.credential);
+    }
+    if (path === '/api/favorites' && ['GET', 'POST', 'DELETE'].includes(method)) {
+      // Workbench owners share a workspace; restricted passkeys cannot read it.
+      requireOwner(session);
+      if (method === 'GET') return json(res, favorites.read());
+      const input = await body(req, 24 * 1024);
+      requireOwner(session);
+      return json(res, method === 'POST' ? favorites.add(input) : favorites.remove(input?.id));
     }
     if (path === '/api/branding' && method === 'GET') return json(res, { ...branding, appId });
     if (path === '/api/branding' && method === 'PUT') {

@@ -108,6 +108,30 @@ button:disabled { opacity: .51; cursor: default; }
 .group-header > h3 { display: flex; align-items: center; gap: 6px; min-height: 35px; padding: 0 3px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 700; }
 .group-name { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-count { flex: none; white-space: nowrap; color: var(--muted); font-weight: 500; font-size: 12px; -webkit-user-select: none; user-select: none; }
+.favorites-trigger {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 34px; padding: 2px 5px;
+  border: 0; border-block-end: 1px solid var(--line); background: transparent; color: var(--ink);
+  font-size: 13px; font-weight: 650; text-align: start;
+}
+.favorites-trigger:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+.favorites-trigger > .glyph { flex: none; inline-size: 15px; block-size: 15px; color: var(--muted); }
+.favorites-trigger > .favorite-disclosure { margin-inline-start: auto; }
+.favorites-panel { display: grid; gap: 8px; inline-size: min(310px, 100%); min-inline-size: 0; }
+.favorites-list { list-style: none; margin: 0; padding: 0; max-block-size: min(325px, 44dvh); overflow: auto; overscroll-behavior: contain; }
+.favorites-list:empty, .favorites-status:empty { display: none; }
+.favorite-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-block-end: 1px solid var(--line); }
+.favorite-link { display: grid; gap: 1px; min-inline-size: 0; padding: 5px 3px; color: var(--ink); text-decoration: none; }
+.favorite-name, .favorite-host { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.favorite-name { font-size: 13px; font-weight: 650; }
+.favorite-host { color: var(--muted); font-size: 11px; }
+.favorite-link:hover .favorite-name { text-decoration: underline; }
+.favorite-remove { min-inline-size: 32px; min-block-size: 32px; }
+.favorite-add, .favorite-retry { display: flex; align-items: center; gap: 5px; justify-self: start; }
+.favorite-add > .glyph { inline-size: 14px; block-size: 14px; }
+@media (pointer: coarse) {
+  .favorites-trigger, .favorite-remove { min-block-size: 40px; }
+  .favorite-remove { min-inline-size: 40px; }
+}
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--state-idle); flex: none; }
 .dot.off { background: var(--muted); }
 .record-row { --record-indent-step: 8px; position: relative; display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); border-radius: 6px; }

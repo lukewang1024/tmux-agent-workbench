@@ -10,10 +10,10 @@ const writes = new Set([
   'prompt', 'interrupt', 'chat-settings', 'chat-permission', 'chat-command', 'chat-speed',
   'terminal-mode', 'panes', 'sessions', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
   'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
-  'usage', 'file-preview', 'file-download', 'push', 'logout',
+  'usage', 'file-preview', 'file-download', 'push', 'logout', 'favorites',
   'passkeys', 'passkeys/invitations', 'passkeys/access', 'branding',
 ]);
-const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding']);
+const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding', 'favorites']);
 
 export function auditRoute(path, method) {
   if (path === '/node/enroll' && method === 'POST') return 'node.enroll';
@@ -48,7 +48,7 @@ const previewReads = new Set(['history-image', 'history-tool-result', 'history-s
   'android-doc', 'reader-source', 'github-markdown']);
 const previewPosts = new Set(['file-preview', 'file-download']);
 const knownReads = new Set(['branding', 'passkeys', 'agent-launch-options', 'agent-tasks',
-  'usage', 'tasks', 'kanban', 'kanban/index', 'chat-capabilities']);
+  'usage', 'tasks', 'kanban', 'kanban/index', 'chat-capabilities', 'favorites']);
 
 export function browserRequestPolicy(path, method, asset) {
   let bucket;

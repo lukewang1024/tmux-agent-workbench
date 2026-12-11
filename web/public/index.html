@@ -117,6 +117,12 @@
         <section class="screen" id="list" aria-labelledby="list-heading">
           <h1 class="sr-only" id="list-heading" tabindex="-1">{{agents}}</h1>
           <div class="list-content scrollable">
+            <button class="favorites-trigger" id="favorites-trigger" type="button" hidden
+              aria-haspopup="dialog" aria-controls="overlay" aria-expanded="false">
+              <svg class="glyph" aria-hidden="true"><use href="#icon-priority-sort"></use></svg>
+              <span>{{favorites}}</span>
+              <svg class="glyph favorite-disclosure" aria-hidden="true"><use href="#icon-next"></use></svg>
+            </button>
             <div id="groups"></div>
             <div id="task-rows" hidden></div>
           </div>
