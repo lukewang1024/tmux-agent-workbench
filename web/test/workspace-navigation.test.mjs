@@ -5708,7 +5708,8 @@ test('chat commands work from the keyboard, history preferences persist, and not
     ...Array.from({ length: 6 }, (_, index) => ({
       id: index + 1, role: 'user', text: Array.from({ length: 6 }, (_, line) => 'Turn ' + (index + 1) + ' line ' + line).join('\n'),
     })),
-    { id: 7, role: 'user', text: '[Workbench direction · User assignment]\nCheck the release.' },
+    { id: 7, role: 'user', text: 'Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.\n\n'
+      + '[Workbench direction · User assignment]\nCheck the release.' },
     { id: 8, role: 'user', text: '[Workbench direction · Subagent report · %7]\nChecks complete.' },
     { id: 9, role: 'user', text: '[Workbench Inbox · 用户补充]\nKeep this in the original direction.' },
     { id: 10, role: 'user', text: '[Workbench message] ' + JSON.stringify({
@@ -5752,10 +5753,12 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.equal(await watch.locator('.message-meta strong').innerText(), 'watch-fixture01');
     assert.equal(await watch.getByRole('link').getAttribute('href'), 'https://example.com/check/42');
     assert.doesNotMatch(await watch.locator('.message-content').innerText(), /通知编号/);
-    const generic = page.getByRole('article', { name: '发布结果', exact: true });
-    assert.equal(await generic.locator('.message-content').innerText(), '候选已就绪。');
+    const ordinary = page.locator('[data-history-id="0"]');
+    assert.match(await ordinary.locator('.message-content').innerText(), /\[发布结果\][\s\S]*候选已就绪。/);
+    assert.equal(await ordinary.locator('.message-meta').count(), 0);
+    assert.equal(await page.getByRole('article', { name: 'User assignment' }).locator('.message-content').innerText(), 'Check the release.');
     const notices = page.locator('#messages .workbench-notice');
-    assert.equal(await notices.count(), 6);
+    assert.equal(await notices.count(), 5);
     assert.deepEqual(await notices.locator('.message-meta svg use').evaluateAll((icons) =>
       [...new Set(icons.map((icon) => icon.getAttribute('href')))]), ['#icon-bell']);
     await notices.getByText('Recheck the result.').waitFor();

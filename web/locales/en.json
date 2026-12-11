@@ -484,6 +484,7 @@
     "openMessageSender": "Open {name}",
     "directionReportFrom": "from",
     "workbenchUserAssignment": "User assignment",
+    "workbenchSystemMessage": "Workbench message",
     "workbenchAssignmentUpdate": "Assignment update",
     "workbenchScopeUpdate": "Scope update",
     "workbenchReview": "Owner review",

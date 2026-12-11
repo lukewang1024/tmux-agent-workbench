@@ -2948,11 +2948,7 @@ test('history recognizes structured collaboration notices and leaves quoted or i
   assert.deepEqual(workbenchHistoryMessages([...ordinary, { ...rows[0], images: 1 }]), [...ordinary, { ...rows[0], images: 1 }]);
   const heading = '[发布结果]\r\n';
   const generic = { role: 'user', text: heading + '  保留原文。' };
-  const [tagged] = workbenchHistoryMessages([generic]);
-  assert.deepEqual(tagged, { ...generic, workbench: { kind: 'bracketNotice', title: '发布结果', headerLength: heading.length } });
-  assert.deepEqual(workbenchMessage(tagged, null, [], roleText), {
-    kind: 'notice', title: '发布结果', headerLength: heading.length,
-  });
+  assert.deepEqual(workbenchHistoryMessages([generic]), [generic]);
 });
 
 test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {

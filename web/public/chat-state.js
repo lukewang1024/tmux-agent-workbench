@@ -71,6 +71,7 @@ export function normalizeHistoryMessage(message) {
 }
 
 const noticeLabels = {
+  system: 'workbenchSystemMessage',
   inbox: 'workbenchInboxNotice',
   watch: 'workbenchWatch',
   workspaceNotice: 'workbenchWorkspaceNotice',
