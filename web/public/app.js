@@ -4247,6 +4247,15 @@ function onlineMachine(node) {
   return machines.find(({ id, state }) => id === node && state === 'online');
 }
 
+function archivedKanbanExecutor(machine, executor) {
+  if (!executor) return null;
+  const matches = (machine?.terminatedAgents || []).filter((agent) =>
+    agent.thread && agent.terminatedAt && (agent.taskThread || agent.thread) === executor.thread
+    && (!executor.direction || executor.direction === agent.direction)
+    && !machine.manuallyClosedThreads?.includes(agent.thread));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 async function openKanbanAssignee(owner, executor, trigger, task) {
   const node = taskAssigneeNode(owner, executor);
   let machine = onlineMachine(node);
@@ -4257,15 +4266,19 @@ async function openKanbanAssignee(owner, executor, trigger, task) {
     machine = onlineMachine(node);
     agent = kanbanAssignee(machine?.agents || [], owner, executor);
   }
-  if (!agent && executor?.thread && task && machines.some((entry) => entry.id === node)) {
-    openTerminatedHistory({ node, thread: executor.thread, title: executor.title || t('archivedAgent'), task }, trigger);
+  if (agent) {
+    openKanbanAgent(machine, agent);
     return true;
   }
-  if (!agent) return false;
-  openKanbanAgent(machine, agent);
+  const archived = archivedKanbanExecutor(machine, executor);
+  if (archived) {
+    openTerminatedHistory(withMachine(archived, machine), trigger);
+    return true;
+  }
+  if (!executor?.thread || !task || !machines.some((entry) => entry.id === node)) return false;
+  openTerminatedHistory({ node, thread: executor.thread, title: executor.title || t('archivedAgent'), task }, trigger);
   return true;
 }
-
 function openKanbanAgent(machine, agent) {
   closeSheet();
   const node = scope === 'all' ? scope : machine.id;

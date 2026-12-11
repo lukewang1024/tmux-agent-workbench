@@ -127,6 +127,38 @@ impl<'a> Session<'a> {
         matches.next().filter(|_| matches.next().is_none())
     }
 
+    pub(super) fn require_delivery(&self) -> Result<(), String> {
+        match self.agent.reason_category.as_deref() {
+            Some("authentication") => {
+                return Err(format!(
+                    "Sign in to {} on this node, then retry.",
+                    self.agent.kind.display_name()
+                ));
+            }
+            Some("account_ineligible") => {
+                return Err(format!(
+                    "{} reported that this account is ineligible. Choose an available Agent on this node.",
+                    self.agent.kind.display_name()
+                ));
+            }
+            _ => {}
+        }
+        if self.agent.needs_hook_review() {
+            return Err(format!(
+                "Finish the Codex hook review in terminal {} and retry.",
+                self.agent.target.pane_id
+            ));
+        }
+        if matches!(self.agent.kind, AgentKind::Claude | AgentKind::Opencode)
+            && !crate::menu_context::executable("node")
+        {
+            return Err(
+                "Install Node.js on the Agent's node to deliver Workbench notifications.".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn send(
         &self,
         paths: &Paths,
@@ -134,6 +166,7 @@ impl<'a> Session<'a> {
         body: &str,
         delivery: Option<&str>,
     ) -> Result<(), String> {
+        self.require_delivery()?;
         let moved = "the recipient Agent moved or is unavailable; retry after Workbench refreshes";
         let live_target = crate::task_placement::target(server, &self.agent.target.pane_id)?;
         if live_target.session_id != self.agent.target.session_id
@@ -148,7 +181,8 @@ impl<'a> Session<'a> {
                 "method": "send", "thread": self.native_id, "text": body,
                 "deliveryId": delivery, "images": [],
             });
-            return local_request(socket, &request).and_then(|reply| {
+            let pid = self.agent.process.as_ref().ok_or(moved)?.pid;
+            return local_request(socket, pid, &request).and_then(|reply| {
                 if reply["accepted"] == true {
                     Ok(())
                 } else {
@@ -246,12 +280,15 @@ impl<'a> Session<'a> {
     }
 }
 
-fn local_request(socket: &Path, message: &Value) -> Result<Value, String> {
+fn local_request(socket: &Path, pid: u32, message: &Value) -> Result<Value, String> {
     let unavailable = "the Agent session did not confirm receipt; retry when it is available";
     if !private_path(socket, |kind| kind.is_socket()) {
         return Err(unavailable.into());
     }
     let mut connection = UnixStream::connect(socket).map_err(|_| unavailable)?;
+    if !socket_owner_matches(&connection, pid) {
+        return Err(unavailable.into());
+    }
     connection
         .set_read_timeout(Some(Duration::from_secs(4)))
         .map_err(|_| unavailable)?;
@@ -266,4 +303,32 @@ fn local_request(socket: &Path, message: &Value) -> Result<Value, String> {
         .read_line(&mut response)
         .map_err(|_| unavailable)?;
     serde_json::from_str(&response).map_err(|_| unavailable.into())
+}
+
+#[cfg(target_os = "linux")]
+fn socket_owner_matches(connection: &UnixStream, pid: u32) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            connection.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            peer.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if result != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    let peer = unsafe { peer.assume_init() };
+    peer.pid as u32 == pid && peer.uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn socket_owner_matches(_connection: &UnixStream, _pid: u32) -> bool {
+    // The private socket, process start time and session marker have already
+    // been verified. Linux can additionally compare the accepting process PID.
+    true
 }

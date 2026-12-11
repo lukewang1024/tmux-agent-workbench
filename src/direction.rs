@@ -1302,11 +1302,14 @@ fn verified_caller(
     } else {
         &caller.label
     };
+    let thread = Session::verify(paths, caller)
+        .filter(|session| Session::by_thread(paths, &snapshot, session.thread).is_some())
+        .map(|session| session.thread);
     Ok(VerifiedCaller {
         identity,
         title: title.clone(),
         instance: caller.instance_id.clone(),
-        thread: Session::verify(paths, caller).map(|session| session.thread),
+        thread,
         panes,
         snapshot,
     })
@@ -1385,6 +1388,16 @@ pub(crate) fn kanban_directions(
     Ok(owners)
 }
 
+pub(crate) fn ready_kanban_directions(
+    paths: &Paths,
+    server: &ServerIdentity,
+) -> Result<Vec<crate::kanban::Owner>, String> {
+    Ok(kanban_directions(server)?
+        .into_iter()
+        .filter(|owner| kanban_owner_thread(paths, server, owner.direction).is_ok())
+        .collect())
+}
+
 pub(crate) fn kanban_executor(
     paths: &Paths,
     server: &ServerIdentity,
@@ -1425,8 +1438,8 @@ pub(crate) fn verified_kanban_executor(
         .ok_or("choose an independent Window Subagent in this task's direction")?;
     let snapshot = snapshot(paths, server)?;
     let session = Session::by_pane(paths, &snapshot, &role)
-        .filter(|session| !session.agent.needs_hook_review())
         .ok_or("Workbench has not verified this Executor's session. Finish CLI login or open its terminal and retry.")?;
+    session.require_delivery()?;
     if Session::by_thread(paths, &snapshot, session.thread).is_none() {
         return Err("the Executor session is present in more than one pane".into());
     }
@@ -1481,8 +1494,8 @@ pub(crate) fn kanban_owner_thread(
         .ok_or("the direction Owner is unavailable")?;
     let snapshot = snapshot(paths, server)?;
     let session = Session::by_pane(paths, &snapshot, &role)
-        .filter(|session| !session.agent.needs_hook_review())
         .ok_or("Workbench has not verified the Owner's session. Finish CLI login or open its terminal and retry.")?;
+    session.require_delivery()?;
     Session::by_thread(paths, &snapshot, session.thread)
         .map(|session| session.thread)
         .ok_or_else(|| "the Owner session is present in more than one pane".into())

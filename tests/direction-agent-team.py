@@ -436,6 +436,100 @@ def main():
             wait(lambda: shell not in tmux('list-panes', '-t', window, '-F', '#{pane_id}').splitlines(),
                  'Ctrl-D did not close the temporary shell')
 
+        def mixed_providers():
+            def change(pane, action, task, *args):
+                return actor(pane, 'kanban', action, str(task['id']), '--revision', str(task['revision']), *args)
+
+            def web_task(*args):
+                return result(run([core, 'web-confirmations', *args]))
+
+            inbox = success(result(run([core, 'direction', 'create', '--name', 'Inbox'])))['pane']
+            register(inbox)
+            agy_profile = '{"tool":"antigravity","model":"neon","effort":"high"}'
+            agy_owner = success(result(run([core, 'direction', 'create', '--name',
+                                            'Mixed providers', '--profile=' + agy_profile])))['pane']
+            agy_session, agy_direction = tmux('display-message', '-pt', agy_owner,
+                                               '#{session_id}|#{@workbench_direction}').split('|')
+            agy_log = root / 'agy.jsonl'
+
+            def agy_messages(pane, task=None):
+                if not agy_log.exists():
+                    return []
+                return [row for line in agy_log.read_text().splitlines()
+                        if (row := json.loads(line))['pane'] == pane
+                        and (task is None or str(task) in row['text'])]
+
+            def wait_for_acp(pane):
+                def snapshot():
+                    return success(result(run([core, 'snapshot', '--json'])))['agents']
+                wait(lambda: any(agent['target']['pane_id'] == pane
+                                 and agent['kind'] == 'antigravity' and agent.get('process')
+                                 for agent in snapshot()), 'ACP terminal process was absent', diagnostic=snapshot)
+
+            assert wait(lambda: agy_messages(agy_owner), 'ACP owner did not apply its launch model')[0]['model'] == 'neon'
+            assert agy_messages(agy_owner)[0]['effort'] == 'high'
+            wait_for_acp(agy_owner)
+            assert success(actor(agy_owner, 'kanban', 'list')) == {'tasks': [], 'next': None}
+            mixed = success(actor(inbox, 'kanban', 'create', '--title', 'Mixed providers',
+                                  '--description', 'Use a second provider and keep the same task.'))
+            mixed = success(change(inbox, 'assign', mixed, '--direction', agy_direction))
+            mixed_id = str(mixed['id'])
+            wait(lambda: agy_messages(agy_owner, mixed_id), 'AGY did not receive the initial assignment')
+
+            def add_executor(name, profile):
+                return success(result(run([core, 'direction', 'add-subdirection', '--session', agy_session,
+                                           '--direction', agy_direction, '--name', name,
+                                           '--profile=' + profile])))['pane']
+
+            trae = add_executor('Trae Executor', '{"tool":"traex","model":"DeepSeek-V4-Pro"}')
+            trae_id = register(trae, kind='trae')
+            assert ready(trae)['argv'][:2] == ['--model', 'DeepSeek-V4-Pro']
+            agy_executor = add_executor('AGY Executor', agy_profile)
+            assert wait(lambda: agy_messages(agy_executor), 'ACP executor did not start')[0]['effort'] == 'high'
+            wait_for_acp(agy_executor)
+            candidates = success(actor(agy_owner, 'kanban', 'executors'))['executors']
+            chosen = {member['pane']: member for member in candidates}
+            assert chosen[trae]['provider'] == 'trae' and chosen[agy_executor]['provider'] == 'antigravity'
+            assert chosen[trae]['thread'] != trae_id
+            mixed = success(change(agy_owner, 'delegate', mixed, '--pane', trae))
+            assert mixed['delivery']['queuedAt'] and mixed['executor']['thread'] == chosen[trae]['thread']
+            assert any(row[2] == trae_id for row in task_notices(mixed_id))
+            failure(change(agy_executor, 'update', mixed, '--note', 'unassigned'), 'current owners')
+            mixed = success(change(trae, 'update', mixed, '--state', 'in-progress'))
+            mixed = success(change(trae, 'update', mixed, '--state', 'blocked', '--note', 'Need user approval'))
+            question = success(actor(trae, 'confirmations', 'request', '--task', mixed_id,
+                                     '--title', 'Approve the test', '--message', 'Proceed with the fixture?'))
+            handoff = ('--pane', agy_executor, '--note', 'Continue with the approved fixture')
+            failure(change(agy_owner, 'reassign', mixed, *handoff), 'pending confirmations')
+            answer = success(web_task('task-resolve', '--task', mixed_id, '--id', question['id'], '--message=Approved'))
+            assert answer['resolution']['message'] == 'Approved'
+            mixed = success(change(agy_owner, 'reassign', mixed, *handoff))
+            assert mixed['state'] == 'blocked' and mixed['history'][-1]['kind'] == 'executor-reassigned'
+            assert mixed['history'][-1]['previous_executor']['thread'] == chosen[trae]['thread']
+            assert mixed['executor']['thread'] == chosen[agy_executor]['thread']
+            failure(actor(trae, 'kanban', 'show', mixed_id), 'task not found')
+            failure(change(trae, 'update', mixed, '--note', 'old Executor'), 'current owners')
+            wait(lambda: agy_messages(agy_executor, mixed_id), 'new Executor did not receive the handoff')
+            before = len(agy_messages(agy_executor, mixed_id))
+            success(actor(agy_owner, 'kanban', 'dispatch', mixed_id))
+            assert len(agy_messages(agy_executor, mixed_id)) == before
+            mixed = success(change(agy_executor, 'update', mixed, '--state', 'review', '--note', 'Fixture complete'))
+            mixed = success(change(agy_owner, 'update', mixed, '--state', 'done', '--note', 'Verified'))
+            assert mixed['state'] == 'done'
+            assert success(result(run([core, 'web-kanban', '--id', mixed_id])))['confirmations'][0]['id'] == question['id']
+            print('PASS Codex Inbox, AGY Owner, Trae Executor, shared confirmation, AGY continuation, and AGY close')
+            inbox_session = location(inbox).split(':')[0]
+            tmux('kill-session', '-t', inbox_session)
+            agy_inbox = success(result(run([core, 'direction', 'create', '--name',
+                                            'Inbox', '--profile=' + agy_profile])))['pane']
+            wait(lambda: agy_messages(agy_inbox), 'AGY Inbox did not start')
+            wait_for_acp(agy_inbox)
+            new_task = success(actor(agy_inbox, 'kanban', 'create', '--title', 'AGY Inbox task',
+                                     '--description', 'Accept from a non-Codex Inbox.'))
+            assert new_task['state'] == 'backlog' and new_task['history'][0]['actor_address']['thread']
+            assert success(change(agy_inbox, 'assign', new_task, '--direction', agy_direction))['state'] == 'todo'
+            print('PASS AGY formal Inbox creates and assigns an active direction')
+
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
             tmux('set-option', '-w', '-t', 'unmanaged:', 'remain-on-exit', 'on')
@@ -447,6 +541,9 @@ def main():
             tmux('set-option', '-p', '-t', legacy, '@workbench_direction_thread', legacy_thread)
             tmux('set-option', '-w', '-t', legacy, 'remain-on-exit', 'on')
             with running_daemon(core, environment):
+                if '--mixed-only' in sys.argv:
+                    mixed_providers()
+                    return
                 wait(lambda: tmux('show-options', '-pqv', '-t', legacy, 'remain-on-exit') == 'on'
                      and not tmux('show-options', '-wqv', '-t', legacy, 'remain-on-exit'),
                      'legacy window-wide retention was not moved to the owner pane')
@@ -1408,71 +1505,6 @@ def main():
                          and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
                          'pinned child did not open the target pane')
                 print('PASS native Sidebar shows a pinned direction once, expands it and opens the correct executor')
-
-                agy_profile = '{"tool":"antigravity","model":"neon","effort":"high"}'
-                agy_owner = success(result(run([core, 'direction', 'create', '--name',
-                                                'Mixed providers', '--profile=' + agy_profile])))['pane']
-                agy_session, agy_direction = tmux('display-message', '-pt', agy_owner,
-                                                   '#{session_id}|#{@workbench_direction}').split('|')
-                agy_log = root / 'agy.jsonl'
-
-                def agy_messages(pane, task=None):
-                    if not agy_log.exists():
-                        return []
-                    return [row for line in agy_log.read_text().splitlines()
-                            if (row := json.loads(line))['pane'] == pane
-                            and (task is None or str(task) in row['text'])]
-
-                assert wait(lambda: agy_messages(agy_owner), 'ACP owner did not apply its launch model')[0]['model'] == 'neon'
-                assert agy_messages(agy_owner)[0]['effort'] == 'high'
-                assert success(actor(agy_owner, 'kanban', 'list')) == {'tasks': [], 'next': None}
-                mixed = success(actor(inbox, 'kanban', 'create', '--title', 'Mixed providers',
-                                      '--description', 'Use a second provider and keep the same task.'))
-                mixed = success(change(inbox, 'assign', mixed, '--direction', agy_direction))
-                mixed_id = str(mixed['id'])
-                wait(lambda: agy_messages(agy_owner, mixed_id), 'AGY did not receive the initial assignment')
-
-                def add_executor(name, profile):
-                    return success(result(run([core, 'direction', 'add-subdirection', '--session', agy_session,
-                                               '--direction', agy_direction, '--name', name,
-                                               '--profile=' + profile])))['pane']
-
-                trae = add_executor('Trae Executor', '{"tool":"traex","model":"DeepSeek-V4-Pro"}')
-                trae_id = register(trae, kind='trae')
-                assert ready(trae)['argv'][:2] == ['--model', 'DeepSeek-V4-Pro']
-                agy_executor = add_executor('AGY Executor', agy_profile)
-                assert wait(lambda: agy_messages(agy_executor), 'ACP executor did not start')[0]['effort'] == 'high'
-                candidates = success(actor(agy_owner, 'kanban', 'executors'))['executors']
-                chosen = {member['pane']: member for member in candidates}
-                assert chosen[trae]['provider'] == 'trae' and chosen[agy_executor]['provider'] == 'antigravity'
-                assert chosen[trae]['thread'] != trae_id
-                mixed = success(change(agy_owner, 'delegate', mixed, '--pane', trae))
-                assert mixed['delivery']['queuedAt'] and mixed['executor']['thread'] == chosen[trae]['thread']
-                assert any(row[2] == trae_id for row in task_notices(mixed_id))
-                failure(change(agy_executor, 'update', mixed, '--note', 'unassigned'), 'current owners')
-                mixed = success(change(trae, 'update', mixed, '--state', 'in-progress'))
-                mixed = success(change(trae, 'update', mixed, '--state', 'blocked', '--note', 'Need user approval'))
-                question = success(actor(trae, 'confirmations', 'request', '--task', mixed_id,
-                                         '--title', 'Approve the test', '--message', 'Proceed with the fixture?'))
-                handoff = ('--pane', agy_executor, '--note', 'Continue with the approved fixture')
-                failure(change(agy_owner, 'reassign', mixed, *handoff), 'pending confirmations')
-                answer = success(web_task('task-resolve', '--task', mixed_id, '--id', question['id'], '--message=Approved'))
-                assert answer['resolution']['message'] == 'Approved'
-                mixed = success(change(agy_owner, 'reassign', mixed, *handoff))
-                assert mixed['state'] == 'blocked' and mixed['history'][-1]['kind'] == 'executor-reassigned'
-                assert mixed['history'][-1]['previous_executor']['thread'] == chosen[trae]['thread']
-                assert mixed['executor']['thread'] == chosen[agy_executor]['thread']
-                failure(actor(trae, 'kanban', 'show', mixed_id), 'task not found')
-                failure(change(trae, 'update', mixed, '--note', 'old Executor'), 'current owners')
-                wait(lambda: agy_messages(agy_executor, mixed_id), 'new Executor did not receive the handoff')
-                before = len(agy_messages(agy_executor, mixed_id))
-                success(actor(agy_owner, 'kanban', 'dispatch', mixed_id))
-                assert len(agy_messages(agy_executor, mixed_id)) == before
-                mixed = success(change(agy_executor, 'update', mixed, '--state', 'review', '--note', 'Fixture complete'))
-                mixed = success(change(agy_owner, 'update', mixed, '--state', 'done', '--note', 'Verified'))
-                assert mixed['state'] == 'done'
-                assert success(result(run([core, 'web-kanban', '--id', mixed_id])))['confirmations'][0]['id'] == question['id']
-                print('PASS Codex Inbox, AGY Owner, Trae Executor, shared confirmation, AGY continuation, and AGY close')
 
 
         finally:

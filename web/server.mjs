@@ -1286,13 +1286,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
         agent, before, thread, ...archive, ...(includeSkills && { includeSkills }),
       });
       // Older connectors can still include goal context in their history pages.
+      const { taskThread, ...history } = page;
       const messages = page.messages.flatMap((message) => {
         if (message.role !== 'user') return [message];
         const text = stripGoalContext(message.text);
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
-      const timeline = workbenchHistoryMessages(messages, { thread }).filter(({ workbench }) => workbench?.kind !== 'status');
-      return json(res, { ...page, messages: timeline });
+      const timeline = workbenchHistoryMessages(messages, {
+        thread, ...(hasThread(taskThread) && { taskThread }),
+      }).filter(({ workbench }) => workbench?.kind !== 'status');
+      return json(res, { ...history, messages: timeline });
     }
     if (path === '/api/chat-queue' && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));

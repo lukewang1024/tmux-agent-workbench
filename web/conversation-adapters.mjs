@@ -367,7 +367,7 @@ const antigravity = Object.freeze({
       return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
     },
     features: acpWorkbenchSession.features,
-    page: (source, before) => source.socket ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
+    page: (source, before) => source.socket || source.acpArchive ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
     image: acpWorkbenchSession.image,
   }),
   controls: Object.freeze({ ...antigravitySession.controls,

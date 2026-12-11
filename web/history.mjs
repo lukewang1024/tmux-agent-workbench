@@ -447,13 +447,13 @@ function reportTitle(title) {
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
 }
 
-function agentMessage(message, thread) {
+function agentMessage(message, thread, taskThread) {
   const line = message.text.indexOf('\n', agentMessageHeader.length);
   if (line < 0) return message;
   const header = parseMetadata(message.text.slice(agentMessageHeader.length, line));
   const text = message.text.slice(line + 1);
   if (header?.version !== 1 || !hasThread(header.recipient?.thread)
-      || (thread && thread !== header.recipient.thread)
+      || (thread && thread !== header.recipient.thread && taskThread !== header.recipient.thread)
       || !senderRoles.has(header.sender?.role) || !text.trim()) return message;
   const { id: messageId, type, sender, recipient } = header;
   const metadata = { messageId, type };
@@ -503,11 +503,11 @@ function bracketedNotice(message) {
     : message;
 }
 
-export function workbenchHistoryMessages(messages, { thread } = {}) {
+export function workbenchHistoryMessages(messages, { thread, taskThread } = {}) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
-    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread);
+    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread, taskThread);
     const task = kanbanNoticeHeader.exec(message.text);
     if (task) {
       const id = Number(task[1]);

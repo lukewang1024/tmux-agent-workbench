@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
+import { archivedAcpSource } from './acp-workbench-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
@@ -986,7 +987,9 @@ export class LocalNode {
     if (!hasThread(thread)) throw new Failure(404, 'Archived history is unavailable.');
     const indexed = readJson(this.historySourcesPath, {})[thread];
     if (indexed?.kind === kind) {
-      if (conversationAdapter(kind)?.history !== 'trae') return indexed.source;
+      if (conversationAdapter(kind)?.history !== 'trae') {
+        return archivedAcpSource(indexed.source, thread, kind) || indexed.source;
+      }
       const resolved = await archivedTraeSource(thread, indexed.source).catch(() => null);
       if (!resolved) throw new Failure(404, 'Archived history is unavailable.');
       if (indexed.source.format !== resolved.format) {
@@ -1002,8 +1005,12 @@ export class LocalNode {
   async archivedTranscript(thread, before, kind, includeSkills) {
     const source = await this.archivedSource(thread, kind);
     const adapter = conversationAdapter(kind)?.session;
-    if (adapter?.page) return adapter.page(source, before > 0 ? before : undefined);
-    return this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
+    if (adapter?.page) {
+      const page = await adapter.page(source, before > 0 ? before : undefined);
+      return { ...page, taskThread: workflowThread(kind, thread) };
+    }
+    const page = await this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
+    return { ...page, taskThread: workflowThread(kind, thread) };
   }
 
   async transcript(agentId, before, thread, includeSkills) {
@@ -1014,7 +1021,10 @@ export class LocalNode {
     try {
       const source = this.agentHistories.get(entry);
       const history = conversationAdapter(entry.kind)?.session;
-      if (source && history?.page) return await history.page(source, before > 0 ? before : undefined);
+      if (source && history?.page) {
+        const page = await history.page(source, before > 0 ? before : undefined);
+        return entry.taskThread ? { ...page, taskThread: entry.taskThread } : page;
+      }
       if (['trae', 'trae-canonical'].includes(source?.format)) {
         await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename, source.binding).catch(() => {});
       }
@@ -1029,7 +1039,7 @@ export class LocalNode {
           page.question = { id: question.pending.id, questions: question.pending.questions };
         }
       }
-      return page;
+      return entry.taskThread ? { ...page, taskThread: entry.taskThread } : page;
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;

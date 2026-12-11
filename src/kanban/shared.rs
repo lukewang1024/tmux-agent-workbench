@@ -905,8 +905,14 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             authorize_confirmation(paths, task, &actor)?;
             Ok(json!({ "allowed": true }))
         }
-        Request::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
-        Request::Owner { direction } => Ok(json!(local_owner(tmux()?, direction)?)),
+        Request::Directions => {
+            Ok(json!({ "directions": direction::ready_kanban_directions(paths, tmux()?)? }))
+        }
+        Request::Owner { direction } => {
+            let server = tmux()?;
+            direction::kanban_owner_thread(paths, server, direction)?;
+            Ok(json!(local_owner(server, direction)?))
+        }
         Request::Executors => {
             Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
         }

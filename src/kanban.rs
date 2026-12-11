@@ -1452,7 +1452,9 @@ fn run_as(
             }
             Ok(value)
         }
-        Command::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
+        Command::Directions => {
+            Ok(json!({ "directions": direction::ready_kanban_directions(paths, tmux()?)? }))
+        }
         Command::Executors { .. } => {
             Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
         }
@@ -1538,6 +1540,7 @@ fn run_as(
                 if target_node.is_some() {
                     return Err("the target machine has not verified its Owner".into());
                 }
+                direction::kanban_owner_thread(paths, tmux()?, direction)?;
                 shared::local_owner(tmux()?, direction)?
             };
             owner.session.clear();
