@@ -1581,30 +1581,31 @@ pub(crate) fn verify_dispatch_release(
     paths: &Paths,
     server: &ServerIdentity,
     thread: Uuid,
-) -> Result<crate::kanban::Executor, String> {
+) -> Result<(), String> {
     let thread_id = thread.to_string();
     let snapshot = snapshot(paths, server)?;
     let mut agents = snapshot.agents.iter().filter(|agent| {
         agent.kind == AgentKind::Codex && agent.hook_session_id.as_deref() == Some(&thread_id)
     });
-    if let Some(agent) = agents.next().filter(|_| agents.next().is_none()) {
-        if agent.exited {
-            return Ok(crate::kanban::Executor {
-                thread,
-                title: agent.label.clone(),
-                node: None,
-                direction: None,
-            });
-        }
-        if dispatch_idle(agent)
-            && let Ok((executor, true, _)) =
-                dispatch_executor_screen(paths, server, None, &agent.target.pane_id)
-            && executor.thread == thread
-        {
-            return Ok(executor);
-        }
+    let idle_error =
+        "the current Executor must be live and idle to verify its queue before reassignment";
+    let agent = agents
+        .next()
+        .filter(|agent| dispatch_idle(agent) && agents.next().is_none())
+        .ok_or(idle_error)?;
+    let socket = agent
+        .process
+        .as_ref()
+        .and_then(process::live_codex_control_socket)
+        .ok_or("could not identify the current Executor's live Codex queue")?;
+    crate::kanban::routing::require_empty_codex_queue(&socket, thread)?;
+    if let Ok((executor, true, _)) =
+        dispatch_executor_screen(paths, server, None, &agent.target.pane_id)
+        && executor.thread == thread
+    {
+        return Ok(());
     }
-    Err("the current Executor must be verified idle or exited before reassignment".into())
+    Err(idle_error.into())
 }
 
 pub(crate) fn kanban_owner_thread(

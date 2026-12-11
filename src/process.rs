@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -122,6 +122,47 @@ fn matches_fingerprint(process: &Process, expected: &ProcessFingerprint) -> bool
     live_identity_ticks(process, expected) == Some(expected.identity_ticks())
         && process.exe().unwrap_or_else(|| Path::new(process.name()))
             == Path::new(&expected.executable)
+}
+
+pub(crate) fn live_codex_control_socket(identity: &ProcessFingerprint) -> Option<PathBuf> {
+    let pid = Pid::from_u32(identity.pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    let process = system.process(pid)?;
+    if !matches_fingerprint(process, identity) || process.environ().is_empty() {
+        return None;
+    }
+    let args = process.cmd();
+    for (index, argument) in args.iter().enumerate().skip(1) {
+        let argument = argument.to_str()?;
+        let remote = if argument == "--remote" {
+            Some(args.get(index + 1)?.to_str()?)
+        } else {
+            argument.strip_prefix("--remote=")
+        };
+        if let Some(remote) = remote {
+            let path = Path::new(remote.strip_prefix("unix://")?);
+            return path.is_absolute().then(|| path.to_path_buf());
+        }
+    }
+    let env_path = |key: &str| {
+        process.environ().iter().find_map(|entry| {
+            let (name, value) = entry.to_str()?.split_once('=')?;
+            (name == key).then(|| PathBuf::from(value))
+        })
+    };
+    let home =
+        env_path("CODEX_HOME").or_else(|| env_path("HOME").map(|home| home.join(".codex")))?;
+    home.is_absolute()
+        .then(|| home.join("app-server-control/app-server-control.sock"))
 }
 
 /// Read only the path variables needed to locate a live Trae profile.

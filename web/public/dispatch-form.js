@@ -134,6 +134,8 @@ export function dispatchForm({ task, hosts, t, request, cancel, saved }) {
       description.replaceChildren(
         make('p', 'sheet-note', t('dispatchRecommendation', { profile: dispatchProfileLabel(result.plan.recommended) })),
         make('p', 'sheet-note', t('dispatchObserved', { profile: dispatchProfileLabel(result.actual) || t('dispatchUnknown') })),
+        make('p', 'sheet-note', t((result.queuesAssignment ?? action !== 'resume')
+          ? 'dispatchSendsAssignment' : 'dispatchKeepsDelivery')),
       );
       apply.textContent = t('dispatchAction-' + action);
       status.textContent = result.issue || '';

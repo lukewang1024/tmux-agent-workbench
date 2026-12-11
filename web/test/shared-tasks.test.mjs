@@ -749,7 +749,6 @@ test('graded routing checks the task ACL and obtains settings from the target co
   const directory = await scratch(t);
   const direction = randomUUID();
   const thread = randomUUID();
-  const previous = { node: 'previous', thread: randomUUID(), direction };
   const requestId = randomUUID();
   const observation = { executor: { thread, direction }, idle: true, models: [],
     actual: { cli: 'codex', model: 'gpt-6.1-terra', effort: 'high', speed: 'standard' } };
@@ -757,13 +756,14 @@ test('graded routing checks the task ACL and obtains settings from the target co
   let recorded = false;
   let deny = false;
   let old = false;
+  let pumps = 0;
   const local = {
     async kanbanCall(input) {
-      if (input.mode === 'pending') return { deliveries: [] };
+      if (input.mode === 'pending') { pumps++; return { deliveries: [] }; }
       calls.push(['local', input]);
       if (input.mode === 'dispatch-authorize') {
         if (deny) throw new Failure(403, 'Only the Owner can route.');
-        return { executor: previous, recorded };
+        return { recorded };
       }
       return input;
     },
@@ -774,13 +774,13 @@ test('graded routing checks the task ACL and obtains settings from the target co
       requirePeerTaskCall(input, node);
       calls.push([node, input]);
       if (old) throw new Failure(400, 'Unsupported peer task operation.');
-      return input.mode === 'dispatch-target' ? observation : previous;
+      return observation;
     },
   }), () => [], directory);
   t.after(() => gateway.stop());
   const identity = { role: 'owner', title: 'Owner', direction, thread };
   const command = { command: 'route', id: 123, revision: 8, node: 'next', pane: '%42',
-    action: 'reassign', requestId, tier: 'terra', reason: 'Review the evidence.' };
+    action: 'assign', expectedThread: thread, requestId, tier: 'terra', reason: 'Review the evidence.' };
   const input = { mode: 'run', actor: identity, command, dispatch: { actual: 'spoofed from caller' } };
   deny = true;
   await assert.rejects(gateway.run(input, 'source'), /Only the Owner/);
@@ -792,13 +792,17 @@ test('graded routing checks the task ACL and obtains settings from the target co
   old = false;
   const result = await gateway.run(input, 'source');
   assert.deepEqual(result.dispatch, observation);
-  assert.deepEqual(result.priorIdle, previous);
   assert.equal(result.actor.node, 'source');
   assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [
-    ['local', 'dispatch-authorize'], ['next', 'dispatch-target'], ['previous', 'dispatch-release'], ['local', 'run'],
+    ['local', 'dispatch-authorize'], ['next', 'dispatch-target'], ['local', 'run'],
   ]);
   recorded = true;
   const retry = await gateway.run(input, 'source');
   assert.equal(retry.dispatch, undefined);
   assert.deepEqual(calls.map(([node, call]) => [node, call.mode]), [['local', 'dispatch-authorize'], ['local', 'run']]);
+  recorded = false;
+  await eventually(() => pumps > 0);
+  const beforeResume = pumps;
+  await gateway.run({ ...input, command: { ...command, action: 'resume' } }, 'source');
+  assert.equal(pumps, beforeResume);
 });

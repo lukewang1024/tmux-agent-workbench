@@ -92,6 +92,8 @@
     "dispatchAction-assign": "确认委派",
     "dispatchAction-reassign": "确认改派",
     "dispatchAction-resume": "记录下一阶段",
+    "dispatchSendsAssignment": "确认后将投递新的派单通知。",
+    "dispatchKeepsDelivery": "接续只记录下一阶段，无新增通知。",
     "dispatchLoadingExecutors": "正在查找可选执行者…",
     "dispatchChooseExecutor": "选择执行者",
     "dispatchNoExecutors": "这台机器上没有可选的执行者。",

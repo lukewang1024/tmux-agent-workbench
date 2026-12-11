@@ -11,6 +11,7 @@ import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
 import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { codexDispatchRelease } from '../codex-control.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
 import { History, sameProcess, sameProcessFingerprint, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
@@ -1076,6 +1077,7 @@ test('chat queue reads the exact live thread in order and drops consumed entries
   node.env.WORKBENCH_WEB_CODEX_SOCKET = path;
   node.catalog = async () => ({ agents: [{ id: 'owner', kind: 'codex', thread, pane: { key: pane }, chat: true }] });
   const methods = [];
+  let threadStatus = 'idle';
   let goal = { threadId: thread, status: 'active', objective: 'Validate the chat controls', tokenBudget: 900 };
   let data = [
     { id: 'one', input: [{ type: 'text', text: 'First question' }] },
@@ -1098,6 +1100,10 @@ test('chat queue reads the exact live thread in order and drops consumed entries
       socket.send(JSON.stringify({ id: request.id,
         result: { data: data.slice(start, start + 1), nextCursor: data.length > start + 1 ? 'more' : null } }));
     }
+    if (request.method === 'thread/read') {
+      assert.equal(request.params.threadId, thread);
+      socket.send(JSON.stringify({ id: request.id, result: { thread: { id: thread, status: { type: threadStatus } } } }));
+    }
   }));
   await new Promise((resolve) => server.listen(path, resolve));
   try {
@@ -1110,8 +1116,14 @@ test('chat queue reads the exact live thread in order and drops consumed entries
       { id: 'two', text: 'Second question', attachments: 1 },
     ] });
     assert.deepEqual(methods, ['initialize', 'initialized', 'thread/queue/list', 'thread/queue/list']);
+    assert.equal(await codexDispatchRelease(path, thread), 'queued');
     data = [];
     assert.deepEqual(await node.chatQueue(request), { thread, items: [] });
+    threadStatus = 'active';
+    assert.equal(await codexDispatchRelease(path, thread), 'not-idle');
+    assert.deepEqual(methods.slice(-2), ['thread/queue/list', 'thread/read']);
+    threadStatus = 'idle';
+    assert.equal(await codexDispatchRelease(path, thread), 'idle');
     node.readCodexSettings = async () => ({ inputReady: true });
     const settings = () => node.settings({ ...request, summary: true });
     assert.deepEqual(await settings(), { inputReady: true, goal: { status: 'active', objective: goal.objective } });
@@ -1123,6 +1135,7 @@ test('chat queue reads the exact live thread in order and drops consumed entries
     assert.deepEqual(await settings(), { inputReady: true, goal: null });
     node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
     await assert.rejects(node.chatQueue(request), { status: 503 });
+    await assert.rejects(codexDispatchRelease(path + '.absent', thread), { status: 503 });
   } finally {
     node.close();
     for (const client of sockets.clients) client.terminate();

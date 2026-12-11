@@ -248,7 +248,7 @@ impl Target {
         None
     }
 
-    pub fn preview(&self, plan: &Plan) -> Value {
+    pub fn preview(&self, plan: &Plan, action: Action) -> Value {
         json!({
             "plan": plan,
             "target": self.executor,
@@ -256,6 +256,7 @@ impl Target {
             "actual": self.actual,
             "ready": self.issue(&plan.selected).is_none(),
             "issue": self.issue(&plan.selected),
+            "queuesAssignment": action != Action::Resume,
         })
     }
 
@@ -363,6 +364,29 @@ fn codex_models() -> Result<Vec<Model>, String> {
     models
         .filter(|models| !models.is_empty())
         .ok_or_else(unavailable)
+}
+
+pub(crate) fn require_empty_codex_queue(socket: &Path, thread: Uuid) -> Result<(), String> {
+    let unavailable = || "could not verify the current Executor's live Codex queue".to_owned();
+    let executable = std::env::current_exe().map_err(|_| unavailable())?;
+    let helper = executable
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .map(|root| root.join("web/dispatch-release.mjs"))
+        .find(|path| path.is_file())
+        .ok_or_else(unavailable)?;
+    let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+    let mut command = crate::command::new(&node);
+    command.arg(helper).arg(socket).arg(thread.to_string());
+    let output = crate::manager_session::command_output(&mut command, Duration::from_secs(4))
+        .map_err(|_| unavailable())?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(2) => Err("the current Executor still has a queued message; finish or clear its queue before reassignment".into()),
+        Some(3) => Err("the current Executor's Codex thread must be live and idle before reassignment".into()),
+        _ => Err(unavailable()),
+    }
 }
 
 fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profile> {

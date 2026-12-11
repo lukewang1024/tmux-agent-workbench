@@ -101,8 +101,8 @@ pub enum Command {
         /// Reuse this ID when retrying an assignment whose reply was lost.
         #[arg(long)]
         request_id: Option<Uuid>,
-        /// Verify the pane still contains this previewed thread.
-        #[arg(long)]
+        /// Thread returned by preview. Required to confirm any action.
+        #[arg(long, required_unless_present = "preview")]
         expected_thread: Option<Uuid>,
         #[command(flatten)]
         #[serde(flatten)]
@@ -649,13 +649,17 @@ fn edit(
     })
 }
 
-fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+pub(crate) fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
     state_file::lock(
         &paths
             .state_dir
             .join("kanban")
             .join(format!("task-{id}.lock")),
     )
+}
+
+pub(crate) fn on_task_connector(paths: &Paths) -> Result<bool, String> {
+    shared::is_connector(paths)
 }
 
 fn dispatch(
@@ -1399,6 +1403,11 @@ fn run_as(
             expected_thread,
             choice,
         } => {
+            if !preview && expected_thread.is_none() {
+                return Err(
+                    "preview the dispatch and confirm with the returned expected thread".into(),
+                );
+            }
             let _lock = if preview { None } else { Some(lock(id)?) };
             let board = load()?;
             let task = board
@@ -1462,19 +1471,24 @@ fn run_as(
             match (action, task.executor.as_ref(), same) {
                 (routing::Action::Assign, None, _) | (routing::Action::Resume, Some(_), true) => {}
                 (routing::Action::Reassign, Some(old), false) => {
-                    if old.node.is_none() {
-                        direction::verify_dispatch_release(paths, tmux()?, old.thread)?;
-                    } else if !inputs.prior_idle.is_some_and(|prior| prior.thread == old.thread
-                        && prior.node == old.node
-                        && prior.direction.is_none_or(|direction| direction == old.direction.unwrap_or(owner.direction)))
+                    if task.pending_notices().any(|notice| notice.to == Destination::WindowSubagent)
+                        || shared::has_pending_executor_handoff(paths, &board, id, old.thread)?
                     {
-                        return Err("the previous node has not verified that its Executor is idle or exited".into());
+                        return Err("the current Executor still has an undelivered Workbench notice; finish delivery before reassignment".into());
                     }
+                    if old.node.is_some() || owner.node.is_some() {
+                        return Err("reassignment requires the current Owner and Executor on the board node to verify all pending confirmations and queued work".into());
+                    }
+                    let server = tmux()?;
+                    if crate::confirmations::Board::new(paths, server).has_open_task_confirmation(id)? {
+                        return Err("resolve or skip this task's pending confirmations and finish their delivery before changing its Executor".into());
+                    }
+                    direction::verify_dispatch_release(paths, server, old.thread)?;
                 }
                 _ => return Err("choose Assign for a new card, Resume for the current Executor, or Reassign for a different Executor".into()),
             }
             if preview {
-                return Ok(target.preview(&plan));
+                return Ok(target.preview(&plan, action));
             }
             let receipt = routing::Receipt {
                 actual: target.verify(&plan.selected)?,
@@ -1492,7 +1506,6 @@ fn run_as(
             };
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if action != routing::Action::Resume {
-                    task.clear_executor_notices();
                     task.executor = Some(executor.clone());
                     task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
                 }
@@ -1692,8 +1705,11 @@ fn run_as(
                 .remove(&id)
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can delegate it")?;
-            if task.latest_dispatch().is_some() {
-                return Err("use kanban route to reassign a card with a dispatch receipt".into());
+            if task.executor.is_some() {
+                return Err(
+                    "use kanban route --action reassign to change this task's current Executor"
+                        .into(),
+                );
             }
             let owner = task.owner.as_ref().ok_or("task is unassigned")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
@@ -1717,7 +1733,6 @@ fn run_as(
                 }
                 task.state = Status::Todo;
                 task.record(&actor, "delegated", Some(executor.title.clone()));
-                task.clear_executor_notices();
                 task.executor = Some(executor.clone());
                 task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
                 Ok(true)

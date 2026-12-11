@@ -51,10 +51,10 @@ if (argv[0] === 'app-server') {
     readline.on('line', (line) => {
       const request = JSON.parse(line);
       if (request.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
-      if (request.id === 2) {
+      if (request.method === 'model/list') {
         const data = [['gpt-6-luna', 'medium'], ['gpt-6.1-terra', 'high'], ['gpt-6.2-sol', 'high']]
           .map(([model, reasoningEffort]) => ({ model, displayName: model, supportedReasoningEfforts: [{ reasoningEffort }] }));
-        console.log(JSON.stringify({ id: 2, result: { data } }));
+        console.log(JSON.stringify({ id: request.id, result: { data } }));
       }
     });
     return;
@@ -134,6 +134,17 @@ def main():
             launcher.chmod(0o700)
         (root / 'codex.js').write_text(MOCK)
         (root / 'runtime.js').write_text(RUNTIME)
+        queue_check = root / 'dispatch-check'
+        queue_check.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "dispatch-check.js"))} "$@"\n')
+        queue_check.chmod(0o700)
+        (root / 'dispatch-check.js').write_text(r"""
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+let queue = {};
+try { queue = JSON.parse(readFileSync(join(__dirname, 'dispatch-queue-' + process.argv[4]), 'utf8')); }
+catch (error) { if (error.code !== 'ENOENT') throw error; }
+process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
+""")
         config = root / 'config/tmux-agent-workbench'
         config.mkdir(parents=True)
         (config / 'config.toml').write_text(
@@ -144,6 +155,7 @@ def main():
             **os.environ,
             'PATH': str(root) + os.pathsep + os.environ['PATH'],
             'TMUX_AGENT_WORKBENCH_BIN': core,
+            'TMUX_AGENT_WORKBENCH_NODE': str(queue_check),
             'TMUX_AGENT_WORKBENCH_LANGUAGE': 'zh',
             'TMUX_AGENT_WORKBENCH_TMUX_SOCKET': socket,
             'XDG_CACHE_HOME': str(root / 'cache'),
@@ -1119,6 +1131,7 @@ def main():
 
                 pane, thread, card = routes['terra']
                 overridden = success(change(expert, 'route', card, '--action', 'resume', '--pane', pane,
+                                            '--expected-thread', thread,
                                             '--tier', 'luna', '--reason', 'The remaining inputs are fixed',
                                             '--cli', 'codex', '--model', policy['terra']['model'], '--effort', 'high',
                                             '--speed', 'standard', '--override-reason', 'Use the requested model'))
@@ -1140,6 +1153,53 @@ def main():
                 stats = success(actor(expert, 'kanban', 'dispatch-stats'))
                 assert stats['verifiedDispatches'] == 5 and stats['tierUpgrades'] == 1
                 print('PASS live target routing supports all tiers, override, missing model, old cards, ACL, retry and phase upgrade')
+
+                old_pane, old_thread = staged_executor('luna')
+                new_pane, new_thread = staged_executor('terra')
+                guard_card = success(actor(expert, 'kanban', 'create', '--title', 'Safe reassignment fixture',
+                                     '--description', 'Verify work stays with one Executor.'))
+                initial = ['--pane', old_pane, '--tier', 'luna', '--reason', 'Fixed reconciliation']
+                preview = success(change(expert, 'route', guard_card, *initial, '--preview'))
+                assert preview['target']['thread'] == old_thread and preview['queuesAssignment']
+                failure(change(expert, 'route', guard_card, *initial), '--expected-thread')
+                failure(change(expert, 'route', guard_card, *initial, '--expected-thread', new_thread), 'different Executor thread')
+                guard_assigned = success(change(expert, 'route', guard_card, *initial, '--expected-thread', old_thread,
+                                          env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert guard_assigned['delivery']['queuedAt'] is None
+                reassign = ['--action', 'reassign', '--pane', new_pane, '--expected-thread', new_thread,
+                            '--tier', 'terra', '--reason', 'Continue with technical review']
+                failure(change(expert, 'route', guard_assigned, *reassign), 'undelivered Workbench notice')
+                failure(change(expert, 'delegate', guard_assigned, '--pane', new_pane), 'route --action reassign')
+                assert not task_notices(guard_card['id'])
+                guard_assigned = success(actor(expert, 'kanban', 'dispatch', str(guard_card['id'])))
+                assignment_key = guard_assigned['delivery']['key']
+                assert guard_assigned['delivery']['queuedAt'] and len(task_notices(guard_card['id'])) == 1
+
+                guard_pending = success(actor(old_pane, 'confirmations', 'request', '--task', str(guard_card['id']),
+                                        '--title', 'Check pending handoff', '--message', 'May the old Executor release the task?'))
+                failure(change(expert, 'route', guard_assigned, *reassign), 'pending confirmations')
+                guard_reply = success(actor(expert, 'confirmations', 'resolve', '--id', guard_pending['id'],
+                                      '--message', 'Verified', env={'WB_FIXTURE_REJECT_QUEUE': '1'}))
+                assert guard_reply['resolution']['awaitingDelivery']
+                failure(change(expert, 'route', guard_assigned, *reassign), 'finish their delivery')
+                assert not success(actor(expert, 'confirmations', 'retry', '--id', guard_pending['id']))['resolution']['awaitingDelivery']
+
+                guard_queued = root / f'dispatch-queue-{old_thread}'
+                guard_queued.write_text(json.dumps({'queued': True}))
+                failure(change(expert, 'route', guard_assigned, *reassign), 'still has a queued message')
+                guard_queued.write_text(json.dumps({'active': True}))
+                failure(change(expert, 'route', guard_assigned, *reassign), 'live and idle')
+                unchanged = success(actor(expert, 'kanban', 'show', str(guard_card['id'])))
+                assert unchanged['revision'] == guard_assigned['revision']
+                assert unchanged['executor']['thread'] == old_thread and unchanged['delivery']['key'] == assignment_key
+                assert len(task_notices(guard_card['id'])) == 1
+                guard_queued.unlink()
+                handover = success(change(expert, 'route', guard_assigned, *reassign))
+                assert handover['executor']['thread'] == new_thread and handover['state'] == guard_assigned['state']
+                assert [row[2] for row in task_notices(guard_card['id'])] == [old_thread, new_thread]
+                for pane in (old_pane, new_pane):
+                    tmux('kill-window', '-t', tmux('display-message', '-p', '-t', pane, '#{window_id}'))
+                print('PASS graded reassignment waits for the old outbox, confirmation delivery, queue and live idle state')
 
                 # A connector resolves the live receiver, deduplicates the
                 # gateway's retry, and still accepts a legacy-only notice.

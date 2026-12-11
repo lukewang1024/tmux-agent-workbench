@@ -154,6 +154,10 @@ impl Board {
         }
         let message = clean_message(message)?;
         let participants = direction::confirmation_participants(paths, server)?;
+        let _task_lock = match task_id {
+            Some(id) if !kanban::on_task_connector(paths)? => Some(kanban::lock_task(paths, id)?),
+            _ => None,
+        };
         let shared_task = match task_id {
             Some(id) => {
                 kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?
@@ -202,6 +206,13 @@ impl Board {
             .collect();
         items.sort_unstable_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
         Ok(items)
+    }
+
+    pub(crate) fn has_open_task_confirmation(&self, task: u64) -> Result<bool, String> {
+        Ok(self
+            .load()?
+            .values()
+            .any(|item| item.task_id == Some(task) && item.needs_attention()))
     }
 
     pub fn counts(&self) -> Result<HashMap<String, usize>, String> {

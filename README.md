@@ -888,15 +888,21 @@ revision and target thread.
 
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \
-  --expected-thread THREAD --tier terra --reason 'Acceptance is fixed' --preview
+  --tier terra --reason 'Acceptance is fixed' --preview
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \
   --expected-thread THREAD --tier terra --reason 'Acceptance is fixed' --request-id UUID
 ```
 
-Reuse the request ID if a reply is lost. Use `--action resume` to record a
-new stage for the current Executor while preserving card status and delivery.
-Use `--action reassign` to select a different Executor after the previous
-thread can be verified as idle or exited. For an override, provide
+Use the preview's thread as `--expected-thread` when confirming. Reuse the
+request ID if a reply is lost. `--action resume` records a new stage for the
+current Executor, preserves the card status and delivery, and sends no new
+notice. Assign and Reassign queue a new assignment notice.
+
+Reassign requires the current Owner and Executor on the board node. Workbench
+checks undelivered notices, open task confirmations and the current Executor's
+live Codex queue and idle state before changing the assignment. The local
+queue check requires the installed Web runtime and a Codex control socket.
+An unavailable queue blocks reassignment. For an override, provide
 `--cli`, `--model`, `--effort`, `--speed`, and `--override-reason` together.
 An existing Codex session needs the **Current model name with reasoning
 level** status-line item for Workbench to confirm its active profile.
@@ -931,8 +937,7 @@ Rates with a zero denominator are `null`. Use provider usage records to
 measure token consumption separately.
 Graded routing requires a capable Core and Connector on paired machines.
 This version verifies Codex Executors. Legacy clients can continue using
-`kanban delegate` and `kanban create --executor` on cards without a dispatch
-receipt.
+`kanban delegate` and `kanban create --executor` for initial assignments.
 
 #### Shared Tasks across paired machines
 

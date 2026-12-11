@@ -90,7 +90,6 @@ pub(super) struct Inputs {
     pub executor: Option<Executor>,
     pub node: Option<String>,
     pub dispatch: Option<routing::Target>,
-    pub prior_idle: Option<Executor>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,8 +103,6 @@ pub(super) enum Request {
         executor: Option<Executor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch: Option<routing::Target>,
-        #[serde(default, rename = "priorIdle", skip_serializing_if = "Option::is_none")]
-        prior_idle: Option<Executor>,
     },
     Confirm {
         actor: Actor,
@@ -129,9 +126,6 @@ pub(super) enum Request {
         task: u64,
         #[serde(rename = "requestId")]
         request_id: Option<Uuid>,
-    },
-    DispatchRelease {
-        thread: Uuid,
     },
     DispatchOwner {
         direction: Uuid,
@@ -201,7 +195,6 @@ impl Request {
             owner: None,
             executor: None,
             dispatch: None,
-            prior_idle: None,
         }
     }
 
@@ -365,6 +358,17 @@ fn pending_handoffs<'a>(
         .filter(|receipt| receipt.committed(board))
         .flat_map(|receipt| &receipt.pending);
     local.chain(cross)
+}
+
+pub(super) fn has_pending_executor_handoff(
+    paths: &Paths,
+    board: &State,
+    task: u64,
+    executor: Uuid,
+) -> Result<bool, String> {
+    let transfers = read_executor_transfers(paths)?;
+    Ok(pending_handoffs(board, &transfers)
+        .any(|notice| notice.thread == Some(executor) && (notice.task == task || notice.task == 0)))
 }
 
 fn handoff(
@@ -923,7 +927,6 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             owner,
             executor,
             dispatch,
-            prior_idle,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -939,7 +942,6 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     executor,
                     node: None,
                     dispatch,
-                    prior_idle,
                 },
             )
         }
@@ -987,11 +989,6 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             });
             Ok(json!({ "executor": card.executor, "recorded": recorded }))
         }
-        Request::DispatchRelease { thread } => Ok(json!(direction::verify_dispatch_release(
-            paths,
-            tmux()?,
-            thread
-        )?)),
         Request::DispatchOwner { direction } => {
             Ok(json!({ "thread": direction::kanban_owner_thread(paths, tmux()?, direction)? }))
         }

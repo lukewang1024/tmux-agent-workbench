@@ -132,7 +132,7 @@ test('graded task routing checks the target before enabling confirmation', {
     decisions.push(decision);
     if (decision.preview) return route.fulfill({ json: {
       ready: true, actual: profile, models: [{ id: profile.model, label: 'Sol', efforts: ['high'] }],
-      plan: { recommended: profile },
+      plan: { recommended: profile }, queuesAssignment: true,
     } });
     task = { ...task, revision: 4, executor,
       history: [{ kind: 'dispatch-routed', actor: 'Administrator', state: 'todo',
@@ -150,6 +150,7 @@ test('graded task routing checks the target before enabling confirmation', {
   assert.equal(await overlay.getByRole('button', { name: 'Confirm dispatch' }).isDisabled(), true);
   await overlay.getByRole('button', { name: 'Check target' }).click();
   await overlay.getByText('Live profile · codex · gpt-6.2-sol · high · standard').waitFor();
+  await overlay.getByText('Confirmation queues a new assignment notice.').waitFor();
   await overlay.getByRole('button', { name: 'Assign task' }).click();
   await page.getByText('Dispatch decision', { exact: true }).waitFor();
   assert.deepEqual(decisions.map(({ preview }) => preview), [true, false]);
