@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1941,6 +1942,22 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 time.sleep(.2)
                 blocked = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
                 assert blocked.returncode != 0 and 'worker is unavailable' in blocked.stderr, blocked.stderr
+                abandoned_name = 'Interrupted allocation'
+                abandoned_task = 'AUTO_TIER_luna: resume allocation'
+                server_key = hashlib.sha256(str(Path(socket).resolve()).encode()).hexdigest()[:16]
+                fingerprint = json.dumps([server_key, primary['session'], primary['direction'],
+                                          abandoned_name, abandoned_task, None, True, None, None],
+                                         ensure_ascii=False, separators=(',', ':')).encode()
+                digest = hashlib.sha256(fingerprint).hexdigest()
+                index = state / 'directions' / primary['direction'] / 'legacy-requests' / f'{digest}.json'
+                index.parent.mkdir(parents=True, exist_ok=True)
+                index.write_text(json.dumps({'pane': '', 'request': f'legacy-{digest}:{digest}',
+                                             'directory': str(index.parent / 'unallocated')}))
+                abandoned_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                  '--direction', primary['direction'], '--name', abandoned_name,
+                                  '--message', abandoned_task]
+                recovered = run(['node', '-e', single_node, core, json.dumps(abandoned_args)], env=legacy_env)
+                assert recovered.returncode == 0 and json.loads(recovered.stdout)[0]['pane'], recovered.stderr
                 print('PASS legacy Web retries reserve one pane before slow grading and retain a closed-pane receipt')
 
 

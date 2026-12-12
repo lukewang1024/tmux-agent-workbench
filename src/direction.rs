@@ -1226,6 +1226,12 @@ fn start_legacy_launch(
         .join(format!("{digest}.json"));
     let mut expired = false;
     if let Some(saved) = crate::state_file::read::<Option<LegacyRequest>>(&index)? {
+        // An empty reservation is persisted before new-window and replaced
+        // with its pane before a worker is ever spawned. Once the direction
+        // lock is released it is therefore safe to retry allocation: no task
+        // could have been submitted by that reservation. A failed tmux call
+        // may still have left an inert placeholder for the user to inspect.
+        expired = saved.pane.is_empty() && saved.request == request;
         let members_root = paths
             .state_dir
             .join("directions")
@@ -1241,15 +1247,16 @@ fn start_legacy_launch(
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()
                     .map(|value| value.as_secs());
-                expired = state.as_ref().is_some_and(|state| {
-                    state.phase == "complete"
-                        && state.agent_pid.is_some()
-                        && state.agent_started_at.is_some()
-                        && state.request == saved.request
-                        && state.finished_at.zip(now).is_some_and(|(finished, now)| {
-                            now.saturating_sub(finished) > 30 && now >= finished
-                        })
-                });
+                expired = expired
+                    || state.as_ref().is_some_and(|state| {
+                        state.phase == "complete"
+                            && state.agent_pid.is_some()
+                            && state.agent_started_at.is_some()
+                            && state.request == saved.request
+                            && state.finished_at.zip(now).is_some_and(|(finished, now)| {
+                                now.saturating_sub(finished) > 30 && now >= finished
+                            })
+                    });
             }
         }
         if !expired {
@@ -1689,35 +1696,38 @@ pub fn legacy_launch_worker(
             let notice = format!(
                 "Executor {pane} needs startup input. Resolve it, then run: tmux-agent-workbench direction finish-launch --pane {pane}"
             );
-            // Preserve the agent terminal and any draft. Older Web clients do
-            // show the tmux window name, so use it to expose the recovery
-            // command when the original name has not been changed by the user.
-            let current_name = tmux(
-                &tmux_command,
-                &["display-message", "-p", "-t", pane, "#{window_name}"],
-            );
-            if current_name.as_deref() == Ok(state.name.as_str()) {
-                let title = format!(
-                    "{} · tmux-agent-workbench direction finish-launch {pane}",
-                    state.name
+            // Serialize the notice with finish-launch so an immediately
+            // resolved login cannot leave a stale waiting title behind.
+            let _ = crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
+                if !value.as_ref().is_some_and(|state| state.phase == "waiting") {
+                    return Ok(());
+                }
+                // Preserve the agent terminal, draft and a user-changed title.
+                let current_name = tmux(
+                    &tmux_command,
+                    &["display-message", "-p", "-t", pane, "#{window_name}"],
                 );
-                let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
-            }
-            let _ = tmux(
-                &tmux_command,
-                &[
-                    "set-option",
-                    "-p",
-                    "-t",
-                    pane,
-                    "@workbench_direction_launch_error",
-                    &notice,
-                ],
-            );
-            let _ = tmux(
-                &tmux_command,
-                &["display-message", "-d", "15000", "-t", pane, &notice],
-            );
+                if current_name.as_deref() == Ok(state.name.as_str()) {
+                    let title = format!("finish-launch {pane} · {}", state.name);
+                    let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
+                }
+                let _ = tmux(
+                    &tmux_command,
+                    &[
+                        "set-option",
+                        "-p",
+                        "-t",
+                        pane,
+                        "@workbench_direction_launch_error",
+                        &notice,
+                    ],
+                );
+                let _ = tmux(
+                    &tmux_command,
+                    &["display-message", "-d", "15000", "-t", pane, &notice],
+                );
+                Ok(())
+            });
         }
         // Do not replace a pane that has already become an Agent or was changed
         // by the user. Its pending state remains available for finish-launch.
@@ -3141,9 +3151,7 @@ fn finish_legacy_record(
         tmux_command,
         &["display-message", "-p", "-t", pane, "#{window_name}"],
     );
-    if current.as_deref()
-        == Ok(format!("{name} · tmux-agent-workbench direction finish-launch {pane}").as_str())
-    {
+    if current.as_deref() == Ok(format!("finish-launch {pane} · {name}").as_str()) {
         let _ = tmux(tmux_command, &["rename-window", "-t", pane, &name]);
     }
     let _ = tmux(
