@@ -171,7 +171,7 @@ function historyTool(db, thread, { call, result }) {
   if (item && traeTool(item, row)) return traeToolResult(item);
 }
 
-async function openProjection(database) {
+export async function openTraeDatabase(database) {
   sqlite ??= import('node:sqlite').catch(() => null);
   const driver = await sqlite;
   if (!driver) throw new Failure(503, 'This Workbench runtime cannot read Trae history.');
@@ -179,7 +179,7 @@ async function openProjection(database) {
 }
 
 export async function hasTraeProjection(database, thread) {
-  const db = await openProjection(database);
+  const db = await openTraeDatabase(database);
   try {
     return Boolean(db.prepare('SELECT 1 FROM thread_items WHERE thread_id = ? LIMIT 1').get(thread));
   } finally { db.close(); }
@@ -192,7 +192,7 @@ export async function readTraeCanonical(thread, binding, { before, end, turn, im
   let db;
   let result;
   try {
-    db = await openProjection(binding.database);
+    db = await openTraeDatabase(binding.database);
     db.exec('BEGIN');
     if (end) {
       const row = db.prepare('SELECT MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?').get(thread);

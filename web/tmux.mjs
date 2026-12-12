@@ -13,7 +13,7 @@ import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { readTraeCanonical } from './trae-history.mjs';
-import { enqueueTraePrompt } from './trae-queue.mjs';
+import { enqueueTraePrompt, readTraeQueue } from './trae-queue.mjs';
 import { freshTraeQuestion, pendingTraeQuestion, readTraeQuestionScreen, submitTraeSelections,
   traeQuestionAnswers, traeQuestionFailure, traeQuestionReceipt } from './trae-question.mjs';
 import { loadLaunchCatalog, modelCatalogCache, modelLoadMaxAge, readAntigravityConversationModels,
@@ -556,6 +556,7 @@ export class LocalNode {
       const source = this.agentHistories.get(agent);
       const features = session?.features?.(source);
       if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
+      if (this.traeQueueExecutable(agent)) agent.chatFeatures = { ...agent.chatFeatures, queue: true };
       if (session?.required && !source) agent.chat = false;
     }
     const sources = agents.flatMap((agent) => {
@@ -1132,6 +1133,16 @@ export class LocalNode {
       this.queueReads.set(thread, task);
     }
     return { thread, items: await task };
+  }
+
+  async readTraeChatQueue(entry, { thread }) {
+    if (!hasThread(thread) || entry.thread !== thread) {
+      throw new Failure(409, 'The active thread changed. Reopen the agent.');
+    }
+    if (!this.traeQueueExecutable(entry)) throw new Failure(409, 'This operation is unavailable for the active Agent.');
+    const items = await readTraeQueue(thread, this.agentHistories.get(entry).binding);
+    await this.verify(entry.pane);
+    return { thread, items };
   }
 
   async readCodexChatGoal({ thread }) {

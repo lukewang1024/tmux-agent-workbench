@@ -54,6 +54,9 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
       if (error.status === 403) {
         for (const [id, saved] of cache) if (saved.node === current.target.node) cache.delete(id);
         current.saved = undefined;
+      } else if (current.clearOnFailure) {
+        cache.delete(key);
+        current.saved = undefined;
       }
       if (current.saved || current.error) return;
       current.error = true;
@@ -69,12 +72,12 @@ export function mountChatQueue({ t, read, changed, renderItem }) {
     if (state) state.request = undefined;
   }
 
-  function setTarget(target) {
-    const nextKey = target ? JSON.stringify(target) : '';
+  function setTarget(target, provider) {
+    const nextKey = target ? JSON.stringify([target, provider]) : '';
     if (nextKey === key) return;
     pause();
     key = nextKey;
-    state = target ? { target, saved: cache.get(key) } : undefined;
+    state = target ? { target, saved: cache.get(key), clearOnFailure: provider === 'trae' || provider === 'traex' } : undefined;
     paint();
     refresh();
   }

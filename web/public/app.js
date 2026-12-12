@@ -195,7 +195,7 @@ function applyAccess(session) {
     usageSettings.update();
     favorites.availabilityChanged();
     const activity = chatActivityContext();
-    chatQueue.setTarget(activity.queue ? activity.target : null);
+    chatQueue.setTarget(activity.queue ? activity.target : null, activity.queue);
     paintChatActivity(activity);
   }
 }
@@ -3641,7 +3641,7 @@ function paintMessageSelection() {
   const count = chatSession.transcript?.selected?.size || 0;
   const selecting = Boolean(chatSession.transcript?.selected);
   const activity = chatActivityContext();
-  chatQueue.setTarget(activity.queue ? activity.target : null);
+  chatQueue.setTarget(activity.queue ? activity.target : null, activity.queue);
   paintChatActivity(activity);
   paintChatHeaderActions();
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
@@ -3676,7 +3676,7 @@ function chatActivityContext() {
     && !chatSession.transcript?.selected && (!accessNodes || accessNodes.has(active.node));
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
-  const queue = Boolean(available && activeFeatures().queue && active.thread);
+  const queue = available && activeFeatures().queue && active.thread ? (active.kind || 'codex') : null;
   const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections));
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];

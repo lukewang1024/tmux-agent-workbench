@@ -479,7 +479,8 @@ const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImage
     return draft && !draft.literal ? draft.labels.length : null;
   },
   permissions: traePermissions, controls: traeControls, runningComposer: traeRunningComposer,
-  features: { interrupt: true }, operations: { changeSettings: 'changeTerminalSettings', interrupt: 'interruptTraeTurn' } });
+  features: { interrupt: true }, operations: { changeSettings: 'changeTerminalSettings', interrupt: 'interruptTraeTurn',
+    chatQueue: 'readTraeChatQueue' } });
 const codex = Object.freeze({
   mode: 'native', history: 'codex', hookThread: true,
   features: Object.freeze({ images: true, model: true, permission: true, speed: true,

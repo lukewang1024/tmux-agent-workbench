@@ -1,12 +1,58 @@
 import { execFile } from 'node:child_process';
-import { mkdir, open, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, mkdir, open, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { nodeReplyLimit } from './connector.mjs';
 import { Failure, writeJson } from './state.mjs';
+import { openTraeDatabase } from './trae-history.mjs';
 
 const run = promisify(execFile);
 const accepted = /^Queued message ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) for thread ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.$/im;
 const uncertain = () => new Failure(503, 'Could not confirm the TraeX queue. Check the Agent terminal before sending again.', 'trae_queue_unconfirmed');
+
+export async function readTraeQueue(thread, binding) {
+  const unavailable = () => new Failure(503, 'The TraeX message queue is unavailable.');
+  if (binding?.id !== thread || !await binding.verify()) throw unavailable();
+  // Both supported CLIs store the durable queue beside the verified history DB.
+  const path = join(dirname(binding.database), 'queue_1.sqlite');
+  let db;
+  try {
+    const before = await lstat(path);
+    if (!before.isFile()) throw unavailable();
+    db = await openTraeDatabase(path);
+    const rows = db.prepare(`
+      SELECT id, CASE WHEN length(CAST(payload_json AS BLOB)) <= ? THEN payload_json END AS payload
+      FROM queued_items WHERE thread_id = ? ORDER BY queue_order, id
+    `).iterate(nodeReplyLimit, thread);
+    const items = [];
+    let bytes = 0;
+    for (const { id, payload } of rows) {
+      const entry = JSON.parse(payload);
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw unavailable();
+      if (!Object.hasOwn(entry, 'UserInput')) continue;
+      const content = entry.UserInput?.content;
+      if (!Array.isArray(content) || !content.length) throw unavailable();
+      const text = [];
+      let attachments = 0;
+      for (const part of content) {
+        if (part?.type === 'text' && typeof part.text === 'string') text.push(part.text);
+        else if (part?.type && part.type !== 'text') attachments++;
+        else throw unavailable();
+      }
+      const item = { id, text: text.join('\n'), attachments };
+      bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (bytes > nodeReplyLimit - 1024) throw unavailable();
+      items.push(item);
+    }
+    const after = await lstat(path);
+    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || !await binding.verify()) throw unavailable();
+    return items;
+  } catch {
+    throw unavailable();
+  } finally {
+    db?.close();
+  }
+}
 
 export async function enqueueTraePrompt({ directory, requestId, fingerprint, thread, text, prepare }) {
   await mkdir(directory, { recursive: true, mode: 0o700 });

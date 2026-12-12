@@ -2260,7 +2260,7 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
       pane: { key: '1.2.' + pane + '.' + pane, session: '$2', window: '@' + pane, pane: '%' + pane } };
   };
   const first = agent('First', 4);
-  const second = agent('Second', 6);
+  const second = { ...agent('Second', 6), kind: 'trae', conversation: 'terminal', chatFeatures: { queue: true } };
   const groups = [
     { path: 'confirmations', label: 'Confirmations', loading: 'Loading confirmations…', empty: 'Nothing needs confirmation.',
       error: 'Confirmation read failed', row: 'Check delivery', data: [{ id: randomUUID(), title: 'Check delivery',
@@ -2408,6 +2408,23 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
         await show('empty');
         await close();
 
+        const queueGroup = groups.find(({ path }) => path === 'chat-queue');
+        const queued = hold(second, (group) => group === queueGroup ? group.data : []);
+        await open();
+        await started(queued);
+        await Promise.all(queued.map((read) => read.finish()));
+        const queueSection = section(queueGroup);
+        await queueSection.getByText(queueGroup.row, { exact: true }).waitFor();
+        await close();
+        const queueUnavailable = hold(second, () => [], (group) => group === queueGroup ? 503 : 200);
+        await open();
+        await started(queueUnavailable);
+        await Promise.all(queueUnavailable.map((read) => read.finish()));
+        await queueSection.getByText(queueGroup.error, { exact: true }).waitFor();
+        assert.equal(await queueSection.getByText(queueGroup.row, { exact: true }).count(), 0);
+        assert.equal(await queueSection.locator('.chat-activity-count').isHidden(), true);
+        await close();
+
         await select(first);
         const denied = hold(first, () => [], 403);
         await open();
@@ -2455,7 +2472,6 @@ test('Activities keeps its async groups in place and only reuses confirmed data 
         await Promise.all(beforeLogout.map((read) => read.finish({ remember: false })));
         assert.equal(await panel.count(), 0);
 
-        const queueGroup = groups.find(({ path }) => path === 'chat-queue');
         const afterLogin = hold(first, () => [], (group) => group === queueGroup ? 502 : 200);
         session = { authenticated: true, loopback: true };
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
