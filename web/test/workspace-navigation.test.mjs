@@ -6750,7 +6750,13 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       const labelGap = updateButton.x - (label.x + label.width);
       assert.ok(labelGap >= 0 && labelGap <= 6);
       assert.ok(updateButton.x + updateButton.width <= gear.x);
-      assert.equal(updateButton.y, gear.y);
+      // Measure both controls in the same frame: the sheet may still be
+      // animating between separate Playwright boundingBox requests.
+      const [updateY, settingsY] = await upgrade.evaluate((button) => [
+        button.getBoundingClientRect().y,
+        document.querySelector('#settings-trigger').getBoundingClientRect().y,
+      ]);
+      assert.equal(updateY, settingsY);
       assert.equal(await updateBadge.evaluate((badge) => badge.hidden), false);
       assert.equal(await navigation.getAttribute('aria-label'), 'Main nav · New version ready');
       await page.keyboard.press('Escape');
