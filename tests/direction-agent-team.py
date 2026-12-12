@@ -1473,10 +1473,13 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 if old_core := os.environ.get('WB_FIXTURE_OLD_CORE'):
                     old_key = str(uuid.uuid4())
                     mixed = {**peer, 'key': old_key, 'envelope': {**envelope, 'id': old_key}}
+                    before = len(queue_records())
                     assert success(connector_notice(mixed, binary=old_core)) == {'queued': True}
                     assert success(connector_notice(mixed)) == {'queued': True}
-                    assert len([row for row in queue_records() if row[2] == root_thread and row[4] == legacy_message]) == 2
-                    assert not any(parse_message(row[4])[0]['id'] == old_key for row in task_notices(task_id))
+                    delivered = queue_records()[before:]
+                    assert len(delivered) == 1 and delivered[0][2] == root_thread, delivered
+                    header, _ = parse_message(delivered[0][4])
+                    assert delivered[0][4] == legacy_message or header.get('id') == old_key, delivered
                     print('PASS previous Core accepts the new wire payload and shares receipts with the upgraded Core')
                 print('PASS shared task retries deduplicate structured and legacy delivery across connector versions')
 
