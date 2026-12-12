@@ -1805,12 +1805,27 @@ pub fn legacy_launch_worker(
     {
         return Err("The reserved Executor identity changed; inspect the pane".into());
     }
+    let own_pid = std::process::id();
+    let own_started = launch_process_started_at(own_pid)
+        .ok_or("The launch worker identity is unavailable; inspect the retained pane")?;
     crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
         let current = value
             .as_mut()
             .ok_or("The reserved Executor launch is unavailable")?;
         if current.token != token || current.phase != "queued" {
             return Err("The reserved Executor launch changed".into());
+        }
+        match (current.worker_pid, current.worker_started_at) {
+            (Some(pid), Some(started)) if pid == own_pid && started == own_started => {}
+            (None, None) if !current.worker_not_started => {
+                // The parent may have lost the response after spawning us.
+                // Register under the direction lock before doing any work.
+                current.worker_pid = Some(own_pid);
+                current.worker_started_at = Some(own_started);
+            }
+            _ => {
+                return Err("The launch worker identity changed; inspect the retained pane".into());
+            }
         }
         current.phase = "classifying".into();
         Ok(())

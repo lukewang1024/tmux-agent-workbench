@@ -1949,6 +1949,15 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 after_bad_retry = json.loads(bad_file.read_text())
                 assert after_bad_retry['pid'] == before_bad_retry['pid']
                 wait(lambda: worker_exited(after_bad_retry['worker_pid']), 'safe retry worker did not exit')
+                retry_identity_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'identity-unavailable'}
+                retry_identity = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=retry_identity_env)
+                assert retry_identity.returncode != 0 and 'worker identity unavailable' in retry_identity.stderr, retry_identity.stderr
+                wait(lambda: (value := json.loads(bad_file.read_text()))['phase'] == 'retryable'
+                     and value['token'] != after_bad_retry['token'] and value['worker_pid'] is not None,
+                     'retry worker did not register itself after a lost identity response')
+                registered = json.loads(bad_file.read_text())
+                assert registered['pid'] == before_bad_retry['pid'] and not (bad_directory / 'pending-launch.json').exists()
+                wait(lambda: worker_exited(registered['worker_pid']), 'registered worker did not exit')
                 tmux('kill-pane', '-t', bad_pane)
                 after_closed = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
                 assert after_closed.returncode != 0 and 'previous matching Executor' in after_closed.stderr, after_closed.stderr
