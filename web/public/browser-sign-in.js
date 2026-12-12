@@ -3,7 +3,6 @@ import { authenticatePasskey, returnFromBrowserSignIn } from './passkey-auth.js?
 const button = document.getElementById('sign-in');
 const status = document.getElementById('sign-in-error');
 let ticket = new URLSearchParams(location.hash.slice(1)).get('ticket') ?? undefined;
-if (location.hash) history.replaceState(history.state, '', location.pathname);
 
 async function post(path, payload) {
   const response = await fetch(path, {
@@ -38,5 +37,7 @@ button.addEventListener('click', signIn);
 document.getElementById('return').addEventListener('click', (event) => {
   if (returnFromBrowserSignIn()) event.preventDefault();
 });
+if (location.hash) history.replaceState(history.state, '', location.pathname);
+window.dispatchEvent(new Event('workbench-shell-ready'));
 if (document.hasFocus()) start();
 else window.addEventListener('focus', start, { once: true });

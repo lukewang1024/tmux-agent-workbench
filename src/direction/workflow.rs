@@ -199,16 +199,7 @@ impl<'a> Session<'a> {
                     fingerprint: fingerprint.clone(),
                     resume_session_id: None,
                 },
-                &[
-                    "HOME",
-                    "XDG_CONFIG_HOME",
-                    "XDG_STATE_HOME",
-                    "XDG_DATA_HOME",
-                    "CODEX_HOME",
-                    "CODEX_SQLITE_HOME",
-                    "TRAE_HOME",
-                    "TRAECLI_HOME",
-                ],
+                QUEUE_ENVIRONMENT,
             )
             .ok_or(moved)?;
             let program = if self.agent.kind == AgentKind::Codex {
@@ -231,6 +222,12 @@ impl<'a> Session<'a> {
             } else {
                 "traex"
             };
+            if self.agent.kind == AgentKind::Codex
+                && delivery.is_some()
+                && already_queued(&self.native_id, body, &environment)
+            {
+                return Ok(());
+            }
             // Do not fall through to the sender's profile when the receiving
             // terminal has deliberately selected a different CLI home.
             return queue_with(
@@ -278,6 +275,23 @@ impl<'a> Session<'a> {
             Err("finish the terminal draft or wait for the Agent's active turn".into())
         }
     }
+}
+
+fn already_queued(thread: &str, body: &str, environment: &[(String, String)]) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(web_dir) = std::env::var_os("TMUX_AGENT_WORKBENCH_WEB_DIR") else {
+        return false;
+    };
+    let helper = Path::new(&web_dir).join("queued-notice.mjs");
+    if !helper.is_file() {
+        return false;
+    }
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+    let mut command = queue_command(&node, environment);
+    command.arg(helper).arg(thread).arg(digest);
+    crate::manager_session::command_output(&mut command, Duration::from_secs(4))
+        .is_ok_and(|output| output.status.success())
 }
 
 fn local_request(socket: &Path, pid: u32, message: &Value) -> Result<Value, String> {

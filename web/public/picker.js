@@ -8,7 +8,7 @@ export function modelPickerOption({ id, label, loadPercent }, t, { lowercase = f
 }
 
 export function mountPicker(dialog, { root, choice }) {
-  const sheet = mountSheet(dialog);
+  const sheet = mountSheet(dialog, { root });
   const title = dialog.querySelector('#picker-title');
   const list = dialog.querySelector('#picker-options');
 
@@ -42,8 +42,6 @@ export function mountPicker(dialog, { root, choice }) {
         row.setAttribute('aria-current', String(option.value === trigger.value));
         list.append(row);
       }
-      const host = trigger.closest('dialog:is([open], :popover-open)') || root;
-      if (dialog.parentElement !== host) host.append(dialog);
       sheet.open({ anchor: trigger, trigger, menu: true, adaptive: true });
     };
   }
