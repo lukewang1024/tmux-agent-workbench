@@ -1612,16 +1612,15 @@ function openTerminatedHistory(item, trigger) {
       }));
       if (!transcript.isConnected) return;
       const rows = page.messages.map((message) => {
-        const { role, text, time, images, id, tools, skills } = normalizeHistoryMessage(message);
+        const record = normalizeHistoryMessage(message);
+        const { role, text, time, images, id, tools, skills } = record;
         const skillLinks = skills && historySkillLinks(skills, id, context, trigger);
         if (role === 'skill') return skillLinks;
-        if (message.workbench?.kind === 'turnInterrupted') {
-          const notice = workbenchMessage(message, null, [], t);
+        const notice = workbenchMessage(record, null, [], t);
+        if (notice) {
           const card = make('article', 'message archived-message');
-          paintWorkbenchMessage(card, notice, message);
-          const clock = messageClock(time);
-          if (clock) card.querySelector('.message-meta').append(clock);
-          card.append(messageContent(workbenchNoticeText(notice, text), false));
+          paintWorkbenchHistoryCard(card, notice, record, { linkSender: false });
+          if (skillLinks) card.append(skillLinks);
           return card;
         }
         const row = make('article', 'archived-message');
@@ -4079,7 +4078,7 @@ function quoteBlock(quote) {
   return block;
 }
 
-function workbenchMessageHeading(notice, row, pick) {
+function workbenchMessageHeading(notice, row, pick, linkSender) {
   const { author, title, headerLength } = notice;
   const { label, icon, fromLabel } = workbenchNoticeStyle(notice);
   const meta = make('div', 'message-meta');
@@ -4092,7 +4091,7 @@ function workbenchMessageHeading(notice, row, pick) {
     return agent ? { machine, agent } : null;
   };
   let name = author && make('strong', 'report-author', author);
-  if (author && sender()) {
+  if (author && linkSender && sender()) {
     name = button(author, 'report-author report-author-link', (event) => {
       if (chatSession.transcript?.selected) return;
       event.stopPropagation();
@@ -4136,11 +4135,29 @@ function workbenchNoticeText({ kind, question, headerLength }, text) {
   return text;
 }
 
-function paintWorkbenchMessage(element, notice, row, pick) {
+function paintWorkbenchMessage(element, notice, row, pick, linkSender = true) {
   element.classList.add('workbench-message', 'workbench-' + notice.kind);
   element.setAttribute('aria-label', workbenchNoticeStyle(notice).label);
   element.append(notice.kind === 'task' ? kanbanNoticeHeading(notice, pick)
-    : workbenchMessageHeading(notice, row, pick));
+    : workbenchMessageHeading(notice, row, pick, linkSender));
+}
+
+function paintWorkbenchHistoryCard(element, notice, row, { pick, linkSender } = {}) {
+  paintWorkbenchMessage(element, notice, row, pick, linkSender);
+  const clock = messageClock(row.time);
+  if (clock) element.querySelector('.message-meta').append(clock);
+  if (notice.question) {
+    const question = messageContent(notice.question, false);
+    question.classList.add('workbench-confirmation-question');
+    question.prepend(make('small', 'workbench-field-label', t('workbenchQuestion')));
+    const answer = messageContent(row.text, false);
+    answer.prepend(make('small', 'workbench-field-label', t('workbenchAnswer')));
+    const body = make('div', 'message-content');
+    body.append(question, answer);
+    element.append(body);
+  } else {
+    element.append(messageContent(workbenchNoticeText(notice, row.text), false));
+  }
 }
 
 function setBoardLocation(open) {
@@ -4680,19 +4697,7 @@ function renderHistory(target, added, older) {
       followChatLink(event);
     });
     if (workbench) {
-      paintWorkbenchMessage(element, workbench, row, pick);
-      const clock = messageClock(row.time);
-      if (clock) element.querySelector('.message-meta')?.append(clock);
-      if (workbench.question) {
-        const content = messageContent(workbench.question, false);
-        content.classList.add('workbench-confirmation-question');
-        content.prepend(make('small', 'workbench-field-label', t('workbenchQuestion')));
-        const answer = messageContent(row.text, false);
-        answer.prepend(make('small', 'workbench-field-label', t('workbenchAnswer')));
-        const notice = make('div', 'message-content');
-        notice.append(content, answer);
-        element.append(notice);
-      } else element.append(messageContent(workbenchNoticeText(workbench, row.text), false));
+      paintWorkbenchHistoryCard(element, workbench, row, { pick });
     } else {
       element.setAttribute('aria-label', t(human ? 'you' : 'agent'));
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({

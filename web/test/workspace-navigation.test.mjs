@@ -6776,24 +6776,28 @@ test('stopped direction history is read-only and stopped records are dismissed t
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ serviceWorkers: 'block' });
-  page.setDefaultTimeout(6500);
-  t.after(() => page.close());
   const owner = { id: 'owner', thread: 'owner-thread', title: 'Stopped owner', direction: 'release', expert: true,
-    kind: 'codex', terminatedAt: 5000 };
+    kind: 'trae', terminatedAt: 5000 };
   const worker = { id: 'worker', thread: 'worker-thread', title: 'Stopped worker', kind: 'codex',
     direction: 'remote-direction', terminatedAt: 6000 };
   let dismissed = false;
-  await page.route('**/api/**', (route) => {
+  const handleApi = (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/session') return route.continue();
     if (url.pathname === '/api/history') {
       assert.equal(url.searchParams.get('terminatedAt'), '5000');
       assert.equal(url.searchParams.get('thread'), owner.thread);
       const older = url.searchParams.has('before');
-      return route.fulfill({ json: { before: older ? null : 11,
-        messages: [{ id: older ? 3 : 14, role: 'assistant', text: older ? 'Initial analysis' : 'Final conclusions' },
-          ...(!older ? [{ id: 15, role: 'workbench', text: 'Raw Codex text', workbench: { kind: 'turnInterrupted' } }] : [])] } });
+      return route.fulfill({ json: { before: older ? null : 11, messages: older ? [
+        { id: 3, role: 'assistant', text: 'Initial analysis' },
+        { id: 4, role: 'workbench', text: 'Assigned body', workbench: { kind: 'assignment', source: 'user' } },
+        { id: 5, role: 'workbench', text: 'Task body', workbench: { kind: 'task', id: 167, title: 'Parity task' } },
+      ] : [
+        { id: 14, role: 'assistant', text: 'Final conclusions' },
+        { id: 15, role: 'workbench', text: 'Raw interruption text', workbench: { kind: 'turnInterrupted' } },
+        { id: 16, role: 'workbench', text: 'The recorded answer', workbench: { kind: 'confirmation', question: 'What did you choose?' } },
+        { id: 17, role: 'workbench', text: 'Generic notification body', workbench: { kind: 'system' } },
+      ] } });
     }
     if (url.pathname === '/api/direction-roster/dismiss') {
       assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.thread, terminatedAt: 5000, cascade: 1 });
@@ -6811,25 +6815,43 @@ test('stopped direction history is read-only and stopped records are dismissed t
       })),
     } });
     return route.fulfill({ json: {} });
-  });
-  await page.goto(origin + '/agents');
-  const row = page.locator('#groups').getByText(owner.title, { exact: true });
-  const sheet = page.locator('#overlay');
-  await row.click();
-  await sheet.getByText('Read-only history', { exact: true }).waitFor();
-  assert.ok((await sheet.locator('.sheet').boundingBox()).width > 650);
-  await sheet.getByText('Final conclusions', { exact: true }).waitFor();
-  const interruption = sheet.getByRole('article', { name: 'Turn interrupted' });
-  await interruption.getByText('Commands may still be running in the background or may have partially completed.').waitFor();
-  assert.doesNotMatch(await interruption.innerText(), /Raw Codex text/);
-  await sheet.getByRole('button', { name: 'Load older messages' }).click();
-  await sheet.getByText('Initial analysis', { exact: true }).waitFor();
-  assert.deepEqual(await sheet.locator('.archived-message .markdown').allTextContents(),
-    ['Initial analysis\n', 'Final conclusions\n']);
-  assert.equal(await sheet.getByRole('textbox').count(), 0);
-  await page.keyboard.press('Escape');
-  await row.click({ button: 'right' });
-  await sheet.getByText('Dismiss record', { exact: true }).click();
-  await row.waitFor({ state: 'hidden' });
+  };
+  for (const mobile of [true, false]) {
+    await t.test(mobile ? '390px touch' : 'desktop', async () => {
+      const page = await browser.newPage({ serviceWorkers: 'block',
+        ...(mobile && { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }) });
+      try {
+        page.setDefaultTimeout(6500);
+        await page.route('**/api/**', handleApi);
+        await page.goto(origin + '/agents');
+        const row = page.locator('#groups').getByText(owner.title, { exact: true });
+        const sheet = page.locator('#overlay');
+        await row.click();
+        await sheet.getByText('Read-only history', { exact: true }).waitFor();
+        const { width } = await sheet.locator('.sheet').boundingBox();
+        assert.ok(mobile ? width <= 390 : width > 650);
+        const interruption = sheet.getByRole('article', { name: 'Turn interrupted' });
+        await interruption.getByText('Commands may still be running in the background or may have partially completed.').waitFor();
+        assert.doesNotMatch(await interruption.innerText(), /Raw interruption text/);
+        const confirmation = sheet.getByRole('article', { name: 'Confirmation answered' });
+        await confirmation.getByText('What did you choose?', { exact: true }).waitFor();
+        await confirmation.getByText('The recorded answer', { exact: true }).waitFor();
+        await sheet.getByRole('article', { name: 'Workbench message' }).getByText('Generic notification body').waitFor();
+        await sheet.getByRole('button', { name: 'Load older messages' }).click();
+        await sheet.getByRole('article', { name: 'User assignment' }).getByText('Assigned body').waitFor();
+        await sheet.getByRole('link', { name: 'Parity task' }).waitFor();
+        assert.deepEqual(await sheet.locator('.archived-message .markdown').allTextContents(),
+          ['Initial analysis\n', 'Final conclusions\n']);
+        assert.equal(await sheet.getByRole('textbox').count(), 0);
+        if (mobile) return;
+        await page.keyboard.press('Escape');
+        await row.click({ button: 'right' });
+        await sheet.getByText('Dismiss record', { exact: true }).click();
+        await row.waitFor({ state: 'hidden' });
+      } finally {
+        await page.close();
+      }
+    });
+  }
   assert.equal(dismissed, true);
 });
