@@ -187,6 +187,32 @@ fn lock(paths: &Paths, server: &ServerIdentity) -> Result<File, String> {
     Ok(file)
 }
 
+fn lock_legacy_request(paths: &Paths, server: &ServerIdentity) -> Result<File, String> {
+    let directory = paths.state_dir.join("directions");
+    private_dir(&directory)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join(format!("{}.lock", server.key)))
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("Another direction launch is busy; retry after it finishes".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
 fn instruction_directory(paths: &Paths, direction: &str) -> Result<std::path::PathBuf, String> {
     let directory = paths.state_dir.join("directions").join(direction);
     write_instructions(&directory, INSTRUCTIONS)?;
@@ -1197,7 +1223,7 @@ fn start_legacy_launch(
     tier: Option<crate::kanban::DispatchTier>,
     reason: Option<&str>,
 ) -> Result<String, String> {
-    let _guard = lock(paths, server)?;
+    let _guard = lock_legacy_request(paths, server)?;
     let tmux_command = Tmux::new(server.clone());
     let session = exact_session(&tmux_command, session)?;
     verify_direction(&tmux_command, &session, direction)?;

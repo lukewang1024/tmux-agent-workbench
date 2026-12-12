@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import termios
 import time
 import unicodedata
@@ -1825,6 +1826,27 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 legacy_env = {'TMUX_AGENT_WORKBENCH_WEB_DIR': str(root),
                               'TMUX_AGENT_WORKBENCH_NODE': shutil.which('node'),
                               'WB_FIXTURE_CLASSIFY_DELAY': '3000'}
+                server_key = hashlib.sha256(str(Path(socket).resolve()).encode()).hexdigest()[:16]
+                lock_file = state / 'directions' / f'{server_key}.lock'
+                with lock_file.open('a+') as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    started = time.monotonic()
+                    busy = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                    assert busy.returncode != 0 and 'launch is busy' in busy.stderr, busy.stderr
+                    assert 2.5 <= time.monotonic() - started < 7
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                with lock_file.open('a+') as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    def release_soon():
+                        time.sleep(.5)
+                        fcntl.flock(held, fcntl.LOCK_UN)
+                    releaser = threading.Thread(target=release_soon)
+                    releaser.start()
+                    started = time.monotonic()
+                    admitted = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                    releaser.join()
+                    assert admitted.returncode == 0, admitted.stderr
+                    assert .4 <= time.monotonic() - started < 2.5
                 start = time.monotonic()
                 legacy = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
                 assert legacy.returncode == 0, legacy.stderr
@@ -1944,7 +1966,6 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 assert blocked.returncode != 0 and 'worker is unavailable' in blocked.stderr, blocked.stderr
                 abandoned_name = 'Interrupted allocation'
                 abandoned_task = 'AUTO_TIER_luna: resume allocation'
-                server_key = hashlib.sha256(str(Path(socket).resolve()).encode()).hexdigest()[:16]
                 fingerprint = json.dumps([server_key, primary['session'], primary['direction'],
                                           abandoned_name, abandoned_task, None, True, None, None],
                                          ensure_ascii=False, separators=(',', ':')).encode()
