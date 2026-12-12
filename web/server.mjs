@@ -39,7 +39,7 @@ import { Favorites } from './favorites.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-viewport.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
@@ -1068,7 +1068,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const target = request.searchParams.get('target');
       const options = await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
         { target: target === 'agent' ? 'agent' : 'managed' });
-      return json(res, normalizeLaunchOptions(options));
+      const dispatchPolicy = target === 'executor' && options.dispatchRouting === true && access(session).role === 'owner'
+        && await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
+          command: { command: 'dispatch-policy' } });
+      return json(res, { ...normalizeLaunchOptions(options), ...(dispatchPolicy && { dispatchPolicy }) });
     }
     if (path === '/api/workspace' && method === 'GET') {
       const result = await catalogs.read(request.searchParams.getAll('hide').slice(0, 4), () => {
@@ -1247,6 +1250,57 @@ export async function startServer({ local, localName, store, listen, origin, cer
         }
         before = String(page.next);
       }
+    }
+    if (['/api/kanban/dispatch-policy', '/api/kanban/dispatch-stats'].includes(path) && method === 'GET') {
+      requireOwner(session);
+      return json(res, await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
+        command: { command: path.split('/').at(-1) } }));
+    }
+    const dispatchTask = path.match(/^\/api\/kanban\/([1-9][0-9]*)\/dispatch$/);
+    if (dispatchTask && ['GET', 'POST'].includes(method)) {
+      requireOwner(session);
+      const id = Number(dispatchTask[1]);
+      if (!Number.isSafeInteger(id)) throw new Failure(400, 'Invalid task.');
+      const task = tasks ? await readSharedTask(session, id) : await local.request('kanban', { id });
+      if (!task.owner?.direction || task.state === 'done') throw new Failure(409, 'Choose an unfinished task with a direction owner.');
+      const origin = task.owner.node ?? 'local';
+      grantNode(session, origin, true);
+      if (task.executor) grantNode(session, task.executor.node ?? 'local', true);
+      if (method === 'GET') {
+        const target = request.searchParams.get('node') ?? origin;
+        if (target !== origin && !tasks) throw new Failure(409, 'Enable shared Tasks before choosing another machine.');
+        const { executors } = await requestNode(req, session, target, 'kanban-call', { mode: 'executors' });
+        return json(res, { executors: executors.filter((entry) => target !== origin || entry.direction === task.owner.direction),
+          ownerNode: origin, shared: Boolean(tasks) });
+      }
+      const input = await body(req);
+      const { node: target, pane, revision, action, preview, requestId, expectedThread,
+        tier, reason, cli, model, effort, speed, overrideReason } = input;
+      if (!Number.isSafeInteger(revision) || revision < 1 || !/^%[0-9]+$/.test(pane)
+          || !['assign', 'reassign', 'resume'].includes(action) || !['luna', 'terra', 'sol'].includes(tier)
+          || typeof preview !== 'boolean' || typeof reason !== 'string' || !reason.trim()
+          || !hasThread(expectedThread) || !hasThread(requestId)
+          || [cli, model, effort, speed, overrideReason].some((value) => value != null && typeof value !== 'string')) {
+        throw new Failure(400, 'Choose the next-stage tier, enter a reason and select its Executor.');
+      }
+      grantNode(session, target, true);
+      if (target !== origin && !tasks) throw new Failure(409, 'Enable shared Tasks before choosing another machine.');
+      const { thread } = await requestNode(req, session, origin, 'kanban-call', { mode: 'dispatch-owner', direction: task.owner.direction })
+        .catch((error) => {
+          if (isUnsupportedNodeOperation(error) || /Unsupported peer task operation|unknown variant/i.test(error.message)) {
+            throw new Failure(409, 'Update Workbench on the Owner’s machine before routing a graded assignment.');
+          }
+          throw error;
+        });
+      requireOwner(session);
+      grantNode(session, target, true);
+      const result = await taskHandoffs.run({
+        mode: 'run',
+        actor: { role: 'owner', direction: task.owner.direction, thread, title: 'Workbench administrator (' + actor(session) + ')' },
+        command: { command: 'route', id, node: target, pane, revision, action, preview, requestId, expectedThread,
+          tier, reason, cli, model, effort, speed, overrideReason },
+      }, origin === 'local' ? undefined : origin);
+      return json(res, result);
     }
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {

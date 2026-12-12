@@ -17,6 +17,7 @@ import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBE
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchForm } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
@@ -4209,6 +4210,7 @@ function taskDetail(task, heading, split = false) {
     href: split ? taskHref : kanbanTaskHref,
     readTask: (id) => api('/api/kanban/' + id),
     adjustStatus: accessRole === 'owner' ? showTaskStatusEditor : null,
+    routeTask: accessRole === 'owner' ? showTaskDispatch : null,
     isCurrent: () => signedIn && !disconnected && (split
       ? route === 'kanban' && taskSelection === String(task.id)
       : kanbanTaskSheet.isOpen),
@@ -4235,6 +4237,27 @@ function taskDetail(task, heading, split = false) {
       return body;
     },
   });
+}
+
+function showTaskDispatch(task, trigger, reload) {
+  const ownerNode = task.owner.node ?? 'local';
+  const executorNode = task.executor?.node ?? ownerNode;
+  const hosts = machines.filter(({ id, state }) => state === 'online'
+    && (sharedDirections || id === ownerNode));
+  if (!hosts.some(({ id }) => id === executorNode)) {
+    hosts.unshift({ id: executorNode, name: machineName(executorNode) });
+  }
+  const path = '/api/kanban/' + task.id + '/dispatch';
+  const form = dispatchForm({ task, hosts, t,
+    request: (method, input) => method === 'GET' ? api(pathWith(path, input)) : api(path, method, input),
+    cancel: () => mainSheet.close(),
+    saved(updated) {
+      if (form.isConnected) mainSheet.close();
+      void reload(updated);
+      void refresh(true);
+    },
+  });
+  showSheet(t('dispatchTask'), [form], { trigger });
 }
 
 function showTaskStatusEditor(task, trigger, reload) {

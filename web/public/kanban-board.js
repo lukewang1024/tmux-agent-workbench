@@ -1,6 +1,7 @@
 import { AgentRole, agentRoleLabel, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchProfileLabel, dispatchTierLabel } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 
 export function taskHref(id) { return id ? '/tasks/' + id : '/tasks'; }
 
@@ -95,7 +96,7 @@ function taskTime(timestamp, formatTime) {
 
 export function kanbanTaskDetails(id, {
   t, readTask, updateConfirmation, openRequester, openAssignee, machineName, renderText, formatTime, setTitle, href = kanbanTaskHref,
-  adjustStatus, isCurrent = () => true,
+  adjustStatus, routeTask, isCurrent = () => true,
 }) {
   const panel = make('div', 'kanban-task-details');
   panel.dataset.noTooltip = '';
@@ -117,6 +118,18 @@ export function kanbanTaskDetails(id, {
     if (showStatus) meta.append(make('span', '', taskStateLabel(t, entry.state)));
     item.append(meta);
     if (entry.note && !skipNote) item.append(renderText(entry.note));
+    if (entry.dispatch) {
+      const receipt = entry.dispatch;
+      const profile = dispatchProfileLabel(receipt.actual);
+      const recommended = dispatchProfileLabel(receipt.recommended);
+      item.append(make('p', '', t('dispatchReceipt', {
+        tier: dispatchTierLabel(receipt.tier), profile,
+      })), make('p', '', receipt.reason));
+      if (recommended !== profile) item.append(make('p', '', t('dispatchRecommendation', { profile: recommended })));
+      if (receipt.overrideReason) item.append(make('p', '', t('dispatchOverrideReceipt', {
+        reason: receipt.overrideReason,
+      })));
+    }
     return item;
   }
 
@@ -133,6 +146,9 @@ export function kanbanTaskDetails(id, {
     if (adjustStatus && Number.isSafeInteger(task.revision)) {
       header.append(button(t('kanbanAdjustStatus'), 'plain', (event) =>
         adjustStatus(task, event.currentTarget, refresh)));
+    }
+    if (routeTask && task.owner && task.state !== 'done' && Number.isSafeInteger(task.revision)) {
+      header.append(button(t('dispatchTask'), 'plain', (event) => routeTask(task, event.currentTarget, refresh)));
     }
     const grid = make('div', 'kanban-task-layout');
     const main = make('div', 'kanban-task-content');
@@ -187,6 +203,7 @@ export function kanbanTaskDetails(id, {
       const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
         delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated',
         'status-corrected': 'kanbanEventStatusCorrected',
+        'dispatch-routed': 'dispatchEventRouted',
         'execution-idle': 'kanbanExecutionIdle',
         'executor-unavailable': task.executor ? 'kanbanExecutorUnavailable' : 'kanbanOwnerUnavailable' };
       for (const entry of history) {

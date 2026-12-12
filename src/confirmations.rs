@@ -160,7 +160,10 @@ impl Board {
         let participants = direction::confirmation_participants(paths, server)?;
         // Serialize an answer request with local assignment changes, so the
         // outgoing Executor cannot create a request after the handoff check.
-        let _task = task_id.map(|id| kanban::lock_task(paths, id)).transpose()?;
+        let _task_lock = match task_id {
+            Some(id) if !kanban::on_task_connector(paths)? => Some(kanban::lock_task(paths, id)?),
+            _ => None,
+        };
         let shared_task = match task_id {
             Some(id) => {
                 kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?

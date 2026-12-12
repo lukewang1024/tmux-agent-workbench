@@ -66,6 +66,7 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
         Command::Assign { node, .. }
         | Command::Delegate { node, .. }
         | Command::Reassign { node, .. }
+        | Command::Route { node, .. }
         | Command::Executors { node } => node.as_deref(),
         _ => None,
     };
@@ -75,8 +76,10 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     match route(paths)? {
         Some(Route::Connector) => Ok(true),
         Some(Route::Gateway) => Ok(requested.is_some_and(|node| node != "local")
-            || matches!(command, Command::Directions | Command::Reassign { .. })
-                && bridge_socket(paths).exists()),
+            || matches!(
+                command,
+                Command::Directions | Command::Reassign { .. } | Command::Route { .. }
+            ) && bridge_socket(paths).exists()),
         None if requested.is_some_and(|node| node != "local") => {
             Err("enable the shared Tasks gateway before choosing another machine".into())
         }
@@ -90,6 +93,7 @@ pub(super) struct Inputs {
     pub executor: Option<Executor>,
     pub node: Option<String>,
     pub previous_executor_checked: bool,
+    pub dispatch: Option<routing::Target>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,6 +107,8 @@ pub(super) enum Request {
         executor: Option<Executor>,
         #[serde(default)]
         previous_executor_checked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<routing::Target>,
     },
     Confirm {
         actor: Actor,
@@ -116,6 +122,19 @@ pub(super) enum Request {
     Executor {
         pane: String,
         direction: Option<Uuid>,
+    },
+    DispatchTarget {
+        pane: String,
+        direction: Option<Uuid>,
+    },
+    DispatchAuthorize {
+        actor: Actor,
+        task: u64,
+        #[serde(rename = "requestId")]
+        request_id: Option<Uuid>,
+    },
+    DispatchOwner {
+        direction: Uuid,
     },
     Confirmations {
         task: u64,
@@ -182,6 +201,7 @@ impl Request {
             owner: None,
             executor: None,
             previous_executor_checked: false,
+            dispatch: None,
         }
     }
 
@@ -345,6 +365,17 @@ fn pending_handoffs<'a>(
         .filter(|receipt| receipt.committed(board))
         .flat_map(|receipt| &receipt.pending);
     local.chain(cross)
+}
+
+pub(super) fn has_pending_executor_handoff(
+    paths: &Paths,
+    board: &State,
+    task: u64,
+    executor: Uuid,
+) -> Result<bool, String> {
+    let transfers = read_executor_transfers(paths)?;
+    Ok(pending_handoffs(board, &transfers)
+        .any(|notice| notice.thread == Some(executor) && (notice.task == task || notice.task == 0)))
 }
 
 fn handoff(
@@ -887,6 +918,7 @@ fn set_status(
             note: Some(note),
             actor_address: None,
             previous_executor: None,
+            dispatch: None,
         });
         Ok(true)
     })?;
@@ -904,6 +936,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             owner,
             executor,
             previous_executor_checked,
+            dispatch,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -919,6 +952,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     executor,
                     node: None,
                     previous_executor_checked,
+                    dispatch,
                 },
             )
         }
@@ -944,6 +978,37 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             direction,
             &pane
         )?)),
+        Request::DispatchTarget { pane, direction } => Ok(json!(routing::Target::inspect(
+            paths,
+            tmux()?,
+            direction,
+            &pane
+        )?)),
+        Request::DispatchAuthorize {
+            actor,
+            task,
+            request_id,
+        } => {
+            validate_actor(&actor)?;
+            let board: State = state_file::read(&board_path(paths))?;
+            let card = board
+                .tasks
+                .get(&task)
+                .filter(|card| card.primary(&actor))
+                .ok_or("only this task's direction owner can route it")?;
+            let recorded = request_id.is_some_and(|id| {
+                card.history.iter().any(|event| {
+                    event
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.request_id == id)
+                })
+            });
+            Ok(json!({ "executor": card.executor, "recorded": recorded }))
+        }
+        Request::DispatchOwner { direction } => {
+            Ok(json!({ "thread": direction::kanban_owner_thread(paths, tmux()?, direction)? }))
+        }
         Request::Confirmations { task } => {
             let items = crate::confirmations::Board::new(paths, tmux()?)
                 .for_task(task, None)?

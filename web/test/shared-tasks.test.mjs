@@ -797,3 +797,65 @@ test('cross-node continuation checks the old node and resolves only the selected
   assert.deepEqual(peerCalls.at(-1), { node: 'next-node', mode: 'executor', pane: '%17' });
   assert.equal(localCalls.find((call) => call.command?.command === 'reassign').previous_executor_checked, true);
 });
+
+test('graded routing checks the task ACL and obtains settings from the target connector', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const thread = randomUUID();
+  const requestId = randomUUID();
+  const observation = { executor: { thread, direction }, idle: true, models: [],
+    actual: { cli: 'codex', model: 'gpt-6.1-terra', effort: 'high', speed: 'standard' } };
+  const calls = [];
+  let recorded = false;
+  let deny = false;
+  let old = false;
+  let pumps = 0;
+  const local = {
+    async kanbanCall(input) {
+      if (input.mode === 'pending') { pumps++; return { deliveries: [] }; }
+      calls.push(['local', input]);
+      if (input.mode === 'dispatch-authorize') {
+        if (deny) throw new Failure(403, 'Only the Owner can route.');
+        return { recorded };
+      }
+      return input;
+    },
+  };
+  const gateway = new SharedTasks(local, (node) => ({
+    request(method, input) {
+      assert.equal(method, 'kanban-call');
+      requirePeerTaskCall(input, node);
+      calls.push([node, input]);
+      if (old) throw new Failure(400, 'Unsupported peer task operation.');
+      return observation;
+    },
+  }), () => [], directory);
+  t.after(() => gateway.stop());
+  const identity = { role: 'owner', title: 'Owner', direction, thread };
+  const command = { command: 'route', id: 123, revision: 8, node: 'next', pane: '%42',
+    action: 'assign', expectedThread: thread, requestId, tier: 'terra', reason: 'Review the evidence.' };
+  const input = { mode: 'run', actor: identity, command, dispatch: { actual: 'spoofed from caller' } };
+  deny = true;
+  await assert.rejects(gateway.run(input, 'source'), /Only the Owner/);
+  assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [['local', 'dispatch-authorize']]);
+  old = true;
+  deny = false;
+  await assert.rejects(gateway.run(input, 'source'), /Update the target Workbench Connector and Core/);
+  assert.equal(calls.splice(0).some(([, call]) => call.mode === 'run'), false);
+  old = false;
+  const result = await gateway.run(input, 'source');
+  assert.deepEqual(result.dispatch, observation);
+  assert.equal(result.actor.node, 'source');
+  assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [
+    ['local', 'dispatch-authorize'], ['next', 'dispatch-target'], ['local', 'run'],
+  ]);
+  recorded = true;
+  const retry = await gateway.run(input, 'source');
+  assert.equal(retry.dispatch, undefined);
+  assert.deepEqual(calls.map(([node, call]) => [node, call.mode]), [['local', 'dispatch-authorize'], ['local', 'run']]);
+  recorded = false;
+  await eventually(() => pumps > 0);
+  const beforeResume = pumps;
+  await gateway.run({ ...input, command: { ...command, action: 'resume' } }, 'source');
+  assert.equal(pumps, beforeResume);
+});

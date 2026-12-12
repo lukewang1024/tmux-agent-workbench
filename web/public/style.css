@@ -843,6 +843,8 @@ a.sheet-row { color: inherit; text-decoration: none; }
 }
 .workspace-form label, .pane-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 650; }
 .workspace-form :is(.picker-button, input, textarea, select), .pane-form input { width: 100%; min-width: 0; min-height: 37px; padding: 5px 7px; border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); }
+.workspace-form .dispatch-override { display: flex; align-items: center; gap: 8px; }
+.workspace-form .dispatch-override input { width: 1rem; min-height: 1rem; padding: 0; }
 .sheet-note { color: var(--muted); font-size: 12px; }
 .chat-queue-items { margin: 0; padding-inline-start: 23px; }
 .chat-queue-items > li { padding: 5px 3px; }

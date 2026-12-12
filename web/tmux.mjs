@@ -7,6 +7,7 @@ import { mkdir, readFile, readlink, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
 import { readAntigravityTurn } from './antigravity-session.mjs';
@@ -333,9 +334,14 @@ export class LocalNode {
     const socket = useTmux && await this.socketPath().catch((error) => {
       if (!optionalTmux) throw error;
     });
+    const env = {
+      ...this.env,
+      ...(socket && { TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket }),
+      TMUX_AGENT_WORKBENCH_WEB_DIR: fileURLToPath(new URL('.', import.meta.url)),
+      TMUX_AGENT_WORKBENCH_NODE: process.execPath,
+    };
     const command = run(this.core, args, {
-      env: socket ? { ...this.env, TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket } : this.env,
-      timeout: 8000, maxBuffer: 4 * 1024 * 1024,
+      env, timeout: 8000, maxBuffer: 4 * 1024 * 1024,
     });
     const stdin = command.child.stdin;
     stdin.on('error', () => {});
@@ -2743,6 +2749,7 @@ export class LocalNode {
       case 'close-target': return this.closeTarget(args);
       case 'sidebar-sort': return this.setSort(args.sort);
       case 'launch-options': return this.launchOptions(args);
+      case 'kanban-call': return this.kanbanCall(args);
       case 'launch': return this.launch(args);
       case 'add-subdirection': return this.addSubdirection(args);
       case 'move-agent': return this.moveAgent(args);
