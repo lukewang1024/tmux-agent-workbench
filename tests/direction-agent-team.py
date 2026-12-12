@@ -1929,10 +1929,29 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 bad_pane = json.loads(bad.stdout)[0]['pane']
                 bad_directory = Path(tmux('show-options', '-pqv', '-t', bad_pane,
                                           '@workbench_direction_launch_dir'))
-                wait(lambda: json.loads((bad_directory / 'legacy-launch.json').read_text())['phase'] == 'failed',
-                     'invalid legacy provider did not fail visibly')
+                bad_file = bad_directory / 'legacy-launch.json'
+                wait(lambda: json.loads(bad_file.read_text())['phase'] == 'retryable',
+                     'invalid legacy provider did not retain a safe retry')
+                before_bad_retry = json.loads(bad_file.read_text())
+                def worker_exited(pid):
+                    status = run(['ps', '-o', 'stat=', '-p', str(pid)])
+                    return status.returncode != 0 or status.stdout.strip().startswith('Z')
+                wait(lambda: worker_exited(before_bad_retry['worker_pid']), 'failed worker did not exit')
+                retry_fault_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'before-spawn'}
+                retry_fault = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=retry_fault_env)
+                assert retry_fault.returncode != 0 and 'worker was not spawned' in retry_fault.stderr, retry_fault.stderr
+                assert json.loads(bad_file.read_text())['phase'] == 'retryable'
+                assert tmux('display-message', '-p', '-t', bad_pane, '#{window_name}').startswith('retry ')
                 bad_retry = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
-                assert bad_retry.returncode != 0 and 'launch is failed' in bad_retry.stderr, bad_retry.stderr
+                assert bad_retry.returncode == 0 and json.loads(bad_retry.stdout)[0]['pane'] == bad_pane, bad_retry.stderr
+                wait(lambda: (value := json.loads(bad_file.read_text()))['phase'] == 'retryable'
+                     and value['token'] != before_bad_retry['token'], 'safe retry was not completed')
+                after_bad_retry = json.loads(bad_file.read_text())
+                assert after_bad_retry['pid'] == before_bad_retry['pid']
+                wait(lambda: worker_exited(after_bad_retry['worker_pid']), 'safe retry worker did not exit')
+                tmux('kill-pane', '-t', bad_pane)
+                after_closed = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
+                assert after_closed.returncode != 0 and 'previous matching Executor' in after_closed.stderr, after_closed.stderr
                 restart_args = ['direction', 'add-subdirection', '--session', primary['session'],
                                 '--direction', primary['direction'], '--name', 'Legacy crashed classifier',
                                 '--message', 'AUTO_TIER_luna: resume once']
@@ -1973,7 +1992,54 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 }))
                 time.sleep(.2)
                 blocked = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
-                assert blocked.returncode != 0 and 'worker is unavailable' in blocked.stderr, blocked.stderr
+                assert blocked.returncode != 0 and 'worker cannot be verified' in blocked.stderr, blocked.stderr
+                uncertain_file.write_text(json.dumps({**uncertain_state, 'phase': 'starting'}))
+                blocked_start = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert blocked_start.returncode != 0 and 'startup may have progressed' in blocked_start.stderr, blocked_start.stderr
+                (uncertain_dir / 'pending-launch.json').unlink()
+                uncertain_file.write_text(json.dumps({**uncertain_state, 'phase': 'queued',
+                                                       'worker_pid': None, 'worker_started_at': None}))
+                unverified = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert unverified.returncode != 0 and 'worker cannot be verified' in unverified.stderr, unverified.stderr
+                uncertain_file.write_text(json.dumps({**uncertain_state, 'phase': 'retryable',
+                                                       'worker_pid': None, 'worker_started_at': None,
+                                                       'worker_not_started': True}))
+                known_unstarted = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert known_unstarted.returncode == 0 and json.loads(known_unstarted.stdout)[0]['pane'] == uncertain_pane, known_unstarted.stderr
+                def pane_named(fragment):
+                    rows = tmux('list-panes', '-s', '-t', primary['session'], '-F', '#{pane_id}\t#{window_name}')
+                    return next((row.split('\t', 1)[0] for row in rows.splitlines() if fragment in row), None)
+                fault_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                              '--direction', primary['direction'], '--name', 'Spawn fault fixture',
+                              '--message', 'AUTO_TIER_luna: retry after startup fault']
+                fault_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'before-spawn'}
+                fault = run(['node', '-e', single_node, core, json.dumps(fault_args)], env=fault_env)
+                assert fault.returncode != 0 and 'worker was not spawned' in fault.stderr, fault.stderr
+                fault_pane = wait(lambda: pane_named('Spawn fault fixture'), 'spawn fault pane missing')
+                fault_dir = Path(tmux('show-options', '-pqv', '-t', fault_pane, '@workbench_direction_launch_dir'))
+                fault_state = json.loads((fault_dir / 'legacy-launch.json').read_text())
+                assert fault_state['phase'] == 'retryable' and fault_state['worker_not_started']
+                assert tmux('display-message', '-p', '-t', fault_pane, '#{window_name}').startswith('retry ')
+                fixed = run(['node', '-e', single_node, core, json.dumps(fault_args)], env=legacy_env)
+                assert fixed.returncode == 0 and json.loads(fixed.stdout)[0]['pane'] == fault_pane, fixed.stderr
+                wait(lambda: tmux('show-options', '-pqv', '-t', fault_pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'spawn fault was not recovered')
+                identity_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                 '--direction', primary['direction'], '--name', 'Worker identity fault',
+                                 '--message', 'AUTO_TIER_luna: do not replay']
+                identity_env = {**legacy_env, 'WORKBENCH_TEST_LEGACY_WORKER_FAULT': 'identity-unavailable'}
+                identity = run(['node', '-e', single_node, core, json.dumps(identity_args)], env=identity_env)
+                assert identity.returncode != 0 and 'worker identity unavailable' in identity.stderr, identity.stderr
+                identity_pane = wait(lambda: pane_named('Worker identity fault'), 'identity fault pane missing')
+                identity_dir = Path(tmux('show-options', '-pqv', '-t', identity_pane, '@workbench_direction_launch_dir'))
+                identity_state = json.loads((identity_dir / 'legacy-launch.json').read_text())
+                assert identity_state['phase'] == 'uncertain' and not identity_state['worker_not_started']
+                assert tmux('display-message', '-p', '-t', identity_pane, '#{window_name}').startswith('inspect ')
+                time.sleep(.3)
+                assert not (identity_dir / 'pending-launch.json').exists()
+                blocked_identity = run(['node', '-e', single_node, core, json.dumps(identity_args)], env=legacy_env)
+                assert blocked_identity.returncode != 0 and 'launch is uncertain' in blocked_identity.stderr, blocked_identity.stderr
                 abandoned_name = 'Interrupted allocation'
                 abandoned_task = 'AUTO_TIER_luna: resume allocation'
                 fingerprint = json.dumps([server_key, primary['session'], primary['direction'],

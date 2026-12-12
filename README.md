@@ -907,9 +907,13 @@ reuse the launch while it is starting. Once delivery is recorded complete, an
 identical request creates another Executor immediately. The old protocol cannot
 distinguish a retry after completion from an intentional new launch; inspect the
 original pane before retrying if the response was lost. A request with an
-uncertain delivery remains protected and requires inspection. A starting
-pane is not proof that its task has run. If the pane needs login or startup
-input, resolve it and run `direction finish-launch --pane PANE`.
+uncertain delivery remains protected and requires inspection. If preparation
+failed before Agent startup, fix its cause and retry the same request to reuse
+the retained pane. For an uncertain startup, inspect its private
+`legacy-launch.json` and `pending-launch.json`; after confirming nothing was
+sent, use a new request ID or a different name. A starting pane is not proof
+that its task has run. If it needs login or startup input, resolve it and run
+`direction finish-launch --pane PANE`.
 
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \

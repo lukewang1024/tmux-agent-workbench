@@ -1183,26 +1183,42 @@ fn launch_process_definitely_gone(pid: u32) -> bool {
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-fn spawn_legacy_worker(pane: &str, token: Uuid) -> Result<(u32, u64), String> {
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let child = crate::command::new(executable.to_str().ok_or("invalid Core executable path")?)
-        .args([
-            "direction",
-            "legacy-launch-worker",
-            "--pane",
-            pane,
-            "--token",
-            &token.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|error| error.to_string())?;
+// The boolean says whether the worker is known not to have been spawned.
+fn spawn_legacy_worker(pane: &str, token: Uuid) -> Result<(u32, u64), (bool, String)> {
+    #[cfg(debug_assertions)]
+    if std::env::var("WORKBENCH_TEST_LEGACY_WORKER_FAULT").as_deref() == Ok("before-spawn") {
+        return Err((true, "fixture: worker was not spawned".into()));
+    }
+    let executable = std::env::current_exe().map_err(|error| (true, error.to_string()))?;
+    let child = crate::command::new(
+        executable
+            .to_str()
+            .ok_or((true, "invalid Core executable path".into()))?,
+    )
+    .args([
+        "direction",
+        "legacy-launch-worker",
+        "--pane",
+        pane,
+        "--token",
+        &token.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .process_group(0)
+    .spawn()
+    .map_err(|error| (true, error.to_string()))?;
+    #[cfg(debug_assertions)]
+    if std::env::var("WORKBENCH_TEST_LEGACY_WORKER_FAULT").as_deref() == Ok("identity-unavailable")
+    {
+        return Err((false, "fixture: worker identity unavailable".into()));
+    }
     let pid = child.id();
-    let started = launch_process_started_at(pid)
-        .ok_or("Could not identify the launch worker; inspect the reserved pane")?;
+    let started = launch_process_started_at(pid).ok_or((
+        false,
+        "Could not identify the launch worker; inspect the reserved pane".into(),
+    ))?;
     Ok((pid, started))
 }
 
@@ -1310,24 +1326,9 @@ fn start_legacy_launch(
                     );
                 }
                 if state.phase == "complete" {
-                    let current = tmux(
-                        &tmux_command,
-                        &["display-message", "-p", "-t", &saved.pane, "#{pane_pid}"],
-                    )?
-                    .parse::<u32>()
-                    .ok();
-                    if current == state.agent_pid
-                        && state.agent_started_at.is_some()
-                        && current.and_then(launch_process_started_at) == state.agent_started_at
-                        && current.is_some()
-                    {
-                        return Ok(saved.pane);
-                    }
-                    return Err(
-                        "The earlier Executor process changed; inspect it before retrying".into(),
-                    );
+                    return Err("The completed Executor record could not be verified; inspect its launch record before starting a separate request".into());
                 }
-                if matches!(state.phase.as_str(), "queued" | "classifying") {
+                if matches!(state.phase.as_str(), "queued" | "classifying" | "retryable") {
                     let placeholder = tmux(
                         &tmux_command,
                         &["display-message", "-p", "-t", &saved.pane, "#{pane_pid}"],
@@ -1345,18 +1346,19 @@ fn start_legacy_launch(
                                 && !launch_process_definitely_gone(pid)
                         },
                     ) {
+                        if state.phase == "retryable" {
+                            return Err("The previous preparation failed; wait for its worker to exit, then retry the same request".into());
+                        }
                         return Ok(saved.pane);
                     }
-                    let definitely_gone =
-                        state.worker_pid.is_some_and(launch_process_definitely_gone);
+                    let definitely_gone = state.worker_pid.map_or(
+                        state.phase == "retryable" && state.worker_not_started,
+                        launch_process_definitely_gone,
+                    );
                     let pending: Option<PendingLaunch> = crate::state_file::read(
                         &std::path::Path::new(&directory).join("pending-launch.json"),
                     )?;
-                    if definitely_gone
-                        && !pending
-                            .as_ref()
-                            .is_some_and(|pending| pending.phase == "delivering")
-                    {
+                    if definitely_gone && pending.is_none() {
                         let token = Uuid::new_v4();
                         crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
                             let current = value
@@ -1370,23 +1372,132 @@ fn start_legacy_launch(
                             }
                             current.token = token;
                             current.phase = "queued".into();
+                            current.error = None;
                             current.worker_pid = None;
                             current.worker_started_at = None;
+                            current.worker_not_started = false;
                             Ok(())
                         })?;
-                        let (worker_pid, worker_started_at) =
-                            spawn_legacy_worker(&saved.pane, token)?;
+                        let retry_title = format!("retry {} · {}", saved.pane, state.name);
+                        let inspect_title = format!("inspect {} · {}", saved.pane, state.name);
+                        let current_title = tmux(
+                            &tmux_command,
+                            &["display-message", "-p", "-t", &saved.pane, "#{window_name}"],
+                        );
+                        if current_title.as_deref() == Ok(retry_title.as_str())
+                            || current_title.as_deref() == Ok(state.name.as_str())
+                        {
+                            let _ = tmux(
+                                &tmux_command,
+                                &["rename-window", "-t", &saved.pane, &inspect_title],
+                            );
+                        }
+                        let (worker_pid, worker_started_at) = match spawn_legacy_worker(
+                            &saved.pane,
+                            token,
+                        ) {
+                            Ok(worker) => worker,
+                            Err((not_started, error)) => {
+                                if not_started {
+                                    crate::state_file::update::<Option<LegacyLaunch>, _>(
+                                        &file,
+                                        |value| {
+                                            let current = value
+                                                .as_mut()
+                                                .ok_or("The Executor launch record is missing")?;
+                                            if current.token != token
+                                                || current.phase != "queued"
+                                                || current.worker_pid.is_some()
+                                            {
+                                                return Err("The Executor launch changed; inspect it before retrying".into());
+                                            }
+                                            current.phase = "retryable".into();
+                                            current.worker_pid = state.worker_pid;
+                                            current.worker_started_at = state.worker_started_at;
+                                            current.worker_not_started = state.worker_pid.is_none();
+                                            current.error = Some(error.clone());
+                                            Ok(())
+                                        },
+                                    )?;
+                                    if tmux(
+                                        &tmux_command,
+                                        &[
+                                            "display-message",
+                                            "-p",
+                                            "-t",
+                                            &saved.pane,
+                                            "#{window_name}",
+                                        ],
+                                    )
+                                    .as_deref()
+                                        == Ok(inspect_title.as_str())
+                                    {
+                                        let _ = tmux(
+                                            &tmux_command,
+                                            &["rename-window", "-t", &saved.pane, &retry_title],
+                                        );
+                                    }
+                                }
+                                return Err(if not_started {
+                                    format!(
+                                        "Could not start the Executor worker: {error}. Resolve the cause and retry the same request."
+                                    )
+                                } else {
+                                    format!(
+                                        "The Executor worker identity is uncertain: {error}. Inspect the pane and launch record; if no task was sent, use a new request ID or a different name."
+                                    )
+                                });
+                            }
+                        };
                         crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
                             let current = value
                                 .as_mut()
                                 .ok_or("The Executor launch record is missing")?;
+                            if current.token != token || current.phase != "queued" {
+                                return Err(
+                                    "The Executor launch changed; inspect it before retrying"
+                                        .into(),
+                                );
+                            }
                             current.worker_pid = Some(worker_pid);
                             current.worker_started_at = Some(worker_started_at);
                             Ok(())
                         })?;
+                        if tmux(
+                            &tmux_command,
+                            &["display-message", "-p", "-t", &saved.pane, "#{window_name}"],
+                        )
+                        .as_deref()
+                            == Ok(inspect_title.as_str())
+                        {
+                            let _ = tmux(
+                                &tmux_command,
+                                &["rename-window", "-t", &saved.pane, &state.name],
+                            );
+                        }
                         return Ok(saved.pane);
                     }
-                    return Err("The Executor startup worker is unavailable; inspect its pane and launch record before retrying".into());
+                    return Err("The Executor startup worker cannot be verified; inspect its pane and launch record. If no task was sent, start a separate request with a new request ID or a different name".into());
+                }
+                if state.phase == "starting" {
+                    let live = tmux(
+                        &tmux_command,
+                        &["display-message", "-p", "-t", &saved.pane, "#{pane_pid}"],
+                    )
+                    .ok()
+                    .and_then(|value| value.parse::<u32>().ok());
+                    let same_placeholder = live == Some(state.pid)
+                        && launch_process_started_at(state.pid) == Some(state.started_at);
+                    if state.worker_pid.zip(state.worker_started_at).is_some_and(
+                        |(pid, started)| {
+                            launch_process_started_at(pid) == Some(started)
+                                && !launch_process_definitely_gone(pid)
+                        },
+                    ) && same_placeholder
+                    {
+                        return Ok(saved.pane);
+                    }
+                    return Err("The Executor startup may have progressed; inspect the pane and pending delivery. If no task was sent, start a separate request with a new request ID or a different name".into());
                 }
                 if state.phase == "waiting" {
                     return Err(format!(
@@ -1395,7 +1506,7 @@ fn start_legacy_launch(
                     ));
                 }
                 return Err(format!(
-                    "The earlier Executor launch is {}. Inspect its pane and launch record before retrying.",
+                    "The earlier Executor launch is {}. Inspect its pane and launch record; if no task was sent, start a separate request with a new request ID or a different name.",
                     state.phase
                 ));
             }
@@ -1496,6 +1607,7 @@ fn start_legacy_launch(
             error: None,
             worker_pid: None,
             worker_started_at: None,
+            worker_not_started: false,
             agent_pid: None,
             agent_started_at: None,
             finished_at: None,
@@ -1542,29 +1654,104 @@ fn start_legacy_launch(
             });
             Ok(())
         })?;
-        let (worker_pid, worker_started_at) = spawn_legacy_worker(&pane, token)?;
+        let inspect_title = format!("inspect {pane} · {name}");
+        if tmux(
+            &tmux_command,
+            &["display-message", "-p", "-t", &pane, "#{window_name}"],
+        )
+        .as_deref()
+            == Ok(name)
+        {
+            let _ = tmux(
+                &tmux_command,
+                &["rename-window", "-t", &pane, &inspect_title],
+            );
+        }
+        let (worker_pid, worker_started_at) = match spawn_legacy_worker(&pane, token) {
+            Ok(worker) => worker,
+            Err((not_started, error)) => {
+                if not_started {
+                    crate::state_file::update::<Option<LegacyLaunch>, _>(
+                        &std::path::Path::new(directory).join("legacy-launch.json"),
+                        |value| {
+                            let state = value
+                                .as_mut()
+                                .ok_or("The Executor launch record is missing")?;
+                            if state.token != token
+                                || state.phase != "queued"
+                                || state.worker_pid.is_some()
+                            {
+                                return Err(
+                                    "The Executor launch changed; inspect it before retrying"
+                                        .into(),
+                                );
+                            }
+                            state.phase = "retryable".into();
+                            state.worker_not_started = true;
+                            state.error = Some(error.clone());
+                            Ok(())
+                        },
+                    )?;
+                }
+                return Err(error);
+            }
+        };
         crate::state_file::update::<Option<LegacyLaunch>, _>(
             &std::path::Path::new(directory).join("legacy-launch.json"),
             |value| {
                 let state = value
                     .as_mut()
                     .ok_or("The reserved Executor launch is unavailable")?;
+                if state.token != token || state.phase != "queued" {
+                    return Err("The Executor launch changed; inspect it before retrying".into());
+                }
                 state.worker_pid = Some(worker_pid);
                 state.worker_started_at = Some(worker_started_at);
                 Ok(())
             },
         )?;
+        if tmux(
+            &tmux_command,
+            &["display-message", "-p", "-t", &pane, "#{window_name}"],
+        )
+        .as_deref()
+            == Ok(inspect_title.as_str())
+        {
+            let _ = tmux(&tmux_command, &["rename-window", "-t", &pane, name]);
+        }
         Ok::<(), String>(())
     })();
     if let Err(error) = setup {
         let state_file = std::path::Path::new(directory).join("legacy-launch.json");
         let _ = crate::state_file::update::<Option<LegacyLaunch>, _>(&state_file, |value| {
             if let Some(state) = value {
-                state.phase = "failed".into();
+                if state.phase != "retryable" {
+                    state.phase = "uncertain".into();
+                }
                 state.error = Some(error.clone());
             }
             Ok(())
         });
+        let current: Option<LegacyLaunch> =
+            crate::state_file::read(&state_file).unwrap_or_default();
+        if let Some(state) = current {
+            let action = if state.phase == "retryable" {
+                "retry"
+            } else {
+                "inspect"
+            };
+            let inspect_title = format!("inspect {pane} · {name}");
+            let current_title = tmux(
+                &tmux_command,
+                &["display-message", "-p", "-t", &pane, "#{window_name}"],
+            );
+            if current_title.as_deref() == Ok(name)
+                || current_title.as_deref() == Ok(inspect_title.as_str())
+            {
+                let title = format!("{action} {pane} · {name}");
+                let _ = tmux(&tmux_command, &["rename-window", "-t", &pane, &title]);
+            }
+        }
         return Err(error);
     }
     Ok(pane)
@@ -1640,6 +1827,18 @@ pub fn legacy_launch_worker(
         )?;
         let guard = lock(paths, server)?;
         verify_direction(&tmux_command, &state.session, &state.direction)?;
+        // Persist the boundary before anything can respawn an Agent with a
+        // prompt. A crash from here on is not automatically replayable.
+        crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
+            let current = value
+                .as_mut()
+                .ok_or("The Executor launch record is missing")?;
+            if current.token != token || current.phase != "classifying" {
+                return Err("The Executor launch changed; inspect it before retrying".into());
+            }
+            current.phase = "starting".into();
+            Ok(())
+        })?;
         start_member(
             paths,
             &tmux_command,
@@ -1666,6 +1865,8 @@ pub fn legacy_launch_worker(
     })();
     let pending: Option<PendingLaunch> =
         crate::state_file::read(&path.join("pending-launch.json"))?;
+    let pre_start = crate::state_file::read::<Option<LegacyLaunch>>(&file)?
+        .is_some_and(|current| current.token == token && current.phase == "classifying");
     let (phase, error) = match &outcome {
         Ok(()) => ("complete", None),
         Err(error)
@@ -1675,6 +1876,7 @@ pub fn legacy_launch_worker(
         {
             ("waiting", Some(error.clone()))
         }
+        Err(error) if pre_start && pending.is_none() => ("retryable", Some(error.clone())),
         Err(error) => ("failed", Some(error.clone())),
     };
     let agent_pid = if outcome.is_ok() {
@@ -1692,6 +1894,9 @@ pub fn legacy_launch_worker(
         let current = value
             .as_mut()
             .ok_or("The reserved Executor launch is unavailable")?;
+        if current.token != token {
+            return Err("The reserved Executor launch changed; inspect it before retrying".into());
+        }
         if current.phase == "complete" {
             return Ok(true);
         }
@@ -1713,6 +1918,49 @@ pub fn legacy_launch_worker(
         return Ok(());
     }
     if let Err(error) = outcome {
+        if phase == "retryable" {
+            let notice = format!(
+                "Executor {pane} preparation failed before launch: {error}. Resolve the cause, then retry the same request."
+            );
+            let _ = crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
+                if !value
+                    .as_ref()
+                    .is_some_and(|current| current.token == token && current.phase == "retryable")
+                {
+                    return Ok(());
+                }
+                let current_name = tmux(
+                    &tmux_command,
+                    &["display-message", "-p", "-t", pane, "#{window_name}"],
+                );
+                let inspect_title = format!("inspect {pane} · {}", state.name);
+                if current_name.as_deref() == Ok(state.name.as_str())
+                    || current_name.as_deref() == Ok(inspect_title.as_str())
+                {
+                    let title = format!("retry {pane} · {}", state.name);
+                    let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
+                }
+                let _ = tmux(
+                    &tmux_command,
+                    &[
+                        "set-option",
+                        "-p",
+                        "-t",
+                        pane,
+                        "@workbench_direction_launch_error",
+                        &notice,
+                    ],
+                );
+                let _ = tmux(
+                    &tmux_command,
+                    &["display-message", "-d", "15000", "-t", pane, &notice],
+                );
+                Ok(())
+            });
+            // Keep the original placeholder and its process identity intact:
+            // a later retry can prove that no Agent was ever spawned.
+            return Err(error);
+        }
         if phase == "waiting" {
             let notice = format!(
                 "Executor {pane} needs startup input. Resolve it, then run: tmux-agent-workbench direction finish-launch --pane {pane}"
@@ -1728,7 +1976,10 @@ pub fn legacy_launch_worker(
                     &tmux_command,
                     &["display-message", "-p", "-t", pane, "#{window_name}"],
                 );
-                if current_name.as_deref() == Ok(state.name.as_str()) {
+                let inspect_title = format!("inspect {pane} · {}", state.name);
+                if current_name.as_deref() == Ok(state.name.as_str())
+                    || current_name.as_deref() == Ok(inspect_title.as_str())
+                {
                     let title = format!("finish-launch {pane} · {}", state.name);
                     let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
                 }
@@ -1750,23 +2001,47 @@ pub fn legacy_launch_worker(
                 Ok(())
             });
         }
-        // Do not replace a pane that has already become an Agent or was changed
-        // by the user. Its pending state remains available for finish-launch.
-        let pid = tmux(
-            &tmux_command,
-            &["display-message", "-p", "-t", pane, "#{pane_pid}"],
-        )
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok());
-        if pid == Some(state.pid) && launch_process_started_at(state.pid) == Some(state.started_at)
-        {
+        if phase == "failed" {
             let notice = format!(
-                "Executor preparation could not finish: {error}\nNo task was sent. Inspect this window. To start a separate request, choose a different name or use a client with a request ID.\n"
+                "Executor {pane} startup may have progressed: {error}. Inspect the pane and launch record before retrying."
             );
-            let command = format!("printf '%s' {}; exec sleep 300", shell_quote(&notice));
-            let _ = respawn(&tmux_command, pane, &directory, &command, None);
+            if tmux(
+                &tmux_command,
+                &["display-message", "-p", "-t", pane, "#{window_name}"],
+            )
+            .as_deref()
+                == Ok(state.name.as_str())
+            {
+                let title = format!("inspect {pane} · {}", state.name);
+                let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
+            }
+            let _ = tmux(
+                &tmux_command,
+                &[
+                    "set-option",
+                    "-p",
+                    "-t",
+                    pane,
+                    "@workbench_direction_launch_error",
+                    &notice,
+                ],
+            );
+            let _ = tmux(
+                &tmux_command,
+                &["display-message", "-d", "15000", "-t", pane, &notice],
+            );
         }
         return Err(error);
+    }
+    let inspect_title = format!("inspect {pane} · {}", state.name);
+    if tmux(
+        &tmux_command,
+        &["display-message", "-p", "-t", pane, "#{window_name}"],
+    )
+    .as_deref()
+        == Ok(inspect_title.as_str())
+    {
+        let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &state.name]);
     }
     Ok(())
 }
@@ -2062,6 +2337,8 @@ struct LegacyLaunch {
     worker_pid: Option<u32>,
     #[serde(default)]
     worker_started_at: Option<u64>,
+    #[serde(default)]
+    worker_not_started: bool,
     #[serde(default)]
     agent_pid: Option<u32>,
     #[serde(default)]
@@ -3172,7 +3449,9 @@ fn finish_legacy_record(
         tmux_command,
         &["display-message", "-p", "-t", pane, "#{window_name}"],
     );
-    if current.as_deref() == Ok(format!("finish-launch {pane} · {name}").as_str()) {
+    if current.as_deref() == Ok(format!("finish-launch {pane} · {name}").as_str())
+        || current.as_deref() == Ok(format!("inspect {pane} · {name}").as_str())
+    {
         let _ = tmux(tmux_command, &["rename-window", "-t", pane, &name]);
     }
     let _ = tmux(
