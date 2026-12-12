@@ -13,13 +13,22 @@ delegate only to panes in their own Agent Team. Coordinate across
 subdirections through the direction owner.
 
 Name independent window members when you give them work. Use
-`tmux-agent-workbench direction spawn --title '<task title>' --message '<assignment>'`
+`tmux-agent-workbench direction spawn --title '<task title>' --request-id '<UUID>' --message '<assignment>'`
 for a new subagent or
 `tmux-agent-workbench direction assign --pane <pane> --title '<task title>' --message '<assignment>'`
 to give an existing subagent a new task. Choose a short title that describes
 the work in the user's language. Use Agent Team for pane workers. Keep edits
 in independent checkouts and preserve unrelated active work. A user can open
 or control any of these agents directly.
+
+Workbench grades a described task before launch. When you choose a tier explicitly,
+pass `--dispatch-tier` and `--dispatch-reason`. Use Luna for fixed low-risk
+procedures, Terra for ordinary bounded engineering, and Sol for high-impact or
+complex cross-system work. A user's explicit model choice takes precedence.
+When the work is not yet known, select a tier once its scope is available.
+An idle Executor starts at Terra. An unavailable tier requires a visible
+choice from the target machine's advertised options. Give each launch a UUID
+with `--request-id` and reuse it if the reply is lost.
 
 Expect one closing report per assignment. Workbench keeps progress in each
 executor's conversation and delivers their latest report when the turn ends.

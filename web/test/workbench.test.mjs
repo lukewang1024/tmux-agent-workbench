@@ -30,6 +30,14 @@ import { LocalNode } from '../tmux.mjs';
 const codexPrompt = '\x1b[1m›\x1b[0m ';
 const codexPlaceholder = codexPrompt + '\x1b[2mAsk Codex to do anything\x1b[0m';
 
+test('a starting Executor cannot receive a second task before launch verification', async () => {
+  const node = new LocalNode({ socket: '/tmp/workbench-starting-executor.sock' });
+  node.chatAgent = async () => ({ kind: 'codex', pane: { launchPending: true }, state: 'idle' });
+  await assert.rejects(node.deliverPrompt('agent', 'thread', 'task', 'pane', {}, [], () => {}), {
+    status: 409, message: 'Finish the Executor launch before sending a task.',
+  });
+});
+
 async function scratch(t) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-web-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -2148,6 +2156,35 @@ test('only Inbox stays pinned in Agents while Sessions and Retrospective honor m
   }
 });
 
+test('legacy Web Executor creation uses the product entry and preserves its request id', async (t) => {
+  const socket = join(await scratch(t), 't');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
+  const session = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{session_id}', 'exec sleep 30');
+  const direction = 'c5a27de3-936f-446e-9de1-797eaa1cfc20';
+  tmux('set-option', '-t', session, '@workbench_direction', direction);
+  const node = new LocalNode({ socket });
+  const commands = [];
+  node.coreCommand = async (args) => {
+    if (args[0] === 'web-launch-profiles') return JSON.stringify({ executorLaunchProfile: true, providers: [{ id: 'codex' }] });
+    if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-executor [OPTIONS]';
+    commands.push(args);
+    const pane = tmux('new-window', '-dPF', '#{pane_id}', '-t', session + ':', 'exec sleep 30');
+    return JSON.stringify({ pane, launchReceipt: { actual: { model: 'gpt-6.1-terra' } } });
+  };
+  try {
+    const target = (await node.panes()).find((pane) => pane.session === session);
+    node.catalog = async () => ({ sidebar: { directionLaunch: true }, sessions: [{ id: session, pane: target }] });
+    const requestId = 'c5a27de3-936f-446e-9de1-797eaa1cfc21';
+    const result = await node.request('launch', { session, pane: target.key, role: 'subagent', requestId });
+    assert.equal(result.launchReceipt.actual.model, 'gpt-6.1-terra');
+    assert.deepEqual(commands[0], ['direction', 'add-executor', '--session', session, '--direction', direction,
+      '--name', 'Executor', '--request-id', requestId]);
+  } finally {
+    tmux('kill-server');
+    node.close();
+  }
+});
+
 test('direct subdirection creation checks the live direction and allows independent requests', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
@@ -2162,7 +2199,7 @@ test('direct subdirection creation checks the live direction and allows independ
   const ready = Promise.withResolvers();
   node.coreCommand = async (args) => {
     if (args[0] === 'web-confirmations') return '{}';
-    if (args[0] === 'web-launch-profiles') return JSON.stringify({ providers: [{ id: 'codex' }] });
+    if (args[0] === 'web-launch-profiles') return JSON.stringify({ executorLaunchProfile: true, providers: [{ id: 'codex' }] });
     if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
     commands.push(args);
     if (commands.length === 2) ready.resolve();

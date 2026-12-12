@@ -29,6 +29,7 @@ async function fixture(t, origin, listen = '127.0.0.1:0', options = {}) {
       return { revision: args.revision + 1, state: args.state };
     },
     cleanup() {}, close() {}, request(method, args) {
+      if (method === 'launch-options') return { executorLaunchProfile: true };
       requests.push({ method, args });
       if (method === 'open') return { watch: 'fixture', initial: 'QQ==', seq: 0, rows: 24, cols: 80 };
       if (method === 'read') return { seq: args.after };

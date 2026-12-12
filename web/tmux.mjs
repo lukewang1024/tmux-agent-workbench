@@ -41,7 +41,7 @@ const paneFormat = [
   '@workbench_direction', '@workbench_direction_expert', '@workbench_direction_subdirection_owner',
   '@workbench_direction_subowner', '@workbench_direction_complete',
   '@workbench_direction_parent', '@agent_team_role', '@agent_team', 'window_linked', '@workbench_web_tool_for',
-  '@workbench_direction_host_owner', 'pane_mode', 'window_name',
+  '@workbench_direction_host_owner', 'pane_mode', '@workbench_direction_launch_state', 'window_name',
 ].map((field) => '#{' + field + '}').join('|');
 // Ordinary clients can determine the size of any window in their session.
 // Workbench's control-mode observers opt out with ignore-size.
@@ -167,7 +167,7 @@ const traeComposerCanStop = (composer) => composer === 'empty' || composer === '
 function paneFrom(line, includeDead = false) {
   const [pane, session, window, processId, serverId, startTime, cols, rows, x, y, dead, tag, mode, role,
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
-    directionHostOwner, paneMode, ...windowName] = line.split('|');
+    directionHostOwner, paneMode, launchState, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
       || (!includeDead && dead === '1')) return null;
   const sidebar = role === 'sidebar';
@@ -180,6 +180,7 @@ function paneFrom(line, includeDead = false) {
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: Number(mode) > 0,
     ...(terminalModes.has(paneMode) && { terminalMode: paneMode }),
+    ...(launchState && launchState !== 'complete' && { launchPending: true }),
     sidebar,
     ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
     ...(dead === '1' && { dead: true }),
@@ -335,7 +336,7 @@ export class LocalNode {
     return this.socket || (await this.tmux(['display-message', '-p', '#{socket_path}'])).trim();
   }
 
-  async coreCommand(args, { useTmux = true, optionalTmux = false, input } = {}) {
+  async coreCommand(args, { useTmux = true, optionalTmux = false, input, timeout = 8000 } = {}) {
     const socket = useTmux && await this.socketPath().catch((error) => {
       if (!optionalTmux) throw error;
     });
@@ -346,7 +347,7 @@ export class LocalNode {
       TMUX_AGENT_WORKBENCH_NODE: process.execPath,
     };
     const command = run(this.core, args, {
-      env, timeout: 8000, maxBuffer: 4 * 1024 * 1024,
+      env, timeout, maxBuffer: 4 * 1024 * 1024,
     });
     const stdin = command.child.stdin;
     stdin.on('error', () => {});
@@ -814,8 +815,15 @@ export class LocalNode {
   }
 
   async launchProfile(profile, target, legacyExecutor = false) {
-    profile = nativeLaunchProfile(profile);
-    if (profile === undefined || legacyExecutor) {
+    if (target === 'executor' && (await this.coreLaunchOptions()).executorLaunchProfile !== true) {
+      throw new Failure(409, 'Update Workbench on this machine before creating an Executor.');
+    }
+    const native = nativeLaunchProfile(profile);
+    if (target === 'executor' && native !== profile) {
+      throw new Failure(400, 'The selected CLI is unavailable for new Executors. Choose an available CLI.');
+    }
+    profile = native;
+    if (target !== 'executor' && (profile === undefined || legacyExecutor)) {
       const options = await this.coreLaunchOptions().catch((error) => {
         if (!unknownCoreCommand(error)) throw error;
       });
@@ -837,8 +845,8 @@ export class LocalNode {
     return args;
   }
 
-  async launch({ session, pane, newSession, role, profile }) {
-    const options = await this.launchProfile(profile, role === undefined ? 'agent' : 'managed',
+  async launch({ session, pane, newSession, role, profile, requestId }) {
+    const options = await this.launchProfile(profile, role === undefined ? 'agent' : role === LaunchRole.Executor ? 'executor' : 'managed',
       role === LaunchRole.Executor);
     if (role === LaunchRole.Direction) {
       if (session !== undefined || pane !== undefined) throw new Failure(400, 'Choose an existing tmux Session or create a new one.');
@@ -859,27 +867,38 @@ export class LocalNode {
     if (!target) throw new Failure(409, 'The target changed. Refresh the list and try again.');
     const live = await this.verify(target.pane);
     if (live.session !== session) throw new Failure(409, 'The target changed. Refresh the list and try again.');
-    if (role === LaunchRole.Executor) return this.launchDirection(['spawn', '--session', session], session);
+    if (role === LaunchRole.Executor) {
+      if (requestId !== undefined && !hasThread(requestId)) throw new Failure(400, 'Invalid Executor launch request.');
+      if (!hasThread(live.direction)) throw new Failure(409, 'Choose a managed Workbench direction.');
+      if (!await this.coreCapabilities.supports(['direction', 'add-executor'])) {
+        throw new Failure(409, 'Update Workbench on this machine before creating an Executor with a launch profile.');
+      }
+      return this.launchDirection(['add-executor', '--session', session, '--direction', live.direction,
+        '--name', 'Executor', ...(requestId ? ['--request-id', requestId] : []), ...options], session);
+    }
     return this.launchFrom(live, options);
   }
 
   async launchDirection(args, session) {
     let result;
     try {
-      result = JSON.parse(await this.coreCommand(['direction', ...args]));
+      result = JSON.parse(await this.coreCommand(['direction', ...args], { timeout: 95_000 }));
     } catch (error) {
       if (/duplicate session:/m.test(error.stderr || '')) throw new Failure(409, 'A tmux Session with that name already exists.');
-      throw new Failure(502, 'Could not start the Agent. Check the machine before trying again.');
+      const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+      throw new Failure(502, reason || 'Could not start the Agent. Check the machine before trying again.');
     } finally {
       this.recentSnapshot = null;
     }
     const pane = (await this.panes().catch(() => [])).find((item) => item.pane === result.pane && (!session || item.session === session));
-    return pane ? { pane } : { pane: null, paneId: result.pane };
+    const receipt = result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt };
+    return pane ? { pane, ...receipt } : { pane: null, paneId: result.pane, ...receipt };
   }
 
   async addSubdirection({ session, direction, name, message, profile, hostOwner, requestId }) {
     const hosted = hostOwner !== undefined;
-    if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))) {
+    if (!hasThread(direction) || (hosted ? !hasThread(requestId) : !/^\$\d+$/.test(session || ''))
+        || (requestId !== undefined && !hasThread(requestId))) {
       throw new Failure(400, 'Choose a Workbench direction.');
     }
     name = typeof name === 'string' ? name.trim() : '';
@@ -901,19 +920,21 @@ export class LocalNode {
       } else if (hostOwner !== 'local') {
         nodeName(hostOwner);
       }
-      const options = await this.launchProfile(profile, 'managed');
+      const options = await this.launchProfile(profile, 'executor');
       const destination = hosted ? ['add-hosted-subdirection', '--owner-node', hostOwner, '--request-id', requestId]
         : ['add-subdirection', '--session', session];
       const args = ['direction', ...destination, '--direction', direction, '--name', name, ...options];
+      if (!hosted && requestId) args.push('--request-id', requestId);
       if (message?.trim()) args.push('--message=' + message.trim());
       let result;
       try {
-        result = JSON.parse(await this.coreCommand(args));
+        result = JSON.parse(await this.coreCommand(args, { timeout: 95_000 }));
       } catch (error) {
-        if (/the selected Workbench direction changed|the direction no longer exists|the Executor host belongs|the hosted launch request changed/.test(error.stderr || '')) {
+        if (/the selected Workbench direction changed|the direction no longer exists|the Executor host belongs|the launch request changed/.test(error.stderr || '')) {
           throw new Failure(409, 'The direction changed. Reopen it and try again.');
         }
-        throw new Failure(502, 'Could not add the subdirection. Check the machine before trying again.');
+        const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
+        throw new Failure(502, reason || 'Could not add the subdirection. Check the machine before trying again.');
       }
       if (typeof result?.pane !== 'string' || !/^%\d+$/.test(result.pane)) {
         throw new Failure(502, 'Workbench did not return a subdirection pane.');
@@ -922,7 +943,8 @@ export class LocalNode {
       const pane = panes.find((item) => item.pane === result.pane
         && (hosted ? item.directionHostOwner === hostOwner : item.session === session)
         && item.direction === direction && directionMemberKind(null, item) === DirectionMemberKind.SubdirectionOwner);
-      return { pane: pane || null, paneId: result.pane };
+      return { pane: pane || null, paneId: result.pane,
+        ...(result.launchReceipt == null ? {} : { launchReceipt: result.launchReceipt }) };
     } finally {
       this.recentSnapshot = null;
     }
@@ -1428,6 +1450,7 @@ export class LocalNode {
 
   async deliverPrompt(agentId, thread, text, paneKey, settings, images, bind, queue) {
     const entry = await this.chatAgent(agentId, thread, paneKey);
+    if (entry.pane.launchPending) throw new Failure(409, 'Finish the Executor launch before sending a task.');
     bind?.(entry);
     const adapter = conversationAdapter(entry.kind);
     if (!adapter) throw new Failure(409, 'This Agent cannot receive chat messages.');

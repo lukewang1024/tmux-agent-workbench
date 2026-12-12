@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
+pub(crate) mod classification;
 mod popup;
 pub(crate) mod routing;
 mod settle;

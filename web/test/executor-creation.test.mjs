@@ -65,6 +65,7 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
         let created = false;
         let ready = false;
         let writes = 0;
+        let requestId;
         let release;
         const responseDelay = new Promise((resolve) => { release = resolve; });
         await page.route('**/api/**', async (route) => {
@@ -83,7 +84,11 @@ test('Add Executor waits for a usable conversation and opens the matching Execut
           }
           if (pathname === '/api/subdirections') {
             writes++;
-            assert.deepEqual(route.request().postDataJSON(), { node: 'local', name: 'Review',
+            const { requestId: actualId, ...payload } = route.request().postDataJSON();
+            assert.match(actualId, /^[0-9a-f-]{36}$/);
+            if (requestId) assert.equal(actualId, requestId);
+            requestId = actualId;
+            assert.deepEqual(payload, { node: 'local', name: 'Review',
               owner: { node: 'local', session, direction, agent: owner.id, pane: ownerPane.key } });
             if (!hookReview && writes === 1) return route.fulfill({ status: 409, json: { error: 'Creation failed' } });
             await responseDelay;

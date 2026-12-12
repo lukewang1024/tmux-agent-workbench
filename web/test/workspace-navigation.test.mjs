@@ -3247,7 +3247,9 @@ test('Owner and Executor expand launch fields inline with independent saved conf
     const response = page.waitForResponse('**/api/subdirections');
     await submit.click();
     await response;
-    assert.deepEqual(writes[1], { node: 'local', session: '$2', direction, name: 'A new executor', profile: expectedExecutor });
+    const { requestId: executorRequestId, ...executorRequest } = writes[1];
+    assert.match(executorRequestId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(executorRequest, { node: 'local', session: '$2', direction, name: 'A new executor', profile: expectedExecutor });
   } finally {
     await page.close();
   }
@@ -3339,6 +3341,81 @@ test('Chinese creation labels distinguish Owner, Executor, and execution machine
   }
 });
 
+test('Executor launch offers automatic grading and sends explicit tiers with the goal', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = randomUUID();
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'owner', title: 'Tier owner', direction, kind: 'codex', expert: true,
+    state: 'idle', chat: true, thread: randomUUID(), pane };
+  const machine = { id: 'local', name: 'Machine', state: 'online', snapshotAvailable: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true },
+    sessions: [{ id: '$2', title: owner.title, pane, windows: [] }], agents: [owner] };
+  const policy = {
+    luna: { cli: 'codex', model: 'gpt-6-luna', effort: 'medium', speed: 'standard' },
+    terra: { cli: 'codex', model: 'gpt-6.1-terra', effort: 'high', speed: 'standard' },
+    sol: { cli: 'codex', model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' },
+  };
+  const models = Object.values(policy).map(({ model, effort }) => ({ id: model, label: model, efforts: [effort] }));
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+  const requests = [];
+  await page.route('**/api/**', (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/session') return route.continue();
+    if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [machine] } });
+    if (pathname === '/api/agent-launch-options') return route.fulfill({ json: { dispatchPolicy: policy,
+      providers: [{ id: 'codex', name: 'Codex', managed: true, controls: ['speed', 'permission'],
+        explicitLaunchSpeed: true, executorVerifiedLaunch: true, models },
+      { id: 'claude', name: 'Claude Code', managed: true, controls: [], models: [], executorVerifiedLaunch: false }] } });
+    if (pathname === '/api/subdirections') {
+      requests.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { error: 'Fixture retains the form' } });
+    }
+    return route.fulfill({ json: { messages: [] } });
+  });
+  try {
+    await page.goto(origin + '/agents');
+    const row = page.locator('#groups .record-row').filter({ has: page.getByText(owner.title, { exact: true }) });
+    await row.locator('.record-open').click({ button: 'right' });
+    const sheet = page.locator('#sheet-body');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Tier test');
+    const goal = sheet.getByRole('textbox', { name: 'Goal (optional)' });
+    await goal.fill('Check the result');
+    const tier = sheet.getByLabel('Launch profile by tier');
+    await tier.waitFor();
+    assert.equal(await tier.inputValue(), 'auto');
+    const automaticResponse = page.waitForResponse('**/api/subdirections');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await automaticResponse;
+    assert.equal(requests[0].message, 'Check the result');
+    assert.equal(requests[0].profile, undefined);
+    for (const value of ['luna', 'terra', 'sol']) {
+      await tier.selectOption(value);
+      await page.waitForFunction(() => !document.querySelector('#sheet-body button.primary')?.disabled);
+      const response = page.waitForResponse('**/api/subdirections');
+      await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+      await response;
+      const request = requests.at(-1);
+      assert.equal(request.message, 'Check the result');
+      assert.equal(request.profile.dispatch_tier, value);
+      assert.equal(request.profile.model, policy[value].model);
+      assert.equal(request.profile.effort, policy[value].effort);
+      assert.equal(request.profile.no_fast, true);
+    }
+    await sheet.getByRole('button', { name: 'Choose configuration…' }).click();
+    await sheet.getByRole('button', { name: /^CLI · / }).click();
+    await page.locator('#picker-options').getByRole('button', { name: 'Claude Code', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Use this configuration' }).click();
+    await sheet.getByText(/may not be confirmed before the first instruction/).waitFor();
+    const response = page.waitForResponse('**/api/subdirections');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await response;
+    assert.equal(requests.at(-1).profile.tool, 'claude');
+  } finally { await page.close(); }
+});
+
 test('Owner menu fixes the direction while creating an Executor on a selected machine', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3418,7 +3495,9 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
     await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Local executor');
     await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await page.locator('#detail-name').getByText('Local executor', { exact: true }).waitFor();
-    assert.deepEqual(requests[1], { node: 'local', owner: remote.owner, name: 'Local executor',
+    const { requestId: localRequestId, ...localRequest } = requests[1];
+    assert.match(localRequestId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(localRequest, { node: 'local', owner: remote.owner, name: 'Local executor',
       profile: { tool: 'claude', preset: 'single' } });
   } finally { await page.close(); }
 });
@@ -3570,7 +3649,7 @@ test('Executor entries share the Owner and execution machine choices on desktop 
       await submit('Local through Owner');
       assert.deepEqual(requests[2].owner, ownerIdentity(local));
       assert.equal(requests[2].node, local.id);
-      assert.equal(requests[2].requestId, undefined);
+      assert.match(requests[2].requestId, /^[0-9a-f-]{36}$/);
 
       if (mobile) await page.goto(origin + '/agents');
       await fromCreateMenu();
@@ -3578,7 +3657,10 @@ test('Executor entries share the Owner and execution machine choices on desktop 
       const legacy = page.waitForResponse('**/api/agents');
       await add();
       await legacy;
-      assert.deepEqual(legacyRequests, [{ node: old.id, session: '$2', pane: '5.2.3.4', role: 'subagent' }]);
+      assert.equal(legacyRequests.length, 1);
+      const { requestId: legacyRequestId, ...legacyRequest } = legacyRequests[0];
+      assert.match(legacyRequestId, /^[0-9a-f-]{36}$/);
+      assert.deepEqual(legacyRequest, { node: old.id, session: '$2', pane: '5.2.3.4', role: 'subagent' });
     } finally { await page.close(); }
   }
 });

@@ -342,6 +342,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   async function resolveLaunchProfile(req, session, id, profile, target, legacyExecutor = false) {
     const explicit = nativeLaunchProfile(profile);
+    if (target === 'executor' && explicit !== profile) {
+      throw new Failure(400, 'The selected CLI is unavailable for new Executors. Choose an available CLI.');
+    }
+    if (target === 'executor') {
+      const options = await requestNode(req, session, id, 'launch-options', { target: 'managed' }, true)
+        .catch((error) => {
+          if (!isUnsupportedNodeOperation(error)) throw error;
+        });
+      if (options?.executorLaunchProfile !== true) {
+        throw new Failure(409, 'Update Workbench on the execution machine before creating an Executor.');
+      }
+      return explicit;
+    }
     if (id === 'local' || (explicit !== undefined && !legacyExecutor)) return explicit;
     // An older connector may still use a bridge for a launch without a profile.
     const options = await requestNode(req, session, id, 'launch-options', { target }, true)
@@ -799,7 +812,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const { node: host, owner, name, message, requestId } = input;
     if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
     if (owner === undefined) {
-      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'executor');
       return requestNode(req, session, host, 'add-subdirection',
         profile === undefined ? input : { ...input, profile }, true);
     }
@@ -823,16 +836,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
         && agent.pane?.key === owner.pane && agent.pane.session === owner.session);
       if (!exact) throw new Failure(409, 'The direction changed. Reopen it and try again.');
       if (!hosted) {
-        const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
+        const profile = await resolveLaunchProfile(req, session, host, input.profile, 'executor');
         return await requestNode(req, session, host, 'add-subdirection', {
-          session: owner.session, direction: owner.direction, name, message, profile,
+          session: owner.session, direction: owner.direction, name, message, profile, requestId,
         }, true);
       }
       const destination = await requestNode(req, session, host, 'catalog', {}, true);
       if (destination.hostedSubdirectionCreation !== true || !destination.snapshotAvailable) {
         throw new Failure(503, 'This machine does not support adding subdirections yet.');
       }
-      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'executor');
       grantNode(session, owner.node, true);
       // Remember the host before dispatch so a lost launch reply cannot hide an Executor from Close direction.
       directionRoster.registerHost(owner.node, owner.direction, host);
@@ -1122,9 +1135,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const target = request.searchParams.get('target');
       const options = await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
         { target: target === 'agent' ? 'agent' : 'managed' });
-      const dispatchPolicy = target === 'executor' && options.dispatchRouting === true && access(session).role === 'owner'
-        && await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
-          command: { command: 'dispatch-policy' } });
+      const dispatchPolicy = target === 'executor' && options.dispatchRouting === true
+        && (options.executorLaunchProfile === true ? options.dispatchPolicy
+          : await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
+            command: { command: 'dispatch-policy' } }));
       return json(res, { ...normalizeLaunchOptions(options), ...(dispatchPolicy && { dispatchPolicy }) });
     }
     if (path === '/api/workspace' && method === 'GET') {
@@ -1600,7 +1614,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const input = await body(req);
       if (operation === 'launch') {
         const profile = await resolveLaunchProfile(req, session, input.node, input.profile,
-          input.role === undefined ? 'agent' : 'managed', input.role === LaunchRole.Executor);
+          input.role === undefined ? 'agent' : input.role === LaunchRole.Executor ? 'executor' : 'managed', input.role === LaunchRole.Executor);
         if (profile !== undefined) input.profile = profile;
       }
       return json(res, await requestNode(req, session, input.node, operation, input, true),

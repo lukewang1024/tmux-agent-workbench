@@ -880,11 +880,25 @@ routing the task.
 | Sol | `gpt-6.2-sol` / high / Standard | Open-ended or cross-system decisions, architecture, and high-impact production, permission, security, or persistent-data changes. |
 
 On the card, **Route task** checks the target Executor and lets the Owner
-override the profile with a reason. For a new Executor, the launch form and
-`direction spawn --owner --name NAME --dispatch-tier terra` can start a
-session on the selected tier. Wait until the Executor is idle before routing
+override the profile with a reason. For a new Executor, select a tier in the
+launch form or run `direction spawn --owner --name NAME --dispatch-tier terra --dispatch-reason REASON --request-id UUID`.
+The launch receipt records the recommendation and selection. Codex also verifies
+its live configuration before the first instruction; if startup needs input,
+resolve it in the retained Executor and run `direction finish-launch --pane PANE`.
+Claude uses a startup reader when available to hold known expired logins for
+`finish-launch`; unknown settings remain unverified. If the reader is unavailable,
+Claude retains its existing launch path. Other supported CLIs retain their existing
+launch path and Workbench attempts to read their status after launch; their
+first-turn configuration is unverified.
+Unknown or unavailable fields are not inferred from the selected arguments.
+Reuse the request ID when retrying the same launch. Wait until the Executor is idle before routing
 the task. In a direction Owner pane, preview and confirm with the same card
 revision and target thread.
+
+When a launch includes a task but no tier, Workbench uses an isolated, tool-free
+Luna medium Standard call to recommend one. This adds a model call and startup
+latency. If grading is unavailable or the task lacks enough detail, choose a tier
+explicitly and retry. Launches without a task use Terra until work is assigned.
 
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \

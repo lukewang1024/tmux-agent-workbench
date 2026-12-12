@@ -29,6 +29,23 @@ const { join } = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const root = __dirname;
 const argv = process.argv.slice(2);
+if (argv[0] === 'exec') {
+  const output = argv[argv.indexOf('-o') + 1];
+  let task = '';
+  process.stdin.on('data', chunk => { task += chunk.toString(); });
+  process.stdin.resume();
+  process.stdin.on('end', () => {
+    const tier = task.match(/AUTO_TIER_(luna|terra|sol|unknown)/)?.[1] || 'terra';
+    appendFileSync(join(root, 'classifications'), tier + '\n');
+    writeFileSync(output, JSON.stringify({ tier, reason: 'Fixture task requires engineering judgment' }));
+    process.exit(0);
+  });
+  return;
+}
+if (process.env.WB_FIXTURE_TOOL === 'claude' && argv[0] === 'auth' && argv[1] === 'status') {
+  console.log(JSON.stringify({ apiProvider: 'firstParty', loggedIn: true }));
+  process.exit(0);
+}
 if (argv[0] === 'queue') {
   if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench message] ')) {
     const header = JSON.parse(argv[4].slice('[Workbench message] '.length).split('\n', 1)[0]);
@@ -53,7 +70,7 @@ if (argv[0] === 'app-server') {
       const request = JSON.parse(line);
       if (request.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
       if (request.method === 'model/list') {
-        const data = [['gpt-6-luna', 'medium'], ['gpt-6.1-terra', 'high'], ['gpt-6.2-sol', 'high']]
+        const data = [['gpt-6-luna', 'medium'], ['gpt-6.1-terra', 'high'], ['gpt-6.2-sol', 'high'], ['fixture-model', 'xhigh']]
           .map(([model, reasoningEffort]) => ({ model, displayName: model, supportedReasoningEfforts: [{ reasoningEffort }] }));
         console.log(JSON.stringify({ id: request.id, result: { data } }));
       }
@@ -70,21 +87,46 @@ if (argv[0] === 'app-server') {
 }
 const pane = process.env.TMUX_PANE;
 const ready = join(root, 'ready-' + pane + '.json');
-writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid,
-  tool: process.env.WB_FIXTURE_TOOL }));
 const request = join(root, 'request-' + pane + '.json');
 const profile = join(root, 'profile-' + pane);
-const graded = argv.some((arg) => arg.includes('tui.status_line'));
+const windowName = execFileSync('tmux', ['display-message', '-pt', pane, '#{window_name}'], { encoding: 'utf8' }).trim();
+const graded = windowName !== 'Report status' && argv.some((arg) => arg.includes('tui.status_line'));
+const staged = (argv.some((arg) => arg.includes('tui.status_line')) || process.env.WB_FIXTURE_TOOL === 'claude')
+  && argv[argv.length - 1] === '';
+function writeReady() {
+  writeFileSync(ready, JSON.stringify({ argv, cwd: process.cwd(), pid: process.pid,
+    tool: process.env.WB_FIXTURE_TOOL }));
+}
+if (!staged) writeReady();
+if (staged) {
+  let input = '';
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  process.stdout.write('\x1b[?2004h');
+  process.stdin.on('data', (chunk) => {
+    input += chunk.toString();
+    const start = input.indexOf('\x1b[200~');
+    const end = input.indexOf('\x1b[201~');
+    if (start >= 0 && end > start) {
+      argv[argv.length - 1] = input.slice(start + 6, end);
+      writeReady();
+      if (windowName === 'Report status') process.stdout.write('\x1b[H\x1b[J');
+      input = '';
+    }
+  });
+}
 function footer(value) {
   process.stdout.write('\x1b[H\x1b[J› \r\n' + value + '\x1b[1A\x1b[3G');
 }
-if (graded) {
+if (staged && process.env.WB_FIXTURE_TOOL === 'claude') {
+  process.stdout.write('\x1b[H\x1b[J▝▜██████▀  Opus 5.5 · API Usage Billing\r\n──────────────────────────\r\n❯\r\n──────────────────────────\r\n  ⏵⏵ auto mode on\x1b[3;3H');
+} else if (graded || staged) {
   const model = argv[argv.indexOf('--model') + 1];
   const effort = argv.find((arg) => arg.startsWith('model_reasoning_effort='))?.split('"')[1];
   footer(model + ' ' + effort + ' Standard');
 }
 setInterval(() => {
-  if (graded) {
+  if (graded || windowName === 'Report status') {
     try {
       footer(readFileSync(profile, 'utf8'));
       unlinkSync(profile);
@@ -291,6 +333,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     'stderr': output.with_suffix('.err').read_text()}
 
         def hook(pane, thread, event, kind='codex', **fields):
+            if event == 'PermissionRequest' and tmux('display-message', '-p', '-t', pane, '#{window_name}') == 'Report status':
+                (root / f'profile-{pane}').write_text('Allow this action?')
+                time.sleep(.15)
             response = run([core, 'hook', 'ingest', kind, event],
                            input=json.dumps({'session_id': thread, 'agent_pid': ready(pane)['pid'], **fields}))
             assert response.returncode == 0, response.stderr
@@ -699,16 +744,22 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert 'direction expert' in ready(created)['argv'][-1]
                 session_id, direction_id = tmux('display-message', '-p', '-t', created,
                                                '#{session_id}|#{@workbench_direction}').split('|')
-                member = success(result(run([core, 'direction', 'add-subdirection',
-                                             '--session', session_id, '--direction', direction_id,
-                                             '--name', 'Claude member',
-                                             '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
-                                             '--message=fixture initial goal'])))['pane']
-                assert ready(member)['tool'] == 'claude'
-                assert ready(member)['argv'][0] == '--'
-                assert 'fixture initial goal' in ready(member)['argv'][-1]
-                assert tmux('display-message', '-p', '-t', member,
-                            '#{@workbench_direction_subdirection_owner}') == direction_id
+                failure(result(run([core, 'direction', 'add-subdirection',
+                                    '--session', session_id, '--direction', direction_id,
+                                    '--name', 'Claude member',
+                                    '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}',
+                                    '--message=fixture initial goal'])), 'selected CLI is unavailable')
+                request_id = str(uuid.uuid4())
+                args = ['add-subdirection', '--session', session_id, '--direction', direction_id,
+                        '--name', 'Claude member', '--profile={"tool":"claude","model":"sonnet","effort":"high"}',
+                        '--request-id', request_id, '--message=fixture initial goal']
+                no_reader = {'TMUX_AGENT_WORKBENCH_NODE': str(root / 'missing-node')}
+                selected = success(result(run([core, 'direction', *args], env=no_reader)))
+                assert success(result(run([core, 'direction', *args], env=no_reader))) == selected
+                receipt = selected['launchReceipt']
+                assert receipt['selected']['model'] == 'sonnet' and receipt['selected']['effort'] == 'high'
+                assert receipt['actual'] is None and 'not verified' in receipt['verification']
+                assert 'fixture initial goal' in ready(selected['pane'])['argv'][-1]
                 old_pid = ready(created)['pid']
                 os.kill(old_pid, signal.SIGKILL)
                 relaunched = success(result(run([core, 'direction', 'ensure', '--session', session_id])))['pane']
@@ -803,8 +854,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                                         '--message', product_task))['pane']
                 register(product)
                 launched = ready(product)
-                assert launched['argv'][0] == '--yolo' and '--no-alt-screen' not in launched['argv']
-                header, body = parse_message(launched['argv'][1])
+                assert '--yolo' in launched['argv'] and '--no-alt-screen' not in launched['argv']
+                assert launched['argv'][launched['argv'].index('--model') + 1] == 'gpt-6.1-terra'
+                header, body = parse_message(launched['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and header['sender']['role'] == 'operator', header
                 assert header['title'] == product_name and header['recipient']['direction'] == primary['direction'], header
                 assert 'adopt the subdirection owner role' in header['instruction'] and body == product_task
@@ -815,12 +867,24 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 }
 
                 assert any(member['pane'] == product for member in success(actor(expert, 'status'))['members'])
+                request_id = str(uuid.uuid4())
+                retry_args = ['add-subdirection', '--session', primary['session'], '--direction', primary['direction'],
+                              '--name', 'Retry fixture', '--request-id', request_id, '--message', 'Run once']
+                first_launch = success(human(*retry_args))
+                assert success(human(*retry_args)) == first_launch
+                failure(human(*retry_args[:-1], 'Different task'), 'launch request changed')
+                tmux('set-option', '-p', '-t', first_launch['pane'], '@workbench_direction_launch_state', 'starting')
+                failure(actor(expert, 'assign', '--pane', first_launch['pane'], '--message', 'Do not send'),
+                        'still starting')
+                tmux('set-option', '-p', '-t', first_launch['pane'], '@workbench_direction_launch_state', 'complete')
+                tmux('respawn-pane', '-k', '-t', first_launch['pane'], 'exec sleep 30')
+                failure(human(*retry_args), 'Executor process changed')
                 menu_name = '菜单 O\'Reilly "目标" %2'
                 menu_task = '检查 \'$HOME\'、"中文"、%1 和 \\路径'
                 menu_pane = create_from_status_plus(primary['session'], menu_name, managed=True,
                                                     task=menu_task, customize=True)
-                selected = ['--model', 'fixture-model', '-c', 'model_reasoning_effort="xhigh"',
-                            '--yolo', '-c', 'service_tier="fast"']
+                selected = ['-c', 'tui.status_line=["model-with-reasoning"]', '--model', 'fixture-model',
+                            '-c', 'model_reasoning_effort="xhigh"', '--yolo', '-c', 'service_tier="default"']
                 assert ready(menu_pane)['argv'][:-1] == selected
                 header, body = parse_message(ready(menu_pane)['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and body == menu_task
@@ -829,7 +893,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 likewise = create_from_status_plus(primary['session'], '快捷独立方向', managed=True)
                 assert uuid.UUID(likewise) and likewise != primary['direction']
                 no_task = create_from_status_plus(primary['session'], 'No initial task', managed=True, task='')
-                assert ready(no_task)['argv'][:-1] == selected
+                assert ready(no_task)['argv'][ready(no_task)['argv'].index('--model') + 1] == 'gpt-6.1-terra'
                 header, body = parse_message(ready(no_task)['argv'][-1])
                 assert header['type'] == 'lifecycle.ready' and 'Wait for user guidance' in header['instruction']
                 assert body == 'Waiting for user guidance or an assignment.'
@@ -842,9 +906,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert child == {**primary, 'pane': owner, 'role': 'subdirection-owner', 'owner': owner}, child
                 assert (Path(ready(owner)['cwd']) / 'AGENTS.md').is_file()
                 assert Path(ready(owner)['cwd']) != Path(ready(expert)['cwd'])
-                assert ready(owner)['argv'][0] == '--yolo'
-                assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][1]
-                header, body = parse_message(ready(owner)['argv'][1])
+                assert '--yolo' in ready(owner)['argv']
+                assert '--no-alt-screen' not in ready(owner)['argv'] and assignment in ready(owner)['argv'][-1]
+                header, body = parse_message(ready(owner)['argv'][-1])
                 assert header['type'] == 'direction.launch-assigned' and header['sender']['pane'] == expert
                 assert header['sender']['role'] == 'owner' and body == assignment
                 failure(actor(owner, 'spawn', '--owner', '--name', 'Forbidden'), 'only the direction owner')
@@ -861,7 +925,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert hook(sibling, sibling_thread, 'UserPromptSubmit') == {}
                 assert hook(sibling, sibling_thread, 'Stop') == {}
                 assert success(actor(sibling, 'identity')) == {**primary, 'pane': sibling, 'role': 'subagent'}
-                assert ready(sibling)['argv'][0] == '--yolo'
+                assert '--yolo' in ready(sibling)['argv']
                 tmux('set-option', '-p', '-t', sibling, '@workbench_direction_expert', primary['direction'])
                 failure(actor(expert, 'identity'), 'multiple live owners')
                 tmux('set-option', '-pu', '-t', sibling, '@workbench_direction_expert')
@@ -882,8 +946,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 titled = success(actor(expert, 'spawn', '--title', first_title, '--message', assignment))['pane']
                 titled_thread = register(titled, thread_name='Provider title')
                 assert success(actor(titled, 'identity')) == {**primary, 'pane': titled, 'role': 'subagent'}
-                assert assignment in ready(titled)['argv'][1]
-                header, body = parse_message(ready(titled)['argv'][1])
+                assert assignment in ready(titled)['argv'][-1]
+                header, body = parse_message(ready(titled)['argv'][-1])
                 assert 'Carry out the assignment below.' in header['instruction'] and body == assignment
 
                 def member_title():
@@ -1266,8 +1330,14 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 print('PASS direction Owners execute their own work or assign a verified Executor without Inbox delivery')
 
                 def staged_executor(tier):
-                    pane = success(actor(expert, 'spawn', '--owner', '--name', f'Fixture {tier}',
-                                         '--dispatch-tier', tier))['pane']
+                    launch = success(actor(expert, 'spawn', '--owner', '--name', f'Fixture {tier}',
+                                           '--dispatch-tier', tier, '--dispatch-reason', 'Fixture task scope',
+                                           '--message', 'Verify the initial model.'))
+                    pane = launch['pane']
+                    receipt = launch['launchReceipt']
+                    assert receipt['tier'] == tier and receipt['reason'] == 'Fixture task scope'
+                    assert receipt['actual'] == receipt['selected'] == receipt['recommended']
+                    assert 'Verify the initial model.' in ready(pane)['argv'][-1]
                     thread = register(pane)
                     hook(pane, thread, 'Stop')
                     return pane, thread
@@ -1278,6 +1348,28 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     'terra': {'cli': 'codex', 'model': 'gpt-6.1-terra', 'effort': 'high', 'speed': 'standard'},
                     'sol': {'cli': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'speed': 'standard'},
                 }
+                for tier in policy:
+                    request_id = str(uuid.uuid4())
+                    args = ['spawn', '--name', f'Automatic {tier}', '--request-id', request_id,
+                            '--message', f'AUTO_TIER_{tier}: reply OK only.']
+                    launch = success(actor(expert, *args))
+                    assert launch['launchReceipt']['tier'] == tier
+                    assert launch['launchReceipt']['actual'] == policy[tier]
+                    classifications = (root / 'classifications').read_text()
+                    assert success(actor(expert, *args)) == launch
+                    assert (root / 'classifications').read_text() == classifications
+                failure(actor(expert, 'spawn', '--name', 'Unknown automatic tier',
+                              '--message', 'AUTO_TIER_unknown'), 'Select Luna, Terra, or Sol')
+                override_profile = json.dumps({'tool': 'codex', 'model': 'gpt-6-luna', 'effort': 'medium',
+                                               'no_fast': True, 'yolo': True})
+                override_launch = success(actor(expert, 'spawn', '--name', 'Override fixture',
+                                                '--dispatch-tier', 'sol', '--dispatch-reason', 'User choice',
+                                                '--profile=' + override_profile, '--message', 'Run once'))
+                assert override_launch['launchReceipt']['recommended'] == policy['sol']
+                assert override_launch['launchReceipt']['actual'] == policy['luna']
+                failure(actor(expert, 'spawn', '--name', 'Unavailable fixture', '--dispatch-tier', 'sol',
+                              '--profile={"tool":"codex","model":"missing-model","effort":"high","no_fast":true}'),
+                        'does not advertise')
                 routes = {}
                 for tier in policy:
                     pane, thread = staged_executor(tier)

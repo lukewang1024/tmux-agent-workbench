@@ -33,9 +33,8 @@ export function subdirectionForm({ t, direction, hosts, preferred, legacyHost, l
   const goalField = label('subdirectionGoal', goal);
   const legacy = () => Boolean(legacyHost && host?.id === legacyHost);
   const update = () => {
-    const staged = fields.profile()?.show_model_status === true;
-    goal.hidden = goal.disabled = busy || legacy() || staged;
-    goalField.hidden = legacy() || staged;
+    goal.hidden = goal.disabled = busy || legacy();
+    goalField.hidden = legacy();
     submit.disabled = !host || busy || (!legacy() && (!name.value.trim() || !fields.ready));
   };
   const fields = launchFields({ t, target: 'executor', load: loadOptions, update, setPicker });
@@ -61,7 +60,7 @@ export function subdirectionForm({ t, direction, hosts, preferred, legacyHost, l
     try {
       const profile = fields.profile();
       await create(legacy() ? null : { name: name.value.trim(),
-        ...(!profile?.show_model_status && goal.value.trim() && { message: goal.value.trim() }),
+        ...(goal.value.trim() && { message: goal.value.trim() }),
         ...(profile && { profile }) }, host);
     } catch (failure) {
       error.textContent = failure.message;

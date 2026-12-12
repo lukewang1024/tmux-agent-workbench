@@ -54,13 +54,13 @@ impl Default for Policy {
 }
 
 impl Policy {
-    pub(super) fn load(paths: &Paths) -> Result<Self, String> {
+    pub(crate) fn load(paths: &Paths) -> Result<Self, String> {
         crate::config::Config::load(&paths.config_file())
             .map(|config| config.dispatch)
             .map_err(|error| error.to_string())
     }
 
-    fn profile(&self, tier: Tier) -> &Profile {
+    pub(crate) fn profile(&self, tier: Tier) -> &Profile {
         match tier {
             Tier::Luna => &self.luna,
             Tier::Terra => &self.terra,
@@ -73,13 +73,25 @@ impl Policy {
         tier: Tier,
     ) -> Result<crate::status_menu::LaunchSettings, String> {
         let profile = self.profile(tier);
-        if profile.cli != "codex" || !supports_model(&codex_models()?, profile) {
-            return Err(
-                "this node does not advertise the configured Executor launch profile".into(),
-            );
-        }
-        crate::status_menu::LaunchSettings::for_dispatch(profile)
+        validate_launch_profile(profile)?;
+        crate::status_menu::LaunchSettings::for_dispatch(profile, tier)
     }
+}
+
+pub(crate) fn validate_launch_profile(profile: &Profile) -> Result<(), String> {
+    if profile.cli != "codex" || !supports_model(&codex_models()?, profile) {
+        return Err(format!(
+            "this node does not advertise {} / {} / {}; choose an available CLI, model and thinking level",
+            profile.cli, profile.model, profile.effort
+        ));
+    }
+    if !matches!(profile.speed.as_str(), "standard" | "fast" | "ultrafast") {
+        return Err(format!(
+            "launch speed {} is unavailable; choose standard, fast or ultrafast",
+            profile.speed
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Args, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +189,7 @@ pub(super) struct Receipt {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Model {
+pub(crate) struct Model {
     id: String,
     label: String,
     efforts: Vec<String>,
@@ -277,7 +289,7 @@ fn supports_model(models: &[Model], profile: &Profile) -> bool {
         .any(|model| model.id == profile.model && model.efforts.contains(&profile.effort))
 }
 
-fn codex_models() -> Result<Vec<Model>, String> {
+pub(crate) fn codex_models() -> Result<Vec<Model>, String> {
     let unavailable = || "could not read the target node's live Codex model catalog".to_owned();
     let mut child = crate::command::new("codex")
         .args([
@@ -399,7 +411,7 @@ pub(crate) fn require_empty_codex_queue(socket: &Path, thread: Uuid) -> Result<(
     }
 }
 
-fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profile> {
+pub(crate) fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profile> {
     fn slug(value: &str) -> String {
         value
             .split(|ch: char| ch.is_whitespace() || ch == '-')

@@ -2492,10 +2492,11 @@ function showSubdirectionForm(selection, trigger, preferred = selection.target.n
       return createWithProgress(form, {
         label: t('subdirectionStarting', { name: fields.name }),
         create() {
-          if (!hosted) return api('/api/subdirections', 'POST', current.owner
-            ? { node: node.id, owner: current.owner, ...fields } : { ...target, ...fields });
           const fingerprint = JSON.stringify([node.id, fields]);
           if (fingerprint !== previousLaunch?.fingerprint) previousLaunch = { fingerprint, requestId: crypto.randomUUID() };
+          if (!hosted) return api('/api/subdirections', 'POST', current.owner
+            ? { node: node.id, owner: current.owner, requestId: previousLaunch.requestId, ...fields }
+            : { ...target, requestId: previousLaunch.requestId, ...fields });
           return api('/api/subdirections', 'POST', {
             node: node.id, owner: current.owner, requestId: previousLaunch.requestId, ...fields,
           });
@@ -5134,8 +5135,17 @@ function subdirectionDirections() {
     }));
 }
 
+const legacyExecutorRequests = new WeakMap();
+
 function launchLegacySubdirection(form, { machine, session }) {
-  return launchWorkspaceAgent(form, machine, { session: session.id, pane: session.pane.key, role: LaunchRole.Executor });
+  const key = machine.id + '/' + session.id;
+  let request = legacyExecutorRequests.get(form);
+  if (request?.key !== key) {
+    request = { key, id: crypto.randomUUID() };
+    legacyExecutorRequests.set(form, request);
+  }
+  return launchWorkspaceAgent(form, machine, { session: session.id, pane: session.pane.key,
+    role: LaunchRole.Executor, requestId: request.id });
 }
 
 function chooseSubdirection(trigger) {

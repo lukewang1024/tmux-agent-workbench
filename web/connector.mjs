@@ -110,7 +110,7 @@ export class RemoteNode {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Failure(504, 'The node did not respond.'));
-      }, method === 'usage' ? 25_000 : 10_000);
+      }, method === 'usage' ? 25_000 : ['launch', 'add-subdirection'].includes(method) ? 105_000 : 10_000);
       this.pending.set(id, { resolve, reject, timer });
       try {
         send(this.socket, { id, method, args });

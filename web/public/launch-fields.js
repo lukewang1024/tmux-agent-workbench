@@ -66,6 +66,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
   let lastMode;
   let profile;
   let customized = false;
+  let automatic = false;
   let defaults;
 
   const findProvider = (id) => providers.find((item) => item.id === id);
@@ -76,6 +77,10 @@ export function launchFields({ t, target, load, update, setPicker }) {
     reset.hidden = !last || !customized || !editor.hidden;
     if (!profile) return;
     const provider = findProvider(profile.tool);
+    if (automatic && !customized) {
+      status.textContent = t('dispatchLaunchAutomaticHint');
+      return;
+    }
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
     const permission = supportsLaunchPermission(provider, target)
       && (profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'));
@@ -83,7 +88,9 @@ export function launchFields({ t, target, load, update, setPicker }) {
       : profile.no_fast && t(provider.explicitLaunchSpeed ? 'launchDefaultSpeed' : 'launchForceOff');
     const summary = [provider.name, profile.model || t('launchCliDefault'), profile.effort,
       permission, speed].filter(Boolean).join(' · ');
-    status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary));
+    const warning = target === 'executor' && provider.executorVerifiedLaunch === false
+      ? ' · ' + t('executorVerificationUnavailable') : '';
+    status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary + warning));
   }
 
   function launchTierOptions(policy) {
@@ -97,6 +104,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
       item.disabled = disabled;
       return item;
     };
+    tier.append(choice('auto', t('dispatchLaunchAutomatic')));
     tier.append(choice('', t('dispatchLaunchCustom')));
     for (const key of dispatchTiers) {
       const preset = policy[key];
@@ -110,16 +118,32 @@ export function launchFields({ t, target, load, update, setPicker }) {
   }
 
   tier.onchange = () => {
+    if (tier.value === 'auto') {
+      const preset = defaults?.terra;
+      const provider = findProvider(preset?.cli);
+      const available = provider && effortOptions(provider, preset.model).includes(preset.effort);
+      profile = available ? preserveProfile({ model: preset.model, effort: preset.effort,
+        ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target) : null;
+      automatic = true;
+      customized = false;
+      if (!profile) status.textContent = t('dispatchLaunchUnavailable');
+      paint();
+      update();
+      return;
+    }
     const preset = defaults?.[tier.value];
     const provider = findProvider(preset?.cli);
     if (preset && provider) {
       profile = { ...preserveProfile({ model: preset.model, effort: preset.effort,
         yolo: profile?.tool === provider.id ? profile.yolo : undefined,
         ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target),
-        show_model_status: true };
+        show_model_status: true, dispatch_tier: tier.value,
+        dispatch_reason: tier.value === 'luna' ? 'Fixed low-risk work' : tier.value === 'sol'
+          ? 'High-impact or complex cross-system work' : 'Ordinary engineering work' };
     } else {
       profile = last || preserveProfile(null, providers[0], target);
     }
+    automatic = !preset;
     customized = Boolean(preset);
     paint();
     update();
@@ -142,6 +166,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     ready = element.hidden;
     last = lastMode = profile = null;
     customized = false;
+    automatic = false;
     status.textContent = ready ? '' : t('loadingAgentLaunchOptions');
     paint();
     update();
@@ -160,6 +185,10 @@ export function launchFields({ t, target, load, update, setPicker }) {
       }
       profile = last || preserveProfile(null, providers[0], target);
       launchTierOptions(data.dispatchPolicy);
+      if (target === 'executor' && data.dispatchPolicy) {
+        tier.value = 'auto';
+        tier.onchange();
+      }
       ready = true;
       paint();
     } catch (error) {
@@ -172,6 +201,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
   reset.onclick = () => {
     profile = last;
     tier.value = '';
+    automatic = target === 'executor' && Boolean(defaults);
     customized = false;
     paint();
     choose.focus({ preventScroll: true });
@@ -251,16 +281,17 @@ export function launchFields({ t, target, load, update, setPicker }) {
           settings?.no_fast ? 'off' : 'default');
       }
     };
-    setPicker(cli, t('launchCLI'), providers.map(({ id, name }) => option(id, name)), profile.tool,
+    setPicker(cli, t('launchCLI'), providers.map(({ id, name }) => option(id, name)), profile?.tool || providers[0].id,
       () => setProviderFields());
     setProviderFields(profile);
     modelText.addEventListener('input', () => updateEffort());
     submit.onclick = () => {
       if (!modelText.reportValidity()) return;
       const provider = currentProvider();
-      profile = preserveProfile({ model: selectedModel(), effort: effort.value,
+      const dispatch = profile?.dispatch_tier && { dispatch_tier: profile.dispatch_tier, dispatch_reason: profile.dispatch_reason };
+      profile = { ...preserveProfile({ model: selectedModel(), effort: effort.value,
         yolo: permission.value === 'yolo', speed: speed.value,
-        no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target);
+        no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target), ...dispatch };
       tier.value = '';
       customized = true;
       done();
@@ -286,5 +317,6 @@ export function launchFields({ t, target, load, update, setPicker }) {
     cli.focus();
   };
 
-  return { element, machine, get ready() { return ready && editor.hidden; }, profile: () => profile || undefined };
+  return { element, machine, get ready() { return ready && editor.hidden && (!defaults || Boolean(profile)); },
+    profile: () => automatic && !customized ? undefined : profile || undefined };
 }

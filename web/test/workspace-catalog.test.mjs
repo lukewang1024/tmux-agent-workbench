@@ -464,11 +464,10 @@ test('an older connector advertises and starts native CLIs after its bridge choi
   assert.equal((await post('/api/agents', { newSession: 'Quick Agent' })).status, 201);
   assert.equal((await post('/api/agents', { newSession: 'Owner', role: 'direction' })).status, 201);
   assert.equal((await post('/api/agents', { session: '$2', pane: '1.2.3.4', role: 'subagent' })).status, 409);
-  assert.equal((await post('/api/subdirections', { profile: saved('pi-trae') })).status, 201);
+  assert.equal((await post('/api/subdirections', { profile: saved('pi-trae') })).status, 400);
   assert.deepEqual(writes, [
     { method: 'launch', profile: opencode },
     { method: 'launch', profile: claude },
-    { method: 'add-subdirection', profile: pi },
   ]);
 });
 
