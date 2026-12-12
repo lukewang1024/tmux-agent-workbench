@@ -5287,7 +5287,7 @@ test('conversation settings follow provider capabilities and use the same contro
   } finally { await page.close(); }
 });
 
-for (const mobile of [false, true]) test(`AGY stops native and approval-blocked ACP turns on ${mobile ? 'mobile' : 'desktop'}`, {
+for (const mobile of [false, true]) test(`AGY Stop keeps legacy ACP and guards newer turns on ${mobile ? 'mobile' : 'desktop'}`, {
   skip: !playwright, timeout: 35_000,
 }, async (t) => {
   const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
@@ -5298,10 +5298,15 @@ for (const mobile of [false, true]) test(`AGY stops native and approval-blocked 
   let state;
   let turn;
   let result;
+  let features;
   const { origin, browser } = await fixture(t, (method, args) => {
     if (method === 'interrupt') {
       stopped.push(args);
       assert.equal(args.turnId, turn);
+      if (turn === undefined) {
+        state = 'idle';
+        return {};
+      }
       turn = null;
       if (state === 'blocked') return { accepted: true };
       state = 'idle';
@@ -5321,7 +5326,7 @@ for (const mobile of [false, true]) test(`AGY stops native and approval-blocked 
     if (['/api/session', '/api/interrupt', '/api/prompt'].includes(path)) return route.continue();
     if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
       id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
-      agents: [{ ...agent, state }],
+      agents: [{ ...agent, state, chatFeatures: features }],
     }] } });
     if (path === '/api/chat-settings') return route.fulfill({ json: {
       inputReady: state === 'idle', interruptTurnId: turn, interruptResult: result,
@@ -5332,17 +5337,34 @@ for (const mobile of [false, true]) test(`AGY stops native and approval-blocked 
   const click = (button) => mobile ? button.tap() : button.click();
   const input = page.locator('#chat-input');
   const send = page.locator('#send');
+  const open = async () => {
+    await page.goto(origin + '/agents');
+    const settings = page.waitForResponse((response) => response.url().includes('/api/chat-settings'));
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await settings;
+  };
   try {
-    for (const managed of [false, true]) {
-      const id = managed ? randomUUID() : 'a'.repeat(64);
-      turn = id;
+    // The pre-Stop native connector advertised no Stop even when working.
+    features = { interrupt: false };
+    state = 'working';
+    await open();
+    assert.equal(await page.locator('#stop-agent').isVisible(), false);
+    for (const kind of ['legacy ACP', 'native', 'managed ACP']) {
+      const legacy = kind === 'legacy ACP';
+      const managed = kind === 'managed ACP';
+      features = { interrupt: true, ...(!legacy && { interruptRequiresTurn: true }) };
+      const id = legacy ? undefined : managed ? randomUUID() : 'a'.repeat(64);
+      turn = legacy ? undefined : null;
       state = managed ? 'blocked' : 'working';
       result = { id: randomUUID(), state: 'cancelled' };
-      await page.goto(origin + '/agents');
-      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await open();
+      if (!legacy) {
+        assert.equal(await page.locator('#stop-agent').isVisible(), false);
+        turn = id;
+      }
       const stop = page.locator('#stop-agent:enabled');
       await stop.waitFor();
-      const draft = managed ? 'Managed follow-up draft' : 'Native follow-up draft';
+      const draft = kind + ' follow-up draft';
       await input.fill(draft);
       assert.equal(await send.isDisabled(), true);
       await click(stop);
@@ -5354,7 +5376,7 @@ for (const mobile of [false, true]) test(`AGY stops native and approval-blocked 
         result = { id, state: 'cancelled' };
         state = 'idle';
       }
-      await page.locator('#toast').getByText('Stopped', { exact: true }).waitFor();
+      if (!legacy) await page.locator('#toast').getByText('Stopped', { exact: true }).waitFor();
       await page.locator('#send:enabled').waitFor();
       assert.equal(await input.inputValue(), draft);
       const sent = page.waitForResponse((response) => response.url().endsWith('/api/prompt'));
@@ -5364,8 +5386,8 @@ for (const mobile of [false, true]) test(`AGY stops native and approval-blocked 
       assert.deepEqual([request.agent, request.thread, request.pane, request.turnId], [agent.id, agent.thread, pane.key, id]);
       assert.equal(prompts.at(-1).text, draft);
     }
-    assert.equal(stopped.length, 2);
-    assert.equal(prompts.length, 2);
+    assert.equal(stopped.length, 3);
+    assert.equal(prompts.length, 3);
   } finally { await page.close(); }
 });
 

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { conversationAdapter, terminalSlash } from '../conversation-adapters.mjs';
 import { LocalNode } from '../tmux.mjs';
@@ -18,6 +21,60 @@ const traeShaded = (input = '\x1b[2mImprove documentation in @filename', x = 2) 
 ], 1, x);
 const agy = screen([line, '>', line, '? for shortcuts     Gemini 4 Hydrogen · high'], 1, 2);
 const open = screen(['    ┃', '    ┃  Ask anything… "Fix broken tests"', '    ┃', '    ┃  Build · GPT', '    ╹▀▀▀▀'], 1, 7);
+
+test('managed AGY preserves legacy Stop and requires an exact turn with a newer ACP helper', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-agy-stop-'));
+  const socket = join(directory, 's');
+  const thread = randomUUID();
+  const turnId = randomUUID();
+  const calls = [];
+  let status = { inputReady: false };
+  const server = createServer((client) => {
+    client.once('data', (body) => {
+      const request = JSON.parse(body);
+      assert.equal(request.thread, thread);
+      calls.push(request);
+      const reply = request.method === 'status' ? status
+        : 'interruptTurnId' in status && request.turnId !== turnId ? { error: 'turn_changed' } : { accepted: true };
+      client.end(JSON.stringify(reply) + '\n');
+    });
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(socket, resolve));
+  const node = new LocalNode({});
+  t.after(async () => {
+    node.close();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const pane = { key: '1.2.3.4' };
+  const entry = { kind: 'antigravity', state: 'working', pane, thread };
+  const source = { id: thread, socket, features: { interrupt: true } };
+  node.agentHistories.set(entry, source);
+  node.verify = async () => pane;
+  node.agentScreen = async () => agy;
+  assert.equal(Object.hasOwn(await node.readTerminalSettings(entry, { summary: true }), 'interruptTurnId'), false);
+  await assert.rejects(node.interruptLocalSession(entry, { thread: randomUUID() }), { status: 409 });
+  await assert.rejects(node.interruptLocalSession(entry, { thread, turnId }), { status: 409 });
+  assert.deepEqual(await node.interruptLocalSession(entry, { thread }), {});
+  assert.deepEqual(calls.filter(({ method }) => method === 'interrupt'), [{ thread, method: 'interrupt' }]);
+  entry.state = 'blocked';
+  await assert.rejects(node.interruptLocalSession(entry, { thread }), { status: 409 });
+
+  // Earlier turn-aware helpers already expose null even without a marker.
+  status = { ...status, interruptTurnId: null };
+  assert.equal((await node.readTerminalSettings(entry, { summary: true })).interruptTurnId, null);
+  await assert.rejects(node.interruptLocalSession(entry, { thread }), { status: 409 });
+  assert.equal(calls.filter(({ method }) => method === 'interrupt').length, 1);
+
+  source.features.interruptRequiresTurn = true;
+  status.interruptTurnId = turnId;
+  const { features } = conversationAdapter('antigravity').session;
+  assert.equal(features(source).interruptRequiresTurn, true);
+  await assert.rejects(node.interruptLocalSession(entry, { thread }), { status: 409 });
+  await assert.rejects(node.interruptLocalSession(entry, { thread, turnId: randomUUID() }), /active turn changed/i);
+  assert.deepEqual(await node.interruptLocalSession(entry, { thread, turnId }), { accepted: true });
+  assert.equal(calls.at(-1).turnId, turnId);
+});
 
 test('terminal adapters use the active cursor and reject drafts and startup overlays', () => {
   for (const [kind, state, expected] of [

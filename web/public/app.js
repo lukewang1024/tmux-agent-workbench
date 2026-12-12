@@ -2582,6 +2582,11 @@ const terminalModeLabels = new Map([
   ['view-mode', 'agentTerminalOutput'],
 ]);
 
+function antigravityStopRequiresTurn(features, status) {
+  return active.kind === 'antigravity'
+    && (features.interruptRequiresTurn === true || status?.interruptTurnId !== undefined);
+}
+
 function paintComposer() {
   const view = chatSession.view;
   if (!view) return;
@@ -2599,7 +2604,7 @@ function paintComposer() {
   const { inputBlock, inputReady, interruptReady, interruptTurnId, queueReady, terminalDraft,
     error: statusError, loading: statusLoading } = view.status || {};
   const trae = active.kind === 'trae';
-  const agy = active.kind === 'antigravity';
+  const agy = antigravityStopRequiresTurn(features, view.status);
   const statusNotice = byId('chat-status-error');
   const statusMessage = byId('chat-status-error-message');
   const errorText = statusError ? t('chatStatusLoadFailed', { error: statusError }) : '';
@@ -2845,7 +2850,7 @@ function stopAgent() {
   const view = chatSession.view;
   const key = conversationKey();
   const trae = active.kind === 'trae';
-  const agy = active.kind === 'antigravity';
+  const agy = antigravityStopRequiresTurn(activeFeatures(), view?.status);
   const turn = agy ? { id: view?.status?.interruptTurnId, state: 'running' }
     : chatSession.transcript?.key === key ? chatSession.transcript.turn : null;
   const guarded = trae || agy;

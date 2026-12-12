@@ -180,7 +180,7 @@ export const antigravitySession = Object.freeze({
         ...((working || visible?.model) && { modelScope: 'native-default' }) };
     },
   }),
-  features: Object.freeze({ model: true, permission: true, interrupt: true }),
+  features: Object.freeze({ model: true, permission: true, interrupt: true, interruptRequiresTurn: true }),
   operations: Object.freeze({ capabilities: 'terminalCapabilities', changeSettings: 'changeTerminalSettings',
     changePermission: 'changeTerminalPermission', interrupt: 'interruptAntigravityTurn' }),
 });

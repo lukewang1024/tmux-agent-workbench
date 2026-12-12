@@ -503,7 +503,10 @@ const antigravity = Object.freeze({
     async discover(agent, env) {
       return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
     },
-    features: acpWorkbenchSession.features,
+    features(source) {
+      const features = acpWorkbenchSession.features(source);
+      if (features) return { ...features, interruptRequiresTurn: source.features?.interruptRequiresTurn === true };
+    },
     page: (source, before) => source.socket ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
     image: acpWorkbenchSession.image,
   }),

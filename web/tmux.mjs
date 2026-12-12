@@ -1789,10 +1789,16 @@ export class LocalNode {
     const running = workingScreen && adapter.runningComposer?.(workingScreen);
     const nativeTurn = nativeAgy
       ? await readAntigravityTurn(this.agentHistories.get(entry), screen).catch(() => null) : null;
+    // Missing is the legacy ACP status contract. Null explicitly means there
+    // is no turn that a client can currently stop by ID.
+    const agyInterrupt = bound
+      ? observation?.interruptTurnId !== undefined && {
+        interruptTurnId: observation.interruptTurnId, interruptResult: observation.interruptResult,
+      }
+      : { interruptTurnId: nativeTurn?.state === 'running' ? nativeTurn.id : null };
     // Native queueing targets the verified thread and never edits the terminal.
     return { inputReady: observation?.inputReady ?? Boolean(composer != null && (!adapter.runningComposer || composer !== 'draft')),
-      ...(agy && { interruptTurnId: bound ? observation?.interruptTurnId : nativeTurn?.state === 'running' ? nativeTurn.id : null,
-        interruptResult: observation?.interruptResult }),
+      ...(agy && agyInterrupt),
       ...(adapter.runningComposer && { interruptReady: traeComposerCanStop(running),
         queueReady: Boolean(workingScreen && this.traeQueueExecutable(entry)),
         terminalDraft: composer === 'draft' }),
@@ -1837,13 +1843,22 @@ export class LocalNode {
   async interruptLocalSession(entry, { thread, turnId }) {
     const source = this.agentHistories.get(entry);
     const agy = entry.kind === 'antigravity';
-    const canStop = agy ? hasThread(turnId) && hasThread(thread) && entry.thread === thread && source?.id === thread
-      : entry.state === 'working';
-    if (!source?.features?.interrupt || !canStop || (await this.verify(entry.pane)).inMode) {
-      throw new Failure(409, 'The Agent is not running a turn that can be stopped.');
+    const unavailable = () => new Failure(409, 'The Agent is not running a turn that can be stopped.');
+    if (!source?.features?.interrupt || (await this.verify(entry.pane)).inMode) throw unavailable();
+    if (agy) {
+      if (!hasThread(thread) || entry.thread !== thread || source.id !== thread) throw unavailable();
+      const requiresTurn = source.features.interruptRequiresTurn === true
+        || Object.hasOwn(await sessionControl(source, 'status'), 'interruptTurnId');
+      if (requiresTurn) {
+        if (!hasThread(turnId)) throw unavailable();
+        return sessionControl(source, 'interrupt', { turnId });
+      }
+      // A legacy helper ignores turnId. Only allow its original operation
+      // for a running session when the caller explicitly uses the old API.
+      if (turnId !== undefined) throw unavailable();
     }
-    const receipt = await sessionControl(source, 'interrupt', agy ? { turnId } : undefined);
-    if (agy) return receipt;
+    if (entry.state !== 'working') throw unavailable();
+    await sessionControl(source, 'interrupt');
     return {};
   }
 

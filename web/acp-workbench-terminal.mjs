@@ -323,7 +323,8 @@ try {
   writeFileSync(filename, '', { mode: 0o600, flag: 'wx' });
   await listen();
   writeFileSync(metadata + '.tmp', JSON.stringify({ id, nativeId: connection.id, pid: process.pid, cwd, filename, startedAt,
-    features: { images: connection.features.images, interrupt: true, permission: connection.features.permissions } }),
+    features: { images: connection.features.images, interrupt: true, permission: connection.features.permissions,
+      ...(provider === 'antigravity' && { interruptRequiresTurn: true }) } }),
     { mode: 0o600, flag: 'wx' });
   renameSync(metadata + '.tmp', metadata);
   input = createInterface({ input: process.stdin, output: process.stdout, terminal, prompt: promptLabel });

@@ -302,6 +302,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     };
     const markerPath = join(profile, processUnderTest.pid + '.json');
     const marker = await waitFor(() => readFile(markerPath, 'utf8').then(JSON.parse, () => null));
+    assert.equal(marker.features.interruptRequiresTurn, true);
     const source = { ...marker, socket: join(profile, processUnderTest.pid + '.sock') };
     const control = (method, args) => sessionControl(source, method, args);
     const send = (text) => control('send', { text });
@@ -309,6 +310,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const requests = () => readFile(audit, 'utf8').then((body) => body.trim().split('\n').map(JSON.parse));
 
     assert.equal(await ready(), true);
+    assert.equal((await control('status')).interruptTurnId, null);
     await assert.rejects(control('interrupt'), /active turn changed/);
     await send('healthy first');
     await waitFor(async () => await ready() && output.includes('Reply to healthy first'));
