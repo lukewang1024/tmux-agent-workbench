@@ -1,5 +1,6 @@
 import { hostname } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
 import { parseArgs } from 'node:util';
@@ -7,6 +8,8 @@ import { defaultState, Failure, nodeName, parseOrigin, readJson, Store, writeJso
 import { listInstances, loadInstance, profiles, setupInstance } from './instances.mjs';
 import { LocalNode } from './tmux.mjs';
 import { AccessAudit } from './ingress.mjs';
+
+process.env.TMUX_AGENT_WORKBENCH_WEB_DIR ??= dirname(fileURLToPath(import.meta.url));
 
 const usage = 'Usage: tmux-agent-workbench web COMMAND\n\n'
   + '  setup                          Configure a named, isolated PWA instance\n'

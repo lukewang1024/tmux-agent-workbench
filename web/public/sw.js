@@ -1,7 +1,10 @@
 'use strict';
 
 const version = 'WORKBENCH_CACHE_VERSION';
-const cacheName = 'workbench-shell-' + version;
+const cachePrefix = 'workbench-shell-';
+const cacheName = cachePrefix + version;
+const versionHeader = 'x-workbench-asset-version';
+const versionQuery = '?v=' + version;
 const files = ['/', '/app.js', ...WORKBENCH_BROWSER_MODULES, '/reset.css', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png',
   '/manifest-light.webmanifest', '/manifest-dark.webmanifest',
   ...WORKBENCH_PROVIDER_ASSETS,
@@ -13,13 +16,33 @@ const liveBranding = new Set(['/manifest.webmanifest', '/manifest-light.webmanif
 const appPage = (path) => path === '/' || workspacePath.test(path);
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(cacheName).then((cache) => cache.addAll(files)).then(() => self.skipWaiting()));
+  event.waitUntil((async () => {
+    const existing = await caches.has(cacheName);
+    const cache = await caches.open(cacheName);
+    const results = await Promise.allSettled(files.map(async (path) => {
+      const response = await fetch(path, { cache: 'reload' });
+      if (!response.ok || response.headers.get(versionHeader) !== version) {
+        await response.body?.cancel();
+        throw new Error('Workbench changed while downloading the app shell: ' + path);
+      }
+      await cache.put(path, response);
+    }));
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) {
+      if (!existing) await caches.delete(cacheName);
+      throw failure.reason;
+    }
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(caches.keys().then((keys) => Promise.all(keys
-    .filter((key) => key.startsWith('workbench-shell-') && key !== cacheName)
-    .map((key) => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil((async () => {
+    const previous = (await caches.keys()).filter((key) => key.startsWith(cachePrefix) && key !== cacheName);
+    // A document selected by the previous worker may still be loading its modules.
+    await Promise.all(previous.slice(0, -1).map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('message', (event) => {
@@ -30,8 +53,16 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
   const navigation = request.mode === 'navigate' && appPage(url.pathname);
-  if (request.method !== 'GET' || url.origin !== location.origin || (!navigation && !shell.has(url.pathname))) return;
-  if (!navigation && url.search && url.search !== '?v=' + version) return;
+  if (request.method !== 'GET' || url.origin !== location.origin) return;
+  if (!navigation && url.search && url.search !== versionQuery) {
+    const requestedVersion = /^\?v=([a-f0-9]{16})$/.exec(url.search)?.[1];
+    if (requestedVersion) {
+      event.respondWith(caches.match(url.pathname, { cacheName: cachePrefix + requestedVersion })
+        .then((cached) => cached || fetch(request)));
+    }
+    return;
+  }
+  if (!navigation && !shell.has(url.pathname)) return;
   event.respondWith(caches.open(cacheName).then(async (cache) => {
     if (!navigation && liveBranding.has(url.pathname)) {
       try {
@@ -43,15 +74,17 @@ self.addEventListener('fetch', (event) => {
       }
     }
     if (navigation) {
+      let response;
       try {
-        const response = await fetch(request, { signal: AbortSignal.timeout(2500) });
-        if (response.ok) return response;
+        response = await fetch(request, { signal: AbortSignal.timeout(2500) });
+        if (response.ok && response.headers.get(versionHeader) === version) return response;
       } catch {
         // An installed app can still open its shell while the tunnel is down.
       }
+      // Wait for the worker that has downloaded the new shell before opening its HTML.
+      return (await cache.match('/')) || (response?.ok ? response : Response.error());
     }
-    const cached = await cache.match(navigation ? '/' : url.pathname);
-    return cached || (navigation ? Response.error() : fetch(request));
+    return (await cache.match(url.pathname)) || fetch(request);
   }));
 });
 

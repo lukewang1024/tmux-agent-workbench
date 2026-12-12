@@ -1,3 +1,4 @@
+import { messageFilterLabels, messageFilterType, readMessageFilter, saveMessageFilter } from './message-filter.js?v=WORKBENCH_CACHE_VERSION';
 import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
@@ -79,6 +80,7 @@ settingsTrigger.setAttribute('aria-keyshortcuts', shortcuts.settings.aria);
 byId('send').setAttribute('aria-keyshortcuts', shortcuts.submitText);
 const searchDialog = byId('workspace-search');
 const mainSheet = mountSheet(overlay);
+const messageFilterSheet = mountSheet(byId('message-filter-dialog'), { root: app });
 const createWithProgress = mountCreationProgress({
   t, refresh, isOpen: (form) => mainSheet.isOpen && form.isConnected, close: closeSheet,
 });
@@ -249,6 +251,7 @@ const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
 const chatHeaderTerminal = byId('chat-header-terminal');
 const chatMenu = byId('chat-menu');
+const hiddenMessageTypes = readMessageFilter(() => sessionStorage);
 const detailBar = chatHeaderTerminal.parentElement;
 const chatTerminalMinimumWidth = 360;
 const confirmationBoards = new Map();
@@ -538,7 +541,9 @@ function setDisconnected(value) {
     notifications.hide();
     workspaceSearch.close();
     stateFilters.close();
+    messageFilterSheet.close();
     rightPanel.closeTabPicker();
+    toolDetails.close();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
     if (mainSheet.isOpen && !overlay.open) mainSheet.close();
     placeConnectionOverlay();
@@ -605,6 +610,8 @@ function showSheet(title, contents, { navigation = false, wide = false, ...optio
   closeChatActivity();
   workspaceSearch.close();
   pickerSheet.close();
+  messageFilterSheet.close();
+  toolDetails.close();
   byId('sheet-title').textContent = title;
   byId('close').hidden = navigation;
   byId('navigation-actions').hidden = !navigation;
@@ -627,6 +634,7 @@ function actionSheet(title, actions, anchor, trigger, { position } = {}) {
 
 function closeSheet() {
   closeChatActivity();
+  messageFilterSheet.close();
   if (kanbanTaskSheet.isOpen) {
     kanbanTaskSheet.close();
     setKanbanTaskLocation(null);
@@ -1588,6 +1596,77 @@ async function dismissEndedRecords(item, machine) {
   }
 }
 
+function applyMessageFilter(element, row) {
+  element.dataset.messageFilterType = messageFilterType(row);
+  element.hidden = hiddenMessageTypes.has(element.dataset.messageFilterType);
+}
+
+function refreshMessageFilter() {
+  for (const element of document.querySelectorAll('[data-message-filter-type]')) {
+    element.hidden = hiddenMessageTypes.has(element.dataset.messageFilterType);
+  }
+  if (chatSession.transcript) syncTurnTimings(chatSession.transcript);
+  for (const input of document.querySelectorAll('[data-message-filter-option]')) {
+    input.setAttribute('aria-checked', String(!hiddenMessageTypes.has(input.dataset.messageFilterOption)));
+  }
+  for (const control of document.querySelectorAll('[data-message-filter-show-all]')) {
+    control.hidden = hiddenMessageTypes.size === 0;
+  }
+  updateMessageFilterButton();
+  paintMessageNavigation();
+  requestAnimationFrame(loadEarlierAtTop);
+}
+
+function paintMessageFilterTrigger(control) {
+  control.classList.toggle('active', hiddenMessageTypes.size > 0);
+  control.toggleAttribute('data-filtered', hiddenMessageTypes.size > 0);
+  control.setAttribute('aria-label', hiddenMessageTypes.size
+    ? `${t('messageFilterButton')} (${hiddenMessageTypes.size})` : t('messageFilterButton'));
+}
+
+function updateMessageFilterButton() {
+  document.querySelectorAll('.message-filter-trigger').forEach(paintMessageFilterTrigger);
+  chatMenu.setAttribute('aria-label', hiddenMessageTypes.size
+    ? `${t('moreActions')} · ${t('messageFilterButton')} (${hiddenMessageTypes.size})` : t('moreActions'));
+}
+
+function bindMessageFilter(trigger) {
+  messageFilterSheet.bind(trigger, () => {
+    byId('message-filter-options').replaceChildren(messageFilterOptions());
+    messageFilterSheet.open({ anchor: trigger, menu: true, adaptive: true });
+  });
+}
+
+function messageFilterOptions() {
+  const options = make('div', 'filter-section message-filter-options');
+  const header = make('div', 'filter-section-header');
+  const showAll = button(t('showAll'), 'filter-reset', () => {
+    hiddenMessageTypes.clear();
+    saveMessageFilter(() => sessionStorage, hiddenMessageTypes);
+    refreshMessageFilter();
+  });
+  showAll.dataset.messageFilterShowAll = '';
+  showAll.hidden = hiddenMessageTypes.size === 0;
+  const resetSlot = make('span', 'message-filter-reset-slot');
+  resetSlot.append(showAll);
+  header.append(make('div', 'subheading', t('messageFilterShow')), resetSlot);
+  options.append(header);
+  for (const [type, label] of Object.entries(messageFilterLabels)) {
+    const input = button('', 'sheet-row filter-option message-filter-option', () => {
+      if (hiddenMessageTypes.has(type)) hiddenMessageTypes.delete(type);
+      else hiddenMessageTypes.add(type);
+      saveMessageFilter(() => sessionStorage, hiddenMessageTypes);
+      refreshMessageFilter();
+    });
+    input.setAttribute('role', 'checkbox');
+    input.setAttribute('aria-checked', String(!hiddenMessageTypes.has(type)));
+    input.dataset.messageFilterOption = type;
+    input.append(make('span', 'filter-name', t(label)), glyph('check'));
+    options.append(input);
+  }
+  return options;
+}
+
 function openTerminatedHistory(item, trigger) {
   const transcript = make('div', 'archived-transcript');
   const status = make('p', 'sheet-copy');
@@ -1597,7 +1676,15 @@ function openTerminatedHistory(item, trigger) {
   let before;
   const older = button(t('olderArchivedMessages'), 'secondary', load);
   older.hidden = true;
-  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), status, older, transcript], { trigger, wide: true });
+  const filter = make('button', 'row-action message-filter-trigger archived-message-filter');
+  filter.type = 'button';
+  filter.setAttribute('aria-haspopup', 'dialog');
+  filter.setAttribute('aria-controls', 'message-filter-dialog');
+  filter.setAttribute('aria-expanded', 'false');
+  filter.append(glyph('filter'));
+  paintMessageFilterTrigger(filter);
+  bindMessageFilter(filter);
+  showSheet(item.title, [make('p', 'sheet-copy', t('terminatedHistory')), filter, status, older, transcript], { trigger, wide: true });
   void load();
 
   async function load() {
@@ -1641,6 +1728,7 @@ function openTerminatedHistory(item, trigger) {
         if (skillLinks) row.append(skillLinks);
         return row;
       });
+      for (const [index, row] of rows.entries()) if (row) applyMessageFilter(row, page.messages[index]);
       transcript.prepend(...rows.filter(Boolean));
       before = Number.isSafeInteger(page.before) && page.before > 0 && (!before || page.before < before) ? page.before : null;
       older.hidden = !before;
@@ -1653,7 +1741,7 @@ function openTerminatedHistory(item, trigger) {
   }
 }
 
-function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true } = {}) {
+function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true, includeFilter = false } = {}) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
@@ -1731,6 +1819,15 @@ function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTermina
     }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
     closeAgent = closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited, role: agentRole(item) });
+  }
+  if (includeFilter) {
+    const filter = choice(hiddenMessageTypes.size ? `${t('messageFilterButton')} (${hiddenMessageTypes.size})` : t('messageFilterButton'), '', () => {
+      closeSheet();
+      byId('message-filter-options').replaceChildren(messageFilterOptions());
+      messageFilterSheet.open({ anchor: trigger, trigger, menu: true, adaptive: true });
+    });
+    filter.prepend(glyph('filter'));
+    actions.push(filter);
   }
   if (dismissRecords) actions.push(dismissRecords);
   if (closeAgent) actions.push(closeAgent);
@@ -3406,8 +3503,10 @@ async function readHistory(target, query, older) {
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
     target.loaded = true;
     const added = messages.filter(({ id }) => !target.rows.has(id)).sort((left, right) => left.id - right.id);
-    for (const { id, role, tools } of messages) {
+    for (const message of messages) {
+      const { id, role, tools } = message;
       const element = target.elements.get(id);
+      if (element) applyMessageFilter(element, message);
       if (element && !target.workbench.has(id) && (role === 'assistant' || role === 'user')) {
         target.rows.get(id).tools = tools;
         paintMessageTools(element, tools, t, language, toolDetails, query);
@@ -3419,6 +3518,7 @@ async function readHistory(target, query, older) {
       if (message.role === 'user' && (!target.lastUser || message.id > target.lastUser.id)) target.lastUser = message;
     }
     const deliveriesChanged = (added.length || !previous) && renderHistory(target, added, older);
+    if (!added.length && previous) syncTurnTimings(target);
     if (recentChanged || deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
     pageLoaded = true;
   } catch (error) {
@@ -3444,7 +3544,7 @@ function loadEarlierAtTop() {
 
 function previousUserMessage(scroller) {
   const top = scroller.getBoundingClientRect().top + scroller.clientTop;
-  const rows = [...byId('messages').querySelectorAll('.message.human')];
+  const rows = [...byId('messages').querySelectorAll('.message.human:not([hidden])')];
   return rows.findLast((row) => row.getBoundingClientRect().bottom <= top);
 }
 
@@ -3455,7 +3555,7 @@ function paintMessageNavigation() {
   const available = route === 'agents' && supportsChat() && target?.loaded
     && target.key === conversationKey() && !target.selected && scroller.clientHeight;
   byId('chat-to-bottom').hidden = !available;
-  previous.hidden = !available || (!target.before && (scroller.scrollHeight <= scroller.clientHeight
+  previous.hidden = !available || hiddenMessageTypes.has('user') || (!target.before && (scroller.scrollHeight <= scroller.clientHeight
     || (!target.jumping && !previousUserMessage(scroller))));
   previous.disabled = Boolean(target?.jumping);
 }
@@ -3693,7 +3793,10 @@ function paintChatHeaderActions() {
   if (chatHeaderTerminal.hidden === Boolean(terminal) && mainSheet.isMenu && mainSheet.invoker === chatMenu) closeSheet();
   chatHeaderTerminal.hidden = !terminal;
   chatHeaderTerminal.disabled = disconnected || machines.find(({ id }) => id === active?.node)?.state !== 'online';
-  chatMenu.hidden = !showActions || (terminal && !canWrite());
+  const filterAvailable = Boolean(active?.thread && supportsChat());
+  chatMenu.hidden = !showActions || (terminal && !canWrite() && !filterAvailable);
+  if ((!showActions || !filterAvailable) && messageFilterSheet.invoker === chatMenu) messageFilterSheet.close();
+  updateMessageFilterButton();
   if (focused === chatHeaderTerminal && !chatMenu.hidden && !terminal) chatMenu.focus({ preventScroll: true });
   if (focused === chatMenu && terminal && chatMenu.hidden) chatHeaderTerminal.focus({ preventScroll: true });
 }
@@ -3826,7 +3929,16 @@ function showConfirmationRequest(context, message) {
   card.setAttribute('aria-labelledby', title.id);
   const label = make('div', 'message-meta');
   label.append(glyph('select'), make('span', '', t('confirmationOriginalRequest')));
-  card.append(label, title, make('p', 'confirmation-message', context.message));
+  card.append(label, title);
+  if (Number.isSafeInteger(context.createdAt) && context.createdAt > 0) {
+    const date = new Date(context.createdAt);
+    if (Number.isFinite(date.valueOf())) {
+      const time = make('time', 'confirmation-created', t('confirmationRequestedAt', { time: kanbanTime.format(date) }));
+      time.dateTime = date.toISOString();
+      card.append(time);
+    }
+  }
+  card.append(make('p', 'confirmation-message', context.message));
   const task = confirmationTaskButton(context.task);
   if (task) card.append(task);
   if (message) message.prepend(card);
@@ -3924,6 +4036,7 @@ async function jumpToConfirmationRequest(context) {
 function createConfirmationBoard(target) {
   const board = confirmationBoard({
     t, isCurrent: () => openChatActivity?.board === board && openChatActivity.current(), changed: paintChatActivity,
+    formatTime: kanbanTime.format,
     canSkip: () => machines.some(({ id, confirmationSkip }) => id === target.node && confirmationSkip),
     taskAction(requester, item) {
       const machine = machines.find(({ id }) => id === target.node);
@@ -4675,6 +4788,25 @@ function syncMessageFolds(target) {
   refreshMessageFolds(newFolds);
 }
 
+function syncTurnTimings(target) {
+  // The oldest loaded page may start in the middle of a turn.
+  let hasContent = target.before != null;
+  const rows = [...target.rows.values()].sort((left, right) => left.id - right.id);
+  for (const row of rows) {
+    const element = target.elements.get(row.id);
+    if (!element) continue;
+    if (row.role === 'completed' || row.role === 'stopped') {
+      element.hidden = row.role === 'completed' && !hasContent;
+      hasContent = false;
+    } else if (row.role === 'user' && !target.workbench.has(row.id)) {
+      hasContent = false;
+    } else if (!element.hidden && (target.workbench.has(row.id) || row.role === 'skill'
+        || row.text?.trim() || row.images || row.tools?.length)) {
+      hasContent = true;
+    }
+  }
+}
+
 function renderHistory(target, added, older) {
   const messages = byId('messages');
   const scroller = byId('history');
@@ -4775,9 +4907,11 @@ function renderHistory(target, added, older) {
     if (skills) element.append(skills);
     return element;
   });
+  for (const [index, element] of rows.entries()) applyMessageFilter(element, added[index]);
   insertHistoryRows(messages, rows);
 
   syncMessageFolds(target);
+  syncTurnTimings(target);
 
   if (older || anchor) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
@@ -5743,7 +5877,9 @@ chatMenu.addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
   if (chatMenu.hidden || !machine) return;
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
-  showRecordMenu(active, machine, pinned, actionMenuAnchor(event, chatMenu), chatMenu, { includeTerminal: chatHeaderTerminal.hidden });
+  showRecordMenu(active, machine, pinned, actionMenuAnchor(event, chatMenu), chatMenu, {
+    includeTerminal: chatHeaderTerminal.hidden, includeFilter: Boolean(active.thread && supportsChat()),
+  });
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
@@ -5777,19 +5913,21 @@ byId('exit-selection').addEventListener('click', () => {
 });
 byId('copy-selection').addEventListener('click', () => copyMessages(selectedMessages()));
 byId('share-selection').addEventListener('click', shareMessages);
+function hasOpenDialog() {
+  return document.querySelector('dialog:is([open], :popover-open)');
+}
+
 function handleChatEscape(event) {
-  if (event.key !== 'Escape' || disconnected || route !== 'agents' || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen
+  if (event.key !== 'Escape' || disconnected || route !== 'agents' || hasOpenDialog()
       || (!chatSession.transcript?.selected && !rightPanel.isOpen)) return false;
   event.preventDefault();
-  if (rightPanel.closeTabPicker()) return true;
   if (!exitMessageSelection()) rightPanel.close();
   return true;
 }
 
 function handleCloseView(event) {
   if (event.defaultPrevented || !signedIn || route !== 'agents' || !shortcuts.closeView.matches(event)
-      || mainSheet.isOpen || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
-      || workspaceSearch.isOpen || appSettings.isOpen || document.querySelector('dialog[open]')) return false;
+      || hasOpenDialog()) return false;
   if (event.repeat) {
     event.preventDefault();
     return true;
@@ -5814,7 +5952,7 @@ document.addEventListener('keydown', (event) => {
     if (!event.repeat) appSettings.open(navigationOpen ? mainSheet.invoker : document.activeElement);
     return;
   }
-  if (event.repeat || mainSheet.isOpen || appSettings.isOpen) return;
+  if (event.repeat || hasOpenDialog()) return;
   const match = Object.entries(shortcuts.navigation).find(([, shortcut]) => shortcut.matches(event));
   if (!match || (match[0] === 'kanban' && !localAccess)) return;
   event.preventDefault();
@@ -5823,8 +5961,7 @@ document.addEventListener('keydown', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.target.closest?.('.side-terminal') || route !== 'agents'
-      || mainSheet.isOpen || pickerSheet.isOpen || kanbanTaskSheet.isOpen || workspaceSearch.isOpen || appSettings.isOpen) return;
-  if (event.key === 'Escape' && toolDetails.close()) { event.preventDefault(); return; }
+      || hasOpenDialog()) return;
   if (handleChatEscape(event)) return;
   if (chatSession.transcript?.selected && !event.repeat && shortcuts.copySelectedMessages(event)
       && !event.target.closest?.('input:not([type="checkbox"]),textarea,[contenteditable]')
@@ -6264,3 +6401,4 @@ setInterval(() => {
   }
   if (!disconnected && mainSheet.isOpen) openChatActivity?.refresh?.();
 }, 3000);
+window.dispatchEvent(new Event('workbench-shell-ready'));

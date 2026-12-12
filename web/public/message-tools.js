@@ -1,3 +1,4 @@
+import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const states = { running: 'toolRunning', finished: 'toolFinished', unconfirmed: 'toolUnconfirmed',
@@ -9,6 +10,7 @@ function toolStatus(t, state, duration) {
 }
 
 export function mountToolDetails(popover, { t, readResult }) {
+  const sheet = mountSheet(popover, { root: popover.parentElement });
   const name = popover.querySelector('#tool-detail-name');
   const state = popover.querySelector('#tool-detail-state');
   const command = popover.querySelector('#tool-detail-command');
@@ -21,25 +23,6 @@ export function mountToolDetails(popover, { t, readResult }) {
   const views = new WeakMap();
   let source;
   let read;
-  const isOpen = () => popover.matches(':popover-open');
-  function place() {
-    if (!source?.isConnected || !source.getClientRects().length) return close();
-    const { left, top, bottom } = source.getBoundingClientRect();
-    const width = Math.min(560, innerWidth - 16);
-    const below = innerHeight - bottom - 12;
-    const above = top - 12;
-    const flip = below < 200 && above > below;
-    popover.style.inlineSize = width + 'px';
-    popover.style.maxBlockSize = Math.max(0, Math.min(340, flip ? above : below)) + 'px';
-    popover.style.left = Math.min(innerWidth - width - 8, Math.max(8, left)) + 'px';
-    popover.style.top = flip ? 'auto' : bottom + 5 + 'px';
-    popover.style.bottom = flip ? innerHeight - top + 5 + 'px' : 'auto';
-  }
-  function close() {
-    if (!isOpen()) return false;
-    popover.hidePopover();
-    return true;
-  }
   function paint({ tool, duration, context }) {
     const resultOffset = Number.isSafeInteger(tool.resultOffset) ? tool.resultOffset : null;
     const revision = tool.resultRevision;
@@ -47,7 +30,7 @@ export function mountToolDetails(popover, { t, readResult }) {
       const request = { offset: resultOffset, revision, state: tool.state };
       read = request;
       const settle = (result) => {
-        if (read !== request || !isOpen()) return;
+        if (read !== request || !sheet.isOpen) return;
         request.result = result;
         paint(views.get(source));
       };
@@ -78,34 +61,28 @@ export function mountToolDetails(popover, { t, readResult }) {
     note.textContent = note.hidden ? '' : t(reason);
   }
   function clear() {
-    source?.setAttribute('aria-expanded', 'false');
     source = undefined;
     read = undefined;
     for (const element of [name, state, invocation, output, exit, note]) element.textContent = '';
   }
-  popover.addEventListener('toggle', () => { if (!isOpen()) clear(); });
-  window.addEventListener('resize', () => { if (isOpen()) place(); });
-  window.addEventListener('scroll', ({ target }) => {
-    if (isOpen() && target.contains?.(source)) place();
-  }, true);
+  popover.addEventListener('toggle', () => { if (!sheet.isOpen) clear(); });
   return {
     update(trigger, view) {
       views.set(trigger, view);
-      if (source === trigger && isOpen()) paint(view);
+      if (source === trigger && sheet.isOpen) paint(view);
     },
-    open(trigger) {
-      if (source === trigger && close()) return;
-      source?.setAttribute('aria-expanded', 'false');
-      source = trigger;
-      read = undefined;
-      paint(views.get(trigger));
-      place();
-      if (!isOpen()) popover.showPopover({ source: trigger });
-      trigger.setAttribute('aria-expanded', 'true');
+    bind(trigger) {
+      sheet.bind(trigger, () => {
+        sheet.close();
+        source = trigger;
+        read = undefined;
+        paint(views.get(trigger));
+        sheet.open({ anchor: trigger, adaptive: true, align: 'start' });
+      });
     },
-    close,
+    close: sheet.close,
     reset() {
-      close();
+      sheet.close();
       clear();
     },
   };
@@ -135,10 +112,9 @@ export function paintMessageTools(message, tools, t, language, toolDetails, cont
     if (!row) {
       row = make('li');
       row.dataset.tool = key;
-      const trigger = button('', 'tool-detail-trigger', (event) => {
-        event.stopPropagation();
-        toolDetails.open(trigger);
-      });
+      const trigger = button('', 'tool-detail-trigger', (event) => event.stopPropagation());
+      toolDetails.bind(trigger);
+      trigger.setAttribute('aria-haspopup', 'dialog');
       trigger.setAttribute('aria-controls', 'tool-detail');
       trigger.setAttribute('aria-expanded', 'false');
       trigger.append(make('span', 'tool-name'), make('span', 'tool-state'), glyph('next'));
