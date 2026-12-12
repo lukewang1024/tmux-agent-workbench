@@ -35,10 +35,13 @@ if (argv[0] === 'exec') {
   process.stdin.on('data', chunk => { task += chunk.toString(); });
   process.stdin.resume();
   process.stdin.on('end', () => {
+    const respond = () => {
     const tier = task.match(/AUTO_TIER_(luna|terra|sol|unknown)/)?.[1] || 'terra';
     appendFileSync(join(root, 'classifications'), tier + '\n');
     writeFileSync(output, JSON.stringify({ tier, reason: 'Fixture task requires engineering judgment' }));
     process.exit(0);
+    };
+    setTimeout(respond, Number(process.env.WB_FIXTURE_CLASSIFY_DELAY || 0));
   });
   return;
 }
@@ -1798,6 +1801,43 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 failure(actor(expert, 'spawn', '--name', 'Unavailable fixture', '--dispatch-tier', 'sol',
                               '--profile={"tool":"codex","model":"missing-model","effort":"high","no_fast":true}'),
                         'does not advertise')
+
+                # Old Web's direct Node-to-Core caller has no request ID and
+                # times out after 8 seconds. The reserved pane must be returned
+                # before grading, and concurrent or later retries must not send
+                # the task twice, even after its pane has disappeared.
+                old_node = r'''
+const {execFile} = require('node:child_process');
+const {promisify} = require('node:util');
+const run = promisify(execFile);
+const core = process.argv[1], args = JSON.parse(process.argv[2]);
+Promise.all([run(core, args), run(core, args)]).then(values => {
+  console.log(JSON.stringify(values.map(value => JSON.parse(value.stdout))));
+}).catch(error => { console.error(error.stderr || error); process.exit(1); });
+'''
+                legacy_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                               '--direction', primary['direction'], '--name', 'Legacy retry fixture',
+                               '--message', 'AUTO_TIER_luna: one request']
+                legacy_env = {'TMUX_AGENT_WORKBENCH_WEB_DIR': str(root),
+                              'TMUX_AGENT_WORKBENCH_NODE': shutil.which('node'),
+                              'WB_FIXTURE_CLASSIFY_DELAY': '3000'}
+                start = time.monotonic()
+                legacy = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert legacy.returncode == 0, legacy.stderr
+                assert time.monotonic() - start < 2.5
+                created = json.loads(legacy.stdout)
+                assert created[0]['pane'] == created[1]['pane'], created
+                pane = created[0]['pane']
+                wait(lambda: tmux('show-options', '-pqv', '-t', pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'legacy launch did not complete')
+                repeat = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert repeat.returncode == 0, repeat.stderr
+                assert all(item['pane'] == pane for item in json.loads(repeat.stdout))
+                tmux('kill-pane', '-t', pane)
+                removed = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert removed.returncode != 0 and 'previous matching Executor' in removed.stderr, removed.stderr
+                print('PASS legacy Web retries reserve one pane before slow grading and retain a closed-pane receipt')
 
 
         finally:

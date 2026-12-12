@@ -900,6 +900,14 @@ Luna medium Standard call to recommend one. This adds a model call and startup
 latency. If grading is unavailable or the task lacks enough detail, choose a tier
 explicitly and retry. Launches without a task use Terra until work is assigned.
 
+For an older Web gateway that cannot provide a request ID, task-bearing launch
+requests are accepted into a retained starting pane while grading runs in the
+background. Identical requests for the same direction, node, name, task, role,
+and settings refer to the same launch, including after completion. If its pane
+has closed, inspect the previous launch before retrying. To intentionally create
+a separate identical task, choose another name or use a current client with a
+new request ID. A starting pane is not proof that its task has run.
+
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \
   --tier terra --reason 'Acceptance is fixed' --preview

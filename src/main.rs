@@ -83,6 +83,13 @@ enum DirectionCommand {
         #[arg(long)]
         pane: String,
     },
+    #[command(hide = true)]
+    LegacyLaunchWorker {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        token: uuid::Uuid,
+    },
     /// Add an Executor from a Workbench product surface.
     AddExecutor {
         #[arg(long)]
@@ -2541,6 +2548,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 DirectionCommand::FinishLaunch { pane } => {
                     direction::finish_launch(&paths, &server, &pane)?;
                     serde_json::json!({ "launchReceipt": direction::launch_receipt(&server, &pane), "pane": pane, "launchState": "starting" })
+                }
+                DirectionCommand::LegacyLaunchWorker { pane, token } => {
+                    direction::legacy_launch_worker(&paths, &server, &pane, token)?;
+                    serde_json::json!({})
                 }
                 DirectionCommand::AddExecutor {
                     session,

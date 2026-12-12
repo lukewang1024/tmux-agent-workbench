@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
@@ -879,6 +881,7 @@ pub fn spawn(
             profile: Some(&profile),
             request: request.as_deref(),
             hosted: false,
+            reserved: None,
             launch_lock: Some(launch_lock),
         },
     )
@@ -996,6 +999,18 @@ fn add_product_member(
         validate_message(message)?;
     }
     let name = member_title(name)?;
+    if request_id.is_none()
+        && legacy_web_caller()
+        && message.is_some_and(|message| !message.trim().is_empty())
+        && dispatch_tier.is_none()
+        && profile
+            .and_then(LaunchSettings::explicit_dispatch_tier)
+            .is_none()
+    {
+        return start_legacy_launch(
+            paths, server, session, direction, name, message, profile, owner,
+        );
+    }
     let request = request_id
         .map(|id| {
             serde_json::to_vec(&(
@@ -1053,6 +1068,7 @@ fn add_product_member(
             profile: Some(&profile),
             request: request.as_deref(),
             hosted: false,
+            reserved: None,
             launch_lock: Some(launch_lock),
         },
     )
@@ -1063,6 +1079,388 @@ fn host_owner(tmux_command: &Tmux, session: &str) -> Result<String, String> {
         tmux_command,
         &["show-options", "-qv", "-t", session, HOST_OPTION],
     )
+}
+
+fn legacy_web_caller() -> bool {
+    if std::env::var_os("TMUX_AGENT_WORKBENCH_WEB_DIR").is_none()
+        || std::env::var_os("TMUX_AGENT_WORKBENCH_NODE").is_none()
+    {
+        return false;
+    }
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(unsafe { libc::getppid() } as u32);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    system.process(pid).is_some_and(|process| {
+        process
+            .exe()
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name == "node" || name == "nodejs")
+    })
+}
+
+fn launch_process_started_at(pid: u32) -> Option<u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    system
+        .process(pid)
+        .map(crate::process::process_started_at)
+        .filter(|started| *started != 0)
+}
+
+// A legacy Web gateway kills its Core request after eight seconds and cannot
+// send an idempotency key. Reserve the pane before classification so the old
+// gateway can return promptly. Identical requests reuse that live pane; a user
+// who wants another identical task can choose a different name or use a modern
+// client with an explicit request ID.
+fn start_legacy_launch(
+    paths: &Paths,
+    server: &ServerIdentity,
+    session: &str,
+    direction: &str,
+    name: &str,
+    message: Option<&str>,
+    profile: Option<&LaunchSettings>,
+    owner: bool,
+) -> Result<String, String> {
+    let message = message.ok_or("A task description is required")?;
+    let _guard = lock(paths, server)?;
+    let tmux_command = Tmux::new(server.clone());
+    let session = exact_session(&tmux_command, session)?;
+    verify_direction(&tmux_command, &session, direction)?;
+    if !host_owner(&tmux_command, &session)?.is_empty() {
+        return Err("the selected Workbench direction changed or is no longer managed here".into());
+    }
+    let fingerprint = serde_json::to_vec(&(
+        &server.key,
+        &session,
+        direction,
+        name,
+        message,
+        profile,
+        owner,
+    ))
+    .map_err(|error| error.to_string())?;
+    let digest = format!("{:x}", Sha256::digest(fingerprint));
+    let request = format!("legacy-{digest}:{digest}");
+    let index = paths
+        .state_dir
+        .join("directions")
+        .join(direction)
+        .join("legacy-requests")
+        .join(format!("{digest}.json"));
+    if let Some(saved) = crate::state_file::read::<Option<LegacyRequest>>(&index)? {
+        let identity = tmux(
+            &tmux_command,
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &saved.pane,
+                "#{session_id}\t#{pane_dead}\t#{@workbench_direction_host_request}",
+            ],
+        )
+        .ok();
+        if saved.request == request
+            && identity.as_deref() == Some(&format!("{session}\t0\t{request}"))
+        {
+            return Ok(saved.pane);
+        }
+        return Err(format!(
+            "The previous matching Executor {} is no longer available. Inspect its launch record before retrying; choose a different name or use a client with a request ID to create a separate task.",
+            saved.pane
+        ));
+    }
+    let format = format!("#{{pane_id}}\t#{{pane_dead}}\t#{{{HOST_REQUEST}}}");
+    for row in tmux(
+        &tmux_command,
+        &["list-panes", "-s", "-t", &session, "-F", &format],
+    )?
+    .lines()
+    {
+        let mut fields = row.split('\t');
+        if let (Some(pane), Some(dead), Some(saved)) = (fields.next(), fields.next(), fields.next())
+        {
+            if saved == request {
+                // An interrupted reservation may have marked the pane before
+                // its durable index was written. Preserve that evidence before
+                // reporting it; no worker was started by this path.
+                crate::state_file::update::<Option<LegacyRequest>, _>(&index, |value| {
+                    *value = Some(LegacyRequest {
+                        pane: pane.to_owned(),
+                        request: request.clone(),
+                    });
+                    Ok(())
+                })?;
+                return Err(format!(
+                    "The earlier Executor {pane} has an incomplete launch reservation (pane dead: {dead}); inspect it before creating another."
+                ));
+            }
+        }
+    }
+    let directory = paths
+        .state_dir
+        .join("directions")
+        .join(direction)
+        .join("members")
+        .join(Uuid::new_v4().to_string());
+    if owner {
+        write_instructions(&directory, SUBDIRECTION_INSTRUCTIONS)?;
+    } else {
+        private_dir(&directory)?;
+    }
+    let directory = directory
+        .to_str()
+        .ok_or("invalid Executor state directory")?;
+    let pane = start_window(
+        &tmux_command,
+        &session,
+        name,
+        directory,
+        "printf 'Preparing the Executor; the task will be delivered after startup.\\nIf this pane remains here, inspect its legacy-launch.json and pending-launch.json before retrying. Do not assume that a task was delivered.\\n'; exec sleep 300",
+    )?;
+    let mut indexed = false;
+    let setup = (|| {
+        let pid = tmux(
+            &tmux_command,
+            &["display-message", "-p", "-t", &pane, "#{pane_pid}"],
+        )?
+        .parse::<u32>()
+        .map_err(|_| "Could not identify the reserved Executor process")?;
+        let token = Uuid::new_v4();
+        let started_at = launch_process_started_at(pid)
+            .ok_or("Could not identify the reserved Executor process start time")?;
+        let state = LegacyLaunch {
+            token,
+            pane: pane.clone(),
+            pid,
+            started_at,
+            session: session.clone(),
+            direction: direction.into(),
+            name: name.into(),
+            message: message.into(),
+            profile: profile.cloned(),
+            owner,
+            request: request.clone(),
+            phase: "queued".into(),
+            error: None,
+        };
+        crate::state_file::update::<Option<LegacyLaunch>, _>(
+            &std::path::Path::new(directory).join("legacy-launch.json"),
+            |value| {
+                *value = Some(state);
+                Ok(())
+            },
+        )?;
+        tmux(
+            &tmux_command,
+            &["set-option", "-w", "-t", &pane, TITLE_OPTION, direction],
+        )?;
+        if owner {
+            tmux(
+                &tmux_command,
+                &[
+                    "set-option",
+                    "-p",
+                    "-t",
+                    &pane,
+                    SUBDIRECTION_OPTION,
+                    direction,
+                ],
+            )?;
+        }
+        for (option, value) in [
+            (HOST_REQUEST, request.as_str()),
+            (LAUNCH_STATE, "starting"),
+            (LAUNCH_DIR, directory),
+        ] {
+            tmux(
+                &tmux_command,
+                &["set-option", "-p", "-t", &pane, option, value],
+            )?;
+        }
+        crate::state_file::update::<Option<LegacyRequest>, _>(&index, |value| {
+            *value = Some(LegacyRequest {
+                pane: pane.clone(),
+                request: request.clone(),
+            });
+            Ok(())
+        })?;
+        indexed = true;
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        crate::command::new(executable.to_str().ok_or("invalid Core executable path")?)
+            .args([
+                "direction",
+                "legacy-launch-worker",
+                "--pane",
+                &pane,
+                "--token",
+                &token.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        Ok::<(), String>(())
+    })();
+    if let Err(error) = setup {
+        if indexed {
+            let state_file = std::path::Path::new(directory).join("legacy-launch.json");
+            let _ = crate::state_file::update::<Option<LegacyLaunch>, _>(&state_file, |value| {
+                if let Some(state) = value {
+                    state.phase = "failed".into();
+                    state.error = Some(error.clone());
+                }
+                Ok(())
+            });
+        } else {
+            let _ = tmux(&tmux_command, &["kill-pane", "-t", &pane]);
+        }
+        return Err(error);
+    }
+    Ok(pane)
+}
+
+pub fn legacy_launch_worker(
+    paths: &Paths,
+    server: &ServerIdentity,
+    pane: &str,
+    token: Uuid,
+) -> Result<(), String> {
+    if !id(pane, '%') {
+        return Err("Choose an Executor pane".into());
+    }
+    let tmux_command = Tmux::new(server.clone());
+    let directory = tmux(
+        &tmux_command,
+        &["show-options", "-pqv", "-t", pane, LAUNCH_DIR],
+    )?;
+    let root = paths
+        .state_dir
+        .join("directions")
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let path = std::path::Path::new(&directory)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !path.starts_with(root) {
+        return Err("The reserved Executor launch is unavailable".into());
+    }
+    let file = path.join("legacy-launch.json");
+    let state: Option<LegacyLaunch> = crate::state_file::read(&file)?;
+    let state = state.ok_or("The reserved Executor launch is unavailable")?;
+    if state.token != token || state.pane != pane || state.phase != "queued" {
+        return Err("The reserved Executor launch changed".into());
+    }
+    let guard = lock(paths, server)?;
+    verify_direction(&tmux_command, &state.session, &state.direction)?;
+    let identity = tmux(
+        &tmux_command,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{session_id}\t#{pane_pid}\t#{@workbench_direction_host_request}",
+        ],
+    )?;
+    if identity != format!("{}\t{}\t{}", state.session, state.pid, state.request)
+        || launch_process_started_at(state.pid) != Some(state.started_at)
+    {
+        return Err("The reserved Executor identity changed; inspect the pane".into());
+    }
+    crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
+        let current = value
+            .as_mut()
+            .ok_or("The reserved Executor launch is unavailable")?;
+        if current.token != token || current.phase != "queued" {
+            return Err("The reserved Executor launch changed".into());
+        }
+        current.phase = "classifying".into();
+        Ok(())
+    })?;
+    drop(guard);
+    let outcome = (|| {
+        let profile = executor_launch_profile(
+            paths,
+            state.profile.as_ref(),
+            Some(&state.name),
+            Some(&state.message),
+            None,
+            None,
+        )?;
+        let guard = lock(paths, server)?;
+        verify_direction(&tmux_command, &state.session, &state.direction)?;
+        start_member(
+            paths,
+            &tmux_command,
+            &state.session,
+            &state.direction,
+            MemberLaunch {
+                owner: state.owner,
+                name: Some(&state.name),
+                brief: Some(&state.message),
+                sender: MessageSender::workbench(),
+                profile: Some(&profile),
+                request: Some(&state.request),
+                hosted: false,
+                reserved: Some(ReservedMember {
+                    pane,
+                    directory: &directory,
+                    pid: state.pid,
+                    started_at: state.started_at,
+                }),
+                launch_lock: Some(guard),
+            },
+        )?;
+        Ok::<(), String>(())
+    })();
+    let (phase, error) = match &outcome {
+        Ok(()) => ("complete", None),
+        Err(error) => ("failed", Some(error.clone())),
+    };
+    crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
+        let current = value
+            .as_mut()
+            .ok_or("The reserved Executor launch is unavailable")?;
+        current.phase = phase.into();
+        current.error = error.clone();
+        Ok(())
+    })?;
+    if let Err(error) = outcome {
+        // Do not replace a pane that has already become an Agent or was changed
+        // by the user. Its pending state remains available for finish-launch.
+        let pid = tmux(
+            &tmux_command,
+            &["display-message", "-p", "-t", pane, "#{pane_pid}"],
+        )
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+        if pid == Some(state.pid) && launch_process_started_at(state.pid) == Some(state.started_at)
+        {
+            let notice = format!(
+                "Executor preparation could not finish: {error}\nNo task was sent. Inspect this window. To start a separate request, choose a different name or use a client with a request ID.\n"
+            );
+            let command = format!("printf '%s' {}; exec sleep 300", shell_quote(&notice));
+            let _ = respawn(&tmux_command, pane, &directory, &command, None);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn existing_launch_request(
@@ -1303,6 +1701,7 @@ pub fn add_hosted_subdirection(
                 profile: Some(&profile),
                 request: Some(&request),
                 hosted: true,
+                reserved: None,
                 launch_lock: Some(launch_lock),
             },
         )
@@ -1321,7 +1720,38 @@ struct MemberLaunch<'a> {
     profile: Option<&'a LaunchSettings>,
     request: Option<&'a str>,
     hosted: bool,
+    reserved: Option<ReservedMember<'a>>,
     launch_lock: Option<File>,
+}
+
+struct ReservedMember<'a> {
+    pane: &'a str,
+    directory: &'a str,
+    pid: u32,
+    started_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyLaunch {
+    token: Uuid,
+    pane: String,
+    pid: u32,
+    started_at: u64,
+    session: String,
+    direction: String,
+    name: String,
+    message: String,
+    profile: Option<LaunchSettings>,
+    owner: bool,
+    request: String,
+    phase: String,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyRequest {
+    pane: String,
+    request: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1807,6 +2237,7 @@ fn start_member(
         profile,
         request,
         hosted,
+        reserved,
         launch_lock,
     } = launch;
     let title = name.map(member_title).transpose()?;
@@ -1871,12 +2302,17 @@ fn start_member(
         .transpose()?;
     let initial_prompt = if staged { "" } else { &prompt };
     let launch = direction_command(paths, "", initial_prompt, &profile)?;
-    let directory = paths
-        .state_dir
-        .join("directions")
-        .join(direction)
-        .join("members")
-        .join(Uuid::new_v4().to_string());
+    let directory = reserved
+        .as_ref()
+        .map(|reserved| std::path::PathBuf::from(reserved.directory))
+        .unwrap_or_else(|| {
+            paths
+                .state_dir
+                .join("directions")
+                .join(direction)
+                .join("members")
+                .join(Uuid::new_v4().to_string())
+        });
     if owner {
         if hosted {
             let instructions = format!(
@@ -1914,18 +2350,36 @@ fn start_member(
     } else {
         &launch
     };
-    let pane = start_window(
-        tmux_command,
-        session,
-        title.unwrap_or("Executor"),
-        directory,
-        command,
-    )?;
+    let pane = if let Some(reserved) = &reserved {
+        let pid = tmux(
+            tmux_command,
+            &["display-message", "-p", "-t", reserved.pane, "#{pane_pid}"],
+        )?
+        .parse::<u32>()
+        .map_err(|_| "Could not identify the reserved Executor process")?;
+        if pid == 0
+            || pid != reserved.pid
+            || launch_process_started_at(pid) != Some(reserved.started_at)
+        {
+            return Err("The reserved Executor process changed; inspect the pane".into());
+        }
+        reserved.pane.to_owned()
+    } else {
+        start_window(
+            tmux_command,
+            session,
+            title.unwrap_or("Executor"),
+            directory,
+            command,
+        )?
+    };
     if let Err(error) = tmux(
         tmux_command,
         &["set-option", "-p", "-t", &pane, LAUNCH_STATE, "starting"],
     ) {
-        let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
+        if reserved.is_none() {
+            let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
+        }
         return Err(error);
     }
     if let Some(expected) = expected.as_ref() {
@@ -1952,7 +2406,9 @@ fn start_member(
             )
             .map(|_| ())
         }) {
-            let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
+            if reserved.is_none() {
+                let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
+            }
             return Err(error);
         }
     }
@@ -1960,6 +2416,24 @@ fn start_member(
         let result = (|| {
             // Mark the window before the Agent can publish a competing thread title.
             verify_direction(tmux_command, session, direction)?;
+            if let Some(reserved) = &reserved {
+                let current = tmux(
+                    tmux_command,
+                    &[
+                        "display-message",
+                        "-p",
+                        "-t",
+                        &pane,
+                        "#{session_id}\t#{pane_pid}\t#{@workbench_direction_host_request}",
+                    ],
+                )?;
+                let expected = format!("{session}\t{}\t{}", reserved.pid, request.unwrap_or(""));
+                if current != expected
+                    || launch_process_started_at(reserved.pid) != Some(reserved.started_at)
+                {
+                    return Err("The reserved Executor identity changed; inspect the pane".into());
+                }
+            }
             tmux(
                 tmux_command,
                 &["set-option", "-w", "-t", &pane, TITLE_OPTION, direction],
@@ -1992,7 +2466,9 @@ fn start_member(
             )
         })();
         if let Err(error) = result {
-            let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
+            if reserved.is_none() {
+                let _ = tmux(tmux_command, &["kill-pane", "-t", &pane]);
+            }
             return Err(error);
         }
     }
