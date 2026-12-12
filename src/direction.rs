@@ -1272,6 +1272,7 @@ fn start_legacy_launch(
                 new_allowed = new_allowed
                     || state.as_ref().is_some_and(|state| {
                         state.phase == "complete"
+                            && saved.request == request
                             && state.request == saved.request
                             && state.pane == saved.pane
                             && state.session == session

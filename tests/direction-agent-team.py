@@ -1862,6 +1862,21 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 legacy_file = legacy_dir / 'legacy-launch.json'
                 wait(lambda: json.loads(legacy_file.read_text())['phase'] == 'complete',
                      'legacy worker did not record completion')
+                fingerprint = json.dumps([server_key, primary['session'], primary['direction'],
+                                          'Legacy retry fixture', 'AUTO_TIER_luna: one request',
+                                          None, True, None, None],
+                                         ensure_ascii=False, separators=(',', ':')).encode()
+                digest = hashlib.sha256(fingerprint).hexdigest()
+                legacy_index = state / 'directions' / primary['direction'] / 'legacy-requests' / f'{digest}.json'
+                saved_index = json.loads(legacy_index.read_text())
+                saved_state = json.loads(legacy_file.read_text())
+                foreign = 'legacy-foreign:foreign'
+                legacy_index.write_text(json.dumps({**saved_index, 'request': foreign}))
+                legacy_file.write_text(json.dumps({**saved_state, 'request': foreign}))
+                misplaced = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert misplaced.returncode != 0 and 'previous matching Executor' in misplaced.stderr, misplaced.stderr
+                legacy_index.write_text(json.dumps(saved_index))
+                legacy_file.write_text(json.dumps(saved_state))
                 # Completion ends the legacy recovery window immediately.
                 # A late retry is indistinguishable from a deliberate second
                 # request and therefore creates a new Executor.
