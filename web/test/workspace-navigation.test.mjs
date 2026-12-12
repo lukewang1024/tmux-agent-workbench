@@ -3695,18 +3695,25 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     assert.equal(await terminal.locator('.terminal-bar [data-terminal-control]').count(), 0);
     assert.equal(await keyboard.isVisible(), writable);
     assert.equal(await row.locator('form').isVisible(), writable);
-    const rowBounds = await row.boundingBox();
-    const toggle = await (writable ? release(terminal) : enable(terminal)).boundingBox();
-    assert.equal(toggle.x + toggle.width, rowBounds.x + rowBounds.width);
+    // Read the rectangles together so the panel cannot finish resizing
+    // between measurements of the row and its controls.
+    const layout = await terminal.evaluate((element) => {
+      const bounds = (selector) => element.querySelector(selector).getBoundingClientRect().toJSON();
+      return {
+        row: bounds('.terminal-input-row'),
+        toggle: bounds('.terminal-input-toggle'),
+        keyboard: bounds('.keys'),
+        send: bounds('.term-entry button'),
+      };
+    });
+    assert.equal(layout.toggle.right, layout.row.right);
     if (writable) {
-      const keyboardBounds = await keyboard.boundingBox();
-      const send = await row.getByRole('button', { name: 'Send', exact: true }).boundingBox();
-      assert.ok(keyboardBounds.y + keyboardBounds.height <= rowBounds.y);
-      assert.equal(send.y, toggle.y);
-      assert.ok(send.x + send.width <= toggle.x);
+      assert.ok(layout.keyboard.bottom <= layout.row.top);
+      assert.equal(layout.send.top, layout.toggle.top);
+      assert.ok(layout.send.right <= layout.toggle.left);
     } else {
-      assert.equal(toggle.width, rowBounds.width);
-      assert.ok(toggle.height >= 44);
+      assert.equal(layout.toggle.width, layout.row.width);
+      assert.ok(layout.toggle.height >= 44);
     }
   };
   const touch = await phone.context().newCDPSession(phone);
