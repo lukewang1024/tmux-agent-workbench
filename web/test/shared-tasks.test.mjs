@@ -13,7 +13,7 @@ import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { directionForest } from '../public/direction-forest.js';
 import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
-import { Failure, Store } from '../state.mjs';
+import { Failure, readJson, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 async function scratch(t) {
@@ -375,6 +375,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
 test('automatic close archives only verified completed Executors until they are dismissed', { timeout: 15_000 }, async (t) => {
   const path = await scratch(t);
   const store = new Store(join(path, 'web'));
+  const roster = () => readJson(join(store.directory, 'direction-roster.json'), []);
   const webOrigin = 'https://workbench.example';
   store.writeKeys([{ id: 'owner' }]);
   const cookie = new Auth(store, new URL(webOrigin)).issueSession('owner').split(';')[0];
@@ -400,7 +401,7 @@ test('automatic close archives only verified completed Executors until they are 
   const closed = [];
   const endedAt = 2000;
   let kanbanAvailable = true;
-  let changeOnBoardRead = false;
+  let changeOnBoardRead;
   let pendingBoard;
   const local = {
     cleanup() {}, close() {}, directionAssignments: async () => [],
@@ -411,7 +412,7 @@ test('automatic close archives only verified completed Executors until they are 
         case 'catalog': return { snapshotAvailable: true, agents: [...agents.values()] };
         case 'kanban':
           if (!kanbanAvailable) throw new Error('Task board unavailable');
-          if (changeOnBoardRead) agents.set(first.id, { ...first, state: 'working' });
+          if (changeOnBoardRead) agents.set(first.id, changeOnBoardRead);
           if (pendingBoard) {
             pendingBoard.started.resolve();
             return pendingBoard.reply.promise;
@@ -421,7 +422,12 @@ test('automatic close archives only verified completed Executors until they are 
           const record = agents.get(agent);
           assert.equal(pane, record.pane.key);
           closed.push(agent);
-          agents.set(agent, { ...record, exited: true, terminatedAt: endedAt });
+          if (agent === first.id) {
+            const saved = roster().find(({ id }) => id === agent);
+            assert.equal(saved?.thread, first.thread);
+            assert.equal(saved.terminatedAt, undefined);
+            agents.delete(agent);
+          } else agents.set(agent, { ...record, exited: true, terminatedAt: endedAt });
           return {};
         }
         case 'history':
@@ -452,20 +458,25 @@ test('automatic close archives only verified completed Executors until they are 
   };
   const close = ({ id: agent, pane }, options = { inactiveOnly: true }) =>
     post('/api/close', { scope: 'agent', agent, pane: pane.key, ...options });
-  const history = () => get('/api/history?' + new URLSearchParams({
-    agent: first.thread, thread: first.thread, terminatedAt: String(endedAt),
+  const history = ({ thread, terminatedAt }) => get('/api/history?' + new URLSearchParams({
+    agent: thread, thread, terminatedAt: String(terminatedAt),
   }));
-  for (const agent of [owner, parent, child, idle, first, { ...first, pane: second.pane }]) {
+  for (const agent of [owner, child, idle, first, { ...first, pane: second.pane }]) {
     assert.equal((await close(agent)).status, 409, agent.title);
   }
   kanbanAvailable = false;
   assert.equal((await close(second)).status, 503);
   kanbanAvailable = true;
   cards[0].state = 'done';
-  changeOnBoardRead = true;
-  assert.equal((await close(first)).status, 409);
-  changeOnBoardRead = false;
-  agents.set(first.id, first);
+  for (const changed of [
+    { ...first, state: 'working' },
+    { ...first, pane: { ...first.pane, directionParent: parent.pane.pane } },
+  ]) {
+    changeOnBoardRead = changed;
+    assert.equal((await close(first)).status, 409);
+    agents.set(first.id, first);
+  }
+  changeOnBoardRead = undefined;
 
   const socket = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + first.pane.key,
     { origin: webOrigin, headers: { cookie } });
@@ -485,6 +496,7 @@ test('automatic close archives only verified completed Executors until they are 
     await pendingBoard.started.promise;
     assert.match((await input('take')).error, /already closing/);
     assert.deepEqual(closed, []);
+    assert.deepEqual(roster(), []);
     pendingBoard.reply.resolve({ tasks: cards });
     pendingBoard = undefined;
     assert.equal((await automatic).status, 200);
@@ -492,6 +504,13 @@ test('automatic close archives only verified completed Executors until they are 
     pendingBoard?.reply.resolve({ tasks: cards });
     socket.terminate();
   }
+
+  const firstObservation = await workspace();
+  assert.ok(!firstObservation[0].terminatedAgents.some(({ id }) => id === first.id));
+  await delay(2100);
+  const verified = await workspace();
+  assert.ok(verified[0].terminatedAgents.some(({ id }) => id === first.id));
+  assert.equal((await close(parent)).status, 409, parent.title);
 
   assert.equal((await close(second)).status, 200);
   assert.equal((await close(otherExecutor)).status, 200);
@@ -506,12 +525,13 @@ test('automatic close archives only verified completed Executors until they are 
   assert.deepEqual(ownerChildren.filter(({ agent }) => agent.terminatedAt).map(({ agent }) => agent.id).sort(),
     [first.id, second.id]);
   assert.equal(ownerChildren.find(({ agent }) => agent.id === parent.id).children[0].agent.id, child.id);
-  const archiveReply = await history();
+  const archivedFirst = ownerChildren.find(({ agent }) => agent.id === first.id).agent;
+  const archiveReply = await history(archivedFirst);
   const archive = await archiveReply.json();
   assert.equal(archiveReply.status, 200, archive.error);
   assert.equal(archive.messages[0].text, 'Recorded result');
 
-  assert.equal((await post('/api/direction-roster/dismiss', { agent: first.thread, terminatedAt: endedAt })).status, 200);
+  assert.equal((await post('/api/direction-roster/dismiss', { agent: first.thread, terminatedAt: archivedFirst.terminatedAt })).status, 200);
   assert.equal((await workspace())[0].endedDirectionCounts[owner.id], 1);
   const dismissAll = () => post('/api/direction-roster/dismiss-ended', { agent: owner.id }).then((reply) => reply.json());
   assert.deepEqual(await dismissAll(), { dismissed: 1, skipped: 0 });

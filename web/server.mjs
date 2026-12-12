@@ -650,6 +650,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const fresh = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
     const agent = inactiveExecutor(fresh, target);
     if (agent.thread !== original.thread || agent.direction !== original.direction
+        || agent.pane.directionHostOwner !== original.pane.directionHostOwner
+        || agent.pane.directionParent !== original.pane.directionParent
         || unfinishedAgentTasks(cards, target.node, agent).length) {
       throw new Failure(409, 'The Executor changed or still has unfinished tasks.');
     }
