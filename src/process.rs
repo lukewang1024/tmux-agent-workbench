@@ -736,6 +736,9 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
         .strip_suffix(".exe")
         .or_else(|| value.strip_suffix(".js"))
         .unwrap_or(&value);
+    // A local AGY launcher may exec agy.real. Honor the manifest's agy alias
+    // even when a machine overrides the built-in manifest.
+    let stem = if stem == "agy.real" { "agy" } else { stem };
     // DSH recognition requires its package entry and Web profile, regardless
     // of any manifest alias configured for the unrelated dsh executable.
     aliases
@@ -746,6 +749,19 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognizes_the_native_agy_wrapper_binary() {
+        let aliases = super::agent_aliases();
+        assert_eq!(
+            super::identify_token(std::ffi::OsStr::new("agy.real"), &aliases),
+            Some(crate::model::AgentKind::Antigravity)
+        );
+        assert_eq!(
+            super::identify_token(std::ffi::OsStr::new("unrelated.real"), &aliases),
+            None
+        );
+    }
+
     #[test]
     fn proc_identity_reads_start_ticks_after_the_complete_comm_field() {
         let tail = (4..=21)

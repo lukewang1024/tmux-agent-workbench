@@ -2596,8 +2596,10 @@ function paintComposer() {
   const features = activeFeatures();
   const question = view.transcript.question;
   paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected });
-  const { inputBlock, inputReady, interruptReady, queueReady, terminalDraft, error: statusError, loading: statusLoading } = view.status || {};
+  const { inputBlock, inputReady, interruptReady, interruptTurnId, queueReady, terminalDraft,
+    error: statusError, loading: statusLoading } = view.status || {};
   const trae = active.kind === 'trae';
+  const agy = active.kind === 'antigravity';
   const statusNotice = byId('chat-status-error');
   const statusMessage = byId('chat-status-error-message');
   const errorText = statusError ? t('chatStatusLoadFailed', { error: statusError }) : '';
@@ -2618,7 +2620,7 @@ function paintComposer() {
   const ready = !question && !inputBlock && !terminalInMode
     && (queueableTrae && !statusError || writableStates.includes(active.state)
       && (!checksReadiness || (inputReady === true && !statusError)));
-  if (stopRequests.get(key)?.delivered && (!trae || stopRequests.get(key).finished)
+  if (stopRequests.get(key)?.delivered && (!(trae || agy) || stopRequests.get(key).finished)
       && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
@@ -2671,7 +2673,8 @@ function paintComposer() {
   if (ready || terminalInMode || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
-  stop.hidden = !features.interrupt || (!working && !pendingStop) || terminalInMode;
+  const canStopAgy = Boolean(interruptTurnId) && !statusError;
+  stop.hidden = !features.interrupt || (!(agy ? canStopAgy : working) && !pendingStop) || terminalInMode;
   stop.disabled = pendingStop || submitting || disconnected || (trae && !canStopTrae);
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
@@ -2812,8 +2815,11 @@ function refreshChatStatus(force = false) {
       if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
       observed.interruptReady = settings.interruptReady;
+      observed.interruptTurnId = settings.interruptTurnId;
       observed.queueReady = settings.queueReady;
       observed.terminalDraft = settings.terminalDraft;
+      const request = stopRequests.get(key);
+      if (request?.agy) observeAntigravityStop(key, request, settings.interruptResult, observed);
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
     .catch((error) => {
@@ -2838,24 +2844,37 @@ function stopAgent() {
   const target = chatTarget();
   const view = chatSession.view;
   const key = conversationKey();
-  const turn = chatSession.transcript?.key === key ? chatSession.transcript.turn : null;
   const trae = active.kind === 'trae';
+  const agy = active.kind === 'antigravity';
+  const turn = agy ? { id: view?.status?.interruptTurnId, state: 'running' }
+    : chatSession.transcript?.key === key ? chatSession.transcript.turn : null;
+  const guarded = trae || agy;
   const current = () => signedIn && route === 'agents' && supportsChat() && conversationKey() === key
-    && (!trae || chatSession.view === view && active.id === target.agent && active.pane.key === target.pane);
-  const sameTurn = () => current() && !disconnected && canWrite() && view.transcript.turn?.id === turn.id
-    && view.transcript.turn?.state === 'running';
-  if (trae && (!turn?.id || !sameTurn())) return;
-  return submitStop({ key, target, turn, current, sameTurn, trae });
+    && (!guarded || chatSession.view === view && active.id === target.agent && active.pane.key === target.pane);
+  const sameTurn = () => current() && !disconnected && canWrite() && (agy ? view.status?.interruptTurnId === turn.id
+    : view.transcript.turn?.id === turn.id && view.transcript.turn?.state === 'running');
+  if (guarded && (!turn?.id || !sameTurn())) return;
+  return submitStop({ key, target, turn, current, sameTurn, guarded, agy });
 }
 
-async function submitStop({ key, target, turn, current, sameTurn, trae }) {
+function observeAntigravityStop(key, request, receipt, status) {
+  if (request.finished || receipt?.id !== request.turn.id
+      || !['cancelled', 'unconfirmed'].includes(receipt.state)) return;
+  request.finished = true;
+  if (status?.interruptTurnId === receipt.id) status.interruptTurnId = null;
+  if (request.delivered) stopRequests.delete(key);
+  if (receipt.state === 'cancelled') toast(t('turnStopped'));
+  else toast(t('stopUnconfirmed'));
+}
+
+async function submitStop({ key, target, turn, current, sameTurn, guarded, agy }) {
   if (stopRequests.has(key)) return;
-  const request = { turn, delivered: false, finished: false };
+  const request = { turn, delivered: false, finished: false, agy };
   stopRequests.set(key, request);
   paintComposer();
   let receipt;
   try {
-    if (trae) {
+    if (guarded) {
       const release = rightPanel.releaseInput(target);
       if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
       if (!sameTurn()) throw new Error(t('chatSendTargetChanged'));
@@ -2866,9 +2885,9 @@ async function submitStop({ key, target, turn, current, sameTurn, trae }) {
     stopRequests.delete(key);
     if (current()) {
       paintComposer();
-      toast(error.message);
+      if (!request.finished) toast(error.message);
       loadHistory();
-      if (trae) refreshChatStatus(true);
+      if (guarded) refreshChatStatus(true);
     }
     return;
   }
@@ -2876,12 +2895,14 @@ async function submitStop({ key, target, turn, current, sameTurn, trae }) {
   request.delivered = true;
   if (receipt.turn) request.turn = receipt.turn;
   if (current()) {
+    if (agy) observeAntigravityStop(key, request, receipt.interruptResult, chatSession.view?.status);
     if (chatSession.transcript?.key === key) observeChatTurn(chatSession.transcript, chatSession.transcript.turn);
     paintComposer();
     refresh();
     loadHistory();
-    if (trae) refreshChatStatus(true);
+    if (guarded) refreshChatStatus(true);
   }
+  if (agy && request.finished) stopRequests.delete(key);
   setTimeout(() => {
     if (stopRequests.get(key) !== request) return;
     stopRequests.delete(key);
@@ -2889,14 +2910,14 @@ async function submitStop({ key, target, turn, current, sameTurn, trae }) {
       paintComposer();
       if (!request.finished) toast(t('stopUnconfirmed'));
     }
-  }, 12_000);
+  }, agy ? 18_000 : 12_000);
 }
 
 function observeChatTurn(target, turn) {
   if (!turn || (target.turn && turn.offset < target.turn.offset)) return false;
   target.turn = turn;
   const request = stopRequests.get(target.key);
-  if (!request) return false;
+  if (!request || request.agy) return false;
   const start = request.turn;
   if (!start) {
     request.turn = turn;

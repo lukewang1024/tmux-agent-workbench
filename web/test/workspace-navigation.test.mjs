@@ -5287,6 +5287,88 @@ test('conversation settings follow provider capabilities and use the same contro
   } finally { await page.close(); }
 });
 
+for (const mobile of [false, true]) test(`AGY stops native and approval-blocked ACP turns on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'agy-stop', kind: 'antigravity', title: 'AGY Stop fixture', chat: true, conversation: 'terminal',
+    chatFeatures: { interrupt: true }, thread: randomUUID(), pane };
+  const stopped = [];
+  const prompts = [];
+  let state;
+  let turn;
+  let result;
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'interrupt') {
+      stopped.push(args);
+      assert.equal(args.turnId, turn);
+      turn = null;
+      if (state === 'blocked') return { accepted: true };
+      state = 'idle';
+      return { interruptResult: { id: args.turnId, state: 'cancelled' } };
+    }
+    if (method === 'prompt') {
+      prompts.push(args);
+      return { submittedAt: Date.now() };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (['/api/session', '/api/interrupt', '/api/prompt'].includes(path)) return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
+      agents: [{ ...agent, state }],
+    }] } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: {
+      inputReady: state === 'idle', interruptTurnId: turn, interruptResult: result,
+    } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    return route.fulfill({ json: {} });
+  });
+  const click = (button) => mobile ? button.tap() : button.click();
+  const input = page.locator('#chat-input');
+  const send = page.locator('#send');
+  try {
+    for (const managed of [false, true]) {
+      const id = managed ? randomUUID() : 'a'.repeat(64);
+      turn = id;
+      state = managed ? 'blocked' : 'working';
+      result = { id: randomUUID(), state: 'cancelled' };
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const stop = page.locator('#stop-agent:enabled');
+      await stop.waitFor();
+      const draft = managed ? 'Managed follow-up draft' : 'Native follow-up draft';
+      await input.fill(draft);
+      assert.equal(await send.isDisabled(), true);
+      await click(stop);
+      if (managed) {
+        await page.locator('#chat-status').getByText('Stopping…', { exact: true }).waitFor();
+        assert.equal(await stop.isVisible(), false);
+        assert.equal(await send.isDisabled(), true);
+        assert.equal(await input.inputValue(), draft);
+        result = { id, state: 'cancelled' };
+        state = 'idle';
+      }
+      await page.locator('#toast').getByText('Stopped', { exact: true }).waitFor();
+      await page.locator('#send:enabled').waitFor();
+      assert.equal(await input.inputValue(), draft);
+      const sent = page.waitForResponse((response) => response.url().endsWith('/api/prompt'));
+      await click(send);
+      assert.equal((await sent).status(), 200);
+      const request = stopped.at(-1);
+      assert.deepEqual([request.agent, request.thread, request.pane, request.turnId], [agent.id, agent.thread, pane.key, id]);
+      assert.equal(prompts.at(-1).text, draft);
+    }
+    assert.equal(stopped.length, 2);
+    assert.equal(prompts.length, 2);
+  } finally { await page.close(); }
+});
+
 test('AGY queues model and permission choices during a turn and sends them with the next prompt', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {

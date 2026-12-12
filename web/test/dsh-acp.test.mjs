@@ -309,6 +309,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const requests = () => readFile(audit, 'utf8').then((body) => body.trim().split('\n').map(JSON.parse));
 
     assert.equal(await ready(), true);
+    await assert.rejects(control('interrupt'), /active turn changed/);
     await send('healthy first');
     await waitFor(async () => await ready() && output.includes('Reply to healthy first'));
 
@@ -323,11 +324,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const beforeCancel = output.length;
     await send('approval cancelled');
     await waitFor(() => output.slice(beforeCancel).includes('Permission > '));
-    processUnderTest.stdin.write('0\n');
-    assert.deepEqual(await Promise.all([control('interrupt'), control('interrupt')]), [{ accepted: true }, { accepted: true }]);
+    const { interruptTurnId: turnId } = await control('status');
+    assert.match(turnId, /^[0-9a-f-]{36}$/);
+    await assert.rejects(control('interrupt', { turnId: 'another-turn' }), /active turn changed/);
+    assert.deepEqual(await Promise.all([control('interrupt', { turnId }), control('interrupt', { turnId })]),
+      [{ accepted: true }, { accepted: true }]);
+    assert.equal((await control('status')).interruptTurnId, null);
     await waitFor(async () => await ready() && /Antigravity > $/u.test(output.slice(beforeCancel)));
+    assert.deepEqual((await control('status')).interruptResult, { id: turnId, state: 'cancelled' });
+    assert.deepEqual(await control('interrupt', { turnId }), { interruptResult: { id: turnId, state: 'cancelled' } });
 
     await send('late');
+    await assert.rejects(control('interrupt', { turnId }), /active turn changed/);
     await waitFor(async () => (await requests()).filter(({ method }) => method === 'session/cancel').length === 2);
     await assert.rejects(send('never send during recovery'), { code: 'agent_terminal_draft' });
     await waitFor(ready);
@@ -350,6 +358,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.deepEqual(frames.filter(({ result }) => result?.outcome).map(({ result }) => result.outcome),
       [{ outcome: 'selected', optionId: 'allow' }, { outcome: 'cancelled' }]);
     assert.doesNotMatch(output, /discard late chunk/);
+    const approvalCancel = frames.findIndex(({ method }) => method === 'session/cancel');
+    assert.deepEqual(frames[approvalCancel].params, { sessionId: 'native' });
+    assert.equal(frames[approvalCancel + 1].result?.outcome?.outcome, 'cancelled');
     const history = (await readFile(marker.filename, 'utf8')).trim().split('\n').map(JSON.parse);
     assert.equal(history.filter(({ role }) => role === 'user').length, 6);
     assert.equal(history.filter(({ text }) => text.includes('timed out')).length, 2);

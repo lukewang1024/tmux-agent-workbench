@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
+import { readAntigravityTurn } from './antigravity-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
@@ -56,6 +57,7 @@ const webUsageLock = join(usageDirectory, 'codex-limits.web-lock');
 const usageMaxAge = 600;
 const usageRefreshInterval = 60_000;
 const maxBytes = 384 * 1024;
+const antigravityStopScrollback = 500;
 const ttl = 20_000;
 const sidebarStates = ['blocked', 'done', 'working', 'idle'];
 const promptStates = ['idle', 'done', 'working'];
@@ -268,6 +270,7 @@ export class LocalNode {
   terminalCatalog = modelCatalogCache();
   terminalControls = new Set();
   traeStopReceipts = new Map();
+  antigravityStopReceipts = new Map();
   agentHistories = new WeakMap();
   agentTraeProfiles = new WeakMap();
   promptReceipts = new Map();
@@ -1540,6 +1543,64 @@ export class LocalNode {
     return turn?.state === 'running' ? { turn } : {};
   }
 
+  async pressTerminalStop(target, screen) {
+    const [server, started, , owner] = target.key.split('.');
+    const where = '#{session_id}.#{window_id}.#{pid}.#{start_time}.#{pane_id}.#{pane_pid}'
+      + '.#{cursor_x}.#{cursor_y}.#{pane_width}.#{bracket_paste_flag}.#{pane_in_mode}';
+    const exact = [target.session, target.window, server, started, target.pane, owner, screen.x, screen.cursor, screen.cols, 1, 0].join('.');
+    return (await this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:' + where + ',' + exact + '}',
+      'send-keys -t ' + target.pane + ' Escape ; display-message -p workbench-stop-sent',
+      'display-message -p workbench-stop-skipped']).catch(() => '')).trim();
+  }
+
+  async interruptAntigravityTurn(entry, { thread, turnId }) {
+    const changed = () => new Failure(409, 'The active Antigravity turn changed or cannot be stopped from chat.');
+    const { pane } = entry;
+    if (!hasThread(thread) || entry.thread !== thread || typeof turnId !== 'string' || !/^[0-9a-f]{64}$/.test(turnId)
+        || pane.inMode || this.terminalControls.has(pane.key)) throw changed();
+    const key = [entry.id, pane.key, thread, turnId].join('/');
+    const previous = this.antigravityStopReceipts.get(key);
+    if (previous) return { interruptResult: previous };
+    const identity = this.agentProcesses.get(entry);
+    this.terminalControls.add(pane.key);
+    try {
+      const current = await this.chatAgent(entry.id, thread, pane.key);
+      const source = this.agentHistories.get(current);
+      if (current.kind !== entry.kind || current.thread !== thread || source?.id !== thread
+          || !sameProcessFingerprint(this.agentProcesses.get(current), identity)) throw changed();
+      const screen = await this.agentScreen(current.pane, undefined, antigravityStopScrollback);
+      const turn = await readAntigravityTurn(source, screen).catch(() => null);
+      if (turn?.id !== turnId || turn.state !== 'running' || !await sameProcess(identity)) throw changed();
+      const interruptResult = { id: turnId, state: 'unconfirmed' };
+      this.antigravityStopReceipts.set(key, interruptResult);
+      if (this.antigravityStopReceipts.size > 256) {
+        this.antigravityStopReceipts.delete(this.antigravityStopReceipts.keys().next().value);
+      }
+      const delivery = await this.pressTerminalStop(current.pane, screen);
+      if (delivery === 'workbench-stop-skipped') {
+        this.antigravityStopReceipts.delete(key);
+        throw changed();
+      }
+      if (delivery === 'workbench-stop-sent') {
+        const deadline = Date.now() + 1800;
+        do {
+          const observed = await this.agentScreen(current.pane, undefined, antigravityStopScrollback)
+            .then((view) => readAntigravityTurn(source, view)).catch(() => null);
+          if (observed && observed.id !== turnId) break;
+          if (observed?.state === 'cancelled' && await sameProcess(identity)) {
+            interruptResult.state = 'cancelled';
+            break;
+          }
+          await delay(45);
+        } while (Date.now() < deadline);
+      }
+      return { interruptResult };
+    } finally {
+      this.terminalControls.delete(pane.key);
+      this.recentSnapshot = null;
+    }
+  }
+
   async interruptTraeTurn(entry, { turnId }, adapter) {
     const unavailable = () => new Failure(409, 'This TraeX turn can no longer be stopped from chat. Check the Agent terminal.', 'trae_stop_unavailable');
     const unconfirmed = () => new Failure(503, 'Could not confirm the TraeX stop request. Check the Agent terminal before trying again.', 'trae_stop_unconfirmed');
@@ -1568,22 +1629,15 @@ export class LocalNode {
       // guards the pane, terminal mode and editor position at delivery time.
       const latest = await readTraeCanonical(thread, source.binding, { turn: true }).catch(() => null);
       if (latest?.id !== turn.id || latest.state !== 'running') throw unavailable();
-      const target = current.pane;
-      const [server, started, , owner] = target.key.split('.');
-      const where = '#{session_id}.#{window_id}.#{pid}.#{start_time}.#{pane_id}.#{pane_pid}'
-        + '.#{cursor_x}.#{cursor_y}.#{pane_width}.#{bracket_paste_flag}.#{pane_in_mode}';
-      const exact = [target.session, target.window, server, started, target.pane, owner, screen.x, screen.cursor, screen.cols, 1, 0].join('.');
       const receipt = { turn, delivered: false };
       this.traeStopReceipts.set(key, receipt);
       if (this.traeStopReceipts.size > 256) this.traeStopReceipts.delete(this.traeStopReceipts.keys().next().value);
-      const result = await this.tmux(['if-shell', '-F', '-t', target.pane, '#{==:' + where + ',' + exact + '}',
-        'send-keys -t ' + target.pane + ' Escape ; display-message -p workbench-stop-sent',
-        'display-message -p workbench-stop-skipped']).catch(() => '');
-      if (result.trim() === 'workbench-stop-skipped') {
+      const result = await this.pressTerminalStop(current.pane, screen);
+      if (result === 'workbench-stop-skipped') {
         this.traeStopReceipts.delete(key);
         throw unavailable();
       }
-      if (result.trim() !== 'workbench-stop-sent') throw unconfirmed();
+      if (result !== 'workbench-stop-sent') throw unconfirmed();
       receipt.delivered = true;
       return { turn };
     } finally {
@@ -1655,14 +1709,18 @@ export class LocalNode {
     return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
   }
 
-  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.') {
+  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.', scrollback = 0) {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
-    const output = await this.tmux(['display-message', '-p', '-t', target.pane, '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}',
-      ';', 'capture-pane', '-p', '-e', '-t', target.pane]);
+    const header = '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}'
+      + (scrollback ? '|#{history_size}' : '');
+    const output = await this.tmux(['display-message', '-p', '-t', target.pane, header,
+      ';', 'capture-pane', '-p', '-e', ...(scrollback ? ['-S', '-' + scrollback] : []), '-t', target.pane]);
     const headerEnd = output.indexOf('\n');
-    const [cursor, x, cols, bracketed, cursorFlag] = output.slice(0, headerEnd).split('|');
-    return { text: output.slice(headerEnd + 1), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+    const [cursor, x, cols, bracketed, cursorFlag, history] = output.slice(0, headerEnd).split('|');
+    const rows = output.slice(headerEnd + 1).split('\n');
+    const prior = scrollback ? rows.splice(0, Math.min(scrollback, Number(history))) : undefined;
+    return { text: rows.join('\n'), ...(prior && { scrollback: prior }), cursor: Number(cursor), x: Number(x), cols: Number(cols),
       bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
@@ -1707,9 +1765,11 @@ export class LocalNode {
   async readTerminalSettings(entry, { summary }) {
     const adapter = conversationAdapter(entry.kind);
     const bound = adapter.terminalOperations && this.agentHistories.get(entry)?.socket;
+    const agy = entry.kind === 'antigravity';
+    const nativeAgy = agy && !bound && Boolean(entry.thread);
     const operations = bound ? adapter.operations : adapter.terminalOperations || adapter.operations;
     const [screen, profile] = await Promise.all([
-      this.agentScreen(entry.pane).catch(() => null),
+      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0).catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
     const inputBlock = screen ? adapter.inputBlock?.(screen) : undefined;
@@ -1727,8 +1787,12 @@ export class LocalNode {
     const composer = screen && adapter.read(screen);
     const workingScreen = entry.state === 'working' && screen;
     const running = workingScreen && adapter.runningComposer?.(workingScreen);
+    const nativeTurn = nativeAgy
+      ? await readAntigravityTurn(this.agentHistories.get(entry), screen).catch(() => null) : null;
     // Native queueing targets the verified thread and never edits the terminal.
     return { inputReady: observation?.inputReady ?? Boolean(composer != null && (!adapter.runningComposer || composer !== 'draft')),
+      ...(agy && { interruptTurnId: bound ? observation?.interruptTurnId : nativeTurn?.state === 'running' ? nativeTurn.id : null,
+        interruptResult: observation?.interruptResult }),
       ...(adapter.runningComposer && { interruptReady: traeComposerCanStop(running),
         queueReady: Boolean(workingScreen && this.traeQueueExecutable(entry)),
         terminalDraft: composer === 'draft' }),
@@ -1770,12 +1834,16 @@ export class LocalNode {
     return { permission };
   }
 
-  async interruptLocalSession(entry) {
+  async interruptLocalSession(entry, { thread, turnId }) {
     const source = this.agentHistories.get(entry);
-    if (!source?.features?.interrupt || entry.state !== 'working' || (await this.verify(entry.pane)).inMode) {
+    const agy = entry.kind === 'antigravity';
+    const canStop = agy ? hasThread(turnId) && hasThread(thread) && entry.thread === thread && source?.id === thread
+      : entry.state === 'working';
+    if (!source?.features?.interrupt || !canStop || (await this.verify(entry.pane)).inMode) {
       throw new Failure(409, 'The Agent is not running a turn that can be stopped.');
     }
-    await sessionControl(source, 'interrupt');
+    const receipt = await sessionControl(source, 'interrupt', agy ? { turnId } : undefined);
+    if (agy) return receipt;
     return {};
   }
 

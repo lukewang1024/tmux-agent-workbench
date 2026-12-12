@@ -33,6 +33,8 @@ let backendExit;
 let unavailable = false;
 let next = 0;
 let permission;
+let activeTurn;
+let lastInterrupt;
 let hookQueue = Promise.resolve();
 
 child.on('error', (error) => child.stdout.destroy(error));
@@ -78,6 +80,10 @@ function status() {
   const mode = choice(permission);
   return { inputReady: canSend(), model: model?.current, label: selected?.label, effort: effort?.current,
     modelWritable: connection.features.model, permissionWritable: connection.features.permissions,
+    ...(provider === 'antigravity' && {
+      interruptTurnId: connection.open && !stopping && activeTurn && !activeTurn.interrupt ? activeTurn.id : null,
+      interruptResult: lastInterrupt,
+    }),
     ...(mode && { permission: { id: mode.value, mode: mode.value, label: mode.label } }) };
 }
 
@@ -120,11 +126,16 @@ function askPermission(choices, tool, signal) {
   });
 }
 
-function interrupt() {
-  if (!connection.open || !busy) return false;
+function interrupt(turnId) {
+  const turn = activeTurn;
+  if (!connection.open || !turn || (turnId !== undefined && turn.id !== turnId)) return false;
+  if (turn.interrupt) return true;
   const wasWaiting = Boolean(permission);
   const accepted = connection.cancel();
-  if (accepted && wasWaiting) publish('Working', 'working');
+  if (accepted) {
+    turn.interrupt = true;
+    if (wasWaiting) publish('Working', 'working');
+  }
   return accepted;
 }
 
@@ -149,12 +160,16 @@ function failSession() {
 }
 
 async function send(text, images = []) {
+  const turn = { id: randomUUID(), interrupt: false };
+  activeTurn = turn;
   let blocker;
+  let stopReason;
   publish('Working', 'working');
   try {
     append('user', text, images);
     process.stdout.write('\n> ' + sanitize(text) + (images.length ? ' [' + images.length + ' image(s)]' : '') + '\n\n');
     const reply = await connection.prompt(text, { images, onText: (chunk) => process.stdout.write(sanitize(chunk)) });
+    stopReason = reply.stopReason;
     blocker = providerReplyBlocker(reply.text);
     if (reply.text) append('assistant', reply.text);
   } catch (error) {
@@ -165,6 +180,11 @@ async function send(text, images = []) {
     append('assistant', message);
     process.stderr.write(message + '\n');
   } finally {
+    if (provider === 'antigravity' && turn.interrupt) {
+      lastInterrupt = { id: turn.id, state: stopReason === 'cancelled' ? 'cancelled' : 'unconfirmed' };
+      if (lastInterrupt.state === 'cancelled') process.stdout.write('\n' + name + ': stopped.');
+    }
+    activeTurn = undefined;
     process.stdout.write('\n');
     busy = false;
     if (!stopping && connection.open) {
@@ -200,6 +220,13 @@ async function request(message) {
   }
   if (!connection.open) return { error: 'session_unavailable' };
   if (message.method === 'interrupt') {
+    if (provider === 'antigravity') {
+      const { turnId } = message;
+      if (!turnId) return { error: 'turn_changed' };
+      if (lastInterrupt?.id === turnId && !activeTurn) return { interruptResult: lastInterrupt };
+      if (!interrupt(turnId)) return { error: 'turn_changed' };
+      return { accepted: true };
+    }
     return interrupt() ? { accepted: true } : { error: 'input_unavailable' };
   }
   if (!canSend()) return { error: 'input_unavailable' };
