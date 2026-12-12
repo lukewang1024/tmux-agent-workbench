@@ -1348,28 +1348,6 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     'terra': {'cli': 'codex', 'model': 'gpt-6.1-terra', 'effort': 'high', 'speed': 'standard'},
                     'sol': {'cli': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'high', 'speed': 'standard'},
                 }
-                for tier in policy:
-                    request_id = str(uuid.uuid4())
-                    args = ['spawn', '--name', f'Automatic {tier}', '--request-id', request_id,
-                            '--message', f'AUTO_TIER_{tier}: reply OK only.']
-                    launch = success(actor(expert, *args))
-                    assert launch['launchReceipt']['tier'] == tier
-                    assert launch['launchReceipt']['actual'] == policy[tier]
-                    classifications = (root / 'classifications').read_text()
-                    assert success(actor(expert, *args)) == launch
-                    assert (root / 'classifications').read_text() == classifications
-                failure(actor(expert, 'spawn', '--name', 'Unknown automatic tier',
-                              '--message', 'AUTO_TIER_unknown'), 'Select Luna, Terra, or Sol')
-                override_profile = json.dumps({'tool': 'codex', 'model': 'gpt-6-luna', 'effort': 'medium',
-                                               'no_fast': True, 'yolo': True})
-                override_launch = success(actor(expert, 'spawn', '--name', 'Override fixture',
-                                                '--dispatch-tier', 'sol', '--dispatch-reason', 'User choice',
-                                                '--profile=' + override_profile, '--message', 'Run once'))
-                assert override_launch['launchReceipt']['recommended'] == policy['sol']
-                assert override_launch['launchReceipt']['actual'] == policy['luna']
-                failure(actor(expert, 'spawn', '--name', 'Unavailable fixture', '--dispatch-tier', 'sol',
-                              '--profile={"tool":"codex","model":"missing-model","effort":"high","no_fast":true}'),
-                        'does not advertise')
                 routes = {}
                 for tier in policy:
                     pane, thread = staged_executor(tier)
@@ -1794,6 +1772,29 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                          and tmux('list-clients', '-t', 'report-notices', '-F', '#{client_width}') == '160',
                          'pinned child did not open the target pane')
                 print('PASS native Sidebar shows a pinned direction once, expands it and opens the correct executor')
+
+                for tier in policy:
+                    request_id = str(uuid.uuid4())
+                    args = ['spawn', '--name', f'Automatic {tier}', '--request-id', request_id,
+                            '--message', f'AUTO_TIER_{tier}: reply OK only.']
+                    launch = success(actor(expert, *args))
+                    assert launch['launchReceipt']['tier'] == tier
+                    assert launch['launchReceipt']['actual'] == policy[tier]
+                    classifications = (root / 'classifications').read_text()
+                    assert success(actor(expert, *args)) == launch
+                    assert (root / 'classifications').read_text() == classifications
+                failure(actor(expert, 'spawn', '--name', 'Unknown automatic tier',
+                              '--message', 'AUTO_TIER_unknown'), 'Select Luna, Terra, or Sol')
+                override_profile = json.dumps({'tool': 'codex', 'model': 'gpt-6-luna', 'effort': 'medium',
+                                               'no_fast': True, 'yolo': True})
+                override_launch = success(actor(expert, 'spawn', '--name', 'Override fixture',
+                                                '--dispatch-tier', 'sol', '--dispatch-reason', 'User choice',
+                                                '--profile=' + override_profile, '--message', 'Run once'))
+                assert override_launch['launchReceipt']['recommended'] == policy['sol']
+                assert override_launch['launchReceipt']['actual'] == policy['luna']
+                failure(actor(expert, 'spawn', '--name', 'Unavailable fixture', '--dispatch-tier', 'sol',
+                              '--profile={"tool":"codex","model":"missing-model","effort":"high","no_fast":true}'),
+                        'does not advertise')
 
 
         finally:
