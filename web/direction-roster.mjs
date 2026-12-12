@@ -50,11 +50,10 @@ export class DirectionRoster {
   }
 
   taskExecutorHistory(node, { thread, direction }) {
-    const member = this.#members.find((entry) => entry.node === node && entry.thread === thread
-      && (!direction || entry.direction === direction));
-    if (!member) return null;
-    const closed = this.#dismissals.some((entry) => entry.node === node && entry.instance === member.id);
-    return member.terminatedAt || closed ? member : null;
+    const matches = this.#members.filter((entry) => entry.node === node
+      && (entry.taskThread || entry.thread) === thread && (!direction || entry.direction === direction)
+      && (entry.terminatedAt || this.#dismissals.some((dismissal) => dismissal.node === node && dismissal.instance === entry.id)));
+    return matches.length === 1 ? matches[0] : null;
   }
 
   dismiss(node, id, at, assignments, { cascade, authorize = () => {} } = {}) {
@@ -156,7 +155,11 @@ export class DirectionRoster {
     const instances = new Set(manual.map(({ instance }) => instance));
     const identities = new Set(records.map(identity));
     const threads = new Set(manual.filter(({ id }) => !identities.has(id)).map(({ id }) => id));
-    for (const member of records) if (instances.has(member.id)) threads.add(identity(member));
+    for (const member of records) {
+      if (!instances.has(member.id)) continue;
+      threads.add(identity(member));
+      if (member.taskThread) threads.add(member.taskThread);
+    }
     return {
       dismissedTerminations: dismissals.filter(({ instance }) => !instance),
       ...(threads.size && { manuallyClosedThreads: [...threads] }),
@@ -211,7 +214,8 @@ export class DirectionRoster {
           }
           observed.add(id);
           this.#missing.delete(node.id + '/' + id);
-          const assignment = ownership.get(node.id + '/' + (agent.taskThread || thread));
+          const taskThread = agent.taskThread || (thread === previous?.thread ? previous?.taskThread : undefined);
+          const assignment = ownership.get(node.id + '/' + (taskThread || thread));
           if (!agent.direction && !assignment) {
             if (records.delete(id)) changed = true;
             continue;
@@ -223,7 +227,7 @@ export class DirectionRoster {
           const member = {
             node: node.id, id: agent.id, thread: thread || agent.thread, title: agent.title,
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
-            ...(agent.taskThread && { taskThread: agent.taskThread }),
+            ...(taskThread && { taskThread }),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
             session: agent.session, fixedPin: agent.fixedPin, state: agent.state,
             rosterOrder: orders.get(agent.id), rosterPin: pins.get(agent.id),

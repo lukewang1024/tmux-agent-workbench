@@ -2544,6 +2544,41 @@ fi
   assert.equal(probes, 1);
 });
 
+test('Kanban history fallback resolves the assigned workflow ID to the archived native ID', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const taskThread = 'f3286d84-bdfb-8278-a35f-60efd3837751';
+  const thread = 'ses_native_executor';
+  const direction = 'd6f616f6-9c92-4dc2-937e-662b514f1f71';
+  const executor = { thread: taskThread, direction };
+  await writeFile(join(directory, 'direction-roster.json'), JSON.stringify([
+    { id: 'former-executor', node: 'local', thread, taskThread, direction, kind: 'opencode', terminatedAt: 1000 },
+  ]));
+  const local = {
+    cleanup() {}, close() {},
+    kanbanBridgeInfo: () => ({ socket: join(directory, 'tasks.sock'), marker: join(directory, 'tasks-route.json') }),
+    kanbanCall: () => ({}),
+    request(method, args) {
+      if (method === 'kanban') return { id: 159, owner: { direction }, executor };
+      assert.equal(method, 'history');
+      assert.equal(args.thread, thread);
+      assert.equal(args.archivedKind, 'opencode');
+      return { messages: [], taskThread };
+    },
+  };
+  const origin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner', grant: { role: 'owner' } }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('owner').split(';')[0];
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin, sharedTasks: true });
+  t.after(() => gateway.close());
+  const read = (id) => fetch('http://127.0.0.1:' + gateway.address.port + '/api/history?'
+    + new URLSearchParams({ task: '159', agent: id, thread: id }), { headers: { Cookie: cookie } });
+  const result = await read(taskThread);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { messages: [] });
+  assert.equal((await read('d3a54b6b-c981-4429-a799-e31839916954')).status, 404);
+});
+
 test('live command discovery requires write access while skill hints remain readable', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'https://workbench.example';

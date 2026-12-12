@@ -348,7 +348,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const archived = executor?.thread === thread && (executor.node ?? 'local') === id
         && directionRoster?.taskExecutorHistory(id, executor);
       if (!archived?.kind) throw new Failure(404, 'Archived history is unavailable.');
-      return { archivedKind: archived.kind };
+      return { archivedKind: archived.kind, thread: archived.thread };
     }
     if (terminatedAt === null) return {};
     grantNode(session, id);
@@ -1296,7 +1296,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
       const timeline = workbenchHistoryMessages(messages, {
-        thread, ...(hasThread(taskThread) && { taskThread }),
+        thread: archive.thread ?? thread, ...(hasThread(taskThread) && { taskThread }),
       }).filter(({ workbench }) => workbench?.kind !== 'status');
       return json(res, { ...history, messages: timeline });
     }

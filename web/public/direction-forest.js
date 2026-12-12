@@ -29,7 +29,8 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const active = [...live.values()];
     const threads = new Set(active.map((agent) => agent.thread || agent.id));
     const ended = (machine.terminatedAgents || []).filter((agent) => !threads.has(agent.thread || agent.id));
-    for (const agent of [...active, ...ended]) threads.add(agent.taskThread || agent.thread || agent.id);
+    for (const agent of ended) threads.add(agent.thread || agent.id);
+    for (const agent of [...active, ...ended]) if (agent.taskThread) threads.add(agent.taskThread);
     for (const assignment of assignments) {
       if (assignment.executorNode !== machine.id || !assignment.terminatedAt || threads.has(assignment.executorThread)
           || closed.has(assignment.executorThread)) continue;
