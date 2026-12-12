@@ -4635,7 +4635,18 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
     try {
       agent.state = 'idle';
       delete agent.blockedReason;
+      // A side Terminal can resize the detached tmux window during the
+      // previous viewport's run. Start each viewport with the same fixture.
+      await tmux('resize-window', '-t', pane.window, '-x', '90', '-y', '34');
       await show('picker');
+      const deadline = Date.now() + 2_000;
+      let screen;
+      do {
+        screen = await tmux('capture-pane', '-t', pane.pane, '-p');
+        if (screen === picker.trim()) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      } while (Date.now() < deadline);
+      assert.equal(screen, picker.trim(), 'The fixture should render the complete sign-in picker');
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
       await status('Blocked');
