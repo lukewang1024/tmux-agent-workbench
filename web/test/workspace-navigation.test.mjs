@@ -1294,6 +1294,7 @@ test('each Agent closes after one compact mobile confirmation with task and stat
         blocked: /an unresolved prompt or error/,
         unknown: /current state is unverified/,
       }[current.state];
+      await confirm.and(modal.locator('button:enabled')).waitFor();
       assert.match(await modal.locator('.sheet-copy').first().textContent(), warning);
       const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
       assert.ok(response.ok());

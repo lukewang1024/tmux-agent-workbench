@@ -58,13 +58,10 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Check tmux for the Web integration fixtures
+      - name: Install the supported tmux for Web integration tests
         run: |
-          if ! command -v tmux >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y tmux
-          fi
-          tmux -V
+          sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+          sh ../.github/scripts/install-ci-tmux.sh
       - run: npm ci --include=dev
       - run: npm exec --no -- playwright install --with-deps --only-shell chromium
       - run: npm test
