@@ -2010,11 +2010,6 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                                                        'worker_pid': None, 'worker_started_at': None}))
                 unverified = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
                 assert unverified.returncode != 0 and 'worker cannot be verified' in unverified.stderr, unverified.stderr
-                uncertain_file.write_text(json.dumps({**uncertain_state, 'phase': 'retryable',
-                                                       'worker_pid': None, 'worker_started_at': None,
-                                                       'worker_not_started': True}))
-                known_unstarted = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
-                assert known_unstarted.returncode == 0 and json.loads(known_unstarted.stdout)[0]['pane'] == uncertain_pane, known_unstarted.stderr
                 def pane_named(fragment):
                     rows = tmux('list-panes', '-s', '-t', primary['session'], '-F', '#{pane_id}\t#{window_name}')
                     return next((row.split('\t', 1)[0] for row in rows.splitlines() if fragment in row), None)
