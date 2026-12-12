@@ -211,7 +211,7 @@ export class DirectionRoster {
           }
           observed.add(id);
           this.#missing.delete(node.id + '/' + id);
-          const assignment = ownership.get(node.id + '/' + thread);
+          const assignment = ownership.get(node.id + '/' + (agent.taskThread || thread));
           if (!agent.direction && !assignment) {
             if (records.delete(id)) changed = true;
             continue;
@@ -223,6 +223,7 @@ export class DirectionRoster {
           const member = {
             node: node.id, id: agent.id, thread: thread || agent.thread, title: agent.title,
             kind: agent.kind, direction: agent.direction, expert: Boolean(agent.expert),
+            ...(agent.taskThread && { taskThread: agent.taskThread }),
             paneId: agent.pane?.pane, parentPane: agent.pane?.directionParent,
             session: agent.session, fixedPin: agent.fixedPin, state: agent.state,
             rosterOrder: orders.get(agent.id), rosterPin: pins.get(agent.id),

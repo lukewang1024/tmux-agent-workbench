@@ -440,7 +440,7 @@ function reportTitle(title) {
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
 }
 
-function agentMessage(message, thread) {
+function agentMessage(message, thread, taskThread) {
   const line = message.text.indexOf('\n', agentMessageHeader.length);
   if (line < 0 || line > 32_000) return message;
   const header = parseMetadata(message.text.slice(agentMessageHeader.length, line));
@@ -452,7 +452,7 @@ function agentMessage(message, thread) {
   const { id: messageId, type, sender, recipient } = header;
   const launch = type === 'direction.launch-assigned';
   const startup = launch || type === 'agent.handoff' || type === 'lifecycle.ready';
-  if (recipient.thread !== undefined ? !hasThread(recipient.thread) || (thread && thread !== recipient.thread) : !startup) return message;
+  if (recipient.thread !== undefined ? !hasThread(recipient.thread) || (thread && thread !== recipient.thread && taskThread !== recipient.thread) : !startup) return message;
   const metadata = { messageId, type };
   const project = (workbench) => ({ ...message, role: 'workbench', text, workbench: { ...metadata, ...workbench } });
 
@@ -494,12 +494,12 @@ function agentMessage(message, thread) {
   });
 }
 
-export function workbenchHistoryMessages(messages, { thread } = {}) {
+export function workbenchHistoryMessages(messages, { thread, taskThread } = {}) {
   const titles = new Map();
   return messages.map((message) => {
     if (message.role !== 'user' || message.quote || message.images || message.imagePlaceholderIds?.length
         || message.attachments?.length || typeof message.text !== 'string') return message;
-    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread);
+    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread, taskThread);
     return legacyWorkbenchMessage(message, titles, { hasThread, parseMetadata, reportTitle });
   });
 }

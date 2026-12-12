@@ -1371,7 +1371,9 @@ test('Trae history follows its live process and a new prompt keeps that exact tr
   agent.process.started_at_ticks++;
   assert.equal((await node.catalog(true)).agents[0].thread, null);
   node.rememberHistorySources([[thread, { kind: 'trae', source: { id: thread, filename, format: 'trae' } }]]);
-  assert.deepEqual(await node.archivedTranscript(thread, null, 'trae'), current);
+  const { taskThread, ...archived } = await node.archivedTranscript(thread, null, 'trae');
+  assert.equal(taskThread, '9bb49078-3abd-8ee6-8073-711b7a630372');
+  assert.deepEqual(archived, current);
   assert.equal(readJson(node.historySourcesPath)[thread].source.format, 'trae');
 });
 

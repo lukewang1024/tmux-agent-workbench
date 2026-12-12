@@ -141,7 +141,7 @@ export function workbenchMessageSender(row, recipient, agents) {
     if (agent.id === recipient.id || !agent.pane?.key || agent.stale || agent.exited) return false;
     if (fromInbox) return isWorkbenchInbox(agent);
     if (!/^%\d+$/.test(message.pane || '') || agent.pane.pane !== message.pane) return false;
-    if (message.senderThread && agent.thread !== message.senderThread) return false;
+    if (message.senderThread && (agent.taskThread || agent.thread) !== message.senderThread) return false;
     return Boolean(recipient.direction && agent.direction === recipient.direction)
       || Boolean(toInbox && title && isDirectionOwner(agent) && agent.title === title);
   });

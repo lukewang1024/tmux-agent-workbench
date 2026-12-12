@@ -9,6 +9,8 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { sessionControl } from './local-agent-session.mjs';
+import { archivedAcpSource } from './acp-workbench-session.mjs';
+import { archiveOpenCodeBinding, archivedOpenCodeSource, openCodeSessionId } from './opencode-session.mjs';
 import { readWorkspaceFile } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
@@ -68,6 +70,18 @@ const terminalNavigationKeys = new Map([
   ['\x1b', 'Escape'], ['\r', 'Enter'],
   ['\x7f', 'BSpace'], ['\b', 'BSpace'],
 ]);
+
+function workflowThread(kind, id) {
+  if (kind === 'codex') return hasThread(id) ? id.toLowerCase() : null;
+  if (!/^(?:antigravity|claude|dsh|opencode|pi|trae)$/.test(kind)
+      || !/^[A-Za-z0-9_-]{1,128}$/.test(id || '')) return null;
+  const hash = createHash('sha256').update('workbench-session:' + kind + ':' + id).digest();
+  // UUID version 8 with the RFC variant, matching Core's custom UUID.
+  hash[6] = (hash[6] & 15) | 128;
+  hash[8] = (hash[8] & 63) | 128;
+  const hex = hash.subarray(0, 16).toString('hex');
+  return hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+}
 
 function validTaskId(value) {
   return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
@@ -485,8 +499,12 @@ export class LocalNode {
       const worker = direction && !expert && !agent.exited && !agent.stale
         && (workers.get(agent.instance_id) || (directionSessions.has(location.session)
           && { direction: true, title: agent.thread_name?.trim() || title }));
+      const taskThread = !agent.exited && !agent.stale && observedProcess
+        ? workflowThread(agent.kind, agent.verified_session_id) : null;
+      const confirmationThread = taskThread || thread;
       const record = {
         id: agent.instance_id, title,
+        ...(taskThread && { taskThread }),
         ...(direction && { direction }),
         ...(expert && { expert: true }),
         ...(worker && { worker }),
@@ -503,7 +521,9 @@ export class LocalNode {
         structured: Boolean(thread), chat: terminalChat || (hookThread && (Boolean(thread) || observedProcess)),
         ...(terminalChat && { conversation: 'terminal' }),
         ...(adapter && { chatFeatures: adapter.features }),
-        ...(thread && confirmationCounts && { confirmationThread: thread, confirmationCount: confirmationCounts[thread] || 0 }),
+        ...(confirmationThread && confirmationCounts && {
+          confirmationThread, confirmationCount: confirmationCounts[confirmationThread] || 0,
+        }),
       };
       const memberKind = directionMemberKind(record);
       if (memberKind) record.directionMemberKind = memberKind;
@@ -554,15 +574,29 @@ export class LocalNode {
     for (const agent of agents) {
       const session = conversationAdapter(agent.kind)?.session;
       const source = this.agentHistories.get(agent);
+      if (source?.socket && source.id === agent.thread) {
+        const taskThread = workflowThread(agent.kind, source.id);
+        if (taskThread) {
+          agent.taskThread = taskThread;
+          if (confirmationCounts) {
+            agent.confirmationThread = taskThread;
+            agent.confirmationCount = confirmationCounts[taskThread] || 0;
+          }
+        }
+      }
       const features = session?.features?.(source);
       if (features) agent.chatFeatures = { ...agent.chatFeatures, ...features };
       if (session?.required && !source) agent.chat = false;
     }
     const sources = agents.flatMap((agent) => {
       const source = this.agentHistories.get(agent);
-      const archived = source?.format === 'trae-canonical' ? source.binding.archive : source;
-      return agent.direction && hasThread(agent.thread) && archived
-        ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
+      if (!agent.direction || !source) return [];
+      if (agent.kind === 'opencode') {
+        const binding = archiveOpenCodeBinding(source);
+        return binding ? [[agent.thread, { kind: agent.kind, source: binding }]] : [];
+      }
+      const archived = source.format === 'trae-canonical' ? source.binding.archive : source;
+      return hasThread(agent.thread) && archived ? [[agent.thread, { kind: agent.kind, source: archived }]] : [];
     });
     if (sources.length) this.rememberHistorySources(sources);
     const sessions = (data?.sessions || []).map((session) => {
@@ -609,6 +643,7 @@ export class LocalNode {
         assistant: card.assistant, completion: agent?.completion,
         expert: agent?.expert, canMove: agent?.canMove,
         confirmationThread: agent?.confirmationThread, confirmationCount: agent?.confirmationCount,
+        ...(agent?.taskThread && { taskThread: agent.taskThread }),
         direction: agent?.direction,
       };
     }))).filter(Boolean);
@@ -908,7 +943,7 @@ export class LocalNode {
   async executorHandoffSource({ agent, pane, session, thread, direction }) {
     if (!hasThread(thread) || !hasThread(direction)) throw new Failure(400, 'Choose an Executor with a verified thread.');
     const entry = (await this.catalog(true)).agents.find((item) =>
-      item.id === agent && item.kind === 'codex' && item.canMove && item.thread === thread
+      item.id === agent && item.canMove && (item.taskThread || item.thread) === thread
       && item.direction === direction && item.pane?.key === pane && item.pane.session === session);
     if (!entry) throw new Failure(409, 'The source Executor changed. Refresh the list and try again.');
     const executor = await this.kanbanCall({ mode: 'handoff-executor', pane: entry.pane.pane, direction });
@@ -975,10 +1010,19 @@ export class LocalNode {
   }
 
   async archivedSource(thread, kind) {
-    if (!hasThread(thread)) throw new Failure(404, 'Archived history is unavailable.');
+    if (kind === 'opencode' ? !openCodeSessionId(thread) : !hasThread(thread)) {
+      throw new Failure(404, 'Archived history is unavailable.');
+    }
     const indexed = readJson(this.historySourcesPath, {})[thread];
+    if (kind === 'opencode') {
+      const source = indexed?.kind === kind && archivedOpenCodeSource(indexed.source, thread);
+      if (!source) throw new Failure(404, 'Archived history is unavailable.');
+      return source;
+    }
     if (indexed?.kind === kind) {
-      if (conversationAdapter(kind)?.history !== 'trae') return indexed.source;
+      if (conversationAdapter(kind)?.history !== 'trae') {
+        return archivedAcpSource(indexed.source, thread, kind) || indexed.source;
+      }
       const resolved = await archivedTraeSource(thread, indexed.source).catch(() => null);
       if (!resolved) throw new Failure(404, 'Archived history is unavailable.');
       if (indexed.source.format !== resolved.format) {
@@ -994,8 +1038,12 @@ export class LocalNode {
   async archivedTranscript(thread, before, kind, includeSkills) {
     const source = await this.archivedSource(thread, kind);
     const adapter = conversationAdapter(kind)?.session;
-    if (adapter?.page) return adapter.page(source, before > 0 ? before : undefined);
-    return this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
+    if (adapter?.page) {
+      const page = await adapter.page(source, before > 0 ? before : undefined);
+      return { ...page, taskThread: workflowThread(kind, thread) };
+    }
+    const page = await this.history.page(thread, before, { ...source, includeSkills: includeSkills && kind === 'codex' });
+    return { ...page, taskThread: workflowThread(kind, thread) };
   }
 
   async transcript(agentId, before, thread, includeSkills) {
@@ -1006,7 +1054,10 @@ export class LocalNode {
     try {
       const source = this.agentHistories.get(entry);
       const history = conversationAdapter(entry.kind)?.session;
-      if (source && history?.page) return await history.page(source, before > 0 ? before : undefined);
+      if (source && history?.page) {
+        const page = await history.page(source, before > 0 ? before : undefined);
+        return entry.taskThread ? { ...page, taskThread: entry.taskThread } : page;
+      }
       if (['trae', 'trae-canonical'].includes(source?.format)) {
         await this.history.bindFirstImagePrompt(promptImageKey(entry), entry.thread, source.filename, source.binding).catch(() => {});
       }
@@ -1021,7 +1072,7 @@ export class LocalNode {
           page.question = { id: question.pending.id, questions: question.pending.questions };
         }
       }
-      return page;
+      return entry.taskThread ? { ...page, taskThread: entry.taskThread } : page;
     } catch (error) {
       if (error instanceof Failure && error.status === 404 && !before) return { messages: [], before: null };
       throw error;
@@ -1261,7 +1312,7 @@ export class LocalNode {
 
   async confirmations({ agent, thread, pane, resolved = false, before, id, message, retry, skip }, update) {
     const action = update ? confirmationAction({ message, retry, skip }) : 'list';
-    if (!hasThread(thread) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
+    if (!(hasThread(thread) || openCodeSessionId(thread)) || !/^\d+(?:\.\d+){3}$/.test(pane || '') || (before && !hasThread(before))
         || (update && (!hasThread(id) || !action))) {
       throw new Failure(400, 'Invalid confirmation request.');
     }

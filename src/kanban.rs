@@ -82,6 +82,18 @@ pub enum Command {
         #[arg(long)]
         node: Option<String>,
     },
+    /// Continue an active card with another verified Executor.
+    Reassign {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        note: String,
+    },
     /// Update progress, report a blocker, submit work, or close after review.
     Update {
         id: u64,
@@ -223,6 +235,7 @@ struct Delivery {
 
 enum NoticeKind {
     Assignment,
+    Continuation,
     Update(Status),
     Retirement,
 }
@@ -234,6 +247,10 @@ struct Event {
     kind: String,
     state: Status,
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_address: Option<agent_message::Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_executor: Option<Executor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -367,6 +384,8 @@ impl Task {
         self.history.push(Event {
             at: now(),
             actor: actor.title.clone(),
+            actor_address: actor.thread.map(|_| actor.message_sender().address),
+            previous_executor: None,
             kind: kind.into(),
             state: self.state,
             note,
@@ -609,7 +628,7 @@ fn edit(
     })
 }
 
-fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+pub(crate) fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
     state_file::lock(
         &paths
             .state_dir
@@ -697,12 +716,12 @@ fn dispatch_notice(
         {
             Ok(())
         } else {
-            envelope.queue(thread)
+            envelope.queue(paths, server, thread)
         }
     } else if notice.sender_thread == Some(thread) {
         Ok(())
     } else {
-        direction::queue(&thread.to_string(), &notice_body(&task, notice))
+        direction::queue_verified(paths, server, thread, &notice_body(&task, notice), None)
     };
     if result.is_err() {
         return Ok(task);
@@ -760,6 +779,18 @@ fn task_notice(
         NoticeKind::Assignment => (
             Content::TaskAssigned { task: reference },
             assignment_text(task),
+            assignment_instruction(task.id),
+            "\n\n",
+        ),
+        NoticeKind::Continuation => (
+            Content::TaskAssigned { task: reference },
+            format!(
+                "Continue the existing task in its current state.\n\n{}",
+                task.history
+                    .last()
+                    .and_then(|entry| entry.note.as_deref())
+                    .unwrap_or(""),
+            ),
             assignment_instruction(task.id),
             "\n\n",
         ),
@@ -850,19 +881,53 @@ fn update_instruction(id: u64) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct HostCommand {
+    client_pid: u32,
+    command: Command,
+}
+
+pub(crate) fn run_on_host(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+    params: Value,
+) -> Result<Value, String> {
+    let request: HostCommand = serde_json::from_value(params).map_err(|error| error.to_string())?;
+    // Equal PIDs take the normal CLI path. The supplied PID only decides
+    // execution placement. The kernel peer always determines authorization.
+    if request.client_pid == peer {
+        return Ok(Value::Null);
+    }
+    let actor = direction::kanban_peer_actor(paths, server, peer)?;
+    run_command(paths, Some(server), request.command, actor)
+}
+
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
     let server = ServerIdentity::discover().ok();
+    if let Some(result) = direction::caller_rpc(
+        paths,
+        server.as_ref(),
+        "kanban.run",
+        json!({ "client_pid": std::process::id(), "command": &command }),
+    )? && !result.is_null()
+    {
+        return Ok(result);
+    }
     let actor = direction::kanban_actor(paths, server.as_ref())?;
+    run_command(paths, server.as_ref(), command, actor)
+}
+
+fn run_command(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    command: Command,
+    actor: Actor,
+) -> Result<Value, String> {
     if shared::routes_command(paths, &command)? {
         return shared::proxy(paths, shared::Request::command(actor, command));
     }
-    run_as(
-        paths,
-        command,
-        actor,
-        server.as_ref(),
-        shared::Inputs::default(),
-    )
+    run_as(paths, command, actor, server, shared::Inputs::default())
 }
 
 pub fn read_operator(
@@ -1345,6 +1410,10 @@ fn run_as(
         value["retrospective"] = Value::Null;
         Ok(value)
     };
+    let handoff_note = match &command {
+        Command::Reassign { note, .. } => Some(text(note, 6000, "a handoff note")?),
+        _ => None,
+    };
     match command {
         Command::List {
             state,
@@ -1407,6 +1476,9 @@ fn run_as(
                     (ActorRole::Observer, _) if actor.node.is_none() => {
                         confirmations.for_task(id, None)?
                     }
+                    (ActorRole::Owner | ActorRole::Worker, _) => {
+                        confirmations.for_task(id, None)?
+                    }
                     (_, Some(thread)) => confirmations.for_task(id, Some(&thread.to_string()))?,
                     _ => Vec::new(),
                 };
@@ -1417,7 +1489,9 @@ fn run_as(
             }
             Ok(value)
         }
-        Command::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
+        Command::Directions => {
+            Ok(json!({ "directions": direction::ready_kanban_directions(paths, tmux()?)? }))
+        }
         Command::Executors { .. } => {
             Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
         }
@@ -1503,6 +1577,7 @@ fn run_as(
                 if target_node.is_some() {
                     return Err("the target machine has not verified its Owner".into());
                 }
+                direction::kanban_owner_thread(paths, tmux()?, direction)?;
                 shared::local_owner(tmux()?, direction)?
             };
             owner.session.clear();
@@ -1523,6 +1598,13 @@ fn run_as(
             revision,
             pane,
             node,
+        }
+        | Command::Reassign {
+            id,
+            revision,
+            pane,
+            node,
+            note: _,
         } => {
             let _lock = lock(id)?;
             let task = load()?
@@ -1546,15 +1628,56 @@ fn run_as(
                 }
                 direction::kanban_executor(paths, tmux()?, owner.direction, &pane)?
             };
+            if handoff_note.is_some() {
+                let previous = task
+                    .executor
+                    .as_ref()
+                    .ok_or("assign an Executor before continuing the task")?;
+                if previous.thread == executor.thread && previous.node == executor.node {
+                    return Err("choose a different Executor to continue the task".into());
+                }
+                if previous.node.is_some()
+                    && task
+                        .pending_notices()
+                        .any(|entry| entry.to == Destination::WindowSubagent)
+                {
+                    return Err("deliver the old Executor's pending notices before continuing on a different session".into());
+                }
+                if let Some(server) = server {
+                    if crate::confirmations::Board::new(paths, server)
+                        .has_open_task_confirmation(id)?
+                    {
+                        return Err("resolve or skip the task's pending confirmations before changing its Executor".into());
+                    }
+                }
+                if previous.node.is_some() && !inputs.previous_executor_checked {
+                    return Err("check the old Executor's paired node for pending confirmations before continuing".into());
+                }
+            }
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if task.state == Status::Done {
                     return Err("this task is complete".into());
                 }
-                task.state = Status::Todo;
-                task.record(&actor, "delegated", Some(executor.title.clone()));
+                let kind = if let Some(note) = handoff_note {
+                    let previous = task.executor.clone().expect("checked previous Executor");
+                    task.record(
+                        &actor,
+                        "executor-reassigned",
+                        Some(format!("{} → {}\n\n{note}", previous.title, executor.title,)),
+                    );
+                    task.history
+                        .last_mut()
+                        .expect("recorded handoff")
+                        .previous_executor = Some(previous);
+                    NoticeKind::Continuation
+                } else {
+                    task.state = Status::Todo;
+                    task.record(&actor, "delegated", Some(executor.title.clone()));
+                    NoticeKind::Assignment
+                };
                 task.clear_executor_notices();
                 task.executor = Some(executor.clone());
-                task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
+                task.notify(Destination::WindowSubagent, &actor, kind);
                 Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)

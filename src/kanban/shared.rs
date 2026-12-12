@@ -65,6 +65,7 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     let requested = match command {
         Command::Assign { node, .. }
         | Command::Delegate { node, .. }
+        | Command::Reassign { node, .. }
         | Command::Executors { node } => node.as_deref(),
         _ => None,
     };
@@ -74,7 +75,8 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     match route(paths)? {
         Some(Route::Connector) => Ok(true),
         Some(Route::Gateway) => Ok(requested.is_some_and(|node| node != "local")
-            || matches!(command, Command::Directions) && bridge_socket(paths).exists()),
+            || matches!(command, Command::Directions | Command::Reassign { .. })
+                && bridge_socket(paths).exists()),
         None if requested.is_some_and(|node| node != "local") => {
             Err("enable the shared Tasks gateway before choosing another machine".into())
         }
@@ -87,6 +89,7 @@ pub(super) struct Inputs {
     pub owner: Option<Owner>,
     pub executor: Option<Executor>,
     pub node: Option<String>,
+    pub previous_executor_checked: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +101,8 @@ pub(super) enum Request {
         command: Command,
         owner: Option<Owner>,
         executor: Option<Executor>,
+        #[serde(default)]
+        previous_executor_checked: bool,
     },
     Confirm {
         actor: Actor,
@@ -176,6 +181,7 @@ impl Request {
             command,
             owner: None,
             executor: None,
+            previous_executor_checked: false,
         }
     }
 
@@ -809,15 +815,15 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                     body.to_owned(),
                     None,
                 );
-                direction::queue_verified(paths, server, thread, &envelope.queue_text(thread)?)?;
+                envelope.queue(paths, server, thread)?;
             } else if let Some(envelope) = &notice.envelope {
                 if envelope.header.sender.address.thread != Some(thread)
                     || envelope.header.sender.address.node.as_deref() != Some(notice.node.as_str())
                 {
-                    envelope.queue(thread)?;
+                    envelope.queue(paths, server, thread)?;
                 }
             } else if notice.sender_thread != Some(thread) {
-                direction::queue(&thread.to_string(), &notice.body)?;
+                direction::queue_verified(paths, server, thread, &notice.body, None)?;
             }
             seen.insert(notice.key);
         }
@@ -879,6 +885,8 @@ fn set_status(
             kind: "status-corrected".into(),
             state,
             note: Some(note),
+            actor_address: None,
+            previous_executor: None,
         });
         Ok(true)
     })?;
@@ -895,6 +903,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             command,
             owner,
             executor,
+            previous_executor_checked,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -909,6 +918,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     owner,
                     executor,
                     node: None,
+                    previous_executor_checked,
                 },
             )
         }
@@ -917,8 +927,14 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             authorize_confirmation(paths, task, &actor)?;
             Ok(json!({ "allowed": true }))
         }
-        Request::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
-        Request::Owner { direction } => Ok(json!(local_owner(tmux()?, direction)?)),
+        Request::Directions => {
+            Ok(json!({ "directions": direction::ready_kanban_directions(paths, tmux()?)? }))
+        }
+        Request::Owner { direction } => {
+            let server = tmux()?;
+            direction::kanban_owner_thread(paths, server, direction)?;
+            Ok(json!(local_owner(server, direction)?))
+        }
         Request::Executors => {
             Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
         }

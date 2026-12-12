@@ -34,6 +34,7 @@ let unavailable = false;
 let next = 0;
 let permission;
 let hookQueue = Promise.resolve();
+const deliveries = new Map();
 
 child.on('error', (error) => child.stdout.destroy(error));
 const exited = new Promise((resolve) => {
@@ -202,6 +203,13 @@ async function request(message) {
   if (message.method === 'interrupt') {
     return interrupt() ? { accepted: true } : { error: 'input_unavailable' };
   }
+  const deliveryId = message.method === 'send' ? message.deliveryId : null;
+  if (deliveryId != null && (typeof deliveryId !== 'string' || !/^[a-f0-9:-]{1,80}$/i.test(deliveryId))) {
+    return { error: 'invalid_prompt' };
+  }
+  if (deliveries.has(deliveryId)) {
+    return deliveries.get(deliveryId) === message.text ? { accepted: true } : { error: 'invalid_prompt' };
+  }
   if (!canSend()) return { error: 'input_unavailable' };
   if (message.method === 'send') {
     const { text, images = [] } = message;
@@ -213,6 +221,7 @@ async function request(message) {
       return { error: 'invalid_prompt' };
     }
     busy = true;
+    if (deliveryId != null) deliveries.set(deliveryId, text);
     void send(text, images);
     return { accepted: true };
   }

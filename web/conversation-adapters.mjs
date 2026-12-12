@@ -1,15 +1,10 @@
 import { Failure } from './state.mjs';
+import { border, claude, frame, opencode, pi, stripStyle, trae, traeBorders, traeFooter, traeTop } from './terminal-composer.mjs';
 import { acpWorkbenchSession } from './acp-workbench-session.mjs';
 import { antigravitySession } from './antigravity-session.mjs';
 import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
-// A terminal composer is recognized by its cursor and surrounding controls, not by
-// a prompt glyph alone. Unknown screens stay in the terminal control path.
-const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-const border = /^\s*─{8,}\s*$/u;
-const traeBorders = [/^\s*▄{8,}(?:\s+\S.*)?\s*$/u, /^\s*▀{8,}\s*$/u];
-const traeTop = /^\s*─{8,}(?:\s+\S.*\s+─+)?\s*$/u;
 const imagePrefix = /^❯\s*/u;
 const screenRows = ({ text }) => text.split('\n').map(stripStyle);
 const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
@@ -23,43 +18,6 @@ const traeSignIn = new RegExp([
   /(?:Sign\s+in\s+with\s+email,\s+a\s+custom\s+domain,\s+or\s+a\s+PAT[ \t]*\n\s*)?/.source,
   /(?:Press\s+)?Enter\s+(?:to\s+)?(?:select|continue|confirm)[.!]?\s*$/.source,
 ].join(''), 'i');
-
-function frame({ rows, cursor }, top = border, bottom = top) {
-  const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
-  const after = rows.findIndex((line, index) => index > cursor && bottom.test(line));
-  if (before < 0 || after < 0 || cursor - before > 6 || after - cursor > 6) return null;
-  return { before, after, lines: rows.slice(before + 1, after), footer: rows.slice(after + 1).join('\n') };
-}
-
-function claude(screen) {
-  const box = frame(screen);
-  const prompt = box?.lines[0].match(/^❯(?:[ \u00a0](.*))?$/u);
-  if (!prompt) return null;
-  if (box.lines.length !== 1 || screen.x !== 2) return 'draft';
-  const text = (prompt[1] || '').trim();
-  if (!text) return 'empty';
-  return /^Try ["“].+["”]$/u.test(text) ? 'placeholder' : 'draft';
-}
-
-// Some Trae builds render their built-in suggestions without dim styling.
-const traePlaceholders = new Set([
-  'Explain this codebase', 'Summarize recent commits', 'Implement {feature}', 'Find and fix a bug in @filename',
-  'Write tests for @filename', 'Improve documentation in @filename', 'Run /review on my current changes',
-  'Use /skills to list available skills', 'Check recently modified functions for compatibility',
-  'How many files have been modified?', 'Will this algorithm scale well?',
-]);
-
-function trae(screen) {
-  const shaded = frame(screen, ...traeBorders);
-  const box = shaded || frame(screen, traeTop, border);
-  if (!traeFooter(box)) return null;
-  if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
-  const text = box.lines[0].slice(1).trim();
-  if (!text) return 'empty';
-  if (!shaded && traePlaceholders.has(text)) return 'placeholder';
-  const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[(?:0;)?2(?:;\d+)*m/u;
-  return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
-}
 
 function traeRunningComposer(screen) {
   const { text, cursor, x, cursorVisible, bracketed } = screen;
@@ -120,32 +78,6 @@ function traeImageDraft(screen) {
   // Native attachments may leave one trailing space before the caret.
   if (screen.x !== last.length && (literal || !labels.length || screen.x !== last.length + 1)) return null;
   return { labels, literal };
-}
-
-function pi(screen) {
-  const box = frame(screen);
-  if (!box || !/\([a-z\d_.-]+\)\s+\S+\s*$/imu.test(box.footer.replace(/\s+•[^\n]*$/mu, ''))) return null;
-  if (!screen.raw[screen.cursor]?.startsWith('\x1b[7m') && screen.x === 0 && !screen.rows[screen.cursor]?.trim()) return null;
-  return screen.x === 0 && box.lines.length === 1 && !box.lines[0].trim() ? 'empty' : 'draft';
-}
-
-function opencode({ raw, rows, cursor, x }) {
-  const row = rows[cursor] || '';
-  const prompt = /^( *)┃ {0,2}(.*)$/u.exec(row);
-  if (!prompt) return null;
-  const rail = prompt[1] + '┃';
-  const begin = rows.findLastIndex((line, index) => index < cursor && !line.startsWith(rail)) + 1;
-  const end = rows.findIndex((line, index) => index > cursor && !line.startsWith(rail));
-  if (end < 0 || end - begin > 8 || !rows[end].trimStart().startsWith('╹')
-      || !rows.slice(cursor + 1, end).some((line) => / · /u.test(line))) return null;
-  if (x !== prompt[1].length + 3 || rows.slice(begin, cursor).some((line) => line.slice(rail.length).trim())) return 'draft';
-  const text = prompt[2].trim();
-  if (!text) return 'empty';
-  if (!/^Ask anything(?:…|\.\.\.)(?: ["“].*["”])?$/u.test(text)) return 'draft';
-  // The modern TUI changes foreground color after the gutter spaces when
-  // drawing a hint. User-entered text inherits the editor foreground.
-  if (/┃(?:\x1b\[[0-9;]*m)*  \x1b\[38;(?:2|5);[0-9;]+mAsk anything/u.test(raw[cursor])) return 'empty';
-  return 'placeholder';
 }
 
 function imageDraft(screen, prompt) {
@@ -237,17 +169,6 @@ const traeModernPermissions = Object.freeze([
   { ...traePermissionOptions[0], name: 'Workspace Edit', labelKey: 'permission_workspaceEdit' },
   traePermissionOptions[2], traePermissionOptions[3],
 ]);
-
-function traeFooter(box) {
-  if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])) return;
-  const [status, permissions] = box.footer.trimStart().split('\n');
-  const current = /^(\S.*?) +· +(?:(Context \d+% left\b)|(?=[/~]|[A-Za-z]:[\\/]))(.*)$/u.exec(status);
-  const nativeMode = /^\s*(?:▧ (Workspace Edit)|⛉ (Auto) Mode|☢ (Full Access))(?:\s|$)/iu.exec(permissions || '');
-  // With no context usage (e.g. before the first turn), the permission row
-  // distinguishes Trae's workspace status from unrelated composer output.
-  const nativeContext = / · Context (?:\d+% left|—|[\d%a-z ]*…)$/u.test(status);
-  if (current && (nativeMode || current[2] || nativeContext)) return { current, nativeMode };
-}
 
 function traeStatus(screen) {
   const rows = screenRows(screen);
@@ -503,7 +424,7 @@ const antigravity = Object.freeze({
       return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
     },
     features: acpWorkbenchSession.features,
-    page: (source, before) => source.socket ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
+    page: (source, before) => source.socket || source.acpArchive ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
     image: acpWorkbenchSession.image,
   }),
   controls: Object.freeze({ ...antigravitySession.controls,

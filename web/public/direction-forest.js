@@ -6,7 +6,7 @@ function matchingAssignment(agent, assignment) {
 export function hasTransferredExecutor(agents, assignments, node) {
   return agents.some((agent) => {
     const assigned = matchingAssignment(agent, assignments.find((entry) => entry.executorNode === node
-      && entry.executorThread === agent.thread));
+      && entry.executorThread === (agent.taskThread || agent.thread)));
     return assigned && (assigned.ownerNode !== node || assigned.ownerDirection !== agent.direction);
   });
 }
@@ -29,7 +29,7 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const active = [...live.values()];
     const threads = new Set(active.map((agent) => agent.thread || agent.id));
     const ended = (machine.terminatedAgents || []).filter((agent) => !threads.has(agent.thread || agent.id));
-    for (const agent of ended) threads.add(agent.thread || agent.id);
+    for (const agent of [...active, ...ended]) threads.add(agent.taskThread || agent.thread || agent.id);
     for (const assignment of assignments) {
       if (assignment.executorNode !== machine.id || !assignment.terminatedAt || threads.has(assignment.executorThread)
           || closed.has(assignment.executorThread)) continue;
@@ -64,7 +64,7 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const { agent, machine } = entry;
     // Pinned rows stay accessible in the rack even when their Owner is collapsed.
     if (agent.expert || (separatePins && entry.pin !== undefined)) continue;
-    const assignment = matchingAssignment(agent, executorAssignments.get(machine.id + '/' + agent.thread));
+    const assignment = matchingAssignment(agent, executorAssignments.get(machine.id + '/' + (agent.taskThread || agent.thread)));
     const assignedOwner = assignment ?? (agent.terminatedAt && agent.rosterOwner && {
       ownerNode: agent.rosterOwner.node, ownerDirection: agent.rosterOwner.direction,
     });
