@@ -27,7 +27,7 @@ pub(crate) fn process_started_at(process: &Process) -> u64 {
     }
 }
 
-fn read_proc_start_ticks(pid: Pid) -> Option<u64> {
+pub(crate) fn read_proc_start_ticks(pid: Pid) -> Option<u64> {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|stat| proc_start_ticks(&stat))

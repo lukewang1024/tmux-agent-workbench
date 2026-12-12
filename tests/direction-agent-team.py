@@ -1809,12 +1809,15 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 old_node = r'''
 const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
+delete process.env.TMUX_AGENT_WORKBENCH_WEB_DIR;
+delete process.env.TMUX_AGENT_WORKBENCH_NODE;
 const run = promisify(execFile);
 const core = process.argv[1], args = JSON.parse(process.argv[2]);
 Promise.all([run(core, args), run(core, args)]).then(values => {
   console.log(JSON.stringify(values.map(value => JSON.parse(value.stdout))));
 }).catch(error => { console.error(error.stderr || error); process.exit(1); });
 '''
+                single_node = old_node.replace('run(core, args), run(core, args)', 'run(core, args)')
                 legacy_args = ['direction', 'add-subdirection', '--session', primary['session'],
                                '--direction', primary['direction'], '--name', 'Legacy retry fixture',
                                '--message', 'AUTO_TIER_luna: one request']
@@ -1831,12 +1834,113 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 wait(lambda: tmux('show-options', '-pqv', '-t', pane,
                                   '@workbench_direction_launch_state') == 'complete',
                      'legacy launch did not complete')
+                legacy_dir = Path(tmux('show-options', '-pqv', '-t', pane,
+                                       '@workbench_direction_launch_dir'))
+                legacy_file = legacy_dir / 'legacy-launch.json'
+                wait(lambda: json.loads(legacy_file.read_text())['phase'] == 'complete',
+                     'legacy worker did not record completion')
                 repeat = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
                 assert repeat.returncode == 0, repeat.stderr
                 assert all(item['pane'] == pane for item in json.loads(repeat.stdout))
+                original = json.loads(legacy_file.read_text())
+                no_start = {**original, 'agent_started_at': None}
+                legacy_file.write_text(json.dumps(no_start))
+                unknown = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert unknown.returncode != 0 and 'process changed' in unknown.stderr, unknown.stderr
+                legacy_file.write_text(json.dumps(original))
+                tmux('respawn-pane', '-k', '-t', pane, 'exec sleep 60')
+                changed = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert changed.returncode != 0 and 'process changed' in changed.stderr, changed.stderr
                 tmux('kill-pane', '-t', pane)
                 removed = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
                 assert removed.returncode != 0 and 'previous matching Executor' in removed.stderr, removed.stderr
+                original['finished_at'] = int(time.time()) - 32
+                legacy_file.write_text(json.dumps(original))
+                later = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert later.returncode == 0, later.stderr
+                assert all(item['pane'] != pane for item in json.loads(later.stdout))
+                assert len({item['pane'] for item in json.loads(later.stdout)}) == 1
+                quick_args = ['direction', 'spawn', '--session', primary['session']]
+                quick = run(['node', '-e', old_node, core, json.dumps(quick_args)], env=legacy_env)
+                assert quick.returncode == 0, quick.stderr
+                assert len({item['pane'] for item in json.loads(quick.stdout)}) == 1
+                quick_pane = json.loads(quick.stdout)[0]['pane']
+                quick_dir = Path(tmux('show-options', '-pqv', '-t', quick_pane,
+                                      '@workbench_direction_launch_dir'))
+                quick_file = quick_dir / 'legacy-launch.json'
+                wait(lambda: json.loads(quick_file.read_text())['phase'] == 'complete',
+                     'legacy quick launch did not finish')
+                quick_state = json.loads(quick_file.read_text())
+                quick_state['finished_at'] = int(time.time()) - 32
+                quick_file.write_text(json.dumps(quick_state))
+                second_quick = run(['node', '-e', old_node, core, json.dumps(quick_args)], env=legacy_env)
+                assert second_quick.returncode == 0, second_quick.stderr
+                assert all(item['pane'] != quick_pane for item in json.loads(second_quick.stdout))
+                explicit_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                 '--direction', primary['direction'], '--name', 'Explicit legacy tier',
+                                 '--dispatch-tier', 'sol', '--message', 'AUTO_TIER_luna: run once']
+                explicit = run(['node', '-e', single_node, core, json.dumps(explicit_args)], env=legacy_env)
+                assert explicit.returncode == 0, explicit.stderr
+                explicit_pane = json.loads(explicit.stdout)[0]['pane']
+                wait(lambda: tmux('show-options', '-pqv', '-t', explicit_pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'explicit legacy tier did not finish')
+                receipt = json.loads(tmux('show-options', '-pqv', '-t', explicit_pane,
+                                          '@workbench_launch_receipt'))
+                assert receipt['tier'] == 'sol' and receipt['actual'] == policy['sol'], receipt
+                bad_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                            '--direction', primary['direction'], '--name', 'Unavailable legacy provider',
+                            '--profile={"tool":"claude-trae","model":"DeepSeek-V4.1-Flash"}', '--message', 'Run once']
+                bad = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
+                assert bad.returncode == 0, bad.stderr
+                bad_pane = json.loads(bad.stdout)[0]['pane']
+                bad_directory = Path(tmux('show-options', '-pqv', '-t', bad_pane,
+                                          '@workbench_direction_launch_dir'))
+                wait(lambda: json.loads((bad_directory / 'legacy-launch.json').read_text())['phase'] == 'failed',
+                     'invalid legacy provider did not fail visibly')
+                bad_retry = run(['node', '-e', single_node, core, json.dumps(bad_args)], env=legacy_env)
+                assert bad_retry.returncode != 0 and 'launch is failed' in bad_retry.stderr, bad_retry.stderr
+                restart_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                '--direction', primary['direction'], '--name', 'Legacy crashed classifier',
+                                '--message', 'AUTO_TIER_luna: resume once']
+                restart = run(['node', '-e', single_node, core, json.dumps(restart_args)], env=legacy_env)
+                assert restart.returncode == 0, restart.stderr
+                restarted_pane = json.loads(restart.stdout)[0]['pane']
+                restarted_dir = Path(tmux('show-options', '-pqv', '-t', restarted_pane,
+                                          '@workbench_direction_launch_dir'))
+                worker_file = restarted_dir / 'legacy-launch.json'
+                def running_legacy_worker():
+                    value = json.loads(worker_file.read_text())
+                    return value if value['phase'] == 'classifying' and value['worker_pid'] else None
+                worker = wait(running_legacy_worker, 'legacy classifier did not start')
+                os.kill(worker['worker_pid'], signal.SIGKILL)
+                retry = run(['node', '-e', single_node, core, json.dumps(restart_args)], env=legacy_env)
+                assert retry.returncode == 0 and json.loads(retry.stdout)[0]['pane'] == restarted_pane, retry.stderr
+                wait(lambda: tmux('show-options', '-pqv', '-t', restarted_pane,
+                                  '@workbench_direction_launch_state') == 'complete',
+                     'legacy classifier was not safely resumed')
+                uncertain_args = ['direction', 'add-subdirection', '--session', primary['session'],
+                                  '--direction', primary['direction'], '--name', 'Uncertain legacy delivery',
+                                  '--message', 'AUTO_TIER_luna: do not replay']
+                uncertain = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert uncertain.returncode == 0, uncertain.stderr
+                uncertain_pane = json.loads(uncertain.stdout)[0]['pane']
+                uncertain_dir = Path(tmux('show-options', '-pqv', '-t', uncertain_pane,
+                                          '@workbench_direction_launch_dir'))
+                uncertain_file = uncertain_dir / 'legacy-launch.json'
+                def uncertain_worker():
+                    value = json.loads(uncertain_file.read_text())
+                    return value if value['phase'] == 'classifying' and value['worker_pid'] else None
+                uncertain_state = wait(uncertain_worker, 'uncertain fixture did not start')
+                os.kill(uncertain_state['worker_pid'], signal.SIGKILL)
+                (uncertain_dir / 'pending-launch.json').write_text(json.dumps({
+                    'pane': uncertain_pane, 'pid': uncertain_state['pid'], 'prompt': 'fixture',
+                    'tier': 'luna', 'reason': 'fixture', 'recommended': policy['luna'],
+                    'selected': policy['luna'], 'phase': 'delivering',
+                }))
+                time.sleep(.2)
+                blocked = run(['node', '-e', single_node, core, json.dumps(uncertain_args)], env=legacy_env)
+                assert blocked.returncode != 0 and 'worker is unavailable' in blocked.stderr, blocked.stderr
                 print('PASS legacy Web retries reserve one pane before slow grading and retain a closed-pane receipt')
 
 

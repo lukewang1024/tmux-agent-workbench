@@ -900,13 +900,15 @@ Luna medium Standard call to recommend one. This adds a model call and startup
 latency. If grading is unavailable or the task lacks enough detail, choose a tier
 explicitly and retry. Launches without a task use Terra until work is assigned.
 
-For an older Web gateway that cannot provide a request ID, task-bearing launch
-requests are accepted into a retained starting pane while grading runs in the
-background. Identical requests for the same direction, node, name, task, role,
-and settings refer to the same launch, including after completion. If its pane
-has closed, inspect the previous launch before retrying. To intentionally create
-a separate identical task, choose another name or use a current client with a
-new request ID. A starting pane is not proof that its task has run.
+For an older Web gateway that cannot provide a request ID, launch requests are
+accepted into a retained starting pane while preparation runs in the background.
+Identical requests for the same direction, node, name, task, role, and settings
+reuse the launch while it is starting and for 30 seconds after completion.
+After that, an identical request creates another Executor: the old protocol
+cannot distinguish a late retry from an intentional new launch. A request with
+an uncertain delivery remains protected and requires inspection. A starting
+pane is not proof that its task has run. If the pane needs login or startup
+input, resolve it and run `direction finish-launch --pane PANE`.
 
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \
