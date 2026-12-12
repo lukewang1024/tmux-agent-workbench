@@ -1870,6 +1870,14 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 legacy_index = state / 'directions' / primary['direction'] / 'legacy-requests' / f'{digest}.json'
                 saved_index = json.loads(legacy_index.read_text())
                 saved_state = json.loads(legacy_file.read_text())
+                for uncertain_time in (None, int(time.time()) + 3600):
+                    legacy_file.write_text(json.dumps({**saved_state, 'finished_at': uncertain_time}))
+                    protected = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                    assert protected.returncode == 0 and json.loads(protected.stdout)[0]['pane'] == pane
+                legacy_file.write_text(json.dumps({**saved_state, 'agent_started_at': None}))
+                missing_identity = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert missing_identity.returncode != 0 and 'process changed' in missing_identity.stderr
+                legacy_file.write_text(json.dumps(saved_state))
                 foreign = 'legacy-foreign:foreign'
                 legacy_index.write_text(json.dumps({**saved_index, 'request': foreign}))
                 legacy_file.write_text(json.dumps({**saved_state, 'request': foreign}))
@@ -1877,9 +1885,12 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 assert misplaced.returncode != 0 and 'previous matching Executor' in misplaced.stderr, misplaced.stderr
                 legacy_index.write_text(json.dumps(saved_index))
                 legacy_file.write_text(json.dumps(saved_state))
-                # Completion ends the legacy recovery window immediately.
-                # A late retry is indistinguishable from a deliberate second
-                # request and therefore creates a new Executor.
+                # Completed requests are reused briefly; after expiration an
+                # intentional repeat is indistinguishable from a late retry.
+                repeat = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert repeat.returncode == 0, repeat.stderr
+                assert json.loads(repeat.stdout)[0]['pane'] == pane
+                legacy_file.write_text(json.dumps({**saved_state, 'finished_at': int(time.time()) - 32}))
                 repeat = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
                 assert repeat.returncode == 0, repeat.stderr
                 new_pane = json.loads(repeat.stdout)[0]['pane']
@@ -1906,6 +1917,11 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 quick_file = quick_dir / 'legacy-launch.json'
                 wait(lambda: json.loads(quick_file.read_text())['phase'] == 'complete',
                      'legacy quick launch did not finish')
+                second_quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
+                assert second_quick.returncode == 0, second_quick.stderr
+                assert json.loads(second_quick.stdout)[0]['pane'] == quick_pane
+                quick_state = json.loads(quick_file.read_text())
+                quick_file.write_text(json.dumps({**quick_state, 'finished_at': int(time.time()) - 32}))
                 second_quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
                 assert second_quick.returncode == 0, second_quick.stderr
                 assert json.loads(second_quick.stdout)[0]['pane'] != quick_pane
@@ -2059,7 +2075,7 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                                   '--message', abandoned_task]
                 recovered = run(['node', '-e', single_node, core, json.dumps(abandoned_args)], env=legacy_env)
                 assert recovered.returncode == 0 and json.loads(recovered.stdout)[0]['pane'], recovered.stderr
-                print('PASS legacy Web reuses incomplete launches and allows new launches immediately after completion')
+                print('PASS legacy Web reuses incomplete and recently completed launches; expired launches create new Executors')
 
 
         finally:

@@ -1225,8 +1225,8 @@ fn spawn_legacy_worker(pane: &str, token: Uuid) -> Result<(u32, u64), (bool, Str
 // A legacy Web gateway kills its Core request after eight seconds and cannot
 // send an idempotency key. Reserve the pane before classification so the old
 // gateway can return promptly. Identical requests reuse the launch while it is
-// incomplete. Once delivery is recorded complete, a matching request is a
-// new launch: old clients cannot distinguish a late retry from a new request.
+// incomplete and for 30 seconds after completion. Later retries cannot be
+// distinguished from intentional new launches without a client request ID.
 fn start_legacy_launch(
     paths: &Paths,
     server: &ServerIdentity,
@@ -1285,6 +1285,10 @@ fn start_legacy_launch(
             if directory.starts_with(root) {
                 let state: Option<LegacyLaunch> =
                     crate::state_file::read(&directory.join("legacy-launch.json"))?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|value| value.as_secs());
                 new_allowed = new_allowed
                     || state.as_ref().is_some_and(|state| {
                         state.phase == "complete"
@@ -1293,6 +1297,9 @@ fn start_legacy_launch(
                             && state.pane == saved.pane
                             && state.session == session
                             && state.direction == direction
+                            && state.finished_at.zip(now).is_some_and(|(finished, now)| {
+                                now >= finished && now.saturating_sub(finished) > 30
+                            })
                     });
             }
         }
@@ -1319,14 +1326,33 @@ fn start_legacy_launch(
                 let state = crate::state_file::read::<Option<LegacyLaunch>>(&file)?.ok_or(
                     "The earlier Executor launch record is missing; inspect it before retrying",
                 )?;
-                if state.pane != saved.pane || state.request != request {
+                if state.pane != saved.pane
+                    || state.request != request
+                    || state.session != session
+                    || state.direction != direction
+                {
                     return Err(
                         "The earlier Executor launch identity changed; inspect it before retrying"
                             .into(),
                     );
                 }
                 if state.phase == "complete" {
-                    return Err("The completed Executor record could not be verified; inspect its launch record before starting a separate request".into());
+                    let current = tmux(
+                        &tmux_command,
+                        &["display-message", "-p", "-t", &saved.pane, "#{pane_pid}"],
+                    )?
+                    .parse::<u32>()
+                    .ok();
+                    if current == state.agent_pid
+                        && state.agent_started_at.is_some()
+                        && current.and_then(launch_process_started_at) == state.agent_started_at
+                        && current.is_some()
+                    {
+                        return Ok(saved.pane);
+                    }
+                    return Err(
+                        "The earlier Executor process changed; inspect it before retrying".into(),
+                    );
                 }
                 if matches!(state.phase.as_str(), "queued" | "classifying" | "retryable") {
                     let placeholder = tmux(
