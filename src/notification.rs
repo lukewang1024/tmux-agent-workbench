@@ -691,6 +691,7 @@ mod tests {
             manifest_version: 1,
             rule_id: None,
             hook_session_id: None,
+            verified_session_id: None,
             relay_focus: None,
             exited: false,
             exited_at_unix_ms: None,

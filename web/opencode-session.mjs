@@ -8,7 +8,9 @@ import { Failure } from './state.mjs';
 
 const run = promisify(execFile);
 const sources = new WeakMap();
-const sessionId = (value) => typeof value === 'string' && /^ses_[a-z0-9]{8,80}$/i.test(value);
+const archives = new WeakMap();
+export const openCodeSessionId = (value) => typeof value === 'string' && /^ses_[a-z0-9]{8,80}$/i.test(value);
+const sessionId = openCodeSessionId;
 const titlePrefix = 'OC | ';
 const defaultTitle = /^(?:New|Child) session - \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 const maxImage = 1024 * 1024;
@@ -186,9 +188,46 @@ export async function activeOpenCodeSessions(agents, { socket } = {}) {
   return new Map(matches.filter(([, source]) => source));
 }
 
+export function archiveOpenCodeBinding(source) {
+  const expected = sources.get(source)?.expected;
+  return expected && { id: expected.id, filename: expected.filename, dev: expected.file.dev, ino: expected.file.ino };
+}
+
+export function archivedOpenCodeSource(indexed, id) {
+  if (!sessionId(id) || indexed?.id !== id || !isAbsolute(indexed.filename || '')
+      || !Number.isSafeInteger(indexed.dev) || !Number.isSafeInteger(indexed.ino)) return null;
+  const source = Object.freeze({ id, format: 'opencode' });
+  archives.set(source, indexed);
+  return source;
+}
+
+async function readArchive(binding, read) {
+  const { filename, id } = binding;
+  if (await realpath(filename).catch(() => null) !== filename) return;
+  const file = await stat(filename).catch(() => null);
+  if (!file?.isFile() || !sameFile(file, binding)) return;
+  sqlite ??= import('node:sqlite').catch(() => null);
+  const driver = await sqlite;
+  if (!driver) return;
+  const db = new driver.DatabaseSync(filename, { readOnly: true, enableDoubleQuotedStringLiterals: false });
+  try {
+    db.exec('BEGIN');
+    const session = db.prepare('SELECT id, revert FROM session WHERE id = ?').get(id);
+    if (!session) return;
+    const value = read(db, session);
+    const current = await stat(filename).catch(() => null);
+    if (current && sameFile(current, binding)) return value;
+  } finally {
+    db.close();
+  }
+}
+
 async function readSource(source, read) {
   const binding = sources.get(source);
-  if (!binding) return;
+  if (!binding) {
+    const archive = archives.get(source);
+    return archive ? readArchive(archive, read).catch(() => undefined) : undefined;
+  }
   const { agent, socket, expected } = binding;
   return withSession(agent, socket, expected, read).catch(() => undefined);
 }

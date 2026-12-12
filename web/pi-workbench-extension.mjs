@@ -15,6 +15,7 @@ export default function workbenchSession(pi) {
   let context;
   let server;
   let busy = false;
+  const deliveries = new Map();
 
   const identity = () => ({ id: context.sessionManager.getSessionId(), filename: context.sessionManager.getSessionFile(),
     pid: process.pid, cwd: context.cwd, startedAt });
@@ -37,6 +38,13 @@ export default function workbenchSession(pi) {
       return { models: models.filter((model) => !pinned || modelId(model) === 'workbench-trae/' + pinned)
         .map((model) => ({ id: modelId(model), label: model.id, efforts: modelLevels(model) })) };
     }
+    const deliveryId = request.method === 'send' ? request.deliveryId : null;
+    if (deliveryId != null && (typeof deliveryId !== 'string' || !/^[a-f0-9:-]{1,80}$/i.test(deliveryId))) {
+      return { error: 'invalid_prompt' };
+    }
+    if (deliveries.has(deliveryId)) {
+      return deliveries.get(deliveryId) === request.text ? { accepted: true } : { error: 'invalid_prompt' };
+    }
     if (busy || !context.isIdle() || context.ui.getEditorText().trim()) return { error: 'input_unavailable' };
     busy = true;
     try {
@@ -54,7 +62,10 @@ export default function workbenchSession(pi) {
         pi.sendUserMessage(content);
         for (let count = 0; count < 30; count++) {
           if (!context || request.thread !== identity().id) return { error: 'session_changed' };
-          if (context.sessionManager.getLeafId() !== previous || !context.isIdle()) return { accepted: true };
+          if (context.sessionManager.getLeafId() !== previous || !context.isIdle()) {
+            if (deliveryId != null) deliveries.set(deliveryId, request.text);
+            return { accepted: true };
+          }
           await delay(60);
         }
         return { error: 'request_failed' };
@@ -111,6 +122,7 @@ export default function workbenchSession(pi) {
   });
   pi.on('session_shutdown', async () => {
     context = null;
+    deliveries.clear();
     rmSync(metadata, { force: true });
     if (server) await new Promise((resolve) => server.close(resolve));
     server = null;

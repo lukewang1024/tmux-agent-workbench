@@ -744,3 +744,56 @@ test('Web task APIs scope queues by node and route linked confirmations to their
     try { await connection; } finally { await server.close(); }
   }
 });
+
+test('cross-node continuation checks the old node and resolves only the selected new Executor', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const oldThread = randomUUID();
+  const nextThread = randomUUID();
+  const nextDirection = randomUUID();
+  const actor = { role: 'owner', direction, thread: randomUUID(), title: 'Owner' };
+  const card = { id: 159, revision: 5, state: 'blocked',
+    owner: { direction }, executor: { thread: oldThread, node: 'old-node' } };
+  const command = { command: 'reassign', id: card.id, revision: card.revision,
+    pane: '%17', node: 'next-node', note: 'Use the new model for the remaining work' };
+  const localCalls = [];
+  const peerCalls = [];
+  let oldConfirmation = { id: randomUUID(), resolution: null };
+  let oldOnline = true;
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      localCalls.push(input);
+      if (input.command?.command === 'show') return card;
+      if (input.mode === 'pending') return { deliveries: [] };
+      return { ...card, executor: input.executor };
+    },
+  }, (node) => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      peerCalls.push({ node, ...input });
+      if (node === 'old-node') {
+        if (!oldOnline) throw new Failure(503, 'The previous Executor node is offline.');
+        return { items: [oldConfirmation] };
+      }
+      return { thread: nextThread, direction: nextDirection, title: 'Neon Executor', node: 'ignored' };
+    },
+  }), () => ['old-node', 'next-node'], directory);
+  t.after(() => shared.stop());
+  const input = { mode: 'run', actor, command };
+  await assert.rejects(shared.run({ ...input, actor: { ...actor, role: 'worker' } }), /current Owner/);
+  await assert.rejects(shared.run(input), /pending confirmations/);
+  assert.deepEqual(peerCalls, [{ node: 'old-node', mode: 'confirmations', task: card.id }]);
+  assert.ok(!localCalls.some((call) => call.command?.command === 'reassign'));
+
+  oldOnline = false;
+  await assert.rejects(shared.run(input), /previous Executor node is offline/);
+  oldOnline = true;
+  oldConfirmation = { ...oldConfirmation, resolution: { message: 'Approved', awaitingDelivery: [] } };
+  const result = await shared.run(input);
+  assert.equal(result.state, 'blocked');
+  assert.deepEqual(result.executor, {
+    thread: nextThread, direction: nextDirection, title: 'Neon Executor', node: 'next-node',
+  });
+  assert.deepEqual(peerCalls.at(-1), { node: 'next-node', mode: 'executor', pane: '%17' });
+  assert.equal(localCalls.find((call) => call.command?.command === 'reassign').previous_executor_checked, true);
+});

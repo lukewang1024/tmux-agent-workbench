@@ -190,8 +190,19 @@ impl Envelope {
         self.text_for(Some(thread))
     }
 
-    pub(crate) fn queue(&self, thread: Uuid) -> Result<(), String> {
-        crate::direction::queue(&thread.to_string(), &self.queue_text(thread)?)
+    pub(crate) fn queue(
+        &self,
+        paths: &crate::paths::Paths,
+        server: &crate::server::ServerIdentity,
+        thread: Uuid,
+    ) -> Result<(), String> {
+        crate::direction::queue_verified(
+            paths,
+            server,
+            thread,
+            &self.queue_text(thread)?,
+            Some(&self.header.id),
+        )
     }
 }
 

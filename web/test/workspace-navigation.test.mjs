@@ -6975,3 +6975,42 @@ test('stopped direction history is read-only and stopped records are dismissed t
   }
   assert.equal(dismissed, true);
 });
+
+test('a completed task opens the original provider history for its ended Executor', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = 'a5f02438-9a91-4bb0-8f33-13dccd3276d9';
+  const thread = '3e398b4a-39bf-4e93-8db4-072779eb342c';
+  const taskThread = '247206bd-31c0-8bb6-ae54-08f5f74ab323';
+  const terminatedAt = 1796961000000;
+  const owner = { direction, name: 'Fixture Owner' };
+  const executor = { thread: taskThread, title: 'Former Trae Executor', direction };
+  const task = { id: 159, title: 'Archived provider task', revision: 6, state: 'done', owner, executor };
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  await page.route('**/api/**', (request) => {
+    const url = new URL(request.request().url());
+    if (url.pathname === '/api/session') return request.continue();
+    if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+      agents: [],
+      terminatedAgents: [{ id: 'agent-former-executor', ...executor, thread, taskThread, kind: 'trae', terminatedAt }],
+    }] } });
+    if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks: [task], sort: 'number-desc' } });
+    if (url.pathname === '/api/kanban/159') return request.fulfill({ json: task });
+    if (url.pathname === '/api/history') {
+      assert.equal(url.searchParams.get('agent'), thread);
+      assert.equal(url.searchParams.get('thread'), thread);
+      assert.equal(url.searchParams.get('terminatedAt'), String(terminatedAt));
+      return request.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: 'Native history from the ended Executor' }] } });
+    }
+    return request.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/tasks/159');
+    await page.locator('#task-view').getByRole('link', { name: 'Open Executor Former Trae Executor' }).click();
+    await page.getByText('Native history from the ended Executor', { exact: true }).waitFor();
+  } finally {
+    await page.close();
+  }
+});
