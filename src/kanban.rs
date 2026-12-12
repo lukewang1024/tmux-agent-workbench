@@ -1787,9 +1787,9 @@ fn run_as(
                 .remove(&id)
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can delegate it")?;
-            if task.executor.is_some() {
+            if handoff_note.is_none() && task.executor.is_some() {
                 return Err(
-                    "use kanban route --action reassign to change this task's current Executor"
+                    "use kanban route --action reassign or kanban reassign to change this task's current Executor"
                         .into(),
                 );
             }
