@@ -903,10 +903,11 @@ explicitly and retry. Launches without a task use Terra until work is assigned.
 For an older Web gateway that cannot provide a request ID, launch requests are
 accepted into a retained starting pane while preparation runs in the background.
 Identical requests for the same direction, node, name, task, role, and settings
-reuse the launch while it is starting and for 30 seconds after completion.
-After that, an identical request creates another Executor: the old protocol
-cannot distinguish a late retry from an intentional new launch. A request with
-an uncertain delivery remains protected and requires inspection. A starting
+reuse the launch while it is starting. Once delivery is recorded complete, an
+identical request creates another Executor immediately. The old protocol cannot
+distinguish a retry after completion from an intentional new launch; inspect the
+original pane before retrying if the response was lost. A request with an
+uncertain delivery remains protected and requires inspection. A starting
 pane is not proof that its task has run. If the pane needs login or startup
 input, resolve it and run `direction finish-launch --pane PANE`.
 

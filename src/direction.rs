@@ -1209,8 +1209,8 @@ fn spawn_legacy_worker(pane: &str, token: Uuid) -> Result<(u32, u64), String> {
 // A legacy Web gateway kills its Core request after eight seconds and cannot
 // send an idempotency key. Reserve the pane before classification so the old
 // gateway can return promptly. Identical requests reuse the launch while it is
-// running and for 30 seconds after completion. Later retries cannot be
-// distinguished from intentional new launches without a client request ID.
+// incomplete. Once delivery is recorded complete, a matching request is a
+// new launch: old clients cannot distinguish a late retry from a new request.
 fn start_legacy_launch(
     paths: &Paths,
     server: &ServerIdentity,
@@ -1250,14 +1250,14 @@ fn start_legacy_launch(
         .join(direction)
         .join("legacy-requests")
         .join(format!("{digest}.json"));
-    let mut expired = false;
+    let mut new_allowed = false;
     if let Some(saved) = crate::state_file::read::<Option<LegacyRequest>>(&index)? {
         // An empty reservation is persisted before new-window and replaced
         // with its pane before a worker is ever spawned. Once the direction
         // lock is released it is therefore safe to retry allocation: no task
         // could have been submitted by that reservation. A failed tmux call
         // may still have left an inert placeholder for the user to inspect.
-        expired = saved.pane.is_empty() && saved.request == request;
+        new_allowed = saved.pane.is_empty() && saved.request == request;
         let members_root = paths
             .state_dir
             .join("directions")
@@ -1269,23 +1269,17 @@ fn start_legacy_launch(
             if directory.starts_with(root) {
                 let state: Option<LegacyLaunch> =
                     crate::state_file::read(&directory.join("legacy-launch.json"))?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|value| value.as_secs());
-                expired = expired
+                new_allowed = new_allowed
                     || state.as_ref().is_some_and(|state| {
                         state.phase == "complete"
-                            && state.agent_pid.is_some()
-                            && state.agent_started_at.is_some()
                             && state.request == saved.request
-                            && state.finished_at.zip(now).is_some_and(|(finished, now)| {
-                                now.saturating_sub(finished) > 30 && now >= finished
-                            })
+                            && state.pane == saved.pane
+                            && state.session == session
+                            && state.direction == direction
                     });
             }
         }
-        if !expired {
+        if !new_allowed {
             let identity = tmux(
                 &tmux_command,
                 &[
@@ -1411,7 +1405,7 @@ fn start_legacy_launch(
         }
     }
     let format = format!("#{{pane_id}}\t#{{pane_dead}}\t#{{{HOST_REQUEST}}}");
-    for row in if expired {
+    for row in if new_allowed {
         String::new()
     } else {
         tmux(

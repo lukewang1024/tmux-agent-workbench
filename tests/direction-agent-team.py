@@ -1862,43 +1862,38 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                 legacy_file = legacy_dir / 'legacy-launch.json'
                 wait(lambda: json.loads(legacy_file.read_text())['phase'] == 'complete',
                      'legacy worker did not record completion')
-                repeat = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                # Completion ends the legacy recovery window immediately.
+                # A late retry is indistinguishable from a deliberate second
+                # request and therefore creates a new Executor.
+                repeat = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
                 assert repeat.returncode == 0, repeat.stderr
-                assert all(item['pane'] == pane for item in json.loads(repeat.stdout))
-                original = json.loads(legacy_file.read_text())
-                no_start = {**original, 'agent_started_at': None}
-                legacy_file.write_text(json.dumps(no_start))
-                unknown = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
-                assert unknown.returncode != 0 and 'process changed' in unknown.stderr, unknown.stderr
-                legacy_file.write_text(json.dumps(original))
-                tmux('respawn-pane', '-k', '-t', pane, 'exec sleep 60')
-                changed = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
-                assert changed.returncode != 0 and 'process changed' in changed.stderr, changed.stderr
-                tmux('kill-pane', '-t', pane)
-                removed = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
+                new_pane = json.loads(repeat.stdout)[0]['pane']
+                assert new_pane != pane
+                new_dir = Path(tmux('show-options', '-pqv', '-t', new_pane,
+                                    '@workbench_direction_launch_dir'))
+                new_file = new_dir / 'legacy-launch.json'
+                def second_worker():
+                    value = json.loads(new_file.read_text())
+                    return value if value['phase'] == 'classifying' and value['worker_pid'] else None
+                os.kill(wait(second_worker, 'second legacy classifier did not start')['worker_pid'], signal.SIGKILL)
+                tmux('respawn-pane', '-k', '-t', new_pane, 'exec sleep 60')
+                changed = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
+                assert changed.returncode != 0 and 'startup changed' in changed.stderr, changed.stderr
+                tmux('kill-pane', '-t', new_pane)
+                removed = run(['node', '-e', single_node, core, json.dumps(legacy_args)], env=legacy_env)
                 assert removed.returncode != 0 and 'previous matching Executor' in removed.stderr, removed.stderr
-                original['finished_at'] = int(time.time()) - 32
-                legacy_file.write_text(json.dumps(original))
-                later = run(['node', '-e', old_node, core, json.dumps(legacy_args)], env=legacy_env)
-                assert later.returncode == 0, later.stderr
-                assert all(item['pane'] != pane for item in json.loads(later.stdout))
-                assert len({item['pane'] for item in json.loads(later.stdout)}) == 1
                 quick_args = ['direction', 'spawn', '--session', primary['session']]
-                quick = run(['node', '-e', old_node, core, json.dumps(quick_args)], env=legacy_env)
+                quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
                 assert quick.returncode == 0, quick.stderr
-                assert len({item['pane'] for item in json.loads(quick.stdout)}) == 1
                 quick_pane = json.loads(quick.stdout)[0]['pane']
                 quick_dir = Path(tmux('show-options', '-pqv', '-t', quick_pane,
                                       '@workbench_direction_launch_dir'))
                 quick_file = quick_dir / 'legacy-launch.json'
                 wait(lambda: json.loads(quick_file.read_text())['phase'] == 'complete',
                      'legacy quick launch did not finish')
-                quick_state = json.loads(quick_file.read_text())
-                quick_state['finished_at'] = int(time.time()) - 32
-                quick_file.write_text(json.dumps(quick_state))
-                second_quick = run(['node', '-e', old_node, core, json.dumps(quick_args)], env=legacy_env)
+                second_quick = run(['node', '-e', single_node, core, json.dumps(quick_args)], env=legacy_env)
                 assert second_quick.returncode == 0, second_quick.stderr
-                assert all(item['pane'] != quick_pane for item in json.loads(second_quick.stdout))
+                assert json.loads(second_quick.stdout)[0]['pane'] != quick_pane
                 explicit_args = ['direction', 'add-subdirection', '--session', primary['session'],
                                  '--direction', primary['direction'], '--name', 'Explicit legacy tier',
                                  '--dispatch-tier', 'sol', '--message', 'AUTO_TIER_luna: run once']
@@ -1979,7 +1974,7 @@ Promise.all([run(core, args), run(core, args)]).then(values => {
                                   '--message', abandoned_task]
                 recovered = run(['node', '-e', single_node, core, json.dumps(abandoned_args)], env=legacy_env)
                 assert recovered.returncode == 0 and json.loads(recovered.stdout)[0]['pane'], recovered.stderr
-                print('PASS legacy Web retries reserve one pane before slow grading and retain a closed-pane receipt')
+                print('PASS legacy Web reuses incomplete launches and allows new launches immediately after completion')
 
 
         finally:
