@@ -1,9 +1,14 @@
 import { glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption } from './picker.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchTierLabel, dispatchTiers } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
 
 const customModel = '#custom-model';
 const speeds = ['fast', 'ultrafast'];
 const managedTarget = (target) => target !== 'agent';
+const supportsLaunchPermission = (provider, target) => provider.controls.includes('permission')
+  || target === 'executor' && provider.executorPermission === true;
+const defaultYolo = (settings, provider, target) => settings?.yolo
+  ?? (managedTarget(target) && (provider.executorPermission === true || !settings));
 const supportsLaunchSpeed = (provider) => provider.id === 'codex' && provider.controls.includes('speed');
 const option = (value, label = value) => ({ value, label });
 const effortOptions = (provider, model) => provider.models.find(({ id }) => id === model)?.efforts || [];
@@ -22,7 +27,7 @@ function preserveProfile(settings, provider, target) {
   const effort = model && effortOptions(provider, model).includes(settings?.effort) ? settings.effort : '';
   return {
     tool: provider.id, preset: 'single', ...(model && { model }), ...(effort && { effort }),
-    ...(provider.controls.includes('permission') && { yolo: settings ? settings.yolo === true : managedTarget(target) }),
+    ...(supportsLaunchPermission(provider, target) && { yolo: defaultYolo(settings, provider, target) }),
     ...launchSpeed(settings, provider, target),
   };
 }
@@ -43,12 +48,16 @@ export function launchFields({ t, target, load, update, setPicker }) {
   choose.append(glyph('edit'));
   const reset = make('button', 'plain', t('useLastLaunchConfiguration'));
   const editor = make('div', 'workspace-form launch-profile-editor');
+  const tier = make('select');
+  const tierField = make('label', '', t('dispatchLaunchTier'));
+  tierField.hidden = true;
+  tierField.append(tier);
   editor.hidden = true;
   choose.type = reset.type = 'button';
   choose.setAttribute('aria-expanded', 'false');
   heading.append(choose);
   reset.classList.add('launch-profile-reset');
-  element.append(heading, status, reset, editor);
+  element.append(heading, tierField, status, reset, editor);
   let nodeId;
   let generation = 0;
   let ready = true;
@@ -57,6 +66,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
   let lastMode;
   let profile;
   let customized = false;
+  let defaults;
 
   const findProvider = (id) => providers.find((item) => item.id === id);
   const speedLabel = (speed) => t(speed === 'ultrafast' ? 'launchUltraFast' : 'launchFast');
@@ -67,7 +77,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     if (!profile) return;
     const provider = findProvider(profile.tool);
     const mode = customized ? 'customLaunchConfiguration' : lastMode || 'defaultLaunchConfiguration';
-    const permission = provider.controls.includes('permission')
+    const permission = supportsLaunchPermission(provider, target)
       && (profile.yolo ? 'YOLO' : t('launchCliDefaultPermission'));
     const speed = profile.speed ? speedLabel(profile.speed)
       : profile.no_fast && t(provider.explicitLaunchSpeed ? 'launchDefaultSpeed' : 'launchForceOff');
@@ -75,6 +85,45 @@ export function launchFields({ t, target, load, update, setPicker }) {
       permission, speed].filter(Boolean).join(' · ');
     status.replaceChildren(make('b', '', t(mode)), document.createTextNode(' · ' + summary));
   }
+
+  function launchTierOptions(policy) {
+    defaults = policy;
+    tierField.hidden = !policy;
+    tier.replaceChildren();
+    if (!policy) return;
+    const choice = (value, label, disabled = false) => {
+      const item = make('option', '', label);
+      item.value = value;
+      item.disabled = disabled;
+      return item;
+    };
+    tier.append(choice('', t('dispatchLaunchCustom')));
+    for (const key of dispatchTiers) {
+      const preset = policy[key];
+      const provider = findProvider(preset?.cli);
+      const available = preset?.cli === 'codex' && provider?.explicitLaunchSpeed
+        && effortOptions(provider, preset.model).includes(preset.effort)
+        && ['standard', ...speeds].includes(preset.speed);
+      tier.append(choice(key, dispatchTierLabel(key) + (available ? ' · ' + preset.model
+        : ' · ' + t('dispatchLaunchUnavailable')), !available));
+    }
+  }
+
+  tier.onchange = () => {
+    const preset = defaults?.[tier.value];
+    const provider = findProvider(preset?.cli);
+    if (preset && provider) {
+      profile = { ...preserveProfile({ model: preset.model, effort: preset.effort,
+        yolo: profile?.tool === provider.id ? profile.yolo : undefined,
+        ...(preset.speed === 'standard' ? { no_fast: true } : { speed: preset.speed }) }, provider, target),
+        show_model_status: true };
+    } else {
+      profile = last || preserveProfile(null, providers[0], target);
+    }
+    customized = Boolean(preset);
+    paint();
+    update();
+  };
 
   function closeEditor() {
     editor.hidden = true;
@@ -88,6 +137,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
     nodeId = node?.id;
     const expected = ++generation;
     closeEditor();
+    launchTierOptions(null);
     element.hidden = !node?.sidebar?.launchProfiles;
     ready = element.hidden;
     last = lastMode = profile = null;
@@ -109,6 +159,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
         lastMode = saved === roleProfile ? 'lastLaunchConfiguration' : 'lastQuickLaunchConfiguration';
       }
       profile = last || preserveProfile(null, providers[0], target);
+      launchTierOptions(data.dispatchPolicy);
       ready = true;
       paint();
     } catch (error) {
@@ -120,6 +171,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
 
   reset.onclick = () => {
     profile = last;
+    tier.value = '';
     customized = false;
     paint();
     choose.focus({ preventScroll: true });
@@ -186,10 +238,10 @@ export function launchFields({ t, target, load, update, setPicker }) {
       model.disabled = modelOptions.length === 1;
       updateCustom();
       updateEffort(settings?.effort);
-      permissionField.hidden = !provider.controls.includes('permission');
+      permissionField.hidden = !supportsLaunchPermission(provider, target);
       speedField.hidden = !supportsLaunchSpeed(provider);
       setPicker(permission, t('permission'), [option('default', t('launchCliDefault')), option('yolo', 'YOLO')],
-        (settings?.yolo ?? managedTarget(target)) ? 'yolo' : 'default');
+        defaultYolo(settings, provider, target) ? 'yolo' : 'default');
       if (!speedField.hidden && provider.explicitLaunchSpeed) {
         const launch = launchSpeed(settings, provider, target);
         setPicker(speed, t('chatSpeed'), [option('default', t('launchDefaultSpeed')),
@@ -209,6 +261,7 @@ export function launchFields({ t, target, load, update, setPicker }) {
       profile = preserveProfile({ model: selectedModel(), effort: effort.value,
         yolo: permission.value === 'yolo', speed: speed.value,
         no_fast: speed.value === (provider.explicitLaunchSpeed ? 'default' : 'off') }, provider, target);
+      tier.value = '';
       customized = true;
       done();
     };

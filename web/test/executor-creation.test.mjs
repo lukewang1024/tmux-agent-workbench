@@ -22,7 +22,7 @@ const owner = { id: 'owner', title: 'Fixture direction', kind: 'codex', state: '
   session: 'Fixture direction', direction, pane: ownerPane, expert: true };
 const executor = { ...owner, id: 'executor', title: 'Review', expert: false, pane: executorPane };
 
-test('Add Subdirection waits for a usable conversation and opens the matching Executor or hook review',
+test('Add Executor waits for a usable conversation and opens the matching Executor or hook review',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'wb-executor-creation-'));
     let gateway;
@@ -72,7 +72,9 @@ test('Add Subdirection waits for a usable conversation and opens the matching Ex
           if (pathname === '/api/workspace') {
             const windows = [{ id: ownerPane.window, index: 1, panes: [ownerPane] }];
             if (created) windows.push({ id: executorPane.window, index: 2, panes: [executorPane] });
-            const record = hookReview ? { ...executor, chat: false, state: 'blocked', blockedReason: 'hook_review' } : executor;
+            const record = hookReview
+              ? { ...executor, kind: 'trae', conversation: 'terminal', state: 'blocked', blockedReason: 'hook_review' }
+              : executor;
             return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online',
               snapshotAvailable: true, directionSubdirectionCreation: true,
               agentSessionCreation: true, sidebar: { directionLaunch: true },
@@ -81,7 +83,8 @@ test('Add Subdirection waits for a usable conversation and opens the matching Ex
           }
           if (pathname === '/api/subdirections') {
             writes++;
-            assert.deepEqual(route.request().postDataJSON(), { node: 'local', session, direction, name: 'Review' });
+            assert.deepEqual(route.request().postDataJSON(), { node: 'local', name: 'Review',
+              owner: { node: 'local', session, direction, agent: owner.id, pane: ownerPane.key } });
             if (!hookReview && writes === 1) return route.fulfill({ status: 409, json: { error: 'Creation failed' } });
             await responseDelay;
             created = true;
@@ -93,37 +96,37 @@ test('Add Subdirection waits for a usable conversation and opens the matching Ex
         await page.goto(origin);
         if (hookReview) {
           await page.locator('#new-agent').click();
-          await page.locator('#sheet-body').getByRole('button', { name: 'Subdirection', exact: true }).click();
-          const target = page.locator('#sheet-body').getByRole('button', { name: 'To direction · Select a direction' });
-          assert.equal(await target.textContent(), 'Select a direction');
-          assert.equal(await page.locator('#sheet-body').getByRole('button', { name: 'Add Subdirection', exact: true }).isDisabled(), true);
+          await page.locator('#sheet-body').getByRole('button', { name: 'Executor', exact: true }).click();
+          const target = page.locator('#sheet-body').getByRole('button', { name: 'To Owner · Select an Owner' });
+          assert.equal(await target.textContent(), 'Select an Owner');
+          assert.equal(await page.locator('#sheet-body').getByRole('button', { name: 'Add Executor', exact: true }).isDisabled(), true);
           await target.click();
           await page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }).click();
         } else {
           await page.locator('#groups').getByText(owner.title, { exact: true }).click();
           await page.locator('#new-agent').click();
-          await page.locator('#sheet-body').getByRole('button', { name: 'Subdirection', exact: true }).click();
-          await page.locator('#sheet-body').getByRole('button', { name: 'To direction · ' + owner.title }).waitFor();
+          await page.locator('#sheet-body').getByRole('button', { name: 'Executor', exact: true }).click();
+          await page.locator('#sheet-body').getByRole('button', { name: 'To Owner · ' + owner.title }).waitFor();
           await page.keyboard.press('Escape');
           await page.locator('#detail-direction').click();
         }
         const sheet = page.locator('#sheet-body');
-        await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
-        assert.equal(await page.locator('#sheet-title').textContent(), 'Add Subdirection');
-        await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Review');
-        const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
+        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+        assert.equal(await page.locator('#sheet-title').textContent(), 'Add Executor');
+        await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Review');
+        const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
         const progress = page.locator('.creation-progress:popover-open');
         if (!hookReview) {
           await submit.click();
           await sheet.getByRole('alert').getByText('Creation failed').waitFor();
           assert.equal(await progress.count(), 0);
-          assert.equal(await sheet.getByRole('textbox', { name: 'Name', exact: true }).inputValue(), 'Review');
+          assert.equal(await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).inputValue(), 'Review');
         }
         const response = page.waitForResponse((response) => response.status() === 201
           && new URL(response.url()).pathname === '/api/subdirections');
         await submit.click();
-        await progress.getByText('Starting Review…').waitFor();
-        assert.equal(await sheet.getByRole('textbox', { name: 'Name', exact: true }).isDisabled(), true);
+        await progress.getByText('Starting Executor Review…').waitFor();
+        assert.equal(await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).isDisabled(), true);
         release();
         await response;
         assert.equal(await progress.isVisible(), true);

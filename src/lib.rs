@@ -1,4 +1,5 @@
 mod agent_message;
+pub use agent_message::format_agent_handoff;
 pub mod attachment;
 pub mod auto_split;
 pub mod checkpoint;
@@ -57,7 +58,7 @@ pub mod workspace;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Changes when a same-version daemon requires a runtime handoff.
-pub const DAEMON_RUNTIME_REVISION: u32 = 11;
+pub const DAEMON_RUNTIME_REVISION: u32 = 13;
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub const CLIENT_PROTOCOL_VERSION: u32 = 2;

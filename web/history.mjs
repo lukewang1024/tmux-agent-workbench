@@ -8,6 +8,8 @@ import { codexRuntimeSettings } from './codex.mjs';
 import { imageType } from './file-preview.mjs';
 import { execResult, HistoryTools } from './history-tools.mjs';
 import { Failure, hash, secret, workbenchState } from './state.mjs';
+import { readTraeCanonical, traeProjectionOffset } from './trae-history.mjs';
+import { legacyWorkbenchMessage } from './workbench-message-legacy.mjs';
 
 const maxRead = 4 * 1024 * 1024;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,6 +20,8 @@ const contextEnd = '</codex_internal_context>';
 const imageData = /^data:(?:image\/[a-z]+|application\/octet-stream);base64,/i;
 const maxHistoryImage = 1024 * 1024;
 const selectedSkillKind = 'skills.selected_skill_instructions';
+const turnAbortedKind = 'generic.turn_aborted';
+const turnAbortedBlock = /^<turn_aborted>\r?\n([\s\S]+)\r?\n<\/turn_aborted>$/;
 const selectedSkillHeader = /^<skill>\r?\n<name>([^<>\r\n]{1,160})<\/name>\r?\n<path>[^<>\r\n]+<\/path>\r?\n/;
 const selectedSkillEnd = '\n</skill>';
 // Even text that expands sixfold under JSON escaping fits the paired-node reply.
@@ -71,43 +75,57 @@ async function rolloutMetadata(file) { return (await rolloutHeader(file))?.metad
 
 async function rolloutId(file) { return (await rolloutMetadata(file))?.id; }
 
-async function openRollouts(pids) {
+const traeThreadMatches = (meta, id) => meta?.id === id && (meta.session_id == null || meta.session_id === id);
+const traePaginated = (meta) => meta?.history_mode === 'paginated' || meta?.history_format === 'canonical_v1';
+const primaryRollout = (meta) => meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
+
+async function openHistoryFiles(pids, accepts) {
   const files = new Map(pids.map((pid) => [pid, []]));
   if (process.platform === 'linux') {
     await Promise.all(pids.map(async (pid) => {
       const directory = '/proc/' + pid + '/fd';
       const descriptors = await readdir(directory).catch(() => []);
-      const names = await Promise.all(descriptors.map((fd) => readlink(join(directory, fd)).catch(() => '')));
-      files.set(pid, names.filter((name) => rolloutPattern.test(basename(name)) && name.startsWith(sep)));
+      const names = await Promise.all(descriptors.map(async (number) => {
+        const fd = join(directory, number);
+        return { fd, name: await readlink(fd).catch(() => '') };
+      }));
+      files.set(pid, names.filter(({ name }) => isAbsolute(name) && accepts(name)));
     }));
   } else if (process.platform === 'darwin') {
     // macOS has no procfs. Limit lsof to the Workbench-identified processes.
-    const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-Fpn0'], {
+    const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), '-FpfnDi0'], {
       timeout: 2000, maxBuffer: 2 * 1024 * 1024,
     }).catch(() => ({ stdout: '' }));
     let paths;
+    let file;
     for (const value of stdout.split('\0')) {
       const field = value.trimStart();
       if (field.startsWith('p')) paths = files.get(Number(field.slice(1)));
-      if (paths && field.startsWith('n' + sep) && rolloutPattern.test(basename(field.slice(1)))) paths.push(field.slice(1));
+      else if (field.startsWith('f')) file = {};
+      else if (file && field.startsWith('D')) file.dev = Number(field.slice(1));
+      else if (file && field.startsWith('i')) file.ino = Number(field.slice(1));
+      else if (paths && field.startsWith('n' + sep) && accepts(field.slice(1))) paths.push({ ...file, name: field.slice(1) });
     }
   }
   return files;
 }
 
-async function startTimes(pids) {
-  if (process.platform === 'android') {
-    const times = new Map();
-    await Promise.all(pids.map(async (pid) => {
-      const stat = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
-      const commEnd = stat.lastIndexOf(')');
-      if (commEnd < 0) return;
-      // Match the core's Android fingerprint. Field 3 follows the command name.
-      const ticks = Number(stat.slice(commEnd + 1).trim().split(/\s+/)[19]);
-      if (Number.isSafeInteger(ticks) && ticks > 0) times.set(pid, ticks);
-    }));
-    return times;
-  }
+async function procStartTimes(pids) {
+  const times = new Map();
+  await Promise.all(pids.map(async (pid) => {
+    const stat = await readFile('/proc/' + pid + '/stat', 'utf8').catch(() => '');
+    const commEnd = stat.lastIndexOf(')');
+    if (commEnd < 0) return;
+    // Field 3 follows the command name, and field 22 is the start counter.
+    const fields = stat.slice(commEnd + 1).trim().split(/\s+/);
+    const ticks = Number(fields[19]);
+    if (!['Z', 'X', 'x'].includes(fields[0]) && Number.isSafeInteger(ticks) && ticks > 0) times.set(pid, ticks);
+  }));
+  return times;
+}
+
+async function psStartTimes(pids) {
+  if (!pids.length) return new Map();
   const { stdout } = await run('/bin/ps', ['-o', 'pid=,lstart=', '-p', pids.join(',')], {
     env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 1500,
   }).catch(() => ({ stdout: '' }));
@@ -119,8 +137,27 @@ async function startTimes(pids) {
   return times;
 }
 
-export async function sameProcess({ pid, started_at_ticks }) {
-  return (await startTimes([pid])).get(pid) === started_at_ticks;
+const usesProcClock = (identity) => process.platform === 'android' || Object.hasOwn(identity, 'proc_start_ticks');
+const identityStart = (identity) => Object.hasOwn(identity, 'proc_start_ticks') ? identity.proc_start_ticks : identity.started_at_ticks;
+const validStart = (ticks) => Number.isSafeInteger(ticks) && ticks > 0;
+
+export function sameProcessFingerprint(first, second) {
+  return Boolean(first && second && first.pid === second.pid && validStart(identityStart(first))
+    && usesProcClock(first) === usesProcClock(second) && identityStart(first) === identityStart(second));
+}
+
+async function matchingProcesses(identities) {
+  const proc = new Set();
+  const ps = new Set();
+  const valid = identities.filter((identity) => Number.isSafeInteger(identity?.pid) && identity.pid > 0
+    && validStart(identityStart(identity)));
+  for (const identity of valid) (usesProcClock(identity) ? proc : ps).add(identity.pid);
+  const [procTimes, psTimes] = await Promise.all([procStartTimes([...proc]), psStartTimes([...ps])]);
+  return new Set(valid.filter((identity) => (usesProcClock(identity) ? procTimes : psTimes).get(identity.pid) === identityStart(identity)));
+}
+
+export async function sameProcess(identity) {
+  return (await matchingProcesses([identity])).has(identity);
 }
 
 async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
@@ -129,18 +166,18 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
   const rollouts = new Map();
   if (!candidates.length) return rollouts;
   const pids = [...new Set(candidates.map(({ process }) => process.pid))];
-  const files = await openRollouts(pids);
+  const files = await openHistoryFiles(pids, (name) => rolloutPattern.test(basename(name)));
   const observed = pids.filter((pid) => files.get(pid).length);
   if (!observed.length) return rollouts;
   // Compare the native Unix process fingerprint before trusting its descriptors.
-  const times = await startTimes(observed);
+  const live = await matchingProcesses(candidates.filter(({ process }) => files.get(process.pid).length).map(({ process }) => process));
   for (const agent of candidates) {
-    const { pid, started_at_ticks } = agent.process;
-    if (times.get(pid) !== started_at_ticks) continue;
+    const { pid } = agent.process;
+    if (!live.has(agent.process)) continue;
     const roots = await rootsForProcess(pid);
     const hint = agent.hook_session_id;
     const matches = new Map();
-    for (const name of new Set(files.get(pid))) {
+    for (const name of new Set(files.get(pid).map(({ name }) => name))) {
       const id = basename(name).match(rolloutPattern)?.[1];
       if (!hasThread(id) || (hint && !hasThread(hint) && (hint.length < 29 || !id.startsWith(hint)))) continue;
       const filename = await realpath(name).catch(() => null);
@@ -149,8 +186,10 @@ async function liveRollouts(agents, rootsForProcess, interactiveOnly = false) {
       if (!file) continue;
       try {
         const meta = await rolloutMetadata(file);
-        const primary = meta?.source === 'cli' && (meta.thread_source == null || meta.thread_source === 'user');
-        if (meta?.id === id && (!interactiveOnly || primary)) matches.set(id, { id, filename, primary, hint });
+        const primary = primaryRollout(meta);
+        if (meta?.id === id && (!interactiveOnly || primary && traeThreadMatches(meta, id))) {
+          matches.set(id, { id, filename, primary, hint, paginated: traePaginated(meta), cliVersion: meta.cli_version });
+        }
       } catch {
         // The process can replace or close the rollout during observation.
       } finally { await file.close(); }
@@ -176,6 +215,12 @@ async function claudeTranscriptMatches(file, id) {
   const end = bytes.lastIndexOf(10);
   if (end < 0) return false;
   return bytes.subarray(0, end).toString('utf8').split('\n').some((line) => decode(line)?.sessionId === id);
+}
+
+async function historyFileMatches(file, id, format) {
+  if (format === 'claude') return claudeTranscriptMatches(file, id);
+  const meta = await rolloutMetadata(file);
+  return format === 'trae' ? traeThreadMatches(meta, id) && !traePaginated(meta) : meta?.id === id;
 }
 
 async function claudeTranscriptPath(root, project, id) {
@@ -213,9 +258,10 @@ function claudeRecord(row, id) {
   return { type: 'response_item', timestamp: row.timestamp, payload: { type: 'message', role, content, imagePlaceholderIds } };
 }
 
-export async function activeTraeRollouts(agents) {
+export async function activeTraeRollouts(agents, { profiles = {}, env = process.env, writerLockHeld } = {}) {
   const rollouts = await liveRollouts(agents, async (pid) => {
-    const get = await processEnvironment(pid);
+    const profile = profiles[pid];
+    const get = profile ? (name) => profile[name] : await processEnvironment(pid, env);
     const cli = get('TRAECLI_HOME');
     const base = get('TRAE_HOME');
     const home = get('HOME');
@@ -224,8 +270,179 @@ export async function activeTraeRollouts(agents) {
     // Launchers may set TRAECLI_HOME to either the CLI directory or the profile root.
     return Promise.all(['sessions', 'cli/sessions'].map((name) => realpath(join(root, name)).catch(() => null)));
   }, true);
-  for (const rollout of rollouts.values()) rollout.format = 'trae';
-  return rollouts;
+  const matches = await Promise.all(agents.map(async ({ instance_id, process }) => {
+    const rollout = rollouts.get(instance_id);
+    if (!rollout || hasThread(rollout.hint) && rollout.id !== rollout.hint) return;
+    if (!rollout.paginated) return [instance_id, { ...rollout, format: 'trae' }];
+    const binding = await bindTraeCanonical(rollout, process, writerLockHeld).catch(() => null);
+    if (binding) return [instance_id, { ...rollout, format: 'trae-canonical', binding }];
+  }));
+  return new Map(matches.filter(Boolean));
+}
+
+const traeDatabase = /^thread_history_\d+\.sqlite$/;
+const sameFile = (info, identity) => info?.isFile() && info.dev === identity?.dev && info.ino === identity?.ino;
+const fileIdentity = ({ dev, ino }) => ({ dev, ino });
+const fileStat = (name) => stat(name).catch(() => null);
+
+function traeRolloutDirectory(filename, id) {
+  if (typeof filename !== 'string' || !isAbsolute(filename) || basename(filename).match(rolloutPattern)?.[1] !== id) return;
+  const boundary = filename.lastIndexOf(sep + 'sessions' + sep);
+  if (boundary > 0) return filename.slice(0, boundary);
+}
+
+async function projectionFitsRollout(file, identity, headerOffset, offset) {
+  // The projection can lag the rollout, but can only end at a committed line.
+  if (!Number.isSafeInteger(offset) || offset < headerOffset) return false;
+  const current = await file.stat();
+  if (!sameFile(current, identity) || offset > current.size) return false;
+  const byte = Buffer.alloc(1);
+  const { bytesRead } = await file.read(byte, 0, 1, offset - 1);
+  return bytesRead === 1 && byte[0] === 10;
+}
+
+async function traeProjection(directory, id, file, info, headerOffset) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  let match;
+  for (const entry of entries) {
+    if (!entry.isFile() || !traeDatabase.test(entry.name)) continue;
+    const name = join(directory, entry.name);
+    const before = await fileStat(name);
+    if (await realpath(name).catch(() => null) !== name) continue;
+    const offset = await traeProjectionOffset(name, id).catch(() => undefined);
+    if (!await projectionFitsRollout(file, info, headerOffset, offset) || !sameFile(await fileStat(name), before)) continue;
+    if (match) return;
+    match = { database: name, databaseIdentity: fileIdentity(before) };
+  }
+  return match;
+}
+
+function canonicalSource(id, filename, rolloutIdentity, { database, databaseIdentity }) {
+  return { id, filename, format: 'trae-canonical', rolloutIdentity, database, databaseIdentity };
+}
+
+async function verifyTraeFiles({ filename, rolloutIdentity, database, databaseIdentity }, rolloutFile) {
+  const [rollout, projection] = await Promise.all([fileStat(filename), fileStat(database)]);
+  return sameFile(rollout, rolloutIdentity) && sameFile(projection, databaseIdentity)
+    && (!rolloutFile || sameFile(await rolloutFile.stat(), rolloutIdentity));
+}
+
+async function verifyProjectionPath(record, headerOffset, offset) {
+  const file = await open(record.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
+  if (!file) return false;
+  try {
+    return await projectionFitsRollout(file, record.rolloutIdentity, headerOffset, offset);
+  } finally { await file.close(); }
+}
+
+// A registered rollout already belongs to a previously observed direction
+// member. Read its actual header before upgrading an older index entry.
+export async function archivedTraeSource(id, source) {
+  if (!source || source.id !== id || !['trae', 'trae-canonical'].includes(source.format)) return;
+  const directory = traeRolloutDirectory(source.filename, id);
+  if (!directory || await realpath(source.filename).catch(() => null) !== source.filename) return;
+  const file = await open(source.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const [header, info] = await Promise.all([rolloutHeader(file), file.stat()]);
+    const meta = header?.metadata;
+    if (!info.isFile() || !primaryRollout(meta) || !traeThreadMatches(meta, id)) return;
+    if (!traePaginated(meta)) return source.format === 'trae' ? source : undefined;
+    let record;
+    if (source.format === 'trae-canonical') {
+      const database = source.database;
+      if (typeof database !== 'string' || !traeDatabase.test(basename(database))
+          || join(directory, basename(database)) !== database
+          || await realpath(database).catch(() => null) !== database) return;
+      record = source;
+    } else {
+      const projection = await traeProjection(directory, id, file, info, header.offset);
+      if (!projection) return;
+      record = canonicalSource(id, source.filename, fileIdentity(info), projection);
+    }
+    if (!await verifyTraeFiles(record, file)) return;
+    if (source.format === 'trae-canonical') {
+      const offset = await traeProjectionOffset(record.database, id).catch(() => undefined);
+      if (!await projectionFitsRollout(file, record.rolloutIdentity, header.offset, offset)) return;
+    }
+    return { ...record, binding: { id, database: record.database, verify: () => verifyTraeFiles(record),
+      verifyProjection: (offset) => verifyProjectionPath(record, header.offset, offset()) } };
+  } finally { await file.close(); }
+}
+
+async function bindTraeCanonical({ id, filename }, identity, writerLockHeld) {
+  const linux = process.platform === 'linux';
+  const darwin = process.platform === 'darwin';
+  const start = linux && (await procStartTimes([identity.pid])).get(identity.pid);
+  if ((linux && !start) || !await sameProcess(identity)) return;
+  const directory = traeRolloutDirectory(filename, id);
+  if (!directory) return;
+  const writerLock = join(directory, 'thread-writer-locks', id + '.lock');
+  const isDatabase = (name) => traeDatabase.test(basename(name)) && join(directory, basename(name)) === name;
+  const accept = (name) => name === filename || name === writerLock || isDatabase(name);
+  const inspect = async () => (await openHistoryFiles([identity.pid], accept)).get(identity.pid);
+  const descriptors = await inspect();
+  const databases = new Set(descriptors.map(({ name }) => name).filter(isDatabase));
+  if (databases.size > 1 || !descriptors.some(({ name }) => name === filename)) return;
+  const holdsFile = async (entries, name, info) => {
+    const handles = entries.filter((entry) => entry.name === name);
+    if (!linux) return handles.some((entry) => entry.dev === info.dev && entry.ino === info.ino);
+    const opened = await Promise.all(handles.map(({ fd }) => fileStat(fd)));
+    return opened.some((entry) => sameFile(entry, info));
+  };
+  // Trae releases the SQLite descriptor while idle and retains its per-thread writer lock.
+  const holdsWriterLock = async (current) => {
+    if ((!linux && !(darwin && writerLockHeld)) || await realpath(writerLock).catch(() => null) !== writerLock) return false;
+    const info = await fileStat(writerLock);
+    if (!info?.isFile()) return false;
+    if (darwin) {
+      if (!await holdsFile(current, writerLock, info) || !await writerLockHeld(writerLock, info)) return false;
+      // Darwin does not report flock ownership. Check all holders of this
+      // exact inode between exclusive-lock observations.
+      const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-t', writerLock], {
+        timeout: 2000, maxBuffer: 64 * 1024,
+      }).catch(() => ({ stdout: '' }));
+      return stdout.trim() === String(identity.pid) && await writerLockHeld(writerLock, info);
+    }
+    for (const { fd, name } of current) {
+      if (name !== writerLock || !sameFile(await fileStat(fd), info)) continue;
+      const fdInfo = await readFile(join('/proc', String(identity.pid), 'fdinfo', basename(fd)), 'utf8').catch(() => '');
+      const locks = fdInfo.matchAll(/^lock:\s+\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\s+\S+:(\d+)\s+0\s+EOF$/gm);
+      for (const [, pid, inode] of locks) {
+        if (Number(pid) === identity.pid && Number(inode) === info.ino) return true;
+      }
+    }
+    return false;
+  };
+  const file = await open(filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const [header, info] = await Promise.all([rolloutHeader(file), file.stat()]);
+    const meta = header?.metadata;
+    if (!info.isFile() || !primaryRollout(meta) || !traeThreadMatches(meta, id) || !traePaginated(meta)) return;
+    let projection;
+    if (databases.size) {
+      const [database] = databases;
+      const info = await fileStat(database);
+      if (!info?.isFile() || await realpath(database).catch(() => null) !== database) return;
+      projection = { database, databaseIdentity: fileIdentity(info) };
+    } else if (await holdsWriterLock(descriptors)) {
+      projection = await traeProjection(directory, id, file, info, header.offset);
+    }
+    if (!projection) return;
+    const record = canonicalSource(id, filename, fileIdentity(info), projection);
+    const { database, databaseIdentity, rolloutIdentity } = record;
+    const verify = async (rolloutFile) => {
+      if (!await verifyTraeFiles(record, rolloutFile)) return false;
+      const current = linux ? descriptors : await inspect();
+      if (!await holdsFile(current, filename, rolloutIdentity)) return false;
+      if (!await holdsFile(current, database, databaseIdentity) && !await holdsWriterLock(current)) return false;
+      return linux ? (await procStartTimes([identity.pid])).get(identity.pid) === start : sameProcess(identity);
+    };
+    const verifyProjection = async (offset) => {
+      const current = linux ? descriptors : await inspect();
+      return await holdsFile(current, database, databaseIdentity) || verifyProjectionPath(record, header.offset, offset());
+    };
+    if (await verify(file)) return { id, database, verify, verifyProjection, archive: record };
+  } finally { await file.close(); }
 }
 
 export function stripGoalContext(text) {
@@ -238,26 +455,6 @@ export function stripGoalContext(text) {
   return visible === text ? text : visible.replace(/^(?:[ \t]*\r?\n)+/, '');
 }
 
-const directionReportHeader = /^\[Workbench direction · Subagent report · (%\d+)\]\r?\n/;
-const directionAssignmentHeader = /^\[Workbench direction · Expert assignment · (%\d+)\]\r?\n/;
-const userAssignmentHeader = /^\[Workbench direction · User assignment\]\r?\n/;
-const inboxAssignmentHeader = /^\[Workbench Inbox · 用户委派\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
-const inboxNoticeHeader = /^\[Workbench Inbox · ([^\]\r\n]+)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
-const directionNoticeHeader = /^\[Workbench direction · Expert (assignment update|scope update|review|note) · (%\d+)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
-const terminalNoticeHeader = /^\[Workbench direction · 全屏 TUI 切换回执\]\r?\n/;
-const workspaceNoticeHeader = /^\[Workbench (跨方向依赖 · [^\]\r\n]+|#[1-9]\d* \/ [^\]\r\n]+)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/;
-const confirmationNotice = /^\[Workbench confirmation · Resolved · ([0-9a-f-]+)\]\r?\n([^\r\n]+)\r?\n\r?\nQuestion: ([\s\S]+?)\r?\n\r?\nAnswer: ([\s\S]+?)\r?\n\r?\nApply this answer to the existing work\. If this confirmation ID was already handled, do not repeat the action\.[ \t\r\n]*$/;
-const handoffHeader = /^You are taking over an in-progress coding task from another coding agent\.\r?\n(?:[^\r\n]+\r?\n){5}\r?\n\[workbench context\]\r?\nsource_session: ([^\r\n]*)\r?\nsource_window: ([^\r\n]*)\r?\nsource_pane: %\d+\r?\n(?:[^\r\n]+\r?\n){8}\r?\n\[agent handoff\]\r?\n/;
-const kanbanNoticeHeader = /^\[Workbench Task · ([1-9]\d*) · revision ([1-9]\d*)\]\r?\n([^\r\n]+)\r?\n\r?\n/;
-const kanbanAssignmentFooter = /\r?\n\r?\nRead this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Update it with your current revision\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
-const kanbanUpdateFooter = /\r?\n\r?\nView this card with tmux-agent-workbench kanban show ([1-9]\d*)\. Do not reply or update the card just to acknowledge this notice\.[ \t\r\n]*$/;
-const kanbanRetirementBody = /^The Owner accepted the result and asked you to reflect and end your Executor session\.\r?\nRecord lessons and unresolved follow-up with tmux-agent-workbench kanban retire ([1-9]\d*) --revision ([1-9]\d*) --note 'Reflection'\. Once it succeeds, end your session\. If you already acted on this notification, do not repeat the action\.[ \t\r\n]*$/;
-const directionReportMetadata = /^\[Workbench report metadata\] ([^\r\n]+)\r?\n/;
-const directionStatusHeader = /^\[Workbench direction · subagent updates\]\r?\n([^\r\n]+)(?:\r?\nUse direction status for the live roster\.[^\r\n]*)?$/;
-// Compatibility with earlier plain-text watcher messages.
-const legacyWatchHeader = /^\[自动巡检 (watch-[a-z0-9-]{1,64})\](?:[ \t]+|\r?\n)/i;
-const bracketHeader = /^\[([^\[\]\r\n]{1,160})\][ \t]*\r?\n/;
-const directionStates = new Set(['unknown', 'idle', 'working', 'blocked', 'done']);
 const agentMessageHeader = '[Workbench message] ';
 const taskMessageTypes = new Set(['task.assigned', 'task.updated', 'task.retirement-requested']);
 const senderRoles = new Set(['inbox', 'owner', 'executor', 'agent', 'operator']);
@@ -271,15 +468,19 @@ function reportTitle(title) {
   return [...title.replace(/\p{Cc}/gu, ' ').trim()].slice(0, 160).join('') || undefined;
 }
 
-function agentMessage(message, thread) {
+function agentMessage(message, thread, taskThread) {
   const line = message.text.indexOf('\n', agentMessageHeader.length);
-  if (line < 0) return message;
+  if (line < 0 || line > 32_000) return message;
   const header = parseMetadata(message.text.slice(agentMessageHeader.length, line));
   const text = message.text.slice(line + 1);
-  if (header?.version !== 1 || !hasThread(header.recipient?.thread)
-      || (thread && thread !== header.recipient.thread)
-      || !senderRoles.has(header.sender?.role) || !text.trim()) return message;
+  if (header?.version !== 1 || !header.recipient || Array.isArray(header.recipient) || typeof header.recipient !== 'object'
+      || !senderRoles.has(header.sender?.role) || !reportTitle(header.sender.title)
+      || typeof header.type !== 'string' || header.type.length > 96 || !/^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$/.test(header.type)
+      || !text.trim() || message.text.includes('\0')) return message;
   const { id: messageId, type, sender, recipient } = header;
+  const launch = type === 'direction.launch-assigned';
+  const startup = launch || type === 'agent.handoff' || type === 'lifecycle.ready';
+  if (recipient.thread !== undefined ? !hasThread(recipient.thread) || (thread && thread !== recipient.thread && taskThread !== recipient.thread) : !startup) return message;
   const metadata = { messageId, type };
   const project = (workbench) => ({ ...message, role: 'workbench', text, workbench: { ...metadata, ...workbench } });
 
@@ -297,120 +498,37 @@ function agentMessage(message, thread) {
     return Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(revision) && revision > 0 && title
       ? project({ kind: 'task', id, revision, title }) : message;
   }
-  if (type !== 'direction.assigned' && type !== 'direction.reported') return message;
+  if (type === 'agent.handoff') {
+    const title = reportTitle(header.title);
+    return sender.role === 'operator' ? project({ kind: 'handoff', ...(title && { title }) }) : message;
+  }
+  if (type === 'executor.handoff') {
+    const { taskId } = header;
+    if (sender.role !== 'operator' || !hasThread(recipient.direction)
+        || (taskId !== undefined && !(Number.isSafeInteger(taskId) && taskId > 0))) return message;
+    return project({ kind: 'handoff', ...(taskId && { taskId }) });
+  }
+  if (type === 'manager.ticket') return sender.role === 'operator' ? project({ kind: 'managerTicket' }) : message;
+  if (type === 'lifecycle.ready') return sender.role === 'operator' ? project({ kind: 'system' }) : message;
+  if (launch && sender.role === 'operator' && hasThread(recipient.direction)) return project({ kind: 'assignment', source: 'user' });
+  if (type !== 'direction.assigned' && type !== 'direction.reported' && !launch) return project({ kind: 'system' });
   if (typeof sender.pane !== 'string' || !/^%\d+$/.test(sender.pane)
       || !hasThread(sender.direction) || sender.direction !== recipient.direction
-      || sender.role !== (type === 'direction.assigned' ? 'owner' : 'executor')) return message;
+      || sender.role !== (type === 'direction.reported' ? 'executor' : 'owner')) return message;
   return project({
-    kind: type === 'direction.assigned' ? 'assignment' : 'report',
+    kind: type === 'direction.reported' ? 'report' : 'assignment',
     pane: sender.pane, title: reportTitle(sender.title),
     ...(hasThread(sender.thread) && { senderThread: sender.thread }),
   });
 }
 
-function bracketedNotice(message) {
-  const watch = legacyWatchHeader.exec(message.text);
-  if (watch) {
-    const title = watch[1];
-    const lines = message.text.slice(watch[0].length).trim().split(/\r?\n/);
-    if (lines.at(-1) === '通知编号 ' + title) lines.pop();
-    const text = lines.join('\n').trimEnd();
-    if (text) return { ...message, role: 'workbench', text, workbench: { kind: 'watch', title } };
-    return message;
-  }
-  const header = bracketHeader.exec(message.text);
-  const title = header && reportTitle(header[1]);
-  if (!title || /^Workbench (?:Task|confirmation|quote)(?: |$)/.test(title)) return message;
-  const headerLength = header[0].length;
-  return message.text.slice(headerLength).trim()
-    ? { ...message, workbench: { kind: 'bracketNotice', title, headerLength } }
-    : message;
-}
-
-export function workbenchHistoryMessages(messages, { thread } = {}) {
+export function workbenchHistoryMessages(messages, { thread, taskThread } = {}) {
   const titles = new Map();
   return messages.map((message) => {
-    if (message.role !== 'user' || message.images || typeof message.text !== 'string') return message;
-    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread);
-    const task = kanbanNoticeHeader.exec(message.text);
-    if (task) {
-      const id = Number(task[1]);
-      const revision = Number(task[2]);
-      const title = task[3].trim();
-      const body = message.text.slice(task[0].length);
-      const footer = kanbanUpdateFooter.exec(body) || kanbanAssignmentFooter.exec(body);
-      const retirement = kanbanRetirementBody.exec(body);
-      let text;
-      if (footer?.[1] === task[1]) text = body.slice(0, footer.index).trim();
-      else if (retirement?.[1] === task[1] && retirement[2] === task[2]) text = body.trim();
-      if (!title || !text || !Number.isSafeInteger(id) || !Number.isSafeInteger(revision)) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind: 'task', id, revision, title } };
-    }
-    const inbox = message.text.match(inboxAssignmentHeader);
-    if (inbox) {
-      const body = message.text.slice(inbox[0].length);
-      const text = [inbox[1]?.trim(), body].filter((part) => part?.trim()).join('\n\n');
-      if (!text) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', title: 'Inbox', source: 'inbox' } };
-    }
-    const confirmation = message.text.match(confirmationNotice);
-    if (confirmation) {
-      const [, id, rawTitle, question, answer] = confirmation;
-      const title = reportTitle(rawTitle);
-      if (!hasThread(id) || !title || !question.trim() || !answer.trim()) return message;
-      return { ...message, role: 'workbench', text: answer, workbench: { kind: 'confirmation', id, title, question } };
-    }
-    const assignment = message.text.match(directionAssignmentHeader);
-    if (assignment) {
-      const text = message.text.slice(assignment[0].length);
-      if (!text.trim()) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', pane: assignment[1] } };
-    }
-    const userAssignment = message.text.match(userAssignmentHeader);
-    if (userAssignment) {
-      const text = message.text.slice(userAssignment[0].length);
-      if (!text.trim()) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind: 'assignment', source: 'user' } };
-    }
-    const directionNotice = message.text.match(directionNoticeHeader);
-    if (directionNotice) {
-      const [, type, pane, subject] = directionNotice;
-      const text = [subject, message.text.slice(directionNotice[0].length)].filter((part) => part?.trim()).join('\n\n');
-      if (!text) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind: 'directionNotice', type, pane } };
-    }
-    for (const [header, kind] of [[inboxNoticeHeader, 'inbox'], [workspaceNoticeHeader, 'workspaceNotice'],
-      [terminalNoticeHeader, 'terminalNotice'], [handoffHeader, 'handoff']]) {
-      const notice = message.text.match(header);
-      if (!notice) continue;
-      const title = kind === 'handoff' ? reportTitle(notice[2] || notice[1]) : reportTitle(notice[1]);
-      const subject = kind === 'handoff' ? '' : notice[2];
-      const text = [subject, message.text.slice(notice[0].length)].filter((part) => part?.trim()).join('\n\n');
-      if (!text) return message;
-      return { ...message, role: 'workbench', text, workbench: { kind, ...(title && { title }) } };
-    }
-    const report = message.text.match(directionReportHeader);
-    if (report) {
-      const pane = report[1];
-      const body = message.text.slice(report[0].length);
-      const metadata = body.match(directionReportMetadata);
-      const recordedTitle = metadata && reportTitle(parseMetadata(metadata[1])?.title);
-      const text = recordedTitle ? body.slice(metadata[0].length) : body;
-      if (!text.trim()) return message;
-      if (recordedTitle) titles.set(pane, recordedTitle);
-      return { ...message, role: 'workbench', text, workbench: { kind: 'report', pane, title: titles.get(pane) } };
-    }
-    const status = message.text.match(directionStatusHeader);
-    if (!status) return bracketedNotice(message);
-    const rows = parseMetadata(status[1]);
-    if (!Array.isArray(rows) || !rows.length || rows.some((row) => typeof row?.pane !== 'string'
-      || !/^%\d+$/.test(row.pane) || !directionStates.has(row.state))) return message;
-    const members = rows.map(({ pane, state, title, blockedReason }) => {
-      title = reportTitle(title);
-      if (title) titles.set(pane, title);
-      return { pane, state, title, ...(state === 'blocked' && blockedReason === 'hook_review' && { blockedReason }) };
-    });
-    return { ...message, role: 'workbench', text: '', workbench: { kind: 'status', members } };
+    if (message.role !== 'user' || message.quote || message.images || message.imagePlaceholderIds?.length
+        || message.attachments?.length || typeof message.text !== 'string') return message;
+    if (message.text.startsWith(agentMessageHeader)) return agentMessage(message, thread, taskThread);
+    return legacyWorkbenchMessage(message, titles, { hasThread, parseMetadata, reportTitle });
   });
 }
 
@@ -448,17 +566,27 @@ function visibleMessage(row, format, includeSkills) {
   // Codex records selected skill instructions as user content. Use its
   // per-part provenance so a user-pasted <skill> example stays visible.
   const userKinds = userContentKinds(content, parts);
+  if ((format == null || format === 'codex') && parts.length === 1 && userKinds[0] === turnAbortedKind
+      && parts[0]?.type === 'input_text' && typeof parts[0].text === 'string') {
+    const interruption = turnAbortedBlock.exec(parts[0].text);
+    if (interruption?.[1].trim()) return {
+      role: 'workbench', text: interruption[1].slice(0, 32_000), time: row.timestamp, workbench: { kind: 'turnInterrupted' },
+    };
+  }
   const skills = includeSkills && parts.flatMap((part, index) => {
     const skill = userKinds[index] === selectedSkillKind && selectedSkill(part?.text);
     return skill ? [{ name: skill.name, index }] : [];
   });
-  const text = parts
+  const raw = parts
     .filter((part, index) => userKinds[index] !== selectedSkillKind
+      && (format !== 'trae' || !userKinds.length || userKinds[index] === 'user.text')
       && ['input_text', 'output_text'].includes(part?.type) && typeof part.text === 'string')
     .map((part) => content.role === 'user' ? stripGoalContext(part.text) : part.text)
     .filter((part) => !/^# AGENTS\.md instructions\b|^<environment_context>|^<permissions instructions>/.test(part))
     .filter((part) => !images || !/^(?:<image(?: name=.+)?>|<\/image>)$/.test(part))
-    .join('\n').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+    .join('\n');
+  const trimmed = raw.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+  const text = content.role === 'user' && trimmed.startsWith(agentMessageHeader) ? raw : trimmed;
   if (!text.trim() && !images) return skills?.length ? { role: 'skill', skills } : null;
   return { role: content.role, text: text.slice(0, 32_000), time: row.timestamp,
     phase: content.phase, ...(images && { images }), ...(skills?.length && { skills }),
@@ -474,8 +602,9 @@ function archivedCaption(text, count) {
   return text.trim();
 }
 
-function promptImageReceipt(text, images, time) {
-  return { time, caption: hash(text.trim()), images: images.map(({ bytes }) => bytes.toString('base64')) };
+function promptImageReceipt(text, images, time, paths) {
+  return { time, caption: hash(text.trim()), images: images.map(({ bytes }) => bytes.toString('base64')),
+    ...(paths && { paths }) };
 }
 
 async function saveImageReceipt(path, receipt) {
@@ -583,8 +712,8 @@ export class History {
     this.attachmentRoot = attachmentRoot;
   }
 
-  async rememberImagePrompt(id, filename, offset, text, images, time) {
-    return this.#writePromptImages(id, filename, offset, promptImageReceipt(text, images, time));
+  async rememberImagePrompt(id, filename, offset, text, images, time, paths) {
+    return this.#writePromptImages(id, filename, offset, promptImageReceipt(text, images, time, paths));
   }
 
   async #writePromptImages(id, filename, offset, receipt) {
@@ -597,16 +726,16 @@ export class History {
     return saveImageReceipt(target, stored);
   }
 
-  async rememberFirstImagePrompt(key, text, images, time) {
+  async rememberFirstImagePrompt(key, text, images, time, paths) {
     const directory = join(this.attachmentRoot, 'first');
     const path = join(directory, hash(key) + '.json');
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const old = await stat(path).catch(() => null);
     if (old && time - old.mtimeMs > 120_000) await unlink(path).catch(() => {});
-    return saveImageReceipt(path, promptImageReceipt(text, images, time));
+    return saveImageReceipt(path, promptImageReceipt(text, images, time, paths));
   }
 
-  async bindFirstImagePrompt(key, id, filename) {
+  async bindFirstImagePrompt(key, id, filename, binding) {
     const path = join(this.attachmentRoot, 'first', hash(key) + '.json');
     const receipt = decode(await readFile(path).catch(() => Buffer.alloc(0)));
     if (!receipt) return;
@@ -614,8 +743,9 @@ export class History {
     try {
       const header = await rolloutHeader(file);
       if (header?.metadata?.id !== id) return;
+      if (binding && (!receipt.paths || !await binding.verify(file))) return;
       try {
-        await this.#writePromptImages(id, filename, header.offset, receipt);
+        await this.#writePromptImages(id, filename, binding ? 1 : header.offset, receipt);
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
       }
@@ -625,15 +755,32 @@ export class History {
 
   async #promptImages(file, id, message, count, offsets, identity) {
     const start = offsets.find((before) => before <= message.id);
-    if (!start) return null;
+    const stored = await this.#imageReceipt(id, message, count, start, identity);
+    if (stored && await isFirstPrompt(file, start, message.id)) return stored.images;
+  }
+
+  async #imageReceipt(id, message, count, start, identity) {
+    if (!start || !identity) return;
     const caption = archivedCaption(message.text, count);
     const time = Date.parse(message.time);
-    if (caption === null || !Number.isFinite(time)) return null;
+    if (caption === null || !Number.isFinite(time)) return;
     const stored = decode(await readFile(join(this.attachmentRoot, id, start + '.json')).catch(() => Buffer.alloc(0)));
     if (!Array.isArray(stored?.images) || stored.images.length !== count || stored.ino !== identity.ino || stored.dev !== identity.dev
-        || stored.caption !== hash(caption) || !Number.isFinite(stored.time) || time < stored.time - 1000 || time - stored.time > 120_000
-        || !await isFirstPrompt(file, start, message.id)) return null;
-    return stored.images;
+        || stored.caption !== hash(caption) || !Number.isFinite(stored.time) || time < stored.time - 1000 || time - stored.time > 120_000) return;
+    return stored;
+  }
+
+  #canonicalImages(id, filename) {
+    let evidence;
+    return async (message, paths) => {
+      evidence ??= Promise.all([this.#promptImageOffsets(id), fileStat(filename)]);
+      const [offsets, identity] = await evidence;
+      const start = offsets.find((before) => before <= message.id);
+      const stored = await this.#imageReceipt(id, message, paths.length, start, identity);
+      // Only saved Workbench bytes are served. The native paths are compared
+      // with the send receipt and are never opened by the history reader.
+      if (stored?.paths?.length === paths.length && paths.every((path, index) => path === stored.paths[index])) return stored.images;
+    };
   }
 
   async #promptImageOffsets(id) {
@@ -668,10 +815,10 @@ export class History {
     const eligible = agents.filter(({ hook_session_id, process }) => hasThread(hook_session_id)
       && Number.isInteger(process?.pid) && process.pid > 0 && Number.isSafeInteger(process.started_at_ticks));
     if (!eligible.length) return new Map();
-    const times = await startTimes([...new Set(eligible.map(({ process }) => process.pid))]);
+    const live = await matchingProcesses(eligible.map(({ process }) => process));
     const projectListings = new Map();
     const matches = await Promise.all(eligible.map(async ({ instance_id, hook_session_id: id, process }) => {
-      if (times.get(process.pid) !== process.started_at_ticks) return;
+      if (!live.has(process)) return;
       const get = await processEnvironment(process.pid, env);
       const configured = get('CLAUDE_CONFIG_DIR');
       const home = get('HOME');
@@ -742,7 +889,8 @@ export class History {
     return filename;
   }
 
-  async endOffset(id, filename) {
+  async endOffset(id, filename, binding) {
+    if (binding) return readTraeCanonical(id, binding, { end: true });
     try {
       return (await stat(filename || await this.locate(id))).size;
     } catch (error) {
@@ -756,18 +904,26 @@ export class History {
     return (await this.#latestContext(id))?.settings ?? null;
   }
 
+  async latestTraeSettings(source) {
+    if (source?.format !== 'trae-canonical' || source.binding?.id !== source.id) return null;
+    return (await this.#latestContext(source.id, source))?.settings ?? null;
+  }
+
   async previewRoots(id) {
     return (await this.#latestContext(id))?.roots ?? [];
   }
 
-  async #latestContext(id) {
-    const file = await open(await this.locate(id), 'r');
+  async #latestContext(id, source) {
+    const key = source ? source.filename : id;
+    const file = source ? await open(source.filename, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+      : await open(await this.locate(id), 'r');
     try {
+      if (source && !await source.binding.verify(file)) return null;
       const { size, ino, mtimeMs } = await file.stat();
-      const cached = this.#settings.get(id);
+      const cached = this.#settings.get(key);
       if (cached?.ino === ino && cached.size === size && cached.mtimeMs === mtimeMs) return cached.value;
       const meta = await rolloutMetadata(file);
-      if (meta?.id !== id) return null;
+      if (source ? !traeThreadMatches(meta, id) : meta?.id !== id) return null;
       const start = Math.max(0, size - maxRead);
       const data = Buffer.alloc(size - start);
       const { bytesRead } = await file.read(data, 0, data.length, start);
@@ -786,7 +942,7 @@ export class History {
           context = row.payload.thread_settings;
           break;
         }
-        if (row?.type === 'turn_context' && row.payload?.model) {
+        if (!source && row?.type === 'turn_context' && row.payload?.model) {
           context = row.payload;
           break;
         }
@@ -800,7 +956,8 @@ export class History {
         const roots = [...new Set(paths.filter((path) => typeof path === 'string' && isAbsolute(path)))];
         value = { settings: context ? codexRuntimeSettings(context) : null, roots };
       }
-      this.#settings.set(id, { size, ino, mtimeMs, value });
+      if (source && !await source.binding.verify(file)) return null;
+      this.#settings.set(key, { size, ino, mtimeMs, value });
       if (this.#settings.size > 64) this.#settings.delete(this.#settings.keys().next().value);
       return value;
     } finally {
@@ -808,7 +965,8 @@ export class History {
     }
   }
 
-  async page(id, before, { withCompletedReply = false, filename, format, hideInboxBackground = false, includeSkills = false } = {}) {
+  async page(id, before, { withCompletedReply = false, filename, format, binding, hideInboxBackground = false, includeSkills = false } = {}) {
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { before, visibleMessage, sentImages: this.#canonicalImages(id, filename) });
     let file;
     try {
       file = await open(filename || await this.locate(id), 'r');
@@ -818,7 +976,7 @@ export class History {
       throw new Failure(404, filename ? 'Agent history moved. Refresh to reopen it.' : 'Codex history moved. Refresh to reopen it.');
     }
     try {
-      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      const matches = await historyFileMatches(file, id, format);
       if (!matches) {
         throw new Failure(409, filename ? 'Agent history does not match the running thread.' : 'Codex history does not match the running thread.');
       }
@@ -896,12 +1054,15 @@ export class History {
     }
   }
 
-  async image(id, message, index, filename, format) {
+  async image(id, message, index, filename, format, binding) {
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, {
+      image: { message, index }, visibleMessage, sentImages: this.#canonicalImages(id, filename),
+    });
     const unavailable = () => new Failure(404, 'Image is unavailable.');
     if (!Number.isSafeInteger(message) || message < 1 || !Number.isSafeInteger(index) || index < 0) throw unavailable();
     const file = await open(filename || await this.locate(id), 'r');
     try {
-      const matches = format === 'claude' ? await claudeTranscriptMatches(file, id) : await rolloutId(file) === id;
+      const matches = await historyFileMatches(file, id, format);
       if (!matches) throw unavailable();
       const identity = await file.stat();
       const entry = await rolloutRecord(file, message, identity.size);
@@ -944,13 +1105,15 @@ export class History {
     }
   }
 
-  async toolResult(id, callOffset, resultOffset, filename) {
+  async toolResult(id, callOffset, resultOffset, filename, format, binding) {
+    if (format === 'trae-canonical') return readTraeCanonical(id, binding, { tool: { call: callOffset, result: resultOffset } });
     const unavailable = () => new Failure(404, 'Tool result is unavailable.');
     if (!Number.isSafeInteger(callOffset) || !Number.isSafeInteger(resultOffset)
         || callOffset < 1 || resultOffset <= callOffset) throw unavailable();
     const file = await open(filename || await this.locate(id), 'r');
     try {
-      if (await rolloutId(file) !== id) throw unavailable();
+      const matches = format === 'trae' ? await historyFileMatches(file, id, format) : await rolloutId(file) === id;
+      if (!matches) throw unavailable();
       const { size } = await file.stat();
       const call = await rolloutRecord(file, callOffset, size);
       const output = await rolloutRecord(file, resultOffset, size);

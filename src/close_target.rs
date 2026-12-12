@@ -5,9 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::ipc::{Request, call};
 use crate::manifest::ManifestSet;
 use crate::menu::{Item, Menu, Role, select};
-use crate::model::{
-    AgentKind, AgentSnapshot, BaseState, DisplayState, HookHealth, Snapshot, StateSource,
-};
+use crate::model::{AgentSnapshot, BaseState, DisplayState, HookHealth, Snapshot, StateSource};
 use crate::paths::Paths;
 use crate::process::{
     AgentProcess, ProcessSource, ProcessTree, can_close_foreground, is_live_agent,
@@ -99,7 +97,7 @@ impl Target<'_> {
             }
             let screen =
                 manifests.classify_pane(tmux, agent.kind, self.pane, &content, &title.title);
-            let visible_startup_review = agent.kind == AgentKind::Codex && screen.is_hook_review();
+            let visible_startup_review = screen.is_hook_review();
             let visible_account_block = screen.state == BaseState::Blocked
                 && screen.strong_visible_signal
                 && !screen.skip_state_update

@@ -3,7 +3,7 @@
 Run `sh tests/p0.sh` for the required fast gate. It checks Rust library and
 binary unit tests, CLI startup, task/workspace isolation, pane routing, and
 daemon shutdown. Automatic PR and main-push CI run Native P0 on Ubuntu with a
-five-minute job timeout and the [Web suite](testing.md) in a parallel job.
+eight-minute job timeout and the [Web suite](testing.md) in a parallel job.
 
 Run `sh tests/verify.sh` locally before shipping for the full P1 regression
 suite: formatting, all Rust tests, isolated tmux integration, relay pairing,

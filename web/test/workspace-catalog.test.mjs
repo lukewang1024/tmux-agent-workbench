@@ -323,6 +323,62 @@ test('the gateway normalizes V1 legacy and explicit launch options within the no
   assert.deepEqual(current.models, []);
 });
 
+test('message queues route to the requested node with read access and check the thread in its reply', async (t) => {
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const target = { agent: 'agent-fixture', pane: '1.2.3.4', thread };
+  const read = (method, args, text) => {
+    assert.equal(method, 'chat-queue');
+    assert.deepEqual(args, target);
+    return { thread, items: [{ text }] };
+  };
+  const { call, connect } = await fixture(t, (method, args) => read(method, args, 'local payload'));
+  let peerReads = 0;
+  let replyThread = thread;
+  await connect((method, args) => {
+    peerReads++;
+    return { ...read(method, args, 'paired payload'), thread: replyThread };
+  });
+  const path = '/api/chat-queue?' + new URLSearchParams(target);
+  assert.equal((await call(path + '&node=peer', 'local')).status, 403);
+  assert.equal(peerReads, 0);
+  assert.equal((await call(path, 'viewer')).status, 403);
+  assert.equal((await (await call(path + '&node=peer', 'viewer')).json()).items[0].text, 'paired payload');
+  assert.equal((await (await call(path, 'local')).json()).items[0].text, 'local payload');
+  replyThread = '01944000-2222-7777-aaaa-555555555555';
+  assert.equal((await call(path + '&node=peer', 'viewer')).status, 409);
+});
+
+test('an older connector advertises and starts native CLIs after its bridge choices are retired', async (t) => {
+  const saved = (tool) => ({ tool, preset: 'single', model: 'workbench-trae/DeepSeek-V4.1-Flash', effort: 'high' });
+  const options = {
+    providers: ['claude-trae', 'claude', 'opencode-trae', 'opencode', 'pi-trae', 'pi', 'traex']
+      .map((id) => ({ id, managed: true })),
+    lastAgent: saved('opencode-trae'), lastDirection: saved('claude-trae'), lastExecutor: saved('pi-trae'),
+  };
+  const writes = [];
+  const { call, connect } = await fixture(t, () => ({}));
+  await connect((method, args) => {
+    if (method === 'launch-options') return options;
+    writes.push({ method, profile: args.profile });
+    return {};
+  });
+  const response = await call('/api/agent-launch-options?node=peer&target=agent', 'owner');
+  const result = await response.json();
+  assert.deepEqual(result.providers.map(({ id }) => id), ['claude', 'opencode', 'pi', 'traex']);
+  const [claude, opencode, pi] = ['claude', 'opencode', 'pi'].map((tool) => ({ tool, preset: 'single' }));
+  assert.deepEqual([result.lastDirection, result.lastAgent, result.lastExecutor], [claude, opencode, pi]);
+  const post = (path, input) => call(path, 'owner', { node: 'peer', ...input });
+  assert.equal((await post('/api/agents', { newSession: 'Quick Agent' })).status, 201);
+  assert.equal((await post('/api/agents', { newSession: 'Owner', role: 'direction' })).status, 201);
+  assert.equal((await post('/api/agents', { session: '$2', pane: '1.2.3.4', role: 'subagent' })).status, 409);
+  assert.equal((await post('/api/subdirections', { profile: saved('pi-trae') })).status, 201);
+  assert.deepEqual(writes, [
+    { method: 'launch', profile: opencode },
+    { method: 'launch', profile: claude },
+    { method: 'add-subdirection', profile: pi },
+  ]);
+});
+
 test('dragging an Executor retries its card handoff without moving twice', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {

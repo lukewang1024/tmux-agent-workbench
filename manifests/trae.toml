@@ -3,6 +3,42 @@ min_engine_version = "2.0.0-alpha.3"
 aliases = ["trae", "traex", "trae-cli", "traecode"]
 
 [[rules]]
+id = "trae-authentication"
+priority = 1450
+state = "blocked"
+reason_category = "authentication"
+region = "whole_recent"
+visible = "blocker"
+matcher = { regex = { value = '''(?imx)
+    ^[\x20\t]* Sign\s+in\s+to\s+use\s+TRAE\s+CLI [\x20\t]*\n\s*
+    (?:[❯›>▸●○◉]\s*)? (?:1[.)]\s*)? ByteDance\s+Employee [\x20\t]*\n\s*
+    (?: Sign\s+in\s+with\s+Codebase\s+Git\s+or\s+ByteDance\s+SSO [\x20\t]*\n\s* )?
+    (?:[❯›>▸●○◉]\s*)? (?:2[.)]\s*)? Enterprise\s+User [\x20\t]*\n\s*
+    (?: Sign\s+in\s+with\s+email,\s+a\s+custom\s+domain,\s+or\s+a\s+PAT [\x20\t]*\n\s* )?
+    (?:Press\s+)? Enter\s+(?:to\s+)? (?:select|continue|confirm) [.!]? \s*\z
+''' } }
+
+[[rules]]
+id = "trae-hook-review"
+priority = 1400
+state = "blocked"
+reason_category = "hook_review"
+region = "whole_recent"
+visible = "blocker"
+matcher = { any = { items = [
+  { all = { items = [
+    { line_regex = { value = '^\s*Hooks need review\s*$' } },
+    { line_regex = { value = '^\s*❯?\s*1\. Review hooks\s*$' } },
+    { line_regex = { value = '^\s*❯?\s*2\. Trust all and continue\s*$' } },
+    { regex = { value = '(?m)^\s*enter confirm\s*\|\s*esc go back\s*\z' } }
+  ] } },
+  { all = { items = [
+    { line_regex = { value = '^\s*(?:⚠\s*)?\d+ hooks? needs? review before (?:it|they) can run\.\s*$' } },
+    { regex = { value = '(?m)^\s*t trust(?: all\s*\|\s*enter review hooks)?\s*\|\s*esc (?:close|go back)\s*\z' } }
+  ] } }
+] } }
+
+[[rules]]
 id = "trae-question"
 priority = 1300
 state = "blocked"

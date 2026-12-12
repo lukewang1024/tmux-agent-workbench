@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, readFile, readlink, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -43,6 +44,35 @@ function antigravityComposer(screen) {
   const input = view.first.slice(1).trim();
   if (!input) return 'empty';
   return permissionHints.has(input) ? 'placeholder' : 'draft';
+}
+
+export async function readAntigravityTurn(source, screen) {
+  const view = screen?.bracketed && screen.cursorVisible !== false && antigravityFrame(screen);
+  if (!view || source?.format !== 'antigravity') return null;
+  // Escape can edit the terminal prompt or dismiss an overlay. Require the
+  // regular AGY composer with its running or idle footer and no terminal draft.
+  if (view.cursor !== view.top + 1 || view.x !== 2 || view.input.length !== 1
+      || view.first.slice(1).trim() && !permissionHints.has(view.first.slice(1).trim())) return null;
+  const scrollback = screen.scrollback?.map(stripStyle) || [];
+  const rows = [...scrollback, ...view.rows.slice(0, view.top)];
+  const echo = rows.findLastIndex((row) => /^> \S/u.test(row));
+  if (echo < 0) return null;
+  const interrupted = rows.slice(echo + 1)
+    .some((row) => /^\s*⎿\s+Interrupted · What should Antigravity CLI do instead\?\s*$/u.test(row));
+  if (!view.working && !interrupted) return null;
+  const { messages } = await readHistory(source);
+  const latest = messages.findLast(({ role }) => role === 'user');
+  if (!latest) return null;
+  const normalize = (text) => text.trim().replace(/\s+/gu, ' ');
+  const prompt = normalize(latest.text);
+  let shown = normalize(rows[echo].slice(2));
+  for (let i = echo + 1; i < rows.length && shown.length < prompt.length; i++) {
+    if (!/^ {2}\S/u.test(rows[i])) break;
+    shown += ' ' + normalize(rows[i]);
+  }
+  if (shown !== prompt) return null;
+  const id = createHash('sha256').update(JSON.stringify([source.id, latest.id, latest.time, latest.text])).digest('hex');
+  return { id, state: view.working ? 'running' : 'cancelled' };
 }
 
 function antigravityScreenStatus(screen) {
@@ -150,9 +180,9 @@ export const antigravitySession = Object.freeze({
         ...((working || visible?.model) && { modelScope: 'native-default' }) };
     },
   }),
-  features: Object.freeze({ model: true, permission: true }),
+  features: Object.freeze({ model: true, permission: true, interrupt: true, interruptRequiresTurn: true }),
   operations: Object.freeze({ capabilities: 'terminalCapabilities', changeSettings: 'changeTerminalSettings',
-    changePermission: 'changeTerminalPermission' }),
+    changePermission: 'changeTerminalPermission', interrupt: 'interruptAntigravityTurn' }),
 });
 
 function within(root, filename) {

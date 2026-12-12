@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -18,8 +19,14 @@ class UsageTest(unittest.TestCase):
         self.bin.mkdir()
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.root / 'state'),
                         PATH=str(self.bin) + ':' + str(REPO / 'bin') + ':' + os.environ['PATH'],
+                        TMUX_AGENT_WORKBENCH_BIN=str(self.bin / 'core'),
                         USAGE_TEST_ROOT=str(self.root), TZ='Asia/Shanghai')
         self.script('ccusage', '#!/bin/sh\nprintf \'{"daily":[]}\\n\'\n')
+        self.script('core', '''#!/bin/sh
+[ "$1" = display-menu ] || exit 1
+shift 2
+exec tmux display-menu "$@"
+''')
         self.script('tmux', '''#!/bin/sh
 case $1 in
 show-option) printf 'codex\\n' ;;
@@ -68,7 +75,6 @@ for line in sys.stdin:
         self.assertEqual(self.calls(), 1)
         cache = self.root / 'state/tmux-agent-workbench/usage/codex'
         # Nine minutes: no automatic request; ten minutes: refresh eligible.
-        import time
         os.utime(cache, (time.time()-540, time.time()-540))
         self.usage('refresh', 'codex', 'automatic')
         self.assertEqual(self.calls(), 1)
@@ -122,6 +128,18 @@ for line in sys.stdin:
         self.usage('refresh', 'codex')
         self.assertEqual(self.calls(), 1)
         self.assertEqual(self.usage('badge', '120'), '')
+
+    def test_native_refresh_keeps_newer_shared_snapshot(self):
+        state = self.root / 'state/tmux-agent-workbench/usage'
+        state.mkdir(parents=True)
+        cache = state / 'codex-limits.json'
+        newer = {'updated_at': time.time() + 60, 'payload': {'rate_limits': {
+            'primary': {'used_percent': 88, 'window_minutes': 10080},
+        }}}
+        cache.write_text(json.dumps(newer))
+        self.usage('refresh', 'codex')
+        self.assertEqual(json.loads(cache.read_text()), newer)
+        self.assertIn('7d 12%L', self.usage('render', 'codex'))
 
 
 if __name__ == '__main__':

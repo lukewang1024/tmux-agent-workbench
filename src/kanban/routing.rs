@@ -1,0 +1,753 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::Stdio;
+use std::time::Duration;
+
+use clap::{Args, ValueEnum};
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    Luna,
+    Terra,
+    Sol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub cli: String,
+    pub model: String,
+    pub effort: String,
+    pub speed: String,
+}
+
+impl Profile {
+    fn codex(model: &str, effort: &str) -> Self {
+        Self {
+            cli: "codex".into(),
+            model: model.into(),
+            effort: effort.into(),
+            speed: "standard".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub luna: Profile,
+    pub terra: Profile,
+    pub sol: Profile,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            luna: Profile::codex("gpt-6-luna", "medium"),
+            terra: Profile::codex("gpt-6.1-terra", "high"),
+            sol: Profile::codex("gpt-6.2-sol", "high"),
+        }
+    }
+}
+
+impl Policy {
+    pub(super) fn load(paths: &Paths) -> Result<Self, String> {
+        crate::config::Config::load(&paths.config_file())
+            .map(|config| config.dispatch)
+            .map_err(|error| error.to_string())
+    }
+
+    fn profile(&self, tier: Tier) -> &Profile {
+        match tier {
+            Tier::Luna => &self.luna,
+            Tier::Terra => &self.terra,
+            Tier::Sol => &self.sol,
+        }
+    }
+
+    pub(crate) fn launch_profile(
+        &self,
+        tier: Tier,
+    ) -> Result<crate::status_menu::LaunchSettings, String> {
+        let profile = self.profile(tier);
+        if profile.cli != "codex" || !supports_model(&codex_models()?, profile) {
+            return Err(
+                "this node does not advertise the configured Executor launch profile".into(),
+            );
+        }
+        crate::status_menu::LaunchSettings::for_dispatch(profile)
+    }
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Choice {
+    /// Recommended tier for the next stage of this task.
+    #[arg(long, value_enum)]
+    tier: Tier,
+    /// Why the next stage fits the recommended tier.
+    #[arg(long)]
+    reason: String,
+    /// Select an explicit model instead of the recommendation.
+    #[arg(long, requires_all = ["cli", "effort", "speed", "override_reason"])]
+    model: Option<String>,
+    #[arg(long, requires = "model")]
+    cli: Option<String>,
+    #[arg(long, requires = "model")]
+    effort: Option<String>,
+    #[arg(long, requires = "model")]
+    speed: Option<String>,
+    #[arg(long, requires = "model")]
+    override_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Plan {
+    pub tier: Tier,
+    pub reason: String,
+    pub recommended: Profile,
+    pub selected: Profile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_reason: Option<String>,
+}
+
+impl Choice {
+    pub(super) fn plan(self, policy: &Policy) -> Result<Plan, String> {
+        let recommended = policy.profile(self.tier).clone();
+        let (selected, override_reason) = match (
+            self.cli,
+            self.model,
+            self.effort,
+            self.speed,
+            self.override_reason,
+        ) {
+            (Some(cli), Some(model), Some(effort), Some(speed), Some(reason)) => (
+                Profile {
+                    cli: text(&cli, 40, "a CLI")?,
+                    model: text(&model, 128, "a model")?,
+                    effort: text(&effort, 24, "a thinking level")?,
+                    speed: text(&speed, 24, "a speed")?,
+                },
+                Some(text(&reason, 1000, "an override reason")?),
+            ),
+            (None, None, None, None, None) => (recommended.clone(), None),
+            _ => {
+                return Err(
+                    "an override requires CLI, model, thinking level, speed and a reason".into(),
+                );
+            }
+        };
+        Ok(Plan {
+            tier: self.tier,
+            reason: text(&self.reason, 1000, "a dispatch reason")?,
+            recommended,
+            selected,
+            override_reason,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Assign,
+    Reassign,
+    Resume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Receipt {
+    #[serde(flatten)]
+    pub plan: Plan,
+    pub actual: Profile,
+    pub action: Action,
+    pub node: String,
+    pub thread: Uuid,
+    pub pane: String,
+    pub request_id: Uuid,
+    pub from_revision: u64,
+    pub previous_tier: Option<Tier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_executor: Option<Executor>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Model {
+    id: String,
+    label: String,
+    efforts: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Target {
+    pub executor: Executor,
+    models: Vec<Model>,
+    actual: Option<Profile>,
+    idle: bool,
+}
+
+impl Target {
+    pub fn inspect(
+        paths: &Paths,
+        server: &ServerIdentity,
+        direction: Option<Uuid>,
+        pane: &str,
+    ) -> Result<Self, String> {
+        let executor = direction::verified_kanban_executor(paths, server, direction, pane)?;
+        let models = codex_models()?;
+        let (verified, idle, footer) =
+            direction::dispatch_executor_screen(paths, server, direction, pane)?;
+        if executor.thread != verified.thread || executor.direction != verified.direction {
+            return Err(
+                "the Executor changed while checking its model; refresh and try again".into(),
+            );
+        }
+        let actual = parse_codex_footer(&footer, &models);
+        Ok(Self {
+            executor: verified,
+            models,
+            actual,
+            idle,
+        })
+    }
+
+    fn issue(&self, selected: &Profile) -> Option<&'static str> {
+        if selected.cli != "codex" {
+            return Some(
+                "this node's Kanban Executor uses Codex; support for the selected CLI requires a compatible provider integration",
+            );
+        }
+        if !supports_model(&self.models, selected)
+            || !matches!(
+                selected.speed.as_str(),
+                "standard" | "fast" | "ultrafast" | "flex"
+            )
+        {
+            return Some(
+                "the target node does not advertise this model and thinking level; choose an available combination",
+            );
+        }
+        if !self.idle {
+            return Some("the Executor must be idle with its composer open before routing");
+        }
+        let Some(actual) = self.actual.as_ref() else {
+            return Some(
+                "could not verify the Executor's live model, thinking level and speed from its Codex status line",
+            );
+        };
+        if actual != selected {
+            return Some(
+                "the Executor's live model, thinking level and speed must match the selection; update its settings or choose a matching Executor",
+            );
+        }
+        None
+    }
+
+    pub fn preview(&self, plan: &Plan, action: Action) -> Value {
+        json!({
+            "plan": plan,
+            "target": self.executor,
+            "models": self.models,
+            "actual": self.actual,
+            "ready": self.issue(&plan.selected).is_none(),
+            "issue": self.issue(&plan.selected),
+            "queuesAssignment": action != Action::Resume,
+        })
+    }
+
+    pub fn verify(&self, selected: &Profile) -> Result<Profile, String> {
+        match self.issue(selected) {
+            Some(issue) => Err(issue.into()),
+            None => self
+                .actual
+                .clone()
+                .ok_or_else(|| "the live Executor profile is unavailable".into()),
+        }
+    }
+}
+
+fn supports_model(models: &[Model], profile: &Profile) -> bool {
+    models
+        .iter()
+        .any(|model| model.id == profile.model && model.efforts.contains(&profile.effort))
+}
+
+fn codex_models() -> Result<Vec<Model>, String> {
+    let unavailable = || "could not read the target node's live Codex model catalog".to_owned();
+    let mut child = crate::command::new("codex")
+        .args([
+            "app-server",
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            "features.hooks=false",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| unavailable())?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = (|| -> Option<Vec<Model>> {
+            fn send(input: &mut impl Write, message: Value) -> Option<()> {
+                writeln!(input, "{message}").ok()
+            }
+            send(
+                &mut input,
+                json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                        "clientInfo": { "name": "tmux-agent-workbench", "version": env!("CARGO_PKG_VERSION") },
+                    }
+                }),
+            )?;
+            for line in BufReader::new(output).lines().take(512) {
+                let Ok(reply) = serde_json::from_str::<Value>(&line.ok()?) else {
+                    continue;
+                };
+                match reply["id"].as_u64() {
+                    Some(1) if reply.get("result").is_some() => {
+                        send(
+                            &mut input,
+                            json!({ "jsonrpc": "2.0", "method": "initialized" }),
+                        )?;
+                        send(
+                            &mut input,
+                            json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": { "limit": 200 } }),
+                        )?;
+                    }
+                    Some(1) => return None,
+                    Some(2) => {
+                        return Some(
+                            reply["result"]["data"]
+                                .as_array()?
+                                .iter()
+                                .filter_map(|model| {
+                                    if model["hidden"].as_bool() == Some(true) {
+                                        return None;
+                                    }
+                                    let id = model["model"].as_str()?;
+                                    let label = model["displayName"].as_str().unwrap_or(id);
+                                    let efforts = model["supportedReasoningEfforts"]
+                                        .as_array()?
+                                        .iter()
+                                        .filter_map(|effort| {
+                                            effort["reasoningEffort"].as_str().map(str::to_owned)
+                                        })
+                                        .collect();
+                                    Some(Model {
+                                        id: id.into(),
+                                        label: label.into(),
+                                        efforts,
+                                    })
+                                })
+                                .collect(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })();
+        let _ = send.send(result);
+    });
+    let models = receive.recv_timeout(Duration::from_secs(4)).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    models
+        .filter(|models| !models.is_empty())
+        .ok_or_else(unavailable)
+}
+
+fn dispatch_release_helper(executable: &Path, web_dir: Option<&Path>) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .map(|root| root.join("web/dispatch-release.mjs"))
+        .chain(
+            web_dir
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("dispatch-release.mjs")),
+        )
+        .find(|path| path.is_file())
+}
+
+pub(crate) fn require_empty_codex_queue(socket: &Path, thread: Uuid) -> Result<(), String> {
+    let unavailable = || "could not verify the current Executor's live Codex queue".to_owned();
+    let executable = std::env::current_exe().map_err(|_| unavailable())?;
+    let web_dir = std::env::var_os("TMUX_AGENT_WORKBENCH_WEB_DIR").map(PathBuf::from);
+    let helper =
+        dispatch_release_helper(&executable, web_dir.as_deref()).ok_or_else(unavailable)?;
+    let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+    let mut command = crate::command::new(&node);
+    command.arg(helper).arg(socket).arg(thread.to_string());
+    let output = crate::manager_session::command_output(&mut command, Duration::from_secs(4))
+        .map_err(|_| unavailable())?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(2) => Err("the current Executor still has a queued message; finish or clear its queue before reassignment".into()),
+        Some(3) => Err("the current Executor's Codex thread must be live and idle before reassignment".into()),
+        _ => Err(unavailable()),
+    }
+}
+
+fn parse_codex_footer(footer: &str, models: &[Model]) -> Option<Profile> {
+    fn slug(value: &str) -> String {
+        value
+            .split(|ch: char| ch.is_whitespace() || ch == '-')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_lowercase()
+    }
+    fn speed_label(value: &str) -> Option<&'static str> {
+        match value
+            .trim_end_matches('\u{fe0f}')
+            .trim_start_matches('⚡')
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "normal" | "standard" => Some("standard"),
+            "" | "fast" if value.starts_with('⚡') => Some("fast"),
+            "fast" => Some("fast"),
+            "ultrafast" => Some("ultrafast"),
+            "flex" => Some("flex"),
+            _ => None,
+        }
+    }
+    for line in footer.lines().rev() {
+        let segments: Vec<_> = line.split(['·', '•']).map(str::trim).collect();
+        let separate_speed = segments.iter().find_map(|segment| speed_label(segment));
+        for segment in segments {
+            let words: Vec<_> = segment.split_whitespace().collect();
+            let suffix = words.last().and_then(|word| speed_label(word));
+            let suffix_words = usize::from(suffix.is_some())
+                + usize::from(
+                    suffix.is_some()
+                        && words
+                            .iter()
+                            .rev()
+                            .nth(1)
+                            .is_some_and(|word| word.starts_with('⚡')),
+                );
+            let id = slug(&words[..words.len() - suffix_words].join(" "));
+            for model in models {
+                for label in [&model.id, &model.label] {
+                    for effort in &model.efforts {
+                        if id == format!("{}-{effort}", slug(label)) {
+                            let mut profile = Profile::codex(&model.id, effort);
+                            profile.speed = suffix.or(separate_speed).unwrap_or("standard").into();
+                            return Some(profile);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn stats(board: &State, actor: &Actor) -> Value {
+    let mut size = 0;
+    let mut receipts = 0;
+    let mut transitions = 0;
+    let mut upgrades = 0;
+    let mut returned = 0;
+    let mut reviews = 0;
+    let mut combinations = BTreeMap::new();
+    let mut tiers = BTreeMap::new();
+    for task in board.tasks.values().filter(|task| task.visible(actor)) {
+        size += 1;
+        let mut previous = None;
+        for event in &task.history {
+            if let Some(receipt) = &event.dispatch {
+                receipts += 1;
+                let actual = &receipt.actual;
+                *tiers.entry(receipt.plan.tier).or_insert(0) += 1;
+                *combinations
+                    .entry(format!(
+                        "{}/{}/{}/{}",
+                        actual.cli, actual.model, actual.effort, actual.speed
+                    ))
+                    .or_insert(0) += 1;
+                if let Some(prior) = receipt.previous_tier {
+                    transitions += 1;
+                    upgrades += u64::from(receipt.plan.tier > prior);
+                }
+            }
+            if previous == Some(Status::Review) && event.state != Status::Review {
+                reviews += 1;
+                returned += u64::from(matches!(
+                    event.state,
+                    Status::Todo | Status::InProgress | Status::Blocked
+                ));
+            }
+            previous = Some(event.state);
+        }
+    }
+    json!({
+        "visibleTasks": size, "verifiedDispatches": receipts, "dispatchesByProfile": combinations,
+        "dispatchesByTier": tiers, "stageTransitions": transitions, "tierUpgrades": upgrades,
+        "upgradeRate": (transitions > 0).then(|| upgrades as f64 / transitions as f64),
+        "reviewExits": reviews, "reviewReturns": returned,
+        "reviewReturnRate": (reviews > 0).then(|| returned as f64 / reviews as f64),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(executor: &Executor, tier: Tier, idle: bool) -> Target {
+        let profile = Policy::default().profile(tier).clone();
+        Target {
+            executor: executor.clone(),
+            models: vec![Model {
+                id: profile.model.clone(),
+                label: "GPT fixture".into(),
+                efforts: vec![profile.effort.clone()],
+            }],
+            actual: Some(profile),
+            idle,
+        }
+    }
+
+    #[test]
+    fn resolves_the_queue_helper_in_staged_and_separately_installed_web_layouts() {
+        let directory = tempfile::tempdir().unwrap();
+        let package = directory.path().join("package");
+        let web = package.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let helper = web.join("dispatch-release.mjs");
+        std::fs::write(&helper, "").unwrap();
+        assert_eq!(
+            dispatch_release_helper(&package.join("tmux-agent-workbench"), None),
+            Some(helper.clone())
+        );
+        assert_eq!(
+            dispatch_release_helper(&package.join("target/debug/tmux-agent-workbench"), None),
+            Some(helper.clone())
+        );
+        let installed_core = directory
+            .path()
+            .join("installed/bin/tmux-agent-workbench-core");
+        assert_eq!(dispatch_release_helper(&installed_core, None), None);
+        assert_eq!(
+            dispatch_release_helper(&installed_core, Some(&web)),
+            Some(helper)
+        );
+    }
+
+    #[test]
+    fn footer_reads_only_complete_model_effort_and_speed_combinations() {
+        let models = [
+            Model {
+                id: "gpt-6.1-terra".into(),
+                label: "GPT-6.1 Terra".into(),
+                efforts: vec!["high".into()],
+            },
+            Model {
+                id: "gpt-6.2-sol".into(),
+                label: "GPT-6.2 Sol".into(),
+                efforts: vec!["high".into(), "xhigh".into()],
+            },
+        ];
+        let terra = Profile::codex("gpt-6.1-terra", "high");
+        assert_eq!(
+            parse_codex_footer("GPT-6.1 Terra high · workspace", &models),
+            Some(terra)
+        );
+        let mut sol = Profile::codex("gpt-6.2-sol", "xhigh");
+        sol.speed = "fast".into();
+        assert_eq!(
+            parse_codex_footer("GPT-6.2 Sol xhigh ⚡ Fast · workspace", &models),
+            Some(sol)
+        );
+        for (footer, speed) in [
+            ("GPT-6.2-Sol high", "standard"),
+            ("GPT-6.2-Sol high fast", "fast"),
+            ("GPT-6.2-Sol high ultrafast", "ultrafast"),
+        ] {
+            let mut actual = Profile::codex("gpt-6.2-sol", "high");
+            actual.speed = speed.into();
+            assert_eq!(parse_codex_footer(footer, &models), Some(actual));
+        }
+        assert_eq!(parse_codex_footer("GPT-6.2 Sol · workspace", &models), None);
+        assert_eq!(parse_codex_footer("GPT-6.2-Sol high ultra…", &models), None);
+        assert_eq!(
+            parse_codex_footer("GPT-6.1 Terra low · workspace", &models),
+            None
+        );
+    }
+
+    #[test]
+    fn routes_old_cards_and_atomically_records_a_verified_assignment_and_next_stage() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let paths = Paths {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
+            runtime_dir: root.join("runtime"),
+        };
+        let direction = Uuid::new_v4();
+        let owner = Owner {
+            direction,
+            name: "Owner".into(),
+            session: String::new(),
+            node: None,
+        };
+        let actor = || Actor {
+            role: ActorRole::Owner,
+            title: "Owner".into(),
+            direction: Some(direction),
+            thread: Some(Uuid::new_v4()),
+            node: None,
+        };
+        let executor = Executor {
+            title: "Executor".into(),
+            node: None,
+            thread: Uuid::new_v4(),
+            direction: Some(direction),
+        };
+        let board_path = board_path(&paths);
+        let card = create_task(
+            &board_path,
+            &actor(),
+            "Fixed reconciliation",
+            "Compare the receipts",
+            None,
+            Some((owner, None)),
+        )
+        .unwrap();
+        let request_id = Uuid::new_v4();
+        let route = |revision, action, tier, preview, request_id| {
+            json!({ "command": "route", "id": card.id, "revision": revision, "pane": "%42",
+                "node": "local", "action": action, "preview": preview, "requestId": request_id,
+                "expectedThread": executor.thread, "tier": tier, "reason": "The next stage is scoped." })
+        };
+        let run = |input: Value, observation, actor| {
+            run_as(
+                &paths,
+                serde_json::from_value(input).unwrap(),
+                actor,
+                None,
+                shared::Inputs {
+                    dispatch: observation,
+                    ..Default::default()
+                },
+            )
+        };
+
+        let read = |revision, tier| route(revision, "assign", tier, true, request_id);
+        let preview = run(
+            read(card.revision, "luna"),
+            Some(target(&executor, Tier::Luna, true)),
+            actor(),
+        )
+        .unwrap();
+        assert_eq!(preview["ready"], true);
+        let unavailable = run(
+            read(card.revision, "sol"),
+            Some(target(&executor, Tier::Luna, true)),
+            actor(),
+        )
+        .unwrap();
+        assert_eq!(unavailable["ready"], false);
+        let assign = route(card.revision, "assign", "luna", false, request_id);
+        assert!(
+            run(
+                assign.clone(),
+                Some(target(&executor, Tier::Luna, true)),
+                Actor::observer()
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                assign.clone(),
+                Some(target(&executor, Tier::Luna, false)),
+                actor()
+            )
+            .unwrap_err()
+            .contains("idle")
+        );
+        let mut unverified = target(&executor, Tier::Luna, true);
+        unverified.actual = None;
+        assert!(
+            run(assign.clone(), Some(unverified), actor())
+                .unwrap_err()
+                .contains("could not verify")
+        );
+        let assigned = run(
+            assign.clone(),
+            Some(target(&executor, Tier::Luna, true)),
+            actor(),
+        )
+        .unwrap();
+        let assigned_revision = assigned["revision"].as_u64().unwrap();
+        assert_eq!(assigned_revision, card.revision + 1);
+        assert_eq!(
+            assigned["history"][1]["dispatch"]["actual"]["model"],
+            "gpt-6-luna"
+        );
+        assert_eq!(assigned, run(assign, None, actor()).unwrap());
+        let pending = assigned["delivery"].clone();
+
+        let mut resume = route(assigned_revision, "resume", "sol", false, Uuid::new_v4());
+        resume["cli"] = json!("codex");
+        resume["model"] = json!("gpt-6.1-terra");
+        resume["effort"] = json!("high");
+        resume["speed"] = json!("standard");
+        resume["overrideReason"] = json!("Use the explicitly requested model.");
+        let resumed = run(resume, Some(target(&executor, Tier::Terra, true)), actor()).unwrap();
+        assert_eq!(resumed["executor"], assigned["executor"]);
+        assert_eq!(resumed["state"], assigned["state"]);
+        assert_eq!(resumed["delivery"], pending);
+        let receipt = &resumed["history"][2]["dispatch"];
+        assert_eq!(receipt["previousTier"], "luna");
+        assert_eq!(receipt["recommended"]["model"], "gpt-6.2-sol");
+        assert_eq!(receipt["actual"]["model"], "gpt-6.1-terra");
+        assert_eq!(
+            receipt["overrideReason"],
+            "Use the explicitly requested model."
+        );
+        let totals = run(json!({"command": "dispatch-stats"}), None, actor()).unwrap();
+        assert_eq!(totals["verifiedDispatches"], 2);
+        assert_eq!(totals["stageTransitions"], 1);
+        assert_eq!(totals["tierUpgrades"], 1);
+        assert_eq!(totals["upgradeRate"], 1.0);
+        assert!(totals["reviewReturnRate"].is_null());
+
+        let mut revision = resumed["revision"].as_u64().unwrap();
+        for state in [
+            Status::Review,
+            Status::Review,
+            Status::Todo,
+            Status::Review,
+            Status::Done,
+        ] {
+            revision = edit(&board_path, card.id, revision, None, |task| {
+                task.state = state;
+                task.record(&actor(), "updated", None);
+                Ok(true)
+            })
+            .unwrap()
+            .revision;
+        }
+        let totals = run(json!({"command": "dispatch-stats"}), None, actor()).unwrap();
+        assert_eq!(totals["stageTransitions"], 1);
+        assert_eq!(totals["reviewExits"], 2);
+        assert_eq!(totals["reviewReturns"], 1);
+        assert_eq!(totals["reviewReturnRate"], 0.5);
+    }
+}

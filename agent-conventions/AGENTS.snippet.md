@@ -151,16 +151,26 @@ when updating progress or recording a result. Run `kanban --help` for the
 commands for Inbox intake, direction dispatch, execution, and retrospective.
 Use the task card for progress and delivery evidence.
 
-Users can bring work directly to Inbox, an Owner, or an Executor. Look for a
-matching card before registering work with a distinct deliverable or acceptance
-check. Update the original card for follow-ups. Keep discussion and status
-questions in the conversation. Inbox creates and assigns cards to direction
-owners for requests the user gives directly to Inbox. An Owner who receives
-work in their direction reuses its card or runs `kanban create` for their own
-direction. Add `--executor %PANE` to assign it to one of that direction's
-Executors. An Executor brings separate requests to their direction Owner.
-Owners delegate execution to an Executor, give direction, and review the result.
-Use the shared card for Executor blockers, submitted results, and Owner
+Users can bring work directly to Inbox, an Owner, or an Executor. Handle small,
+bounded changes and quick checks directly in the conversation. Keep discussion
+and status questions there too. For work that needs separate execution or
+acceptance, look for a matching card first and use the original for follow-ups.
+Inbox creates and assigns cards to direction Owners for requests it receives
+directly. An Owner who receives card-worthy work in their direction reuses its
+card or runs `kanban create`. The direction Owner defines the outcome and
+assigns an Executor before execution begins. Use `kanban dispatch-policy`
+to read the profile defaults, then preview and confirm with `kanban route`.
+Choose Luna for fixed read-only procedures, Terra for bounded engineering
+that requires judgment, and Sol for open-ended or high-impact decisions.
+Record the reason for the next stage and honor an explicit user profile
+with an override reason. Use `kanban route --action resume` to record a tier
+change for the same Executor. An Executor brings separate requests to their
+direction Owner.
+
+The Executor carries out the card's work, updates progress and blockers, and
+adds results as a note. The task Owner reviews the evidence, moves the card
+to review, and closes it after acceptance. If an Executor cannot take the work
+yet, record why and what will let it start. Use the shared card for blockers, results, and Owner
 feedback across machines. Use `direction assign` and `direction report`
 for local directions when the work has no card.
 

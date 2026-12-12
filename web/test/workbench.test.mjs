@@ -11,8 +11,9 @@ import test from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Auth } from '../auth.mjs';
 import { codexComposer, codexFullAccessConfirmation, codexInputBlock, codexInputScreen, codexSettings, modelChangeConfirmed, permissionChoices } from '../codex.mjs';
+import { codexDispatchRelease } from '../codex-control.mjs';
 import { enrollNode, runConnector } from '../connector.mjs';
-import { History, workbenchHistoryMessages } from '../history.mjs';
+import { History, sameProcess, sameProcessFingerprint, workbenchHistoryMessages } from '../history.mjs';
 import { resolveLanguage } from '../i18n.mjs';
 import { AgentRole, DirectionMemberKind, agentRole, agentRoleTitle, directionWindowTitle } from '../public/agent-roles.js';
 import { historyQuote, quotedImage, quotedPrompt } from '../public/chat-quote.js';
@@ -1076,6 +1077,7 @@ test('chat queue reads the exact live thread in order and drops consumed entries
   node.env.WORKBENCH_WEB_CODEX_SOCKET = path;
   node.catalog = async () => ({ agents: [{ id: 'owner', kind: 'codex', thread, pane: { key: pane }, chat: true }] });
   const methods = [];
+  let threadStatus = 'idle';
   let goal = { threadId: thread, status: 'active', objective: 'Validate the chat controls', tokenBudget: 900 };
   let data = [
     { id: 'one', input: [{ type: 'text', text: 'First question' }] },
@@ -1098,6 +1100,10 @@ test('chat queue reads the exact live thread in order and drops consumed entries
       socket.send(JSON.stringify({ id: request.id,
         result: { data: data.slice(start, start + 1), nextCursor: data.length > start + 1 ? 'more' : null } }));
     }
+    if (request.method === 'thread/read') {
+      assert.equal(request.params.threadId, thread);
+      socket.send(JSON.stringify({ id: request.id, result: { thread: { id: thread, status: { type: threadStatus } } } }));
+    }
   }));
   await new Promise((resolve) => server.listen(path, resolve));
   try {
@@ -1110,8 +1116,14 @@ test('chat queue reads the exact live thread in order and drops consumed entries
       { id: 'two', text: 'Second question', attachments: 1 },
     ] });
     assert.deepEqual(methods, ['initialize', 'initialized', 'thread/queue/list', 'thread/queue/list']);
+    assert.equal(await codexDispatchRelease(path, thread), 'queued');
     data = [];
     assert.deepEqual(await node.chatQueue(request), { thread, items: [] });
+    threadStatus = 'active';
+    assert.equal(await codexDispatchRelease(path, thread), 'not-idle');
+    assert.deepEqual(methods.slice(-2), ['thread/queue/list', 'thread/read']);
+    threadStatus = 'idle';
+    assert.equal(await codexDispatchRelease(path, thread), 'idle');
     node.readCodexSettings = async () => ({ inputReady: true });
     const settings = () => node.settings({ ...request, summary: true });
     assert.deepEqual(await settings(), { inputReady: true, goal: { status: 'active', objective: goal.objective } });
@@ -1123,6 +1135,7 @@ test('chat queue reads the exact live thread in order and drops consumed entries
     assert.deepEqual(await settings(), { inputReady: true, goal: null });
     node.env.WORKBENCH_WEB_CODEX_SOCKET = path + '.absent';
     await assert.rejects(node.chatQueue(request), { status: 503 });
+    await assert.rejects(codexDispatchRelease(path + '.absent', thread), { status: 503 });
   } finally {
     node.close();
     for (const client of sockets.clients) client.terminate();
@@ -1340,6 +1353,7 @@ test('Trae history follows its live process and a new prompt keeps that exact tr
     target: { pane_id: pane.pane }, process: { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 } };
   const node = new LocalNode({ core: '/bin/false' });
   node.history = new History(join(directory, 'codex'));
+  node.historySourcesPath = join(directory, 'history-sources.json');
   node.snapshot = async () => ({ agents: [agent], sessions: [] });
   node.panes = async () => [pane];
   node.tmux = async () => '';
@@ -1369,6 +1383,11 @@ test('Trae history follows its live process and a new prompt keeps that exact tr
   assert.equal(current.messages.at(-2).id, receipt.after);
   agent.process.started_at_ticks++;
   assert.equal((await node.catalog(true)).agents[0].thread, null);
+  node.rememberHistorySources([[thread, { kind: 'trae', source: { id: thread, filename, format: 'trae' } }]]);
+  const { taskThread, ...archived } = await node.archivedTranscript(thread, null, 'trae');
+  assert.equal(taskThread, '9bb49078-3abd-8ee6-8073-711b7a630372');
+  assert.deepEqual(archived, current);
+  assert.equal(readJson(node.historySourcesPath)[thread].source.format, 'trae');
 });
 
 test('Claude history follows the live session and renders its replies without exposing internal messages', {
@@ -1800,6 +1819,32 @@ test('speed gestures submit only supported native commands and await the observe
   assert.equal(draft, '');
 });
 
+test('proc clock identities accept the exact birth counter and reject reuse and exit', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const child = spawn('/bin/sleep', ['30']);
+  const exited = once(child, 'exit');
+  t.after(async () => { child.kill(); await exited; });
+  await once(child, 'spawn');
+  const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
+  const ticks = Number(stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)[19]);
+  assert.ok(ticks > 0);
+  const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(child.pid)], {
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8',
+  });
+  const legacy = { pid: child.pid, started_at_ticks: Date.parse(started.trim() + ' UTC') / 1000 };
+  const drifting = { pid: child.pid, started_at_ticks: legacy.started_at_ticks - 1, proc_start_ticks: ticks };
+  assert.equal(await sameProcess(legacy), true);
+  assert.equal(await sameProcess(drifting), true);
+  assert.equal(await sameProcess({ ...legacy, proc_start_ticks: ticks + 1 }), false);
+  assert.equal(await sameProcess({ ...legacy, proc_start_ticks: null }), false);
+  assert.equal(sameProcessFingerprint(drifting, { ...drifting, started_at_ticks: legacy.started_at_ticks }), true);
+  assert.equal(sameProcessFingerprint(drifting, legacy), false);
+  child.kill();
+  await exited;
+  assert.equal(await sameProcess(drifting), false);
+});
+
 test('an empty live Codex Pane accepts the first prompt and enforces the thread once it binds', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
@@ -1888,11 +1933,17 @@ test('terminal composer delivers the pasted text followed by one Enter', async (
   }
 });
 
-test('terminal navigation and Backspace reach the pane as native keys', async (t) => {
+test('terminal navigation, Backspace, and control bytes reach the pane as native keys', async (t) => {
   const directory = await scratch(t);
   const socket = join(directory, 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
-  const expected = Buffer.from('\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r\x7f\x7f');
+  const navigation = '\x1bOA\x1bOB\x1bOD\x1bOC\x1b\r\x7f\x7f';
+  const controls = [
+    '\x03', '\x19', '\x12', '\x1a', '\x04', '\x0b', '\x15', '\x0c', '\x00', '\t',
+    '\x1b[H', '\x1b[F', '\x1b[3~', '\x1b[5~', '\x1b[6~', '\x1b[Z',
+    '\x1b[1;6A', '\x1b[3;3~', '\x1b\x03', '\x18\x05', '\x1b;', '\x1bé',
+  ];
+  const expected = Buffer.from(navigation + controls.join(''));
   const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-c', directory, '-PF', '#{pane_id}',
     "stty raw -echo; printf '\\033[?1hready'; dd bs=1 count=" + expected.length + " of=input 2>/dev/null; exec sleep 20");
   const node = new LocalNode({ socket });
@@ -1933,7 +1984,7 @@ test('terminal navigation and Backspace reach the pane as native keys', async (t
     assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_mode}'), 'copy-mode');
     await node.request('input', { watch, data: '\x1b' });
     assert.equal(tmux('display-message', '-p', '-t', pane, '#{pane_in_mode}'), '0');
-    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r', '\x7f', '\b']) {
+    for (const data of ['\x1b[A', '\x1bOB', '\x1b[D', '\x1bOC', '\x1b', '\r', '\x7f', '\b', ...controls]) {
       await node.request('input', { watch, data });
     }
     let delivered;
@@ -2029,7 +2080,7 @@ test('Sidebar pins share tmux options and session shells target the selected ses
   }
 });
 
-test('Inbox and Retrospective stay first in Agents while Sessions honors manual pins', async (t) => {
+test('only Inbox stays pinned in Agents while Sessions and Retrospective honor manual pins', async (t) => {
   const socket = join(await scratch(t), 't');
   const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', timeout: 4000 }).trim();
   const node = new LocalNode({ socket });
@@ -2066,16 +2117,16 @@ test('Inbox and Retrospective stay first in Agents while Sessions honors manual 
     } });
     const catalog = await node.catalog();
     assert.deepEqual(catalog.sidebar.pinnedSessions, [sessions[0].session_id, sessions[1].session_id]);
-    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'Retrospective', 'worker', 'Other']);
-    assert.deepEqual(catalog.pinnedAgents[2].worker, worker);
+    assert.deepEqual(catalog.pinnedAgents.map(({ id }) => id), ['Inbox', 'worker', 'Other']);
+    assert.deepEqual(catalog.pinnedAgents[1].worker, worker);
     const blocked = catalog.agents.find(({ id }) => id === 'worker');
     assert.deepEqual(blocked.worker, worker);
     assert.equal(blocked.thread, null);
     assert.equal(blocked.chat, true);
     assert.equal(blocked.blockedReason, 'hook_review');
-    assert.equal(catalog.pinnedAgents[2].state, 'blocked');
-    assert.equal(catalog.pinnedAgents[2].blockedReason, 'hook_review');
-    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[2].worker,
+    assert.equal(catalog.pinnedAgents[1].state, 'blocked');
+    assert.equal(catalog.pinnedAgents[1].blockedReason, 'hook_review');
+    assert.deepEqual((await node.catalog(false, ['idle'])).pinnedAgents[1].worker,
       { direction: true, title: 'Worker window' });
     const [inbox] = catalog.pinnedAgents;
     assert.equal(inbox.fixedPin, true);
@@ -2083,6 +2134,13 @@ test('Inbox and Retrospective stay first in Agents while Sessions honors manual 
     for (const pinned of [true, false]) {
       await node.pin({ scope: 'session', target: inbox.pane.session, pane: inbox.pane.key, pinned });
       assert.equal(tmux('show-option', '-qv', '-t', inbox.pane.session, '@workbench_session_focus'), pinned ? '1' : '');
+    }
+    const retrospective = catalog.agents.find(({ id }) => id === 'Retrospective');
+    assert.equal(retrospective.fixedPin, undefined);
+    for (const pinned of [true, false]) {
+      await node.pin({ scope: 'agent', target: retrospective.pane.window, pane: retrospective.pane.key, pinned });
+      const current = await node.catalog();
+      assert.equal(current.pinnedAgents.some(({ id }) => id === 'Retrospective'), pinned);
     }
   } finally {
     node.close();
@@ -2104,6 +2162,7 @@ test('direct subdirection creation checks the live direction and allows independ
   const ready = Promise.withResolvers();
   node.coreCommand = async (args) => {
     if (args[0] === 'web-confirmations') return '{}';
+    if (args[0] === 'web-launch-profiles') return JSON.stringify({ providers: [{ id: 'codex' }] });
     if (args.includes('--help')) return 'Usage: tmux-agent-workbench direction add-subdirection [OPTIONS]';
     commands.push(args);
     if (commands.length === 2) ready.resolve();
@@ -2155,6 +2214,7 @@ test('Agent launch can create a named tmux session and only removes its temporar
   tmux('-f', '/dev/null', 'new-session', '-ds', 'existing', 'exec sleep 30');
   const node = new LocalNode({ socket });
   node.coreCommand = async ([command, paneOption, anchor, sessionOption, session]) => {
+    if (command === 'web-launch-profiles') return JSON.stringify({ providers: [{ id: 'codex' }] });
     assert.deepEqual([command, paneOption, sessionOption], ['web-launch-agent', '--pane', '--session']);
     assert.equal(tmux('display-message', '-p', '-t', anchor, '#{session_id}'), session);
     const name = tmux('display-message', '-p', '-t', anchor, '#{session_name}');
@@ -2194,7 +2254,7 @@ test('locale follows LOCALE, the Workbench override, and system message settings
   ]) assert.equal(resolveLanguage(env), language, JSON.stringify(env));
 });
 
-test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows', async (t) => {
+test('manual Agent pins reorder below Inbox and old automatic Retrospective pins are ignored', async (t) => {
   const directory = await scratch(t);
   const store = new Store(directory);
   const origin = 'http://localhost:7080';
@@ -2204,9 +2264,11 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
     id: title, title, session: title,
     expert: ['Inbox', 'Retrospective'].includes(title), pane: { key: '1.2.3.' + index },
   }));
+  const oldAutomatic = { ...pins[1], id: 'old-auto-retrospective', fixedPin: true, pane: { key: '1.2.3.5' } };
+  pins.push(oldAutomatic);
   const local = { cleanup() {}, close() {}, request(method) {
     assert.equal(method, 'catalog');
-    return { pinnedAgents: pins };
+    return { agents: [oldAutomatic], pinnedAgents: pins };
   } };
   const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin });
   t.after(() => gateway.close());
@@ -2218,14 +2280,16 @@ test('pinned Agents keep a shared order below fixed Inbox and Retrospective rows
     body: JSON.stringify({ node: 'local', source, target, before: true }),
   });
   const initial = await read();
-  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo']);
-  assert.ok(initial.slice(0, 2).every((pin) => pin.fixedPin && !pin.pinOrderKey));
+  assert.deepEqual(initial.map(({ id }) => id), ['Inbox', 'Alpha', 'Retrospective', 'Bravo']);
+  assert.equal(initial[0].fixedPin, true);
+  assert.equal(initial[0].pinOrderKey, undefined);
+  assert.equal(initial[2].fixedPin, undefined);
   assert.equal((await move('pane/1.2.3.3', initial[2].pinOrderKey)).status, 409);
   assert.equal((await move(initial[3].pinOrderKey, 'pane/1.2.3.3')).status, 409);
-  assert.equal((await move(initial[3].pinOrderKey, initial[2].pinOrderKey)).status, 200);
-  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[3].pinOrderKey, initial[2].pinOrderKey] });
+  assert.equal((await move(initial[2].pinOrderKey, initial[1].pinOrderKey)).status, 200);
+  assert.deepEqual(new Store(directory).pinnedOrders('agent'), { local: [initial[2].pinOrderKey, initial[1].pinOrderKey, initial[3].pinOrderKey] });
   pins.unshift({ id: 'Charlie', pane: { key: '1.2.3.4' } });
-  assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Bravo', 'Alpha', 'Charlie']);
+  assert.deepEqual((await read()).map(({ id }) => id), ['Inbox', 'Retrospective', 'Alpha', 'Bravo', 'Charlie']);
 });
 
 test('the gateway migrates legacy pin keys once and uses the native order on refresh', async (t) => {
@@ -2335,6 +2399,49 @@ test('Kanban assignees resolve by direction and thread with same-name Agents', (
   assert.equal(kanbanAssignee([...agents, { ...expert, pane: { key: '2' } }], owner), null);
 });
 
+test('only the saved task Executor can open a manually closed history through a task link', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const origin = 'http://localhost:7080';
+  store.writeKeys([{ id: 'fixture-browser' }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('fixture-browser').split(';')[0];
+  const thread = '00000000-0000-4000-8000-000000000072';
+  const direction = '11111111-2222-4444-8888-111111111111';
+  const archived = { id: 'closed-agent', node: 'local', kind: 'codex', thread, direction };
+  await writeFile(join(directory, 'direction-roster.json'), JSON.stringify([archived]));
+  await writeFile(join(directory, 'direction-dismissals.json'), JSON.stringify([{ id: thread, node: 'local', instance: archived.id }]));
+  const reads = [];
+  const local = {
+    cleanup() {}, close() {},
+    kanbanBridgeInfo: () => ({ socket: join(directory, 'bridge.sock'), marker: join(directory, 'bridge.json') }),
+    kanbanCall: () => ({ deliveries: [] }),
+    request(method, args) {
+      if (method === 'kanban') {
+        return { id: Number(args.id), executor: { thread, direction: args.id === '72' ? direction : 'other-direction' } };
+      }
+      if (method === 'history') {
+        reads.push(args);
+        return { messages: [{ id: 1, role: 'assistant', text: 'Archived result' }] };
+      }
+      return {};
+    },
+  };
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin, sharedTasks: true });
+  t.after(() => gateway.close());
+  const page = (fields) => fetch('http://127.0.0.1:' + gateway.address.port + '/api/history?' + new URLSearchParams({
+    agent: thread, thread, ...fields,
+  }), { headers: { Cookie: cookie } });
+  const result = await page({ task: '72' });
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).messages[0].text, 'Archived result');
+  assert.equal(reads[0].archivedKind, 'codex');
+  assert.equal((await page({ task: '73' })).status, 404);
+  const other = '00000000-0000-4000-8000-000000000073';
+  assert.equal((await page({ task: '72', agent: other, thread: other })).status, 404);
+  assert.equal((await page({ task: '72', terminatedAt: '1000' })).status, 400);
+  assert.equal(reads.length, 1);
+});
+
 test('the authenticated Kanban API reads, filters, and pages the local board', async (t) => {
   const store = new Store(await scratch(t));
   const origin = 'http://localhost:7080';
@@ -2375,6 +2482,8 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   assert.deepEqual(await (await read('/api/kanban?node=remote&state=blocked&before=8')).json(),
     { tasks: [{ ...card, latestUpdate: { text: 'Current private note' } }], next: 5 });
   assert.deepEqual(await (await read('/api/kanban/index')).json(), { tasks: [card, older] });
+  assert.deepEqual(await (await read('/api/kanban/index?showMachine=remote')).json(), { tasks: [] });
+  assert.deepEqual(await (await read('/api/kanban/index?showMachine=remote&showMachine=local')).json(), { tasks: [card, older] });
   assert.deepEqual(await (await read('/api/kanban/5')).json(), { ...card, description: 'Confirm the source.' });
   assert.equal((await read('/api/kanban/9')).status, 404);
   const pin = (id, pinned, requestOrigin = origin) => fetch(address + '/api/tasks/' + id + '/pin', {
@@ -2399,6 +2508,10 @@ test('the authenticated Kanban API reads, filters, and pages the local board', a
   assert.equal((await (await read('/api/tasks')).json()).sort, 'priority');
   assert.deepEqual(calls, [
     ['web-kanban', '--state', 'blocked', '--before', '8'],
+    ['web-kanban'],
+    ['web-kanban', '--before', '5'],
+    ['web-kanban'],
+    ['web-kanban', '--before', '5'],
     ['web-kanban'],
     ['web-kanban', '--before', '5'],
     ['web-kanban', '--id', '5'],
@@ -2442,6 +2555,41 @@ fi
   assert.equal(probes, 0);
   assert.deepEqual(await node.kanban({ id: '5' }), {});
   assert.equal(probes, 1);
+});
+
+test('Kanban history fallback resolves the assigned workflow ID to the archived native ID', async (t) => {
+  const directory = await scratch(t);
+  const store = new Store(directory);
+  const taskThread = 'f3286d84-bdfb-8278-a35f-60efd3837751';
+  const thread = 'ses_native_executor';
+  const direction = 'd6f616f6-9c92-4dc2-937e-662b514f1f71';
+  const executor = { thread: taskThread, direction };
+  await writeFile(join(directory, 'direction-roster.json'), JSON.stringify([
+    { id: 'former-executor', node: 'local', thread, taskThread, direction, kind: 'opencode', terminatedAt: 1000 },
+  ]));
+  const local = {
+    cleanup() {}, close() {},
+    kanbanBridgeInfo: () => ({ socket: join(directory, 'tasks.sock'), marker: join(directory, 'tasks-route.json') }),
+    kanbanCall: () => ({}),
+    request(method, args) {
+      if (method === 'kanban') return { id: 159, owner: { direction }, executor };
+      assert.equal(method, 'history');
+      assert.equal(args.thread, thread);
+      assert.equal(args.archivedKind, 'opencode');
+      return { messages: [], taskThread };
+    },
+  };
+  const origin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner', grant: { role: 'owner' } }]);
+  const cookie = new Auth(store, new URL(origin)).issueSession('owner').split(';')[0];
+  const gateway = await startServer({ store, local, localName: 'fixture', listen: '127.0.0.1:0', origin, sharedTasks: true });
+  t.after(() => gateway.close());
+  const read = (id) => fetch('http://127.0.0.1:' + gateway.address.port + '/api/history?'
+    + new URLSearchParams({ task: '159', agent: id, thread: id }), { headers: { Cookie: cookie } });
+  const result = await read(taskThread);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { messages: [] });
+  assert.equal((await read('d3a54b6b-c981-4429-a799-e31839916954')).status, 404);
 });
 
 test('live command discovery requires write access while skill hints remain readable', async (t) => {
@@ -2796,13 +2944,45 @@ test('versioned collaboration messages keep Markdown separate from protocol meta
   assert.equal(workbenchMessageSender(cards[0], { id: 'recipient', ...recipient }, [{ ...agent, thread: recipient.thread }]), null);
   const raw = [
     input('task.updated', { version: 2, task }),
-    input('task.unknown', { task }),
     input('task.updated', { task: { ...task, revision: 0 } }),
     input('direction.assigned', { recipient: { ...recipient, thread: sender.thread } }),
     { role: 'user', text: '[Workbench message] {\nExample' },
     { ...rows[0], images: 1 },
   ];
   assert.deepEqual(workbenchHistoryMessages(raw, { thread: recipient.thread }), raw);
+  assert.deepEqual(workbenchHistoryMessages([input('task.unknown', { task })], { thread: recipient.thread }),
+    [{ role: 'workbench', text, workbench: { messageId, type: 'task.unknown', kind: 'system' } }]);
+});
+
+test('Workbench envelopes preserve their body and only project a valid first line', () => {
+  const thread = '01944000-1111-7777-aaaa-555555555555';
+  const direction = '28ed0471-72fb-4fe9-9611-db0d9ce784b1';
+  const id = '01944000-1111-7777-aaaa-444444444444';
+  const sender = { role: 'operator', title: 'Workbench' };
+  const launch = { version: 1, id, sender, recipient: { direction }, type: 'direction.launch-assigned',
+    instruction: 'Read AGENTS.md and take the Executor role.' };
+  const body = 'First line\r\n\r\n[Workbench Task · 17 · revision 1]\n[Workbench message] {"type":"nested"}\n\n';
+  const text = (header = launch) => '[Workbench message] ' + JSON.stringify(header) + '\n' + body;
+  const row = (content, more = {}) => ({ role: 'user', text: content, ...more });
+  const project = (messages) => workbenchHistoryMessages(messages, { thread });
+  const [assigned, handoff, future, manager] = project([
+    row(text()), row(text({ ...launch, type: 'agent.handoff', title: 'Release' })),
+    row(text({ ...launch, type: 'future.changed', recipient: { thread }, taskId: 17 })),
+    row(text({ ...launch, type: 'manager.ticket', recipient: { thread } })),
+  ]);
+  assert.deepEqual(assigned, { role: 'workbench', text: body,
+    workbench: { messageId: id, type: launch.type, kind: 'assignment', source: 'user' } });
+  assert.deepEqual(handoff.workbench, { messageId: id, type: 'agent.handoff', kind: 'handoff', title: 'Release' });
+  assert.deepEqual(future.workbench, { messageId: id, type: 'future.changed', kind: 'system' });
+  assert.equal(workbenchMessage(future, direction, [], roleText).labelKey, 'workbenchSystemMessage');
+  assert.equal(workbenchMessage(manager, direction, [], roleText).labelKey, 'workbenchManagerTicket');
+  const ordinary = [row(text({ ...launch, version: 2 })), row(text({ ...launch, id: 'invalid' })),
+    row(text({ ...launch, recipient: { direction, thread: id } })), row(text({ ...launch, sender: { ...sender, role: 'false' } })),
+    row(text({ ...launch, recipient: { thread }, type: 'task.assigned' })), row('[Workbench message] {\n' + body),
+    row('\n' + text()), row('Ordinary prose\n' + text()), row(text(), { role: 'assistant' }),
+    row(text(), { images: 1 }), row(text(), { attachments: [{}] }), row(text(), { quote: { id: 3 } }),
+    row('[Workbench quote v1: user message 4]\n> ' + text()), row('Read AGENTS.md first.\n\n[Workbench direction · User assignment]\nExample')];
+  assert.deepEqual(project(ordinary), ordinary);
 });
 
 test('history recognizes structured collaboration notices and leaves quoted or incomplete text as user messages', () => {
@@ -2861,11 +3041,7 @@ test('history recognizes structured collaboration notices and leaves quoted or i
   assert.deepEqual(workbenchHistoryMessages([...ordinary, { ...rows[0], images: 1 }]), [...ordinary, { ...rows[0], images: 1 }]);
   const heading = '[发布结果]\r\n';
   const generic = { role: 'user', text: heading + '  保留原文。' };
-  const [tagged] = workbenchHistoryMessages([generic]);
-  assert.deepEqual(tagged, { ...generic, workbench: { kind: 'bracketNotice', title: '发布结果', headerLength: heading.length } });
-  assert.deepEqual(workbenchMessage(tagged, null, [], roleText), {
-    kind: 'notice', title: '发布结果', headerLength: heading.length,
-  });
+  assert.deepEqual(workbenchHistoryMessages([generic]), [generic]);
 });
 
 test('gateway protects data and accepts an outbound node handshake only after enrollment', async (t) => {

@@ -65,6 +65,8 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     let requested = match command {
         Command::Assign { node, .. }
         | Command::Delegate { node, .. }
+        | Command::Reassign { node, .. }
+        | Command::Route { node, .. }
         | Command::Executors { node } => node.as_deref(),
         _ => None,
     };
@@ -74,7 +76,10 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
     match route(paths)? {
         Some(Route::Connector) => Ok(true),
         Some(Route::Gateway) => Ok(requested.is_some_and(|node| node != "local")
-            || matches!(command, Command::Directions) && bridge_socket(paths).exists()),
+            || matches!(
+                command,
+                Command::Directions | Command::Reassign { .. } | Command::Route { .. }
+            ) && bridge_socket(paths).exists()),
         None if requested.is_some_and(|node| node != "local") => {
             Err("enable the shared Tasks gateway before choosing another machine".into())
         }
@@ -87,6 +92,8 @@ pub(super) struct Inputs {
     pub owner: Option<Owner>,
     pub executor: Option<Executor>,
     pub node: Option<String>,
+    pub previous_executor_checked: bool,
+    pub dispatch: Option<routing::Target>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +105,10 @@ pub(super) enum Request {
         command: Command,
         owner: Option<Owner>,
         executor: Option<Executor>,
+        #[serde(default)]
+        previous_executor_checked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<routing::Target>,
     },
     Confirm {
         actor: Actor,
@@ -112,6 +123,19 @@ pub(super) enum Request {
         pane: String,
         direction: Option<Uuid>,
     },
+    DispatchTarget {
+        pane: String,
+        direction: Option<Uuid>,
+    },
+    DispatchAuthorize {
+        actor: Actor,
+        task: u64,
+        #[serde(rename = "requestId")]
+        request_id: Option<Uuid>,
+    },
+    DispatchOwner {
+        direction: Uuid,
+    },
     Confirmations {
         task: u64,
     },
@@ -121,6 +145,13 @@ pub(super) enum Request {
         message: Option<String>,
         #[serde(default)]
         skip: bool,
+    },
+    SetStatus {
+        task: u64,
+        revision: u64,
+        state: super::Status,
+        actor: String,
+        note: String,
     },
     Handoff {
         id: Uuid,
@@ -169,6 +200,8 @@ impl Request {
             command,
             owner: None,
             executor: None,
+            previous_executor_checked: false,
+            dispatch: None,
         }
     }
 
@@ -332,6 +365,17 @@ fn pending_handoffs<'a>(
         .filter(|receipt| receipt.committed(board))
         .flat_map(|receipt| &receipt.pending);
     local.chain(cross)
+}
+
+pub(super) fn has_pending_executor_handoff(
+    paths: &Paths,
+    board: &State,
+    task: u64,
+    executor: Uuid,
+) -> Result<bool, String> {
+    let transfers = read_executor_transfers(paths)?;
+    Ok(pending_handoffs(board, &transfers)
+        .any(|notice| notice.thread == Some(executor) && (notice.task == task || notice.task == 0)))
 }
 
 fn handoff(
@@ -746,8 +790,14 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
             || envelope.body.trim().is_empty()
             || envelope.body.contains('\0')
     });
+    let (heading, body) = notice.body.split_once('\n').unwrap_or_default();
     let header_ok = if notice.handoff {
-        notice.body.starts_with("[Workbench Executor handoff")
+        let expected = if notice.task == 0 {
+            "[Workbench Executor handoff]".to_owned()
+        } else {
+            format!("[Workbench Executor handoff · Task #{}]", notice.task)
+        };
+        heading == expected && !body.trim().is_empty()
     } else {
         notice
             .body
@@ -780,15 +830,31 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                 None => direction::kanban_owner_thread(paths, server, notice.direction)?,
             };
             if notice.handoff {
-                direction::queue_verified(paths, server, thread, &notice.body)?;
+                // The fabric keeps the legacy body for old receivers. Only
+                // project it to the chat wire format after validating the notice.
+                let envelope = agent_message::Envelope::new(
+                    notice.key,
+                    agent_message::Sender::workbench(),
+                    agent_message::Address {
+                        node: (notice.node != "local").then(|| notice.node.clone()),
+                        direction: Some(notice.direction),
+                        thread: Some(thread),
+                    },
+                    agent_message::Content::ExecutorHandoff {
+                        task_id: (notice.task != 0).then_some(notice.task),
+                    },
+                    body.to_owned(),
+                    None,
+                );
+                envelope.queue(paths, server, thread)?;
             } else if let Some(envelope) = &notice.envelope {
                 if envelope.header.sender.address.thread != Some(thread)
                     || envelope.header.sender.address.node.as_deref() != Some(notice.node.as_str())
                 {
-                    envelope.queue(thread)?;
+                    envelope.queue(paths, server, thread)?;
                 }
             } else if notice.sender_thread != Some(thread) {
-                direction::queue(&thread.to_string(), &notice.body)?;
+                direction::queue_verified(paths, server, thread, &notice.body, None)?;
             }
             seen.insert(notice.key);
         }
@@ -813,6 +879,52 @@ fn validate_actor(actor: &Actor) -> Result<(), String> {
     Ok(())
 }
 
+fn set_status(
+    paths: &Paths,
+    id: u64,
+    revision: u64,
+    state: Status,
+    actor: &str,
+    note: &str,
+) -> Result<Value, String> {
+    if route(paths)? == Some(Route::Connector) {
+        return Err("task status must be changed on the board host".into());
+    }
+    let actor = text(actor, 128, "an administrator identity")?;
+    let note = text(note, 6000, "a status change reason")?;
+    let _lock = lock_task(paths, id)?;
+    let path = board_path(paths);
+    let board: State = state_file::read(&path)?;
+    let executor = board
+        .tasks
+        .get(&id)
+        .filter(|task| task.state == Status::Done && state != Status::Done)
+        .and_then(|task| task.executor.as_ref());
+    let task = edit(&path, id, revision, executor, |task| {
+        if task.state == state {
+            return Ok(false);
+        }
+        if (state == Status::Backlog && task.owner.is_some())
+            || (task.owner.is_none() && state != Status::Done && state != Status::Backlog)
+        {
+            return Err("this status does not match the task's assignment".into());
+        }
+        task.state = state;
+        task.history.push(Event {
+            at: now(),
+            actor,
+            kind: "status-corrected".into(),
+            state,
+            note: Some(note),
+            actor_address: None,
+            previous_executor: None,
+            dispatch: None,
+        });
+        Ok(true)
+    })?;
+    Ok(json!({ "revision": task.revision, "state": task.state }))
+}
+
 pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
     let request: Request = serde_json::from_str(input).map_err(|error| error.to_string())?;
     let server = ServerIdentity::discover();
@@ -823,6 +935,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             command,
             owner,
             executor,
+            previous_executor_checked,
+            dispatch,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -837,6 +951,8 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     owner,
                     executor,
                     node: None,
+                    previous_executor_checked,
+                    dispatch,
                 },
             )
         }
@@ -845,8 +961,14 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             authorize_confirmation(paths, task, &actor)?;
             Ok(json!({ "allowed": true }))
         }
-        Request::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
-        Request::Owner { direction } => Ok(json!(local_owner(tmux()?, direction)?)),
+        Request::Directions => {
+            Ok(json!({ "directions": direction::ready_kanban_directions(paths, tmux()?)? }))
+        }
+        Request::Owner { direction } => {
+            let server = tmux()?;
+            direction::kanban_owner_thread(paths, server, direction)?;
+            Ok(json!(local_owner(server, direction)?))
+        }
         Request::Executors => {
             Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
         }
@@ -856,6 +978,37 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             direction,
             &pane
         )?)),
+        Request::DispatchTarget { pane, direction } => Ok(json!(routing::Target::inspect(
+            paths,
+            tmux()?,
+            direction,
+            &pane
+        )?)),
+        Request::DispatchAuthorize {
+            actor,
+            task,
+            request_id,
+        } => {
+            validate_actor(&actor)?;
+            let board: State = state_file::read(&board_path(paths))?;
+            let card = board
+                .tasks
+                .get(&task)
+                .filter(|card| card.primary(&actor))
+                .ok_or("only this task's direction owner can route it")?;
+            let recorded = request_id.is_some_and(|id| {
+                card.history.iter().any(|event| {
+                    event
+                        .dispatch
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.request_id == id)
+                })
+            });
+            Ok(json!({ "executor": card.executor, "recorded": recorded }))
+        }
+        Request::DispatchOwner { direction } => {
+            Ok(json!({ "thread": direction::kanban_owner_thread(paths, tmux()?, direction)? }))
+        }
         Request::Confirmations { task } => {
             let items = crate::confirmations::Board::new(paths, tmux()?)
                 .for_task(task, None)?
@@ -877,6 +1030,13 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                 skip
             )?
         )),
+        Request::SetStatus {
+            task,
+            revision,
+            state,
+            actor,
+            note,
+        } => set_status(paths, task, revision, state, &actor, &note),
         Request::Handoff {
             id,
             thread,
@@ -963,6 +1123,66 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrator_can_adjust_status_without_the_executor_or_a_notice() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: directory.path().join("state"),
+            config_dir: directory.path().join("config"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("runtime"),
+        };
+        let actor = Actor::observer();
+        let owner = Owner {
+            direction: Uuid::new_v4(),
+            name: "Direction".into(),
+            session: String::new(),
+            node: None,
+        };
+        let executor = Executor {
+            thread: Uuid::new_v4(),
+            title: "Closed Executor".into(),
+            node: Some("paired-node".into()),
+            direction: Some(owner.direction),
+        };
+        let path = board_path(&paths);
+        let task = create_task(
+            &path,
+            &actor,
+            "Task",
+            "Evidence",
+            None,
+            Some((owner, Some(executor.clone()))),
+        )
+        .unwrap();
+        let update = |revision, state, note| {
+            run_bridge(
+                &paths,
+                &json!({
+                    "mode": "set-status", "task": task.id, "revision": revision,
+                    "state": state, "actor": "Workbench administrator", "note": note
+                })
+                .to_string(),
+            )
+        };
+        assert!(update(task.revision, "done", " ").is_err());
+        assert!(update(task.revision + 1, "done", "Stale").is_err());
+        assert!(update(task.revision, "backlog", "Keep the assignment").is_err());
+        let done = update(task.revision, "done", "Verified the deployed change").unwrap();
+        assert_eq!(done["state"], "done");
+        let board: State = state_file::read(&path).unwrap();
+        let saved = &board.tasks[&task.id];
+        assert_eq!(saved.executor.as_ref().unwrap().thread, executor.thread);
+        let event = saved.history.last().unwrap();
+        assert_eq!(event.kind, "status-corrected");
+        assert_eq!(event.note.as_deref(), Some("Verified the deployed change"));
+        assert_eq!(
+            saved.pending_notices().count(),
+            task.pending_notices().count()
+        );
+        assert_eq!(saved.revision, task.revision + 1);
+    }
 
     #[test]
     fn handoff_transfers_an_active_card_and_retries_three_addressed_notices() {
@@ -1396,12 +1616,19 @@ mod tests {
                 .unwrap_err()
                 .contains("current revision")
         );
-        let review = run(
+        assert!(
+            run(
+                &worker,
+                json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified"}),
+            )
+            .is_err()
+        );
+        let result = run(
             &worker,
-            json!({"command":"update","id":id,"revision":4,"state":"review","note":"Verified"}),
+            json!({"command":"update","id":id,"revision":4,"note":"Verified"}),
         )
         .unwrap();
-        assert_eq!(review["state"], "review");
+        assert_eq!(result["state"], "in-progress");
         let worker_notices = pending();
         assert_eq!(worker_notices.as_array().unwrap().len(), 2);
         for (index, item) in worker_notices.as_array().unwrap().iter().enumerate() {
@@ -1435,8 +1662,10 @@ mod tests {
                 .unwrap()
                 .contains("Verified")
         );
-        let feedback = json!({"command":"update","id":id,"revision":5,"note":"Review follow-up"});
-        assert_eq!(run(&owner, feedback).unwrap()["revision"], 6);
+        let feedback = json!({"command":"update","id":id,"revision":5,"state":"review","note":"Review follow-up"});
+        let review = run(&owner, feedback).unwrap();
+        assert_eq!(review["revision"], 6);
+        assert_eq!(review["state"], "review");
         let cross_updates = pending();
         assert_eq!(cross_updates.as_array().unwrap().len(), 3);
         assert_eq!(cross_updates[0], worker_notices[0]);

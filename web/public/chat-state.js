@@ -71,6 +71,8 @@ export function normalizeHistoryMessage(message) {
 }
 
 const noticeLabels = {
+  system: 'workbenchSystemMessage',
+  managerTicket: 'workbenchManagerTicket',
   inbox: 'workbenchInboxNotice',
   watch: 'workbenchWatch',
   workspaceNotice: 'workbenchWorkspaceNotice',
@@ -95,9 +97,11 @@ export function workbenchMessage(message, direction, agents, t) {
   if (kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
   if (kind === 'confirmation') return metadata;
+  if (kind === 'turnInterrupted') return { kind, labelKey: 'workbenchTurnInterrupted' };
   if (kind === 'watch' && !(typeof metadata.title === 'string' && metadata.title)) return null;
   if (Object.hasOwn(noticeLabels, kind)) return {
-    kind: 'notice', labelKey: noticeLabels[kind], title: metadata.title,
+    kind: 'notice', labelKey: noticeLabels[kind], title: kind === 'handoff' && metadata.taskId
+      ? t('kanbanNotice', { id: metadata.taskId }) : metadata.title,
     ...(kind === 'inbox' && { author: 'Inbox', fromLabelKey: 'workbenchNoticeFrom' }),
   };
   if (!['report', 'assignment', 'directionNotice'].includes(kind)) return null;
@@ -137,7 +141,7 @@ export function workbenchMessageSender(row, recipient, agents) {
     if (agent.id === recipient.id || !agent.pane?.key || agent.stale || agent.exited) return false;
     if (fromInbox) return isWorkbenchInbox(agent);
     if (!/^%\d+$/.test(message.pane || '') || agent.pane.pane !== message.pane) return false;
-    if (message.senderThread && agent.thread !== message.senderThread) return false;
+    if (message.senderThread && (agent.taskThread || agent.thread) !== message.senderThread) return false;
     return Boolean(recipient.direction && agent.direction === recipient.direction)
       || Boolean(toInbox && title && isDirectionOwner(agent) && agent.title === title);
   });
@@ -160,6 +164,7 @@ export class ChatState {
   #onUnsentChange;
   #drafts = new Map();
   #deliveries = new Map();
+  #restoredSent = new WeakSet();
   #unsent = new Set();
   #pendingSettings = new Map();
   #models = new Map();
@@ -226,6 +231,7 @@ export class ChatState {
           value.state = 'failed';
           value.error = unconfirmedMessage;
         }
+        if (value.state === 'sent') this.#restoredSent.add(value);
         this.#queue(value.key).entries.push(value);
       }
       for (const [key, queue] of this.#deliveries) {
@@ -366,14 +372,17 @@ export class ChatState {
 
   deliveries(key) { return this.#deliveries.get(key)?.entries || []; }
 
-  visibleDeliveries(key, lastUser) {
-    const entries = this.deliveries(key);
-    if (!lastUser) return entries;
+  visibleDeliveries(key, lastUser, { before, firstMessageTime, loading } = {}) {
     // Codex may record several inputs as one user message. Keep unmatched
-    // receipts for reconciliation, but do not leave them below later history.
-    const time = Date.parse(lastUser.time);
-    return entries.filter((entry) => entry.state !== 'sent' ||
-      (Number.isSafeInteger(entry.after) ? lastUser.id < entry.after : !(time >= entry.startedAt)));
+    // receipts for reconciliation when older pages are opened. The latest page
+    // can contain only replies and notices, with no user row to compare against.
+    const userTime = Date.parse(lastUser?.time);
+    return this.deliveries(key).filter((entry) => {
+      if (entry.state !== 'sent' || entry.queued) return true;
+      if (loading && this.#restoredSent.has(entry)) return false;
+      if (Number.isSafeInteger(entry.after)) return !(lastUser?.id >= entry.after || before > entry.after);
+      return !(userTime >= entry.startedAt || (before > 0 && firstMessageTime > entry.startedAt));
+    });
   }
 
   failedDelivery(key, text, images, quote) {
@@ -382,11 +391,16 @@ export class ChatState {
       entry.state === 'failed' && entry.text === text && entry.match === match && sameImages(entry.images, images));
   }
 
-  beginDelivery(key, { text, images = [], quote, previous, settings, after, replaceDraft }) {
+  beginDelivery(key, { text, images = [], quote, previous, settings, queueTurnId, after, replaceDraft }) {
     const entries = this.deliveries(key);
     if (previous && (previous.state !== 'failed' || !entries.includes(previous))) return null;
     const entry = previous || { id: crypto.randomUUID(), key, text, match: normalizeText(quotedPrompt(text, quote)),
-      ...(images.length && { images }), ...(quote && { quote }) };
+      ...(images.length && { images }), ...(quote && { quote }), ...(queueTurnId && { queueTurnId }) };
+    if (entry.queueUnavailable) {
+      if (queueTurnId) entry.queueTurnId = queueTurnId;
+      else delete entry.queueTurnId;
+      delete entry.queueUnavailable;
+    }
     // A retry uses the original payload even if a newer setting is queued.
     if (!Object.hasOwn(entry, 'settings')) entry.settings = settings ? { ...settings } : null;
     entry.state = 'sending';
@@ -401,9 +415,10 @@ export class ChatState {
     return { entry, clearDraft };
   }
 
-  sent(entry, { after, submittedAt }) {
+  sent(entry, { after, submittedAt, queued }) {
     if (!this.deliveries(entry.key).includes(entry)) return;
     entry.state = 'sent';
+    if (queued === true) entry.queued = true;
     if (Number.isSafeInteger(after) && after >= 0) entry.after = after;
     if (Number.isFinite(submittedAt)) entry.startedAt = submittedAt;
     this.#persist(deliveryPrefix + entry.id, entry);
@@ -415,6 +430,9 @@ export class ChatState {
     entry.state = 'failed';
     entry.error = message;
     entry.errorCode = code;
+    // The connector only reports this code before creating a native queue
+    // attempt. Keep the turn and request ID for every ambiguous outcome.
+    if (entry.queueTurnId && code === 'trae_queue_unavailable') entry.queueUnavailable = true;
     this.#persist(deliveryPrefix + entry.id, entry);
     if (!this.#drafts.has(entry.key)) this.saveDraft(entry.key, entry.text, entry.id, entry.images ?? [], entry.quote);
     else this.#syncUnsent(entry.key);

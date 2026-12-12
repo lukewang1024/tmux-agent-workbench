@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } fr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { antigravitySession, readAntigravityHistory, readAntigravitySidecar, readAntigravityStatus } from '../antigravity-session.mjs';
+import { antigravitySession, readAntigravityHistory, readAntigravitySidecar, readAntigravityStatus,
+  readAntigravityTurn } from '../antigravity-session.mjs';
 
 const primary = 'e8796a76-5cec-4a25-86b6-fc01d7ed3f90';
 const other = 'e8796a76-29b4-4b59-8f24-e061eae49e09';
@@ -72,6 +73,31 @@ async function transcript(filename, records, partial = '') {
   await writeFile(filename, records.map((record) => JSON.stringify(record) + '\n').join('') + partial);
   return filename;
 }
+
+test('binds the native Stop control to the recorded prompt and AGY interruption marker', async (t) => {
+  const root = await fixtureRoot(t);
+  const filename = join(root, 'brain', primary, '.system_generated', 'logs', 'transcript.jsonl');
+  const user = { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+    content: '<USER_REQUEST>Keep working on this isolated probe</USER_REQUEST>', created_at: time };
+  await transcript(filename, [user]);
+  const source = { id: primary, format: 'antigravity', filename };
+  const running = screen(['> Keep working on this', '  isolated probe', 'Generating...', rule, '>', rule,
+    'esc to cancel     auto · Gemini 4 Hydrogen · low'], 4, 2);
+  const active = await readAntigravityTurn(source, running);
+  assert.equal(active.state, 'running');
+  assert.match(active.id, /^[0-9a-f]{64}$/);
+  const [first, second, ...visible] = running.text.split('\n');
+  assert.deepEqual(await readAntigravityTurn(source, { ...running, cursor: 2, text: visible.join('\n'),
+    scrollback: [first, second] }), active);
+  assert.equal(await readAntigravityTurn(source, { ...running, x: 6 }), null);
+  assert.equal(await readAntigravityTurn(source, { ...running, text: running.text.replace('working', 'typing') }), null);
+  const idle = { ...running, text: running.text.replace('esc to cancel', '? for shortcuts') };
+  assert.equal(await readAntigravityTurn(source, idle), null);
+  const stopped = { ...idle, text: idle.text.replace('Generating...', '  ⎿  Interrupted · What should Antigravity CLI do instead?') };
+  assert.deepEqual(await readAntigravityTurn(source, stopped), { id: active.id, state: 'cancelled' });
+  await transcript(filename, [user, { ...user, step_index: 1 }]);
+  assert.notEqual((await readAntigravityTurn(source, running)).id, active.id);
+});
 
 test('reads Antigravity trajectory messages in step order and skips cleared steps', async (t) => {
   const root = await fixtureRoot(t);

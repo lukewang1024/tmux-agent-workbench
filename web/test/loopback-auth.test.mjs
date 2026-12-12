@@ -15,7 +15,7 @@ import { Store } from '../state.mjs';
 async function fixture(t, origin, listen = '127.0.0.1:0', options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'wb-loopback-'));
   const store = new Store(directory);
-  const { keys = [], nodes = [], ...serverOptions } = options;
+  const { keys = [], nodes = [], onAnswer, ...serverOptions } = options;
   for (const id of nodes) store.enroll(store.issue('node', id));
   store.writeKeys([{ id: 'browser-key' }, { id: 'backup-key' }, ...keys]);
   const auth = new Auth(store, new URL(origin));
@@ -24,10 +24,15 @@ async function fixture(t, origin, listen = '127.0.0.1:0', options = {}) {
   const cookies = Object.fromEntries(keys.map(({ id }) => [id, cookieFor(id)]));
   const requests = [];
   const local = {
+    kanbanCall(args) {
+      requests.push({ method: 'kanban-call', args });
+      return { revision: args.revision + 1, state: args.state };
+    },
     cleanup() {}, close() {}, request(method, args) {
       requests.push({ method, args });
       if (method === 'open') return { watch: 'fixture', initial: 'QQ==', seq: 0, rows: 24, cols: 80 };
       if (method === 'read') return { seq: args.after };
+      if (method === 'answer-chat-question') return onAnswer?.(args);
       return {};
     },
   };
@@ -87,6 +92,59 @@ async function useTerminal(result) {
 
 const terminalPath = '/api/terminal?pane=1.2.3.4';
 const json = { 'Content-Type': 'application/json' };
+
+for (const node of ['local', 'fixture-peer']) test(`TraeX answers use existing chat and terminal leases for ${node}`, async (t) => {
+  const origin = 'http://localhost:17080';
+  const Host = 'localhost:17080';
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  t.after(() => finish.resolve({ answered: true }));
+  const dispatched = [];
+  const onAnswer = (args) => {
+    dispatched.push(args);
+    started.resolve();
+    return finish.promise;
+  };
+  const { port, store } = await fixture(t, origin, undefined, { onAnswer });
+  if (node !== 'local') {
+    const { credential } = store.enroll(store.issue('node', node));
+    const { ws } = await upgrade(port, '/node/control', { headers: {
+      Host, 'x-workbench-node': node, 'x-workbench-protocol': nodeProtocol, Authorization: 'Bearer ' + credential,
+    } });
+    t.after(() => ws.terminate());
+    ws.on('message', async (data) => {
+      const { id, method, args } = JSON.parse(data);
+      const result = method === 'open' ? { watch: 'fixture', initial: 'QQ==', seq: 0, rows: 24, cols: 80 }
+        : method === 'read' ? { seq: args.after } : method === 'answer-chat-question' ? await onAnswer(args) : {};
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ id, result }));
+    });
+  }
+  const terminal = await upgrade(port, terminalPath + '&node=' + node, { headers: { Host }, origin });
+  t.after(() => terminal.ws.terminate());
+  await useTerminal(terminal);
+  const payload = { node, agent: 'trae', pane: '1.2.3.4', thread: 'c5a27de3-936f-446e-9de1-797eaa1cfc00',
+    question: 'a'.repeat(64), answers: [[1]] };
+  const post = () => http(port, '/api/chat-question', { method: 'POST', headers: { ...json, Host, Origin: origin }, input: payload });
+  const held = await post();
+  assert.equal(held.status, 409);
+  assert.equal(held.data.code, 'terminal_input_busy');
+  assert.deepEqual(dispatched, []);
+
+  const release = once(terminal.ws, 'message', { signal: AbortSignal.timeout(2000) });
+  terminal.ws.send(JSON.stringify({ type: 'release' }));
+  assert.deepEqual(JSON.parse((await release)[0]), { writable: false });
+  const first = post();
+  try {
+    await Promise.race([started.promise, first.then(() => assert.fail('The answer never acquired the chat lease.'))]);
+    const second = await post();
+    assert.equal(second.status, 409);
+    assert.equal(second.data.code, 'chat_operation_busy');
+    assert.deepEqual(dispatched, [payload]);
+  } finally {
+    finish.resolve({ answered: true });
+    assert.equal((await first).status, 200);
+  }
+});
 
 test('direct localhost and IPv4 loopback share workspace access at the configured browser port', async (t) => {
   const testPort = 17080;
@@ -287,9 +345,31 @@ test('the local bypass can be turned off and trusted proxy clients have independ
   assert.equal((await http(port, '/api/session', { headers: { ...headers, 'X-Real-IP': '192.0.2.1, 192.0.2.2' } })).status, 403);
   const attempt = (values) => http(port, '/api/auth/browser/start', { headers: values, method: 'POST' });
   for (let count = 0; count < 35; count++) assert.equal((await attempt(headers)).status, 200);
-  assert.equal((await attempt(headers)).status, 429);
+  const limited = await attempt(headers);
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers['retry-after']) > 0);
   assert.equal((await attempt({ ...headers, 'X-Real-IP': '192.0.2.2' })).status, 200);
   assert.equal((await http(port, '/api/workspace', { headers })).status, 401);
+});
+
+test('cold assets and background reads do not exhaust the close action budget', async (t) => {
+  const { port, requests } = await fixture(t, 'http://localhost:17097');
+  const headers = { Host: 'localhost:17097' };
+  // On the old shared client limit, 600 shell requests also blocked the next action.
+  for (let count = 0; count < 620; count += 20) {
+    const replies = await Promise.all(Array.from({ length: 20 }, () => http(port, '/manifest.webmanifest', { headers })));
+    assert.ok(replies.every((response) => response.status === 200));
+  }
+  for (let count = 0; count < 240; count += 20) {
+    const replies = await Promise.all(Array.from({ length: 20 }, () => http(port, '/api/session', { headers })));
+    assert.ok(replies.every((response) => response.status === 200));
+  }
+  const close = await http(port, '/api/close', {
+    method: 'POST', headers: { ...headers, Origin: 'http://localhost:17097', 'Content-Type': 'application/json' },
+    input: { node: 'local', scope: 'agent', agent: 'agent-123456789012345678901234', pane: '1.2.3.4' },
+  });
+  assert.equal(close.status, 200);
+  assert.equal(requests.at(-1).method, 'close-target');
 });
 
 test('scoped passkeys limit HTTP and terminal access, and changing a grant ends the session', async (t) => {
@@ -315,7 +395,30 @@ test('scoped passkeys limit HTTP and terminal access, and changing a grant ends 
   assert.equal((await http(port, '/api/kanban/index', { headers: operate })).status, 403);
   assert.equal((await http(port, '/api/passkeys', { headers: operate })).status, 403);
   const post = (path, headers, input) => http(port, path, { method: 'POST', headers: { ...headers, ...json }, input });
+  assert.equal((await http(port, '/api/usage', { headers: view })).status, 200);
+  assert.equal((await post('/api/usage', view, {})).status, 403);
+  assert.equal((await post('/api/usage?automatic=1', view, {})).status, 403);
+  assert.equal((await http(port, '/api/usage', { headers: operate })).status, 403);
+  assert.equal((await post('/api/usage?automatic=1', { Cookie: cookies['local-operator-key'], Origin: origin }, {})).status, 200);
+  assert.deepEqual(requests.filter(({ method }) => method === 'usage'), [
+    { method: 'usage', args: { refresh: false } },
+    { method: 'usage', args: { refresh: true, automatic: true } },
+  ]);
   const sensitive = 'private test data';
+  const correction = { revision: 3, state: 'done', note: 'Verified the result' };
+  const statusRoute = '/api/kanban/17/status';
+  for (const headers of [view, operate, { Cookie: cookies['local-operator-key'], Origin: origin }]) {
+    assert.equal((await post(statusRoute, headers, correction)).status, 403);
+  }
+  assert.equal(requests.some(({ method }) => method === 'kanban-call'), false);
+  const administrator = { Cookie: cookie, Origin: origin };
+  assert.equal((await post(statusRoute, administrator, { ...correction, note: '' })).status, 400);
+  assert.equal((await post(statusRoute, administrator, { ...correction, actor: 'impersonated' })).status, 400);
+  assert.deepEqual((await post(statusRoute, administrator, correction)).data, { revision: 4, state: 'done' });
+  assert.deepEqual(requests.at(-1), { method: 'kanban-call', args: {
+    ...correction, mode: 'set-status', task: 17, actor: requests.at(-1).args.actor,
+  } });
+  assert.match(requests.at(-1).args.actor, /^Workbench administrator \(passkey:[a-f0-9]+\)$/);
   const preview = { node: 'local', path: sensitive, allowOutsideWorkspace: true };
   for (const headers of [view, { Cookie: cookies['local-operator-key'], Origin: origin }]) {
     assert.equal((await post('/api/file-preview', headers, preview)).status, 200);

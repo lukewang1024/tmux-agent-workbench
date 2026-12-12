@@ -1,6 +1,6 @@
-import { bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction }) {
+export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction, isCurrent, changed }) {
   const panel = make('div', 'confirmation-board');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
@@ -13,7 +13,9 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
   let next;
   let revision = 0;
   let busy = false;
-  let reading = false;
+  let request;
+  let readError;
+  let denied = false;
   let pageCount = 1;
   let focusId;
   panel.append(alert, list);
@@ -106,8 +108,13 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
 
   function paint() {
     if (!current?.length) {
-      if (!current && !alert.hidden) list.replaceChildren();
-      else list.replaceChildren(make('p', 'sheet-note', t(current ? 'confirmationNoPending' : 'confirmationLoading')));
+      if (read && !current) {
+        list.replaceChildren(readError
+          ? activityStatus(readError.message, { retry: button(t('refresh'), 'secondary', () => load(undefined, true)) })
+          : activityStatus(t('confirmationLoading'), { loading: true }));
+      } else {
+        list.replaceChildren(make('p', 'sheet-note', t(current ? 'confirmationNoPending' : 'confirmationLoading')));
+      }
       return;
     }
     const view = current.map(itemRow);
@@ -120,16 +127,25 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     reveal();
   }
 
-  async function load(before) {
+  const visible = () => panel.isConnected && (!isCurrent || isCurrent());
+
+  async function load(before, force = false) {
+    if (busy || request || !visible()) return;
     const version = ++revision;
-    reading = true;
+    const reading = request = new AbortController();
+    if (force && readError) {
+      readError = undefined;
+      paint();
+    }
+    const accepts = () => revision === version && !reading.signal.aborted && visible();
     try {
-      let page = await read(before);
-      if (revision !== version || !panel.isConnected) return;
+      let page = await read(before, reading.signal);
+      if (!accepts()) return;
       const existing = before ? current || [] : [];
       const seen = new Set(existing.map(({ id }) => id));
       const items = [...existing];
       const append = ({ items: incoming }) => {
+        if (!Array.isArray(incoming)) throw new Error(t('requestFailed'));
         for (const item of incoming) {
           if (!seen.has(item.id)) items.push(item);
           seen.add(item.id);
@@ -139,31 +155,55 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
       if (before) pageCount++;
       else {
         for (let index = 1; index < pageCount && page.next; index++) {
-          page = await read(page.next);
-          if (revision !== version || !panel.isConnected) return;
+          page = await read(page.next, reading.signal);
+          if (!accepts()) return;
           append(page);
         }
       }
       const unchanged = next === page.next && JSON.stringify(current) === JSON.stringify(items);
       current = items;
       next = page.next;
+      const hadDenial = denied;
+      denied = false;
+      readError = undefined;
       report();
-      if (!unchanged) paint();
+      if (!unchanged) paintKeepingFocus();
+      if (hadDenial || !unchanged) changed?.();
     } catch (error) {
-      if (revision === version && panel.isConnected) {
+      if (!accepts()) return;
+      if (error.status === 403) {
+        denied = true;
+        current = next = undefined;
+        pageCount = 1;
+        drafts.clear();
+        expanded.clear();
+        changed?.();
+      }
+      if (!current) {
+        if (readError?.message === error.message) return;
+        readError = error;
+        report();
+        paint();
+      } else if (before) {
         report(error);
-        if (!current) paint();
       }
     } finally {
-      if (revision === version) reading = false;
+      if (request === reading) request = undefined;
     }
+  }
+
+  function pause() {
+    revision++;
+    request?.abort();
+    request = undefined;
+    focusId = null;
   }
 
   async function submit(id, fields) {
     if (busy) return;
     busy = true;
-    revision++;
-    reading = false;
+    pause();
+    const version = revision;
     report();
     const row = list.children[current.findIndex((entry) => entry.id === id)];
     const hadFocus = row?.contains(document.activeElement);
@@ -173,6 +213,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     let failed = false;
     try {
       const item = await update(id, fields);
+      if (isCurrent && (revision !== version || !visible())) return;
       drafts.delete(id);
       if (keepSettled || item.resolution?.awaitingDelivery?.length) {
         expanded.add(id);
@@ -183,6 +224,7 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         current = current.filter((entry) => entry.id !== id);
       }
     } catch (error) {
+      if (isCurrent && (revision !== version || !visible())) return;
       failed = true;
       report(error);
     } finally {
@@ -191,12 +233,13 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
         && panel.closest('dialog[open]');
       busy = false;
       paint();
+      if (visible()) changed?.();
       if (restoreFocus) {
         const updated = list.children[current.findIndex((entry) => entry.id === id)];
         const control = failed && updated?.querySelector('textarea, button.secondary');
         (control || updated?.querySelector('summary'))?.focus({ preventScroll: true });
       }
-      if (read && panel.isConnected) load();
+      if (read && visible()) load();
     }
   }
 
@@ -210,14 +253,12 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     focusId = null;
   }
 
-  function replaceItems(items) {
-    if (!keepSettled || busy || JSON.stringify(items) === JSON.stringify(current)) return;
+  function paintKeepingFocus() {
     const active = document.activeElement;
     const row = list.contains(active) && active.closest('[data-confirmation-id]');
     const control = row && active.dataset.confirmationControl;
     const selection = active instanceof HTMLTextAreaElement
       ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
-    current = items;
     paint();
     if (!control) return;
     const nextRow = [...list.children].find((entry) => entry.dataset.confirmationId === row.dataset.confirmationId);
@@ -226,13 +267,21 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     if (selection && nextControl instanceof HTMLTextAreaElement) nextControl.setSelectionRange(...selection);
   }
 
+  function replaceItems(items) {
+    if (!keepSettled || busy || JSON.stringify(items) === JSON.stringify(current)) return;
+    current = items;
+    paintKeepingFocus();
+  }
+
   paint();
   return {
     panel,
+    get pendingCount() { return denied ? 0 : next ? undefined : current?.length; },
     get updating() { return busy; },
     get version() { return revision; },
     replaceItems,
     focus(id) { focusId = id; reveal(); },
-    refresh() { if (read && panel.isConnected && !busy && !reading) load(); },
+    pause,
+    refresh(reopen = false) { if (read) load(undefined, reopen); },
   };
 }

@@ -28,6 +28,7 @@ pub struct Config {
     pub relay: RelayConfig,
     pub openpeon: OpenPeonConfig,
     pub clients: ClientsConfig,
+    pub dispatch: crate::kanban::routing::Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

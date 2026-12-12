@@ -12,9 +12,11 @@ use uuid::Uuid;
 use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
 mod popup;
+pub(crate) mod routing;
 mod settle;
 mod shared;
 pub use popup::open as open_popup;
+pub use routing::Tier as DispatchTier;
 pub(crate) use settle::ExecutionChecks;
 pub(crate) use shared::valid_node;
 pub use shared::{bridge_info, run_bridge};
@@ -82,6 +84,46 @@ pub enum Command {
         #[arg(long)]
         node: Option<String>,
     },
+    /// Continue an active card with another verified Executor.
+    Reassign {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        note: String,
+    },
+    /// Preview or confirm a graded Executor assignment for the card's next stage.
+    Route {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, value_enum, default_value = "assign")]
+        action: routing::Action,
+        /// Read the recommendation and live target without making changes.
+        #[arg(long)]
+        preview: bool,
+        /// Reuse this ID when retrying an assignment whose reply was lost.
+        #[arg(long)]
+        request_id: Option<Uuid>,
+        /// Thread returned by preview. Required to confirm any action.
+        #[arg(long, required_unless_present = "preview")]
+        expected_thread: Option<Uuid>,
+        #[command(flatten)]
+        #[serde(flatten)]
+        choice: routing::Choice,
+    },
+    /// Read the effective Workbench dispatch defaults and tier criteria.
+    DispatchPolicy,
+    /// Read dispatch and review-return counts for visible cards.
+    DispatchStats,
     /// Update progress, report a blocker, submit work, or close after review.
     Update {
         id: u64,
@@ -189,7 +231,7 @@ pub(crate) struct Owner {
     pub node: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Executor {
     pub thread: Uuid,
     pub title: String,
@@ -223,6 +265,7 @@ struct Delivery {
 
 enum NoticeKind {
     Assignment,
+    Continuation,
     Update(Status),
     Retirement,
 }
@@ -234,6 +277,12 @@ struct Event {
     kind: String,
     state: Status,
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_address: Option<agent_message::Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_executor: Option<Executor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<routing::Receipt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -367,15 +416,25 @@ impl Task {
         self.history.push(Event {
             at: now(),
             actor: actor.title.clone(),
+            actor_address: actor.thread.map(|_| actor.message_sender().address),
+            previous_executor: None,
             kind: kind.into(),
             state: self.state,
             note,
+            dispatch: None,
         });
+    }
+
+    fn latest_dispatch(&self) -> Option<&routing::Receipt> {
+        self.history
+            .iter()
+            .rev()
+            .find_map(|event| event.dispatch.as_ref())
     }
 
     fn latest_update(&self) -> Option<&Event> {
         self.history.iter().rev().find(|entry| {
-            entry.kind == "updated"
+            matches!(entry.kind.as_str(), "updated" | "status-corrected")
                 && entry
                     .note
                     .as_ref()
@@ -525,16 +584,15 @@ impl Task {
         }
         let previous = self.state;
         if let Some(next) = state.filter(|next| *next != previous) {
-            let execution = !primary;
+            let execution = !primary || self.executor.is_none();
             let allowed = match (self.state, next) {
                 (
                     Status::Todo | Status::InProgress | Status::Blocked,
-                    Status::InProgress | Status::Blocked | Status::Review,
+                    Status::InProgress | Status::Blocked,
                 ) if execution => true,
+                (Status::Todo | Status::InProgress | Status::Blocked, Status::Review) => primary,
                 (Status::Review, Status::Done) => primary,
-                (Status::Blocked | Status::Review, Status::InProgress) if primary => {
-                    self.executor.is_some() && note.is_some()
-                }
+                (Status::Blocked | Status::Review, Status::InProgress) if primary => note.is_some(),
                 _ => false,
             };
             if !allowed {
@@ -610,13 +668,17 @@ fn edit(
     })
 }
 
-fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
+pub(crate) fn lock_task(paths: &Paths, id: u64) -> Result<std::fs::File, String> {
     state_file::lock(
         &paths
             .state_dir
             .join("kanban")
             .join(format!("task-{id}.lock")),
     )
+}
+
+pub(crate) fn on_task_connector(paths: &Paths) -> Result<bool, String> {
+    shared::is_connector(paths)
 }
 
 fn dispatch(
@@ -698,12 +760,12 @@ fn dispatch_notice(
         {
             Ok(())
         } else {
-            envelope.queue(thread)
+            envelope.queue(paths, server, thread)
         }
     } else if notice.sender_thread == Some(thread) {
         Ok(())
     } else {
-        direction::queue(&thread.to_string(), &notice_body(&task, notice))
+        direction::queue_verified(paths, server, thread, &notice_body(&task, notice), None)
     };
     if result.is_err() {
         return Ok(task);
@@ -761,6 +823,18 @@ fn task_notice(
         NoticeKind::Assignment => (
             Content::TaskAssigned { task: reference },
             assignment_text(task),
+            assignment_instruction(task.id),
+            "\n\n",
+        ),
+        NoticeKind::Continuation => (
+            Content::TaskAssigned { task: reference },
+            format!(
+                "Continue the existing task in its current state.\n\n{}",
+                task.history
+                    .last()
+                    .and_then(|entry| entry.note.as_deref())
+                    .unwrap_or(""),
+            ),
             assignment_instruction(task.id),
             "\n\n",
         ),
@@ -851,19 +925,53 @@ fn update_instruction(id: u64) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct HostCommand {
+    client_pid: u32,
+    command: Command,
+}
+
+pub(crate) fn run_on_host(
+    paths: &Paths,
+    server: &ServerIdentity,
+    peer: u32,
+    params: Value,
+) -> Result<Value, String> {
+    let request: HostCommand = serde_json::from_value(params).map_err(|error| error.to_string())?;
+    // Equal PIDs take the normal CLI path. The supplied PID only decides
+    // execution placement. The kernel peer always determines authorization.
+    if request.client_pid == peer {
+        return Ok(Value::Null);
+    }
+    let actor = direction::kanban_peer_actor(paths, server, peer)?;
+    run_command(paths, Some(server), request.command, actor)
+}
+
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
     let server = ServerIdentity::discover().ok();
+    if let Some(result) = direction::caller_rpc(
+        paths,
+        server.as_ref(),
+        "kanban.run",
+        json!({ "client_pid": std::process::id(), "command": &command }),
+    )? && !result.is_null()
+    {
+        return Ok(result);
+    }
     let actor = direction::kanban_actor(paths, server.as_ref())?;
+    run_command(paths, server.as_ref(), command, actor)
+}
+
+fn run_command(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    command: Command,
+    actor: Actor,
+) -> Result<Value, String> {
     if shared::routes_command(paths, &command)? {
         return shared::proxy(paths, shared::Request::command(actor, command));
     }
-    run_as(
-        paths,
-        command,
-        actor,
-        server.as_ref(),
-        shared::Inputs::default(),
-    )
+    run_as(paths, command, actor, server, shared::Inputs::default())
 }
 
 pub fn read_operator(
@@ -1346,7 +1454,142 @@ fn run_as(
         value["retrospective"] = Value::Null;
         Ok(value)
     };
+    let handoff_note = match &command {
+        Command::Reassign { note, .. } => Some(text(note, 6000, "a handoff note")?),
+        _ => None,
+    };
     match command {
+        Command::DispatchPolicy => Ok(json!(routing::Policy::load(paths)?)),
+        Command::DispatchStats => Ok(routing::stats(&load()?, &actor)),
+        Command::Route {
+            id,
+            revision,
+            pane,
+            node,
+            action,
+            preview,
+            request_id,
+            expected_thread,
+            choice,
+        } => {
+            if !preview && expected_thread.is_none() {
+                return Err(
+                    "preview the dispatch and confirm with the returned expected thread".into(),
+                );
+            }
+            let _lock = if preview { None } else { Some(lock(id)?) };
+            let board = load()?;
+            let task = board
+                .tasks
+                .get(&id)
+                .filter(|task| task.primary(&actor))
+                .ok_or("only this task's direction owner can route it")?;
+            let target_node = shared::target_node(node.as_deref(), &actor)?;
+            let plan = choice.plan(&routing::Policy::load(paths)?)?;
+            if !preview
+                && let Some(receipt) = task
+                    .history
+                    .iter()
+                    .filter_map(|event| event.dispatch.as_ref())
+                    .find(|receipt| Some(receipt.request_id) == request_id)
+            {
+                if receipt.from_revision == revision
+                    && receipt.action == action
+                    && receipt.node == target_node.unwrap_or("local")
+                    && receipt.plan == plan
+                    && receipt.pane == pane
+                    && expected_thread.is_none_or(|thread| receipt.thread == thread)
+                {
+                    return as_json(task.clone());
+                }
+                return Err("this dispatch request ID already belongs to another decision".into());
+            }
+            if task.revision != revision {
+                return Err(
+                    "task changed; run kanban show and retry with the current revision".into(),
+                );
+            }
+            if matches!(task.state, Status::Done | Status::Backlog) {
+                return Err("choose an unfinished task with a direction owner".into());
+            }
+            let owner = task.owner.as_ref().expect("verified task Owner");
+            let target = match inputs.dispatch {
+                Some(target) => target,
+                None if target_node.is_none() => {
+                    routing::Target::inspect(paths, tmux()?, Some(owner.direction), &pane)?
+                }
+                None => {
+                    return Err("the target node has not verified its dispatch capabilities".into());
+                }
+            };
+            let mut executor = target.executor.clone();
+            executor.node = target_node.map(str::to_owned);
+            if expected_thread.is_some_and(|thread| executor.thread != thread) {
+                return Err("the selected pane contains a different Executor thread".into());
+            }
+            if executor.direction.is_none()
+                || (executor.node == owner.node && executor.direction != Some(owner.direction))
+            {
+                return Err("the selected Executor does not belong to the task direction".into());
+            }
+            board.ensure_executor_available(&executor, Some(id))?;
+            let same = task
+                .executor
+                .as_ref()
+                .is_some_and(|old| old.node == executor.node && old.thread == executor.thread);
+            match (action, task.executor.as_ref(), same) {
+                (routing::Action::Assign, None, _) | (routing::Action::Resume, Some(_), true) => {}
+                (routing::Action::Reassign, Some(old), false) => {
+                    if task.pending_notices().any(|notice| notice.to == Destination::WindowSubagent)
+                        || shared::has_pending_executor_handoff(paths, &board, id, old.thread)?
+                    {
+                        return Err("the current Executor still has an undelivered Workbench notice; finish delivery before reassignment".into());
+                    }
+                    if old.node.is_some() || owner.node.is_some() {
+                        return Err("reassignment requires the current Owner and Executor on the board node to verify all pending confirmations and queued work".into());
+                    }
+                    let server = tmux()?;
+                    if crate::confirmations::Board::new(paths, server).has_open_task_confirmation(id)? {
+                        return Err("resolve or skip this task's pending confirmations and finish their delivery before changing its Executor".into());
+                    }
+                    direction::verify_dispatch_release(paths, server, old.thread)?;
+                }
+                _ => return Err("choose Assign for a new card, Resume for the current Executor, or Reassign for a different Executor".into()),
+            }
+            if preview {
+                return Ok(target.preview(&plan, action));
+            }
+            let receipt = routing::Receipt {
+                actual: target.verify(&plan.selected)?,
+                plan,
+                action,
+                node: target_node.unwrap_or("local").into(),
+                thread: executor.thread,
+                pane,
+                request_id: request_id.unwrap_or_else(Uuid::new_v4),
+                from_revision: revision,
+                previous_tier: task.latest_dispatch().map(|receipt| receipt.plan.tier),
+                previous_executor: (action == routing::Action::Reassign)
+                    .then(|| task.executor.clone())
+                    .flatten(),
+            };
+            let task = edit(&path, id, revision, Some(&executor), |task| {
+                if action != routing::Action::Resume {
+                    task.executor = Some(executor.clone());
+                    task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
+                }
+                task.record(&actor, "dispatch-routed", None);
+                task.history
+                    .last_mut()
+                    .expect("just recorded dispatch")
+                    .dispatch = Some(receipt);
+                Ok(true)
+            })?;
+            if action == routing::Action::Resume {
+                return as_json(task);
+            }
+            as_json(dispatch(&path, paths, server, task)?)
+        }
         Command::List {
             state,
             before,
@@ -1408,6 +1651,9 @@ fn run_as(
                     (ActorRole::Observer, _) if actor.node.is_none() => {
                         confirmations.for_task(id, None)?
                     }
+                    (ActorRole::Owner | ActorRole::Worker, _) => {
+                        confirmations.for_task(id, None)?
+                    }
                     (_, Some(thread)) => confirmations.for_task(id, Some(&thread.to_string()))?,
                     _ => Vec::new(),
                 };
@@ -1418,7 +1664,9 @@ fn run_as(
             }
             Ok(value)
         }
-        Command::Directions => Ok(json!({ "directions": direction::kanban_directions(tmux()?)? })),
+        Command::Directions => {
+            Ok(json!({ "directions": direction::ready_kanban_directions(paths, tmux()?)? }))
+        }
         Command::Executors { .. } => {
             Ok(json!({ "executors": direction::kanban_executors(paths, tmux()?)? }))
         }
@@ -1504,6 +1752,7 @@ fn run_as(
                 if target_node.is_some() {
                     return Err("the target machine has not verified its Owner".into());
                 }
+                direction::kanban_owner_thread(paths, tmux()?, direction)?;
                 shared::local_owner(tmux()?, direction)?
             };
             owner.session.clear();
@@ -1524,6 +1773,13 @@ fn run_as(
             revision,
             pane,
             node,
+        }
+        | Command::Reassign {
+            id,
+            revision,
+            pane,
+            node,
+            note: _,
         } => {
             let _lock = lock(id)?;
             let task = load()?
@@ -1531,6 +1787,12 @@ fn run_as(
                 .remove(&id)
                 .filter(|task| task.primary(&actor))
                 .ok_or("only this task's direction owner can delegate it")?;
+            if handoff_note.is_none() && task.executor.is_some() {
+                return Err(
+                    "use kanban route --action reassign or kanban reassign to change this task's current Executor"
+                        .into(),
+                );
+            }
             let owner = task.owner.as_ref().ok_or("task is unassigned")?;
             let target_node = shared::target_node(node.as_deref(), &actor)?;
             let executor = if let Some(executor) = inputs.executor {
@@ -1547,15 +1809,56 @@ fn run_as(
                 }
                 direction::kanban_executor(paths, tmux()?, owner.direction, &pane)?
             };
+            if handoff_note.is_some() {
+                let previous = task
+                    .executor
+                    .as_ref()
+                    .ok_or("assign an Executor before continuing the task")?;
+                if previous.thread == executor.thread && previous.node == executor.node {
+                    return Err("choose a different Executor to continue the task".into());
+                }
+                if previous.node.is_some()
+                    && task
+                        .pending_notices()
+                        .any(|entry| entry.to == Destination::WindowSubagent)
+                {
+                    return Err("deliver the old Executor's pending notices before continuing on a different session".into());
+                }
+                if let Some(server) = server {
+                    if crate::confirmations::Board::new(paths, server)
+                        .has_open_task_confirmation(id)?
+                    {
+                        return Err("resolve or skip the task's pending confirmations before changing its Executor".into());
+                    }
+                }
+                if previous.node.is_some() && !inputs.previous_executor_checked {
+                    return Err("check the old Executor's paired node for pending confirmations before continuing".into());
+                }
+            }
             let task = edit(&path, id, revision, Some(&executor), |task| {
                 if task.state == Status::Done {
                     return Err("this task is complete".into());
                 }
-                task.state = Status::Todo;
-                task.record(&actor, "delegated", Some(executor.title.clone()));
+                let kind = if let Some(note) = handoff_note {
+                    let previous = task.executor.clone().expect("checked previous Executor");
+                    task.record(
+                        &actor,
+                        "executor-reassigned",
+                        Some(format!("{} → {}\n\n{note}", previous.title, executor.title,)),
+                    );
+                    task.history
+                        .last_mut()
+                        .expect("recorded handoff")
+                        .previous_executor = Some(previous);
+                    NoticeKind::Continuation
+                } else {
+                    task.state = Status::Todo;
+                    task.record(&actor, "delegated", Some(executor.title.clone()));
+                    NoticeKind::Assignment
+                };
                 task.clear_executor_notices();
                 task.executor = Some(executor.clone());
-                task.notify(Destination::WindowSubagent, &actor, NoticeKind::Assignment);
+                task.notify(Destination::WindowSubagent, &actor, kind);
                 Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
@@ -1655,6 +1958,56 @@ mod task_list_tests {
     use super::*;
 
     #[test]
+    fn direct_owner_can_submit_and_close_own_work_without_executor_notices() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.json");
+        let direction = Uuid::new_v4();
+        let mut actor = Actor {
+            role: ActorRole::Owner,
+            direction: Some(direction),
+            thread: Some(Uuid::new_v4()),
+            title: "Owner".into(),
+            node: None,
+        };
+        let owner = Owner {
+            direction,
+            name: actor.title.clone(),
+            session: String::new(),
+            node: None,
+        };
+        let mut task = create_task(
+            &path,
+            &actor,
+            "Self-run",
+            "Details",
+            None,
+            Some((owner, None)),
+        )
+        .unwrap();
+        actor.direction = Some(Uuid::new_v4());
+        assert!(
+            task.update(&actor, Some(Status::InProgress), None, false)
+                .is_err()
+        );
+        actor.direction = Some(direction);
+        for (state, note) in [
+            (Status::InProgress, None),
+            (Status::Blocked, Some("Waiting for evidence")),
+            (Status::Review, Some("Verified initial behavior")),
+            (Status::InProgress, Some("Check the device too")),
+            (Status::Review, Some("Device verified")),
+            (Status::Done, Some("Accepted")),
+        ] {
+            assert!(
+                task.update(&actor, Some(state), note.map(str::to_owned), false)
+                    .unwrap()
+            );
+            assert_eq!(task.state, state);
+            assert!(task.pending_notices().next().is_none());
+        }
+    }
+
+    #[test]
     fn executor_reports_and_owner_feedback_route_to_the_assigned_machines() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("board.json");
@@ -1687,7 +2040,7 @@ mod task_list_tests {
             node: executor.node.clone(),
         };
 
-        let mut task = create_task(
+        let task = create_task(
             &path,
             &owner_actor,
             "First",
@@ -1696,13 +2049,18 @@ mod task_list_tests {
             Some((owner.clone(), None)),
         )
         .unwrap();
+        let mut task = edit(&path, task.id, task.revision, Some(&executor), |task| {
+            task.executor = Some(executor.clone());
+            Ok(true)
+        })
+        .unwrap();
         assert!(
             task.update(&owner_actor, Some(Status::InProgress), None, false)
                 .is_err()
         );
         assert!(
             task.update(
-                &owner_actor,
+                &executor_actor,
                 Some(Status::Review),
                 Some("Result".into()),
                 false
@@ -1710,11 +2068,6 @@ mod task_list_tests {
             .is_err()
         );
 
-        let mut task = edit(&path, task.id, task.revision, Some(&executor), |task| {
-            task.executor = Some(executor.clone());
-            Ok(true)
-        })
-        .unwrap();
         let second = create_task(
             &path,
             &owner_actor,
@@ -1766,17 +2119,19 @@ mod task_list_tests {
         )
         .unwrap();
         assert_eq!(task.state, Status::Todo);
-        task.update(
-            &executor_actor,
-            Some(Status::Review),
-            Some("Verified".into()),
-            false,
-        )
-        .unwrap();
+        task.update(&executor_actor, None, Some("Verified".into()), false)
+            .unwrap();
         assert_eq!(
             json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "owner-host"
         );
+        task.update(
+            &owner_actor,
+            Some(Status::Review),
+            Some("Reviewing the submitted result".into()),
+            false,
+        )
+        .unwrap();
         assert!(
             task.update(
                 &executor_actor,

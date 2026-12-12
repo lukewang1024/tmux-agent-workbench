@@ -33,8 +33,10 @@ the new task for you after the current assignment closes, or assign another Exec
 
 When you receive a new Workbench Task assignment, open it with
 `tmux-agent-workbench kanban show ID`. Use its current revision with
-`kanban update` to record progress, blockers and results. Submit finished
-work as `review` with evidence. Mark blockers as `blocked` with the next
+`kanban update` to record progress, blockers and results. Carry out the work
+on the card assigned to you. Submit finished
+work with an evidence note so the Owner can move it to `review` and close it.
+Mark blockers as `blocked` with the next
 required action. Updates notify the Owner recorded on the shared card,
 including when that Owner runs on another machine.
 

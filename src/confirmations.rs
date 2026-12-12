@@ -87,7 +87,7 @@ impl Confirmation {
         self.participants.iter().any(|agent| agent.thread == thread)
     }
 
-    fn needs_attention(&self) -> bool {
+    pub(crate) fn needs_attention(&self) -> bool {
         self.skipped_at.is_none()
             && self
                 .resolution
@@ -105,6 +105,8 @@ pub struct Page {
 
 pub struct Board {
     directory: PathBuf,
+    paths: Paths,
+    server: ServerIdentity,
 }
 
 fn now_ms() -> u64 {
@@ -126,6 +128,8 @@ impl Board {
     pub fn new(paths: &Paths, server: &ServerIdentity) -> Self {
         Self {
             directory: paths.state_dir.join("confirmations").join(&server.key),
+            paths: paths.clone(),
+            server: server.clone(),
         }
     }
 
@@ -154,6 +158,12 @@ impl Board {
         }
         let message = clean_message(message)?;
         let participants = direction::confirmation_participants(paths, server)?;
+        // Serialize an answer request with local assignment changes, so the
+        // outgoing Executor cannot create a request after the handoff check.
+        let _task_lock = match task_id {
+            Some(id) if !kanban::on_task_connector(paths)? => Some(kanban::lock_task(paths, id)?),
+            _ => None,
+        };
         let shared_task = match task_id {
             Some(id) => {
                 kanban::require_confirmation_requester(paths, server, id, &participants[0].thread)?
@@ -186,6 +196,13 @@ impl Board {
             board.insert(item.id, item.clone());
             Ok(item)
         })
+    }
+
+    pub(crate) fn has_open_task_confirmation(&self, task: u64) -> Result<bool, String> {
+        Ok(self
+            .load()?
+            .values()
+            .any(|item| item.task_id == Some(task) && item.needs_attention()))
     }
 
     pub(crate) fn for_task(
@@ -419,7 +436,7 @@ impl Board {
                     );
                     Some((
                         agent,
-                        scope.spawn(move || envelope.queue(thread)),
+                        scope.spawn(move || envelope.queue(&self.paths, &self.server, thread)),
                     ))
                 })
                 .collect();

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { WebSocket } from 'ws';
 import { Auth } from '../auth.mjs';
 import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
+import { directionForest } from '../public/direction-forest.js';
 import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
-import { Failure, Store } from '../state.mjs';
+import { Failure, readJson, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 async function scratch(t) {
@@ -326,6 +329,7 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     request(method, args) {
       if (method === 'catalog') return { hostedSubdirectionCreation: capable, snapshotAvailable: true,
         agents: launches.length ? [executor] : [] };
+      if (method === 'launch-options') return { providers: [{ id: 'codex', managed: true }] };
       assert.equal(method, 'add-subdirection');
       launches.push(args);
       return { pane: hostedPane, paneId: hostedPane.pane };
@@ -366,6 +370,293 @@ test('hosted subdirections validate the exact Owner and are included in its clos
     controller.abort();
     try { await connector; } finally { await server.close(); }
   }
+});
+
+test('automatic close archives only verified completed Executors until they are dismissed', { timeout: 15_000 }, async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const roster = () => readJson(join(store.directory, 'direction-roster.json'), []);
+  const webOrigin = 'https://workbench.example';
+  store.writeKeys([{ id: 'owner' }]);
+  const cookie = new Auth(store, new URL(webOrigin)).issueSession('owner').split(';')[0];
+  const member = (index, title, options = {}) => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: randomUUID(), title, kind: 'codex',
+    direction: 'direction', state: 'done', canClose: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index }, ...options,
+  });
+  const owner = member(1, 'Owner', { expert: true });
+  const other = member(2, 'Other Owner', { expert: true, direction: 'other' });
+  const first = member(3, 'First Executor');
+  const second = member(4, 'Second Executor', { state: 'idle',
+    pane: { key: '1.2.4.4', pane: '%4', directionSubowner: true, directionComplete: true } });
+  const manual = member(5, 'Manual close');
+  const otherExecutor = member(6, 'Other Executor', { direction: 'other' });
+  const parent = member(7, 'Parent', { pane: { key: '1.2.7.4', pane: '%7', directionSubowner: true } });
+  const child = member(8, 'Running child', { state: 'working',
+    pane: { key: '1.2.8.4', pane: '%8', directionParent: parent.pane.pane } });
+  const idle = member(9, 'Idle Executor', { state: 'idle' });
+  const agents = new Map([owner, other, first, second, manual, otherExecutor, parent, child, idle]
+    .map((agent) => [agent.id, agent]));
+  const cards = [{ id: 150, state: 'review', executor: { thread: first.thread } }];
+  const closed = [];
+  const endedAt = 2000;
+  let kanbanAvailable = true;
+  let changeOnBoardRead;
+  let pendingBoard;
+  const local = {
+    cleanup() {}, close() {}, directionAssignments: async () => [],
+    kanbanBridgeInfo: () => ({ socket: join(path, 'gateway.sock'), marker: join(path, 'gateway.json') }),
+    kanbanCall: () => ({ deliveries: [] }),
+    request(method, { agent, pane, thread, archivedKind } = {}) {
+      switch (method) {
+        case 'catalog': return { snapshotAvailable: true, agents: [...agents.values()] };
+        case 'kanban':
+          if (!kanbanAvailable) throw new Error('Task board unavailable');
+          if (changeOnBoardRead) agents.set(first.id, changeOnBoardRead);
+          if (pendingBoard) {
+            pendingBoard.started.resolve();
+            return pendingBoard.reply.promise;
+          }
+          return { tasks: cards };
+        case 'close-target': {
+          const record = agents.get(agent);
+          assert.equal(pane, record.pane.key);
+          closed.push(agent);
+          if (agent === first.id) {
+            const saved = roster().find(({ id }) => id === agent);
+            assert.equal(saved?.thread, first.thread);
+            assert.equal(saved.terminatedAt, undefined);
+            agents.delete(agent);
+          } else agents.set(agent, { ...record, exited: true, terminatedAt: endedAt });
+          return {};
+        }
+        case 'history':
+          assert.equal(archivedKind, 'codex');
+          assert.equal(thread, first.thread);
+          return { messages: [{ role: 'assistant', id: 1, text: 'Recorded result' }] };
+        case 'open': return { watch: 1, seq: 0, initial: '' };
+        case 'read': return { seq: 0 };
+        case 'close': return {};
+        default: assert.fail('Unexpected request ' + method);
+      }
+    },
+  };
+  const server = await startServer({ local, localName: 'Fixture', store, sharedTasks: true,
+    listen: '127.0.0.1:0', origin: webOrigin });
+  t.after(() => server.close());
+  const origin = 'http://127.0.0.1:' + server.address.port;
+  const get = (route) => fetch(origin + route, { headers: { cookie } });
+  const post = (route, body) => fetch(origin + route, {
+    method: 'POST', headers: { origin: webOrigin, cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ node: 'local', ...body }),
+  });
+  const workspace = async () => {
+    const reply = await get('/api/workspace');
+    const result = await reply.json();
+    assert.equal(reply.status, 200, result.error);
+    return result.nodes;
+  };
+  const close = ({ id: agent, pane }, options = { inactiveOnly: true }) =>
+    post('/api/close', { scope: 'agent', agent, pane: pane.key, ...options });
+  const history = ({ thread, terminatedAt }) => get('/api/history?' + new URLSearchParams({
+    agent: thread, thread, terminatedAt: String(terminatedAt),
+  }));
+  for (const agent of [owner, child, idle, first, { ...first, pane: second.pane }]) {
+    assert.equal((await close(agent)).status, 409, agent.title);
+  }
+  kanbanAvailable = false;
+  assert.equal((await close(second)).status, 503);
+  kanbanAvailable = true;
+  cards[0].state = 'done';
+  for (const changed of [
+    { ...first, state: 'working' },
+    { ...first, pane: { ...first.pane, directionParent: parent.pane.pane } },
+  ]) {
+    changeOnBoardRead = changed;
+    assert.equal((await close(first)).status, 409);
+    agents.set(first.id, first);
+  }
+  changeOnBoardRead = undefined;
+
+  const socket = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + first.pane.key,
+    { origin: webOrigin, headers: { cookie } });
+  try {
+    await once(socket, 'message');
+    const input = async (type) => {
+      const reply = once(socket, 'message');
+      socket.send(JSON.stringify({ type }));
+      return JSON.parse((await reply)[0]);
+    };
+    assert.deepEqual(await input('take'), { writable: true });
+    assert.equal((await close(first)).status, 409);
+    assert.deepEqual(await input('release'), { writable: false });
+
+    pendingBoard = { started: Promise.withResolvers(), reply: Promise.withResolvers() };
+    const automatic = close(first);
+    await pendingBoard.started.promise;
+    assert.match((await input('take')).error, /already closing/);
+    assert.deepEqual(closed, []);
+    assert.deepEqual(roster(), []);
+    pendingBoard.reply.resolve({ tasks: cards });
+    pendingBoard = undefined;
+    assert.equal((await automatic).status, 200);
+  } finally {
+    pendingBoard?.reply.resolve({ tasks: cards });
+    socket.terminate();
+  }
+
+  const firstObservation = await workspace();
+  assert.ok(!firstObservation[0].terminatedAgents.some(({ id }) => id === first.id));
+  await delay(2100);
+  const verified = await workspace();
+  assert.ok(verified[0].terminatedAgents.some(({ id }) => id === first.id));
+  assert.equal((await close(parent)).status, 409, parent.title);
+
+  assert.equal((await close(second)).status, 200);
+  assert.equal((await close(otherExecutor)).status, 200);
+  const review = await (await close(manual, { previewAgent: true })).json();
+  assert.equal((await close(manual, { agentConfirmation: review.token })).status, 200);
+  assert.equal((await close(first)).status, 409);
+  assert.deepEqual(closed, [first.id, second.id, otherExecutor.id, manual.id]);
+  const nodes = await workspace();
+  assert.deepEqual(nodes[0].endedDirectionCounts, { [owner.id]: 2, [other.id]: 1 });
+  const tree = directionForest(nodes, [], () => false);
+  const ownerChildren = tree.find(({ agent }) => agent.id === owner.id).children;
+  assert.deepEqual(ownerChildren.filter(({ agent }) => agent.terminatedAt).map(({ agent }) => agent.id).sort(),
+    [first.id, second.id]);
+  assert.equal(ownerChildren.find(({ agent }) => agent.id === parent.id).children[0].agent.id, child.id);
+  const archivedFirst = ownerChildren.find(({ agent }) => agent.id === first.id).agent;
+  const archiveReply = await history(archivedFirst);
+  const archive = await archiveReply.json();
+  assert.equal(archiveReply.status, 200, archive.error);
+  assert.equal(archive.messages[0].text, 'Recorded result');
+
+  assert.equal((await post('/api/direction-roster/dismiss', { agent: first.thread, terminatedAt: archivedFirst.terminatedAt })).status, 200);
+  assert.equal((await workspace())[0].endedDirectionCounts[owner.id], 1);
+  const dismissAll = () => post('/api/direction-roster/dismiss-ended', { agent: owner.id }).then((reply) => reply.json());
+  assert.deepEqual(await dismissAll(), { dismissed: 1, skipped: 0 });
+  assert.deepEqual(await dismissAll(), { dismissed: 0, skipped: 0 });
+  const [after] = await workspace();
+  assert.deepEqual(after.endedDirectionCounts, { [other.id]: 1 });
+  assert.ok(after.agents.some(({ id, exited }) => id === child.id && !exited));
+});
+
+test('bulk dismissal rechecks Owner scope and exits without modifying tasks or retrying completed removals', async (t) => {
+  const path = await scratch(t);
+  const store = new Store(join(path, 'web'));
+  const peerConfig = store.enroll(store.issue('node', 'peer'));
+  store.enroll(store.issue('node', 'offline'));
+  store.markConnected(store.enrolled('offline'));
+  store.enroll(store.issue('node', 'revoked'));
+  store.markConnected(store.enrolled('revoked'));
+  const webOrigin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'user' },
+    { id: 'local-only', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'peer-only', grant: { role: 'operator', nodes: ['peer'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['local'] } },
+    { id: 'revoked-key' },
+  ]);
+  const auth = new Auth(store, new URL(webOrigin));
+  const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const owner = { id: 'owner', title: 'Owner', direction: 'direction', expert: true };
+  const other = { ...owner, id: 'other', title: 'Other Owner', direction: 'other-direction' };
+  const member = (id, extra) => ({ id, title: id, thread: id + '-thread', direction: owner.direction, ...extra });
+  const working = member('working', { state: 'working' });
+  const checking = member('checking', { state: 'unknown' });
+  const ended = member('ended');
+  const resumed = member('resumed');
+  const unrelated = member('unrelated', { direction: other.direction });
+  const close = (item) => ({ ...item, exited: true, terminatedAt: 2000 });
+  const assigned = (executorNode, executorThread, terminatedAt) => ({
+    ownerNode: 'local', ownerDirection: owner.direction, executorNode, executorThread,
+    executorTitle: executorThread, terminatedAt,
+  });
+  const assignments = [
+    assigned('peer', 'peer-ended', 2000), assigned('offline', 'offline-ended', 2000),
+    assigned('offline', 'offline-unverified'), assigned('revoked', 'revoked-ended', 2000),
+  ];
+  const task = { id: 144, title: 'Archived task', owner: { direction: owner.direction }, history: [{ kind: 'done' }] };
+  let archived = false;
+  let restarted = false;
+  let peerAvailable = false;
+  let onFreshCatalog;
+  const bridge = (name) => ({ socket: join(path, name + '.sock'), marker: join(path, name + '.json') });
+  const local = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => bridge('gateway'), kanbanCall: () => ({ deliveries: [] }),
+    async directionAssignments() { return assignments; },
+    request(method, args) {
+      if (method === 'kanban') return task;
+      assert.equal(method, 'catalog');
+      if (archived && args?.fresh) {
+        restarted = true;
+        const onRead = onFreshCatalog;
+        onFreshCatalog = undefined;
+        onRead?.();
+      }
+      const record = restarted ? { ...resumed, id: 'resumed-again', state: 'working' }
+        : archived ? close(resumed) : resumed;
+      return { snapshotAvailable: true, agents: [owner, other, working, checking,
+        archived ? close(ended) : ended, archived ? close(unrelated) : unrelated, record] };
+    },
+  };
+  const peer = {
+    cleanup() {}, close() {}, kanbanBridgeInfo: () => bridge('peer'), kanbanCall: () => ({}),
+    request(method, args) {
+      assert.equal(method, 'catalog');
+      return { snapshotAvailable: !args?.fresh || peerAvailable, agents: [] };
+    },
+  };
+  const server = await startServer({
+    local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin: webOrigin,
+  });
+  const origin = 'http://127.0.0.1:' + server.address.port;
+  peerConfig.gateway = origin;
+  const controller = new AbortController();
+  t.after(async () => {
+    controller.abort();
+    try { await connector; } finally { await server.close(); }
+  });
+  const connector = runConnector(peerConfig, peer, controller.signal, { sharedTasks: true });
+  const get = (route, user = 'user') => fetch(origin + route, { headers: { cookie: cookies.get(user) } })
+    .then((response) => response.json());
+  const dismiss = (agent = owner.id, user = 'user') => fetch(origin + '/api/direction-roster/dismiss-ended', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: webOrigin, cookie: cookies.get(user) },
+    body: JSON.stringify({ node: 'local', agent }),
+  });
+  await eventually(async () => (await get('/api/workspace')).nodes.some(({ id, state }) => id === 'peer' && state === 'online'));
+  archived = true;
+  const before = await eventually(async () => {
+    const { nodes } = await get('/api/workspace');
+    const gateway = nodes.find(({ id }) => id === 'local');
+    return gateway.terminatedAgents.some(({ id }) => id === resumed.id) && gateway;
+  });
+  assert.deepEqual(before.endedDirectionCounts, { [owner.id]: 5, [other.id]: 1 });
+  const onlyLocal = await get('/api/workspace', 'local-only');
+  assert.deepEqual(onlyLocal.nodes[0].endedDirectionCounts, { [owner.id]: 2, [other.id]: 1 });
+  const dismissalPath = join(store.directory, 'direction-dismissals.json');
+  assert.equal((await dismiss(owner.id, 'viewer')).status, 403);
+  assert.equal((await dismiss(owner.id, 'peer-only')).status, 403);
+  assert.equal((await dismiss(working.id)).status, 409);
+  onFreshCatalog = () => store.writeKeys(store.keys().filter(({ id }) => id !== 'revoked-key'));
+  assert.equal((await dismiss(owner.id, 'revoked-key')).status, 401);
+  await assert.rejects(readFile(dismissalPath), { code: 'ENOENT' });
+
+  assert.deepEqual(await (await dismiss(owner.id, 'local-only')).json(), { dismissed: 1, skipped: 1 });
+  onFreshCatalog = () => assert.equal(store.revokeNode('revoked'), true);
+  assert.deepEqual(await (await dismiss()).json(), { dismissed: 1, skipped: 1 });
+  peerAvailable = true;
+  const retries = await Promise.all([dismiss(), dismiss()].map(async (request) => (await request).json()));
+  assert.deepEqual(retries.sort((a, b) => b.dismissed - a.dismissed), [
+    { dismissed: 1, skipped: 0 }, { dismissed: 0, skipped: 0 },
+  ]);
+  assert.deepEqual(await (await dismiss()).json(), { dismissed: 0, skipped: 0 });
+
+  const { nodes } = await get('/api/workspace');
+  assert.deepEqual(nodes.find(({ id }) => id === 'local').endedDirectionCounts, { [other.id]: 1 });
+  const dismissals = JSON.parse(await readFile(dismissalPath, 'utf8'));
+  assert.deepEqual(dismissals.map(({ id }) => id).sort(), [ended.thread, 'offline-ended', 'peer-ended'].sort());
+  assert.deepEqual(await get('/api/kanban/144'), task);
 });
 
 test('Web task APIs scope queues by node and route linked confirmations to their assigned node', async (t) => {
@@ -489,4 +780,119 @@ test('Web task APIs scope queues by node and route linked confirmations to their
     controller.abort();
     try { await connection; } finally { await server.close(); }
   }
+});
+
+test('cross-node continuation checks the old node and resolves only the selected new Executor', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const oldThread = randomUUID();
+  const nextThread = randomUUID();
+  const nextDirection = randomUUID();
+  const actor = { role: 'owner', direction, thread: randomUUID(), title: 'Owner' };
+  const card = { id: 159, revision: 5, state: 'blocked',
+    owner: { direction }, executor: { thread: oldThread, node: 'old-node' } };
+  const command = { command: 'reassign', id: card.id, revision: card.revision,
+    pane: '%17', node: 'next-node', note: 'Use the new model for the remaining work' };
+  const localCalls = [];
+  const peerCalls = [];
+  let oldConfirmation = { id: randomUUID(), resolution: null };
+  let oldOnline = true;
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      localCalls.push(input);
+      if (input.command?.command === 'show') return card;
+      if (input.mode === 'pending') return { deliveries: [] };
+      return { ...card, executor: input.executor };
+    },
+  }, (node) => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      peerCalls.push({ node, ...input });
+      if (node === 'old-node') {
+        if (!oldOnline) throw new Failure(503, 'The previous Executor node is offline.');
+        return { items: [oldConfirmation] };
+      }
+      return { thread: nextThread, direction: nextDirection, title: 'Neon Executor', node: 'ignored' };
+    },
+  }), () => ['old-node', 'next-node'], directory);
+  t.after(() => shared.stop());
+  const input = { mode: 'run', actor, command };
+  await assert.rejects(shared.run({ ...input, actor: { ...actor, role: 'worker' } }), /current Owner/);
+  await assert.rejects(shared.run(input), /pending confirmations/);
+  assert.deepEqual(peerCalls, [{ node: 'old-node', mode: 'confirmations', task: card.id }]);
+  assert.ok(!localCalls.some((call) => call.command?.command === 'reassign'));
+
+  oldOnline = false;
+  await assert.rejects(shared.run(input), /previous Executor node is offline/);
+  oldOnline = true;
+  oldConfirmation = { ...oldConfirmation, resolution: { message: 'Approved', awaitingDelivery: [] } };
+  const result = await shared.run(input);
+  assert.equal(result.state, 'blocked');
+  assert.deepEqual(result.executor, {
+    thread: nextThread, direction: nextDirection, title: 'Neon Executor', node: 'next-node',
+  });
+  assert.deepEqual(peerCalls.at(-1), { node: 'next-node', mode: 'executor', pane: '%17' });
+  assert.equal(localCalls.find((call) => call.command?.command === 'reassign').previous_executor_checked, true);
+});
+
+test('graded routing checks the task ACL and obtains settings from the target connector', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const thread = randomUUID();
+  const requestId = randomUUID();
+  const observation = { executor: { thread, direction }, idle: true, models: [],
+    actual: { cli: 'codex', model: 'gpt-6.1-terra', effort: 'high', speed: 'standard' } };
+  const calls = [];
+  let recorded = false;
+  let deny = false;
+  let old = false;
+  let pumps = 0;
+  const local = {
+    async kanbanCall(input) {
+      if (input.mode === 'pending') { pumps++; return { deliveries: [] }; }
+      calls.push(['local', input]);
+      if (input.mode === 'dispatch-authorize') {
+        if (deny) throw new Failure(403, 'Only the Owner can route.');
+        return { recorded };
+      }
+      return input;
+    },
+  };
+  const gateway = new SharedTasks(local, (node) => ({
+    request(method, input) {
+      assert.equal(method, 'kanban-call');
+      requirePeerTaskCall(input, node);
+      calls.push([node, input]);
+      if (old) throw new Failure(400, 'Unsupported peer task operation.');
+      return observation;
+    },
+  }), () => [], directory);
+  t.after(() => gateway.stop());
+  const identity = { role: 'owner', title: 'Owner', direction, thread };
+  const command = { command: 'route', id: 123, revision: 8, node: 'next', pane: '%42',
+    action: 'assign', expectedThread: thread, requestId, tier: 'terra', reason: 'Review the evidence.' };
+  const input = { mode: 'run', actor: identity, command, dispatch: { actual: 'spoofed from caller' } };
+  deny = true;
+  await assert.rejects(gateway.run(input, 'source'), /Only the Owner/);
+  assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [['local', 'dispatch-authorize']]);
+  old = true;
+  deny = false;
+  await assert.rejects(gateway.run(input, 'source'), /Update the target Workbench Connector and Core/);
+  assert.equal(calls.splice(0).some(([, call]) => call.mode === 'run'), false);
+  old = false;
+  const result = await gateway.run(input, 'source');
+  assert.deepEqual(result.dispatch, observation);
+  assert.equal(result.actor.node, 'source');
+  assert.deepEqual(calls.splice(0).map(([node, call]) => [node, call.mode]), [
+    ['local', 'dispatch-authorize'], ['next', 'dispatch-target'], ['local', 'run'],
+  ]);
+  recorded = true;
+  const retry = await gateway.run(input, 'source');
+  assert.equal(retry.dispatch, undefined);
+  assert.deepEqual(calls.map(([node, call]) => [node, call.mode]), [['local', 'dispatch-authorize'], ['local', 'run']]);
+  recorded = false;
+  await eventually(() => pumps > 0);
+  const beforeResume = pumps;
+  await gateway.run({ ...input, command: { ...command, action: 'resume' } }, 'source');
+  assert.equal(pumps, beforeResume);
 });

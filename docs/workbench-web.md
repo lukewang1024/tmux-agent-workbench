@@ -435,22 +435,26 @@ flowchart TD
 
 ### Messages between Agents
 
-Workbench uses a versioned JSON envelope for direction assignments and reports,
-task assignments, updates and retirement requests, and confirmation answers.
-The envelope carries `version`, a stable message `id`, a `type`, `sender` and
-`recipient` addresses, and Markdown `body`. Task events include the task ID and
-the revision that generated them. A confirmation answer references the original
-confirmation and includes its question. Pending confirmation requests remain
-in the conversation's activity panel.
+Workbench uses a versioned envelope for Agent setup, direction assignments
+and reports, task notifications, confirmation answers, handoffs, and automatic
+split tickets. Core writes exactly one `[Workbench message] {JSON}` line at the
+start of the prompt, then a newline and the Markdown body. The JSON carries
+`version`, a stable message `id`, a namespaced `type`, and `sender` and `recipient`
+addresses. Type-specific fields include task IDs and revisions, or the original
+confirmation ID and question. A startup message can omit `recipient.thread`
+while the Agent is launching. Pending confirmation requests remain in the
+conversation's activity panel.
 
 Core derives addresses from verified Workbench participants. It checks
 task permissions and revisions in Kanban, binds paired operations to the
-connector's machine, and resolves the live recipient before queueing. Codex
-accepts text, so Workbench projects the JSON metadata onto the first
-`[Workbench message]` line and writes the Markdown body below it. Web uses
-the type to select a card and omits the protocol fields from the visible body.
-The text projection carries display context. Commands and APIs independently
-enforce permissions when applying a change.
+connector's machine, and resolves the live recipient before queueing. The
+gateway checks the first line and selects a card by `type`. Instructions in
+the header remain available to the Agent and are omitted from the card.
+The body can contain blank lines, older labels, and examples of the protocol.
+A valid envelope with an unrecognized type gets a generic display card with
+no protocol actions. Invalid headers and unsupported versions remain ordinary
+message text. Commands and APIs independently enforce permissions when applying
+a change.
 
 Pending task deliveries retain the same ID across retries. A paired connector
 records a receipt when the queue accepts delivery and acknowledges later
@@ -460,9 +464,11 @@ task or confirmation record shows the applied result. Queueing and saving the
 receipt are separate operations, so a crash between them can cause a retry.
 Use the current task revision or confirmation ID when applying an instruction.
 
-The shared Tasks bridge carries the legacy text alongside the envelope so
-older connector cores can continue to receive tasks during an upgrade. Web
-still reads the legacy formats from stored history and older connectors.
+The shared Tasks bridge retains the legacy text alongside task envelopes so
+older connector cores can receive them during an upgrade. Executor handoff
+notifications retain their legacy bridge format and are encoded for chat on
+the receiving Core. The gateway also recognizes older Workbench message formats
+from stored history and older connectors.
 
 ## Verify a local checkout
 

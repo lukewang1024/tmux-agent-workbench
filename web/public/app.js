@@ -1,9 +1,10 @@
 import { directionDescendants, directionForest, hasTransferredExecutor } from './direction-forest.js?v=WORKBENCH_CACHE_VERSION';
 import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_VERSION';
-import { DirectionMemberKind, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
+import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { mountChatQuestion } from './chat-question.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
 import { historyQuote, parseQuotedPrompt, quotedImage, quotedPrompt, quoteRole } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
@@ -11,11 +12,13 @@ import { bindChatSpeed } from './chat-speed.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatSession, sameChatTarget } from './chat-session.js?v=WORKBENCH_CACHE_VERSION';
 import { ChatState, chatFeatures, isWorkbenchInbox, normalizeHistoryMessage, workbenchMessage, workbenchMessageSender } from './chat-state.js?v=WORKBENCH_CACHE_VERSION';
 import { bindComposerFocus } from './composer-focus.js?v=WORKBENCH_CACHE_VERSION';
+import { mountFavorites } from './favorites.js?v=WORKBENCH_CACHE_VERSION';
 import { imagePreview, mountComposerImages } from './composer-images.js?v=WORKBENCH_CACHE_VERSION';
 import { mountCreationProgress } from './creation-progress.js?v=WORKBENCH_CACHE_VERSION';
 import { monitorGateway } from './connection.js?v=WORKBENCH_CACHE_VERSION';
 import { blockedDirectionExecutors, directionConversations } from './direction-chats.js?v=WORKBENCH_CACHE_VERSION';
-import { bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { dispatchForm } from './dispatch-form.js?v=WORKBENCH_CACHE_VERSION';
+import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VERSION';
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
@@ -25,9 +28,9 @@ import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
 import { mountToolDetails, paintMessageTools } from './message-tools.js?v=WORKBENCH_CACHE_VERSION';
-import { canCreateDirection, canCreateExecutor, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
-import { kanbanAssignee, kanbanBoard, kanbanTaskDetails, kanbanTaskHref,
-  taskAssigneeNode, taskHref } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
+import { canCreateDirection, newAgentForm } from './new-agent-form.js?v=WORKBENCH_CACHE_VERSION';
+import { kanbanAssignee, kanbanBoard, kanbanCard, kanbanTaskDetails, kanbanTaskHref,
+  taskAssigneeNode, taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { modelPickerOption, mountPicker } from './picker.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin, sessionPinKey } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { mountNotifications } from './notifications.js?v=WORKBENCH_CACHE_VERSION';
@@ -36,9 +39,10 @@ import { completionFromHash, findCompletionAgent } from './push-route.js?v=WORKB
 import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
+import { mountUsageSettings } from './usage-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
-import { mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
+import { changeSelection, matchesSelection, mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTaskList, taskSortOptions } from './task-list.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSideTerminal, TerminalView } from './terminal.js?v=WORKBENCH_CACHE_VERSION';
@@ -54,7 +58,6 @@ const { language, messages } = WORKBENCH_LOCALE;
 const autoSizeComposer = CSS.supports('field-sizing', 'content');
 const appVersion = 'WORKBENCH_CACHE_VERSION';
 const plurals = new Intl.PluralRules(language);
-const percentage = new Intl.NumberFormat(language, { style: 'percent' });
 const kanbanTime = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
 const messageTime = new Intl.DateTimeFormat(language, { timeStyle: 'short' });
 const messageTimeExact = new Intl.DateTimeFormat(language, { year: 'numeric', month: 'short', day: 'numeric',
@@ -90,6 +93,7 @@ const sessionViewKey = 'workbench.session-view';
 const mobile = window.matchMedia(singleColumnQuery);
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
+const paintChatQuestion = mountChatQuestion(byId('chat-question'), { t, openTerminal: openActiveTerminal, answer: answerChatQuestion });
 const chatScroll = mountScrollableContainer(byId('history'), { fadeBelow: true, followBottom: true });
 const workspace = byId('workspace');
 const agentGroups = byId('groups');
@@ -108,9 +112,13 @@ fileMarkdown.validateLink = (href) => markdown.validateLink(href) || (/^file:/i.
 let linkMode = linkPreference();
 const kanbanEmptyLanesKey = 'workbench.kanban.show-empty-lanes';
 const unfoldedTurnsKey = 'workbench.chat.unfolded-turns';
+const largeTouchButtonsKey = 'workbench.appearance.large-touch-buttons';
 let showEmptyKanbanLanes = false;
 let unfoldedTurns = defaultUnfoldedTurns;
 try { showEmptyKanbanLanes = localStorage.getItem(kanbanEmptyLanesKey) === 'true'; } catch {}
+try {
+  document.documentElement.toggleAttribute('data-large-touch-buttons', localStorage.getItem(largeTouchButtonsKey) === 'true');
+} catch {}
 try {
   const saved = localStorage.getItem(unfoldedTurnsKey);
   if (saved !== null && /^\d+$/.test(saved) && Number.isSafeInteger(Number(saved))) unfoldedTurns = Math.max(1, Number(saved));
@@ -150,12 +158,15 @@ const agentSortOptions = {
 };
 
 const states = ['blocked', 'done', 'working', 'idle'];
+const sessionStates = [...states, 'unknown'];
 const stateRoles = { blocked: 'alert', done: 'info', working: 'warning', idle: 'accent', unknown: 'muted' };
 const stateAnsi = { blocked: 1, done: 4, working: 3, idle: 2 };
 
 let signedIn = false;
 let accessRole = 'owner';
 let accessView = null;
+let accessNodes = null;
+let activityGrant;
 let localAccess = true;
 const canWrite = () => accessRole !== 'viewer';
 
@@ -167,12 +178,27 @@ function applyAccess(session) {
   if (!session?.authenticated) return;
   accessView = viewFor(session);
   accessRole = session.role || 'owner';
-  localAccess = !session.nodes || session.nodes.includes('local');
+  const nodes = session.nodes?.slice().sort();
+  const grant = JSON.stringify([accessView, accessRole, nodes]);
+  const grantChanged = grant !== activityGrant;
+  if (grantChanged) {
+    activityGrant = grant;
+    accessNodes = nodes ? new Set(nodes) : null;
+    clearActivityAccess();
+  }
+  localAccess = !accessNodes || accessNodes.has('local');
   document.documentElement.dataset.workbenchAccess = accessRole;
   byId('settings-account').hidden = session.loopback === true;
   byId('settings-passkey-management').hidden = accessRole !== 'owner';
   byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
+  if (grantChanged && signedIn) {
+    usageSettings.update();
+    favorites.availabilityChanged();
+    const activity = chatActivityContext();
+    chatQueue.setTarget(activity.queue ? activity.target : null, activity.queue);
+    paintChatActivity(activity);
+  }
 }
 
 let directSession = false;
@@ -205,9 +231,11 @@ let pendingWorkspaceView;
 const selection = new Map();
 const selectedPane = new Map();
 const workspaceChanges = new WorkspaceChanges();
-const hiddenStates = new Set();
-const hiddenMachines = new Set();
-const hiddenSessionStates = new Set();
+const selectedAgentStates = new Set();
+const selectedMachines = new Set();
+const selectedSessionStates = new Set();
+const selectedTaskStates = new Set();
+const legacyHiddenMachines = new Set();
 let onlyUnsent = false;
 let unsentPaintScheduled = false;
 let agentTreeMode;
@@ -219,8 +247,12 @@ const pendingPinOrder = new Map();
 const chatState = new ChatState(() => localStorage, refreshUnsentAgents);
 const chatSession = new ChatSession();
 const chatActivityTrigger = byId('chat-activity');
-const chatTerminalButton = byId('chat-provider-terminal');
+const chatHeaderTerminal = byId('chat-header-terminal');
+const chatMenu = byId('chat-menu');
+const detailBar = chatHeaderTerminal.parentElement;
+const chatTerminalMinimumWidth = 360;
 const confirmationBoards = new Map();
+const activityTaskReads = new Map();
 let openChatActivity;
 let openKanbanBoard;
 let taskSelection;
@@ -230,7 +262,7 @@ let kanbanConfirmationReturn;
 let visibleConfirmationContext;
 const chatQueue = mountChatQueue({
   t,
-  read: (target) => api(pathWith('/api/chat-queue', target)),
+  read: (target, signal) => api(pathWith('/api/chat-queue', target), 'GET', null, signal),
   changed: paintChatActivity,
   renderItem: renderQueuedMessage,
 });
@@ -253,7 +285,14 @@ const terminalView = new TerminalView(terminalPanel, {
   reportError: toast,
 });
 let suppressHoldClick = false;
-const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast });
+const favoriteTrigger = byId('favorites-trigger');
+const favorites = mountFavorites(favoriteTrigger, {
+  dialog: overlay, api, t, notify: toast, canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
+  show: (panel) => anchoredSheet(favoriteTrigger, t('favorites'), panel),
+  close: mainSheet.close,
+  isOpen: () => mainSheet.isOpen && mainSheet.invoker === favoriteTrigger,
+});
+const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites });
 const rightPanelElement = byId('link-panel');
 const detailElement = byId('detail');
 const rightPanel = mountRightPanel(rightPanelElement, byId('toggle-link-panel'), {
@@ -272,10 +311,20 @@ const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: close
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
 const brandingSettings = mountBrandingSettings(settingsDialog, { api, t, canEdit: () => accessRole === 'owner' });
+const usageSettings = mountUsageSettings(settingsDialog, {
+  api, t, language, canRead: () => signedIn && localAccess, canWrite: () => localAccess && canWrite(),
+});
 const stateFilters = mountStateFilters(byId('state-filter-slot'), {
-  onToggle(group, state) {
+  showAll: t('showAll'),
+  onChange(group, state) {
     if (group === 'machine') {
-      if (!hiddenMachines.delete(state)) hiddenMachines.add(state);
+      // Translate old exclusions only when the user edits the machine filter.
+      // Until then, newly discovered machines still follow the old preference.
+      if (legacyHiddenMachines.size) {
+        for (const { id } of scopedMachines()) selectedMachines.add(id);
+        legacyHiddenMachines.clear();
+      }
+      changeSelection(selectedMachines, state);
       saveWorkspaceOptions();
       if (route === 'kanban') {
         taskList.render();
@@ -285,20 +334,18 @@ const stateFilters = mountStateFilters(byId('state-filter-slot'), {
       return;
     }
     if (group === 'message') {
-      onlyUnsent = !onlyUnsent;
+      onlyUnsent = state !== undefined && !onlyUnsent;
       saveWorkspaceOptions();
       paintStateFilters();
       paintCollection();
       return;
     }
-    if (route === 'kanban') return taskList.toggleState(state);
-    const exclusions = route === 'sessions' ? hiddenSessionStates : hiddenStates;
-    if (!exclusions.delete(state)) exclusions.add(state);
-    if (route === 'sessions') paintWorkspace();
-    else {
-      paintStateFilters();
-      refresh(true);
-    }
+    const selected = route === 'kanban' ? selectedTaskStates : route === 'sessions' ? selectedSessionStates : selectedAgentStates;
+    changeSelection(selected, state);
+    saveWorkspaceOptions();
+    if (route === 'kanban') taskList.render();
+    else paintWorkspace();
+    if (route === 'agents') refresh(true);
   },
 });
 const toolDetails = mountToolDetails(byId('tool-detail'), {
@@ -334,10 +381,11 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   openRecord: openSearchResult,
   machines: scopedMachines,
   canSearchTasks: () => localAccess,
-  taskScope: () => JSON.stringify([taskMachineScope(), [...hiddenMachines].sort()]),
+  taskScope: () => JSON.stringify([taskMachineScope(), [...selectedMachines].sort(), [...legacyHiddenMachines].sort()]),
   readTasks(scopeKey) {
-    const [node, hidden] = JSON.parse(scopeKey);
+    const [node, selected, hidden] = JSON.parse(scopeKey);
     const query = new URLSearchParams(node === 'all' ? {} : { node });
+    for (const id of selected) query.append('showMachine', id);
     for (const id of hidden) query.append('hideMachine', id);
     return api('/api/kanban/index' + (query.size ? '?' + query : ''));
   },
@@ -352,7 +400,7 @@ const appSettings = mountSettings(settingsDialog, {
   onOpen() {
     configureSettings();
     brandingSettings.refresh();
-    if (localAccess) loadUsage();
+    usageSettings.open();
     if (!byId('settings-account').hidden && accessRole === 'owner') loadKeys();
     pushSettings.refresh();
   },
@@ -369,7 +417,7 @@ const composerImages = mountComposerImages(byId('attach-image'), byId('image-pic
   onError: toast,
 });
 const taskList = mountTaskList(byId('task-rows'), {
-  t,
+  t, selectedStates: selectedTaskStates,
   read: () => api('/api/tasks'),
   includesTask,
   writePin: (id, pinned) => api('/api/tasks/' + id + '/pin', 'POST', { pinned }),
@@ -416,6 +464,7 @@ function sessionMarker(key, value) {
 
 function nextAuthGeneration() {
   authGeneration++;
+  clearActivityAccess();
   reconnectWorkspace = false;
   sessionRequests.abort();
   sessionRequests = new AbortController();
@@ -435,7 +484,7 @@ async function api(path, method = 'GET', payload = null, signal) {
     throw new DOMException('', 'AbortError');
   }
   const generation = authGeneration;
-  const timeout = AbortSignal.timeout(path === '/api/usage' ? 27_000 : 13_000);
+  const timeout = AbortSignal.timeout(path.startsWith('/api/usage') ? 27_000 : 13_000);
   const ensureCurrent = () => {
     signal?.throwIfAborted();
     if (!logout && generation !== authGeneration) throw new DOMException('', 'AbortError');
@@ -483,6 +532,7 @@ function placeConnectionOverlay() {
 function setDisconnected(value) {
   if (disconnected === value) return;
   disconnected = value;
+  favorites.availabilityChanged();
   if (value) {
     hideTooltip();
     notifications.hide();
@@ -496,7 +546,6 @@ function setDisconnected(value) {
   }
   connectionOverlay.hidden = !value;
   disconnectedSignOut.hidden = !signedIn || directSession;
-  chatTerminalButton.disabled = value;
   paintChatActivity();
   if (route === 'agents' && supportsChat()) paintComposer();
 }
@@ -553,6 +602,7 @@ function pathWith(path, query) {
 }
 
 function showSheet(title, contents, { navigation = false, wide = false, ...options } = {}) {
+  closeChatActivity();
   workspaceSearch.close();
   pickerSheet.close();
   byId('sheet-title').textContent = title;
@@ -576,6 +626,7 @@ function actionSheet(title, actions, anchor, trigger, { position } = {}) {
 }
 
 function closeSheet() {
+  closeChatActivity();
   if (kanbanTaskSheet.isOpen) {
     kanbanTaskSheet.close();
     setKanbanTaskLocation(null);
@@ -616,7 +667,7 @@ function unsentKey(item) {
 }
 
 function matchesUnsent(item) {
-  return !hiddenStates.has(item.state) && chatState.hasUnsent(unsentKey(item));
+  return matchesSelection(selectedAgentStates, item.state) && chatState.hasUnsent(unsentKey(item));
 }
 
 function refreshUnsentAgents() {
@@ -754,8 +805,18 @@ function selectWorkspaceLocation(url) {
   const previousExpansion = options.sidebarExpansion ?? (pendingWorkspaceView?.sessions && pendingWorkspaceView);
   restoreSidebarExpansion(savedExpansion ?? previousExpansion ?? undefined);
   if (!savedExpansion && previousExpansion) saveSidebarExpansion();
-  hiddenMachines.clear();
-  for (const id of Array.isArray(options.hiddenMachines) ? options.hiddenMachines : []) hiddenMachines.add(id);
+  const explicitMachines = Array.isArray(options.selectedMachines);
+  for (const [target, saved, valid] of [
+    [selectedMachines, options.selectedMachines],
+    [legacyHiddenMachines, explicitMachines ? undefined : options.hiddenMachines],
+    [selectedAgentStates, options.selectedAgentStates, states],
+    [selectedSessionStates, options.selectedSessionStates, sessionStates],
+    [selectedTaskStates, options.selectedTaskStates, taskStates],
+  ]) {
+    target.clear();
+    if (!Array.isArray(saved)) continue;
+    for (const value of saved) if (typeof value === 'string' && value && (!valid || valid.includes(value))) target.add(value);
+  }
   agentTreeMode = ['unified', 'machines'].includes(options.agentTreeMode) ? options.agentTreeMode : undefined;
   onlyUnsent = options.onlyUnsent === true;
   opened = false;
@@ -872,7 +933,11 @@ function paintHeader() {
 }
 
 function saveWorkspaceOptions() {
-  writeWorkspaceOptions(accessView, { hiddenMachines: [...hiddenMachines], agentTreeMode, onlyUnsent });
+  writeWorkspaceOptions(accessView, {
+    ...(legacyHiddenMachines.size ? { hiddenMachines: [...legacyHiddenMachines] } : { selectedMachines: [...selectedMachines] }),
+    selectedAgentStates: [...selectedAgentStates], selectedSessionStates: [...selectedSessionStates],
+    selectedTaskStates: [...selectedTaskStates], agentTreeMode, onlyUnsent,
+  });
 }
 
 function saveSidebarExpansion() {
@@ -882,17 +947,18 @@ function saveSidebarExpansion() {
   });
 }
 
-function scopedMachines() {
-  return machines.filter(({ id }) => !hiddenMachines.has(id));
-}
+const machineFilterActive = () => Boolean(selectedMachines.size || legacyHiddenMachines.size);
+const matchesMachine = (id) => matchesSelection(selectedMachines, id) && !legacyHiddenMachines.has(id);
+
+function scopedMachines() { return machines.filter(({ id }) => matchesMachine(id)); }
 
 function includesTask(task) {
-  return task.node === null || !hiddenMachines.has(task.node || 'local');
+  return task.node === null || matchesMachine(task.node || 'local');
 }
 
 function taskMachineScope() {
   const visible = scopedMachines();
-  return hiddenMachines.size && visible.length === 1 ? visible[0].id : 'all';
+  return machineFilterActive() && visible.length === 1 && visible[0].state !== 'pending' ? visible[0].id : 'all';
 }
 
 function agentTreeLayout() {
@@ -984,32 +1050,34 @@ function records(machine) {
     const pinned = (machine.sidebar?.pinnedSessions || []).map((id) => sessions.get(id)).filter(Boolean)
       .map((item) => ({ ...item, pinOrderKey: sessionPinKey(item) }));
     return {
-      rows: ids.map((id) => sessions.get(id)).filter((session) => session && !hiddenSessionStates.has(session.state || 'unknown')),
-      pinned: (edit ? placePin(pinned, edit) : pinned).filter((session) => !hiddenSessionStates.has(session.state || 'unknown')),
+      rows: ids.map((id) => sessions.get(id)).filter((session) => session && matchesSelection(selectedSessionStates, session.state || 'unknown')),
+      pinned: (edit ? placePin(pinned, edit) : pinned).filter((session) => matchesSelection(selectedSessionStates, session.state || 'unknown')),
     };
   }
   const agents = new Map((machine.agents || []).map((item) => [item.id, withMachine(item, machine)]));
   const ordered = machine.pinnedAgents || [];
-  const pinned = (edit ? placePin(ordered, edit) : ordered).map((item) => withMachine(item, machine));
+  const pinned = (edit ? placePin(ordered, edit) : ordered)
+    .filter((item) => matchesSelection(selectedAgentStates, item.state)).map((item) => withMachine(item, machine));
   const pinsById = new Map(pinned.map((item) => [item.id, item]));
   const pinnedMembers = new Map();
   const rows = [];
   let team;
   let heading;
-  for (const item of machine.sidebar?.agentRows || [...agents.values()].filter(({ state }) => !hiddenStates.has(state))) {
+  for (const item of machine.sidebar?.agentRows || agents.values()) {
     if (item.group !== undefined) {
       heading = item;
       team = undefined;
       continue;
     }
+    const agent = agents.get(item.id);
+    const matching = agent && matchesSelection(selectedAgentStates, agent.state);
     if (!item.worker) {
       const pin = pinsById.get(item.id);
       if (pin && item.team) pin.team = item.team;
-      team = item.team && { id: item.id, pinned: Boolean(pin), open: expandedTeams.has(machine.id + '/' + item.id) };
+      team = matching && item.team && { id: item.id, pinned: Boolean(pin), open: expandedTeams.has(machine.id + '/' + item.id) };
     }
-    const agent = agents.get(item.id);
-    if (!agent || pinsById.has(item.id)) continue;
-    const row = { ...agent, ...item };
+    if (!matching || pinsById.has(item.id)) continue;
+    const row = { ...agent, ...item, ...(selectedAgentStates.size && !team && { worker: undefined }) };
     if (item.worker && team) {
       if (!team.open) continue;
       if (team.pinned) {
@@ -1030,18 +1098,22 @@ function revealTeam(key) {
   saveSidebarExpansion();
 }
 
+function executorOwner(node, agent, pane = agent?.pane) {
+  const assignment = agent?.thread && agent.direction && !isDirectionOwner(agent)
+    && directionAssignments.find((entry) => entry.executorNode === node
+      && entry.executorThread === (agent.taskThread || agent.thread) && entry.executorDirection === agent.direction);
+  if (assignment) return { node: assignment.ownerNode, direction: assignment.ownerDirection };
+  if (pane?.directionHostOwner) return { node: pane.directionHostOwner, direction: agent?.direction || pane.direction };
+}
+
 function revealSelectedTeam(machine, selected) {
   if (!selected.startsWith(machine.id + '/')) return;
   const member = machine.agents?.find((item) => recordKey(withMachine(item, machine)) === selected);
   if (!member || machine.pinnedAgents?.some((pin) => pin.id === member.id)) return;
-  if (member.pane?.directionHostOwner) {
-    const assignment = directionAssignments.find((entry) => entry.executorNode === machine.id
-      && entry.executorThread === member.thread && entry.executorDirection === member.direction);
-    const parentNode = assignment?.ownerNode || member.pane.directionHostOwner;
-    const parentDirection = assignment?.ownerDirection || member.direction;
-    const parent = machines.find(({ id }) => id === parentNode)?.agents?.find((item) =>
-      isDirectionOwner(item) && item.direction === parentDirection);
-    if (parent) revealTeam(parentNode + '/' + parent.id);
+  const parent = executorOwner(machine.id, member);
+  if (parent) {
+    const owner = liveDirectionOwner(machines.find(({ id }) => id === parent.node), parent);
+    if (owner) revealTeam(parent.node + '/' + owner.id);
   }
   let owner;
   for (const { id, group, team, worker } of machine.sidebar?.agentRows || []) {
@@ -1093,8 +1165,9 @@ function paintWorkspace({ revealDirection = false } = {}) {
 }
 
 function paintStateFilters() {
-  const group = { key: 'machine', label: t('machines'), entries: machines.map((machine) => ({
-    state: machine.id, name: machine.name, enabled: !hiddenMachines.has(machine.id),
+  const active = machineFilterActive();
+  const group = { key: 'machine', label: t('machines'), active, entries: machines.map((machine) => ({
+    state: machine.id, name: machine.name, selected: active && matchesMachine(machine.id),
     color: machine.state === 'online' ? 'var(--state-idle)' : 'var(--muted)',
   })) };
   if (route === 'kanban') {
@@ -1103,13 +1176,13 @@ function paintStateFilters() {
   }
   const sessionView = route === 'sessions';
   const nodes = scopedMachines().filter((machine) => machine.snapshotAvailable);
-  const exclusions = sessionView ? hiddenSessionStates : hiddenStates;
-  const entries = (sessionView ? [...states, 'unknown'] : states).map((state) => {
+  const selected = sessionView ? selectedSessionStates : selectedAgentStates;
+  const entries = (sessionView ? sessionStates : states).map((state) => {
     const count = nodes.reduce((sum, machine) => sum + (sessionView
       ? (machine.sessions?.filter((item) => (item.state || 'unknown') === state).length ?? 0)
       : (machine.sidebar?.stats?.find((item) => item.state === state)?.count
         ?? machine.agents?.filter((item) => item.state === state).length ?? 0)), 0);
-    return { state, name: stateNames[state] || stateNames.unknown, count, color: stateToken(state, nodes[0]), enabled: !exclusions.has(state) };
+    return { state, name: stateNames[state] || stateNames.unknown, count, color: stateToken(state, nodes[0]), selected: selected.has(state) };
   });
   const filters = [group, { key: 'state', label: t(sessionView ? 'sessionStates' : 'agentStates'), entries }];
   if (route === 'agents') {
@@ -1126,7 +1199,7 @@ function paintStateFilters() {
     }
     filters.push({ key: 'message', label: t('agentMessageFilters'), entries: [{
       state: 'unsent', name: t('onlyUnsentAgents'), count: pending.size, color: 'var(--warn)',
-      enabled: onlyUnsent, filtering: onlyUnsent,
+      selected: onlyUnsent,
     }] });
   }
   stateFilters.render(filters);
@@ -1178,7 +1251,7 @@ function itemMenu(container, open, actions = container) {
     openContextMenu(event, trigger, (anchor) => open(anchor, trigger));
   }, (pressed) => container.classList.toggle('is-pressed', pressed));
   const trigger = button('', 'row-action item-menu', show);
-  trigger.dataset.tooltip = t('itemActions');
+  trigger.dataset.tooltip = t('moreActions');
   trigger.setAttribute('aria-label', trigger.dataset.tooltip);
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
@@ -1234,16 +1307,10 @@ const closeLabels = {
   window: ['closeWindow', 'confirmWindowClose'],
   session: ['closeSession', 'confirmSessionClose'],
 };
-
-function agentCloseWarning({ node, agent, pane }) {
-  const machine = machines.find((machine) => machine.id === node);
-  const record = machine?.state === 'online' && !machine.catalogStale
-    && [...(machine.agents || []), ...(machine.pinnedAgents || [])]
-      .find((item) => item.id === agent && item.pane?.key === pane && !item.exited && !item.stale);
-  if (record?.state === 'idle' || record?.state === 'done') return null;
-  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked' };
-  return t(warnings[record?.state] || 'closeAgentChecking');
-}
+const closeRoleLabels = {
+  [AgentRole.Owner]: ['closeOwner', 'askCloseOwner'],
+  [AgentRole.Executor]: ['closeExecutor', 'askCloseExecutor'],
+};
 
 async function closeWorkspaceRecord(payload) {
   const agent = payload.scope === 'agent';
@@ -1277,29 +1344,104 @@ async function closeWorkspaceRecord(payload) {
   }
 }
 
-function confirmClose(title, machine, payload, { direction = false, risk = null, plan = null } = {}) {
-  const agent = payload.scope === 'agent';
+function chooseExecutorDisposition(target, label, review, payload, options) {
+  let disposition = 'keep-all';
+  const choices = [
+    ['keep-all', 'keepCloseExecutors', 'keepCloseExecutorsDetail', review.executorCount],
+    ['close-done', 'closeCompletedExecutors', 'closeCompletedExecutorsDetail', review.completedCount],
+    ['close-all', 'closeAllExecutors', 'closeAllExecutorsDetail', review.executorCount],
+  ].map(([value, title, detail, count]) => {
+    const row = choice(t(title), t(detail, { count }), () => {
+      disposition = value;
+      for (const [key, option] of choices) option.setAttribute('aria-current', String(key === disposition));
+    });
+    row.setAttribute('aria-current', String(value === disposition));
+    row.disabled = value === 'close-done' && count === 0;
+    if (value === 'close-all') row.classList.add('danger');
+    return [value, row];
+  });
+  const cancel = button(t('cancel'), 'secondary', closeSheet);
+  const submit = button(label, 'secondary danger', () => {
+    submit.disabled = true;
+    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token, executorDisposition: disposition });
+  });
+  showSheet(t('chooseCloseExecutors'), [
+    target, make('p', 'sheet-copy', t('closeExecutorsChoicesHint')),
+    ...choices.map(([, row]) => row), sheetActions(cancel, submit),
+  ], options);
+  cancel.focus();
+}
+
+async function showAgentClose(title, machine, payload, action, question) {
+  const options = { anchor: mainSheet.anchor, trigger: mainSheet.invoker };
+  const label = t(action);
+  const heading = t(question);
+  const target = make('p', 'sheet-target', title + ' · ' + machine);
+  const details = make('div', 'close-agent-review');
+  const pending = make('p', 'sheet-copy', t('checkingAgentClose'));
+  details.append(pending);
+  details.tabIndex = 0;
+  const cancel = button(t('cancel'), 'secondary', closeSheet);
+  let review;
+  const submit = button(label, 'secondary danger', () => {
+    if (review.executorCount) return chooseExecutorDisposition(target, label, review, payload, options);
+    submit.disabled = true;
+    return closeWorkspaceRecord({ ...payload, agentConfirmation: review.token });
+  });
+  submit.disabled = true;
+  showSheet(heading, [target, details, sheetActions(cancel, submit)], options);
+  cancel.focus();
+  try { review = await api('/api/close', 'POST', { ...payload, previewAgent: true }); }
+  catch (error) {
+    if (pending.isConnected && mainSheet.isOpen) pending.textContent = error.message;
+    return;
+  }
+  if (!pending.isConnected || !mainSheet.isOpen) return;
+  const warnings = { working: 'closeAgentWorking', blocked: 'closeAgentBlocked', idle: null, done: null };
+  const risk = Object.hasOwn(warnings, review.state) ? warnings[review.state] : 'closeAgentChecking';
+  const copy = [make('p', 'sheet-copy', t(risk || 'confirmAgentClose'))];
+  if (review.taskCount === undefined) copy.push(make('p', 'sheet-copy', t('closeAgentTasksUnavailable')));
+  if (review.taskCount > 0) {
+    const heading = make('p', 'sheet-copy', t('closeAgentUnfinishedTasks', { count: review.taskCount }));
+    heading.id = 'close-agent-tasks-heading';
+    const cards = review.tasks || [];
+    const totals = new Map();
+    for (const task of cards) totals.set(task.state, (totals.get(task.state) || 0) + 1);
+    if (totals.size > 1) {
+      heading.append(make('small', 'close-agent-state-summary', [...totals].map(([state, count]) =>
+        taskStateLabel(t, state) + ' ' + count).join(' · ')));
+    }
+    const tasks = make('ul', 'sheet-copy close-agent-tasks');
+    tasks.setAttribute('aria-labelledby', heading.id);
+    for (const task of cards) {
+      const item = make('li');
+      const state = make('span', 'kanban-task-state', taskStateLabel(t, task.state));
+      state.dataset.state = task.state;
+      item.append(make('span', '', '#' + task.id + ' ' + task.title), state);
+      tasks.append(item);
+    }
+    copy.push(heading, tasks);
+  }
+  details.replaceChildren(...copy);
+  if (review.executorCount) submit.textContent = t('continueAgentClose');
+  submit.disabled = false;
+}
+
+function confirmClose(title, machine, payload, { direction = false, plan = null } = {}) {
   const group = payload.scope === 'window' || payload.scope === 'session';
   const [action, warning] = closeLabels[payload.scope];
-  const label = t(direction && agent ? 'closeDirection' : action);
+  const label = t(action);
   const executorCount = plan?.executorCount || 0;
   const cancel = button(t('cancel'), 'secondary', closeSheet);
-  const submit = button(executorCount ? label : risk ? t('closeAgentAnyway') : label, 'secondary danger', async () => {
+  const submit = button(label, 'secondary danger', async () => {
     submit.disabled = true;
     let confirmed = plan;
     if (direction && !confirmed) {
       try { confirmed = await api('/api/close', 'POST', { ...payload, previewDirection: true }); }
       catch (error) { submit.disabled = false; toast(error.message); return; }
       if (!mainSheet.isOpen || !form.isConnected) return;
-      const warning = agent ? agentCloseWarning(payload) : null;
-      if (confirmed.executorCount || warning) {
-        confirmClose(title, machine, payload, { direction, risk: warning, plan: confirmed });
-        return;
-      }
-    } else if (agent && !risk && !confirmed) {
-      const warning = agentCloseWarning(payload);
-      if (warning) {
-        confirmClose(title, machine, payload, { risk: warning });
+      if (confirmed.executorCount) {
+        confirmClose(title, machine, payload, { direction, plan: confirmed });
         return;
       }
     }
@@ -1321,23 +1463,20 @@ function confirmClose(title, machine, payload, { direction = false, risk = null,
   });
   const form = sheetActions(cancel, submit);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
-  const copy = [];
-  if (executorCount) copy.push(make('p', 'sheet-copy', t('confirmCloseExecutors', { count: executorCount })));
-  if (risk || !executorCount) copy.push(make('p', 'sheet-copy', risk || t(payload.linked ? 'confirmLinkedWindowClose' : warning)));
-  showSheet(executorCount ? t('confirmDirectionCloseAgain') : risk ? t('confirmAgentCloseAgain') : label,
-    [target, ...copy, form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
+  const copy = executorCount ? t('confirmCloseExecutors', { count: executorCount })
+    : t(payload.linked ? 'confirmLinkedWindowClose' : warning);
+  showSheet(executorCount ? t('confirmDirectionCloseAgain') : label,
+    [target, make('p', 'sheet-copy', copy), form], { anchor: mainSheet.anchor, trigger: mainSheet.invoker });
   cancel.focus();
 }
 
-function closeChoice(title, machine, payload, allowed, exited = false, direction = false) {
-  const row = choice(t(direction && payload.scope === 'agent' ? 'closeDirection' : closeLabels[payload.scope][0]),
+function closeChoice(title, machine, payload, allowed, { exited = false, direction = false, role } = {}) {
+  const [action, question] = payload.scope === 'agent' ? (closeRoleLabels[role] || ['closeAgent', 'askCloseAgent'])
+    : closeLabels[payload.scope];
+  const row = choice(t(action),
     allowed ? '' : t(exited ? 'agentExited' : 'closeIdleOnly'),
-    () => {
-      if (payload.scope === 'agent' && !direction && !agentCloseWarning(payload)) {
-        return closeWorkspaceRecord({ ...payload, inactiveOnly: true });
-      }
-      return confirmClose(title, machine, payload, { direction });
-    });
+    () => payload.scope === 'agent' ? showAgentClose(title, machine, payload, action, question)
+      : confirmClose(title, machine, payload, { direction }));
   row.prepend(glyph('close'));
   row.classList.add('danger');
   row.disabled = !allowed;
@@ -1347,7 +1486,7 @@ function closeChoice(title, machine, payload, allowed, exited = false, direction
 function moveDestinations(item, machine) {
   if (!canWrite() || item.sessionRecord || !item.canMove || machine.state !== 'online') return [];
   const assignment = directionAssignments.find((entry) =>
-    entry.executorNode === machine.id && entry.executorThread === item.thread
+    entry.executorNode === machine.id && entry.executorThread === (item.taskThread || item.thread)
     && entry.executorDirection === item.direction && (entry.active || executorPlacements)
     && Number.isSafeInteger(entry.revision));
   const ownerNode = assignment?.ownerNode ?? machine.id;
@@ -1387,7 +1526,7 @@ async function moveAgent(item, machine, destination) {
       const { task, revision, ownerNode, ownerDirection, executorDirection } = destination.assignment;
       request.destinationNode = destination.node;
       request.transfer = { task, revision, ownerNode, ownerDirection, executorDirection,
-        thread: item.thread, requestId: crypto.randomUUID() };
+        thread: item.taskThread || item.thread, requestId: crypto.randomUUID() };
     }
     await api('/api/move-agent', 'POST', request).catch((error) => {
       if (error.code !== 'agent-handoff-pending' && ![502, 504].includes(error.status)) throw error;
@@ -1434,11 +1573,27 @@ async function dismissTerminated(item, machine, cascade) {
   }
 }
 
+async function dismissEndedRecords(item, machine) {
+  closeSheet();
+  try {
+    const { dismissed, skipped } = await api('/api/direction-roster/dismiss-ended', 'POST', {
+      node: machine.id, agent: item.id,
+    });
+    toast(skipped ? t('dismissEndedRecordsPartial', { dismissed, skipped })
+      : dismissed ? t('dismissEndedRecordsDone', { count: dismissed }) : t('dismissEndedRecordsEmpty'));
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    await refresh(true);
+  }
+}
+
 function openTerminatedHistory(item, trigger) {
   const transcript = make('div', 'archived-transcript');
   const status = make('p', 'sheet-copy');
   status.setAttribute('role', 'status');
-  const context = { node: item.node, agent: item.thread, thread: item.thread, terminatedAt: item.terminatedAt };
+  const context = { node: item.node, agent: item.thread, thread: item.thread,
+    ...(item.task ? { task: item.task } : { terminatedAt: item.terminatedAt }) };
   let before;
   const older = button(t('olderArchivedMessages'), 'secondary', load);
   older.hidden = true;
@@ -1458,9 +1613,17 @@ function openTerminatedHistory(item, trigger) {
       }));
       if (!transcript.isConnected) return;
       const rows = page.messages.map((message) => {
-        const { role, text, time, images, id, tools, skills } = normalizeHistoryMessage(message);
+        const record = normalizeHistoryMessage(message);
+        const { role, text, time, images, id, tools, skills } = record;
         const skillLinks = skills && historySkillLinks(skills, id, context, trigger);
         if (role === 'skill') return skillLinks;
+        const notice = workbenchMessage(record, null, [], t);
+        if (notice) {
+          const card = make('article', 'message archived-message');
+          paintWorkbenchHistoryCard(card, notice, record, { linkSender: false });
+          if (skillLinks) card.append(skillLinks);
+          return card;
+        }
         const row = make('article', 'archived-message');
         const heading = make('div', 'subheading', role === 'user' ? t('archivedUser') : t('archivedAgent'));
         const clock = messageClock(time);
@@ -1490,15 +1653,24 @@ function openTerminatedHistory(item, trigger) {
   }
 }
 
-function showRecordMenu(item, machine, pinned, anchor, trigger) {
+function showRecordMenu(item, machine, pinned, anchor, trigger, { includeTerminal = true } = {}) {
   const session = item.sessionRecord;
   const title = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const actions = [];
+  let dismissRecords;
+  if (canWrite() && sharedDirections && !session && item.direction && isDirectionOwner(item)) {
+    const ended = machine.endedDirectionCounts?.[item.id];
+    if (Number.isSafeInteger(ended) && ended > 0) {
+      dismissRecords = choice(t('dismissEndedRecords'), t('endedRecordCount', { count: ended }),
+        () => dismissEndedRecords(item, machine));
+      dismissRecords.prepend(glyph('dismiss-records'));
+    }
+  }
   if (item.terminatedAt) {
     if (!canWrite()) return;
     const count = item.expert ? stoppedDescendantCount(item, machine) : 0;
     const dismiss = choice(t('dismissTerminatedAgent'), '', () => dismissTerminated(item, machine, count));
-    actionSheet(title, [dismiss], anchor, trigger);
+    actionSheet(title, dismissRecords ? [dismiss, dismissRecords] : [dismiss], anchor, trigger);
     return;
   }
   if (canWrite() && session && item.pane && machine.state === 'online') {
@@ -1516,22 +1688,25 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     const payload = directionOnly
       ? { node: machine.id, scope: 'agent', agent: owner.id, pane: owner.pane.key }
       : { node: machine.id, scope: 'session', session: item.id, pane: closeKey };
-    actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose, false, Boolean(owner)));
+    actions.push(closeChoice(title, machine.name, payload, directionOnly ? owner.canClose : item.canClose,
+      { direction: Boolean(owner), role: directionOnly ? AgentRole.Owner : undefined }));
   }
   if (!session && item.pane && !item.exited) {
-    if (canWrite() && !item.stale && item.direction && isDirectionOwner(item) && machine.state === 'online'
-        && subdirectionHosts(machine).length) {
-      const add = choice(t('addSubdirection'), '', () => showSubdirectionForm({
-        node: machine.id, session: item.pane.session, direction: item.direction,
-      }, trigger, { agent: item.id, pane: item.pane.key }));
+    const direction = canWrite() && !item.stale && item.direction && isDirectionOwner(item)
+      && subdirectionLocation({ node: machine.id, session: item.pane.session, direction: item.direction },
+        { agent: item.id, pane: item.pane.key });
+    if (direction) {
+      const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(direction, trigger));
       add.prepend(glyph('plus'));
       actions.push(add);
     }
-    const terminal = choice(t('openTerminal'), '', () =>
-      openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
-    terminal.prepend(glyph('terminal'));
-    terminal.disabled = disconnected || machine.state !== 'online';
-    actions.push(terminal);
+    if (includeTerminal) {
+      const terminal = choice(t('openTerminal'), '', () =>
+        openPaneTerminal(machine.id, item.pane, { takeInput: item.state === 'blocked', title, trigger }));
+      terminal.prepend(glyph('terminal'));
+      terminal.disabled = disconnected || machine.state !== 'online';
+      actions.push(terminal);
+    }
   }
   if (canWrite() && machine.sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction)) {
     const target = session ? item.id : item.pane.window;
@@ -1546,6 +1721,7 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
     pin.disabled = Boolean(assistant) || workspaceChanges.pinPending(payload);
     actions.push(pin);
   }
+  let closeAgent;
   if (canWrite() && !session && item.pane && item.kind !== 'shell') {
     if (moveDestinations(item, machine).length) {
       const move = choice(t('moveAgent'), '', () => showMoveDestinations(item, machine, title, anchor, trigger));
@@ -1554,9 +1730,10 @@ function showRecordMenu(item, machine, pinned, anchor, trigger) {
       actions.push(move);
     }
     const payload = { node: machine.id, scope: 'agent', agent: item.id, pane: item.pane.key, window: item.pane.window };
-    const direction = Boolean(item.direction && (isDirectionOwner(item) || item.directionMemberKind === DirectionMemberKind.SubdirectionOwner));
-    actions.push(closeChoice(title, machine.name, payload, item.canClose, item.exited, direction));
+    closeAgent = closeChoice(title, machine.name, payload, item.canClose, { exited: item.exited, role: agentRole(item) });
   }
+  if (dismissRecords) actions.push(dismissRecords);
+  if (closeAgent) actions.push(closeAgent);
   if (actions.length) actionSheet(title, actions, anchor, trigger);
 }
 
@@ -1744,7 +1921,7 @@ function buildDirectionForest(machinesToPaint) {
     return edit ? { ...machine, pinnedAgents: placePin(machine.pinnedAgents || [], edit) } : machine;
   });
   const sort = commonSidebarSort(machinesToPaint.filter(({ sidebar }) => sidebar));
-  const forest = directionForest(scoped, directionAssignments, (state) => hiddenStates.has(state), sort);
+  const forest = directionForest(scoped, directionAssignments, (state) => !matchesSelection(selectedAgentStates, state), sort);
   if (!onlyUnsent) return forest;
 
   // List matching Agents directly so a draft is visible even under a collapsed Owner.
@@ -1822,6 +1999,11 @@ function paintCollection() {
   }
   groups.replaceChildren();
   const scoped = scopedMachines();
+  if (!scoped.length) {
+    groups.append(make('div', 'empty', t(machines.length ? 'noMatchingMachines' : 'loadingWorkspace')));
+    restoreFocus();
+    return;
+  }
   const useForest = route === 'agents' && (sharedDirections || agentTreeLayout() === 'unified' || onlyUnsent);
   const forest = useForest ? buildDirectionForest(scoped) : [];
   if (route === 'agents' && agentTreeLayout() === 'unified') {
@@ -1887,7 +2069,8 @@ function paintCollection() {
     group.append(header);
     if (!rows.length && !pinned.length) {
       const message = machine.state === 'pending' ? 'waitingForPairing' : machine.state === 'offline' ? 'nodeReconnect'
-        : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions' ? 'noSessions'
+        : !machine.snapshotAvailable ? 'snapshotUnavailable' : route === 'sessions'
+          ? (machine.sessions?.length ? 'noMatchingSessions' : 'noSessions')
           : machine.agents?.length ? 'noMatchingAgents' : 'noAgents';
       group.append(make('div', 'empty', t(message)));
     }
@@ -1906,7 +2089,6 @@ function paintCollection() {
     if (rack && pinnedScroll.has(rack.dataset.pinnedFor)) rack.scrollTop = pinnedScroll.get(rack.dataset.pinnedFor);
   }
   groups.style.setProperty('--team-count-width', teamCountWidth + 'ch');
-  if (!machines.length) groups.append(make('div', 'empty', t('loadingWorkspace')));
   restoreFocus();
 }
 
@@ -2017,11 +2199,12 @@ function conversationSwitcher() {
   if (!machine || !pane) return null;
   const direction = (route === 'agents' && active.direction) || pane.direction;
   const chats = directionConversations(machine, pane.session, direction);
-  if (chats?.members.some((item) => item.pane.key === pane.key)) {
-    const ownerTitle = pane.directionHostOwner && machines.find(({ id }) => id === pane.directionHostOwner)
-      ?.agents?.find((agent) => isDirectionOwner(agent) && agent.direction === direction)?.title;
+  const member = chats?.members.find((item) => item.pane.key === pane.key);
+  if (member) {
+    const parent = executorOwner(machine.id, member.agent, pane);
+    const ownerTitle = parent && liveDirectionOwner(machines.find(({ id }) => id === parent.node), parent)?.title;
     return { ...chats, name: ownerTitle || chats.name || active.session, pane: pane.key, machine, session: pane.session, direction,
-      hosted: Boolean(pane.directionHostOwner) };
+      parent };
   }
   if (direction || route !== 'agents') return null;
   const session = machine.sessions?.find(({ id }) => id === pane.session);
@@ -2039,15 +2222,36 @@ function conversationSwitcher() {
   return { members, name: session.title, pane: pane.key, machine, session: session.id };
 }
 
-function canAddSubdirection(chats) {
-  return canWrite() && Boolean(chats?.direction) && !chats.hosted && chats.machine.state === 'online'
-    && chats.machine.directionSubdirectionCreation === true;
+function liveDirectionOwner(machine, { session, direction } = {}) {
+  return machine?.agents?.find((agent) => !agent.exited && !agent.stale && agent.direction && agent.pane?.key
+    && !agent.pane.directionHostOwner && isDirectionOwner(agent)
+    && (!session || session === agent.pane.session) && (!direction || direction === agent.direction));
 }
 
-function subdirectionHosts(ownerMachine) {
-  return machines.filter((machine) => machine.state === 'online' && !machine.catalogStale
-    && (machine.id === ownerMachine.id ? machine.directionSubdirectionCreation
-      : sharedDirections && machine.snapshotAvailable && machine.hostedSubdirectionCreation));
+function subdirectionLocation(target, expectedOwner) {
+  const machine = onlineMachine(target.node);
+  const session = machine?.sessions?.find(({ id }) => id === target.session);
+  if (!session || machine.catalogStale || !target.direction) return;
+  const agent = machine.snapshotAvailable && liveDirectionOwner(machine, target);
+  if (expectedOwner && (agent?.id !== expectedOwner.agent || agent?.pane?.key !== expectedOwner.pane)) return;
+  const owner = agent ? { ...target, agent: agent.id, pane: agent.pane.key } : undefined;
+  const managed = session.pane?.direction === target.direction && !session.pane.directionHostOwner;
+  const direct = machine.directionSubdirectionCreation && (managed || owner);
+  const legacy = !machine.directionSubdirectionCreation && managed && machine.sidebar?.directionLaunch;
+  const hosts = machines.filter((host) => host.state === 'online' && !host.catalogStale
+    && (host.id === target.node ? direct || legacy
+      : owner && sharedDirections && host.snapshotAvailable && host.hostedSubdirectionCreation));
+  if (hosts.length) return { target, machine, session, owner, hosts, legacy };
+}
+
+function switcherDirection(chats) {
+  if (!canWrite() || !chats?.direction || chats.machine.state !== 'online' || chats.machine.catalogStale) return;
+  if (chats.parent) {
+    const agent = liveDirectionOwner(onlineMachine(chats.parent.node), chats.parent);
+    if (agent) return subdirectionLocation({ ...chats.parent, session: agent.pane.session }, { agent: agent.id, pane: agent.pane.key });
+    return;
+  }
+  return subdirectionLocation({ node: chats.machine.id, session: chats.session, direction: chats.direction });
 }
 
 function switcherLabel(chats) {
@@ -2057,7 +2261,7 @@ function switcherLabel(chats) {
 function paintConversationContext() {
   const chats = conversationSwitcher();
   const trigger = byId('detail-direction');
-  const show = (chats?.members.length || 0) > 1 || canAddSubdirection(chats);
+  const show = (chats?.members.length || 0) > 1 || Boolean(switcherDirection(chats));
   trigger.hidden = !show;
   trigger.disabled = disconnected;
   byId('detail-context').textContent = [active.host, show ? '/' : active.session || active.branch]
@@ -2071,8 +2275,8 @@ function paintConversationContext() {
 function showConversationSwitcher() {
   const trigger = byId('detail-direction');
   const chats = conversationSwitcher();
-  const canAdd = canAddSubdirection(chats);
-  if (trigger.disabled || (!canAdd && (chats?.members.length || 0) < 2)) return;
+  const direction = switcherDirection(chats);
+  if (trigger.disabled || (!direction && (chats?.members.length || 0) < 2)) return;
   const from = activeKey;
   const originRoute = route;
   const rows = chats.members.map((item) => {
@@ -2097,62 +2301,57 @@ function showConversationSwitcher() {
     if (current) row.append(glyph('check'));
     return row;
   });
-  if (canAdd) {
-    const target = { node: chats.machine.id, session: chats.session, direction: chats.direction };
-    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(target, trigger));
+  if (direction) {
+    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(direction, trigger, chats.machine.id));
     add.prepend(glyph('plus'));
     rows.push(add);
   }
   actionSheet(switcherLabel(chats), rows, trigger, trigger);
 }
 
-function openDirectionMember(machine, member) {
+function openDirectionMember(machine, member, ownerNode = machine.id) {
   if (!member.chat || member.agent?.blockedReason === 'hook_review') {
     openPaneTerminal(machine.id, member.pane, {
       takeInput: member.agent?.state === 'blocked', title: member.title, trigger: byId('detail-direction'),
     });
     return;
   }
-  const targetScope = scope === 'all' ? scope : machine.id;
+  const targetScope = scope === 'all' ? scope : ownerNode;
   if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
   openRecord(withMachine(member.agent, machine));
 }
 
-function showSubdirectionForm(target, trigger, owner) {
-  const location = () => {
-    const machine = machines.find(({ id }) => id === target.node);
-    const session = machine?.sessions?.find(({ id }) => id === target.session);
-    if (machine?.state !== 'online' || !target.direction || session?.pane?.direction !== target.direction
-        || session.pane.directionHostOwner) return;
-    if (owner ? machine.agents?.some((agent) => !agent.stale && !agent.exited && isDirectionOwner(agent)
-      && agent.direction === target.direction && agent.id === owner.agent && agent.pane?.key === owner.pane)
-      : machine.directionSubdirectionCreation) return { machine, session };
-  };
-  const initial = location();
+function showSubdirectionForm(selection, trigger, preferred = selection.target.node, direction = selection.session.title) {
+  const { target } = selection;
+  const initial = subdirectionLocation(target, selection.owner);
   if (!initial) { closeSheet(); toast(t('directionChatUnavailable')); return; }
-  const hosts = owner ? subdirectionHosts(initial.machine) : undefined;
   let previousLaunch;
   const form = subdirectionForm({
-    t, target: { direction: initial.session.title, machine: initial.machine.name },
-    node: initial.machine, hosts, loadOptions: loadLaunchOptions, setPicker,
-    create: (fields, node) => createWithProgress(form, {
-      label: t('subdirectionStarting', { name: fields.name }),
-      create() {
-        const current = location();
-        if (!current || owner && !subdirectionHosts(current.machine).some(({ id }) => id === node.id)) {
-          throw new Error(t('directionChatUnavailable'));
-        }
-        if (node.id === target.node) return api('/api/subdirections', 'POST', owner
-          ? { node: node.id, owner: { ...target, ...owner }, ...fields } : { ...target, ...fields });
-        const fingerprint = JSON.stringify([node.id, fields]);
-        if (fingerprint !== previousLaunch?.fingerprint) previousLaunch = { fingerprint, requestId: crypto.randomUUID() };
-        return api('/api/subdirections', 'POST', {
-          node: node.id, owner: { ...target, ...owner }, requestId: previousLaunch.requestId, ...fields,
-        });
-      },
-      locate: (receipt) => resolve(receipt, node.id),
-      open: ({ machine, member }) => member ? openDirectionMember(machine, member) : toast(t('subdirectionReceiptMissing')),
-    }),
+    t, direction, hosts: initial.hosts, preferred, legacyHost: initial.legacy ? target.node : undefined,
+    loadOptions: loadLaunchOptions, setPicker,
+    create(fields, node) {
+      const current = subdirectionLocation(target, initial.owner);
+      if (!canWrite() || !current?.hosts.some(({ id }) => id === node.id)) {
+        throw new Error(t('directionChatUnavailable'));
+      }
+      const hosted = node.id !== target.node;
+      if (!hosted && current.legacy) return launchLegacySubdirection(form, current);
+      if (!fields) throw new Error(t('directionChatUnavailable'));
+      return createWithProgress(form, {
+        label: t('subdirectionStarting', { name: fields.name }),
+        create() {
+          if (!hosted) return api('/api/subdirections', 'POST', current.owner
+            ? { node: node.id, owner: current.owner, ...fields } : { ...target, ...fields });
+          const fingerprint = JSON.stringify([node.id, fields]);
+          if (fingerprint !== previousLaunch?.fingerprint) previousLaunch = { fingerprint, requestId: crypto.randomUUID() };
+          return api('/api/subdirections', 'POST', {
+            node: node.id, owner: current.owner, requestId: previousLaunch.requestId, ...fields,
+          });
+        },
+        locate: (receipt) => resolve(receipt, node.id),
+        open: ({ machine, member }) => member ? openDirectionMember(machine, member, target.node) : toast(t('subdirectionReceiptMissing')),
+      });
+    },
   });
   function resolve({ pane, paneId }, node) {
     if (!pane?.key && !paneId) return {};
@@ -2373,15 +2572,21 @@ function checksComposerReadiness() {
   return machines.some((node) => node.id === active?.node && node.chatInputReadiness);
 }
 
-const codexInputBlocks = {
+const chatInputBlocks = {
   goal_resume: { label: 'agentGoalResume', error: 'codex_goal_resume_required' },
   preview_focus: { label: 'agentCodexPreviewFocus', error: 'codex_preview_focused' },
+  trae_sign_in: { label: 'agentTraeSignIn', error: 'trae_sign_in_required' },
 };
-const codexInputBlockErrors = Object.values(codexInputBlocks).map(({ error }) => error);
+const chatInputBlockErrors = Object.values(chatInputBlocks).map(({ error }) => error);
 const terminalModeLabels = new Map([
   ['copy-mode', 'agentTerminalScrollback'],
   ['view-mode', 'agentTerminalOutput'],
 ]);
+
+function antigravityStopRequiresTurn(features, status) {
+  return active.kind === 'antigravity'
+    && (features.interruptRequiresTurn === true || status?.interruptTurnId !== undefined);
+}
 
 function paintComposer() {
   const view = chatSession.view;
@@ -2395,27 +2600,43 @@ function paintComposer() {
   }
   paintDraftQuote(key);
   const features = activeFeatures();
-  const { inputBlock, inputReady, error: statusError, loading: statusLoading } = view.status || {};
+  const question = view.transcript.question;
+  paintChatQuestion(question, { enabled: canWrite() && !disconnected && !submitting && !active.pane.inMode, connected: !disconnected });
+  const { inputBlock, inputReady, interruptReady, interruptTurnId, queueReady, terminalDraft,
+    error: statusError, loading: statusLoading } = view.status || {};
+  const trae = active.kind === 'trae';
+  const agy = antigravityStopRequiresTurn(features, view.status);
   const statusNotice = byId('chat-status-error');
   const statusMessage = byId('chat-status-error-message');
   const errorText = statusError ? t('chatStatusLoadFailed', { error: statusError }) : '';
   statusNotice.hidden = !statusError;
   if (statusMessage.textContent !== errorText) statusMessage.textContent = errorText;
   byId('chat-status-retry').disabled = statusLoading || disconnected;
+  byId('chat-status-terminal').disabled = disconnected;
   const terminalInMode = active.pane.inMode;
   const terminalModeLabel = terminalInMode && terminalModeLabels.get(active.pane.terminalMode);
   const checksReadiness = checksComposerReadiness();
-  const hasDraft = Boolean(chatInput.value.trim() || chatState.draftImages(key).length);
+  const draftImages = chatState.draftImages(key);
+  const hasDraft = Boolean(chatInput.value.trim() || draftImages.length);
+  const traeTurn = view.transcript.turn;
+  const pending = chatState.settings(key).pending;
+  const queueableTrae = trae && active.state === 'working' && queueReady === true
+    && traeTurn?.state === 'running' && Boolean(traeTurn.id) && !draftImages.length && !pending;
   const writableStates = features.sendWhileWorking ? active.thread ? ['idle', 'done', 'working'] : ['idle'] : ['idle', 'done', 'unknown'];
-  const ready = !inputBlock && (!checksReadiness || (inputReady === true && !statusError))
-    && writableStates.includes(active.state) && !terminalInMode;
-  if (stopRequests.get(key)?.delivered && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
+  const ready = !question && !inputBlock && !terminalInMode
+    && (queueableTrae && !statusError || writableStates.includes(active.state)
+      && (!checksReadiness || (inputReady === true && !statusError)));
+  if (stopRequests.get(key)?.delivered && (!(trae || agy) || stopRequests.get(key).finished)
+      && ['idle', 'done'].includes(active.state)) stopRequests.delete(key);
   const request = stopRequests.get(key);
   const pendingStop = request && !request.finished;
-  const state = inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
+  const state = question || inputBlock ? 'blocked' : request?.finished && active.state === 'working' ? 'idle' : active.state;
   const working = state === 'working';
   const sendButton = byId('send');
   const changingSpeed = speedRequests.has(key);
+  const sendLabel = t(queueableTrae ? 'traeQueueNext' : 'send');
+  sendButton.setAttribute('aria-label', sendLabel);
+  sendButton.dataset.tooltip = sendLabel;
   sendButton.disabled = !ready || pendingStop || (request && !request.delivered)
     || submitting || changingSpeed || disconnected || composerImages.pending(key);
   composerImages.paint(imageContext());
@@ -2425,31 +2646,42 @@ function paintComposer() {
   if (display.textContent !== label) display.textContent = label;
   const blocked = state === 'blocked';
   const failed = chatState.deliveries(key).findLast((entry) => entry.state === 'failed');
-  const explanation = Object.hasOwn(codexInputBlocks, inputBlock) ? codexInputBlocks[inputBlock] : null;
+  const traeSignIn = trae
+    && (inputBlock === 'trae_sign_in' || (blocked && active.blockedReason === 'authentication'));
+  const explanation = traeSignIn ? chatInputBlocks.trae_sign_in
+    : Object.hasOwn(chatInputBlocks, inputBlock) ? chatInputBlocks[inputBlock] : null;
   const alreadyExplained = explanation && failed?.errorCode === explanation.error;
   const unreadableCodexInput = active.kind === 'codex' && checksReadiness && inputReady === false
     && !blocked && !statusError && !failed && writableStates.includes(active.state) && hasDraft;
-  byId('chat-blocked').hidden = !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput);
-  if (terminalInMode || blocked || unreadableCodexInput) {
+  const canStopTrae = !statusError && interruptReady === true && traeTurn?.state === 'running' && Boolean(traeTurn.id);
+  const waitingForTrae = trae && working && hasDraft && !queueableTrae && !pendingStop && !statusError && !disconnected;
+  const traeDraftInTerminal = trae && terminalDraft && hasDraft && !working && !blocked && !statusError;
+  byId('chat-blocked').hidden = Boolean(question)
+    || !(terminalInMode || (blocked && !alreadyExplained) || unreadableCodexInput || waitingForTrae || traeDraftInTerminal);
+  if (terminalInMode || blocked || unreadableCodexInput || waitingForTrae || traeDraftInTerminal) {
     const message = byId('chat-blocked-message');
     const text = t(terminalInMode ? terminalModeLabel || 'agentTerminalMode'
       : unreadableCodexInput ? 'agentCodexInputUnavailable'
+      : waitingForTrae ? canStopTrae ? 'traeWaitOrStop' : 'traeWaitOrTerminal'
+      : traeDraftInTerminal ? 'traeDraftInTerminal'
       : explanation?.label || ({ hook_review: 'agentHookReview', authentication: 'agentAuthentication',
-        account_ineligible: 'agentAccountIneligible' })[active.blockedReason] || 'agentBlocked');
+        account_ineligible: 'agentAccountIneligible', acp_unavailable: 'agentAcpUnavailable' })[active.blockedReason] || 'agentBlocked');
     if (message.textContent !== text) message.textContent = text;
   }
   byId('chat-open-terminal').disabled = disconnected;
   byId('chat-draft-terminal').disabled = disconnected;
   byId('chat-open-terminal').textContent = t(canWrite() && !terminalModeLabel && inputBlock !== 'preview_focus'
-    && !unreadableCodexInput ? 'respondInTerminal' : 'openTerminal');
+    && !traeSignIn && !unreadableCodexInput && !waitingForTrae && !traeDraftInTerminal
+    && active.blockedReason !== 'acp_unavailable' ? 'respondInTerminal' : 'openTerminal');
   const exitMode = byId('chat-exit-mode');
   exitMode.hidden = !canWrite() || !terminalModeLabel;
   exitMode.disabled = disconnected || terminalModeRequests.has(active.node + '/' + active.pane.key);
   if (ready || terminalInMode || blocked) delete display.dataset.tooltip;
   else display.dataset.tooltip = t('agentInputUnavailable');
   const stop = byId('stop-agent');
-  stop.hidden = !features.interrupt || (!working && !pendingStop) || terminalInMode;
-  stop.disabled = pendingStop || submitting || disconnected;
+  const canStopAgy = Boolean(interruptTurnId) && !statusError;
+  stop.hidden = !features.interrupt || (!(agy ? canStopAgy : working) && !pendingStop) || terminalInMode;
+  stop.disabled = pendingStop || submitting || disconnected || (trae && !canStopTrae);
   const stopLabel = t(pendingStop ? 'stoppingTurn' : 'stopCurrentTurn');
   stop.setAttribute('aria-label', stopLabel);
   stop.dataset.tooltip = stopLabel;
@@ -2588,6 +2820,12 @@ function refreshChatStatus(force = false) {
       observed.settingsReady = settings.settingsReady;
       if (Array.isArray(settings.speedModes)) observed.speedModes = settings.speedModes;
       if (typeof settings.inputReady === 'boolean') observed.inputReady = settings.inputReady;
+      observed.interruptReady = settings.interruptReady;
+      observed.interruptTurnId = settings.interruptTurnId;
+      observed.queueReady = settings.queueReady;
+      observed.terminalDraft = settings.terminalDraft;
+      const request = stopRequests.get(key);
+      if (request?.agy) observeAntigravityStop(key, request, settings.interruptResult, observed);
       if (features.model || features.permission || features.speed) chatState.observeSettings(key, settings);
     })
     .catch((error) => {
@@ -2606,26 +2844,56 @@ function resizeComposer() {
   chatInput.style.height = chatInput.scrollHeight + 'px';
 }
 
-async function stopAgent() {
+function stopAgent() {
   const stop = byId('stop-agent');
   if (stop.hidden || stop.disabled || !active) return;
+  const target = chatTarget();
+  const view = chatSession.view;
   const key = conversationKey();
+  const trae = active.kind === 'trae';
+  const agy = antigravityStopRequiresTurn(activeFeatures(), view?.status);
+  const turn = agy ? { id: view?.status?.interruptTurnId, state: 'running' }
+    : chatSession.transcript?.key === key ? chatSession.transcript.turn : null;
+  const guarded = trae || agy;
+  const current = () => signedIn && route === 'agents' && supportsChat() && conversationKey() === key
+    && (!guarded || chatSession.view === view && active.id === target.agent && active.pane.key === target.pane);
+  const sameTurn = () => current() && !disconnected && canWrite() && (agy ? view.status?.interruptTurnId === turn.id
+    : view.transcript.turn?.id === turn.id && view.transcript.turn?.state === 'running');
+  if (guarded && (!turn?.id || !sameTurn())) return;
+  return submitStop({ key, target, turn, current, sameTurn, guarded, agy });
+}
+
+function observeAntigravityStop(key, request, receipt, status) {
+  if (request.finished || receipt?.id !== request.turn.id
+      || !['cancelled', 'unconfirmed'].includes(receipt.state)) return;
+  request.finished = true;
+  if (status?.interruptTurnId === receipt.id) status.interruptTurnId = null;
+  if (request.delivered) stopRequests.delete(key);
+  if (receipt.state === 'cancelled') toast(t('turnStopped'));
+  else toast(t('stopUnconfirmed'));
+}
+
+async function submitStop({ key, target, turn, current, sameTurn, guarded, agy }) {
   if (stopRequests.has(key)) return;
-  const turn = chatSession.transcript?.key === key ? chatSession.transcript.turn : null;
-  const request = { turn, delivered: false, finished: false };
-  const current = () => signedIn && route === 'agents' && supportsChat() && conversationKey() === key;
+  const request = { turn, delivered: false, finished: false, agy };
   stopRequests.set(key, request);
   paintComposer();
   let receipt;
   try {
-    receipt = await api('/api/interrupt', 'POST', { ...chatTarget(), turnId: turn?.state === 'running' ? turn.id : undefined });
+    if (guarded) {
+      const release = rightPanel.releaseInput(target);
+      if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+      if (!sameTurn()) throw new Error(t('chatSendTargetChanged'));
+    }
+    receipt = await api('/api/interrupt', 'POST', { ...target, turnId: turn?.state === 'running' ? turn.id : undefined });
   } catch (error) {
     if (stopRequests.get(key) !== request) return;
     stopRequests.delete(key);
     if (current()) {
       paintComposer();
-      toast(error.message);
+      if (!request.finished) toast(error.message);
       loadHistory();
+      if (guarded) refreshChatStatus(true);
     }
     return;
   }
@@ -2633,11 +2901,14 @@ async function stopAgent() {
   request.delivered = true;
   if (receipt.turn) request.turn = receipt.turn;
   if (current()) {
+    if (agy) observeAntigravityStop(key, request, receipt.interruptResult, chatSession.view?.status);
     if (chatSession.transcript?.key === key) observeChatTurn(chatSession.transcript, chatSession.transcript.turn);
     paintComposer();
     refresh();
     loadHistory();
+    if (guarded) refreshChatStatus(true);
   }
+  if (agy && request.finished) stopRequests.delete(key);
   setTimeout(() => {
     if (stopRequests.get(key) !== request) return;
     stopRequests.delete(key);
@@ -2645,14 +2916,14 @@ async function stopAgent() {
       paintComposer();
       if (!request.finished) toast(t('stopUnconfirmed'));
     }
-  }, 12_000);
+  }, agy ? 18_000 : 12_000);
 }
 
 function observeChatTurn(target, turn) {
   if (!turn || (target.turn && turn.offset < target.turn.offset)) return false;
   target.turn = turn;
   const request = stopRequests.get(target.key);
-  if (!request) return false;
+  if (!request || request.agy) return false;
   const start = request.turn;
   if (!start) {
     request.turn = turn;
@@ -2825,6 +3096,28 @@ function chatTarget(item = active) {
 function chatQuery(target, kind) {
   const { thread, ...query } = target;
   return { ...query, ...(thread ? { thread } : {}), ...(kind ? { kind } : {}) };
+}
+
+async function answerChatQuestion(question, answers) {
+  const view = chatSession.view;
+  if (!canWrite() || disconnected || view?.transcript.question?.id !== question) throw new Error(t('chatSendTargetChanged'));
+  const operation = chatSession.begin(view);
+  if (!operation) throw new Error(t('chatSendTargetChanged'));
+  try {
+    paintComposer();
+    const release = rightPanel.releaseInput(operation.target);
+    if (release && !await release) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+    if (!chatSession.isCurrent(operation) || view.transcript.question?.id !== question) throw new Error(t('chatSendTargetChanged'));
+    await api('/api/chat-question', 'POST', { ...operation.target, question, answers });
+    if (chatSession.isCurrent(operation)) {
+      view.transcript.answeredQuestion = question;
+      view.transcript.question = null;
+      loadHistory();
+    }
+  } catch (error) {
+    if (chatSession.isCurrent(operation) && error.code === 'trae_question_changed') loadHistory();
+    throw error;
+  } finally { finishChatOperation(operation); }
 }
 
 function suggestionToken() {
@@ -3091,12 +3384,23 @@ async function readHistory(target, query, older) {
     const page = await api(pathWith('/api/history', query));
     if (target !== chatSession.transcript) return;
     const { before } = page;
+    const recentBefore = Number.isSafeInteger(before) && before > 0 ? before : null;
+    const firstMessageTime = page.messages[0]?.time;
+    const recentChanged = !older && (!target.loaded || recentBefore !== target.recentBefore
+      || firstMessageTime !== target.firstMessageTime);
     const messages = page.messages.map(normalizeHistoryMessage);
     const stopped = new Set(page.stopped);
     const timings = new Map((page.turnTimings || []).map((timing) => [timing.id, timing]));
     for (const id of stopped) if (!timings.has(id)) timings.set(id, { id });
     for (const timing of timings.values()) messages.push({ ...timing, role: stopped.has(timing.id) ? 'stopped' : 'completed' });
-    if (!older && observeChatTurn(target, page.turn)) paintComposer();
+    if (!older) {
+      target.recentBefore = recentBefore;
+      target.firstMessageTime = firstMessageTime;
+      const question = page.question && page.question.id !== target.answeredQuestion ? page.question : null;
+      const changed = target.question?.id !== question?.id;
+      target.question = question;
+      if (observeChatTurn(target, page.turn) || changed) paintComposer();
+    }
     const previous = target.loaded;
     if (!previous) target.before = before;
     if (older) target.before = Number.isSafeInteger(before) && before > 0 && before < target.before ? before : null;
@@ -3114,7 +3418,8 @@ async function readHistory(target, query, older) {
       if (Number.isSafeInteger(message.id)) target.latest = Math.max(target.latest, message.id);
       if (message.role === 'user' && (!target.lastUser || message.id > target.lastUser.id)) target.lastUser = message;
     }
-    if (added.length || !previous) renderHistory(target, added, older);
+    const deliveriesChanged = (added.length || !previous) && renderHistory(target, added, older);
+    if (recentChanged || deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
     pageLoaded = true;
   } catch (error) {
     if (target !== chatSession.transcript || !signedIn) return;
@@ -3363,11 +3668,9 @@ function paintMessageSelection() {
   const count = chatSession.transcript?.selected?.size || 0;
   const selecting = Boolean(chatSession.transcript?.selected);
   const activity = chatActivityContext();
-  chatQueue.setTarget(activity.queue ? activity.target : null);
+  chatQueue.setTarget(activity.queue ? activity.target : null, activity.queue);
   paintChatActivity(activity);
-  const showActions = !selecting && route === 'agents' && Boolean(active?.pane);
-  byId('chat-menu').hidden = !showActions;
-  chatTerminalButton.hidden = !showActions || !canWrite() || !supportsChat() || !active.pane.key;
+  paintChatHeaderActions();
   byId('chat-actions').hidden = !selecting || route !== 'agents' || !supportsChat()
     || chatSession.transcript?.key !== conversationKey() || !chatSession.transcript.rows.size;
   paintDetailBack();
@@ -3383,18 +3686,34 @@ function paintMessageSelection() {
   paintMessageNavigation();
 }
 
+function paintChatHeaderActions() {
+  const showActions = !chatSession.transcript?.selected && route === 'agents' && Boolean(active?.pane);
+  const terminal = showActions && active.chat && !active.exited && detailBar.clientWidth >= chatTerminalMinimumWidth;
+  const focused = document.activeElement;
+  if (chatHeaderTerminal.hidden === Boolean(terminal) && mainSheet.isMenu && mainSheet.invoker === chatMenu) closeSheet();
+  chatHeaderTerminal.hidden = !terminal;
+  chatHeaderTerminal.disabled = disconnected || machines.find(({ id }) => id === active?.node)?.state !== 'online';
+  chatMenu.hidden = !showActions || (terminal && !canWrite());
+  if (focused === chatHeaderTerminal && !chatMenu.hidden && !terminal) chatMenu.focus({ preventScroll: true });
+  if (focused === chatMenu && terminal && chatMenu.hidden) chatHeaderTerminal.focus({ preventScroll: true });
+}
+
 function chatActivityContext() {
-  const available = route === 'agents' && active?.pane?.key && (opened || !mobile.matches) && !chatSession.transcript?.selected;
+  const available = signedIn && route === 'agents' && active?.pane?.key && (opened || !mobile.matches)
+    && !chatSession.transcript?.selected && (!accessNodes || accessNodes.has(active.node));
   const confirmations = Boolean(available && active.confirmationThread);
   const machine = available && machines.find(({ id }) => id === active.node);
-  const queue = Boolean(available && activeFeatures().queue && active.thread);
+  const queue = available && activeFeatures().queue && active.thread ? (active.kind || 'codex') : null;
+  const tasks = Boolean(available && supportsChat() && (localAccess || sharedDirections));
   const blocked = machine?.state === 'online' && machine.snapshotAvailable !== false
     ? blockedDirectionExecutors(machine, active) : [];
-  const target = confirmations || queue || blocked.length ? chatTarget() : null;
-  return { confirmations, queue, blocked, target, key: target && JSON.stringify([target, active.confirmationThread, queue]) };
+  const target = confirmations || queue || tasks || blocked.length ? chatTarget() : null;
+  return { confirmations, queue, tasks, blocked, target,
+    key: target && JSON.stringify([target, active.confirmationThread, queue, tasks]) };
 }
 
 function paintChatActivity({ confirmations, queue, blocked, target, key } = chatActivityContext()) {
+  const board = confirmations && confirmationBoards.get(JSON.stringify([target, active.confirmationThread]));
   const pending = confirmations ? active.confirmationCount || 0 : 0;
   const queued = queue ? chatQueue.count || 0 : 0;
   const count = pending + queued + blocked.length;
@@ -3409,14 +3728,12 @@ function paintChatActivity({ confirmations, queue, blocked, target, key } = chat
 
   if (!openChatActivity) return;
   if (openChatActivity.key !== key || !openChatActivity.panel.isConnected) {
-    if (openChatActivity.panel.isConnected) {
-      if (mainSheet.isOpen) mainSheet.close();
-      openChatActivity.panel.remove();
-    }
-    openChatActivity = null;
+    if (mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger) mainSheet.close();
+    closeChatActivity();
     return;
   }
-  for (const [badge, total] of [[openChatActivity.confirmationBadge, pending], [openChatActivity.queueBadge, queued]]) {
+  for (const [badge, total] of [[openChatActivity.confirmationBadge, board?.pendingCount ?? pending],
+    [openChatActivity.queueBadge, queued]]) {
     if (!badge) continue;
     badge.textContent = total || '';
     badge.hidden = !total;
@@ -3605,15 +3922,15 @@ async function jumpToConfirmationRequest(context) {
 }
 
 function createConfirmationBoard(target) {
-  return confirmationBoard({
-    t,
+  const board = confirmationBoard({
+    t, isCurrent: () => openChatActivity?.board === board && openChatActivity.current(), changed: paintChatActivity,
     canSkip: () => machines.some(({ id, confirmationSkip }) => id === target.node && confirmationSkip),
     taskAction(requester, item) {
       const machine = machines.find(({ id }) => id === target.node);
       return confirmationTaskButton(confirmationTask(machine, requester, item), item.id);
     },
-    read(before) {
-      return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }));
+    read(before, signal) {
+      return api(pathWith('/api/confirmations', { ...target, ...(before && { before }) }), 'GET', null, signal);
     },
     update: canWrite() ? async (id, fields) => {
       const item = await api('/api/confirmations', 'POST', { ...target, id, ...fields });
@@ -3625,6 +3942,7 @@ function createConfirmationBoard(target) {
       openConfirmationContext(machine, requester, item, { activity: true });
     },
   });
+  return board;
 }
 
 function chatActivitySection(panel, label, icon, content) {
@@ -3637,9 +3955,107 @@ function chatActivitySection(panel, label, icon, content) {
   return badge;
 }
 
+function taskPreviewText(text) {
+  const content = document.createElement('template');
+  content.innerHTML = markdown.render(text);
+  return content.content.textContent.replace(/\s+/g, ' ').trim();
+}
+
+function closeChatActivity() {
+  const activity = openChatActivity;
+  if (!activity) return;
+  openChatActivity = null;
+  activity.board?.pause();
+  activity.tasks?.pause();
+  if (activity.queue) chatQueue.pause();
+  activity.panel.remove();
+}
+
+function clearActivityAccess() {
+  if (openChatActivity) {
+    mainSheet.close();
+    closeChatActivity();
+  }
+  activityTaskReads.clear();
+  confirmationBoards.clear();
+  chatQueue.reset();
+}
+
+function mountActivityTasks(activity, target, current) {
+  const key = JSON.stringify(target);
+  const panel = make('div', 'chat-activity-tasks');
+  const badge = chatActivitySection(activity, 'agentTasks', 'kanban', panel);
+  badge.hidden = true;
+  const loading = () => panel.replaceChildren(activityStatus(t('kanbanLoading'), { loading: true }));
+  loading();
+  let fingerprint;
+  let lastRead;
+  let request;
+  let failed = false;
+  const options = {
+    t, machineName, openAssignee: openKanbanAssignee, previewText: taskPreviewText, showState: true,
+    openTask(task) {
+      if (!current()) return;
+      closeSheet();
+      showKanbanTask(task, chatActivityTrigger, { scoped: true });
+    },
+  };
+  function render(tasks) {
+    const next = JSON.stringify(tasks);
+    if (fingerprint === next) return;
+    fingerprint = next;
+    badge.textContent = tasks.length || '';
+    badge.hidden = !tasks.length;
+    const focusHref = panel.contains(document.activeElement)
+      ? document.activeElement.closest('a')?.getAttribute('href') : null;
+    panel.replaceChildren(...(tasks.length ? tasks.map((task) => kanbanCard(task, options))
+      : [activityStatus(t('agentTasksEmpty'))]));
+    if (focusHref) panel.querySelector('a[href="' + CSS.escape(focusHref) + '"]')?.focus({ preventScroll: true });
+  }
+  function showError() {
+    failed = true;
+    panel.replaceChildren(activityStatus(t('kanbanError'), { retry: button(t('refresh'), 'secondary', () => load(true)) }));
+  }
+  async function load(force = false) {
+    if (!current() || request || (!force && Date.now() - lastRead < 15000)) return;
+    if (force && failed) {
+      failed = false;
+      loading();
+    }
+    const read = request = new AbortController();
+    lastRead = Date.now();
+    try {
+      const { tasks } = await api(pathWith('/api/agent-tasks', chatQuery(target)), 'GET', null, read.signal);
+      if (read.signal.aborted || !current()) return;
+      if (!Array.isArray(tasks)) throw new Error(t('kanbanError'));
+      failed = false;
+      activityTaskReads.set(key, { node: target.node, tasks });
+      render(tasks);
+    } catch (error) {
+      if (read.signal.aborted || !current()) return;
+      if (error.status === 403) {
+        for (const [id, saved] of activityTaskReads) if (saved.node === target.node) activityTaskReads.delete(id);
+        fingerprint = undefined;
+        badge.hidden = true;
+        badge.textContent = '';
+      }
+      if (!activityTaskReads.has(key) && !failed) showError();
+    } finally {
+      if (request === read) request = undefined;
+    }
+  }
+  const cached = activityTaskReads.get(key)?.tasks;
+  if (cached) render(cached);
+  return {
+    load,
+    pause() { request?.abort(); },
+  };
+}
+
 function showChatActivity(confirmationId) {
-  const { confirmations, queue, target, key } = chatActivityContext();
+  const { confirmations, queue, tasks, target, key } = chatActivityContext();
   if (!target || disconnected) return;
+  closeChatActivity();
   let board;
   if (confirmations) {
     const confirmationKey = JSON.stringify([target, active.confirmationThread]);
@@ -3654,13 +4070,23 @@ function showChatActivity(confirmationId) {
   const blockedBadge = chatActivitySection(panel, 'workbenchAttention', 'bell', blockedList);
   const confirmationBadge = board && chatActivitySection(panel, 'confirmations', 'select', board.panel);
   const queueBadge = queue && chatActivitySection(panel, 'chatQueue', 'queue', chatQueue.panel);
-  openChatActivity = { key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, refresh: board?.refresh };
+  const current = () => openChatActivity?.panel === panel && panel.isConnected && !disconnected
+    && mainSheet.isOpen && mainSheet.invoker === chatActivityTrigger && chatActivityContext().key === key;
+  const activityTasks = tasks ? mountActivityTasks(panel, target, current) : null;
   showSheet(t('chatActivity'), [panel], {
     anchor: chatActivityTrigger, trigger: chatActivityTrigger, adaptive: true,
   });
+  openChatActivity = {
+    key, panel, blockedList, blockedBadge, confirmationBadge, queueBadge, board, queue, tasks: activityTasks, current,
+    refresh(reopen = false) {
+      if (!current()) return;
+      board?.refresh(reopen);
+      activityTasks?.load();
+    },
+  };
   paintChatActivity();
   if (confirmationId) board?.focus(confirmationId);
-  board?.refresh();
+  openChatActivity?.refresh(true);
   if (queue) {
     chatQueue.paint();
     chatQueue.refresh(true);
@@ -3679,7 +4105,7 @@ function quoteBlock(quote) {
   return block;
 }
 
-function workbenchMessageHeading(notice, row, pick) {
+function workbenchMessageHeading(notice, row, pick, linkSender) {
   const { author, title, headerLength } = notice;
   const { label, icon, fromLabel } = workbenchNoticeStyle(notice);
   const meta = make('div', 'message-meta');
@@ -3692,7 +4118,7 @@ function workbenchMessageHeading(notice, row, pick) {
     return agent ? { machine, agent } : null;
   };
   let name = author && make('strong', 'report-author', author);
-  if (author && sender()) {
+  if (author && linkSender && sender()) {
     name = button(author, 'report-author report-author-link', (event) => {
       if (chatSession.transcript?.selected) return;
       event.stopPropagation();
@@ -3729,17 +4155,36 @@ function workbenchNoticeStyle({ kind, source, id, title, labelKey, fromLabelKey 
   };
 }
 
-function workbenchNoticeText({ question, headerLength }, text) {
+function workbenchNoticeText({ kind, question, headerLength }, text) {
   if (question) return t('workbenchQuestion') + '\n' + question + '\n\n' + t('workbenchAnswer') + '\n' + text;
   if (headerLength) return text.slice(headerLength).trimEnd();
+  if (kind === 'turnInterrupted') return t('workbenchTurnInterruptedDetail');
   return text;
 }
 
-function paintWorkbenchMessage(element, notice, row, pick) {
+function paintWorkbenchMessage(element, notice, row, pick, linkSender = true) {
   element.classList.add('workbench-message', 'workbench-' + notice.kind);
   element.setAttribute('aria-label', workbenchNoticeStyle(notice).label);
   element.append(notice.kind === 'task' ? kanbanNoticeHeading(notice, pick)
-    : workbenchMessageHeading(notice, row, pick));
+    : workbenchMessageHeading(notice, row, pick, linkSender));
+}
+
+function paintWorkbenchHistoryCard(element, notice, row, { pick, linkSender } = {}) {
+  paintWorkbenchMessage(element, notice, row, pick, linkSender);
+  const clock = messageClock(row.time);
+  if (clock) element.querySelector('.message-meta').append(clock);
+  if (notice.question) {
+    const question = messageContent(notice.question, false);
+    question.classList.add('workbench-confirmation-question');
+    question.prepend(make('small', 'workbench-field-label', t('workbenchQuestion')));
+    const answer = messageContent(row.text, false);
+    answer.prepend(make('small', 'workbench-field-label', t('workbenchAnswer')));
+    const body = make('div', 'message-content');
+    body.append(question, answer);
+    element.append(body);
+  } else {
+    element.append(messageContent(workbenchNoticeText(notice, row.text), false));
+  }
 }
 
 function setBoardLocation(open) {
@@ -3764,6 +4209,8 @@ function taskDetail(task, heading, split = false) {
     t,
     href: split ? taskHref : kanbanTaskHref,
     readTask: (id) => api('/api/kanban/' + id),
+    adjustStatus: accessRole === 'owner' ? showTaskStatusEditor : null,
+    routeTask: accessRole === 'owner' ? showTaskDispatch : null,
     isCurrent: () => signedIn && !disconnected && (split
       ? route === 'kanban' && taskSelection === String(task.id)
       : kanbanTaskSheet.isOpen),
@@ -3790,6 +4237,72 @@ function taskDetail(task, heading, split = false) {
       return body;
     },
   });
+}
+
+function showTaskDispatch(task, trigger, reload) {
+  const ownerNode = task.owner.node ?? 'local';
+  const executorNode = task.executor?.node ?? ownerNode;
+  const hosts = machines.filter(({ id, state }) => state === 'online'
+    && (sharedDirections || id === ownerNode));
+  if (!hosts.some(({ id }) => id === executorNode)) {
+    hosts.unshift({ id: executorNode, name: machineName(executorNode) });
+  }
+  const path = '/api/kanban/' + task.id + '/dispatch';
+  const form = dispatchForm({ task, hosts, t,
+    request: (method, input) => method === 'GET' ? api(pathWith(path, input)) : api(path, method, input),
+    cancel: () => mainSheet.close(),
+    saved(updated) {
+      if (form.isConnected) mainSheet.close();
+      void reload(updated);
+      void refresh(true);
+    },
+  });
+  showSheet(t('dispatchTask'), [form], { trigger });
+}
+
+function showTaskStatusEditor(task, trigger, reload) {
+  const form = make('form', 'workspace-form');
+  const picker = make('button', 'picker-button');
+  const note = make('textarea');
+  note.required = true;
+  note.rows = 3;
+  note.maxLength = 6000;
+  const reason = make('label', '', t('kanbanStatusReason'));
+  reason.append(note);
+  const status = make('p', 'sheet-note');
+  status.setAttribute('role', 'status');
+  const submit = make('button', 'primary', t('kanbanSaveStatus'));
+  submit.type = 'submit';
+  submit.disabled = true;
+  let selected = task.state;
+  const valid = taskStates.filter((state) => state === 'done' || (task.owner ? state !== 'backlog' : state === 'backlog'));
+  function sync() {
+    submit.disabled = selected === task.state || !note.value.trim();
+  }
+  setPicker(picker, t('kanbanTaskStatus'), valid.map((value) => ({ value, label: taskStateLabel(t, value) })),
+    selected, (value) => { selected = value; sync(); });
+  note.addEventListener('input', sync);
+  form.append(picker, reason, status, sheetActions(button(t('cancel'), 'secondary', () => mainSheet.close()), submit));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    picker.disabled = note.disabled = submit.disabled = true;
+    status.textContent = '';
+    try {
+      const updated = await api('/api/kanban/' + task.id + '/status', 'POST', {
+        revision: task.revision, state: selected, note: note.value.trim(),
+      });
+      if (form.isConnected) mainSheet.close();
+      void reload(updated);
+      void refresh(true);
+    } catch (error) {
+      if (form.isConnected) status.textContent = error.message;
+    } finally {
+      picker.disabled = note.disabled = false;
+      sync();
+    }
+  });
+  showSheet(t('kanbanAdjustStatus'), [form], { trigger });
 }
 
 function refreshTaskSummaries(tasks) {
@@ -3832,8 +4345,8 @@ function paintTasks(title) {
   }
 }
 
-function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse } = {}) {
-  if (!localAccess) { toast(t('kanbanTaskError')); return; }
+function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse, scoped = false } = {}) {
+  if (!localAccess && !(scoped && sharedDirections)) { toast(t('kanbanTaskError')); return; }
   kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
   const taskBody = byId('kanban-task-body');
   if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
@@ -3860,7 +4373,16 @@ function onlineMachine(node) {
   return machines.find(({ id, state }) => id === node && state === 'online');
 }
 
-async function openKanbanAssignee(owner, executor, trigger) {
+function archivedKanbanExecutor(machine, executor) {
+  if (!executor) return null;
+  const matches = (machine?.terminatedAgents || []).filter((agent) =>
+    agent.thread && agent.terminatedAt && (agent.taskThread || agent.thread) === executor.thread
+    && (!executor.direction || executor.direction === agent.direction)
+    && !machine.manuallyClosedThreads?.includes(agent.thread));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+async function openKanbanAssignee(owner, executor, trigger, task) {
   const node = taskAssigneeNode(owner, executor);
   let machine = onlineMachine(node);
   let agent = kanbanAssignee(machine?.agents || [], owner, executor);
@@ -3870,11 +4392,19 @@ async function openKanbanAssignee(owner, executor, trigger) {
     machine = onlineMachine(node);
     agent = kanbanAssignee(machine?.agents || [], owner, executor);
   }
-  if (!agent) return false;
-  openKanbanAgent(machine, agent);
+  if (agent) {
+    openKanbanAgent(machine, agent);
+    return true;
+  }
+  const archived = archivedKanbanExecutor(machine, executor);
+  if (archived) {
+    openTerminatedHistory(withMachine(archived, machine), trigger);
+    return true;
+  }
+  if (!executor?.thread || !task || !machines.some((entry) => entry.id === node)) return false;
+  openTerminatedHistory({ node, thread: executor.thread, title: executor.title || t('archivedAgent'), task }, trigger);
   return true;
 }
-
 function openKanbanAgent(machine, agent) {
   closeSheet();
   const node = scope === 'all' ? scope : machine.id;
@@ -3907,12 +4437,13 @@ function openWorkbenchLink(url, trigger) {
   const direction = url.searchParams.get('direction');
   const thread = url.searchParams.get('executor');
   const node = url.searchParams.get('node');
+  const taskSource = url.searchParams.get('fromTask');
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (!uuid.test(direction || '') || (thread && !uuid.test(thread))) return false;
   const owner = { direction };
   const executor = thread ? { thread } : null;
   if (node) (executor || owner).node = node;
-  openKanbanAssignee(owner, executor, trigger)
+  openKanbanAssignee(owner, executor, trigger, /^[1-9]\d*$/.test(taskSource || '') ? taskSource : null)
     .then((opened) => { if (!opened) toast(t('kanbanAssigneeUnavailable')); });
   return true;
 }
@@ -4064,8 +4595,9 @@ function discardFailedDelivery(entry, event) {
 
 function paintDelivery(article, entry) {
   const slot = article.querySelector('.delivery-slot');
-  if (article.dataset.deliveryState !== entry.state) {
-    article.dataset.deliveryState = entry.state;
+  const state = entry.state === 'sent' && entry.queued ? 'queued' : entry.state;
+  if (article.dataset.deliveryState !== state) {
+    article.dataset.deliveryState = state;
     slot.replaceChildren();
     if (entry.state === 'failed') {
       const retry = button(t('retrySend'), 'plain delivery-retry', () => send(entry.text, entry));
@@ -4078,6 +4610,8 @@ function paintDelivery(article, entry) {
       indicator.setAttribute('aria-label', t('messageSending'));
       indicator.dataset.tooltip = t('messageSending');
       slot.append(indicator);
+    } else if (state === 'queued') {
+      slot.append(make('span', 'delivery-queued', t('traeMessageQueued')));
     }
   }
   const retry = slot.querySelector('.delivery-retry');
@@ -4087,15 +4621,19 @@ function paintDelivery(article, entry) {
 function paintOutgoing() {
   const container = byId('outgoing-messages');
   const key = conversationKey();
-  const lastUser = chatSession.transcript?.key === key ? chatSession.transcript.lastUser : null;
-  const entries = chatState.visibleDeliveries(key, lastUser);
+  const target = chatSession.transcript?.key === key ? chatSession.transcript : null;
+  const entries = chatState.visibleDeliveries(key, target?.lastUser, {
+    before: target?.recentBefore, firstMessageTime: Date.parse(target?.firstMessageTime),
+    loading: Boolean(target && !target.loaded),
+  });
   container.hidden = !entries.length;
   byId('messages').toggleAttribute('data-outgoing', Boolean(entries.length));
   const failed = entries.findLast((entry) => entry.state === 'failed');
   status('chat-error', failed?.error);
   byId('chat-delivery-error').hidden = !failed;
   byId('chat-draft-terminal').hidden = !['codex_terminal_draft', 'codex_composer_unavailable',
-    'agent_terminal_draft', 'agent_composer_unavailable', ...codexInputBlockErrors].includes(failed?.errorCode);
+    'agent_terminal_draft', 'agent_composer_unavailable', 'trae_queue_unavailable', 'trae_queue_unconfirmed',
+    ...chatInputBlockErrors].includes(failed?.errorCode);
   const previous = new Map([...container.children].map((article) => [article.dataset.delivery, article]));
   let cursor = container.firstElementChild;
   for (const entry of entries) {
@@ -4151,7 +4689,7 @@ function renderHistory(target, added, older) {
   paintMessageSelection();
   if (!target.rows.size) {
     messages.replaceChildren(make('div', 'empty', t('noMessages')));
-    return;
+    return deliveriesChanged;
   }
   if (target.rows.size === added.length) messages.replaceChildren();
   const machine = machines.find(({ id }) => id === active.node);
@@ -4221,19 +4759,7 @@ function renderHistory(target, added, older) {
       followChatLink(event);
     });
     if (workbench) {
-      paintWorkbenchMessage(element, workbench, row, pick);
-      const clock = messageClock(row.time);
-      if (clock) element.querySelector('.message-meta')?.append(clock);
-      if (workbench.question) {
-        const content = messageContent(workbench.question, false);
-        content.classList.add('workbench-confirmation-question');
-        content.prepend(make('small', 'workbench-field-label', t('workbenchQuestion')));
-        const answer = messageContent(row.text, false);
-        answer.prepend(make('small', 'workbench-field-label', t('workbenchAnswer')));
-        const notice = make('div', 'message-content');
-        notice.append(content, answer);
-        element.append(notice);
-      } else element.append(messageContent(workbenchNoticeText(workbench, row.text), false));
+      paintWorkbenchHistoryCard(element, workbench, row, { pick });
     } else {
       element.setAttribute('aria-label', t(human ? 'you' : 'agent'));
       const images = Array.from({ length: Math.min(32, Number(row.images) || 0) }, (_, index) => ({
@@ -4257,7 +4783,7 @@ function renderHistory(target, added, older) {
     if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
     else scroller.scrollTop = top + scroller.scrollHeight - height;
   }
-  if (deliveriesChanged || added.some(({ role }) => role === 'user')) paintOutgoing();
+  return deliveriesChanged;
 }
 
 async function send(text = chatInput.value, retry = null) {
@@ -4274,6 +4800,8 @@ async function send(text = chatInput.value, retry = null) {
   if (!retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text, view);
 
+  const queueTurnId = active.kind === 'trae' && active.state === 'working'
+    && view.status?.queueReady === true && view.transcript.turn?.state === 'running' ? view.transcript.turn.id : undefined;
   const operation = chatSession.begin(view);
   if (!operation) return;
   hideSuggestions();
@@ -4288,7 +4816,7 @@ async function send(text = chatInput.value, retry = null) {
     const { pending } = chatState.settings(operation.key);
     const now = chatSession.transcript;
     const delivery = chatState.beginDelivery(operation.key, {
-      text, images, quote, previous, settings: (features.model || features.permission) ? pending : undefined,
+      text, images, quote, previous, queueTurnId, settings: (features.model || features.permission) ? pending : undefined,
       after: operation.target.thread && now.loaded ? now.latest + 1 : null,
       replaceDraft: !retry && chatState.draftVersion(operation.key) === draftVersion && chatInput.value === text,
     });
@@ -4301,8 +4829,16 @@ async function send(text = chatInput.value, retry = null) {
     paintComposer();
     paintOutgoing();
     chatScroll.follow();
-    const receipt = await api('/api/prompt', 'POST', {
+    const release = rightPanel.releaseInput(operation.target);
+    if (release) {
+      const released = await release;
+      if (!chatSession.owns(operation)) return;
+      if (!chatSession.isCurrent(operation)) throw new Error(t('chatSendTargetChanged'));
+      if (!released) throw new Error(t('chatTerminalReleaseUnconfirmed'));
+    }
+    const receipt = await api(entry.queueTurnId ? '/api/queue-prompt' : '/api/prompt', 'POST', {
       ...operation.target, text: quotedPrompt(entry.text, entry.quote), requestId: entry.id, settings: requestedSettings,
+      ...(entry.queueTurnId && { queueTurnId: entry.queueTurnId }),
       ...(images.length && { images: images.map(({ mime, content }) => ({ mime, content })) }),
     });
     if (!chatSession.owns(operation)) return;
@@ -4317,7 +4853,7 @@ async function send(text = chatInput.value, retry = null) {
   } catch (error) {
     if (!entry || !chatSession.owns(operation) || !chatState.failed(entry, error.message, error.code)) return;
     if (chatSession.isCurrent(operation)) {
-      if (codexInputBlockErrors.includes(error.code)) refreshChatStatus(true);
+      if (chatInputBlockErrors.includes(error.code) || error.code?.startsWith('trae_queue_')) refreshChatStatus(true);
       chatInput.value = chatState.draft(entry.key);
       resizeComposer();
       paintOutgoing();
@@ -4356,44 +4892,105 @@ function loadLaunchOptions(node, target) {
   return api(pathWith('/api/agent-launch-options', { node: node.id, target }));
 }
 
-function newAgentSheet(trigger, intent) {
+function launchWorkspaceAgent(form, node, target) {
+  const role = agentRoleLabel(t, target.role === LaunchRole.Executor ? AgentRole.Executor : AgentRole.Owner);
+  return createWithProgress(form, {
+    label: t('startingAgentOnMachine', { machine: node.name, role }),
+    create: () => api('/api/agents', 'POST', { node: node.id, ...target }),
+    locate({ pane, paneId }) {
+      if (!pane?.key && !paneId) return {};
+      const machine = onlineMachine(node.id);
+      const agent = machine?.agents?.find((item) => {
+        if (!item.pane || item.exited || item.stale) return false;
+        if (pane?.key) return item.pane.key === pane.key;
+        if (item.pane.pane !== paneId) return false;
+        return target.session ? item.pane.session === target.session
+          : isDirectionOwner(item) && machine.sessions?.some(({ id, title }) =>
+            id === item.pane.session && title === target.newSession);
+      });
+      if (agent && (supportsChat(agent) || agent.state === 'blocked' || agent.kind !== 'codex')) return { machine, agent };
+    },
+    open({ machine, agent }) {
+      const targetScope = scope === 'all' ? scope : node.id;
+      if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
+      if (agent) {
+        openRecord(withMachine(agent, machine));
+        if (agent.blockedReason === 'hook_review') openPaneTerminal(node.id, agent.pane, { title: agent.title, takeInput: true });
+      } else {
+        if (opened) closeWorkspaceDetail();
+        void refresh();
+        toast(t('agentStarted', { role }));
+      }
+    },
+  });
+}
+
+function newAgentSheet(trigger) {
   const preferred = scope === 'all' ? active?.node : scope;
   const form = newAgentForm({
-    t, machines, preferred, active, intent, setPicker, loadOptions: loadLaunchOptions,
-    addSubdirection(node, session) {
-      showSubdirectionForm({ node: node.id, session: session.id, direction: session.pane.direction }, trigger);
-    },
-    launch: (node, target) => createWithProgress(form, {
-      label: t('startingAgentOnMachine', { machine: node.name }),
-      create: () => api('/api/agents', 'POST', { node: node.id, ...target }),
-      locate({ pane, paneId }) {
-        if (!pane?.key && !paneId) return {};
-        const machine = onlineMachine(node.id);
-        const agent = machine?.agents?.find((item) => {
-          if (!item.pane || item.exited || item.stale) return false;
-          if (pane?.key) return item.pane.key === pane.key;
-          if (item.pane.pane !== paneId) return false;
-          return target.session ? item.pane.session === target.session
-            : isDirectionOwner(item) && machine.sessions?.some(({ id, title }) =>
-              id === item.pane.session && title === target.newSession);
-        });
-        if (agent && (supportsChat(agent) || agent.state === 'blocked' || agent.kind !== 'codex')) return { machine, agent };
-      },
-      open({ machine, agent }) {
-        const targetScope = scope === 'all' ? scope : node.id;
-        if (route !== 'agents' || scope !== targetScope) navigate('agents', targetScope);
-        if (agent) {
-          openRecord(withMachine(agent, machine));
-          if (agent.blockedReason === 'hook_review') openPaneTerminal(node.id, agent.pane, { title: agent.title, takeInput: true });
-        } else {
-          if (opened) closeWorkspaceDetail();
-          void refresh();
-          toast(t('agentStarted'));
-        }
-      },
-    }),
+    t, machines, preferred, setPicker, loadOptions: loadLaunchOptions,
+    launch: (node, target) => launchWorkspaceAgent(form, node, target),
   });
-  anchoredSheet(trigger, t(intent === 'direction' ? 'newDirection' : 'addSubdirection'), form);
+  anchoredSheet(trigger, t('newDirection'), form);
+}
+
+function subdirectionDirections() {
+  return machines.filter((machine) => machine.state === 'online' && !machine.catalogStale)
+    .flatMap((machine) => (machine.sessions || []).flatMap((session) => {
+      const owner = liveDirectionOwner(machine, { session: session.id });
+      const direction = owner?.direction || session.pane?.direction;
+      if (!direction || session.pane?.directionHostOwner) return [];
+      const location = subdirectionLocation({ node: machine.id, session: session.id, direction });
+      return location ? [location] : [];
+    }));
+}
+
+function launchLegacySubdirection(form, { machine, session }) {
+  return launchWorkspaceAgent(form, machine, { session: session.id, pane: session.pane.key, role: LaunchRole.Executor });
+}
+
+function chooseSubdirection(trigger) {
+  const directions = subdirectionDirections();
+  if (!directions.length) return;
+  const form = make('form', 'workspace-form');
+  const picker = make('button', 'picker-button');
+  const label = make('label', '', t('executorTargetDirection'));
+  const notice = make('p', 'sheet-note');
+  notice.setAttribute('role', 'status');
+  const submit = make('button', 'primary', t('addSubdirection'));
+  submit.type = 'submit';
+  label.append(picker);
+  form.append(label, notice, sheetActions(submit));
+  const counts = new Map();
+  for (const { session } of directions) counts.set(session.title, (counts.get(session.title) || 0) + 1);
+  const options = directions.map(({ machine, session }, index) => ({ value: String(index),
+    label: counts.get(session.title) > 1 ? t('subdirectionTarget', { direction: session.title, machine: machine.name }) : session.title }));
+  const parent = executorOwner(active?.node, active);
+  const preferred = directions.findIndex(({ target }) =>
+    target.node === (parent?.node || active?.node)
+    && target.direction === (parent?.direction || active?.direction || active?.pane?.direction)
+    && (parent || target.session === active?.pane?.session));
+  const update = () => { submit.disabled = !picker.value; };
+  setPicker(picker, t('executorTargetDirection'), options, String(preferred), update,
+    { selectFirst: false, placeholder: t('chooseManagedDirection') });
+  update();
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const selection = directions[picker.value];
+    const current = canWrite() && subdirectionLocation(selection.target, selection.owner);
+    if (!current) { notice.textContent = t('directionChatUnavailable'); return; }
+    if (!current.legacy || current.hosts.length > 1) {
+      showSubdirectionForm(current, trigger, current.target.node, options[picker.value].label);
+      return;
+    }
+    picker.disabled = submit.disabled = true;
+    notice.textContent = '';
+    try { await launchLegacySubdirection(form, current); }
+    catch (error) { notice.textContent = error.message; }
+    finally { picker.disabled = false; update(); }
+  });
+  anchoredSheet(trigger, t('addSubdirection'), form);
 }
 
 const terminalCreation = {
@@ -4417,8 +5014,8 @@ function creationOptions() {
   }
   const online = machines.filter(({ state }) => state === 'online');
   return [
-    ['direction', 'createDirectionOption', 'grouped-sort', online.some(canCreateDirection)],
-    ['executor', 'createSubdirectionOption', 'terminal', online.some(canCreateExecutor)],
+    ['direction', 'agentRoleOwner', 'grouped-sort', online.some(canCreateDirection)],
+    ['executor', 'agentRoleExecutor', 'terminal', subdirectionDirections().length > 0],
   ].filter(([, , , enabled]) => enabled);
 }
 
@@ -4428,7 +5025,8 @@ function showCreateMenu(trigger) {
     const item = choice(t(label), '', () => {
       if (role === 'task') showNewTask(trigger);
       else if (route === 'sessions') showTerminalCreation(role, trigger);
-      else newAgentSheet(trigger, role);
+      else if (role === 'executor') chooseSubdirection(trigger);
+      else newAgentSheet(trigger);
     });
     item.disabled = !enabled;
     item.prepend(glyph(icon));
@@ -4696,7 +5294,7 @@ async function refresh(force = false) {
   const revision = ++refreshing;
   syncing = true;
   try {
-    const query = new URLSearchParams([...hiddenStates].map((state) => ['hide', state]));
+    const query = new URLSearchParams(states.filter((state) => !matchesSelection(selectedAgentStates, state)).map((state) => ['hide', state]));
     const result = await api('/api/workspace' + (query.size ? '?' + query : ''));
     if (!signedIn || revision !== refreshing) return;
     const fingerprint = JSON.stringify(result);
@@ -4719,6 +5317,7 @@ async function refresh(force = false) {
 function configureSettings() {
   byId('kanban-empty-lanes').checked = showEmptyKanbanLanes;
   byId('unfolded-chat-turns').value = unfoldedTurns;
+  byId('large-touch-buttons').checked = document.documentElement.hasAttribute('data-large-touch-buttons');
   const choices = linkModes.map((value) => ({ value, label: t('linkMode_' + value) }));
   setPicker(byId('link-preference'), t('openLinks'), choices, linkMode, (mode) => {
     linkMode = mode;
@@ -4729,38 +5328,6 @@ function configureSettings() {
     setPicker(byId(setting + '-preference'), t(label), modes, workbenchAppearance.get(setting),
       (value) => workbenchAppearance.set(setting, value));
   }
-}
-
-async function loadUsage(refreshNow = false) {
-  const target = byId('usage-windows');
-  byId('usage-refresh').disabled = true;
-  try {
-    const result = await api('/api/usage', refreshNow ? 'POST' : 'GET');
-    const limits = result?.payload?.rate_limits || {};
-    const windows = [limits.primary, limits.secondary, limits.individual_limit].filter(Boolean);
-    target.replaceChildren(...windows.map((window) => {
-      const remaining = Math.max(0, Math.min(100, Math.round(100 - window.used_percent)));
-      const minutes = window.window_minutes;
-      const title = minutes === 10080 ? t('weeklyWindow')
-        : minutes % 60 === 0 ? t('hourWindow', { count: minutes / 60 }) : t('minuteWindow', { count: minutes });
-      const row = make('div', 'metric');
-      const head = make('div', 'metric-head');
-      head.append(make('span', '', title), make('strong', '', t('quotaRemaining', { percent: percentage.format(remaining / 100) })));
-      const meter = make('meter');
-      meter.max = 100;
-      meter.value = remaining;
-      meter.setAttribute('aria-label', t('quotaMeter', { window: title }));
-      row.append(head, meter);
-      if (window.resets_at) {
-        const date = new Date(window.resets_at * 1000).toLocaleString(language);
-        row.append(make('p', 'reset', t('quotaReset', { date })));
-      }
-      return row;
-    }));
-    byId('usage-note').textContent = windows.length ? (result.stale ? t('lastRecordedUsage') : '') : t('noUsage');
-  } catch (error) {
-    if (signedIn) byId('usage-note').textContent = error.message;
-  } finally { byId('usage-refresh').disabled = false; }
 }
 
 async function loadKeys() {
@@ -4865,6 +5432,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   sessionMarker(sessionViewKey, accessView);
   nextAuthGeneration();
   signedIn = true;
+  favorites.availabilityChanged();
   directSession = direct;
   browserSignInRequested = false;
   disconnectedSignOut.hidden = direct;
@@ -4876,7 +5444,7 @@ function signedOn(direct = false, restoreDrafts = false) {
   restoreBoardLocation(url);
   if (openWorkbenchLink(url) && !kanbanTaskDialog.open) {
     const destination = new URL(location.href);
-    for (const key of ['direction', 'executor', 'node', 'task']) destination.searchParams.delete(key);
+    for (const key of ['direction', 'executor', 'node', 'task', 'fromTask']) destination.searchParams.delete(key);
     history.replaceState(history.state, '', destination);
   }
 }
@@ -4885,6 +5453,8 @@ function signedOut() {
   nextAuthGeneration();
   clearSidebarExpansion(accessView);
   accessView = null;
+  activityGrant = undefined;
+  accessNodes = null;
   sessionMarker(sessionViewKey, null);
   signedIn = false;
   directSession = false;
@@ -4903,7 +5473,6 @@ function signedOut() {
   agentDrag = highlightedDirection = undefined;
   composingPrompt = false;
   settingsEditor = openChatActivity = null;
-  confirmationBoards.clear();
   kanbanTaskView = null;
   kanbanConfirmationReturn = null;
   workspaceChanges.clear();
@@ -4911,11 +5480,11 @@ function signedOut() {
   sharedDirections = executorPlacements = false;
   directionAssignments = [];
   workspaceSearch.reset();
-  for (const state of [selection, selectedPane, hiddenStates, hiddenMachines, hiddenSessionStates, expandedTeams, expandedSessions,
+  for (const state of [selection, selectedPane, selectedAgentStates, selectedMachines, selectedSessionStates, selectedTaskStates,
+    legacyHiddenMachines, expandedTeams, expandedSessions,
     expandedPinnedSessions, expandedSessionWindows, pendingAgentMoves, pendingPinOrder, suggestionCache, stopRequests, speedRequests, terminalModeRequests]) state.clear();
   onlyUnsent = false;
   chatState.forget();
-  chatQueue.setTarget(null);
   byId('chat-goal').hidden = true;
   byId('chat-goal-status').textContent = byId('chat-goal-objective').textContent = '';
   invalidateComposerFocus();
@@ -4926,7 +5495,9 @@ function signedOut() {
   appSettings.close();
   rightPanel.reset();
   notifications.resetAccount();
+  favorites.reset();
   pushSettings.reset();
+  usageSettings.reset();
   taskList.reset();
   listScroll.clear();
   stateFilters.reset();
@@ -4949,7 +5520,7 @@ function signedOut() {
   direction.querySelector('span').textContent = '';
   delete chatSpeed.dataset.speed;
   paintMessageSelection();
-  for (const id of ['outgoing-messages', 'messages', 'groups', 'usage-windows', 'key-list', 'usage-note',
+  for (const id of ['outgoing-messages', 'messages', 'groups', 'key-list',
     'detail-name', 'detail-context', 'detail-empty', 'terminal-pane',
     'chat-settings-label', 'chat-permission-label', 'command-result-text', 'chat-suggestions', 'sheet-title', 'sheet-body',
     'picker-title', 'picker-options', 'kanban-task-heading', 'kanban-task-body', 'task-view-title', 'task-view-body']) byId(id).replaceChildren();
@@ -5135,7 +5706,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
     paged: () => mobile.matches,
     showEmpty: showEmptyKanbanLanes,
     scopeName: () => taskMachineScope() !== 'all' ? machineName(taskMachineScope())
-      : hiddenMachines.size ? t('selectedMachines', { count: scopedMachines().length }) : t('allMachines'),
+      : machineFilterActive() ? t('selectedMachines', { count: scopedMachines().length }) : t('allMachines'),
     machineName,
     async readPage({ state, before }) {
       const node = taskMachineScope();
@@ -5146,11 +5717,7 @@ function showKanbanBoard(trigger = byId('kanban-trigger')) {
     },
     openTask: showKanbanTask,
     openAssignee: openKanbanAssignee,
-    previewText(text) {
-      const content = document.createElement('template');
-      content.innerHTML = markdown.render(text);
-      return content.content.textContent.replace(/\s+/g, ' ').trim();
-    },
+    previewText: taskPreviewText,
   });
   byId('kanban-content').replaceChildren(openKanbanBoard.panel);
   kanbanBoardSheet.open({ trigger, drawer: mobile.matches });
@@ -5168,11 +5735,15 @@ kanbanBoardDialog.addEventListener('close', () => {
 });
 byId('new-agent').addEventListener('click', ({ currentTarget }) => showCreateMenu(currentTarget));
 byId('new-shell').addEventListener('click', () => shellSheet());
-byId('chat-menu').addEventListener('click', (event) => {
+new ResizeObserver(paintChatHeaderActions).observe(detailBar);
+chatHeaderTerminal.addEventListener('click', () => {
+  openPaneTerminal(active?.node, active?.pane, { takeInput: active?.state === 'blocked', title: active?.title, trigger: chatHeaderTerminal });
+});
+chatMenu.addEventListener('click', (event) => {
   const machine = machines.find(({ id }) => id === active?.node);
-  if (byId('chat-menu').hidden || !machine) return;
+  if (chatMenu.hidden || !machine) return;
   const pinned = machine.pinnedAgents?.some((card) => card.pane?.window === active.pane.window);
-  showRecordMenu(active, machine, pinned, actionMenuAnchor(event, event.currentTarget), event.currentTarget);
+  showRecordMenu(active, machine, pinned, actionMenuAnchor(event, chatMenu), chatMenu, { includeTerminal: chatHeaderTerminal.hidden });
 });
 chatActivityTrigger.addEventListener('click', () => showChatActivity());
 byId('picker-close').addEventListener('click', () => pickerSheet.close());
@@ -5277,7 +5848,8 @@ function mountChatTerminal(source) {
     onClose() {
       const settings = activeChatStatus();
       if (active?.pane.inMode) refresh();
-      if (settings?.inputBlock || (checksComposerReadiness() && settings?.inputReady !== true)) refreshChatStatus(true);
+      if (settings?.inputBlock || settings?.terminalDraft || (active?.kind === 'trae' && active?.state === 'working')
+          || (checksComposerReadiness() && settings?.inputReady !== true)) refreshChatStatus(true);
     },
   }, source);
   if (terminal.picker) {
@@ -5377,8 +5949,8 @@ byId('chat-exit-mode').addEventListener('click', async () => {
   }
 });
 byId('chat-open-terminal').addEventListener('click', openActiveTerminal);
-chatTerminalButton.addEventListener('click', openActiveTerminal);
 byId('chat-draft-terminal').addEventListener('click', openActiveTerminal);
+byId('chat-status-terminal').addEventListener('click', openActiveTerminal);
 byId('command-open-pane').addEventListener('click', openActiveTerminal);
 const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer);
 chatInput.addEventListener('input', (event) => {
@@ -5453,8 +6025,10 @@ chatInput.addEventListener('keydown', (event) => {
     selected.scrollIntoView({ block: 'nearest' });
   }
 });
-byId('close').addEventListener('click', closeSheet);
+byId('close').addEventListener('click', mainSheet.close);
+overlay.addEventListener('beforetoggle', ({ newState }) => { if (newState === 'closed') closeChatActivity(); });
 overlay.addEventListener('close', () => {
+  if (!mainSheet.isOpen) closeChatActivity();
   const selection = window.getSelection();
   if (!mainSheet.isOpen && selection?.anchorNode?.parentElement?.closest('.message-text-selection')) selection.removeAllRanges();
 });
@@ -5471,7 +6045,11 @@ document.addEventListener('click', (event) => {
   event.preventDefault();
   event.stopImmediatePropagation();
 }, true);
-byId('usage-refresh').addEventListener('click', () => loadUsage(true));
+byId('large-touch-buttons').addEventListener('change', ({ currentTarget }) => {
+  const enabled = currentTarget.checked;
+  document.documentElement.toggleAttribute('data-large-touch-buttons', enabled);
+  try { localStorage.setItem(largeTouchButtonsKey, String(enabled)); } catch {}
+});
 byId('unfolded-chat-turns').addEventListener('change', ({ currentTarget }) => {
   const turns = currentTarget.valueAsNumber;
   if (!currentTarget.validity.valid || !Number.isSafeInteger(turns)) {

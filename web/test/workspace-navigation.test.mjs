@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,9 +10,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { workbenchHistoryMessages } from '../history.mjs';
+import { WebSocket } from 'ws';
+import { runConnector } from '../connector.mjs';
+import { conversationAdapter } from '../conversation-adapters.mjs';
+import { History, workbenchHistoryMessages } from '../history.mjs';
 import { startServer } from '../server.mjs';
-import { Store } from '../state.mjs';
+import { Failure, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
 
 const require = createRequire(import.meta.url);
@@ -46,9 +50,10 @@ async function fixture(t, request = () => ({}), options = {}) {
     directionAssignments: options.directionAssignments,
   }) };
   const previousLocale = process.env.LOCALE;
-  process.env.LOCALE = 'en-US';
+  const store = new Store(directory);
+  process.env.LOCALE = options.locale || 'en-US';
   try {
-    gateway = await startServer({ local, localName: 'Fixture', store: new Store(directory), origin, listen: '127.0.0.1:' + port, ...options });
+    gateway = await startServer({ local, localName: 'Fixture', store, origin, listen: '127.0.0.1:' + port, ...options });
   } finally {
     if (previousLocale === undefined) delete process.env.LOCALE;
     else process.env.LOCALE = previousLocale;
@@ -56,8 +61,141 @@ async function fixture(t, request = () => ({}), options = {}) {
   browser = await playwright.chromium.launch({
     ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
   });
-  return { origin, browser };
+  return { origin, browser, store };
 }
+
+test('task details preserve the Executor link and let an administrator adjust status', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const executor = { title: 'Stopped Executor', thread: randomUUID(), node: 'local' };
+  let task = { id: 72, title: 'Count rows', revision: 3, state: 'in-progress', owner: { name: 'Owner', direction: randomUUID() },
+    executor, history: [] };
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: {
+      nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [] }],
+    } });
+    if (url.pathname === '/api/tasks') return route.fulfill({ json: { tasks: [task] } });
+    if (url.pathname === '/api/kanban/72') return route.fulfill({ json: task });
+    if (url.pathname === '/api/history') {
+      assert.equal(url.searchParams.get('thread'), executor.thread);
+      assert.equal(url.searchParams.get('task'), '72');
+      return route.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: 'Archived acceptance evidence' }] } });
+    }
+    if (url.pathname === '/api/kanban/72/status') {
+      const data = route.request().postDataJSON();
+      assert.deepEqual(data, { revision: 3, state: 'done', note: 'Accepted the verified count' });
+      task = { ...task, revision: 4, state: 'done',
+        history: [{ kind: 'status-corrected', actor: 'Administrator', state: 'done', note: data.note }] };
+      return route.fulfill({ json: { revision: 4, state: 'done' } });
+    }
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(origin + '/kanban/72');
+  const taskDialog = page.locator('#kanban-task-dialog');
+  await taskDialog.getByRole('link', { name: /Stopped Executor/ }).click();
+  const overlay = page.locator('#overlay');
+  await overlay.getByText('Archived acceptance evidence', { exact: true }).waitFor();
+  await overlay.locator('#close').click();
+  await taskDialog.getByRole('button', { name: 'Adjust status' }).click();
+  await overlay.getByRole('button', { name: /Task status.*In progress/ }).click();
+  await page.locator('#picker-options').getByRole('button', { name: 'Done', exact: true }).click();
+  assert.equal(await overlay.getByRole('button', { name: 'Save status' }).isDisabled(), true);
+  await overlay.getByRole('textbox', { name: 'Reason for the change' }).fill('Accepted the verified count');
+  await overlay.getByRole('button', { name: 'Save status' }).click();
+  await taskDialog.getByText('Status adjusted', { exact: true }).waitFor();
+  await taskDialog.getByRole('link', { name: /Stopped Executor/ }).waitFor();
+});
+
+test('graded task routing checks the target before enabling confirmation', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const profile = { cli: 'codex', model: 'gpt-6.2-sol', effort: 'high', speed: 'standard' };
+  const direction = randomUUID();
+  const executor = { title: 'Fixture Executor', thread: randomUUID(), pane: '%9', direction };
+  let task = { id: 72, title: 'Route a fixed task', revision: 3, state: 'todo', owner: { name: 'Owner', direction }, history: [] };
+  const decisions = [];
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/session') return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [] } });
+    if (path === '/api/kanban/72') return route.fulfill({ json: task });
+    if (path === '/api/tasks') return route.fulfill({ json: { tasks: [task] } });
+    if (path !== '/api/kanban/72/dispatch') return route.fulfill({ json: {} });
+    if (route.request().method() === 'GET') return route.fulfill({ json: { executors: [executor] } });
+    const decision = route.request().postDataJSON();
+    decisions.push(decision);
+    if (decision.preview) return route.fulfill({ json: {
+      ready: true, actual: profile, models: [{ id: profile.model, label: 'Sol', efforts: ['high'] }],
+      plan: { recommended: profile }, queuesAssignment: true,
+    } });
+    task = { ...task, revision: 4, executor,
+      history: [{ kind: 'dispatch-routed', actor: 'Administrator', state: 'todo',
+        dispatch: { tier: decision.tier, reason: decision.reason, actual: profile, recommended: profile } }] };
+    return route.fulfill({ json: task });
+  });
+  await page.goto(origin + '/tasks/72');
+  await page.getByRole('button', { name: 'Route task', exact: true }).click();
+  const overlay = page.locator('#overlay');
+  const executorField = overlay.getByLabel('Executor', { exact: true });
+  assert.equal(await overlay.isVisible(), true, await page.locator('body').innerText());
+  await executorField.selectOption(executor.thread, { timeout: 5000 });
+  await overlay.getByLabel('Next-stage tier', { exact: true }).selectOption('sol');
+  await overlay.getByLabel('Reason for the tier', { exact: true }).fill('Review a cross-system decision.');
+  assert.equal(await overlay.getByRole('button', { name: 'Confirm dispatch' }).isDisabled(), true);
+  await overlay.getByRole('button', { name: 'Check target' }).click();
+  await overlay.getByText('Live profile · codex · gpt-6.2-sol · high · standard').waitFor();
+  await overlay.getByText('Confirmation queues a new assignment notice.').waitFor();
+  await overlay.getByRole('button', { name: 'Assign task' }).click();
+  await page.getByText('Dispatch decision', { exact: true }).waitFor();
+  assert.deepEqual(decisions.map(({ preview }) => preview), [true, false]);
+  assert.equal(decisions[0].requestId, decisions[1].requestId);
+  assert.equal(decisions[1].expectedThread, executor.thread);
+});
+
+test('settings action text fits and larger touch buttons are opt-in', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog' ? { agents: [], snapshotAvailable: true } : {});
+  async function openSettings(page) {
+    await page.locator('#modules').click();
+    await page.locator('#settings-trigger').click();
+    await page.locator('#push-toggle').waitFor();
+  }
+  function buttonSize(page) {
+    return page.locator('#push-toggle').evaluate((button) => {
+      button.textContent = 'Disable';
+      const range = document.createRange();
+      range.selectNodeContents(button);
+      const box = button.getBoundingClientRect();
+      return { height: box.height, fits: range.getBoundingClientRect().right < box.right };
+    });
+  }
+  const desktop = await browser.newPage({ viewport: { width: 1100, height: 840 }, serviceWorkers: 'block' });
+  await desktop.goto(origin);
+  await openSettings(desktop);
+  const standard = await buttonSize(desktop);
+  assert.equal(standard.fits, true);
+  const mobile = await browser.newPage({ viewport: { width: 320, height: 715 }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+  await mobile.goto(origin);
+  await openSettings(mobile);
+  const preference = mobile.getByRole('checkbox', { name: 'Larger touch buttons' });
+  assert.equal(await preference.isChecked(), false);
+  assert.deepEqual(await buttonSize(mobile), standard);
+  await preference.check();
+  const large = await buttonSize(mobile);
+  assert.equal(large.fits, true);
+  assert.ok(large.height > standard.height);
+  await mobile.reload();
+  await openSettings(mobile);
+  assert.equal(await preference.isChecked(), true);
+  assert.deepEqual(await buttonSize(mobile), large);
+});
 
 test('mobile Kanban skips empty lanes and shares a header filter with Agents',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
@@ -105,11 +243,14 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     const filterTrigger = filterSlot.locator('#state-filter-trigger');
     await filterTrigger.tap();
     const filter = filterSlot.locator('[data-filter="working"]:visible');
-    assert.equal(await filter.getAttribute('aria-pressed'), 'true');
-    const filtered = page.waitForRequest((request) => new URL(request.url()).searchParams.get('hide') === 'working');
+    assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+    const filtered = page.waitForRequest((request) => {
+      const hidden = new URL(request.url()).searchParams.getAll('hide');
+      return hidden.includes('idle') && !hidden.includes('working');
+    });
     await filter.tap();
     await filtered;
-    assert.equal(await filter.getAttribute('aria-pressed'), 'false');
+    assert.equal(await filter.getAttribute('aria-pressed'), 'true');
     if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
 
     await page.locator('#modules').tap();
@@ -134,7 +275,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     assert.equal(await filterSlot.locator('[data-filter="working"]').count(), 0);
     const review = filterSlot.locator('[data-filter="review"]:visible');
     await review.tap();
-    assert.equal(await review.getAttribute('aria-pressed'), 'false');
+    assert.equal(await review.getAttribute('aria-pressed'), 'true');
     await review.tap();
     if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
     await openBoard.tap();
@@ -202,7 +343,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await filterTrigger.tap();
     await page.reload();
     await filterTrigger.tap();
-    assert.equal(await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).getAttribute('aria-pressed'), 'false');
+    assert.equal(await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).getAttribute('aria-pressed'), 'true');
     await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).tap();
     await filterTrigger.tap();
 
@@ -227,6 +368,184 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await filterSlot.getByRole('group', { name: 'Machines', exact: true }).waitFor();
     assert.deepEqual(errors, []);
   });
+
+for (const mobile of [false, true]) {
+  test(`workspace filters compose and reset each dimension on ${mobile ? 'Chinese touch' : 'English desktop'}`, {
+    skip: !playwright, timeout: 40_000,
+  }, async (t) => {
+    const { origin, browser } = await fixture(t, undefined, { locale: mobile ? 'zh-CN' : 'en-US' });
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    const agent = (id, title, state) => ({ id, title, state, kind: 'codex', thread: randomUUID(),
+      pane: { key: '1.2.3.' + id, session: '$2', window: '@3', pane: '%' + id } });
+    const lead = { ...agent('1', 'Quiet lead', 'idle'), expert: true, direction: 'release' };
+    const working = { ...agent('2', 'Working Executor', 'working'), direction: 'release' };
+    const done = agent('3', 'Pinned result', 'done');
+    const nodes = [
+      { id: 'local', name: 'Local fixture', agents: [lead, working],
+        sessions: [{ id: '$2', title: 'Local session', state: 'idle' }] },
+      { id: 'peer', name: 'Peer fixture', agents: [done], pinnedAgents: [done],
+        sessions: [{ id: '$3', title: 'Peer session', state: 'working' }] },
+    ].map((node) => ({ ...node, state: 'online', snapshotAvailable: true }));
+    const tasks = [
+      { id: 11, title: 'Local review', node: 'local', state: 'review' },
+      { id: 12, title: 'Peer todo', node: 'peer', state: 'todo' },
+    ];
+    await page.addInitScript((thread) => {
+      localStorage.setItem('workbench-chat-v1/draft/local/thread/' + thread, JSON.stringify({ text: 'Local draft' }));
+    }, working.thread);
+    await page.route('**/api/**', (intercept) => {
+      const { pathname } = new URL(intercept.request().url());
+      if (pathname === '/api/session') return intercept.continue();
+      if (pathname === '/api/workspace') return intercept.fulfill({ json: { nodes, sharedTasks: true } });
+      if (pathname === '/api/tasks') return intercept.fulfill({ json: { tasks } });
+      return intercept.fulfill({ json: {} });
+    });
+    const act = (control) => mobile ? control.tap() : control.click();
+    const trigger = page.locator('#state-filter-trigger');
+    const popover = page.locator('#state-filter-popover');
+    const option = (key) => popover.locator('[data-filter-key="' + key + '"]');
+    const reset = (group) => popover.locator('[data-filter-reset="' + group + '"]');
+    const chosen = () => popover.locator('.filter-option[aria-pressed="true"]').evaluateAll((items) =>
+      items.map(({ dataset }) => dataset.filterKey));
+    const agentRows = page.locator('#groups .record-row');
+    const taskRows = page.locator('#task-rows .record-row');
+    const row = (name) => agentRows.getByText(name, { exact: true });
+    const visibleTasks = () => taskRows.evaluateAll((rows) => rows.map(({ dataset }) => dataset.task));
+    async function switchTo(name) {
+      if (await popover.isVisible()) await act(trigger);
+      await act(page.locator('#modules'));
+      await act(page.locator('#sheet-body').getByRole('button', { name, exact: true }));
+      await act(trigger);
+    }
+    async function expectResetLayout(height) {
+      const bounds = await popover.boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= (mobile ? 320 : 1440));
+      for (const group of ['machine', 'state', 'message']) {
+        const button = reset(group);
+        await button.scrollIntoViewIfNeeded();
+        const heading = await button.locator('..').boundingBox();
+        const box = await button.boundingBox();
+        assert.ok(Math.abs(box.x + box.width - heading.x - heading.width) < 1);
+        assert.equal(box.height, height);
+      }
+    }
+
+    await page.goto(origin + '/agents');
+    await row(lead.title).waitFor();
+    assert.equal(await trigger.getAttribute('data-filtered'), null);
+    if (mobile) await act(trigger);
+    else await trigger.press('Enter');
+    assert.deepEqual(await chosen(), []);
+    assert.equal(await reset('state').textContent(), mobile ? '显示全部' : 'Show all');
+    assert.equal(await reset('state').getAttribute('aria-disabled'), 'true');
+    await expectResetLayout(34);
+    if (mobile) {
+      await act(trigger);
+      await act(page.locator('#modules'));
+      await act(page.locator('#settings-trigger'));
+      const preference = page.getByRole('checkbox', { name: '放大触屏按钮' });
+      assert.equal(await preference.isChecked(), false);
+      await preference.check();
+      await act(page.locator('#settings-close'));
+      await act(trigger);
+      await expectResetLayout(44);
+    }
+
+    if (mobile) await act(option('state/working'));
+    else await option('state/working').press('Space');
+    await row(working.title).waitFor();
+    assert.equal(await row(lead.title).count(), 0);
+    assert.equal(await row(done.title).count(), 0);
+    assert.deepEqual(await chosen(), ['state/working']);
+    await act(option('state/done'));
+    await row(done.title).waitFor();
+    assert.deepEqual(await chosen(), ['state/done', 'state/working']);
+    await act(option('message/unsent'));
+    await row(done.title).waitFor({ state: 'hidden' });
+    await act(option('machine/peer'));
+    await row(working.title).waitFor({ state: 'hidden' });
+    assert.equal(await agentRows.count(), 0);
+    assert.deepEqual(await chosen(), ['machine/peer', 'state/done', 'state/working', 'message/unsent']);
+    await act(reset('message'));
+    await row(done.title).waitFor();
+    assert.deepEqual(await chosen(), ['machine/peer', 'state/done', 'state/working']);
+    if (mobile) await act(reset('state'));
+    else {
+      await reset('state').press('Enter');
+      assert.equal(await reset('state').evaluate((button) => document.activeElement === button), true);
+    }
+    assert.deepEqual(await chosen(), ['machine/peer']);
+
+    await switchTo(mobile ? '任务' : 'Tasks');
+    await taskRows.getByText('Peer todo', { exact: true }).waitFor();
+    assert.deepEqual(await visibleTasks(), ['12']);
+    await act(option('state/review'));
+    await page.locator('#task-rows .empty').waitFor();
+    assert.deepEqual(await visibleTasks(), []);
+    assert.equal(await option('state/review').locator('.filter-count').textContent(), '0');
+    await act(reset('machine'));
+    assert.deepEqual(await visibleTasks(), ['11']);
+    assert.equal(await option('state/review').locator('.filter-count').textContent(), '1');
+    await page.reload();
+    await taskRows.getByText('Local review', { exact: true }).waitFor();
+    assert.deepEqual(await visibleTasks(), ['11']);
+    await act(trigger);
+    assert.deepEqual(await chosen(), ['state/review']);
+    assert.notEqual(await trigger.getAttribute('data-filtered'), null);
+
+    await switchTo(mobile ? '会话' : 'Sessions');
+    await row('Local session').waitFor();
+    assert.deepEqual(await chosen(), []);
+    await act(option('state/working'));
+    await row('Local session').waitFor({ state: 'hidden' });
+    await row('Peer session').waitFor();
+    await switchTo(mobile ? '任务' : 'Tasks');
+    assert.deepEqual(await chosen(), ['state/review']);
+    await switchTo(mobile ? '会话' : 'Sessions');
+    assert.deepEqual(await chosen(), ['state/working']);
+    await act(option('state/working'));
+    await row('Local session').waitFor();
+    assert.deepEqual(await chosen(), []);
+    assert.equal(await trigger.getAttribute('data-filtered'), null);
+  });
+}
+
+test('old per-tab machine exclusions survive refresh until an explicit selection replaces them', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  const nodes = ['local', 'peer'].map((id) => ({ id, name: id, agents: [], state: 'online', snapshotAvailable: true }));
+  await page.addInitScript(() => {
+    const key = 'workbench.navigation-v1/options';
+    if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify({ access: 'loopback',
+      options: { hiddenMachines: ['local', 'peer'], onlyUnsent: true, agentTreeMode: 'machines' } }));
+  });
+  await page.route('**/api/workspace*', (request) => request.fulfill({ json: { nodes } }));
+  const trigger = page.locator('#state-filter-trigger');
+  const empty = page.getByText('No machines match these filters.', { exact: true });
+  const local = page.locator('[data-filter-key="machine/local"]');
+  const peer = page.locator('[data-filter-key="machine/peer"]');
+  const message = page.locator('[data-filter-key="message/unsent"]');
+  await page.goto(origin + '/agents');
+  await empty.waitFor();
+  await page.reload();
+  await empty.waitFor();
+  await trigger.click();
+  assert.equal(await local.getAttribute('aria-pressed'), 'false');
+  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
+  assert.equal(await message.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('[data-filter-reset="machine"]').getAttribute('aria-disabled'), 'false');
+  await peer.click();
+  await page.locator('#groups .group-name').getByText('peer', { exact: true }).waitFor();
+  await page.reload();
+  await page.locator('#groups .group-name').getByText('peer', { exact: true }).waitFor();
+  assert.equal(await page.locator('#groups .group-name').getByText('local', { exact: true }).count(), 0);
+  await trigger.click();
+  assert.equal(await peer.getAttribute('aria-pressed'), 'true');
+  assert.equal(await message.getAttribute('aria-pressed'), 'true');
+});
 
 test('Tasks header filters independently, shares pin state, and restores a detail path', {
   skip: !playwright, timeout: 30_000,
@@ -274,9 +593,10 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   assert.equal(new Set(colors).size, 3);
   const review = list.locator('[data-task="13"]');
   const reviewLink = review.getByRole('link');
-  const reviewMenu = review.getByRole('button', { name: 'Item actions', exact: true });
+  const reviewMenu = review.getByRole('button', { name: 'More actions', exact: true });
+  assert.equal(await reviewMenu.getAttribute('data-tooltip'), 'More actions');
   const actions = page.locator('#sheet-body');
-  await list.locator('[data-task="12"]').getByRole('button', { name: 'Item actions' }).focus();
+  await list.locator('[data-task="12"]').getByRole('button', { name: 'More actions' }).focus();
   await page.keyboard.press('Tab');
   assert.equal(await reviewLink.evaluate((link) => link.matches(':focus-visible')), true);
   assert.equal(await reviewLink.evaluate((link) => getComputedStyle(link).outlineStyle), 'none');
@@ -326,7 +646,7 @@ test('Tasks header filters independently, shares pin state, and restores a detai
   assert.ok((await search.boundingBox()).x < (await board.boundingBox()).x);
   await filterSlot.locator('#state-filter-trigger').click();
   await filter.click();
-  assert.deepEqual(await taskIds(), ['12', '11']);
+  assert.deepEqual(await taskIds(), ['13']);
   await page.setViewportSize({ width: 1024, height: 850 });
   await filter.click();
   assert.deepEqual(await taskIds(), ['13', '12', '11']);
@@ -505,7 +825,7 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
 
   await header.locator('#new-agent').click();
   const menu = page.locator('#sheet-body');
-  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
+  assert.deepEqual(await menu.locator('.choice').allTextContents(), ['Owner', 'Executor']);
   await page.keyboard.press('Escape');
   await page.keyboard.press('ControlOrMeta+3');
   await page.waitForURL('**/sessions');
@@ -784,6 +1104,68 @@ async function assertSheetAction(button, height) {
   if (height === 44) assert.ok(width >= 44);
 }
 
+test('Agent chat opens its unfinished tasks from Activities using board cards and the shared task detail', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = (index, title, direction, expert = false) => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert,
+    state: 'idle', kind: 'codex', canClose: true, structured: true, chat: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
+  });
+  const owner = agent(3, 'Workbench Owner', 'direction', true);
+  const executor = agent(4, 'Review Executor', 'direction');
+  const other = agent(5, 'Different owner', 'other', true);
+  const assignment = { direction: 'direction', name: owner.title };
+  const cards = [
+    { id: 1, title: 'Review cleanup', state: 'review', owner: assignment, revision: 2,
+      executor: { thread: executor.thread, direction: executor.direction, title: executor.title },
+      latestUpdate: { text: 'Verification passed.', state: 'review' }, description: 'Review the earlier verification.' },
+    { id: 2, title: 'Owner follow-up', state: 'todo', owner: assignment, revision: 1, description: 'Follow up.' },
+    { id: 3, title: 'Finished task', state: 'done', owner: assignment, revision: 2 },
+    { id: 4, title: 'Another direction task', state: 'blocked', owner: { direction: 'other', name: other.title } },
+  ];
+  const reads = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [owner, executor, other], sidebar: {} };
+    if (method === 'kanban' && args.id) return cards.find((task) => task.id === Number(args.id));
+    if (method === 'kanban') { reads.push(args); return { tasks: cards }; }
+    if (method === 'history') return { messages: [] };
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5500);
+    page.on('pageerror', (error) => t.diagnostic(error.message));
+    try {
+      const current = mobile ? executor : owner;
+      const link = '/#completion=' + encodeURIComponent(JSON.stringify(['local', current.id, current.pane.key, current.thread]));
+      const before = reads.length;
+      await page.goto(origin + link);
+      const trigger = page.getByRole('button', { name: 'Activities', exact: true });
+      await trigger.waitFor();
+      assert.equal(await page.locator('#chat-tasks').count(), 0);
+      assert.equal(reads.length, before);
+      await trigger.click();
+      const activities = page.locator('#overlay').getByRole('heading', { name: 'Activities', exact: true });
+      await activities.waitFor();
+      const panel = page.locator('#overlay .chat-activity-tasks');
+      const review = panel.locator('.kanban-card').filter({ hasText: 'Review cleanup' });
+      await review.waitFor();
+      assert.equal(await panel.locator('.kanban-card').count(), mobile ? 1 : 2);
+      assert.match(await review.locator('.kanban-card-state').textContent(), /review/i);
+      assert.match(await review.textContent(), /Verification passed/);
+      assert.equal(await panel.getByText('Finished task', { exact: true }).count(), 0);
+      assert.equal(await panel.getByText('Another direction task', { exact: true }).count(), 0);
+      await review.getByRole('link', { name: /Review cleanup/ }).click();
+      await page.locator('#kanban-task-body .kanban-task-details').getByText('Review the earlier verification.').waitFor();
+    } finally { await page.close(); }
+  }
+  const stale = await fetch(origin + '/api/agent-tasks?' + new URLSearchParams({ agent: owner.id,
+    pane: owner.pane.key, thread: executor.thread }));
+  assert.equal(stale.status, 409);
+});
+
 test('closing a pinned Agent never flashes its Terminal fallback', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -813,17 +1195,23 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
     const pinned = page.locator('.pinned-records');
     const first = pinned.locator('.record-row').filter({ hasText: agent.title });
     await first.locator('.item-menu').click();
-    const close = page.locator('#overlay').getByRole('button', { name: 'Close Agent', exact: true });
+    const sheet = page.locator('#overlay');
+    const close = sheet.getByRole('button', { name: 'Close Agent', exact: true });
+    const confirm = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Agent', exact: true });
+    await close.click();
+    await confirm.and(sheet.locator('button:enabled')).waitFor();
     resumed = true;
-    const [stale] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    const [stale] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
     assert.equal(stale.status(), 409);
     assert.equal(stage, 'live');
     await first.waitFor();
     resumed = false;
     await first.locator('.item-menu').click();
-    const [closed] = await Promise.all([page.waitForResponse('**/api/close'), close.click()]);
+    await close.click();
+    await confirm.and(sheet.locator('button:enabled')).waitFor();
+    const [closed] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
     assert.ok(closed.ok());
-    assert.equal(await page.locator('#overlay .sheet-actions').count(), 0);
+    await page.locator('#overlay .sheet-actions').waitFor({ state: 'hidden' });
     await pinned.getByText('Other terminal closing', { exact: true }).waitFor();
     assert.equal(await pinned.getByText(agent.title, { exact: true }).count(), 0);
     assert.equal(await pinned.getByText(terminal.title, { exact: true }).count(), 0);
@@ -835,57 +1223,80 @@ test('closing a pinned Agent never flashes its Terminal fallback', {
   }
 });
 
-test('idle and done Agents close directly while higher-risk stops keep touch-sized confirmations', {
+test('each Agent closes after one compact mobile confirmation with task and state warnings', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const states = ['idle', 'unknown', 'working', 'blocked', 'done'];
   const agents = states.map((state, index) => ({ id: 'agent-' + String(index).padStart(24, '0'),
-    title: 'Agent ' + state, state, kind: state === 'unknown' ? 'antigravity' : 'codex', canClose: true,
+    title: 'Agent ' + state, state, kind: state === 'unknown' ? 'antigravity' : 'codex',
+    thread: 'thread-' + index, canClose: true,
     pane: { key: '1.2.' + (3 + index) + '.4', pane: '%' + (3 + index), session: '$2', window: '@6' },
   }));
   const requests = [];
   const { origin, browser } = await fixture(t, (method, input) => {
     if (method === 'catalog') return { snapshotAvailable: true, agents: agents.filter((agent) =>
       !requests.some((request) => request.agent === agent.id)), sidebar: {} };
+    if (method === 'kanban') return { tasks: [
+      { id: 47, title: 'Waiting for review', state: 'review', executor: { thread: agents[0].thread } },
+      { id: 48, title: 'Old completed task', state: 'done', executor: { thread: agents[0].thread } },
+      ...Array.from({ length: 14 }, (_, index) => ({ id: 60 + index, title: 'Open card ' + index,
+        state: 'todo', executor: { thread: agents[0].thread } })),
+    ] };
     assert.equal(method, 'close-target');
     requests.push(input);
     return {};
   });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     serviceWorkers: 'block' });
+  const preview = Promise.withResolvers();
+  await page.route('**/api/close', async (route) => {
+    const data = route.request().postDataJSON();
+    if (data.previewAgent && data.agent === agents[0].id) await preview.promise;
+    return route.continue();
+  });
   try {
     await page.goto(origin + '/agents');
     const modal = page.locator('#overlay');
     const close = modal.getByRole('button', { name: 'Close Agent', exact: true });
-    const closeAnyway = modal.getByRole('button', { name: 'Close anyway', exact: true });
+    const confirm = modal.locator('.sheet-actions').getByRole('button', { name: 'Close Agent', exact: true });
     for (const current of agents) {
       const row = page.locator('#groups .record-row').filter({ hasText: current.title });
       const open = async () => {
         await row.locator('.item-menu').tap();
         await close.tap();
+        await assertSheetAction(confirm, 34);
       };
       const before = requests.length;
-      if (current.state === 'idle' || current.state === 'done') {
-        const [response] = await Promise.all([page.waitForResponse('**/api/close'), open()]);
-        assert.ok(response.ok());
-        assert.equal(requests.length, before + 1);
-        assert.equal(requests.at(-1).agent, current.id);
-        assert.equal(await modal.locator('.sheet-actions').count(), 0);
-        continue;
-      }
       await open();
-      await assertSheetAction(close, 44);
-      await close.tap();
-      await closeAnyway.waitFor();
       assert.equal(requests.length, before);
-      if (current.state === 'unknown') {
-        assert.match(await modal.locator('.sheet-copy').textContent(), /current state is unverified/);
+      if (current.state === 'idle') {
+        assert.equal(await confirm.isDisabled(), true);
+        const pendingGeometry = await modal.locator('.sheet-actions').boundingBox();
+        preview.resolve();
+        await modal.getByText('#47 Waiting for review', { exact: true }).waitFor();
+        await confirm.and(modal.locator('button:enabled')).waitFor();
+        assert.deepEqual(await modal.locator('.sheet-actions').boundingBox(), pendingGeometry);
+        assert.match(await modal.locator('#close-agent-tasks-heading').textContent(), /Review 1.*To do 14/i);
+        const list = modal.locator('.close-agent-tasks');
+        assert.equal(await list.locator('li').count(), 15);
+        assert.ok(await modal.locator('.close-agent-review').evaluate((element) => element.scrollHeight > element.clientHeight));
+        await list.getByText('#60 Open card 0', { exact: true }).scrollIntoViewIfNeeded();
+        assert.equal(await list.getByText('#60 Open card 0', { exact: true }).isVisible(), true);
+        assert.equal(await modal.getByText('Old completed task', { exact: false }).count(), 0);
         await modal.getByRole('button', { name: 'Cancel', exact: true }).tap();
         assert.equal(requests.length, before);
         await open();
-        await close.tap();
       }
-      const [response] = await Promise.all([page.waitForResponse('**/api/close'), closeAnyway.tap()]);
+      const warning = {
+        idle: /This ends the running Agent/,
+        done: /This ends the running Agent/,
+        working: /interrupts the current work/,
+        blocked: /an unresolved prompt or error/,
+        unknown: /current state is unverified/,
+      }[current.state];
+      await confirm.and(modal.locator('button:enabled')).waitFor();
+      assert.match(await modal.locator('.sheet-copy').first().textContent(), warning);
+      const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.tap()]);
       assert.ok(response.ok());
       assert.equal(requests.length, before + 1);
       assert.equal(requests.at(-1).agent, current.id);
@@ -935,9 +1346,12 @@ test('closing a direction confirms its current Executors and hides only manually
   const close = (name) => sheet.getByRole('button', { name, exact: true });
   const startClose = async (title) => {
     await row(title).locator('.item-menu').click();
-    await close('Close direction').click();
-    await close('Close direction').click();
+    await close('Close Owner').click();
+    await close('Continue').click();
+    await sheet.getByRole('heading', { name: 'What should happen to the Executors?' }).waitFor();
   };
+  const closeAll = sheet.getByRole('button', { name: /^Close all/ });
+  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Owner' });
   const loaded = page.waitForResponse('**/api/workspace');
   await page.goto(origin + '/agents');
   const workspace = await loaded;
@@ -946,25 +1360,26 @@ test('closing a direction confirms its current Executors and hides only manually
   remaining[remaining.indexOf(stopped)] = { ...stopped, exited: true, terminatedAt: 1000 };
   remaining[remaining.indexOf(otherStopped)] = { ...otherStopped, exited: true, terminatedAt: 1001 };
   await startClose(owner.title);
-  await sheet.getByText(/Also closes 2 active Executors/).waitFor();
-  await assertSheetAction(close('Close direction'), 34);
+  await closeAll.waitFor();
+  await assertSheetAction(finish, 34);
+  assert.equal(await sheet.getByRole('button', { name: /^Keep all/ }).getAttribute('aria-current'), 'true');
   await close('Cancel').click();
   assert.deepEqual(requests, []);
   assert.equal(await row(owner.title).isVisible(), true);
   assert.equal(await row('Pinned executor').isVisible(), true);
 
   await startClose(owner.title);
-  await sheet.getByText(/Also closes 2 active Executors/).waitFor();
+  await closeAll.click();
   remaining.push(newExecutor);
   const changed = page.waitForResponse((response) => response.url().endsWith('/api/close') && response.status() === 409);
-  await close('Close direction').click();
+  await finish.click();
   await changed;
   await row(owner.title).waitFor();
   assert.deepEqual(requests, []);
 
   await startClose(owner.title);
-  await sheet.getByText(/Also closes 3 active Executors/).waitFor();
-  await close('Close direction').click();
+  await closeAll.click();
+  await finish.click();
   await row(owner.title).waitFor({ state: 'hidden' });
   await row('Pinned executor').waitFor({ state: 'hidden' });
   assert.deepEqual(new Set(requests.slice(0, -1)), new Set([first.id, second.id, newExecutor.id]));
@@ -976,8 +1391,10 @@ test('closing a direction confirms its current Executors and hides only manually
 
   // Closing the remaining Owner dismisses its already-stopped Executor on the first confirmation.
   const lastClosed = page.waitForResponse((response) => response.url().endsWith('/api/close')
-    && response.ok() && response.request().postDataJSON().directionConfirmation);
-  await startClose(otherOwner.title);
+    && response.ok() && response.request().postDataJSON().agentConfirmation);
+  await row(otherOwner.title).locator('.item-menu').click();
+  await close('Close Owner').click();
+  await finish.click();
   await lastClosed;
   await row('Other owner').waitFor({ state: 'hidden' });
   assert.equal(requests.at(-1), otherOwner.id);
@@ -987,6 +1404,64 @@ test('closing a direction confirms its current Executors and hides only manually
   await reloaded;
   await row(moved.title).filter({ has: page.getByText(moved.title, { exact: true }) }).waitFor();
   await row(unassigned.title).waitFor();
+});
+
+test('Owners can preserve every Executor or close only completed Executors without unfinished cards', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const agent = (index, title, direction, state, expert = false) => ({
+    id: 'agent-' + String(index).padStart(24, '0'), thread: 'thread-' + index, title, direction, expert,
+    state, kind: 'codex', canClose: true,
+    pane: { key: '1.2.' + index + '.4', pane: '%' + index, session: '$2', window: '@' + index },
+  });
+  const keep = agent(3, 'Keep direction', 'keep', 'idle', true);
+  const keepExecutor = agent(4, 'Kept Executor', 'keep', 'working');
+  const partial = agent(5, 'Partial direction', 'partial', 'idle', true);
+  const done = agent(6, 'Completed Executor', 'partial', 'done');
+  const review = agent(7, 'Awaiting review', 'partial', 'done');
+  const blocked = agent(8, 'Blocked Executor', 'partial', 'blocked');
+  const cards = [{ id: 29, title: 'A card still in review', state: 'review',
+    owner: { direction: 'partial' }, executor: { thread: review.thread, direction: 'partial' } }];
+  const agents = [keep, keepExecutor, partial, done, review, blocked];
+  const requests = [];
+  const { origin, browser } = await fixture(t, (method, input) => {
+    if (method === 'catalog') return { snapshotAvailable: true, sidebar: {},
+      agents: agents.filter((value) => !requests.includes(value.id)) };
+    if (method === 'kanban') return { tasks: cards };
+    assert.equal(method, 'close-target');
+    requests.push(input.agent);
+    return {};
+  }, { sharedTasks: true, directionAssignments: async () => [] });
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  t.after(() => page.close());
+  await page.goto(origin + '/agents');
+  const sheet = page.locator('#overlay');
+  const row = (item) => page.locator('#groups .record-row').filter({ hasText: item.title });
+  const label = sheet.getByRole('button', { name: 'Close Owner', exact: true });
+  const finish = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Owner', exact: true });
+  async function prepare(owner) {
+    await row(owner).locator('.item-menu').click();
+    await label.click();
+    if (owner === partial) await sheet.getByText('#29 A card still in review', { exact: true }).waitFor();
+    await sheet.getByRole('button', { name: 'Continue', exact: true }).click();
+  }
+  await prepare(keep);
+  assert.equal(await sheet.getByRole('button', { name: /^Close completed only/ }).isEnabled(), false);
+  await finish.click();
+  await row(keep).waitFor({ state: 'hidden' });
+  await row(keepExecutor).waitFor();
+  assert.deepEqual(requests, [keep.id]);
+
+  await prepare(partial);
+  await sheet.getByRole('button', { name: /^Close completed only Close 1$/ }).click();
+  await finish.click();
+  await row(partial).waitFor({ state: 'hidden' });
+  await row(review).waitFor();
+  await row(blocked).waitFor();
+  assert.deepEqual(requests, [keep.id, done.id, partial.id]);
+  await page.reload();
+  for (const item of [keepExecutor, review, blocked]) await row(item).waitFor();
+  assert.equal(await row(done).count(), 0);
 });
 
 test('closing an old Session with a transferred Executor uses the Owner action and preserves its Window', {
@@ -1025,10 +1500,10 @@ test('closing an old Session with a transferred Executor uses the Owner action a
   const row = page.locator('#groups .session-record').filter({ hasText: session.title });
   await row.locator('.item-menu').click();
   const sheet = page.locator('#overlay');
-  const close = sheet.getByRole('button', { name: 'Close direction', exact: true });
+  const close = sheet.getByRole('button', { name: 'Close Owner', exact: true });
   await close.click();
   const accepted = page.waitForResponse((r) => r.url().endsWith('/api/close')
-    && r.ok() && r.request().postDataJSON().directionConfirmation);
+    && r.ok() && r.request().postDataJSON().agentConfirmation);
   await close.click();
   await accepted;
   assert.deepEqual(requests, [{ node: 'local', scope: 'agent', agent: owner.id, pane: rootPane.key }]);
@@ -1246,9 +1721,10 @@ test('chat shows message times and one elapsed footer per completed or stopped t
     const agent = { id: 'agent-fixture', title: 'Timing fixture', kind: 'codex', state: 'idle', chat: true, thread,
       pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
     const time = '2026-12-01T12:04:05.123Z';
+    const checkingMarkdown = 'Checking now.\n\n[Report](https://example.test/report)';
     const messages = [
       { id: 1, role: 'user', text: 'When did this start?', time },
-      { id: 2, role: 'assistant', text: 'Checking now.', time },
+      { id: 2, role: 'assistant', text: checkingMarkdown, time },
       { id: 3, role: 'assistant', text: 'Here is the result.', time },
       { id: 5, role: 'workbench', text: 'Confirmed by the executor.', time, workbench: { kind: 'report', title: 'Verifier' } },
       { id: 7, role: 'user', text: 'An older message without timing' },
@@ -1290,9 +1766,10 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       const overlay = page.locator('#overlay');
       const drawer = overlay.locator(':scope[data-drawer][open] > .sheet');
       const toast = page.locator('#toast');
+      const checkingParagraph = row(2).locator('.message-content > p').first();
       async function holdMessage() {
-        await row(2).scrollIntoViewIfNeeded();
-        const { x, y, width, height } = await row(2).boundingBox();
+        await checkingParagraph.scrollIntoViewIfNeeded();
+        const { x, y, width, height } = await checkingParagraph.boundingBox();
         const device = await page.context().newCDPSession(page);
         await device.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
         try {
@@ -1312,7 +1789,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         assert.equal(await drawer.locator('.sheet-row:is(:focus, :active)').count(), 0);
         assert.equal(await page.locator('#messages.selecting').count(), 0);
       } else {
-        await row(2).click({ button: 'right' });
+        await checkingParagraph.click({ button: 'right' });
         await page.locator('#overlay:popover-open .message-menu-time').waitFor();
       }
       const exact = page.locator('#overlay .message-menu-time');
@@ -1344,7 +1821,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await selectable.getByText('Checking now.', { exact: true }).waitFor();
         assert.equal(await drawer.count(), 0);
         assert.equal(await selectable.evaluate((region) => getComputedStyle(region).userSelect), 'text');
-        const word = await selectable.locator('p').evaluate((paragraph) => {
+        const word = await selectable.locator('p').first().evaluate((paragraph) => {
           const range = document.createRange();
           range.setStart(paragraph.firstChild, 0);
           range.setEnd(paragraph.firstChild, 'Checking'.length);
@@ -1362,13 +1839,13 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         assert.equal(await page.locator('#messages.selecting').count(), 0);
         await holdMessage();
       }
-      await overlay.getByRole('button', { name: 'Copy message', exact: true }).click();
+      await overlay.getByRole('button', { name: 'Copy Markdown', exact: true }).click();
       await toast.getByText('Message copied', { exact: true }).waitFor();
-      assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.');
+      assert.equal(await page.evaluate(() => window.fixtureClipboard), checkingMarkdown);
       assert.equal(await page.locator('#messages.selecting').count(), 0);
       if (!mobile) {
         await toast.locator('#notification-dismiss').click();
-        await row(2).click({ button: 'right' });
+        await checkingParagraph.click({ button: 'right' });
         await overlay.getByRole('button', { name: 'Select messages' }).click();
         await row(3).locator('.message-pick').check();
         const selectionReference = await page.evaluate(() => history.state.workbench);
@@ -1384,7 +1861,7 @@ test('chat shows message times and one elapsed footer per completed or stopped t
         await copy.waitFor({ state: 'hidden' });
         await page.waitForFunction((reference) => history.state.workbench !== reference, selectionReference);
         assert.equal(await page.locator('#messages .message-pick:checked').count(), 0);
-        assert.equal(await page.evaluate(() => window.fixtureClipboard), 'Checking now.\n\nHere is the result.');
+        assert.equal(await page.evaluate(() => window.fixtureClipboard), checkingMarkdown + '\n\nHere is the result.');
         assert.equal(await page.locator('#notification-count').isVisible(), false);
         await page.locator('#notification-trigger').click();
         assert.equal(await page.locator('#notification-list .notification-row').count(), 0);
@@ -1452,7 +1929,7 @@ test('mobile chat reconnects its focused composer after a suspended IME or keybo
     await page.close();
   });
 
-test('chat activity shows both lists and refresh inserts late history in recorded order',
+test('Activities shows confirmations, queued messages, and tasks while late history keeps its recorded order',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
@@ -1487,6 +1964,9 @@ test('chat activity shows both lists and refresh inserts late history in recorde
       }
       if (url.pathname === '/api/history') return route.fulfill({ json: { messages: history, before: null } });
       if (url.pathname === '/api/chat-queue') return route.fulfill({ json: { thread, items: [{ text: 'Queued separately' }] } });
+      if (url.pathname === '/api/agent-tasks') return route.fulfill({ json: { tasks: [
+        { id: 12, title: 'Finish the rollout', state: 'in-progress', description: 'Check the release.' },
+      ] } });
       if (url.pathname === '/api/confirmations') {
         if (route.request().method() === 'GET') {
           if (url.searchParams.get('resolved') === '1') resolvedReads++;
@@ -1528,7 +2008,7 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await tooltip.getByText(agent.title, { exact: true }).waitFor();
     await agentTitle.evaluate((element) => { element.style.removeProperty('max-inline-size'); });
     await activityTrigger.hover();
-    await tooltip.getByText(/^Conversation activity/).waitFor();
+    await tooltip.getByText(/^Activities/).waitFor();
     assert.equal(await page.locator('#outgoing-messages').isVisible(), false);
     history = [user(20, 'Authoritative text that includes Old local preview'), ...history, { id: 50, role: 'assistant', text: 'Response' }];
     await page.locator('[data-history-id="50"]').waitFor();
@@ -1562,7 +2042,8 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     await reopenWhileRefreshing(card);
     await card.click();
     await queue.getByText('Queued separately').waitFor();
-    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 2);
+    await activity.getByRole('link', { name: /Finish the rollout/ }).waitFor();
+    assert.equal(await activity.locator('.chat-activity-heading:visible').count(), 3);
     assert.equal(await activity.getByRole('button', { name: 'Resolved' }).count(), 0);
     await pending.getByRole('textbox').fill('Proceed');
     await pending.getByRole('textbox').press('Enter');
@@ -1610,6 +2091,454 @@ test('chat activity shows both lists and refresh inserts late history in recorde
     assert.ok(Math.abs(await distanceToTop(60) - 8) < 2);
     assert.deepEqual(errors, []);
   });
+
+test('Activities shows cached current tasks while revalidating on desktop and mobile', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'current-agent', kind: 'codex', state: 'idle', chat: true, thread: randomUUID(),
+    title: 'Current Agent', pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const other = { ...agent, id: 'other-agent', title: 'Other Agent', thread: randomUUID(),
+    pane: { ...agent.pane, key: '1.2.5.6', window: '@5', pane: '%6' } };
+  const peer = { ...agent, title: 'Same Agent on another machine' };
+  const machine = { name: 'Fixture', state: 'online', snapshotAvailable: true };
+  const nodes = [{ ...machine, id: 'local', agents: [agent, other] },
+    { ...machine, id: 'peer', name: 'Peer', agents: [peer] }];
+  const task = { id: 42, title: 'Review ' + 'a-very-long-task-title-'.repeat(12), state: 'review',
+    owner: { direction: randomUUID(), name: 'Release direction' },
+    executor: { thread: agent.thread, title: agent.title },
+    latestUpdate: { text: 'Ready for **review**.', at: Date.parse('2026-12-10T04:30:00Z'), state: 'review' } };
+  const updated = { ...task, title: 'Updated task' };
+
+  for (const [label, width, height, isMobile] of [['desktop', 1440, 900, false], ['phone', 390, 844, true]]) {
+    await t.test(label + ' ' + width + '×' + height, async () => {
+      const page = await browser.newPage({ viewport: { width, height }, isMobile, hasTouch: isMobile, serviceWorkers: 'block' });
+      page.setDefaultTimeout(6500);
+      let session = { authenticated: true, viewId: 'fixture-session', role: 'operator', nodes: ['local', 'peer'] };
+      let nextRead;
+      function holdRead(tasks, status = 200) {
+        assert.equal(nextRead, undefined);
+        const started = Promise.withResolvers();
+        const ready = Promise.withResolvers();
+        const complete = Promise.withResolvers();
+        nextRead = async (route, params) => {
+          started.resolve(params);
+          await ready.promise;
+          try { await route.fulfill({ status, json: status === 200 ? { tasks } : { error: 'Read failed' } }); }
+          finally { complete.resolve(); }
+        };
+        return { started: started.promise, finish() { ready.resolve(); return complete.promise; } };
+      }
+      await page.route('**/api/**', (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/api/session') return route.fulfill({ json: session });
+        if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes, sharedTasks: true } });
+        if (url.pathname === '/api/kanban/42') return route.fulfill({ json: { ...updated, history: [
+          { kind: 'updated', at: task.latestUpdate.at, state: task.state, note: task.latestUpdate.text },
+        ] } });
+        if (url.pathname === '/api/kanban') return route.fulfill({ json: { tasks: [task], next: null } });
+        if (url.pathname === '/api/agent-tasks') {
+          const reader = nextRead;
+          nextRead = undefined;
+          if (reader) return reader(route, url.searchParams);
+          return route.fulfill({ json: { tasks: [] } });
+        }
+        return route.fulfill({ json: { messages: [], items: [] } });
+      });
+
+      const panel = page.locator('.chat-activity-tasks');
+      const loading = panel.getByText('Loading tasks…', { exact: true });
+      const empty = panel.getByText('No unfinished tasks are assigned to this Agent.', { exact: true });
+      const taskLink = panel.getByRole('link', { name: /Review a-very-long-task-title/ });
+      const updatedLink = panel.getByRole('link', { name: /Updated task/ });
+      const close = () => page.locator('#overlay #close').click();
+      const open = () => page.locator('#chat-activity').click();
+      async function select(target) {
+        const row = page.locator('#groups').getByText(target.title, { exact: true });
+        const back = page.locator('#back');
+        if (isMobile && await back.isVisible()) await back.click();
+        await row.click();
+        await page.locator('#detail-name').getByText(target.title, { exact: true }).waitFor();
+      }
+      try {
+        await page.goto(origin + '/agents');
+        await page.locator('#kanban-trigger').click();
+        const laneCard = page.locator('.kanban-lane[data-state="review"] .kanban-card');
+        await laneCard.waitFor();
+        assert.equal(await laneCard.locator('.kanban-card-title small').textContent(), '#42');
+        assert.equal(await laneCard.locator('.kanban-card-state').count(), 0);
+        assert.equal(await laneCard.locator('.kanban-open-task > .glyph').count(), 1);
+        await page.locator('#kanban-close').click();
+
+        await select(agent);
+        const initial = holdRead([task]);
+        await open();
+        await loading.waitFor();
+        await initial.started;
+        await initial.finish();
+        await taskLink.waitFor();
+
+        await close();
+        const stale = holdRead([{ ...task, title: 'Stale response' }]);
+        await open();
+        await stale.started;
+        assert.equal(await taskLink.isVisible(), true);
+        assert.equal(await loading.isVisible(), false);
+        assert.deepEqual(await taskLink.evaluate((link) => {
+          const heading = link.querySelector('.kanban-card-title');
+          const number = link.querySelector('small').getBoundingClientRect();
+          const badge = link.querySelector('.kanban-card-state').getBoundingClientRect();
+          const meta = link.querySelector('.kanban-card-meta').getBoundingClientRect();
+          const title = heading.getBoundingClientRect();
+          return {
+            fullWidth: Math.abs(title.width - meta.width) < 1,
+            singleLine: getComputedStyle(heading).whiteSpace === 'nowrap' && heading.scrollHeight === heading.clientHeight,
+            ellipsis: getComputedStyle(heading).textOverflow === 'ellipsis' && heading.scrollWidth > heading.clientWidth,
+            secondRow: title.bottom < badge.top && number.right < badge.left && Math.abs(badge.right - meta.right) < 1,
+          };
+        }), { fullWidth: true, singleLine: true, ellipsis: true, secondRow: true });
+        await panel.getByRole('link', { name: /Release direction/ }).waitFor();
+        await panel.getByText('Ready for review.', { exact: true }).waitFor();
+
+        await close();
+        await select(peer);
+        const peerRead = holdRead([]);
+        await open();
+        assert.equal((await peerRead.started).get('node'), 'peer');
+        assert.equal(await taskLink.isVisible(), false);
+        await loading.waitFor();
+        await peerRead.finish();
+        await empty.waitFor();
+        await close();
+        await select(other);
+        const otherRead = holdRead([]);
+        await open();
+        assert.equal((await otherRead.started).get('agent'), other.id);
+        await loading.waitFor();
+        await otherRead.finish();
+        await empty.waitFor();
+
+        await close();
+        const failure = holdRead([], 502);
+        await open();
+        await failure.started;
+        assert.equal(await empty.isVisible(), true);
+        await failure.finish();
+        await close();
+
+        await select(agent);
+        const refreshed = holdRead([updated]);
+        await open();
+        await refreshed.started;
+        assert.equal(await taskLink.isVisible(), true);
+        await refreshed.finish();
+        await updatedLink.waitFor();
+        await stale.finish();
+        await close();
+
+        const taskFailure = holdRead([], 502);
+        await open();
+        await taskFailure.started;
+        assert.equal(await updatedLink.isVisible(), true);
+        await taskFailure.finish();
+        await updatedLink.click();
+        const details = page.locator('#kanban-task-dialog');
+        await details.getByRole('heading', { name: updated.title, exact: true }).waitFor();
+        assert.equal(await details.locator('.kanban-latest-update time').getAttribute('datetime'), '2026-12-10T04:30:00.000Z');
+        await page.locator('#kanban-task-close').click();
+
+        const denial = holdRead([], 403);
+        await open();
+        await denial.started;
+        assert.equal(await updatedLink.isVisible(), true);
+        await denial.finish();
+        await panel.getByText('Could not load the task board.', { exact: true }).waitFor();
+        assert.equal(await updatedLink.count(), 0);
+        await close();
+
+        const recovered = holdRead([updated]);
+        await open();
+        await recovered.started;
+        await loading.waitFor();
+        await recovered.finish();
+        await updatedLink.waitFor();
+        await close();
+
+        session = { ...session, role: 'viewer' };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.locator('html[data-workbench-access="viewer"]').waitFor();
+        const changedGrant = holdRead([updated]);
+        await open();
+        await changedGrant.started;
+        await loading.waitFor();
+        await changedGrant.finish();
+        await updatedLink.waitFor();
+        await close();
+
+        const expired = holdRead([], 401);
+        await open();
+        await expired.started;
+        assert.equal(await updatedLink.isVisible(), true);
+        session = { authenticated: false };
+        await expired.finish();
+        await page.locator('#passkey').waitFor();
+        assert.equal(await panel.locator('.kanban-card').count(), 0);
+
+        session = { authenticated: true, loopback: true };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await select(agent);
+        const newLogin = holdRead([]);
+        await open();
+        await newLogin.started;
+        await loading.waitFor();
+        await newLogin.finish();
+        await empty.waitFor();
+      } finally { await page.close(); }
+    });
+  }
+});
+
+test('Activities keeps its async groups in place and only reuses confirmed data in the same grant', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (title, pane) => {
+    const thread = randomUUID();
+    return { id: title.toLowerCase(), title, thread, kind: 'codex', state: 'idle', chat: true,
+      confirmationThread: thread, confirmationCount: 1,
+      pane: { key: '1.2.' + pane + '.' + pane, session: '$2', window: '@' + pane, pane: '%' + pane } };
+  };
+  const first = agent('First', 4);
+  const second = { ...agent('Second', 6), kind: 'trae', conversation: 'terminal', chatFeatures: { queue: true } };
+  const groups = [
+    { path: 'confirmations', label: 'Confirmations', loading: 'Loading confirmations…', empty: 'Nothing needs confirmation.',
+      error: 'Confirmation read failed', row: 'Check delivery', data: [{ id: randomUUID(), title: 'Check delivery',
+        message: 'Can we proceed?', participants: [{ title: first.title, thread: first.thread }] }] },
+    { path: 'chat-queue', label: 'Message queue', loading: 'Reading the message queue…', empty: 'No queued messages.',
+      error: 'Could not read this conversation’s queue.', row: 'Queued separately', data: [{ text: 'Queued separately' }] },
+    { path: 'agent-tasks', label: 'Current tasks', loading: 'Loading tasks…', empty: 'No unfinished tasks are assigned to this Agent.',
+      error: 'Could not load the task board.', row: 'Check task', data: [{ id: 12, title: 'Check task', state: 'review' }] },
+  ];
+  const endpoint = (path, thread, items) => path === 'agent-tasks' ? { tasks: items } : { items, thread };
+  for (const [label, viewport, isMobile] of [['desktop', { width: 1440, height: 900 }, false],
+    ['phone', { width: 390, height: 844 }, true]]) {
+    await t.test(label, async () => {
+      const page = await browser.newPage({ viewport, isMobile, hasTouch: isMobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+      page.setDefaultTimeout(6500);
+      let session = { authenticated: true, viewId: 'activity-fixture', role: 'operator', nodes: ['local'] };
+      let firstConfirmationCount = 1;
+      const plans = new Map();
+      const data = new Map();
+      const key = (path, target) => path + '/' + target.id;
+      function hold(target, content, status = 200) {
+        return groups.map((group) => {
+          const id = key(group.path, target);
+          assert.equal(plans.has(id), false);
+          const started = Promise.withResolvers();
+          const ready = Promise.withResolvers();
+          const complete = Promise.withResolvers();
+          const items = content(group);
+          const code = typeof status === 'function' ? status(group) : status;
+          plans.set(id, async (route) => {
+            started.resolve();
+            await ready.promise;
+            try { await route.fulfill({ status: code, json: code === 200
+              ? endpoint(group.path, target.thread, items) : { error: group.error } }); }
+            catch {}
+            finally { complete.resolve(); }
+          });
+          return { started: started.promise, finish({ remember = true } = {}) {
+            if (remember && code === 200) data.set(id, items);
+            ready.resolve();
+            return complete.promise;
+          } };
+        });
+      }
+      await page.route('**/api/**', (route) => {
+        const url = new URL(route.request().url());
+        const path = url.pathname.slice('/api/'.length);
+        if (path === 'session') return route.fulfill({ json: session });
+        if (path === 'workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online',
+          snapshotAvailable: true, chatQueue: true,
+          agents: [{ ...first, confirmationCount: firstConfirmationCount }, second] }], sharedTasks: true } });
+        const target = [first, second].find(({ id }) => id === url.searchParams.get('agent'));
+        if (target && groups.some((group) => group.path === path)) {
+          const id = key(path, target);
+          const plan = plans.get(id);
+          plans.delete(id);
+          if (plan) return plan(route);
+          return route.fulfill({ json: endpoint(path, target.thread, data.get(id) || []) });
+        }
+        return route.fulfill({ json: { messages: [] } });
+      });
+      const panel = page.locator('.chat-activity-panel');
+      const section = (group) => panel.locator('.chat-activity-section').filter({ has: page.getByRole('heading', { name: group.label }) });
+      const open = () => page.locator('#chat-activity').click();
+      const close = () => page.locator('#overlay #close').click();
+      const select = async (target) => {
+        if (isMobile && await page.locator('#back').isVisible()) await page.locator('#back').click();
+        await page.locator('#groups').getByText(target.title, { exact: true }).click();
+      };
+      const started = (reads) => Promise.all(reads.map((read) => read.started));
+      const show = async (state) => {
+        for (const group of groups) await section(group).getByText(group[state], { exact: true }).waitFor();
+      };
+      const geometry = () => panel.locator('.chat-activity-section:not([hidden])').evaluateAll((sections) =>
+        sections.map((section) => {
+          const { y, height } = section.getBoundingClientRect();
+          return { y: Math.round(y), height: Math.round(height) };
+        }));
+      async function sameGeometry(expected) {
+        const actual = await geometry();
+        assert.equal(actual.length, expected.length);
+        for (const [index, size] of actual.entries()) {
+          assert.equal(size.height, expected[index].height);
+          assert.ok(Math.abs(size.y - expected[index].y) <= 1, JSON.stringify({ size, expected: expected[index] }));
+        }
+      }
+      try {
+        await page.goto(origin + '/agents');
+        const cold = hold(first, () => []);
+        await select(first);
+        await open();
+        await started(cold);
+        await show('loading');
+        for (const group of groups) {
+          assert.equal(await section(group).getByRole('status').textContent(), group.loading);
+          assert.equal(await section(group).getByText(group.empty, { exact: true }).count(), 0);
+        }
+        const coldSize = await geometry();
+        for (const read of cold) await read.finish();
+        await show('empty');
+        await sameGeometry(coldSize);
+        await close();
+
+        const nonEmpty = hold(first, (group) => group.data);
+        await open();
+        await started(nonEmpty);
+        await show('empty');
+        await sameGeometry(coldSize);
+        await Promise.all(nonEmpty.map((read) => read.finish()));
+        await show('row');
+        const fullSize = await geometry();
+        await sameGeometry(coldSize);
+        await close();
+        firstConfirmationCount = 3;
+        await page.getByRole('button', { name: 'Activities (4)', exact: true }).waitFor();
+
+        const backgroundError = hold(first, () => [], 502);
+        await open();
+        await started(backgroundError);
+        await show('row');
+        await Promise.all(backgroundError.map((read) => read.finish()));
+        await sameGeometry(fullSize);
+        for (const group of groups) assert.equal(await section(group).locator('.chat-activity-count').textContent(), '1');
+        await close();
+
+        const stale = hold(first, () => []);
+        await open();
+        await started(stale);
+        await close();
+        const failed = hold(second, () => [], 502);
+        await select(second);
+        await open();
+        await started(failed);
+        await show('loading');
+        await Promise.all(stale.map((read) => read.finish({ remember: false })));
+        await sameGeometry(coldSize);
+        for (const read of failed) await read.finish();
+        await show('error');
+        await sameGeometry(coldSize);
+        const recovered = hold(second, () => []);
+        for (const group of groups) await section(group).getByRole('button', { name: 'Refresh', exact: true }).click();
+        await started(recovered);
+        await show('loading');
+        await Promise.all(recovered.map((read) => read.finish()));
+        await show('empty');
+        await close();
+
+        const queueGroup = groups.find(({ path }) => path === 'chat-queue');
+        const queued = hold(second, (group) => group === queueGroup ? group.data : []);
+        await open();
+        await started(queued);
+        await Promise.all(queued.map((read) => read.finish()));
+        const queueSection = section(queueGroup);
+        await queueSection.getByText(queueGroup.row, { exact: true }).waitFor();
+        await close();
+        const queueUnavailable = hold(second, () => [], (group) => group === queueGroup ? 503 : 200);
+        await open();
+        await started(queueUnavailable);
+        await Promise.all(queueUnavailable.map((read) => read.finish()));
+        await queueSection.getByText(queueGroup.error, { exact: true }).waitFor();
+        assert.equal(await queueSection.getByText(queueGroup.row, { exact: true }).count(), 0);
+        assert.equal(await queueSection.locator('.chat-activity-count').isHidden(), true);
+        await close();
+
+        await select(first);
+        const denied = hold(first, () => [], 403);
+        await open();
+        await started(denied);
+        await show('row');
+        await Promise.all(denied.map((read) => read.finish()));
+        await show('error');
+        for (const group of groups) {
+          assert.equal(await section(group).getByText(group.row, { exact: true }).count(), 0);
+          assert.equal(await section(group).locator('.chat-activity-count').isHidden(), true);
+        }
+        await close();
+        const restore = hold(first, (group) => group.data);
+        await open();
+        await started(restore);
+        await show('loading');
+        await Promise.all(restore.map((read) => read.finish()));
+        await show('row');
+        await close();
+
+        const beforeGrant = hold(first, (group) => group.data);
+        await open();
+        await started(beforeGrant);
+        await show('row');
+        session = { ...session, role: 'viewer' };
+        const afterGrant = hold(first, () => []);
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.locator('html[data-workbench-access="viewer"]').waitFor();
+        assert.equal(await panel.count(), 0);
+        await open();
+        await started(afterGrant);
+        await show('loading');
+        await Promise.all(beforeGrant.map((read) => read.finish({ remember: false })));
+        await show('loading');
+        await Promise.all(afterGrant.map((read) => read.finish()));
+        await show('empty');
+        await close();
+
+        const beforeLogout = hold(first, (group) => group.data);
+        await open();
+        await started(beforeLogout);
+        session = { authenticated: false };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await page.locator('#passkey').waitFor();
+        await Promise.all(beforeLogout.map((read) => read.finish({ remember: false })));
+        assert.equal(await panel.count(), 0);
+
+        const afterLogin = hold(first, () => [], (group) => group === queueGroup ? 502 : 200);
+        session = { authenticated: true, loopback: true };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await select(first);
+        await open();
+        await started(afterLogin);
+        await show('loading');
+        await Promise.all(afterLogin.map((read) => read.finish()));
+        await section(queueGroup).getByText(queueGroup.error, { exact: true }).waitFor();
+        await close();
+        data.set(key(queueGroup.path, first), queueGroup.data);
+        await page.getByRole('button', { name: 'Activities (4)', exact: true }).waitFor();
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
 
 test('original confirmation messages load older context and Back restores the same open confirmation', {
   skip: !playwright, timeout: 30_000,
@@ -1716,7 +2645,7 @@ test('original confirmation messages load older context and Back restores the sa
   }
 });
 
-test('Conversation activity tracks live blocked Executors and opens their terminal', {
+test('Activities tracks live blocked Executors and opens their terminal', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -1753,7 +2682,7 @@ test('Conversation activity tracks live blocked Executors and opens their termin
     const prompt = page.getByRole('button', { name: 'Compile Executor Blocked · Hook review' });
     await trigger.click();
     await page.getByRole('heading', { name: /Executors need attention/ }).waitFor();
-    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await trigger.getAttribute('aria-label'), 'Activities (1)');
     assert.equal(await page.locator('#messages').getByText('Build it.').count(), 1);
     assert.equal(await page.locator('#messages').getByText('Compile Executor').count(), 0);
     assert.equal(await page.locator('.chat-activity-panel').getByText(other.title).count(), 0);
@@ -1766,10 +2695,10 @@ test('Conversation activity tracks live blocked Executors and opens their termin
     await prompt.waitFor();
     blocked = false;
     await prompt.waitFor({ state: 'hidden' });
-    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity');
+    assert.equal(await trigger.getAttribute('aria-label'), 'Activities');
     blocked = true;
     await prompt.waitFor();
-    assert.equal(await trigger.getAttribute('aria-label'), 'Conversation activity (1)');
+    assert.equal(await trigger.getAttribute('aria-label'), 'Activities (1)');
     assert.equal(await prompt.count(), 1);
   } finally {
     await page.close();
@@ -1866,7 +2795,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
       assert.equal(indexReads, 4);
 
       await page.locator('#state-filter-trigger').click();
-      await page.locator('#state-filter-popover').getByRole('button', { name: 'Fixture', exact: true }).click();
+      await page.locator('#state-filter-popover [data-filter-key="machine/remote"]').click();
       await page.locator('#state-filter-trigger').click();
       const scopedIndex = page.waitForResponse((response) => {
         const url = new URL(response.url());
@@ -1969,9 +2898,7 @@ for (const mobile of [false, true]) {
     const chooseMachine = async (name) => {
       await page.locator('#state-filter-trigger').click();
       const machines = page.locator('#state-filter-popover').getByRole('group', { name: 'Machines', exact: true });
-      for (const machine of nodes.filter((item) => item.name !== name)) {
-        await machines.getByRole('button', { name: machine.name, exact: true }).click();
-      }
+      await machines.getByRole('button', { name, exact: true }).click();
       await page.locator('#state-filter-trigger').click();
     };
     const openAgent = async (node, target, action) => {
@@ -2072,7 +2999,7 @@ for (const mobile of [false, true]) {
   });
 }
 
-test('Direction and Subdirection expand launch fields inline with independent saved configurations', {
+test('Owner and Executor expand launch fields inline with independent saved configurations', {
   skip: !playwright, timeout: 40_000,
 }, async (t) => {
   const direction = '01944000-1111-7777-aaaa-555555555555';
@@ -2091,6 +3018,10 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     { id: 'codex', name: 'Codex', efforts: ['high', 'xhigh'], scenes: [], team: true, managed: true, explicitLaunchSpeed: true },
     { id: 'claude', name: 'Claude Code', managed: true, controls: ['speed'],
       models: [{ id: 'sonnet', label: 'Sonnet', efforts: ['low', 'high'] }] },
+    { id: 'claude-trae', name: 'Claude Code (Trae)', managed: true },
+    { id: 'opencode-trae', name: 'OpenCode (Trae)', managed: true },
+    { id: 'pi-trae', name: 'Pi (Trae)', managed: true },
+    { id: 'traex', name: 'Trae', managed: true, executorPermission: true },
     { id: 'antigravity', name: 'Antigravity', managed: true,
       models: [{ id: 'gemini-high', label: 'Gemini (High)', efforts: [] }] },
   ];
@@ -2130,8 +3061,8 @@ test('Direction and Subdirection expand launch fields inline with independent sa
   try {
     await page.goto(origin + '/agents');
     await page.locator('#new-agent').click();
-    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Direction', 'Subdirection']);
-    await sheet.getByRole('button', { name: 'Direction', exact: true }).click();
+    assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['Owner', 'Executor']);
+    await sheet.getByRole('button', { name: 'Owner', exact: true }).click();
     await sheet.getByText(/Last used · Codex · gpt-6.2-sol · high · YOLO/).waitFor();
     assert.equal(await choose.locator('svg').count(), 1);
     assert.equal(await choose.textContent(), '');
@@ -2164,11 +3095,11 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     await sheet.getByText(/Custom · Codex · gpt-6.2-sol · high · YOLO · Default/).waitFor();
 
-    await sheet.getByRole('textbox', { name: 'Direction name' }).fill(title);
-    await assertSheetAction(sheet.getByRole('button', { name: 'New Direction', exact: true }), 34);
-    await sheet.getByRole('button', { name: 'New Direction', exact: true }).click();
+    await sheet.getByRole('textbox', { name: 'Owner name' }).fill(title);
+    await assertSheetAction(sheet.getByRole('button', { name: 'New Owner', exact: true }), 34);
+    await sheet.getByRole('button', { name: 'New Owner', exact: true }).click();
     const progress = page.locator('.creation-progress:popover-open');
-    await progress.getByText('Starting Agent on Fixture…').waitFor();
+    await progress.getByText('Starting Owner on Fixture…').waitFor();
     assert.equal((await page.locator('#groups').textContent()).includes(title), false);
     publish = true;
     await page.locator('#detail-name').getByText(title, { exact: true }).waitFor();
@@ -2177,24 +3108,33 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       profile: { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol', effort: 'high', yolo: true, no_fast: true } });
 
     await page.locator('#new-agent').click();
-    await sheet.getByRole('button', { name: 'Subdirection', exact: true }).click();
-    await sheet.getByRole('button', { name: 'To direction · ' + title }).click();
+    await sheet.getByRole('button', { name: 'Executor', exact: true }).click();
+    await sheet.getByRole('button', { name: 'To Owner · ' + title }).click();
     await page.locator('#picker-options').getByRole('button', { name: managed.title, exact: true }).click();
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await sheet.getByText(/Last Quick Agent configuration · Codex · gpt-6.2-sol · xhigh · CLI permissions · Default/).waitFor();
     await sheet.locator('input[name="subdirection-name"]').fill('A new executor');
     await choose.click();
     await editor.getByRole('button', { name: /^Model · / }).waitFor();
-    const submit = sheet.getByRole('button', { name: 'Add Subdirection', exact: true });
+    const submit = sheet.getByRole('button', { name: 'Add Executor', exact: true });
     assert.equal(await submit.isDisabled(), true);
-    await pick(/^CLI · /, 'Antigravity');
+    await editor.getByRole('button', { name: /^CLI · / }).click();
+    assert.deepEqual(await page.locator('#picker-options .choice').allTextContents(), ['Codex', 'Claude Code', 'Trae', 'Antigravity']);
+    await page.locator('#picker-options').getByRole('button', { name: 'Antigravity', exact: true }).click();
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
     await pick(/^CLI · /, 'Codex');
     assert.equal(await editor.getByRole('button', { name: 'Speed · Default', exact: true }).isVisible(), true);
+    await pick(/^CLI · /, 'Trae');
+    assert.equal(await editor.getByRole('button', { name: 'Permissions · YOLO', exact: true }).isVisible(), true);
+    await pick(/^Permissions · /, 'CLI default');
+    await editor.getByRole('button', { name: 'Use this configuration' }).click();
+    await sheet.getByText(/Custom · Trae · CLI default · CLI permissions/).waitFor();
+    await choose.click();
+    assert.equal(await editor.getByRole('button', { name: 'Permissions · CLI default', exact: true }).isVisible(), true);
     await pick(/^CLI · /, 'Claude Code');
     assert.equal(await editor.locator('button[aria-label^="Speed · "]').isVisible(), false);
     await pick(/^Model · /, 'Sonnet');
-    assert.equal(await editor.getByRole('button', { name: /^Permission · / }).isVisible(), false);
+    assert.equal(await editor.getByRole('button', { name: /^Permissions · / }).isVisible(), false);
     await pick(/^Reasoning effort · /, 'high');
     await editor.getByRole('button', { name: 'Use this configuration' }).click();
     const response = page.waitForResponse('**/api/subdirections');
@@ -2205,23 +3145,25 @@ test('Direction and Subdirection expand launch fields inline with independent sa
     await page.close();
   }
 
-  options.lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol' };
   for (const { width, height, expected } of [{ width: 390, height: 844, expected: 'bottom' },
     { width: 800, height: 1024, expected: 'centered' }]) {
+    options.lastDirection = { tool: 'codex', preset: 'single', model: 'gpt-6.2-sol' };
     const touch = await browser.newPage({ viewport: { width, height }, hasTouch: true, isMobile: true, serviceWorkers: 'block' });
+    const largeButtons = expected === 'centered';
+    if (largeButtons) await touch.addInitScript(() => localStorage.setItem('workbench.appearance.large-touch-buttons', 'true'));
     touch.setDefaultTimeout(6000);
     try {
       await installRoutes(touch);
       await touch.goto(origin + '/agents');
       await touch.locator('#new-agent').tap();
       const parent = touch.locator('#overlay[open][data-presentation="' + expected + '"]');
-      await parent.getByRole('button', { name: 'Direction', exact: true }).tap();
+      await parent.getByRole('button', { name: 'Owner', exact: true }).tap();
       await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
       const form = parent.locator('.launch-profile-editor');
       await form.waitFor();
       await form.getByRole('button', { name: 'Speed · Default', exact: true }).waitFor();
-      await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), 44);
-      await assertSheetAction(parent.getByRole('button', { name: 'New Direction', exact: true }), 44);
+      await assertSheetAction(form.getByRole('button', { name: 'Use this configuration' }), largeButtons ? 44 : 34);
+      await assertSheetAction(parent.getByRole('button', { name: 'New Owner', exact: true }), largeButtons ? 44 : 34);
       const bounds = await parent.locator('.sheet').first().boundingBox();
       if (expected === 'bottom') assert.ok(Math.abs(bounds.y + bounds.height - height) < 2);
       else assert.ok(Math.abs(bounds.y + bounds.height / 2 - height / 2) < 2);
@@ -2231,7 +3173,62 @@ test('Direction and Subdirection expand launch fields inline with independent sa
       assert.equal(await form.getByRole('button', { name: 'Reasoning effort · Select a model first' }).isDisabled(), true);
       await form.getByRole('button', { name: 'Use this configuration' }).tap();
       await parent.getByText(/Custom · Codex · CLI default/).waitFor();
+      options.lastDirection = { tool: 'claude-trae', preset: 'single', model: 'DeepSeek-V4.1-Flash', effort: 'high' };
+      await touch.goto(origin + '/agents');
+      await touch.locator('#new-agent').tap();
+      await parent.getByRole('button', { name: 'Owner', exact: true }).tap();
+      await parent.getByText(/Last used · Claude Code · CLI default/).waitFor();
+      await parent.getByRole('button', { name: 'Choose configuration…', exact: true }).tap();
+      await form.getByRole('button', { name: 'CLI · Claude Code', exact: true }).tap();
+      assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Codex', 'Claude Code', 'Trae', 'Antigravity']);
     } finally { await touch.close(); }
+  }
+});
+
+test('Chinese creation labels distinguish Owner, Executor, and execution machine', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const direction = randomUUID();
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+  const owner = { id: 'fixture-owner', title: '试点方向', direction, kind: 'claude', expert: true, state: 'idle', chat: true, pane };
+  const node = { id: 'local', name: '测试机器', state: 'online', snapshotAvailable: true, agentSessionCreation: true,
+    directionSubdirectionCreation: true, sidebar: { launchProfiles: true }, agents: [owner],
+    sessions: [{ id: pane.session, title: owner.title, pane, windows: [] }] };
+  const { origin, browser } = await fixture(t, () => ({}), { locale: 'zh-CN' });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
+    const act = (element) => mobile ? element.tap() : element.click();
+    const sheet = page.locator('#sheet-body');
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [node] } });
+      if (pathname === '/api/agent-launch-options') return route.fulfill({ json: {
+        providers: [{ id: 'claude', name: 'Claude Code', controls: [], models: [], managed: true }],
+      } });
+      return route.fulfill({ json: { messages: [] } });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await act(page.locator('#new-agent'));
+      assert.deepEqual(await sheet.locator('.choice').allTextContents(), ['负责人', '执行者']);
+      await act(sheet.getByRole('button', { name: '负责人', exact: true }));
+      await page.getByRole('heading', { name: '新建负责人', exact: true }).waitFor();
+      await sheet.getByRole('textbox', { name: '负责人名称', exact: true }).waitFor();
+      await sheet.getByRole('button', { name: '新建负责人', exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+
+      await act(page.locator('#new-agent'));
+      await act(sheet.getByRole('button', { name: '执行者', exact: true }));
+      await act(sheet.getByRole('button', { name: '所属负责人 · 选择负责人', exact: true }));
+      await act(page.locator('#picker-options').getByRole('button', { name: owner.title, exact: true }));
+      await act(sheet.getByRole('button', { name: '添加执行者', exact: true }));
+      await page.getByRole('heading', { name: '添加执行者', exact: true }).waitFor();
+      await sheet.getByText('所属负责人 · 试点方向', { exact: true }).waitFor();
+      await sheet.getByRole('button', { name: '执行机器 · 测试机器', exact: true }).waitFor();
+      await sheet.getByRole('textbox', { name: '执行者名称', exact: true }).waitFor();
+    } finally { await page.close(); }
   }
 });
 
@@ -2282,19 +3279,19 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
   const picker = page.locator('#picker-options');
   async function fromOwner() {
     await row(owner.title).locator('.record-open').click({ button: 'right' });
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
-    await sheet.getByText('Direction · Fixed direction', { exact: true }).waitFor();
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
+    await sheet.getByText('To Owner · Fixed direction', { exact: true }).waitFor();
   }
   try {
     await page.goto(origin + '/agents');
     await fromOwner();
-    await sheet.getByRole('button', { name: 'Machine · Owner machine', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Execution machine · Owner machine', exact: true }).click();
     assert.deepEqual(await picker.locator('.choice').allTextContents(), ['Owner machine', 'Execution machine']);
     await picker.getByRole('button', { name: 'Execution machine', exact: true }).click();
-    assert.equal(await sheet.getByText('Direction · Fixed direction', { exact: true }).count(), 1);
-    assert.equal(await sheet.getByRole('button', { name: /^To direction/ }).count(), 0);
-    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Remote executor');
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    assert.equal(await sheet.getByText('To Owner · Fixed direction', { exact: true }).count(), 1);
+    assert.equal(await sheet.getByRole('button', { name: /^To Owner/ }).count(), 0);
+    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Remote executor');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await page.locator('#detail-name').getByText('Remote executor', { exact: true }).waitFor();
     const { requestId, ...remote } = requests[0];
     assert.match(requestId, /^[0-9a-f-]{36}$/);
@@ -2307,16 +3304,176 @@ test('Owner menu fixes the direction while creating an Executor on a selected ma
     assert.equal(belongsTo, owner.title);
     await row('Remote executor').locator('.record-open').click({ button: 'right' });
     await sheet.getByRole('button', { name: 'Open terminal', exact: true }).waitFor();
-    assert.equal(await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).count(), 0);
+    assert.equal(await sheet.getByRole('button', { name: 'Add Executor', exact: true }).count(), 0);
     await page.keyboard.press('Escape');
 
     await fromOwner();
-    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Local executor');
-    await sheet.getByRole('button', { name: 'Add Subdirection', exact: true }).click();
+    await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill('Local executor');
+    await sheet.getByRole('button', { name: 'Add Executor', exact: true }).click();
     await page.locator('#detail-name').getByText('Local executor', { exact: true }).waitFor();
     assert.deepEqual(requests[1], { node: 'local', owner: remote.owner, name: 'Local executor',
       profile: { tool: 'claude', preset: 'single' } });
   } finally { await page.close(); }
+});
+
+test('Executor entries share the Owner and execution machine choices on desktop and mobile', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const directionNode = (id, name, key, title = 'Shared title') => {
+    const direction = randomUUID();
+    const pane = { key, session: '$2', window: '@3', pane: '%3', direction, directionExpert: true };
+    const owner = { id: 'owner-' + id, title, direction, kind: 'claude', expert: true, chat: true, state: 'idle', pane };
+    return { id, name, state: 'online', snapshotAvailable: true, directionSubdirectionCreation: true,
+      hostedSubdirectionCreation: true, sidebar: { launchProfiles: true },
+      agents: [owner], sessions: [{ id: pane.session, title, pane, windows: [] }] };
+  };
+  const executorNode = (id, name, sessions = []) => ({
+    id, name, state: 'online', snapshotAvailable: true, hostedSubdirectionCreation: true,
+    sidebar: { launchProfiles: true }, agents: [], sessions,
+  });
+  const ownerIdentity = ({ id, agents: [owner] }) => ({
+    node: id, session: owner.pane.session, direction: owner.direction, agent: owner.id, pane: owner.pane.key,
+  });
+  for (const mobile of [false, true]) {
+    const local = directionNode('local', 'Home machine', '1.2.3.4');
+    const peer = directionNode('peer', 'Other Owner machine', '3.2.3.4');
+    const empty = executorNode('empty', 'Empty execution machine');
+    const shell = executorNode('shell', 'Shell execution machine', [{
+      id: '$4', title: 'An ordinary session', pane: { key: '8.4.5.6', session: '$4', window: '@5', pane: '%5' }, windows: [],
+    }]);
+    const offline = { ...directionNode('offline', 'Offline machine', '4.2.3.4', 'Offline direction'), state: 'offline' };
+    const stale = { ...executorNode('stale', 'Stale machine'), catalogStale: true };
+    const unsupported = { ...executorNode('old', 'Older machine'), hostedSubdirectionCreation: false };
+    const old = directionNode('legacy', 'Legacy Owner machine', '5.2.3.4', 'Legacy direction');
+    old.agents = [];
+    old.directionSubdirectionCreation = old.hostedSubdirectionCreation = false;
+    old.sidebar = { directionLaunch: true };
+    const nodes = [local, peer, empty, shell, offline, stale, unsupported, old];
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile });
+    page.setDefaultTimeout(5500);
+    const catalogs = [];
+    const requests = [];
+    const legacyRequests = [];
+    const directionAssignments = [];
+    await page.route('**/api/**', (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.pathname === '/api/session') return route.continue();
+      if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes, sharedTasks: true, directionAssignments } });
+      if (url.pathname === '/api/agent-launch-options') {
+        const id = url.searchParams.get('node');
+        catalogs.push([id, url.searchParams.get('target')]);
+        return route.fulfill({ json: { providers: [{ id: 'claude', name: id === shell.id ? 'Shell CLI' : 'Claude Code',
+          controls: [], models: [], managed: true }] } });
+      }
+      if (url.pathname === '/api/agents') {
+        legacyRequests.push(request.postDataJSON());
+        return route.fulfill({ status: 201, json: {} });
+      }
+      if (url.pathname === '/api/subdirections') {
+        const payload = request.postDataJSON();
+        requests.push(payload);
+        const host = nodes.find(({ id }) => id === payload.node);
+        const hosted = host.id !== payload.owner.node;
+        const index = requests.length + 10;
+        const pane = { key: '8.9.' + index + '.7', session: hosted ? '$8' : payload.owner.session,
+          window: '@' + index, pane: '%' + index, direction: payload.owner.direction, directionSubowner: true,
+          ...(hosted && { directionHostOwner: payload.owner.node }) };
+        host.agents.push({ id: 'created-' + index, title: payload.name, direction: payload.owner.direction,
+          kind: 'claude', state: 'idle', chat: true, thread: randomUUID(), pane });
+        if (hosted && !host.sessions.some(({ id }) => id === pane.session)) {
+          host.sessions.push({ id: pane.session, title: 'Executor session', pane, windows: [] });
+        }
+        return route.fulfill({ status: 201, json: { pane } });
+      }
+      return route.fulfill({ json: { messages: [] } });
+    });
+    const act = (element) => mobile ? element.tap() : element.click();
+    const sheet = page.locator('#sheet-body');
+    const picker = page.locator('#picker-options');
+    const add = () => act(sheet.getByRole('button', { name: 'Add Executor', exact: true }));
+    const row = (title) => page.locator('#groups .record-row').filter({ has: page.getByText(title, { exact: true }) });
+    const ownerRow = (node) => row(node.agents[0].title).filter({ has: page.locator('.agent-meta').filter({ hasText: node.name }) });
+    async function fromCreateMenu() {
+      await act(page.locator('#new-agent'));
+      await act(sheet.getByRole('button', { name: 'Executor', exact: true }));
+      assert.equal(await sheet.getByRole('button', { name: /^(Execution machine|Machine)( · |$)/ }).count(), 0);
+      await act(sheet.getByRole('button', { name: /^(To Owner · |To Owner$)/ }));
+    }
+    async function submit(name) {
+      await sheet.getByRole('textbox', { name: 'Executor name', exact: true }).fill(name);
+      await add();
+      await page.locator('#detail-name').getByText(name, { exact: true }).waitFor();
+    }
+    try {
+      await page.goto(origin + '/agents');
+      await fromCreateMenu();
+      assert.deepEqual(await picker.locator('.choice').allTextContents(),
+        ['Shared title · Home machine', 'Shared title · Other Owner machine', 'Legacy direction']);
+      await act(picker.getByRole('button', { name: 'Shared title · Other Owner machine', exact: true }));
+      await add();
+      await sheet.getByText('To Owner · Shared title · Other Owner machine', { exact: true }).waitFor();
+      await act(sheet.getByRole('button', { name: 'Execution machine · Other Owner machine', exact: true }));
+      assert.deepEqual(await picker.locator('.choice').allTextContents(),
+        ['Home machine', 'Other Owner machine', 'Empty execution machine', 'Shell execution machine']);
+      await act(picker.getByRole('button', { name: 'Shell execution machine', exact: true }));
+      await sheet.getByText(/Shell CLI/).waitFor();
+      await submit('Hosted through create');
+      assert.deepEqual(catalogs.slice(0, 2), [[peer.id, 'executor'], [shell.id, 'executor']]);
+      assert.deepEqual(requests[0].owner, ownerIdentity(peer));
+      assert.equal(requests[0].node, shell.id);
+      assert.match(requests[0].requestId, /^[0-9a-f-]{36}$/);
+      const child = row('Hosted through create');
+      assert.match(await child.evaluate((el) =>
+        el.closest('.direction-branch')?.previousElementSibling?.querySelector('.record-open .agent-meta')?.textContent),
+      /Other Owner machine/);
+
+      const [transferred] = shell.agents;
+      directionAssignments.push({ executorNode: shell.id, executorThread: transferred.thread, executorDirection: transferred.direction,
+        ownerNode: local.id, ownerDirection: local.agents[0].direction });
+      await page.reload();
+      await page.locator('#detail-name').getByText('Hosted through create', { exact: true }).waitFor();
+      if (!mobile) {
+        await act(page.locator('#new-agent'));
+        await act(sheet.getByRole('button', { name: 'Executor', exact: true }));
+        await sheet.getByRole('button', { name: 'To Owner · Shared title · Home machine', exact: true }).waitFor();
+        await page.keyboard.press('Escape');
+      }
+      const switcher = page.getByRole('button', { name: 'Switch conversation in Shared title', exact: true });
+      await act(switcher);
+      await add();
+      await act(sheet.getByRole('button', { name: 'Execution machine · Shell execution machine', exact: true }));
+      await act(picker.getByRole('button', { name: 'Empty execution machine', exact: true }));
+      await submit('Hosted through switcher');
+      assert.deepEqual(requests[1].owner, ownerIdentity(local));
+      assert.equal(requests[1].node, empty.id);
+
+      if (mobile) {
+        await page.goto(origin + '/agents');
+        const target = ownerRow(local).locator('.record-open');
+        await target.dispatchEvent('pointerdown', { pointerType: 'touch', isPrimary: true });
+        await sheet.getByRole('button', { name: 'Add Executor', exact: true }).waitFor();
+        await target.dispatchEvent('pointerup', { pointerType: 'touch', isPrimary: true });
+      }
+      else await ownerRow(local).locator('.record-open').click({ button: 'right' });
+      await add();
+      await sheet.getByRole('button', { name: 'Execution machine · Home machine', exact: true }).waitFor();
+      await submit('Local through Owner');
+      assert.deepEqual(requests[2].owner, ownerIdentity(local));
+      assert.equal(requests[2].node, local.id);
+      assert.equal(requests[2].requestId, undefined);
+
+      if (mobile) await page.goto(origin + '/agents');
+      await fromCreateMenu();
+      await act(picker.getByRole('button', { name: 'Legacy direction', exact: true }));
+      const legacy = page.waitForResponse('**/api/agents');
+      await add();
+      await legacy;
+      assert.deepEqual(legacyRequests, [{ node: old.id, session: '$2', pane: '5.2.3.4', role: 'subagent' }]);
+    } finally { await page.close(); }
+  }
 });
 
 test('a standalone CLI in a new Session window uses its own model and effort catalog', {
@@ -2471,6 +3628,338 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
+test('the two-row Terminal shortcuts send Termux keys and respect the input lease', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 80, rows: 24 };
+  const shell = { id: pane.session, title: 'Shell session', pane, agentCount: 0,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const events = new EventEmitter();
+  const writes = [];
+  const sideClosed = Promise.withResolvers();
+  let watches = 0;
+  let applicationCursor = false;
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'open') return { watch: ++watches, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
+    if (method === 'read') {
+      if (applicationCursor && args.watch === 1 && args.after === 0) {
+        return { seq: 1, data: Buffer.from('\x1b[?1h\x1b[?2004hApplication cursor').toString('base64') };
+      }
+      return { seq: args.after };
+    }
+    if (method === 'input') {
+      writes.push(args);
+      events.emit('input');
+    }
+    if (method === 'close' && args.watch === 2) sideClosed.resolve();
+    return {};
+  });
+  const phone = await browser.newPage({
+    serviceWorkers: 'block', viewport: { width: 320, height: 640 }, isMobile: true, hasTouch: true,
+  });
+  const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 800 } });
+  await phone.addInitScript(() => {
+    window.clipboardFixture = { read: async () => 'fixture paste' };
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: () => window.clipboardFixture.read() } });
+  });
+  await desktop.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { async readText() {
+      throw new DOMException('Clipboard access denied', 'NotAllowedError');
+    } } });
+  });
+  for (const page of [phone, desktop]) {
+    page.setDefaultTimeout(5000);
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [shell], agents: [agent],
+      }] } });
+      return route.fulfill({ json: {} });
+    });
+  }
+  const waitForWrites = async (total) => {
+    const signal = AbortSignal.timeout(4500);
+    while (writes.length < total) await once(events, 'input', { signal });
+  };
+  const key = (terminal, name) => terminal.locator('[data-key=' + JSON.stringify(name) + ']');
+  const primary = phone.locator('#term');
+  const side = desktop.locator('#link-panel .side-terminal');
+  const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
+  const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
+  const checkInputLayout = async (terminal, writable) => {
+    const row = terminal.locator('.terminal-input-row');
+    const keyboard = terminal.locator('.keys');
+    assert.equal(await terminal.locator('.terminal-bar [data-terminal-control]').count(), 0);
+    assert.equal(await keyboard.isVisible(), writable);
+    assert.equal(await row.locator('form').isVisible(), writable);
+    // Read the rectangles together so the panel cannot finish resizing
+    // between measurements of the row and its controls.
+    const layout = await terminal.evaluate((element) => {
+      const bounds = (selector) => element.querySelector(selector).getBoundingClientRect().toJSON();
+      return {
+        row: bounds('.terminal-input-row'),
+        toggle: bounds('.terminal-input-toggle'),
+        keyboard: bounds('.keys'),
+        send: bounds('.term-entry button'),
+      };
+    });
+    assert.equal(layout.toggle.right, layout.row.right);
+    if (writable) {
+      assert.ok(layout.keyboard.bottom <= layout.row.top);
+      assert.equal(layout.send.top, layout.toggle.top);
+      assert.ok(layout.send.right <= layout.toggle.left);
+    } else {
+      assert.equal(layout.toggle.width, layout.row.width);
+      assert.ok(layout.toggle.height >= 44);
+    }
+  };
+  const touch = await phone.context().newCDPSession(phone);
+  const sendTouch = (type, point, modifiers = 0) =>
+    touch.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [], modifiers });
+  const center = async (name) => {
+    const box = await key(primary, name).boundingBox();
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+  const start = async (name) => {
+    const point = await center(name);
+    await sendTouch('touchStart', point);
+    return point;
+  };
+  const swipeUp = ({ x, y }) => sendTouch('touchMove', { x, y: y - 30 });
+  try {
+    await phone.clock.install();
+    await desktop.clock.install();
+    await phone.goto(origin + '/sessions');
+    await phone.locator('#groups').getByText(shell.title, { exact: true }).tap();
+    await phone.locator('#groups .pane-row').tap();
+    await enable(primary).waitFor();
+    await checkInputLayout(primary, false);
+    await enable(primary).tap();
+    await release(primary).waitFor();
+    await checkInputLayout(primary, true);
+    await desktop.goto(origin + '/agents');
+    await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await desktop.locator('#chat-header-terminal').click();
+    await enable(side).waitFor();
+    await checkInputLayout(side, false);
+
+    const expected = [
+      ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
+      ['[', '[', '{'], ['↑', '\x1b[A', '\x12'], [']', ']', '}'], ['Backspace', '\x7f', '\x1b[3~'],
+      ['PageUp', '\x1b[5~', '\x1a'], ['Ctrl', null, '\x04'], ['Alt', null, '\x0b'], ['Shift', null, '\x15'],
+      ['-', '-', '_'], ['/', '/', '?'],
+      ['←', '\x1b[D', '\x1b[H'], ['↓', '\x1b[B', '\x0c'], ['→', '\x1b[C', '\x1b[F'],
+      ['Enter', '\r', ' '], ['PageDown', '\x1b[6~', 'fixture paste'],
+    ];
+    const boxes = await primary.locator('.keys button').evaluateAll((buttons) => buttons.map((button) => {
+      const { x, y, right } = button.getBoundingClientRect();
+      return { key: button.dataset.key, x, y, fits: right <= innerWidth && button.scrollWidth <= button.clientWidth };
+    }));
+    assert.deepEqual(boxes.map((box) => box.key), expected.map(([name]) => name));
+    assert.deepEqual(boxes.map((box) => box.y === boxes[0].y), [
+      ...Array(10).fill(true), ...Array(10).fill(false),
+    ]);
+    assert.equal(new Set(boxes.map((box) => box.y)).size, 2);
+    assert.ok(boxes.every((box) => box.x >= 0 && box.fits));
+    assert.equal(boxes[0].x, boxes[10].x);
+    assert.equal(boxes.find((box) => box.key === '↑').x, boxes.find((box) => box.key === '↓').x);
+    assert.equal(await side.locator('.keys button').count(), expected.length);
+    assert.equal(await key(side, 'Esc').isDisabled(), true);
+    assert.equal(await key(primary, 'Tab').locator('.key-popup').textContent(), '^y');
+    assert.equal(await key(primary, 'PageUp').locator('.key-popup').textContent(), '^z');
+    assert.equal(await key(primary, 'PageDown').locator('.key-popup').textContent(), '📋');
+
+    const want = [];
+    for (const [name, data, popup] of expected) {
+      if (data) {
+        await key(primary, name).tap();
+        want.push(data);
+      }
+      await swipeUp(await start(name));
+      await sendTouch('touchEnd');
+      want.push(popup);
+    }
+    await key(primary, 'Ctrl').tap();
+    await key(primary, 'Alt').tap();
+    await key(primary, '[').tap();
+    await key(primary, 'Shift').tap();
+    await key(primary, 'Tab').tap();
+    await key(primary, 'Ctrl').tap();
+    await key(primary, 'Shift').tap();
+    await key(primary, '↓').tap();
+    const textarea = primary.locator('.xterm-helper-textarea');
+    await key(primary, 'Ctrl').tap();
+    await textarea.press('s');
+    await key(primary, 'Shift').tap();
+    await textarea.press('a');
+    await key(primary, 'Ctrl').tap();
+    await textarea.press('ArrowLeft');
+    await textarea.press('ArrowLeft');
+    want.push('\x1b\x1b', '\x1b[Z', '\x1b[1;6B', '\x13', 'A', '\x1b[1;5D', '\x1b[D');
+    await key(primary, 'Shift').tap();
+    await textarea.focus();
+    await phone.keyboard.insertText('g');
+    await key(primary, 'Alt').tap();
+    await textarea.press('Delete');
+    await start('-');
+    await sendTouch('touchEnd', undefined, 8);
+    want.push('G', '\x1b[3;3~', '_');
+    await textarea.evaluate((field) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', '\x03');
+      field.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    });
+    want.push('\x03');
+    applicationCursor = true;
+    await primary.getByText('Application cursor', { exact: true }).waitFor();
+    await key(primary, '↑').tap();
+    want.push('\x1bOA');
+    await phone.evaluate(() => { window.clipboardFixture.read = async () => 'first line\nsecond line'; });
+    await key(primary, 'Alt').tap();
+    await swipeUp(await start('PageDown'));
+    await sendTouch('touchEnd');
+    want.push('\x1b[200~first line\rsecond line\x1b[201~');
+    await waitForWrites(want.length);
+    assert.deepEqual(writes.map(({ data }) => data), want);
+    assert.deepEqual(writes.filter(({ literal }) => literal).map(({ data }) => data),
+      ['fixture paste', '\x03', '\x1b[200~first line\rsecond line\x1b[201~']);
+    assert.equal(await key(primary, 'Ctrl').getAttribute('aria-pressed'), 'false');
+
+    const now = await phone.evaluate(() => Date.now());
+    await phone.clock.pauseAt(now + 1000);
+    await swipeUp(await start('Backspace'));
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x1b[3~');
+    const fast = await start('Esc');
+    await sendTouch('touchMove', { x: fast.x + 29, y: fast.y - 26 });
+    await sendTouch('touchEnd');
+    want.push('\x03');
+    const crossed = await start('Backspace');
+    await sendTouch('touchMove', { x: crossed.x + 27, y: crossed.y });
+    await phone.clock.runFor(600);
+    await sendTouch('touchMove', { x: crossed.x + 27, y: crossed.y - 25 });
+    await sendTouch('touchEnd');
+    want.push('\x1b[3~');
+    const held = await start('Backspace');
+    await phone.clock.runFor(600);
+    await swipeUp(held);
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x7f', '\x7f', '\x7f');
+    for (const [name, data] of expected) {
+      if (data === null) continue;
+      await start(name);
+      await phone.clock.runFor(600);
+      await sendTouch('touchEnd');
+      const inApplicationMode = data.replace(/^\x1b\[([A-D])$/, '\x1bO$1');
+      want.push(...Array(3).fill(inApplicationMode));
+    }
+    const firstTouch = { ...await center('/'), id: 1 };
+    const secondTouch = { ...await center(']'), id: 2 };
+    await sendTouch('touchStart', firstTouch);
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [firstTouch, secondTouch] });
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('/', '/', '/');
+    await swipeUp(await start('PageUp'));
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('\x1a');
+    await start('PageDown');
+    await sendTouch('touchCancel');
+    await phone.clock.runFor(600);
+    await start('/');
+    await phone.clock.runFor(450);
+    await phone.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    want.push('/');
+    await start('[');
+    await phone.clock.runFor(450);
+    await phone.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await phone.clock.runFor(600);
+    await sendTouch('touchEnd');
+    await phone.evaluate(() => { delete document.hidden; });
+    want.push('[');
+    for (const modifier of ['Ctrl', 'Alt', 'Shift']) {
+      await start(modifier);
+      await phone.clock.runFor(600);
+      await sendTouch('touchEnd');
+      assert.equal(await key(primary, modifier).getAttribute('aria-pressed'), 'true');
+      assert.equal(await key(primary, modifier).getAttribute('data-locked'), '');
+    }
+    await textarea.press('ArrowUp');
+    await textarea.press('ArrowRight');
+    await textarea.press('w');
+    await textarea.press('x');
+    await start('Alt');
+    await sendTouch('touchEnd');
+    assert.equal(await key(primary, 'Alt').getAttribute('aria-pressed'), 'false');
+    await textarea.press('ArrowDown');
+    await textarea.press('Alt+ArrowRight');
+    want.push('\x1b[1;8A', '\x1b[1;8C', '\x1b\x17', '\x1b\x18', '\x1b[1;6B', '\x1b[1;8C');
+    await waitForWrites(want.length);
+    assert.deepEqual(writes.map(({ data }) => data), want);
+    await phone.clock.resume();
+
+    await phone.evaluate(() => {
+      window.clipboardFixture.read = () => new Promise((resolve) => { window.clipboardFixture.resolve = resolve; });
+    });
+    await swipeUp(await start('PageDown'));
+    await sendTouch('touchEnd');
+    await phone.waitForFunction(() => Boolean(window.clipboardFixture.resolve));
+    const shift = key(primary, 'Shift');
+    assert.equal(await shift.getAttribute('aria-pressed'), 'true');
+    await start('Backspace');
+    // Release while a touch is still down to test cancellation across lease owners.
+    await release(primary).evaluate((button) => button.click());
+    await enable(primary).waitFor();
+    await checkInputLayout(primary, false);
+    await enable(side).click();
+    await release(side).waitFor();
+    await checkInputLayout(side, true);
+    await sendTouch('touchEnd');
+    assert.equal(await shift.getAttribute('aria-pressed'), 'false');
+    assert.equal(await shift.getAttribute('data-locked'), null);
+    await key(side, '↑').press('ArrowUp');
+    await key(side, 'Enter').press('Space');
+    await key(side, 'PageDown').press('ArrowUp');
+    await side.getByText('Clipboard unavailable.', { exact: false }).waitFor();
+    await waitForWrites(want.length + 2);
+    assert.deepEqual(writes.slice(-2).map(({ watch, data }) => [watch, data]), [[2, '\x12'], [2, '\r']]);
+
+    const desktopTime = await desktop.evaluate(() => Date.now());
+    await desktop.clock.pauseAt(desktopTime + 1000);
+    const slash = await key(side, '/').boundingBox();
+    await desktop.mouse.move(slash.x + slash.width / 2, slash.y + slash.height / 2);
+    await desktop.mouse.down();
+    await desktop.clock.runFor(450);
+    await waitForWrites(want.length + 3);
+    await desktop.locator('#close-link-panel').evaluate((button) => button.click());
+    await sideClosed.promise;
+    await desktop.clock.runFor(600);
+    await desktop.mouse.up();
+    await enable(primary).tap();
+    await release(primary).waitFor();
+    await phone.evaluate(() => window.clipboardFixture.resolve('stale clipboard'));
+    await key(primary, '/').tap();
+    await waitForWrites(want.length + 4);
+    assert.deepEqual(writes.map(({ data }) => data), [...want, '\x12', '\r', '/', '/']);
+    assert.equal(writes.at(-1).watch, 1);
+  } finally {
+    await phone.close();
+    await desktop.close();
+  }
+});
+
 test('the Web terminal leaves cursor position replies to tmux and still sends keyboard input', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -2509,7 +3998,7 @@ test('the Web terminal leaves cursor position replies to tmux and still sends ke
   try {
     await page.goto(origin + '/agents');
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-    await page.locator('#chat-provider-terminal').click();
+    await page.locator('#chat-header-terminal').click();
     await page.getByRole('button', { name: 'Enable input' }).click();
     await page.locator('#link-panel .terminal-screen').getByText('Probe rendered', { exact: true }).waitFor();
     await page.locator('#link-panel .terminal-screen .xterm-helper-textarea').press('x');
@@ -2540,7 +4029,7 @@ test('a short watched terminal fills the unused area with its theme background',
     try {
       await page.goto(origin + '/agents');
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
-      await page.locator('#chat-provider-terminal').click();
+      await page.locator('#chat-header-terminal').click();
       const screen = page.locator('#link-panel .terminal-screen');
       await screen.getByText('Short shell', { exact: true }).waitFor();
       const surface = await screen.evaluate((panel) => {
@@ -2558,14 +4047,395 @@ test('a short watched terminal fills the unused area with its theme background',
   }
 });
 
-test('the Codex composer waits for native input and the detail header opens Terminal', {
+function lastVisibleTerminalRow(screen) {
+  const terminal = window.testTerminal;
+  const buffer = terminal.buffer.active;
+  const grid = terminal.element.querySelector('.xterm-screen').getBoundingClientRect();
+  const bottom = Math.min(grid.bottom, screen.getBoundingClientRect().top + screen.clientTop + screen.clientHeight);
+  const visibleRows = Math.floor((bottom - grid.top) / (grid.height / terminal.rows) + 0.001);
+  return buffer.getLine(buffer.viewportY + Math.max(0, visibleRows - 1))?.translateToString(true);
+}
+
+function settleTerminalLayout(page) {
+  return page.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+}
+
+test('the main Terminal keeps a wrapped history line through resize snapshots', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 85, rows: 36,
+    windowName: 'Fixture shell', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Terminal fixture', pane,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const page = await browser.newPage({ viewport: { width: 1350, height: 840 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(5500);
+  const base64 = (data) => Buffer.from(data).toString('base64');
+  const output = Array.from({ length: 200 }, (_, i) => ('row-' + String(i + 1).padStart(3, '0') + ' ').repeat(15));
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+          constructor(options) { super(options); window.testTerminal = this; }
+        } });
+      } });
+    });
+    let terminalSocket;
+    let resizeCount = 0;
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      terminalSocket = socket;
+      socket.send(JSON.stringify({ initial: '', cols: pane.cols, rows: pane.rows, resizable: true }));
+      socket.onMessage((message) => {
+        const { type, cols, rows } = JSON.parse(message);
+        if (type === 'take') socket.send(JSON.stringify({ writable: true }));
+        if (type === 'resize') socket.send(JSON.stringify({
+          initial: base64('\x1b[2J\x1b[HRepaint ' + ++resizeCount + '\x1b[' + rows + ';1H'),
+          resizable: true, cols, rows,
+        }));
+      });
+    });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [],
+    }] } }));
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    await page.locator('#groups .pane-row').click();
+    await page.locator('#term').getByRole('button', { name: 'Enable input' }).click();
+    const screen = page.locator('#term-screen');
+    const waitForRepaint = (count) => page.waitForFunction((label) => {
+      const buffer = window.testTerminal?.buffer.active;
+      return buffer?.getLine(buffer.baseY)?.translateToString(true) === label;
+    }, 'Repaint ' + count);
+    await waitForRepaint(1);
+    terminalSocket.send(JSON.stringify({ data: base64('\x1b[2J\x1b[H' + output.join('\r\n')) }));
+    await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 100);
+    await page.evaluate(() => window.testTerminal.scrollToLine(80));
+    await settleTerminalLayout(page);
+    const anchor = (await screen.evaluate(lastVisibleTerminalRow))?.match(/row-\d{3}/)?.[0];
+    assert.match(anchor, /^row-\d{3}$/);
+    for (const dimensions of [{ width: 920, height: 680 }, { width: 1600, height: 930 }]) {
+      const nextRepaint = resizeCount + 1;
+      await page.setViewportSize(dimensions);
+      await waitForRepaint(nextRepaint);
+      await settleTerminalLayout(page);
+      assert.match(await screen.evaluate(lastVisibleTerminalRow), new RegExp(anchor));
+      assert.ok(await page.evaluate(() => window.testTerminal.buffer.active.baseY > 100));
+    }
+  } finally { await page.close(); }
+});
+
+test('a fixed side Terminal keeps the bottom visible line and follows new output at the live edge', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 90, rows: 58 };
+  const agent = { id: 'fixture', title: 'Terminal history', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const line = (index) => 'Terminal history ' + String(index).padStart(3, '0');
+  const base64 = (data) => Buffer.from(data).toString('base64');
+  for (const mobile of [false, true]) {
+    const width = mobile ? 390 : 1440;
+    const page = await browser.newPage({ viewport: { width, height: 690 }, isMobile: mobile, hasTouch: mobile,
+      serviceWorkers: 'block' });
+    page.setDefaultTimeout(5500);
+    try {
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+          Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+            constructor(options) { super(options); window.testTerminal = this; }
+          } });
+        } });
+      });
+      let terminalSocket;
+      const sent = [];
+      await page.routeWebSocket('**/api/terminal?*', (socket) => {
+        terminalSocket = socket;
+        socket.onMessage((message) => {
+          const { type } = JSON.parse(message);
+          sent.push(type);
+          if (type === 'take' || type === 'release') socket.send(JSON.stringify({ writable: type === 'take' }));
+        });
+        socket.send(JSON.stringify({
+          initial: base64(Array.from({ length: 240 }, (_, i) => line(i + 1)).join('\r\n')),
+          writable: false, cols: pane.cols, rows: pane.rows, panelResizable: false,
+        }));
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+      }] } }));
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+      else {
+        await page.locator('#chat-menu').filter({ visible: true }).first().click();
+        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+      }
+      const panel = page.locator('#link-panel .side-terminal');
+      const screen = panel.locator('.terminal-screen');
+      await page.waitForFunction(() => window.testTerminal?.buffer.active.baseY > 170);
+      await screen.evaluate((element) => {
+        window.testTerminal.scrollToLine(60);
+        element.scrollTop = 160;
+      });
+      await settleTerminalLayout(page);
+      const anchor = await screen.evaluate(lastVisibleTerminalRow);
+      assert.match(anchor, /^Terminal history \d{3}$/);
+      for (const change of [
+        () => page.setViewportSize({ width, height: 540 }),
+        () => page.setViewportSize({ width, height: 740 }),
+        async () => {
+          await panel.getByRole('button', { name: 'Enable input' }).click();
+          await panel.getByRole('button', { name: 'Release input' }).waitFor();
+        },
+        async () => {
+          await panel.getByRole('button', { name: 'Release input' }).click();
+          await panel.getByRole('button', { name: 'Enable input' }).waitFor();
+        },
+      ]) {
+        await change();
+        await settleTerminalLayout(page);
+        assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+      }
+      if (mobile) {
+        const initialHeight = await screen.evaluate((element) => element.clientHeight);
+        const keyboard = (height) => page.evaluate((height) => {
+          if (height) Object.defineProperty(visualViewport, 'height', { value: height, configurable: true });
+          else delete visualViewport.height;
+          visualViewport.dispatchEvent(new Event('resize'));
+        }, height);
+        await keyboard(520);
+        await settleTerminalLayout(page);
+        assert.ok(await screen.evaluate((element) => element.clientHeight) < initialHeight);
+        assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+        await keyboard(0);
+        await settleTerminalLayout(page);
+        assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+      }
+      await screen.evaluate((element) => {
+        window.testTerminal.scrollToBottom();
+        element.scrollTop = element.scrollHeight;
+      });
+      await settleTerminalLayout(page);
+      await page.setViewportSize({ width, height: 620 });
+      await settleTerminalLayout(page);
+      assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(240));
+      terminalSocket.send(JSON.stringify({ data: base64('\r\n' + line(241)) }));
+      await screen.getByText(line(241), { exact: true }).waitFor();
+      assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(241));
+
+      const alternate = Array.from({ length: pane.rows }, (_, i) => 'Alternate row ' + (i + 1));
+      terminalSocket.send(JSON.stringify({ data: base64('\x1b[?1049h\x1b[H' + alternate.join('\r\n')) }));
+      await page.waitForFunction(() => {
+        const buffer = window.testTerminal.buffer.active;
+        return buffer.type === 'alternate' && buffer.cursorY === 57;
+      });
+      await screen.evaluate((element) => { element.scrollTop = 360; });
+      await settleTerminalLayout(page);
+      const alternateRow = await screen.evaluate(lastVisibleTerminalRow);
+      assert.match(alternateRow, /^Alternate row \d+$/);
+      await page.setViewportSize({ width, height: 545 });
+      await settleTerminalLayout(page);
+      assert.equal(await screen.evaluate(lastVisibleTerminalRow), alternateRow);
+      assert.deepEqual(sent, ['take', 'release']);
+    } finally { await page.close(); }
+  }
+});
+
+test('the side Terminal fits an independent tmux window and preserves a shared window', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-side-terminal-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => {
+    local.close();
+    await tmux('kill-server').catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  });
+  const shell = 'stty -echo; while :; do printf "\\033[2J\\033[H%s\\r\\n%s\\033[3;6H" "$1" "$(stty size)";'
+    + ' IFS= read -r line || exit; if [ "$line" = history ]; then i=0; while [ "$i" -lt 160 ]; do'
+    + ' i=$((i + 1)); printf "\\r\\nHistory line %03d" "$i"; done; fi; done';
+  await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'First', '-x', '90', '-y', '34',
+    '/bin/sh', '-c', shell, 'fixture', 'First pane');
+  await tmux('new-window', '-d', '-t', 'sandbox:1', '-n', 'Second', '/bin/sh', '-c', shell, 'fixture', 'Second pane');
+  await tmux('set-option', '-p', '-t', 'sandbox:1.0', '@workbench-web-pane', 'window');
+  await tmux('set-option', '-w', '-t', 'sandbox:1', 'window-size', 'smallest');
+  const [first, second] = (await local.panes()).sort((a, b) => a.windowIndex - b.windowIndex);
+  const agent = { id: 'fixture', title: 'Fixture terminal', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane: first };
+  const session = { id: first.session, title: 'Sandbox', pane: first, agentCount: 1,
+    windows: [first, second].map((pane) => ({ id: pane.window, index: pane.windowIndex, title: pane.windowName, panes: [pane] })) };
+  const requests = [];
+  const request = local.request.bind(local);
+  local.request = (method, args) => {
+    if (method === 'resize') requests.push([args.cols, args.rows]);
+    return ['open', 'read', 'resize', 'close', 'input'].includes(method) ? request(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const page = await browser.newPage({ viewport: { width: 1560, height: 900 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6500);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+      Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+        constructor(options) {
+          super(options);
+          window.testTerminal = this;
+        }
+      } });
+    } });
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: {
+    nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }],
+  } }));
+  const geometry = async (pane = first) =>
+    (await tmux('display-message', '-p', '-t', pane.pane, '#{pane_width} #{pane_height}')).split(' ').map(Number);
+  const webGeometry = () => page.evaluate(() => [window.testTerminal.cols, window.testTerminal.rows]);
+  const waitForGrid = (expected) => page.waitForFunction(([cols, rows]) =>
+    window.testTerminal?.cols === cols && window.testTerminal?.rows === rows, expected);
+  const waitForFit = () => page.waitForFunction(() => {
+    const term = window.testTerminal;
+    const surface = term?.element?.parentElement;
+    const grid = surface?.querySelector('.xterm-screen');
+    if (!grid || term.options.fontSize !== 14) return false;
+    const spareWidth = surface.clientWidth - grid.offsetWidth;
+    const spareHeight = surface.clientHeight - grid.offsetHeight;
+    const fitsWidth = spareWidth < 0 ? term.cols === 24 : spareWidth <= 14 + grid.offsetWidth / term.cols;
+    return fitsWidth && spareHeight >= 0 && spareHeight <= grid.offsetHeight / term.rows;
+  });
+  const checkScreen = async (label, size) => {
+    await page.waitForFunction(({ label, size }) => {
+      const buffer = window.testTerminal?.buffer.active;
+      return buffer?.getLine(buffer.baseY)?.translateToString(true) === label && buffer.cursorX === 5 && buffer.cursorY === 2
+        && (!size || buffer.getLine(buffer.baseY + 1)?.translateToString(true) === size);
+    }, { label, size });
+  };
+  const terminal = page.locator('#link-panel .side-terminal');
+  const screen = terminal.locator('.terminal-screen');
+  async function checkReadableOverflow() {
+    await page.waitForFunction(() => window.testTerminal.options.fontSize === 14);
+    const [horizontal, vertical] = await screen.evaluate((element) => {
+      element.scrollTo(element.scrollWidth, element.scrollHeight);
+      const offsets = [element.scrollLeft, element.scrollTop];
+      element.scrollTo(0, 0);
+      return offsets;
+    });
+    assert.ok(horizontal > 0, 'the full-width grid can be scrolled horizontally');
+    return vertical;
+  }
+  const separator = page.locator('[data-resize-panel="preview"]');
+  const open = async () => {
+    await page.locator('#chat-header-terminal').click();
+    await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
+  };
+  const enable = () => terminal.getByRole('button', { name: 'Enable input' }).click();
+  const drag = async (delta) => {
+    const { x, y, width, height } = await separator.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2 + delta, y + height / 2, { steps: 8 });
+    await page.mouse.up();
+  };
+  await page.goto(origin + '/agents');
+  await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+  await open();
+  await checkScreen('First pane');
+  await separator.press('Home');
+  await checkReadableOverflow();
+  await screen.press('ArrowRight');
+  await page.waitForFunction(() => document.activeElement?.scrollLeft > 0);
+  assert.deepEqual(await geometry(), [90, 34]);
+  assert.deepEqual(await webGeometry(), [90, 34]);
+  assert.equal(requests.length, 0);
+
+  await enable();
+  await waitForFit();
+  const narrow = await geometry();
+  assert.deepEqual(await webGeometry(), narrow);
+  assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
+  await terminal.locator('[data-terminal-form] input').fill('history');
+  await terminal.locator('[data-terminal-form] button[type="submit"]').click();
+  await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 75);
+  await page.evaluate(() => window.testTerminal.scrollToLine(25));
+  const anchor = await screen.evaluate(lastVisibleTerminalRow);
+  assert.match(anchor, /^History line \d{3}$/);
+  await drag(-270);
+  await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
+  await waitForFit();
+  const wide = await geometry();
+  await settleTerminalLayout(page);
+  assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+  assert.deepEqual(await webGeometry(), wide);
+  assert.ok(wide[0] > narrow[0]);
+  await page.setViewportSize({ width: 390, height: 710 });
+  await waitForFit();
+  const phone = await geometry();
+  await settleTerminalLayout(page);
+  assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+  assert.deepEqual(await webGeometry(), phone);
+  assert.ok(phone[0] < wide[0] && phone[1] < wide[1]);
+  await page.evaluate(() => window.testTerminal.scrollToBottom());
+  await terminal.locator('[data-terminal-form] button[type="submit"]').click();
+  await checkScreen('First pane', phone[1] + ' ' + phone[0]);
+
+  await terminal.getByRole('button', { name: 'Release input' }).click();
+  await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
+  const requestCount = requests.length;
+  await page.evaluate(() => window.testTerminal.scrollToTop());
+  await page.setViewportSize({ width: 1560, height: 900 });
+  await page.locator('#close-link-panel').click();
+  await open();
+  await checkScreen('First pane');
+  assert.deepEqual(await geometry(), phone);
+  assert.equal(requests.length, requestCount);
+  await terminal.getByRole('button', { name: /Windows and Panes/ }).click();
+  await page.locator('#picker-options').getByRole('button', { name: /Second/ }).click();
+  await checkScreen('Second pane');
+  assert.deepEqual(await screen.evaluate((element) => [window.testTerminal.buffer.active.viewportY, element.scrollTop]), [0, 0]);
+  await enable();
+  await waitForFit();
+  assert.deepEqual(await webGeometry(), await geometry(second));
+  assert.equal(await tmux('show-options', '-wqv', '-t', second.window, 'window-size'), 'smallest');
+
+  await tmux('select-window', '-t', second.window);
+  const external = spawn('tmux', ['-S', socket, '-C', 'attach-session', '-t', first.session], {
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  const exited = once(external, 'exit');
+  try {
+    external.stdin.write('refresh-client -C 110x31\n');
+    await waitForGrid([110, 31]);
+    const sharedRequestCount = requests.length;
+    await separator.press('Home');
+    await checkReadableOverflow();
+    await page.setViewportSize({ width: 320, height: 530 });
+    assert.ok(await checkReadableOverflow() > 0, 'the narrow layout also scrolls the grid vertically');
+    await page.setViewportSize({ width: 1560, height: 900 });
+    await tmux('send-keys', '-t', second.pane, 'Enter');
+    await checkScreen('Second pane', '31 110');
+    assert.deepEqual(await geometry(second), [110, 31]);
+    assert.equal(requests.length, sharedRequestCount);
+    external.stdin.write('refresh-client -C 84x23\n');
+    await waitForGrid([84, 23]);
+    assert.deepEqual(await geometry(second), [84, 23]);
+  } finally {
+    external.stdin.end();
+    await exited;
+  }
+  await waitForFit();
+  assert.deepEqual(await webGeometry(), await geometry(second));
+});
+
+test('the Codex composer waits for native input and Terminal adapts to the available header width', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
   const agent = { id: 'codex-starting', kind: 'codex', title: 'Starting Codex', pane, state: 'idle', chat: true };
   for (const mobile of [false, true]) {
-    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+    const page = await browser.newPage({ viewport: mobile ? { width: 320, height: 844 } : { width: 1440, height: 900 },
       hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(7000);
     let ready = false;
@@ -2597,31 +4467,45 @@ test('the Codex composer waits for native input and the detail header opens Term
       await page.locator('#groups').getByText(agent.title, { exact: true }).click();
       const chatPath = new URL(page.url()).pathname;
       const header = page.locator('#detail > header');
-      const opener = header.getByRole('button', { name: 'Open terminal', exact: true });
+      const menu = header.locator('#chat-menu');
       const dialog = page.locator('#link-panel .side-terminal');
       const input = page.locator('#chat-input');
       const send = page.locator('#send');
-      await opener.waitFor();
-      assert.equal(await opener.evaluate((button) => button.nextElementSibling?.id), 'chat-menu');
-      const terminalPosition = await opener.boundingBox();
-      const menuPosition = await header.locator('#chat-menu').boundingBox();
-      assert.ok(terminalPosition.x + terminalPosition.width <= menuPosition.x);
-      assert.equal(terminalPosition.y, menuPosition.y);
-      assert.equal(await page.locator('#composer-label #chat-provider-terminal').count(), 0);
+      await menu.waitFor();
+      assert.equal(await menu.getAttribute('aria-label'), 'More actions');
+      assert.equal(await menu.getAttribute('data-tooltip'), 'More actions');
+      const terminal = header.getByRole('button', { name: 'Open terminal', exact: true });
+      await terminal.waitFor({ state: mobile ? 'hidden' : 'visible' });
+      await menu.click();
+      const overflowTerminal = page.locator('#overlay').getByRole('button', { name: 'Open terminal', exact: true });
+      if (mobile) {
+        await overflowTerminal.waitFor();
+        await page.setViewportSize({ width: 390, height: 844 });
+        await terminal.waitFor();
+        await overflowTerminal.waitFor({ state: 'hidden' });
+        await page.setViewportSize({ width: 320, height: 844 });
+        await terminal.waitFor({ state: 'hidden' });
+      } else {
+        assert.equal(await overflowTerminal.count(), 0);
+        await page.keyboard.press('Escape');
+      }
       await input.fill('Saved while initializing');
       await firstRead.promise;
       assert.equal(await send.isDisabled(), true);
       await page.locator('#chat-blocked-message').getByText(/Codex message input is unavailable/).waitFor();
       await input.press('Enter');
       assert.deepEqual(writes, []);
-      await opener.click();
+      if (mobile) {
+        await menu.click();
+        await overflowTerminal.click();
+      } else await terminal.click();
       await dialog.waitFor();
       ready = true;
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await dialog.waitFor({ state: 'hidden' });
       await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
       assert.equal(new URL(page.url()).pathname, chatPath);
-      assert.equal(await opener.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await (mobile ? menu : terminal).evaluate((button) => document.activeElement === button), true);
       assert.equal(await input.inputValue(), 'Saved while initializing');
       await send.click();
       await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
@@ -2687,6 +4571,113 @@ test('the composer explains the paused-goal decision and preserves a draft when 
     goal = null;
     await page.locator('#chat-goal').waitFor({ state: 'hidden' });
   } finally { await page.close(); }
+});
+
+test('paired TraeX chat follows the visible sign-in picker on desktop and mobile', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-trae-sign-in-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const peer = new LocalNode({ socket });
+  const controller = new AbortController();
+  let connection;
+  t.after(async () => {
+    controller.abort();
+    try { await connection; }
+    finally {
+      peer.close();
+      await tmux('kill-server').catch(() => {});
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+  const picker = await readFile(new URL('./fixtures/trae-sign-in.txt', import.meta.url), 'utf8');
+  const wrapped = picker.replace('TRAE CLI', 'TRAE\n CLI').replace('ByteDance Employee', 'ByteDance\n Employee')
+    .replace('a custom domain,', 'a custom\n domain,').replace('Enter to continue', 'Enter to\n continue');
+  const border = '──────────────────────────';
+  const composer = (text) => [border, '❯ ' + text, border, '  GPT · Context 100% left · /work', ''].join('\n');
+  const cursor = (row, column) => `\x1b[${row};${column}H`;
+  const scenes = {
+    picker, wrapped: 'Session expired.\n\n' + wrapped,
+    ready: picker + composer('') + cursor(picker.split('\n').length + 1, 3),
+    draft: composer('A native draft') + cursor(2, 16),
+    hooks: 'Hooks need review\n❯ 1. Review hooks\n2. Trust all and continue\nenter confirm | esc go back\n',
+  };
+  await Promise.all(Object.entries(scenes).map(([name, contents]) => writeFile(join(directory, name), contents)));
+  const shell = 'stty -echo; cd "$1" || exit; state=picker; '
+    + 'while :; do case "$state" in picker|wrapped|ready|draft|hooks) '
+    + 'printf "\\033[2J\\033[H"; cat "$state";; esac; IFS= read -r state || exit; done';
+  await tmux('-f', '/dev/null', 'new-session', '-d', '-x', '90', '-y', '34', '/bin/sh', '-c', shell, 'fixture', directory);
+  const [pane] = await peer.panes();
+  const agent = { id: 'traex-fixture', kind: 'trae', title: 'TraeX fixture', pane,
+    state: 'idle', chat: true, thread: null, conversation: 'terminal', chatFeatures: conversationAdapter('trae').features };
+  peer.catalog = async () => ({ agents: [agent], snapshotAvailable: true, chatInputReadiness: true });
+  peer.traeConversationModels = async () => [];
+  const { origin, browser, store } = await fixture(t,
+    (method) => method === 'catalog' ? { agents: [], snapshotAvailable: true } : {});
+  const config = { ...store.enroll(store.issue('node', 'traex-peer')), gateway: origin };
+  const input = [];
+  const request = peer.request.bind(peer);
+  peer.request = (method, args) => {
+    if (method === 'input' || method === 'prompt') input.push(method);
+    return request(method, args);
+  };
+  connection = runConnector(config, peer, controller.signal);
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(7000);
+    const show = (name) => tmux('send-keys', '-t', pane.pane, name, 'Enter');
+    const status = (name) => page.locator('#chat-status').getByText(name, { exact: true }).waitFor();
+    const signIn = () => page.getByText('Sign in to TraeX in the terminal to continue.', { exact: true }).waitFor();
+    const send = page.locator('#send');
+    try {
+      agent.state = 'idle';
+      delete agent.blockedReason;
+      // A side Terminal can resize the detached tmux window during the
+      // previous viewport's run. Start each viewport with the same fixture.
+      await tmux('resize-window', '-t', pane.window, '-x', '90', '-y', '34');
+      await show('picker');
+      const deadline = Date.now() + 2_000;
+      let screen;
+      do {
+        screen = await tmux('capture-pane', '-t', pane.pane, '-p');
+        if (screen === picker.trim()) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      } while (Date.now() < deadline);
+      assert.equal(screen, picker.trim(), 'The fixture should render the complete sign-in picker');
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await status('Blocked');
+      await signIn();
+      await page.locator('#chat-input').fill('Keep the web draft');
+      assert.equal(await send.isDisabled(), true);
+      const terminal = page.locator('#chat-blocked').getByRole('button', { name: 'Open terminal', exact: true });
+      await terminal.click();
+      await page.locator('#link-panel .side-terminal .xterm').waitFor();
+      await show('ready');
+      await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
+      await status('Idle');
+      await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => !document.querySelector('#send').disabled);
+      assert.equal(await page.locator('#chat-input').inputValue(), 'Keep the web draft');
+      await show('draft');
+      await status('Idle');
+      await page.locator('#chat-blocked').waitFor({ state: 'hidden' });
+      await show('wrapped');
+      await status('Blocked');
+      await signIn();
+      assert.equal(await send.isDisabled(), true);
+      if (mobile) {
+        await show('hooks');
+        agent.state = 'blocked';
+        agent.blockedReason = 'hook_review';
+        await page.locator('#chat-blocked-message').getByText(/hooks/i).waitFor();
+      }
+    } finally { await page.close(); }
+  }
+  assert.deepEqual(input, []);
 });
 
 test('the composer explains file preview focus, including a focus change during send', {
@@ -2872,6 +4863,202 @@ test('recorded skills open in the side panel on demand on desktop and touch', {
   }
 });
 
+for (const mobile of [false, true]) test(`TraeX keeps Stop and safely queues or resends a draft on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'trae-runtime', kind: 'trae', title: 'Trae runtime fixture', chat: true, conversation: 'terminal',
+    chatFeatures: { interrupt: true }, thread: randomUUID(), pane };
+  let turn = { id: randomUUID(), state: 'running', offset: 10 };
+  let interruptReady = false;
+  let queueReady = true;
+  let queueFailure = 'trae_queue_unconfirmed';
+  let stopFailure = true;
+  let terminalDraft = false;
+  const queues = [];
+  const stops = [];
+  const sends = [];
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'queue-prompt') {
+      queues.push(args);
+      if (queueFailure) throw new Failure(503, 'Queue was not confirmed', queueFailure);
+      return { queued: true, submittedAt: Date.now() };
+    }
+    if (method === 'interrupt') {
+      stops.push(args);
+      if (stopFailure) throw new Failure(409, 'Check the Agent terminal before stopping', 'trae_stop_unavailable');
+      const interrupted = turn;
+      turn = { ...turn, state: 'stopped', offset: turn.offset + 1 };
+      terminalDraft = mobile;
+      return { turn: interrupted };
+    }
+    if (method === 'prompt') {
+      sends.push(args);
+      return { submittedAt: Date.now() };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/**', (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (['/api/session', '/api/interrupt', '/api/queue-prompt', '/api/prompt'].includes(path)) return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
+      agents: [{ ...agent, state: turn.state === 'running' ? 'working' : 'done' }],
+    }] } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null, turn } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: { inputReady: !terminalDraft, interruptReady, queueReady, terminalDraft } });
+    return route.fulfill({ json: {} });
+  });
+  const input = page.locator('#chat-input');
+  const stop = page.locator('#stop-agent');
+  const send = page.locator('#send');
+  const click = (button) => mobile ? button.tap() : button.click();
+  const open = async () => {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+  };
+  try {
+    await open();
+    await stop.waitFor();
+    assert.equal(await send.isVisible(), false);
+    await input.fill('Queue me once');
+    await page.locator('#send:enabled').waitFor();
+    assert.equal(await send.getAttribute('aria-label'), 'Queue for the next turn');
+    assert.equal(await stop.isEnabled(), false);
+    await click(send);
+    await page.getByText('Queue was not confirmed', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Queue me once');
+
+    turn = { ...turn, state: 'finished', offset: 11 };
+    queueReady = false;
+    await open();
+    await page.locator('#send:enabled').waitFor();
+    queueFailure = '';
+    await click(page.getByRole('button', { name: 'Retry', exact: true }));
+    await page.getByText('Queued in TraeX', { exact: true }).waitFor();
+    assert.equal(queues.length, 2);
+    assert.equal(queues[0].requestId, queues[1].requestId);
+    assert.equal(queues[0].queueTurnId, turn.id);
+    assert.equal(queues[1].queueTurnId, turn.id);
+    assert.equal(sends.length, 0);
+
+    turn = { id: randomUUID(), state: 'running', offset: 18 };
+    interruptReady = true;
+    await open();
+    await page.locator('#stop-agent:enabled').waitFor();
+    await input.fill('Continue after Stop');
+    assert.equal(await send.isDisabled(), true);
+    await page.getByText('Wait for this TraeX turn to finish, or stop it to send your draft.').waitFor();
+    await click(stop);
+    await page.getByText('Check the Agent terminal before stopping', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), 'Continue after Stop');
+    assert.equal(await send.isDisabled(), true);
+    stopFailure = false;
+    await click(stop);
+    if (mobile) {
+      await page.getByText('TraeX has a draft in Terminal. Save or clear it there, then send your chat draft.').waitFor();
+      assert.equal(await page.locator('#chat-open-terminal').isVisible(), true);
+      assert.equal(await send.isDisabled(), true);
+      terminalDraft = false;
+    }
+    await page.locator('#send:enabled').waitFor();
+    assert.equal(await input.inputValue(), 'Continue after Stop');
+    assert.deepEqual(stops.map(({ turnId }) => turnId), [turn.id, turn.id]);
+    assert.ok(stops.every(({ thread, pane: key }) => thread === agent.thread && key === pane.key));
+    await click(send);
+    await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
+    assert.deepEqual(sends.map(({ text }) => text), ['Continue after Stop']);
+
+    turn = { id: randomUUID(), state: 'running', offset: 24 };
+    interruptReady = false;
+    await open();
+    await input.fill('Keep while terminal has focus');
+    await page.getByText('Wait for this TraeX turn to finish, or check its input in Terminal. Your draft is saved.').waitFor();
+    assert.equal(await stop.isDisabled(), true);
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(stops.length, 2);
+  } finally { await page.close(); }
+});
+
+test('old send previews stay out of a chat whose latest page only has replies and cards', {
+  skip: !playwright, timeout: 20_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'receipt-history', kind: 'codex', title: 'Delivery history', state: 'idle', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const key = 'local/thread/' + agent.thread;
+  const startedAt = Date.parse('2026-01-01T12:00:00Z');
+  const stored = [
+    { text: 'Old delivered prompt', after: 20 },
+    { text: 'Old receipt without an offset', after: null },
+    { text: 'Recently delivered prompt', after: 300 },
+    { text: 'Unsent draft with a failed request', after: 30, state: 'failed' },
+    { text: 'Still in the native queue', after: 40, queued: true },
+  ].map(({ text, ...receipt }) => {
+    const id = randomUUID();
+    return { name: 'workbench-chat-v1/delivery/' + id,
+      value: JSON.stringify({ id, key, text, match: text, startedAt, state: 'sent', ...receipt }) };
+  });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
+    serviceWorkers: 'block', storageState: { cookies: [], origins: [{ origin, localStorage: stored }] } });
+  const latestRequested = Promise.withResolvers();
+  const latestReady = Promise.withResolvers();
+  const olderReady = Promise.withResolvers();
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/session') return route.continue();
+    if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } });
+    if (url.pathname !== '/api/history') return route.fulfill({ json: {} });
+    if (url.searchParams.has('before')) {
+      await olderReady.promise;
+      return route.fulfill({ json: { before: null, messages: [
+        { id: 22, role: 'user', text: 'Old delivered prompt', time: '2026-01-01T12:00:01Z' },
+        { id: 24, role: 'user', text: 'Old receipt without an offset', time: '2026-01-01T12:00:02Z' },
+      ] } });
+    }
+    latestRequested.resolve();
+    await latestReady.promise;
+    return route.fulfill({ json: { before: 200, messages: [
+      { id: 200, role: 'assistant', text: 'Reply from recent history.\n\n'.repeat(22), time: '2026-01-02T12:00:00Z' },
+      { id: 230, role: 'workbench', text: 'Recent task report', workbench: { kind: 'report', title: 'Executor' } },
+    ] } });
+  });
+  const outgoing = page.locator('#outgoing-messages');
+  const sentTexts = async () => (await outgoing.locator('[data-delivery-state="sent"] .message-content')
+    .allTextContents()).map((text) => text.trim());
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await latestRequested.promise;
+    const whileLoading = await sentTexts();
+    await outgoing.getByText('Unsent draft with a failed request', { exact: true }).waitFor();
+    await outgoing.getByText('Still in the native queue', { exact: true }).waitFor();
+
+    latestReady.resolve();
+    await page.locator('#messages').getByText('Recent task report', { exact: true }).waitFor();
+    assert.deepEqual(await sentTexts(), ['Recently delivered prompt']);
+    assert.deepEqual(whileLoading, []);
+    assert.equal(await outgoing.getByRole('button', { name: 'Retry', exact: true }).count(), 1);
+
+    olderReady.resolve();
+    await page.locator('#history').evaluate((node) => { node.scrollTop = 0; });
+    await page.locator('#messages').getByText('Old delivered prompt', { exact: true }).waitFor();
+    assert.equal(await page.getByText('Old delivered prompt', { exact: true }).count(), 1);
+    assert.equal(await page.getByText('Old receipt without an offset', { exact: true }).count(), 1);
+    assert.deepEqual(await sentTexts(), ['Recently delivered prompt']);
+  } finally {
+    latestReady.resolve();
+    olderReady.resolve();
+    await page.close();
+  }
+});
+
 test('a working Codex conversation shows and dismisses tmux command output without losing its draft', {
   skip: !playwright, timeout: 20_000,
 }, async (t) => {
@@ -2932,6 +5119,164 @@ test('a working Codex conversation shows and dismisses tmux command output witho
     await page.locator('#outgoing-messages [data-delivery-state="sent"]').waitFor();
     assert.deepEqual(writes, ['Send after dismissing tmux output']);
   } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`chat send protects terminal input and keeps the queued permission on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', cols: 80, rows: 24 };
+  const agent = { id: 'agy-fixture', kind: 'antigravity', title: 'AGY fixture', state: 'done', chat: true,
+    conversation: 'terminal', chatFeatures: { permission: true }, pane, thread: randomUUID() };
+  const target = { node: 'local', agent: agent.id, pane: pane.key, thread: agent.thread };
+  const profiles = [{ id: 'default', mode: 'default', label: 'Provider default' }, { id: 'plan', mode: 'plan', label: 'Plan' }];
+  const inputStarted = Promise.withResolvers();
+  const inputFinished = Promise.withResolvers();
+  const firstTerminalClosed = Promise.withResolvers();
+  const chatStarted = Promise.withResolvers();
+  const chatFinished = Promise.withResolvers();
+  const delivered = [];
+  const terminalWrites = [];
+  let watch = 0;
+  const { origin, browser } = await fixture(t, async (method, args) => {
+    if (method === 'open') return { watch: ++watch, initial: '', seq: 0, rows: pane.rows, cols: pane.cols };
+    if (method === 'read') return { seq: args.after };
+    if (method === 'close' && args.watch === 1) firstTerminalClosed.resolve();
+    if (method === 'input') {
+      terminalWrites.push(args);
+      inputStarted.resolve(args);
+      await inputFinished.promise;
+    }
+    if (method === 'change-chat-permission') {
+      chatStarted.resolve(args);
+      await chatFinished.promise;
+    }
+    if (method === 'prompt') {
+      delivered.push(args);
+      return { submittedAt: Date.now(), settingsApplied: true };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+    viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+  page.setDefaultTimeout(4500);
+  await page.route('**/api/**', (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (request.method() === 'GET') {
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+        state: 'online', snapshotAvailable: true, chatInputReadiness: true, agents: [agent] }] } });
+      if (pathname === '/api/chat-settings') return route.fulfill({ json: { settingsReady: false, inputReady: true, permission: profiles[0] } });
+      if (pathname === '/api/chat-capabilities') return route.fulfill({ json: { profiles } });
+      if (pathname === '/api/history') return route.fulfill({ json: { messages: [] } });
+    }
+    return route.continue();
+  });
+  const terminal = page.locator('#link-panel .side-terminal');
+  const terminalDraft = terminal.locator('[data-terminal-form] input');
+  const error = page.locator('#chat-error');
+  const nextTurn = page.getByText('Next turn', { exact: true });
+  const promptRequests = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/prompt') promptRequests.push(request.postDataJSON());
+  });
+  const sent = (count) => page.waitForFunction((count) =>
+    document.querySelectorAll('#outgoing-messages [data-delivery-state="sent"]').length === count, count);
+  const retry = () => page.getByRole('button', { name: 'Retry', exact: true }).click();
+  async function queuePermission() {
+    await page.locator('#chat-permission').click();
+    const form = page.locator('#sheet-body form');
+    await form.locator('.picker-button').click();
+    await page.locator('#picker-options').getByRole('button', { name: 'Plan', exact: true }).click();
+    await form.locator('button[type="submit"]').click();
+    await nextTurn.waitFor();
+  }
+  let other;
+  async function socketReply(socket, packet) {
+    const reply = once(socket, 'message', { signal: AbortSignal.timeout(4500) });
+    if (packet) socket.send(JSON.stringify(packet));
+    return JSON.parse((await reply)[0]);
+  }
+  try {
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await queuePermission();
+    await page.locator('#chat-header-terminal').click();
+    await terminal.getByRole('button', { name: 'Enable input' }).click();
+    await terminal.getByRole('button', { name: 'Release input' }).waitFor();
+    await terminal.locator('[data-key="Esc"]').click();
+    assert.deepEqual(await inputStarted.promise, { watch: 1, data: '\x1b', bracketed: false, submit: false });
+    await terminalDraft.fill('Unsent terminal text');
+    if (mobile) await page.locator('#back-link-panel').click();
+    await page.locator('#chat-input').fill('Send with queued permission');
+    await page.locator('#send').click();
+    if (mobile) {
+      await error.filter({ hasText: /Terminal input is still finishing/ }).waitFor();
+      assert.equal(await nextTurn.isVisible(), true);
+      inputFinished.resolve();
+      await firstTerminalClosed.promise;
+      await retry();
+    } else {
+      await terminal.getByRole('button', { name: 'Releasing input…' }).waitFor();
+      assert.deepEqual(promptRequests, []);
+      inputFinished.resolve();
+    }
+    await sent(1);
+    assert.equal(delivered.length, 1);
+    assert.deepEqual(delivered[0], { ...target, requestId: promptRequests[0].requestId,
+      text: 'Send with queued permission', settings: { permission: 'plan' } });
+    assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
+    if (mobile) {
+      await page.locator('#chat-header-terminal').click();
+      await terminal.getByRole('button', { name: 'Enable input' }).click();
+      await terminalDraft.waitFor();
+    }
+    assert.equal(await terminalDraft.inputValue(), 'Unsent terminal text');
+    if (mobile) await page.locator('#back-link-panel').click();
+
+    other = new WebSocket(origin.replace('http:', 'ws:') + '/api/terminal?pane=' + pane.key, { origin });
+    await socketReply(other);
+    assert.deepEqual(await socketReply(other, { type: 'take' }), { writable: true });
+    await queuePermission();
+    await page.locator('#chat-input').fill('Keep the same request on retry');
+    await page.locator('#send').click();
+    await error.filter({ hasText: /Release it in that terminal, then retry/ }).waitFor();
+    assert.equal(await nextTurn.isVisible(), true);
+    assert.equal(await page.locator('#chat-input').inputValue(), 'Keep the same request on retry');
+    assert.equal(delivered.length, 1);
+    // A browser using the same loopback login must not release this socket's input.
+    other.send(JSON.stringify({ type: 'input', data: 'Other client still owns input' }));
+    assert.deepEqual(await socketReply(other, { type: 'release' }), { writable: false });
+    assert.equal(terminalWrites.at(-1).data, 'Other client still owns input');
+    assert.notEqual(terminalWrites.at(-1).watch, 1);
+
+    const inFlight = page.evaluate((body) => fetch('/api/chat-permission', { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((response) => response.status),
+    { ...target, permission: 'default' });
+    await chatStarted.promise;
+    await retry();
+    await error.filter({ hasText: /Another chat operation is still running/ }).waitFor();
+    assert.equal(delivered.length, 1);
+    const newerThread = await page.evaluate(async (body) => {
+      const response = await fetch('/api/prompt', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body) });
+      return { status: response.status, code: (await response.json()).code };
+    }, { ...target, thread: randomUUID(), text: 'Different thread in the same pane', requestId: randomUUID() });
+    assert.deepEqual(newerThread, { status: 409, code: 'chat_operation_busy' });
+    assert.match((await socketReply(other, { type: 'take' })).error, /Another chat operation is still running/);
+    chatFinished.resolve();
+    assert.equal(await inFlight, 200);
+    await retry();
+    await sent(2);
+    assert.equal(delivered.length, 2);
+    assert.deepEqual(promptRequests.filter(({ text }) => text === delivered[1].text), Array(3).fill(delivered[1]));
+    assert.equal(delivered[1].settings.permission, 'plan');
+    assert.equal(await nextTurn.isVisible(), false);
+  } finally {
+    inputFinished.resolve();
+    chatFinished.resolve();
+    other?.terminate();
+    await page.close();
+  }
 });
 
 test('conversation settings follow provider capabilities and use the same controls', {
@@ -3006,6 +5351,110 @@ test('conversation settings follow provider capabilities and use the same contro
     await speed.press('Shift+Enter');
     await page.locator('#chat-settings-label').getByText('example · max · fast', { exact: true }).waitFor();
     assert.deepEqual(writes, [['/api/chat-settings', 'max'], ['/api/chat-permission', 'plan'], ['/api/chat-speed', 'toggle']]);
+  } finally { await page.close(); }
+});
+
+for (const mobile of [false, true]) test(`AGY Stop keeps legacy ACP and guards newer turns on ${mobile ? 'mobile' : 'desktop'}`, {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@2', session: '$5' };
+  const agent = { id: 'agy-stop', kind: 'antigravity', title: 'AGY Stop fixture', chat: true, conversation: 'terminal',
+    chatFeatures: { interrupt: true }, thread: randomUUID(), pane };
+  const stopped = [];
+  const prompts = [];
+  let state;
+  let turn;
+  let result;
+  let features;
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'interrupt') {
+      stopped.push(args);
+      assert.equal(args.turnId, turn);
+      if (turn === undefined) {
+        state = 'idle';
+        return {};
+      }
+      turn = null;
+      if (state === 'blocked') return { accepted: true };
+      state = 'idle';
+      return { interruptResult: { id: args.turnId, state: 'cancelled' } };
+    }
+    if (method === 'prompt') {
+      prompts.push(args);
+      return { submittedAt: Date.now() };
+    }
+    return {};
+  });
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1200, height: 844 },
+    isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  await page.route('**/api/**', (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (['/api/session', '/api/interrupt', '/api/prompt'].includes(path)) return route.continue();
+    if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, chatInputReadiness: true,
+      agents: [{ ...agent, state, chatFeatures: features }],
+    }] } });
+    if (path === '/api/chat-settings') return route.fulfill({ json: {
+      inputReady: state === 'idle', interruptTurnId: turn, interruptResult: result,
+    } });
+    if (path === '/api/history') return route.fulfill({ json: { messages: [], before: null } });
+    return route.fulfill({ json: {} });
+  });
+  const click = (button) => mobile ? button.tap() : button.click();
+  const input = page.locator('#chat-input');
+  const send = page.locator('#send');
+  const open = async () => {
+    await page.goto(origin + '/agents');
+    const settings = page.waitForResponse((response) => response.url().includes('/api/chat-settings'));
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    await settings;
+  };
+  try {
+    // The pre-Stop native connector advertised no Stop even when working.
+    features = { interrupt: false };
+    state = 'working';
+    await open();
+    assert.equal(await page.locator('#stop-agent').isVisible(), false);
+    for (const kind of ['legacy ACP', 'native', 'managed ACP']) {
+      const legacy = kind === 'legacy ACP';
+      const managed = kind === 'managed ACP';
+      features = { interrupt: true, ...(!legacy && { interruptRequiresTurn: true }) };
+      const id = legacy ? undefined : managed ? randomUUID() : 'a'.repeat(64);
+      turn = legacy ? undefined : null;
+      state = managed ? 'blocked' : 'working';
+      result = { id: randomUUID(), state: 'cancelled' };
+      await open();
+      if (!legacy) {
+        assert.equal(await page.locator('#stop-agent').isVisible(), false);
+        turn = id;
+      }
+      const stop = page.locator('#stop-agent:enabled');
+      await stop.waitFor();
+      const draft = kind + ' follow-up draft';
+      await input.fill(draft);
+      assert.equal(await send.isDisabled(), true);
+      await click(stop);
+      if (managed) {
+        await page.locator('#chat-status').getByText('Stopping…', { exact: true }).waitFor();
+        assert.equal(await stop.isVisible(), false);
+        assert.equal(await send.isDisabled(), true);
+        assert.equal(await input.inputValue(), draft);
+        result = { id, state: 'cancelled' };
+        state = 'idle';
+      }
+      if (!legacy) await page.locator('#toast').getByText('Stopped', { exact: true }).waitFor();
+      await page.locator('#send:enabled').waitFor();
+      assert.equal(await input.inputValue(), draft);
+      const sent = page.waitForResponse((response) => response.url().endsWith('/api/prompt'));
+      await click(send);
+      assert.equal((await sent).status(), 200);
+      const request = stopped.at(-1);
+      assert.deepEqual([request.agent, request.thread, request.pane, request.turnId], [agent.id, agent.thread, pane.key, id]);
+      assert.equal(prompts.at(-1).text, draft);
+    }
+    assert.equal(stopped.length, 3);
+    assert.equal(prompts.length, 3);
   } finally { await page.close(); }
 });
 
@@ -3088,6 +5537,65 @@ test('AGY queues model and permission choices during a turn and sends them with 
   } finally { await page.close(); }
 });
 
+test('Trae questions preserve native radio and checkbox selections while history refreshes', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const pane = { key: '1.2.9.4', pane: '%9', window: '@9', session: '$1', index: 0 };
+  const agent = { id: 'trae-fixture', title: 'TraeX conversation', kind: 'trae', thread: randomUUID(),
+    state: 'blocked', chat: true, conversation: 'terminal', pane };
+  const nativeQuestion = { id: 'a'.repeat(64), questions: [
+    { text: 'Which items?', multiSelect: true, options: [{ label: 'Apple' }, { label: 'Pear' }, { label: 'Cherry' }] },
+    { text: 'Which dessert?', multiSelect: false, options: [{ label: 'Pie' }, { label: 'Cake' }] },
+  ] };
+  for (const isMobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: isMobile ? { width: 390, height: 844 }
+      : { width: 1440, height: 850 }, isMobile, hasTouch: isMobile });
+    page.setDefaultTimeout(6500);
+    let question = nativeQuestion;
+    const submitted = [];
+    await page.route('**/api/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+        sessions: [{ id: pane.session, title: 'Fixture session', pane, windows: [{ id: pane.window, index: 1, title: 'Fixture', panes: [pane] }] }],
+      }] } });
+      if (path === '/api/history') return route.fulfill({ json: { messages: [], question } });
+      if (path === '/api/chat-question') {
+        submitted.push(route.request().postDataJSON());
+        return route.fulfill({ json: { answered: true } });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(origin);
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    const form = page.getByRole('form', { name: 'Questions from TraeX' });
+    const submit = form.getByRole('button', { name: 'Submit answers' });
+    await submit.waitFor();
+    assert.equal(await submit.isDisabled(), true);
+    assert.ok(await form.getByRole('button', { name: 'Respond in terminal' }).isVisible());
+    const apple = form.getByRole('checkbox', { name: 'Apple' });
+    await apple.check();
+    await form.getByRole('checkbox', { name: 'Cherry' }).check();
+    assert.equal(await submit.isDisabled(), true);
+    await form.getByRole('radio', { name: 'Pie' }).check();
+    await form.getByRole('radio', { name: 'Cake' }).check();
+    assert.equal(await form.getByRole('radio', { name: 'Pie' }).isChecked(), false);
+    await page.waitForResponse((response) => new URL(response.url()).pathname === '/api/history');
+    assert.ok(await apple.isChecked());
+    await submit.click();
+    await form.waitFor({ state: 'hidden' });
+    assert.deepEqual(submitted, [{ node: 'local', agent: agent.id, thread: agent.thread,
+      pane: pane.key, question: nativeQuestion.id, answers: [[0, 2], [1]] }]);
+    question = null;
+    await page.reload();
+    await page.locator('#messages').getByText('No messages yet.').waitFor();
+    assert.equal(await form.count(), 0);
+    await page.close();
+  }
+});
+
 test('terminal-backed conversations retry or delete failed prompts without requesting Codex controls', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3163,7 +5671,7 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     assert.equal(await failed.count(), 0);
     assert.equal(await input.inputValue(), 'Keep this independent draft');
     assert.deepEqual(unexpected, []);
-    await page.locator('#chat-provider-terminal').click();
+    await page.locator('#chat-header-terminal').click();
     await page.locator('#link-panel .side-terminal[data-target="local/1.2.3.4"]').waitFor();
   } finally { await page.close(); }
 });
@@ -3210,7 +5718,14 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     }
     await desktop.locator('#chat-input').focus();
     const receipt = join(directory, 'receipt');
+    const shortcutBytes = join(directory, 'shortcut-bytes');
     const testInput = 'fixture-sensitive-input';
+    const swipes = [
+      ['Esc', '\x03'], ['Tab', '\x19'], ['↑', '\x12'], ['PageUp', '\x1a'],
+      ['Ctrl', '\x04'], ['Alt', '\x0b'], ['Shift', '\x15'], ['↓', '\x0c'],
+      ['Backspace', '\x1b[3~'], ['←', '\x1b[H'], ['→', '\x1b[F'],
+    ];
+    const expectedShortcuts = Buffer.from(swipes.map(([, data]) => data).join('') + '\x1b[5~\x1b[6~\x1b[Z');
     const script = [
       'trap "stty echo" EXIT',
       'stty -echo',
@@ -3219,11 +5734,23 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
       'stty echo',
       'test "$answer" = "$1" || exit 1',
       'printf accepted > "$2"',
-      'printf "\\r\\nAccepted. Press Enter to close.\\n"',
-      'IFS= read -r unused',
+      'printf "\\r\\nAccepted. Waiting for shortcut keys.\\n"',
+      'IFS= read -r keys',
+      'test "$keys" = "$(printf "[\\033[C")" || exit 1',
+      'saved=$(stty -g)',
+      'stty raw -echo',
+      'printf "\r\nReady for control sequences.\r\n"',
+      'dd bs=1 count=' + expectedShortcuts.length + ' of="$3" 2>/dev/null',
+      'stty "$saved"',
+      'count=0',
+      "trap 'count=$((count + 1)); printf \"\\r\\nInterrupted %s\\n\" \"$count\"; printf interrupt >> \"$2\"' INT",
+      'printf "Ready for interrupt.\\n"',
+      'while [ "$count" -lt 3 ]; do IFS= read -r ignored || :; done',
+      'printf complete >> "$2"',
     ].join('; ');
     const inspect = fileURLToPath(new URL('../../bin/wb-inspect', import.meta.url));
-    const { stdout } = await run(inspect, [directory, '--web', '--', '/bin/sh', '-c', script, 'fixture', testInput, receipt],
+    const { stdout } = await run(inspect,
+      [directory, '--web', '--', '/bin/sh', '-c', script, 'fixture', testInput, receipt, shortcutBytes],
       { env: { ...process.env, TMUX: socket + ',' + server + ',0', TMUX_PANE: owner }, timeout: 6000 });
     const paneId = stdout.trim();
     const ownerKey = (await local.panes()).find(({ pane }) => pane === owner).key;
@@ -3249,24 +5776,54 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
+    assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);
     await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
     await input.waitFor();
+    assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 20);
     assert.equal(await input.getAttribute('type'), 'password');
     await input.fill(testInput);
-    await input.press('Enter');
-    await screen(phone).getByText('Accepted. Press Enter to close.', { exact: false }).waitFor();
-    await screen(desktop).getByText('Accepted. Press Enter to close.', { exact: false }).waitFor();
+    await toolPanel(phone).getByRole('button', { name: 'Send', exact: true }).tap();
+    await screen(phone).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
+    await screen(desktop).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
     assert.equal(await readFile(receipt, 'utf8'), 'accepted');
     assert.equal((await tmux('capture-pane', '-pt', paneId)).includes(testInput), false);
     assert.equal((await tmux('capture-pane', '-pt', owner)).includes(testInput), false);
     assert.equal(await input.inputValue(), '');
     assert.equal((await phone.locator('#messages').innerText()).includes(testInput), false);
     assert.equal(await phone.evaluate((value) => JSON.stringify(localStorage).includes(value), testInput), false);
-    await input.press('Enter');
+    await toolPanel(phone).locator('[data-key="["]').tap();
+    await toolPanel(phone).locator('[data-key="→"]').tap();
+    await toolPanel(phone).locator('[data-key="Enter"]').tap();
+    await screen(phone).getByText('Ready for control sequences.', { exact: false }).waitFor();
+    const key = (name) => toolPanel(phone).locator('[data-key=' + JSON.stringify(name) + ']');
+    const touch = await phone.context().newCDPSession(phone);
+    const swipe = async (name) => {
+      const box = await key(name).boundingBox();
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - 30 }] });
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+    for (const [name] of swipes) await swipe(name);
+    await key('PageUp').tap();
+    await key('PageDown').tap();
+    await key('Shift').tap();
+    await key('Tab').tap();
+    await screen(phone).getByText('Ready for interrupt.', { exact: false }).waitFor();
+    assert.deepEqual(await readFile(shortcutBytes), expectedShortcuts);
+    await swipe('Esc');
+    await screen(phone).getByText('Interrupted 1', { exact: false }).waitFor();
+    await toolPanel(phone).locator('[data-key="Ctrl"]').tap();
+    const terminalInput = toolPanel(phone).locator('.xterm-helper-textarea');
+    await terminalInput.press('c');
+    await screen(phone).getByText('Interrupted 2', { exact: false }).waitFor();
+    await terminalInput.press('Control+c');
     await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor({ state: 'hidden' });
     await toolPanel(phone).waitFor({ state: 'detached' });
     await toolPanel(desktop).waitFor({ state: 'detached' });
+    assert.equal(await readFile(receipt, 'utf8'), 'acceptedinterruptinterruptinterruptcomplete');
     assert.equal((await local.panes()).some(({ pane }) => pane === paneId), false);
     assert.ok((await local.panes()).some(({ key }) => key === ownerKey));
   } finally {
@@ -3522,6 +6079,116 @@ test('Settings opens with the platform shortcut and restores composer focus', {
   }
 });
 
+test('Workbench projects old and new launch assignments on desktop and mobile', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4', windowIndex: 1, index: 0 };
+  const agent = { id: 'fixture', title: 'Launch assignment fixture', kind: 'codex', state: 'idle', pane, chat: true,
+    thread: randomUUID(), direction: randomUUID() };
+  const header = { version: 1, id: randomUUID(), sender: { role: 'operator', title: 'Workbench' },
+    recipient: { direction: agent.direction }, type: 'direction.launch-assigned', instruction: 'Private setup instruction' };
+  const wire = (fields) => '[Workbench message] ' + JSON.stringify(fields);
+  const rows = [
+    { id: 1, role: 'user', text: 'Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.\n\n'
+      + '[Workbench direction · User assignment]\nReview the legacy request.' },
+    { id: 2, role: 'user', text: wire(header) + '\nReview the new request.\n\nSecond paragraph.\n' },
+    { id: 3, role: 'user', text: wire({ ...header, type: 'future.ready', recipient: { thread: agent.thread }, taskId: 72 })
+      + '\nAn extension without a task action.' },
+    { id: 4, role: 'user', text: '[Topic]\nOrdinary note' },
+    { id: 5, role: 'assistant', text: wire(header) + '\nAssistant example' },
+    { id: 6, role: 'user', text: wire({ ...header, version: 99 }) + '\nUnsupported version' },
+  ];
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') return { messages: rows, before: null };
+    return {};
+  });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 840 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const first = page.locator('[data-history-id="1"]');
+      const second = page.locator('[data-history-id="2"]');
+      for (const [card, text] of [[first, 'Review the legacy request.'], [second, 'Review the new request.']]) {
+        await card.getByText(text, { exact: true }).waitFor();
+        assert.equal(await card.getAttribute('aria-label'), 'User assignment');
+        assert.doesNotMatch(await card.innerText(), /Read AGENTS|Private setup instruction|Workbench message\]/);
+      }
+      assert.equal(await second.locator('.message-content p').count(), 2);
+      const generic = page.getByRole('article', { name: 'Workbench message' });
+      await generic.getByText('An extension without a task action.').waitFor();
+      assert.equal(await generic.locator('a, button').count(), 0);
+      for (const id of [4, 5, 6]) {
+        const ordinary = page.locator(`[data-history-id="${id}"]`);
+        await ordinary.waitFor();
+        assert.equal(await ordinary.evaluate((element) => element.classList.contains('workbench-message')), false);
+      }
+    } finally { await page.close(); }
+  }
+});
+
+test('Codex renders a native turn interruption as a system card and leaves pasted text alone', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'interrupted', title: 'Interruption fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const turn = randomUUID();
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-interruption-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'rollout.jsonl');
+  const time = '2026-12-11T14:56:19Z';
+  const body = 'Any running unified exec processes may still be running in the background.';
+  const wrapped = `<turn_aborted>\n${body}\n</turn_aborted>`;
+  const prompt = (text, kind) => ({ type: 'response_item', timestamp: time, payload: {
+    type: 'message', role: 'user', content: [{ type: 'input_text', text }],
+    internal_chat_message_metadata_passthrough: { content_item_kinds: [kind], turn_id: turn },
+  } });
+  const event = { type: 'event_msg', timestamp: time, payload: {
+    type: 'turn_aborted', reason: 'interrupted', turn_id: turn, duration_ms: 5400,
+  } };
+  await writeFile(filename, [
+    { type: 'session_meta', payload: { id: agent.thread } }, prompt(wrapped, 'user.text'),
+    prompt(wrapped, 'generic.turn_aborted'), event,
+  ].map((row) => JSON.stringify(row) + '\n').join(''));
+  const history = new History(directory);
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') return history.page(args.thread, args.before, { filename });
+    return {};
+  }, { locale: 'zh-CN' });
+  const query = new URLSearchParams({ agent: agent.id, thread: agent.thread });
+  const response = await fetch(origin + '/api/history?' + query);
+  assert.equal(response.status, 200);
+  const pageData = await response.json();
+  assert.deepEqual(pageData.messages.map(({ role, text, workbench }) => ({ role, text, workbench })), [
+    { role: 'user', text: wrapped, workbench: undefined },
+    { role: 'workbench', text: body, workbench: { kind: 'turnInterrupted' } },
+  ]);
+  assert.equal(pageData.turn.state, 'stopped');
+  assert.equal(pageData.turnTimings[0].durationMs, 5400);
+
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1240, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const card = page.getByRole('article', { name: '回合已中断', exact: true });
+      await card.getByText('命令可能仍在后台运行，也可能已执行了一部分。', { exact: true }).waitFor();
+      assert.equal(await card.count(), 1);
+      assert.doesNotMatch(await card.innerText(), /turn_aborted|unified exec/);
+      const human = page.locator('#messages article.human');
+      assert.equal(await human.count(), 1);
+      assert.match(await human.innerText(), /<turn_aborted>/);
+      assert.match(await page.locator('#messages .turn-timing').innerText(), /已停止/);
+    } finally { await page.close(); }
+  }
+});
+
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3534,7 +6201,8 @@ test('chat commands work from the keyboard, history preferences persist, and not
     ...Array.from({ length: 6 }, (_, index) => ({
       id: index + 1, role: 'user', text: Array.from({ length: 6 }, (_, line) => 'Turn ' + (index + 1) + ' line ' + line).join('\n'),
     })),
-    { id: 7, role: 'user', text: '[Workbench direction · User assignment]\nCheck the release.' },
+    { id: 7, role: 'user', text: 'Read AGENTS.md, adopt the subdirection owner role, and carry out the assignment below.\n\n'
+      + '[Workbench direction · User assignment]\nCheck the release.' },
     { id: 8, role: 'user', text: '[Workbench direction · Subagent report · %7]\nChecks complete.' },
     { id: 9, role: 'user', text: '[Workbench Inbox · 用户补充]\nKeep this in the original direction.' },
     { id: 10, role: 'user', text: '[Workbench message] ' + JSON.stringify({
@@ -3578,10 +6246,12 @@ test('chat commands work from the keyboard, history preferences persist, and not
     assert.equal(await watch.locator('.message-meta strong').innerText(), 'watch-fixture01');
     assert.equal(await watch.getByRole('link').getAttribute('href'), 'https://example.com/check/42');
     assert.doesNotMatch(await watch.locator('.message-content').innerText(), /通知编号/);
-    const generic = page.getByRole('article', { name: '发布结果', exact: true });
-    assert.equal(await generic.locator('.message-content').innerText(), '候选已就绪。');
+    const ordinary = page.locator('[data-history-id="0"]');
+    assert.match(await ordinary.locator('.message-content').innerText(), /\[发布结果\][\s\S]*候选已就绪。/);
+    assert.equal(await ordinary.locator('.message-meta').count(), 0);
+    assert.equal(await page.getByRole('article', { name: 'User assignment' }).locator('.message-content').innerText(), 'Check the release.');
     const notices = page.locator('#messages .workbench-notice');
-    assert.equal(await notices.count(), 6);
+    assert.equal(await notices.count(), 5);
     assert.deepEqual(await notices.locator('.message-meta svg use').evaluateAll((icons) =>
       [...new Set(icons.map((icon) => icon.getAttribute('href')))]), ['#icon-bell']);
     await notices.getByText('Recheck the result.').waitFor();
@@ -4013,7 +6683,7 @@ test('machine headings count visible Agent rows and keep Session counts and conn
       const count = group.locator('.group-count');
       const pin = group.locator('.pinned-records');
       const expectCount = async (number) => {
-        await count.filter({ hasText: number + ' Agents' }).waitFor({ timeout: 3500 });
+        await count.filter({ hasText: number === 1 ? '1 Agent' : number + ' Agents' }).waitFor({ timeout: 3500 });
         assert.equal(await group.locator('.record-row').count(), number);
       };
       await expectCount(2);
@@ -4024,7 +6694,7 @@ test('machine headings count visible Agent rows and keep Session counts and conn
       assert.equal(await pin.locator('.record-row').count(), 2);
       await page.getByRole('button', { name: 'Filters', exact: true }).click();
       await page.getByRole('group', { name: 'Agent states' }).getByRole('button', { name: /^Done,/ }).click();
-      await expectCount(2);
+      await expectCount(1);
       catalogStale = true;
       await page.reload();
       await count.filter({ hasText: 'Snapshot delayed' }).waitFor();
@@ -4093,15 +6763,15 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       assert.equal(await row(clean.title).count(), 0);
       assert.equal(await row(owner.title).count(), 0);
 
-      const working = states.getByRole('button', { name: /^Working,/ });
-      await working.click();
+      const done = states.getByRole('button', { name: /^Done,/ });
+      await done.click();
       await row(worker.title).waitFor({ state: 'detached' });
-      await working.click();
+      await done.click();
       await badge(worker.title).waitFor();
-      const peer = machines.getByRole('button', { name: 'Peer', exact: true });
-      await peer.click();
+      const local = machines.getByRole('button', { name: 'Gateway', exact: true });
+      await local.click();
       await row(pinned.title).waitFor({ state: 'detached' });
-      await peer.click();
+      await local.click();
       await badge(pinned.title).waitFor();
 
       await page.reload();
@@ -4191,33 +6861,130 @@ test('shared Tasks presents one Agents tree and keeps a terminated remote Execut
   await filters.click();
   const machines = page.getByRole('group', { name: 'Machines', exact: true });
   const peer = machines.getByRole('button', { name: 'Executor machine', exact: true });
-  assert.equal(await peer.getAttribute('aria-pressed'), 'true');
-  await peer.click();
+  assert.equal(await peer.getAttribute('aria-pressed'), 'false');
+  await machines.getByRole('button', { name: 'Gateway', exact: true }).click();
   assert.equal(await peer.getAttribute('aria-pressed'), 'false');
   await page.locator('#groups .group-name').getByText('Executor machine', { exact: true }).waitFor({ state: 'hidden' });
+});
+
+test('desktop and mobile Owner menus count ended records hidden by machine filters and refresh after dismissal', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const owner = { id: 'owner', title: 'Release Owner', direction: 'release', expert: true, kind: 'codex',
+    state: 'idle', canClose: true, pane: { key: '1.2.3.4', pane: '%4' } };
+  const local = { id: 'ended-local', title: 'Ended local', direction: owner.direction, kind: 'codex', terminatedAt: 5000 };
+  const remote = { id: 'ended-peer', thread: 'ended-peer-thread', title: 'Ended peer', kind: 'codex', terminatedAt: 6000 };
+  const working = { id: 'working', title: 'Working Executor', direction: owner.direction, kind: 'codex', state: 'working' };
+  for (const mobile of [false, true]) {
+    await t.test(mobile ? 'mobile sheet' : 'desktop context menu', async () => {
+      const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+      page.setDefaultTimeout(6500);
+      const dismissed = new Set();
+      let calls = 0;
+      const dismissals = (item) => dismissed.has(item.id) ? [{ id: item.thread || item.id, at: item.terminatedAt }] : [];
+      try {
+        await page.route('**/api/**', (route) => {
+          const { pathname } = new URL(route.request().url());
+          if (pathname === '/api/session') return route.continue();
+          if (pathname === '/api/direction-roster/dismiss-ended') {
+            assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.id });
+            calls++;
+            dismissed.add(local.id);
+            if (mobile && calls === 1) return route.fulfill({ json: { dismissed: 1, skipped: 1 } });
+            dismissed.add(remote.id);
+            return route.fulfill({ json: { dismissed: mobile ? 1 : 2, skipped: 0 } });
+          }
+          if (pathname !== '/api/workspace') return route.fulfill({ json: {} });
+          return route.fulfill({ json: { sharedTasks: true,
+            directionAssignments: [{ ownerNode: 'local', ownerDirection: owner.direction,
+              executorNode: 'peer', executorThread: remote.thread }],
+            nodes: [
+              { id: 'local', name: 'Gateway', state: 'online', snapshotAvailable: true, agents: [owner, working],
+                terminatedAgents: [local], dismissedTerminations: dismissals(local),
+                endedDirectionCounts: { [owner.id]: 2 - dismissed.size } },
+              { id: 'peer', name: 'Peer', state: 'offline',
+                terminatedAgents: [remote], dismissedTerminations: dismissals(remote) },
+            ],
+          } });
+        });
+        await page.goto(origin + '/agents');
+        const tree = page.locator('#groups');
+        const row = (item) => tree.getByText(item.title, { exact: true });
+        const ownerRow = tree.locator('.record-row').filter({ hasText: owner.title });
+        const overlay = page.locator('#overlay');
+        const choose = overlay.getByText('Dismiss all ended records', { exact: true });
+        const filters = page.getByRole('button', { name: 'Filters', exact: true });
+        const gateway = page.getByRole('group', { name: 'Machines', exact: true }).getByRole('button', { name: 'Gateway', exact: true });
+        const openMenu = () => mobile ? ownerRow.locator('.item-menu').tap() : row(owner).click({ button: 'right' });
+        const click = (target) => mobile ? target.tap() : target.click();
+        await ownerRow.locator('.direction-toggle').click();
+        await row(remote).waitFor();
+        await click(filters);
+        await click(gateway);
+        await row(remote).waitFor({ state: 'hidden' });
+        if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
+
+        await openMenu();
+        await overlay.getByText('2 ended records', { exact: true }).waitFor();
+        const menuRows = overlay.locator('.sheet-row');
+        const menuLabels = await menuRows.locator('.choice').allTextContents();
+        const dismissIndex = menuLabels.indexOf('Dismiss all ended records');
+        assert.ok(dismissIndex > 0);
+        assert.equal(menuLabels[dismissIndex + 1], 'Close Owner');
+        const dismissAction = menuRows.nth(dismissIndex);
+        assert.equal(await dismissAction.locator('svg.glyph use').getAttribute('href'), '#icon-dismiss-records');
+        await click(choose);
+        await row(local).waitFor({ state: 'hidden' });
+        await row(working).waitFor();
+        if (mobile) {
+          await page.locator('#notification-title').getByText('Dismissed 1. Could not dismiss 1.', { exact: true }).waitFor();
+          await openMenu();
+          await overlay.getByText('1 ended record', { exact: true }).waitFor();
+          const [response] = await Promise.all([page.waitForResponse('**/api/direction-roster/dismiss-ended'), click(choose)]);
+          assert.ok(response.ok());
+        }
+        await page.reload();
+        await click(filters);
+        await click(gateway);
+        if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
+        await row(working).waitFor();
+        assert.equal(await row(remote).count(), 0);
+        await openMenu();
+        assert.equal(await choose.count(), 0);
+        assert.equal(calls, mobile ? 2 : 1);
+      } finally { await page.close(); }
+    });
+  }
 });
 
 test('stopped direction history is read-only and stopped records are dismissed together', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
-  const page = await browser.newPage({ serviceWorkers: 'block' });
-  page.setDefaultTimeout(6500);
-  t.after(() => page.close());
   const owner = { id: 'owner', thread: 'owner-thread', title: 'Stopped owner', direction: 'release', expert: true,
-    kind: 'codex', terminatedAt: 5000 };
+    kind: 'trae', terminatedAt: 5000 };
   const worker = { id: 'worker', thread: 'worker-thread', title: 'Stopped worker', kind: 'codex',
     direction: 'remote-direction', terminatedAt: 6000 };
   let dismissed = false;
-  await page.route('**/api/**', (route) => {
+  const handleApi = (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/session') return route.continue();
     if (url.pathname === '/api/history') {
       assert.equal(url.searchParams.get('terminatedAt'), '5000');
       assert.equal(url.searchParams.get('thread'), owner.thread);
       const older = url.searchParams.has('before');
-      return route.fulfill({ json: { before: older ? null : 11,
-        messages: [{ id: older ? 3 : 14, role: 'assistant', text: older ? 'Initial analysis' : 'Final conclusions' }] } });
+      return route.fulfill({ json: { before: older ? null : 11, messages: older ? [
+        { id: 3, role: 'assistant', text: 'Initial analysis' },
+        { id: 4, role: 'workbench', text: 'Assigned body', workbench: { kind: 'assignment', source: 'user' } },
+        { id: 5, role: 'workbench', text: 'Task body', workbench: { kind: 'task', id: 167, title: 'Parity task' } },
+      ] : [
+        { id: 14, role: 'assistant', text: 'Final conclusions' },
+        { id: 15, role: 'workbench', text: 'Raw interruption text', workbench: { kind: 'turnInterrupted' } },
+        { id: 16, role: 'workbench', text: 'The recorded answer', workbench: { kind: 'confirmation', question: 'What did you choose?' } },
+        { id: 17, role: 'workbench', text: 'Generic notification body', workbench: { kind: 'system' } },
+      ] } });
     }
     if (url.pathname === '/api/direction-roster/dismiss') {
       assert.deepEqual(route.request().postDataJSON(), { node: 'local', agent: owner.thread, terminatedAt: 5000, cascade: 1 });
@@ -4235,22 +7002,82 @@ test('stopped direction history is read-only and stopped records are dismissed t
       })),
     } });
     return route.fulfill({ json: {} });
-  });
-  await page.goto(origin + '/agents');
-  const row = page.locator('#groups').getByText(owner.title, { exact: true });
-  const sheet = page.locator('#overlay');
-  await row.click();
-  await sheet.getByText('Read-only history', { exact: true }).waitFor();
-  assert.ok((await sheet.locator('.sheet').boundingBox()).width > 650);
-  await sheet.getByText('Final conclusions', { exact: true }).waitFor();
-  await sheet.getByRole('button', { name: 'Load older messages' }).click();
-  await sheet.getByText('Initial analysis', { exact: true }).waitFor();
-  assert.deepEqual(await sheet.locator('.archived-message .markdown').allTextContents(),
-    ['Initial analysis\n', 'Final conclusions\n']);
-  assert.equal(await sheet.getByRole('textbox').count(), 0);
-  await page.keyboard.press('Escape');
-  await row.click({ button: 'right' });
-  await sheet.getByText('Dismiss record', { exact: true }).click();
-  await row.waitFor({ state: 'hidden' });
+  };
+  for (const mobile of [true, false]) {
+    await t.test(mobile ? '390px touch' : 'desktop', async () => {
+      const page = await browser.newPage({ serviceWorkers: 'block',
+        ...(mobile && { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }) });
+      try {
+        page.setDefaultTimeout(6500);
+        await page.route('**/api/**', handleApi);
+        await page.goto(origin + '/agents');
+        const row = page.locator('#groups').getByText(owner.title, { exact: true });
+        const sheet = page.locator('#overlay');
+        await row.click();
+        await sheet.getByText('Read-only history', { exact: true }).waitFor();
+        const { width } = await sheet.locator('.sheet').boundingBox();
+        assert.ok(mobile ? width <= 390 : width > 650);
+        const interruption = sheet.getByRole('article', { name: 'Turn interrupted' });
+        await interruption.getByText('Commands may still be running in the background or may have partially completed.').waitFor();
+        assert.doesNotMatch(await interruption.innerText(), /Raw interruption text/);
+        const confirmation = sheet.getByRole('article', { name: 'Confirmation answered' });
+        await confirmation.getByText('What did you choose?', { exact: true }).waitFor();
+        await confirmation.getByText('The recorded answer', { exact: true }).waitFor();
+        await sheet.getByRole('article', { name: 'Workbench message' }).getByText('Generic notification body').waitFor();
+        await sheet.getByRole('button', { name: 'Load older messages' }).click();
+        await sheet.getByRole('article', { name: 'User assignment' }).getByText('Assigned body').waitFor();
+        await sheet.getByRole('link', { name: 'Parity task' }).waitFor();
+        assert.deepEqual(await sheet.locator('.archived-message .markdown').allTextContents(),
+          ['Initial analysis\n', 'Final conclusions\n']);
+        assert.equal(await sheet.getByRole('textbox').count(), 0);
+        if (mobile) return;
+        await page.keyboard.press('Escape');
+        await row.click({ button: 'right' });
+        await sheet.getByText('Dismiss record', { exact: true }).click();
+        await row.waitFor({ state: 'hidden' });
+      } finally {
+        await page.close();
+      }
+    });
+  }
   assert.equal(dismissed, true);
+});
+
+test('a completed task opens the original provider history for its ended Executor', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = 'a5f02438-9a91-4bb0-8f33-13dccd3276d9';
+  const thread = '3e398b4a-39bf-4e93-8db4-072779eb342c';
+  const taskThread = '247206bd-31c0-8bb6-ae54-08f5f74ab323';
+  const terminatedAt = 1796961000000;
+  const owner = { direction, name: 'Fixture Owner' };
+  const executor = { thread: taskThread, title: 'Former Trae Executor', direction };
+  const task = { id: 159, title: 'Archived provider task', revision: 6, state: 'done', owner, executor };
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  await page.route('**/api/**', (request) => {
+    const url = new URL(request.request().url());
+    if (url.pathname === '/api/session') return request.continue();
+    if (url.pathname === '/api/workspace') return request.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true,
+      agents: [],
+      terminatedAgents: [{ id: 'agent-former-executor', ...executor, thread, taskThread, kind: 'trae', terminatedAt }],
+    }] } });
+    if (url.pathname === '/api/tasks') return request.fulfill({ json: { tasks: [task], sort: 'number-desc' } });
+    if (url.pathname === '/api/kanban/159') return request.fulfill({ json: task });
+    if (url.pathname === '/api/history') {
+      assert.equal(url.searchParams.get('agent'), thread);
+      assert.equal(url.searchParams.get('thread'), thread);
+      assert.equal(url.searchParams.get('terminatedAt'), String(terminatedAt));
+      return request.fulfill({ json: { messages: [{ id: 1, role: 'assistant', text: 'Native history from the ended Executor' }] } });
+    }
+    return request.fulfill({ json: {} });
+  });
+  try {
+    await page.goto(origin + '/tasks/159');
+    await page.locator('#task-view').getByRole('link', { name: 'Open Executor Former Trae Executor' }).click();
+    await page.getByText('Native history from the ended Executor', { exact: true }).waitFor();
+  } finally {
+    await page.close();
+  }
 });

@@ -341,20 +341,36 @@ impl ManifestSet {
     ) -> Classification {
         let manifest = self.get(kind);
         let sampled = manifest.classify(content, title);
-        // Codex's startup picker and Antigravity's composer can sit above
+        // The startup hook pickers and Antigravity's composer can sit above
         // the bottom sample in tall panes. Read the visible viewport only.
+        let sampled_sign_in = kind == AgentKind::Trae && sampled.is_trae_sign_in();
         let check_viewport = match kind {
             AgentKind::Codex => content.trim().is_empty(),
+            AgentKind::Trae => {
+                sampled_sign_in
+                    || content.trim().is_empty()
+                    || matches!(
+                        sampled.rule_id.as_deref(),
+                        None | Some("trae-title-idle" | "trae-empty-screen-idle")
+                    )
+            }
             AgentKind::Antigravity => sampled.rule_id.is_none(),
             _ => false,
         };
         if check_viewport && let Ok(visible) = tmux.capture_visible(pane, 16_384) {
             let screen = manifest.classify(&visible, title);
-            if screen.is_hook_review()
+            // A previous picker can remain in the scrollback after the live
+            // screen clears. Only a visible picker can block sign-in.
+            if sampled_sign_in
+                || screen.is_hook_review()
+                || (kind == AgentKind::Trae && screen.is_trae_sign_in())
                 || (kind == AgentKind::Antigravity && screen.state != BaseState::Unknown)
             {
                 return screen;
             }
+        }
+        if sampled_sign_in {
+            return manifest.classify("", title);
         }
         sampled
     }
@@ -373,11 +389,15 @@ impl ManifestSet {
 }
 
 impl Classification {
+    fn is_trae_sign_in(&self) -> bool {
+        self.rule_id.as_deref() == Some("trae-authentication")
+    }
+
     pub(crate) fn is_hook_review(&self) -> bool {
         self.state == BaseState::Blocked
             && self.strong_visible_signal
             && !self.skip_state_update
-            && self.rule_id.as_deref() == Some("codex-hook-review")
+            && self.reason_category.as_deref() == Some("hook_review")
     }
 }
 
@@ -699,6 +719,12 @@ matcher = { contains = { value = "approval ready" } }"#;
                 manifest.classify("", &title("Blocked approval")).state,
                 BaseState::Blocked
             );
+            let unavailable = manifest.classify("", &title("Blocked acp_unavailable"));
+            assert_eq!(unavailable.state, BaseState::Blocked);
+            assert_eq!(
+                unavailable.reason_category.as_deref(),
+                Some("acp_unavailable")
+            );
         }
     }
 
@@ -798,6 +824,59 @@ matcher = { contains = { value = "approval ready" } }"#;
                 .state,
             BaseState::Idle
         );
+    }
+
+    #[test]
+    fn traex_sign_in_requires_the_active_native_picker() {
+        let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let trae = set.get(AgentKind::Trae);
+        let picker = include_str!("../web/test/fixtures/trae-sign-in.txt");
+        let wrapped = picker
+            .replace("TRAE CLI", "TRAE\n  CLI")
+            .replace("ByteDance Employee", "ByteDance\n     Employee")
+            .replace(
+                "Codebase Git or ByteDance",
+                "Codebase Git\n     or ByteDance",
+            )
+            .replace("a custom domain,", "a custom\n     domain,")
+            .replace("Enter to continue", "Enter to\n  continue");
+        let resuming = format!("Earlier terminal output\n\n{picker}");
+        for display in [picker, &wrapped, &resuming] {
+            let observed = trae.classify(display, "⠴ prior working title");
+            assert_eq!(observed.state, BaseState::Blocked);
+            assert_eq!(observed.reason_category.as_deref(), Some("authentication"));
+            assert!(observed.is_trae_sign_in());
+            assert!(observed.strong_visible_signal);
+        }
+        let editor = "────────────────────\n❯ Draft about TRAE login\nDeepSeek-V4-Pro low · /work";
+        for display in [
+            format!("{picker}\n{editor}"),
+            format!("{picker}\nWorking on the next turn"),
+            "An earlier message mentioned Sign in to use TRAE CLI.\n".to_owned(),
+            picker.replace("Press Enter to continue", ""),
+        ] {
+            assert!(!trae.classify(&display, "fixture").is_trae_sign_in());
+        }
+    }
+
+    #[test]
+    fn traex_startup_hook_review_is_a_visible_blocker() {
+        let set = ManifestSet::load(Path::new("/does/not/exist")).unwrap();
+        let trae = set.get(AgentKind::Trae);
+        let picker = "  Hooks need review\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n❯ 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm  |  esc go back\n\n";
+        let details = "  PreToolUse hooks\n  1 hook needs review before it can run.\n❯ [!] Hook 1 · new\n  Event     PreToolUse\n  t trust  |  esc go back\n\n";
+        for dialog in [picker, details] {
+            let classification = trae.classify(dialog, "project");
+            assert!(classification.is_hook_review());
+            assert_eq!(classification.rule_id.as_deref(), Some("trae-hook-review"));
+            assert_eq!(
+                trae.classify(
+                    &format!("{dialog}──────────────────\n❯ Summarize recent commits\n  DeepSeek-V4-Pro low · /work"),
+                    "project"
+                ).state,
+                BaseState::Idle
+            );
+        }
     }
 
     #[test]

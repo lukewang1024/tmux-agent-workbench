@@ -1,3 +1,4 @@
+import { openCodeSessionId } from './opencode-session.mjs';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -8,15 +9,16 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DirectionRoster } from './direction-roster.mjs';
-import { isDirectionOwner } from './public/agent-roles.js';
+import { readTaskCards, unfinishedAgentTasks } from './agent-tasks.mjs';
+import { AgentRole, LaunchRole, agentRole, isDirectionOwner } from './public/agent-roles.js';
 import { hasTransferredExecutor } from './public/direction-forest.js';
-import { agentsClosedBy, directionClosePlan, directionCloseRoot } from './direction-close.mjs';
+import { agentCloseReview, agentsClosedBy, directionClosePlan, directionCloseRoot, executorDispositions } from './direction-close.mjs';
 import { readAndroidDoc } from './android-docs.mjs';
 import { Auth, sameSecret } from './auth.mjs';
 import { RemoteNode, nodeProtocol, nodeReplyLimit } from './connector.mjs';
 import { hasThread, stripGoalContext, workbenchHistoryMessages } from './history.mjs';
 import { loadLocale, renderDocument } from './i18n.mjs';
-import { normalizeLaunchOptions } from './launch-options.mjs';
+import { legacyLaunchFallback, nativeLaunchProfile, normalizeLaunchOptions } from './launch-options.mjs';
 import { isUnsupportedNodeOperation } from './node-compat.mjs';
 import { readPublicDocument } from './public-document.mjs';
 import { decodePromptImages, promptBodyLimit } from './prompt-images.mjs';
@@ -28,26 +30,27 @@ import { SharedTasks, startTaskBridge, taskRequestLimit } from './shared-tasks.m
 import { Failure, hash, parseOrigin, readJson, writeJson } from './state.mjs';
 import { paletteStyles, sidebarPalettes, terminalPalettes } from './theme.mjs';
 import { taskConfirmationAction } from './tmux.mjs';
-import { AccessAudit, IngressLimits, auditActor, auditRoute, clientAddress } from './ingress.mjs';
+import { AccessAudit, IngressLimits, RequestTraffic, auditActor, auditRoute, browserRequestPolicy, clientAddress, httpLimitFailure } from './ingress.mjs';
 import { CompletionPush, loopbackPushOwner } from './web-push.mjs';
 import { makeInstanceIcon } from './instance-icon.mjs';
 import { profiles } from './instances.mjs';
 import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
+import { Favorites } from './favorites.mjs';
 
 const run = promisify(execFile);
-const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
-  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dom.js', 'file-preview.js', 'image-viewer.js',
+const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
+  'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal.js', 'tooltips.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-viewport.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
-  'acknowledge-done', 'add-subdirection', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
-  'pin', 'prompt', 'prompt-with-images', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
+  'acknowledge-done', 'add-subdirection', 'answer-chat-question', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
+  'pin', 'prompt', 'prompt-with-images', 'queue-prompt', 'resolve-confirmation', 'sidebar-sort', 'slash-command', 'update-task-confirmation',
 ]);
 const proxyHeader = /^(?:forwarded(?:-.+)?|via|proxy-.+|x-(?:forwarded(?:-.+)?|proxy-.+|original-.+|real-ip|client-ip|envoy-external-address)|cf-connecting-ip|true-client-ip)$/;
 
@@ -269,9 +272,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
     for (const [path, file] of updated) staticFiles.set(path, file);
   }
   const auth = new Auth(store, url);
+  const favorites = new Favorites(store.directory);
   const localSession = Symbol('loopback session');
   const limits = new IngressLimits();
   const audit = new AccessAudit(store.directory);
+  const traffic = new RequestTraffic(audit);
   const auditEvents = new WeakMap();
   const localAccess = Object.freeze({ role: 'owner', nodes: null });
 
@@ -314,16 +319,48 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
   }
 
-  async function historyArchive(session, id, { agent, thread, terminatedAt }) {
+  async function resolveLaunchProfile(req, session, id, profile, target, legacyExecutor = false) {
+    const explicit = nativeLaunchProfile(profile);
+    if (id === 'local' || (explicit !== undefined && !legacyExecutor)) return explicit;
+    // An older connector may still use a bridge for a launch without a profile.
+    const options = await requestNode(req, session, id, 'launch-options', { target }, true)
+      .catch((error) => {
+        if (!isUnsupportedNodeOperation(error)) throw error;
+      });
+    const native = legacyLaunchFallback(options, target);
+    if (!native) return explicit;
+    if (legacyExecutor) {
+      // The legacy spawn operation ignores profiles.
+      throw new Failure(409, 'Update Workbench on this machine before creating an Executor.');
+    }
+    return native;
+  }
+
+  async function historyArchive(session, id, { agent, thread, terminatedAt, task = null }) {
+    if (task !== null) {
+      grantNode(session, id);
+      if (!/^[1-9]\d*$/.test(task) || !Number.isSafeInteger(Number(task))
+          || !hasThread(thread) || agent !== thread || terminatedAt !== null) {
+        throw new Failure(400, 'Invalid task history target.');
+      }
+      const { executor } = await readSharedTask(session, task);
+      grantNode(session, id);
+      const archived = executor?.thread === thread && (executor.node ?? 'local') === id
+        && directionRoster?.taskExecutorHistory(id, executor);
+      if (!archived?.kind) throw new Failure(404, 'Archived history is unavailable.');
+      return { archivedKind: archived.kind, thread: archived.thread };
+    }
     if (terminatedAt === null) return {};
     grantNode(session, id);
     const at = Number(terminatedAt);
-    if (!Number.isSafeInteger(at) || at < 1 || !hasThread(thread) || agent !== thread) {
+    if (!Number.isSafeInteger(at) || at < 1 || !(hasThread(thread) || openCodeSessionId(thread)) || agent !== thread) {
       throw new Failure(400, 'Invalid archived history target.');
     }
     const archived = directionRoster?.terminated(id, agent, at)
       || directionRoster?.terminated(id, agent, at, await local.directionAssignments?.().catch(() => []) || []);
-    if (!archived || archived.thread !== thread) throw new Failure(404, 'Archived history is unavailable.');
+    if (!archived || archived.thread !== thread || (openCodeSessionId(thread) && archived.kind !== 'opencode')) {
+      throw new Failure(404, 'Archived history is unavailable.');
+    }
     return { archivedKind: archived.kind };
   }
 
@@ -346,6 +383,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const startingHostedExecutors = new Set();
   const legacyCompletionPeers = new WeakSet();
   const leases = new Map();
+  function inputConflict(holder) {
+    if (holder.chatOperation) {
+      return new Failure(409, 'Another chat operation is still running. Wait for it to finish, then retry.', 'chat_operation_busy');
+    }
+    if (holder.socket.readyState !== WebSocket.OPEN) {
+      return new Failure(409, 'Terminal input is still finishing. Wait a moment, then retry.', 'terminal_input_finishing');
+    }
+    return new Failure(409, 'A terminal has input control. Release it in that terminal, then retry.', 'terminal_input_busy');
+  }
   const browserSockets = new Set();
   const peers = new WebSocketServer({ noServer: true, maxPayload: nodeReplyLimit, perMessageDeflate: false });
   const browser = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024, perMessageDeflate: false });
@@ -418,17 +464,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const grant = access(session);
     if (!tasks || grant.role === 'owner') return result;
     return { ...result, tasks: result.tasks.filter((card) =>
-      [...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) };
+      [...taskNodes(card)].some((node) => canReadPairedNode(grant, node))) };
   }
 
-  function canReadTaskNode(grant, id) {
+  function canReadPairedNode(grant, id) {
     return canRead(grant, id) && (id === 'local' || store.isPaired(id));
   }
 
   async function readSharedTask(session, id) {
     const card = await local.request('kanban', { id });
     const grant = access(session);
-    if (grant.role !== 'owner' && ![...taskNodes(card)].some((node) => canReadTaskNode(grant, node))) {
+    if (grant.role !== 'owner' && ![...taskNodes(card)].some((node) => canReadPairedNode(grant, node))) {
       throw new Failure(403, 'This passkey does not allow that operation.');
     }
     return card;
@@ -436,7 +482,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
   function remoteTaskNodes(session, card) {
     const grant = access(session);
-    return [...taskNodes(card)].filter((id) => id !== 'local' && canReadTaskNode(grant, id));
+    const nodes = taskNodes(card);
+    for (const event of card.history || []) {
+      if (event.kind === 'executor-reassigned' && event.previous_executor?.node) {
+        nodes.add(event.previous_executor.node);
+      }
+    }
+    return [...nodes].filter((id) => id !== 'local' && canReadPairedNode(grant, id));
   }
 
   async function linkedConfirmations(req, session, nodes, task) {
@@ -548,13 +600,85 @@ export async function startServer({ local, localName, store, listen, origin, cer
     return plan;
   }
 
+  async function closeReviewTasks(target, agent, plan) {
+    const members = [{ node: target.node, agent }, ...(plan?.executors || [])];
+    if (!members.some(({ node, agent }) => (tasks || node === 'local') && (agent.direction || agent.thread))) return [];
+    try { return await readTaskCards(local); }
+    catch { /* The confirmation names an unavailable task board explicitly. */ }
+  }
+
+  async function readAgentTasks(req, session, query) {
+    const id = query.get('node') || 'local';
+    grantNode(session, id);
+    const agent = query.get('agent');
+    const pane = query.get('pane');
+    const thread = query.get('thread') || null;
+    if (!/^agent-[0-9a-f]{24}$/.test(agent || '') || !/^\d+(?:\.\d+){3}$/.test(pane || '')
+        || (thread && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(thread))) throw new Failure(400, 'Invalid Agent task target.');
+    if (!tasks && id !== 'local') return { tasks: [] };
+    const catalog = await requestNode(req, session, id, 'catalog', {});
+    const [record] = agentsClosedBy(catalog, { scope: 'agent', agent, pane });
+    if (!record || !catalog.snapshotAvailable || (record.thread || null) !== thread) {
+      throw new Failure(409, 'The active Agent changed. Reopen the conversation.');
+    }
+    const cards = await readTaskCards(local);
+    grantNode(session, id);
+    return { tasks: unfinishedAgentTasks(cards, id, record) };
+  }
+
+  function inactiveExecutor(catalog, target) {
+    const agents = agentsClosedBy(catalog, target);
+    const [agent] = agents;
+    if (catalog.snapshotAvailable !== true || catalog.catalogStale || agents.length !== 1 || agent.canClose !== true
+        || !agent.direction || agentRole(agent) !== AgentRole.Executor || !hasThread(agent.thread)
+        || (agent.state !== 'done' && !(agent.state === 'idle' && agent.pane.directionComplete))) {
+      throw new Failure(409, 'The Executor changed or is not complete.');
+    }
+    return agent;
+  }
+
+  async function closeInactiveExecutor(req, session, target, catalog) {
+    if (!directionRoster) throw new Failure(503, 'Executor history is unavailable.');
+    const original = inactiveExecutor(catalog, target);
+    const lease = target.node + ':' + target.pane;
+    if (leases.has(lease)) throw inputConflict(leases.get(lease));
+    const [cards, assignments] = await Promise.all([
+      closeReviewTasks(target, original),
+      local.directionAssignments?.() ?? [],
+    ]);
+    if (!cards) throw new Failure(503, 'Could not read the task board.');
+    const fresh = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+    const agent = inactiveExecutor(fresh, target);
+    if (agent.thread !== original.thread || agent.direction !== original.direction
+        || agent.pane.directionHostOwner !== original.pane.directionHostOwner
+        || agent.pane.directionParent !== original.pane.directionParent
+        || unfinishedAgentTasks(cards, target.node, agent).length) {
+      throw new Failure(409, 'The Executor changed or still has unfinished tasks.');
+    }
+    const plan = await planDirectionClose(req, session, target, fresh, agent, assignments);
+    if (plan.executors.length) throw new Failure(409, 'The Executor still has running subordinates.');
+    if (leases.has(lease)) throw inputConflict(leases.get(lease));
+    // The roster observed the live Executor above. Its next verified exit is
+    // archived in place through the same path as a natural exit.
+    return requestNode(req, session, target.node, 'close-target', target, true);
+  }
+
   async function closeWorkspaceTarget(req, session, input) {
-    const { previewDirection, directionConfirmation, inactiveOnly, ...target } = input;
+    const { previewDirection, directionConfirmation, inactiveOnly, previewAgent, agentConfirmation, executorDisposition, ...target } = input;
     grantNode(session, target.node, true);
-    if (inactiveOnly !== undefined && (inactiveOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation)) {
+    const agentReview = previewAgent === true || agentConfirmation !== undefined;
+    const readOnly = previewDirection === true || previewAgent === true;
+    if (inactiveOnly !== undefined && (inactiveOnly !== true || target.scope !== 'agent' || previewDirection || directionConfirmation || agentReview)) {
       throw new Failure(400, 'Invalid close request.');
     }
-    if (!directionRoster && !previewDirection && !directionConfirmation && !inactiveOnly) {
+    if ((previewAgent !== undefined || agentConfirmation !== undefined || executorDisposition !== undefined)
+        && (target.scope !== 'agent' || previewDirection !== undefined || directionConfirmation !== undefined
+          || (previewAgent !== undefined && (previewAgent !== true || agentConfirmation !== undefined))
+          || (agentConfirmation !== undefined && (typeof agentConfirmation !== 'string' || !/^[0-9a-f]{64}$/.test(agentConfirmation)))
+          || (executorDisposition !== undefined && (!agentConfirmation || !executorDispositions.includes(executorDisposition))))) {
+      throw new Failure(400, 'Invalid close request.');
+    }
+    if (!directionRoster && !previewDirection && !directionConfirmation && !inactiveOnly && !agentReview) {
       return requestNode(req, session, target.node, 'close-target', target, true);
     }
     if (!['agent', 'pane', 'window', 'session'].includes(target.scope) || typeof target.pane !== 'string'
@@ -575,19 +699,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
       closingTargets.add(member);
       reserved.push(member);
     }
-    if (!previewDirection) reserveClose(target.node, target.pane);
+    if (!readOnly) reserveClose(target.node, target.pane);
     try {
       const catalog = await requestNode(req, session, target.node, 'catalog', { fresh: true }, true);
+      if (inactiveOnly) return await closeInactiveExecutor(req, session, target, catalog);
       const agents = agentsClosedBy(catalog, target);
       const owner = directionCloseRoot(agents, target.scope);
-      if (inactiveOnly && (catalog.snapshotAvailable !== true || owner || agents.length !== 1 || !['idle', 'done'].includes(agents[0].state)
-          || leases.has(target.node + ':' + target.pane))) {
-        throw new Failure(409, 'The Agent state changed or cannot be verified. Open its menu again before closing.');
-      }
       if (owner?.expert && startingHostedExecutors.has(target.node + '/' + owner.direction)) {
         throw new Failure(409, 'An Executor is starting. Try again.');
       }
-      if (!previewDirection) {
+      if (agentReview && (!catalog.snapshotAvailable || agents.length !== 1 || agents[0].canClose === false)) {
+        throw new Failure(409, 'The close target changed. Refresh the list and try again.');
+      }
+      if (!readOnly) {
         for (const agent of agents) reserveClose(target.node, agent.pane.key);
         if (owner) {
           if ([...movingAgents.values()].some((move) => movesThroughDirection(move, target.node, owner))) {
@@ -615,12 +739,25 @@ export async function startServer({ local, localName, store, listen, origin, cer
         throw new Failure(409, 'The close target changed. Refresh the list and try again.');
       }
       if (previewDirection) return { executorCount: plan.executors.length, token: plan.token };
-      if ((directionConfirmation || plan?.executors.length) && directionConfirmation !== plan?.token) {
+      const executors = plan?.executors || [];
+      let toClose = executors;
+      if (agentReview) {
+        const cards = await closeReviewTasks(target, agents[0], plan);
+        grantNode(session, target.node, true);
+        for (const { node } of executors) grantNode(session, node, true);
+        const review = agentCloseReview(target.node, agents[0], plan, cards);
+        if (previewAgent) return review.summary;
+        if (agentConfirmation !== review.token || Boolean(executors.length) !== Boolean(executorDisposition)) {
+          throw new Failure(409, 'The close details changed. Open Close again to review them.');
+        }
+        if (executorDisposition === 'keep-all') toClose = [];
+        if (executorDisposition === 'close-done') toClose = review.completed;
+      } else if ((directionConfirmation || executors.length) && directionConfirmation !== plan?.token) {
         throw new Failure(409, 'The direction changed. Open Close direction again to confirm its Executors.');
       }
-      for (const { node, agent } of plan?.executors || []) reserveClose(node, agent.pane.key);
+      for (const { node, agent } of toClose) reserveClose(node, agent.pane.key);
       const alreadyCovered = new Set(agents.map(({ id }) => id));
-      for (const { node, agent } of plan?.executors || []) {
+      for (const { node, agent } of toClose) {
         if (node === target.node && alreadyCovered.has(agent.id)) continue;
         await requestNode(req, session, node, 'close-target',
           { node, scope: 'agent', agent: agent.id, pane: agent.pane.key }, true);
@@ -629,19 +766,21 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const result = await requestNode(req, session, target.node, 'close-target', target, true);
       directionRoster?.recordClose(target.node, agents.length || target.scope !== 'agent' ? agents : [{ id: target.agent }]);
       for (const { node, agent } of plan?.stopped || []) directionRoster?.recordClose(node, [agent]);
-      if (owner?.expert) directionRoster?.clearHosts(target.node, owner.direction);
+      if (owner?.expert && toClose.length === executors.length) directionRoster?.clearHosts(target.node, owner.direction);
       return result;
     } finally {
       for (const member of reserved) closingTargets.delete(member);
-      if (!previewDirection) closingDirections.delete(key);
+      if (!readOnly) closingDirections.delete(key);
     }
   }
 
   async function addWorkspaceSubdirection(req, session, input) {
-    const { node: host, owner, name, message, profile, requestId } = input;
+    const { node: host, owner, name, message, requestId } = input;
     if (input.hostOwner !== undefined) throw new Failure(400, 'Choose a Workbench direction.');
     if (owner === undefined) {
-      return requestNode(req, session, host, 'add-subdirection', input, true);
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
+      return requestNode(req, session, host, 'add-subdirection',
+        profile === undefined ? input : { ...input, profile }, true);
     }
     const hosted = host !== owner?.node;
     if (!owner || !hasThread(owner.direction) || (hosted && (!directionRoster || !hasThread(requestId)))
@@ -663,6 +802,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         && agent.pane?.key === owner.pane && agent.pane.session === owner.session);
       if (!exact) throw new Failure(409, 'The direction changed. Reopen it and try again.');
       if (!hosted) {
+        const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
         return await requestNode(req, session, host, 'add-subdirection', {
           session: owner.session, direction: owner.direction, name, message, profile,
         }, true);
@@ -671,6 +811,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (destination.hostedSubdirectionCreation !== true || !destination.snapshotAvailable) {
         throw new Failure(503, 'This machine does not support adding subdirections yet.');
       }
+      const profile = await resolveLaunchProfile(req, session, host, input.profile, 'managed');
       grantNode(session, owner.node, true);
       // Remember the host before dispatch so a lost launch reply cannot hide an Executor from Close direction.
       directionRoster.registerHost(owner.node, owner.direction, host);
@@ -721,6 +862,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const method = req.method;
     if (method === 'GET' && path === '/healthz') return json(res, { ok: true });
     const event = auditRoute(path, method);
+    const assetPath = workspacePathPattern.test(path) ? '/' : path;
+    const staticAsset = method === 'GET' && staticFiles.has(assetPath);
+    const policy = browserRequestPolicy(path, method, staticAsset);
+    res.once('finish', () => traffic.observe(policy.route, res.statusCode));
     const entry = event && { event };
     if (event) {
       auditEvents.set(req, entry);
@@ -728,9 +873,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     const client = clientAddress(req, url, trustedProxy);
     if (entry) entry.client = client;
-    limits.consume('http.client', client, 600);
-    const assetPath = workspacePathPattern.test(path) ? '/' : path;
-    if (method === 'GET' && staticFiles.has(assetPath)) {
+    limits.consume('http.client.' + policy.bucket, client, policy.client);
+    if (staticAsset) {
       const file = staticFiles.get(assetPath);
       if (path === diagramRenderer) {
         // This frame has an opaque origin even when its URL is opened directly.
@@ -804,7 +948,17 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
     if (!path.startsWith('/api/')) throw new Failure(404, 'Page not found.');
     const session = authorized(req, loopback);
-    if (session !== localSession) limits.consume('http.credential', actor(session), 900);
+    if (session !== localSession && policy.credential) {
+      limits.consume('http.credential.' + policy.bucket, actor(session), policy.credential);
+    }
+    if (path === '/api/favorites' && ['GET', 'POST', 'DELETE'].includes(method)) {
+      // Workbench owners share a workspace; restricted passkeys cannot read it.
+      requireOwner(session);
+      if (method === 'GET') return json(res, favorites.read());
+      const input = await body(req, 24 * 1024);
+      requireOwner(session);
+      return json(res, method === 'POST' ? favorites.add(input) : favorites.remove(input?.id));
+    }
     if (path === '/api/branding' && method === 'GET') return json(res, { ...branding, appId });
     if (path === '/api/branding' && method === 'PUT') {
       requireOwner(session);
@@ -916,7 +1070,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const target = request.searchParams.get('target');
       const options = await requestNode(req, session, request.searchParams.get('node'), 'launch-options',
         { target: target === 'agent' ? 'agent' : 'managed' });
-      return json(res, normalizeLaunchOptions(options));
+      const dispatchPolicy = target === 'executor' && options.dispatchRouting === true && access(session).role === 'owner'
+        && await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
+          command: { command: 'dispatch-policy' } });
+      return json(res, { ...normalizeLaunchOptions(options), ...(dispatchPolicy && { dispatchPolicy }) });
     }
     if (path === '/api/workspace' && method === 'GET') {
       const result = await catalogs.read(request.searchParams.getAll('hide').slice(0, 4), () => {
@@ -936,6 +1093,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
         result.directionAssignments = assignments.filter(({ ownerNode, executorNode }) =>
           visible.has(ownerNode) && visible.has(executorNode)
           && canRead(access(session), ownerNode) && canRead(access(session), executorNode));
+        const grant = access(session);
+        const counts = directionRoster.endedDescendantCounts(assignments, (id) => visible.has(id) && canReadPairedNode(grant, id));
+        for (const machine of result.nodes) {
+          if (counts.has(machine.id)) machine.endedDirectionCounts = Object.fromEntries(counts.get(machine.id));
+        }
       }
       return json(res, result);
     }
@@ -954,6 +1116,60 @@ export async function startServer({ local, localName, store, listen, origin, cer
         throw new Failure(409, 'The terminated Agent record changed.');
       }
       return json(res, {});
+    }
+    if (path === '/api/direction-roster/dismiss-ended' && method === 'POST' && directionRoster) {
+      const { node: id, agent } = await body(req);
+      if (typeof agent !== 'string' || !agent || agent.length > 128) throw new Failure(400, 'Invalid Owner record.');
+      grantNode(session, id, true);
+      const mayWriteNode = (nodeId) => {
+        try { grantNode(session, nodeId, true); }
+        catch (error) {
+          if (error instanceof Failure && error.status === 403) return false;
+          throw error;
+        }
+        return nodeId === 'local' || store.isPaired(nodeId);
+      };
+      const readAssignments = async () => {
+        try { return await local.directionAssignments?.() ?? []; }
+        catch { throw new Failure(503, 'Could not verify direction ownership. Try again.'); }
+      };
+      const assignments = await readAssignments();
+      grantNode(session, id, true);
+      const targets = directionRoster.endedDescendants(id, agent, assignments, mayWriteNode);
+      if (!targets) throw new Failure(409, 'The Owner record changed. Refresh and try again.');
+      if (!targets.length) return json(res, { dismissed: 0, skipped: 0 });
+
+      const checks = new Map(await Promise.all([...new Set([id, ...targets.map(({ node }) => node)])].map(async (nodeId) => {
+        const machine = catalogNode(nodeId);
+        // An offline machine can still have a confirmed archived record.
+        let catalog;
+        try { catalog = await machine?.request('catalog', { fresh: true }); }
+        catch { /* Leave this machine's records for retry. */ }
+        return [nodeId, { machine, catalog }];
+      })));
+      const latestAssignments = await readAssignments();
+      grantNode(session, id, true);
+      const verified = (nodeId) => {
+        const check = checks.get(nodeId);
+        return check && mayWriteNode(nodeId) && check.machine === catalogNode(nodeId)
+          && (!check.machine || check.catalog?.snapshotAvailable);
+      };
+      if (!verified(id)) throw new Failure(503, 'Could not verify the Owner record. Try again.');
+      directionRoster.apply([...checks].flatMap(([nodeId, { catalog }]) => {
+        if (!catalog || !verified(nodeId)) return [];
+        catalogs.invalidate(nodeId);
+        // A single lookup during this action must not infer an exit from absence.
+        return [{ ...catalog, id: nodeId, state: 'online' }];
+      }), latestAssignments);
+      const current = directionRoster.endedDescendants(id, agent, latestAssignments, mayWriteNode);
+      if (!current) throw new Failure(409, 'The Owner record changed. Refresh and try again.');
+      // Exclude targets that lost access from both the write and the result counts.
+      const permitted = targets.filter(({ node }) => mayWriteNode(node));
+      return json(res, directionRoster.dismissEndedDescendants(permitted, current, latestAssignments, (target) => {
+        if (!verified(target.node)) return false;
+        const agents = checks.get(target.node).catalog?.agents || [];
+        return !agents.some((item) => !item.exited && (item.id === target.instance || item.thread === target.id));
+      }));
     }
     const pinScope = { '/api/pinned-agent-order': 'agent', '/api/pinned-session-order': 'session' }[path];
     if (pinScope && method === 'POST') {
@@ -981,7 +1197,14 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, {});
     }
     if (path === '/api/usage' && (method === 'GET' || method === 'POST')) {
-      return json(res, await requestNode(req, session, 'local', 'usage', { refresh: method === 'POST' }, method === 'POST'));
+      const refresh = method === 'POST';
+      const automatic = refresh && request.searchParams.get('automatic') === '1';
+      return json(res, await requestNode(req, session, 'local', 'usage', {
+        refresh, ...(automatic && { automatic }),
+      }, refresh));
+    }
+    if (path === '/api/agent-tasks' && method === 'GET') {
+      return json(res, await readAgentTasks(req, session, request.searchParams));
     }
     if (path === '/api/tasks' && method === 'GET') {
       return json(res, await requestNode(req, session, 'local', 'tasks', {}));
@@ -1016,13 +1239,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if (path === '/api/kanban/index' && method === 'GET') {
       const hidden = new Set(request.searchParams.getAll('hideMachine').slice(0, 64));
+      const selected = new Set(request.searchParams.getAll('showMachine'));
       const filter = kanbanFilter(session, request.searchParams.get('node'));
       const cards = [];
       let before;
       for (;;) {
         const page = await readKanban(req, session, { before }, filter);
         for (const { id, title, state, node = 'local' } of page.tasks) {
-          if (node === null || !hidden.has(node)) cards.push({ id, title, state });
+          if (node === null || (!hidden.has(node) && (!selected.size || selected.has(node)))) {
+            cards.push({ id, title, state });
+          }
         }
         if (page.next == null) return json(res, { tasks: cards });
         if (!Number.isSafeInteger(page.next) || page.next < 1 || (before && page.next >= Number(before))) {
@@ -1031,9 +1257,78 @@ export async function startServer({ local, localName, store, listen, origin, cer
         before = String(page.next);
       }
     }
+    if (['/api/kanban/dispatch-policy', '/api/kanban/dispatch-stats'].includes(path) && method === 'GET') {
+      requireOwner(session);
+      return json(res, await local.kanbanCall({ mode: 'run', actor: { role: 'observer', title: 'Workbench administrator' },
+        command: { command: path.split('/').at(-1) } }));
+    }
+    const dispatchTask = path.match(/^\/api\/kanban\/([1-9][0-9]*)\/dispatch$/);
+    if (dispatchTask && ['GET', 'POST'].includes(method)) {
+      requireOwner(session);
+      const id = Number(dispatchTask[1]);
+      if (!Number.isSafeInteger(id)) throw new Failure(400, 'Invalid task.');
+      const task = tasks ? await readSharedTask(session, id) : await local.request('kanban', { id });
+      if (!task.owner?.direction || task.state === 'done') throw new Failure(409, 'Choose an unfinished task with a direction owner.');
+      const origin = task.owner.node ?? 'local';
+      grantNode(session, origin, true);
+      if (task.executor) grantNode(session, task.executor.node ?? 'local', true);
+      if (method === 'GET') {
+        const target = request.searchParams.get('node') ?? origin;
+        if (target !== origin && !tasks) throw new Failure(409, 'Enable shared Tasks before choosing another machine.');
+        const { executors } = await requestNode(req, session, target, 'kanban-call', { mode: 'executors' });
+        return json(res, { executors: executors.filter((entry) => target !== origin || entry.direction === task.owner.direction),
+          ownerNode: origin, shared: Boolean(tasks) });
+      }
+      const input = await body(req);
+      const { node: target, pane, revision, action, preview, requestId, expectedThread,
+        tier, reason, cli, model, effort, speed, overrideReason } = input;
+      if (!Number.isSafeInteger(revision) || revision < 1 || !/^%[0-9]+$/.test(pane)
+          || !['assign', 'reassign', 'resume'].includes(action) || !['luna', 'terra', 'sol'].includes(tier)
+          || typeof preview !== 'boolean' || typeof reason !== 'string' || !reason.trim()
+          || !hasThread(expectedThread) || !hasThread(requestId)
+          || [cli, model, effort, speed, overrideReason].some((value) => value != null && typeof value !== 'string')) {
+        throw new Failure(400, 'Choose the next-stage tier, enter a reason and select its Executor.');
+      }
+      grantNode(session, target, true);
+      if (target !== origin && !tasks) throw new Failure(409, 'Enable shared Tasks before choosing another machine.');
+      const { thread } = await requestNode(req, session, origin, 'kanban-call', { mode: 'dispatch-owner', direction: task.owner.direction })
+        .catch((error) => {
+          if (isUnsupportedNodeOperation(error) || /Unsupported peer task operation|unknown variant/i.test(error.message)) {
+            throw new Failure(409, 'Update Workbench on the Owner’s machine before routing a graded assignment.');
+          }
+          throw error;
+        });
+      requireOwner(session);
+      grantNode(session, target, true);
+      const result = await taskHandoffs.run({
+        mode: 'run',
+        actor: { role: 'owner', direction: task.owner.direction, thread, title: 'Workbench administrator (' + actor(session) + ')' },
+        command: { command: 'route', id, node: target, pane, revision, action, preview, requestId, expectedThread,
+          tier, reason, cli, model, effort, speed, overrideReason },
+      }, origin === 'local' ? undefined : origin);
+      return json(res, result);
+    }
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {
       return json(res, await taskDetail(req, session, kanbanTask[1]));
+    }
+    const taskStatus = path.match(/^\/api\/kanban\/([1-9][0-9]*)\/status$/);
+    if (taskStatus && method === 'POST') {
+      requireOwner(session);
+      const input = await body(req);
+      const task = Number(taskStatus[1]);
+      const { revision, state, note } = input;
+      if (!Number.isSafeInteger(task) || !Number.isSafeInteger(revision) || revision < 1
+          || typeof state !== 'string' || typeof note !== 'string' || !note.trim()
+          || Buffer.byteLength(note.trim()) > 6000 || Object.keys(input).some((key) => !['revision', 'state', 'note'].includes(key))) {
+        throw new Failure(400, 'Choose a task status and enter a reason.');
+      }
+      requireOwner(session);
+      const result = await local.kanbanCall({
+        mode: 'set-status', task, revision, state, note, actor: 'Workbench administrator (' + actor(session) + ')',
+      });
+      requireOwner(session);
+      return json(res, result);
     }
     const taskConfirmation = path.match(/^\/api\/kanban\/([0-9]+)\/confirmations$/);
     if (taskConfirmation && method === 'POST') {
@@ -1047,19 +1342,23 @@ export async function startServer({ local, localName, store, listen, origin, cer
       const id = request.searchParams.get('node') || 'local';
       const before = Number(request.searchParams.get('before'));
       const [agent, thread] = ['agent', 'thread'].map((key) => request.searchParams.get(key));
-      const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { agent, thread, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       const includeSkills = request.searchParams.get('includeSkills') === '1';
       const page = await requestNode(req, session, id, 'history', {
         agent, before, thread, ...archive, ...(includeSkills && { includeSkills }),
       });
       // Older connectors can still include goal context in their history pages.
+      const { taskThread, ...history } = page;
       const messages = page.messages.flatMap((message) => {
         if (message.role !== 'user') return [message];
         const text = stripGoalContext(message.text);
         return text.trim() || message.images ? [{ ...message, text }] : [];
       });
-      const timeline = workbenchHistoryMessages(messages, { thread }).filter(({ workbench }) => workbench?.kind !== 'status');
-      return json(res, { ...page, messages: timeline });
+      const timeline = workbenchHistoryMessages(messages, {
+        thread: archive.thread ?? thread, ...(hasThread(taskThread) && { taskThread }),
+      }).filter(({ workbench }) => workbench?.kind !== 'status');
+      return json(res, { ...history, messages: timeline });
     }
     if (path === '/api/chat-queue' && method === 'GET') {
       const [agent, thread, pane] = ['agent', 'thread', 'pane'].map((key) => request.searchParams.get(key));
@@ -1080,7 +1379,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/history-image' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'message', 'index'].map((key) => [key, request.searchParams.get(key)]));
       const id = request.searchParams.get('node') || 'local';
-      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       const image = await requestNode(req, session, id, 'history-image', { ...args, ...archive });
       if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mime)) throw new Failure(404, 'Image is unavailable.');
       const content = Buffer.from(image.content, 'base64');
@@ -1090,7 +1390,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (path === '/api/history-tool-result' && method === 'GET') {
       const args = Object.fromEntries(['agent', 'thread', 'call', 'result'].map((key) => [key, request.searchParams.get(key)]));
       const id = request.searchParams.get('node') || 'local';
-      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       return json(res, await requestNode(req, session, id, 'history-tool-result', { ...args, ...archive }));
     }
     if (path === '/api/history-skill' && method === 'GET') {
@@ -1098,7 +1399,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!args.agent || !hasThread(args.thread) || !/^[1-9]\d*$/.test(args.message || '')
           || !/^\d+$/.test(args.index || '')) throw new Failure(400, 'Invalid recorded skill reference.');
       const id = request.searchParams.get('node') || 'local';
-      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt') });
+      const archive = await historyArchive(session, id, { ...args, terminatedAt: request.searchParams.get('terminatedAt'),
+        task: request.searchParams.get('task') });
       return json(res, await requestNode(req, session, id, 'history-skill', { ...args, ...archive }));
     }
     if ((path === '/api/chat-settings' || path === '/api/chat-capabilities') && method === 'GET') {
@@ -1112,7 +1414,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       return json(res, await requestNode(req, session, request.searchParams.get('node') || 'local', operation, { agent, thread, pane, kind, summary }));
     }
     const chatOperation = {
-      '/api/prompt': 'prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
+      '/api/prompt': 'prompt', '/api/queue-prompt': 'queue-prompt', '/api/interrupt': 'interrupt', '/api/chat-settings': 'change-chat-settings',
+      '/api/chat-question': 'answer-chat-question',
       '/api/chat-permission': 'change-chat-permission', '/api/chat-command': 'slash-command', '/api/chat-speed': 'change-chat-speed',
       '/api/chat-commands': 'chat-capabilities', '/api/terminal-mode': 'exit-terminal-mode',
     }[path];
@@ -1126,15 +1429,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       grantNode(session, input.node, true);
       const lease = input.node + ':' + input.pane;
       if (closingTargets.has(input.node + '/' + input.pane)) throw new Failure(409, 'This target is already closing.');
-      if (leases.has(lease)) throw new Failure(409, chatOperation === 'prompt'
-        ? 'Release terminal input before sending from chat.' : 'Release terminal input before controlling the Agent.');
-      const prompt = {};
-      leases.set(lease, prompt);
+      const holder = leases.get(lease);
+      if (holder) throw inputConflict(holder);
+      const operation = { chatOperation };
+      leases.set(lease, operation);
       try {
         return json(res, await requestNode(req, session, input.node,
           attached ? 'prompt-with-images' : chatOperation, input, true));
       } finally {
-        if (leases.get(lease) === prompt) leases.delete(lease);
+        if (leases.get(lease) === operation) leases.delete(lease);
       }
     }
     if (path === '/api/panes' && method === 'POST') {
@@ -1243,6 +1546,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }[path];
     if (method === 'POST' && typeof operation === 'string') {
       const input = await body(req);
+      if (operation === 'launch') {
+        const profile = await resolveLaunchProfile(req, session, input.node, input.profile,
+          input.role === undefined ? 'agent' : 'managed', input.role === LaunchRole.Executor);
+        if (profile !== undefined) input.profile = profile;
+      }
       return json(res, await requestNode(req, session, input.node, operation, input, true),
         operation === 'launch' ? 201 : 200);
     }
@@ -1253,6 +1561,18 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (res.destroyed) return;
     if (res.headersSent) { res.destroy(); return; }
     const status = error instanceof Failure ? error.status : 502;
+    const limit = httpLimitFailure(error);
+    if (limit) {
+      res.setHeader('Retry-After', String(limit.retryAfter));
+      const entry = auditEvents.get(req);
+      if (entry) Object.assign(entry, limit);
+      else {
+        const path = new URL(req.url, url).pathname;
+        const isAsset = req.method === 'GET' && staticFiles.has(workspacePathPattern.test(path) ? '/' : path);
+        audit.record({ event: 'http.rate-limit', route: browserRequestPolicy(path, req.method, isAsset).route,
+          status: 429, ...limit });
+      }
+    }
     json(res, { error: errorMessage(error, 'Workbench could not complete the operation.'),
       code: error instanceof Failure ? error.code : undefined }, status);
   });
@@ -1266,8 +1586,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const connection = randomUUID();
     const log = (event, status) => audit.record({ event: 'terminal.' + event, node: machineId, actor: principal, client: source, status });
     const pane = request.searchParams.get('pane');
+    const sidePanel = request.searchParams.get('panel') === 'preview';
     const lease = machineId + ':' + pane;
     let watch;
+    let panelResizeSupported = false;
     let closeWatch;
     let sequence = 0;
     let reading = false;
@@ -1296,7 +1618,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       try {
         const result = await node(machineId).request('read', { watch, after: sequence });
         sequence = result.seq;
-        if (valid() && (result.initial || result.data)) send(result);
+        if (valid() && (result.initial || result.data || typeof result.panelResizable === 'boolean')) send(result);
       } catch (error) {
         report(error);
         socket.close(1011, 'Terminal connection lost');
@@ -1309,8 +1631,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
       limits.forget('terminal.message', connection);
       log('close', code);
       browserSockets.delete(client);
-      release();
-      closeWatch?.();
+      // A disconnected client can still have a terminal write in progress.
+      void writes.then(() => {
+        release();
+        closeWatch?.();
+      });
     });
     socket.on('message', (data) => {
       if (!valid()) { socket.close(4001, 'Session expired'); return; }
@@ -1333,7 +1658,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
           }
         }
         if (packet.type === 'take') {
-          if (leases.has(lease) && leases.get(lease) !== client) throw new Failure(409, 'Another web client has terminal input.');
+          if (closingTargets.has(machineId + '/' + pane)) throw new Failure(409, 'This target is already closing.');
+          const holder = leases.get(lease);
+          if (holder && holder !== client) throw inputConflict(holder);
           leases.set(lease, client);
           log('input-enabled', 200);
           send({ writable: true });
@@ -1349,8 +1676,11 @@ export async function startServer({ local, localName, store, listen, origin, cer
             // wire bytes and let newer ones deliver it as a separate key.
             const submit = packet.submit === true && typeof packet.data === 'string';
             const data = submit ? packet.data + '\r' : packet.data;
-            await node(machineId).request('input', { watch, data, bracketed: packet.bracketed === true, submit });
-          } else {
+            await node(machineId).request('input', {
+              watch, data, bracketed: packet.bracketed === true, submit,
+              ...(packet.literal === true && { literal: true }),
+            });
+          } else if (!sidePanel || panelResizeSupported) {
             await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });
           }
         }
@@ -1364,13 +1694,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!valid()) throw new Failure(401, 'Session expired.');
       if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid Pane.');
       const target = node(machineId);
-      const opened = await target.request('open', { pane });
+      const opened = await target.request('open', { pane, ...(sidePanel && { sidePanel: true }) });
       closeWatch = () => Promise.resolve(target.request('close', { watch: opened.watch })).catch(() => {});
       if (!valid() || socket.readyState !== WebSocket.OPEN) { closeWatch(); return; }
       watch = opened.watch;
+      panelResizeSupported = typeof opened.panelResizable === 'boolean';
       sequence = opened.seq;
       log('open', 200);
-      send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable });
+      send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable,
+        panelResizable: opened.panelResizable });
     }).catch((error) => {
       log('open', error.status || 502);
       report(error);
@@ -1440,6 +1772,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
   const tick = setInterval(() => {
     auth.cleanup();
     limits.cleanup();
+    traffic.flush();
     local.cleanup();
     for (const peer of remote.values()) {
       if (!peer.authorized() || !peer.heartbeat) peer.socket.terminate();
@@ -1461,6 +1794,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
       taskHandoffs.stop();
       push.close();
       clearInterval(tick);
+      traffic.flush(true);
       for (const connection of peers.clients) connection.terminate();
       for (const connection of browser.clients) connection.terminate();
       peers.close();

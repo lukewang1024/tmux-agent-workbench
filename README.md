@@ -72,7 +72,7 @@ can also run the [Workbench CLI](#commands) on its host.
 |---|---|---|---|
 | Agent status and attention | State colors, grouping, filters, priority sorting and next-unseen jump | Same live state and colors, grouping, filters, priority sorting and completion links | Shared status. A next-unseen jump would be useful in the PWA. |
 | Directions and Executors | Create a direction or add an Executor. Expand a direction and focus a member, including from Pinned. | Same creation and list navigation. The conversation header also switches between the Owner and Executors. | Shared core actions. An equivalent member switcher could be added to the tmux Agent menu. |
-| Pins and manual order | Pin Agents and sessions. Read the shared manual Agent order. Inbox and Retrospective lead Agents only. | Same pins and fixed positions. Drag or use the keyboard to reorder ordinary pinned Agents. | Shared Agent order per server. Direct reorder controls are missing in tmux; both interfaces use the new order after refresh. |
+| Pins and manual order | Pin Agents and sessions. Read the shared manual Agent order. Inbox stays pinned in Agents. | Same pins and fixed position. Drag or use the keyboard to reorder ordinary pinned Agents. | Shared Agent order per server. Direct reorder controls are missing in tmux; both interfaces use the new order after refresh. |
 | Session and pane navigation | Search and switch to a session, window or pane. | Expand a session to browse windows and open a pane. | Same targets with different navigation. |
 | Find an Agent, session or task | Searchable Agent and session switchers in the current server. | Workspace search for Agents, sessions and local Kanban tasks within the selected machine scope. | Shared Agent and session lookup on one server. The PWA also searches tasks and spans paired servers. |
 | Launch and close | Launch Agents with local profile choices, create panes and windows, and close targets through the menus. | Launch using the target machine's saved settings, open a new terminal and close eligible Agents. | Common actions exist. Web launch settings and management of non-Agent panes, windows and sessions have fewer controls. |
@@ -833,20 +833,23 @@ direction or on the card. Executors report their results through the card or
    `kanban directions`. If no direction fits, create a direction on the
    chosen machine and wait for its Owner to appear in `kanban directions`.
    For a request brought to a direction Owner, `kanban create` sets the
-   current direction as the Owner and puts the card in Todo. Add
-   `--executor %123` to create and assign the card in one step. A Todo
-   card without an Executor is waiting for delegation. Use a stable `--source`
-   to deduplicate retries within the direction.
-2. To delegate an existing card, the direction owner can run
-   `kanban delegate ID --revision REV --pane %123` for one Window Subagent.
+   current direction as the Owner and puts the card in Todo.
+   Handle small, bounded changes and quick checks directly in the conversation.
+   Use a card for work that needs separate execution or acceptance and assign
+   an Executor before starting. Use a stable `--source` to deduplicate retries
+   within the direction.
+2. Choose **Route task** in Workbench Web or use `kanban route` to preview
+   and confirm a graded assignment.
    Use `kanban update ID --revision REV --state in-progress` when execution
-   begins. A blocker or a submission for review needs a `--note` and
+   begins. Mark blockers with `--state blocked --note 'Blocker'` and submit
+   results with `--note 'Evidence'`. Both updates
    notifies the Owner. An Executor can hold one open assignment, including
    while blocked or awaiting review.
 3. The direction owner gives guidance with
    `kanban update ID --revision REV --note 'Guidance'`. This notifies the
    assigned Executor. Use `--state in-progress` with a note to return blocked
-   work or a review to the Executor's Todo. Close accepted work with
+   work or a review to the Executor's Todo. Move work to review with
+   `--state review --note 'Result under review'`. Close accepted work with
    `kanban update ID --revision REV --state done --note 'Verification'`. Add
    `--reflect` when the Executor should reflect and exit. The Executor
    records its reflection with `kanban retire ID --revision REV --note 'Reflection'`
@@ -859,7 +862,82 @@ direction or on the card. Executors report their results through the card or
 
 Commands emit JSON. Inbox assigns backlog cards across directions. A direction
 Owner creates cards for their own direction. Current task owners can write
-progress, and the direction Owner closes the card. Each state-changing command checks the revision it was given.
+progress, and the direction Owner owns review and closure. Each state-changing
+command checks the revision it was given. A Workbench administrator can use
+**Adjust status** in Web task details. The new state and reason are recorded
+in the card's history and its Owner and Executor assignments are retained.
+
+#### Executor dispatch tiers
+
+Choose the tier for the card's next stage. Inbox can suggest a tier during
+intake. The direction Owner confirms the tier and records the reason when
+routing the task.
+
+| Tier | Default Codex profile | Suitable work |
+| --- | --- | --- |
+| Luna | `gpt-6-luna` / medium / Standard | Read-only reconciliation or reporting with fixed inputs, steps, and acceptance. |
+| Terra | `gpt-6.1-terra` / high / Standard | Bounded engineering with clear acceptance that requires technical judgment. |
+| Sol | `gpt-6.2-sol` / high / Standard | Open-ended or cross-system decisions, architecture, and high-impact production, permission, security, or persistent-data changes. |
+
+On the card, **Route task** checks the target Executor and lets the Owner
+override the profile with a reason. For a new Executor, the launch form and
+`direction spawn --owner --name NAME --dispatch-tier terra` can start a
+session on the selected tier. Wait until the Executor is idle before routing
+the task. In a direction Owner pane, preview and confirm with the same card
+revision and target thread.
+
+```sh
+tmux-agent-workbench kanban route ID --revision REV --pane %123 \
+  --tier terra --reason 'Acceptance is fixed' --preview
+tmux-agent-workbench kanban route ID --revision REV --pane %123 \
+  --expected-thread THREAD --tier terra --reason 'Acceptance is fixed' --request-id UUID
+```
+
+Use the preview's thread as `--expected-thread` when confirming. Reuse the
+request ID if a reply is lost. `--action resume` records a new stage for the
+current Executor, preserves the card status and delivery, and sends no new
+notice. Assign and Reassign queue a new assignment notice.
+
+Reassign requires the current Owner and Executor on the board node. Workbench
+checks undelivered notices, open task confirmations and the current Executor's
+live Codex queue and idle state before changing the assignment. The local
+queue check requires the installed Web runtime and a Codex control socket.
+An unavailable queue blocks reassignment. For an override, provide
+`--cli`, `--model`, `--effort`, `--speed`, and `--override-reason` together.
+An existing Codex session needs the **Current model name with reasoning
+level** status-line item for Workbench to confirm its active profile.
+A complete model-and-effort line without a speed suffix indicates Standard.
+The `fast` and `ultrafast` suffixes identify the corresponding tiers.
+Routing is blocked if the target's live status line cannot verify the profile.
+
+`kanban dispatch-policy` shows the effective defaults. A machine that owns
+the board may override a tier in Workbench's existing `config.toml`.
+
+```toml
+[dispatch.sol]
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+speed = "standard"
+```
+
+The board records the recommendation, observed profile, override reason,
+and previous tier in card history. `kanban dispatch-stats` counts verified
+dispatches by tier and profile and reports two rates for visible cards.
+
+- `upgradeRate` divides upward recommended-tier changes (`tierUpgrades`) by
+  dispatches with a recorded previous tier (`stageTransitions`).
+- `reviewReturnRate` divides transitions from Review to Todo, In Progress,
+  or Blocked (`reviewReturns`) by all transitions out of Review
+  (`reviewExits`), including completion. A return signals possible rework.
+  Older cards may lack a reason for the return, so the rate measures state
+  changes. Use reason-coded events to measure actual rework.
+
+Rates with a zero denominator are `null`. Use provider usage records to
+measure token consumption separately.
+Graded routing requires a capable Core and Connector on paired machines.
+This version verifies Codex Executors. Legacy clients can continue using
+`kanban delegate` and `kanban create --executor` for initial assignments.
 
 #### Shared Tasks across paired machines
 
@@ -875,7 +953,7 @@ each machine's tmux sessions.
 - Inbox can discover paired directions with `kanban directions` and assign a
   card with `kanban assign ID --revision REV --direction UUID --node MACHINE`.
 - An owner can find independent Executors with `kanban executors --node MACHINE`
-  and delegate with `kanban delegate ID --revision REV --pane %123 --node MACHINE`.
+  and add `--node MACHINE` to the graded routing command.
   The machine name comes from Workbench pairing. The pane is resolved on that
   machine and the saved assignment uses the Executor's verified thread.
 - Owners and Executors use the same `kanban show` and `kanban update` commands

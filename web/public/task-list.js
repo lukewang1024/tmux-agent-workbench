@@ -2,6 +2,7 @@ import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { taskDeliveryPending, taskHref, taskStateLabel, taskStates } from './kanban-board.js?v=WORKBENCH_CACHE_VERSION';
 import { mountPinOrder, placePin } from './pin-order.js?v=WORKBENCH_CACHE_VERSION';
 import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { matchesSelection } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 
 export const taskSortOptions = {
   'number-asc': { label: 'taskNumberAscending', icon: 'sort-asc' },
@@ -12,9 +13,9 @@ export const taskSortOptions = {
 const defaultSort = 'number-desc';
 
 export function mountTaskList(root, {
-  t, read, writePin, movePin, openTask, mountMenu, dismissMenu, focusFallback, onTasks, onError, onFilterChange, onSortChange, includesTask,
+  t, read, writePin, movePin, openTask, mountMenu, dismissMenu, focusFallback, onTasks, onError, onFilterChange, onSortChange,
+  includesTask, selectedStates,
 }) {
-  const excluded = new Set();
   const pending = new Set();
   let rows;
   let sort = defaultSort;
@@ -100,7 +101,7 @@ export function mountTaskList(root, {
     }
     return taskStates.map((state) => ({
       state, name: taskStateLabel(t, state), count: counts.get(state),
-      color: 'var(--task-' + state + ')', enabled: !excluded.has(state),
+      color: 'var(--task-' + state + ')', selected: selectedStates.has(state),
     }));
   }
 
@@ -108,8 +109,7 @@ export function mountTaskList(root, {
     onFilterChange();
     if (!rows || pinOrder.active) return;
     const restoreFocus = preserveRecordListFocus(root, dismissMenu, focusFallback);
-    const scoped = rows.filter(includesTask);
-    const visible = scoped.filter(({ state }) => !excluded.has(state));
+    const visible = rows.filter((task) => includesTask(task) && matchesSelection(selectedStates, task.state));
     const pins = visible.filter((task) => task.pinned);
     const pinned = pendingOrder ? placePin(pins, pendingOrder, (task) => String(task.id)) : pins;
     const regular = visible.filter((task) => !task.pinned);
@@ -121,7 +121,7 @@ export function mountTaskList(root, {
       content.push(group);
     }
     content.push(...regular.map((task) => taskRow(task)));
-    if (!content.length) content.push(make('p', 'empty', t(scoped.length ? 'taskFilteredEmpty' : 'kanbanEmpty')));
+    if (!content.length) content.push(make('p', 'empty', t(rows.length || selectedStates.size ? 'taskFilteredEmpty' : 'kanbanEmpty')));
     root.replaceChildren(...content);
     restoreFocus();
   }
@@ -154,10 +154,6 @@ export function mountTaskList(root, {
     get sort() { return sort; },
     filterEntries,
     refresh,
-    toggleState(state) {
-      if (!excluded.delete(state)) excluded.add(state);
-      render();
-    },
     render,
     show(id, canEdit) {
       if (selected === id && editable === canEdit) return;
@@ -172,7 +168,6 @@ export function mountTaskList(root, {
       sort = defaultSort;
       pendingOrder = null;
       pending.clear();
-      excluded.clear();
       root.replaceChildren();
     },
   };

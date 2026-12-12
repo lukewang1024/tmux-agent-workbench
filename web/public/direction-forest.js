@@ -6,7 +6,7 @@ function matchingAssignment(agent, assignment) {
 export function hasTransferredExecutor(agents, assignments, node) {
   return agents.some((agent) => {
     const assigned = matchingAssignment(agent, assignments.find((entry) => entry.executorNode === node
-      && entry.executorThread === agent.thread));
+      && entry.executorThread === (agent.taskThread || agent.thread)));
     return assigned && (assigned.ownerNode !== node || assigned.ownerDirection !== agent.direction);
   });
 }
@@ -30,6 +30,7 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const threads = new Set(active.map((agent) => agent.thread || agent.id));
     const ended = (machine.terminatedAgents || []).filter((agent) => !threads.has(agent.thread || agent.id));
     for (const agent of ended) threads.add(agent.thread || agent.id);
+    for (const agent of [...active, ...ended]) if (agent.taskThread) threads.add(agent.taskThread);
     for (const assignment of assignments) {
       if (assignment.executorNode !== machine.id || !assignment.terminatedAt || threads.has(assignment.executorThread)
           || closed.has(assignment.executorThread)) continue;
@@ -64,7 +65,7 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     const { agent, machine } = entry;
     // Pinned rows stay accessible in the rack even when their Owner is collapsed.
     if (agent.expert || (separatePins && entry.pin !== undefined)) continue;
-    const assignment = matchingAssignment(agent, executorAssignments.get(machine.id + '/' + agent.thread));
+    const assignment = matchingAssignment(agent, executorAssignments.get(machine.id + '/' + (agent.taskThread || agent.thread)));
     const assignedOwner = assignment ?? (agent.terminatedAt && agent.rosterOwner && {
       ownerNode: agent.rosterOwner.node, ownerDirection: agent.rosterOwner.direction,
     });
@@ -92,7 +93,7 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     else roots.push(entry);
   }
   const priority = ({ agent, pin }) => agent.fixedPin && agent.session === 'Inbox' ? 0
-    : agent.fixedPin && agent.session === 'Retrospective' ? 1 : pin !== undefined ? 2 : 3;
+    : pin !== undefined ? 1 : 2;
   const rank = ({ agent, children }) => children.reduce((max, child) => Math.max(max, rank(child)), ranks[agent.state] || 0);
   const sort = (a, b) => priority(a) - priority(b)
     || (a.pin ?? Infinity) - (b.pin ?? Infinity)
@@ -103,24 +104,28 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     || a.agent.title.localeCompare(b.agent.title);
 
   function visible(entry) {
-    entry.children = entry.children.sort(sort).filter(visible);
-    return entry.children.length || (!entry.dismissed
-      && (entry.pin !== undefined || entry.agent.terminatedAt || !isHidden(entry.agent.state)));
+    entry.children = entry.children.sort(sort).flatMap(visible);
+    if (isHidden(entry.agent.state)) return entry.children;
+    return !entry.dismissed || entry.children.length ? [entry] : [];
   }
-  return roots.sort(sort).filter(visible);
+  return roots.sort(sort).flatMap(visible);
 }
 
 export function directionDescendants(machines, assignments, node, agent) {
   const pending = directionForest(machines, assignments, () => false, undefined, { separatePins: false });
   for (const entry of pending) {
     if (entry.machine.id === node && entry.agent.id === agent) {
-      // Return descendants before their parents so closing a branch leaves its
-      // Owner in place until its Executors have been closed.
-      const children = [...entry.children];
-      for (const child of children) children.push(...child.children);
-      return children.reverse();
+      return descendantsOf(entry);
     }
     pending.push(...entry.children);
   }
   return [];
+}
+
+export function descendantsOf(entry) {
+  // Return descendants before their parents so closing a branch leaves its
+  // Owner in place until its Executors have been closed.
+  const children = [...entry.children];
+  for (const child of children) children.push(...child.children);
+  return children.reverse();
 }

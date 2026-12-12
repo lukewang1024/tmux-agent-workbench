@@ -2,7 +2,6 @@ import { isDirectionOwner } from './public/agent-roles.js';
 import { sessionPinKey } from './public/pin-order.js';
 
 const states = ['blocked', 'done', 'working', 'idle'];
-const fixedPinNames = ['Inbox', 'Retrospective'];
 const requestCooldown = 850;
 const freshFor = 5_000;
 const retainFor = 15_000;
@@ -37,17 +36,16 @@ export function orderedSessionPins(catalog, savedOrder) {
 function orderedAgentPins(pins, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
-  for (const pin of pins) {
-    const fixedRank = isDirectionOwner(pin) || pin.fixedPin ? fixedPinNames.indexOf(pin.session) : -1;
-    if (fixedRank >= 0 || pin.fixedPin) {
-      fixed.push({ pin: { ...pin, fixedPin: true, pinOrderKey: undefined },
-        fixedRank: fixedRank < 0 ? fixedPinNames.length : fixedRank });
+  for (const { fixedPin, ...pin } of pins) {
+    if (pin.session === 'Inbox' && (isDirectionOwner(pin) || fixedPin)) {
+      fixed.push({ ...pin, fixedPin: true, pinOrderKey: undefined });
       continue;
     }
+    if (pin.session === 'Retrospective' && fixedPin && !pin.pinOrderKey && !pin.assistant) continue;
     const key = shared ? pin.pinOrderKey : legacyPinKey(pin);
     other.push({ ...pin, pinOrderKey: key });
   }
-  return [...fixed.sort((a, b) => a.fixedRank - b.fixedRank).map(({ pin }) => pin), ...orderPins(other, savedOrder)];
+  return [...fixed, ...orderPins(other, savedOrder)];
 }
 
 export class WorkspaceCatalog {
@@ -120,6 +118,11 @@ export class WorkspaceCatalog {
       const display = withAssistantTitles(raw, this.assistantTitle);
       const payload = {
         ...display,
+        ...(display.agents && { agents: display.agents.map((agent) => {
+          if (!agent.fixedPin || agent.session === 'Inbox') return agent;
+          const { fixedPin, ...record } = agent;
+          return record;
+        }) }),
         ...(display.pinnedAgents && { pinnedAgents: await this.agentPins(machine, display, this.pinnedOrders('agent')[id]) }),
         ...(display.sidebar && { sidebar: { ...display.sidebar,
           pinnedSessions: orderedSessionPins(display, this.pinnedOrders('session')[id]).map(({ id }) => id) } }),

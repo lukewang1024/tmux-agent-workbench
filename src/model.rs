@@ -71,6 +71,36 @@ impl AgentKind {
         matches!(self, Self::Pi | Self::Antigravity | Self::Dsh)
     }
 
+    pub(crate) fn workflow_thread(self, native_id: &str) -> Option<uuid::Uuid> {
+        if self == Self::Codex {
+            return uuid::Uuid::parse_str(native_id).ok();
+        }
+        // The task and message protocols already use UUIDs. Scope all other
+        // providers' native IDs so they cannot alias a legacy Codex thread.
+        if native_id.is_empty()
+            || native_id.len() > 128
+            || !native_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return None;
+        }
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let provider = match self {
+            Self::Codex => unreachable!(),
+            Self::Claude => "claude",
+            Self::Trae => "trae",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
+            Self::Dsh => "dsh",
+        };
+        hash.update(format!("workbench-session:{provider}:{native_id}").as_bytes());
+        let bytes = hash.finalize()[..16].try_into().expect("SHA-256 length");
+        Some(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+    }
+
     pub(crate) fn display_name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
@@ -143,12 +173,48 @@ pub struct TmuxTarget {
     pub pane_index: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessFingerprint {
     pub pid: u32,
     pub started_at_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_start_ticks: Option<u64>,
     pub executable: String,
 }
+
+impl ProcessFingerprint {
+    pub(crate) fn identity_ticks(&self) -> u64 {
+        self.proc_start_ticks.unwrap_or(self.started_at_ticks)
+    }
+
+    pub(crate) fn checkpoint_key(&self) -> String {
+        let clock = if self.proc_start_ticks.is_some() {
+            "proc-"
+        } else {
+            ""
+        };
+        format!(
+            "{}:{clock}{}:{}",
+            self.pid,
+            self.identity_ticks(),
+            self.executable
+        )
+    }
+}
+
+impl PartialEq for ProcessFingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.executable == other.executable
+            && match (self.proc_start_ticks, other.proc_start_ticks) {
+                (Some(left), Some(right)) => left == right,
+                (None, None) => self.started_at_ticks == other.started_at_ticks,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ProcessFingerprint {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +275,10 @@ pub struct AgentSnapshot {
     // hook_health still describe whether lifecycle authority came from hooks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_session_id: Option<String>,
+    // Lifecycle evidence for formal Workbench commands. The legacy hook
+    // field can also display UI metadata, which cannot authorize a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_focus: Option<RelayFocus>,
     pub exited: bool,
@@ -219,9 +289,9 @@ pub struct AgentSnapshot {
 
 impl AgentSnapshot {
     pub(crate) fn needs_hook_review(&self) -> bool {
-        self.kind == AgentKind::Codex
+        matches!(self.kind, AgentKind::Codex | AgentKind::Trae)
             && self.display_state == DisplayState::Blocked
-            && self.rule_id.as_deref() == Some("codex-hook-review")
+            && self.reason_category.as_deref() == Some("hook_review")
     }
 }
 

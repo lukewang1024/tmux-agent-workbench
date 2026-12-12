@@ -86,6 +86,32 @@ pub enum ClientError {
     Remote { code: String, message: String },
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            peer.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if result != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
+        return None;
+    }
+    let peer = unsafe { peer.assume_init() };
+    (peer.pid > 0 && peer.uid == unsafe { libc::geteuid() }).then_some(peer.pid as u32)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn peer_pid(_stream: &UnixStream) -> Option<u32> {
+    None
+}
+
 pub fn call(socket: &Path, request: &Request, timeout: Duration) -> Result<Value, ClientError> {
     let response = exchange(socket, request, timeout)?;
     if response.protocol_version != crate::IPC_PROTOCOL_VERSION {
@@ -178,6 +204,14 @@ fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Resul
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn unix_peer_identity_comes_from_the_kernel() {
+        let (first, second) = UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&first), Some(std::process::id()));
+        assert_eq!(peer_pid(&second), Some(std::process::id()));
+    }
 
     #[test]
     fn accepted_nonblocking_socket_delivers_a_complete_large_response() {

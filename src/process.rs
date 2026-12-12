@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -19,10 +19,7 @@ pub struct AgentProcess {
 pub(crate) fn process_started_at(process: &Process) -> u64 {
     #[cfg(target_os = "android")]
     {
-        std::fs::read_to_string(format!("/proc/{}/stat", process.pid()))
-            .ok()
-            .and_then(|stat| android_start_ticks(&stat))
-            .unwrap_or(0)
+        read_proc_start_ticks(process.pid()).unwrap_or(0)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -30,16 +27,52 @@ pub(crate) fn process_started_at(process: &Process) -> u64 {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-fn android_start_ticks(stat: &str) -> Option<u64> {
+fn read_proc_start_ticks(pid: Pid) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| proc_start_ticks(&stat))
+}
+
+fn proc_start_ticks(stat: &str) -> Option<u64> {
     // comm may contain spaces and ')'; field 3 starts after the final ')'.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    fields
+        .nth(18)?
         .parse::<u64>()
         .ok()
         .filter(|ticks| *ticks > 0)
+}
+
+pub(crate) fn uses_wsl1_proc_clock() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static WSL1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // WSL 1's synthesized boot epoch can differ between readers. The
+        // Linux start counter itself is stable for the life of the process.
+        *WSL1.get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+                release
+                    .trim_end()
+                    .to_ascii_lowercase()
+                    .ends_with("-microsoft")
+            })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn live_identity_ticks(process: &Process, expected: &ProcessFingerprint) -> Option<u64> {
+    if expected.proc_start_ticks.is_some() {
+        read_proc_start_ticks(process.pid())
+    } else {
+        Some(process_started_at(process)).filter(|ticks| *ticks > 0)
+    }
 }
 
 /// Noninteractive jobs may still contribute status, but cannot accept TUI commands.
@@ -69,6 +102,70 @@ pub(crate) fn can_close_foreground(agent: &AgentProcess) -> bool {
         })
 }
 
+pub(crate) fn accepts_workflow_commands(agent: &AgentProcess) -> bool {
+    let aliases = agent_aliases();
+    matches_live_process(agent, |process| {
+        identify(process, &aliases) == Some(agent.kind)
+            && workflow_command(agent.kind, process.cmd())
+    })
+}
+
+fn sandbox_tool_helper(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
+    matches!(kind, AgentKind::Codex | AgentKind::Trae)
+        && args
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .is_some_and(|name| name == "codex-linux-sandbox" || name == "trae-linux-sandbox")
+        && args
+            .get(1)
+            .is_some_and(|arg| arg == "--sandbox-policy-cwd" || arg == "--daemon-control-directory")
+}
+
+fn workflow_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
+    match kind {
+        AgentKind::Antigravity => crate::dsh::is_antigravity_workbench_process(args),
+        AgentKind::Dsh => crate::dsh::is_workbench_process(args),
+        AgentKind::Pi => !args.iter().skip(1).any(|arg| {
+            let arg = arg.to_string_lossy();
+            matches!(
+                arg.as_ref(),
+                "-p" | "--print" | "--mode" | "--prompt" | "--export"
+            ) || arg.starts_with("--mode=")
+        }),
+        _ => interactive_command(kind, args),
+    }
+}
+
+pub(crate) fn agent_environment(
+    agent: &AgentProcess,
+    keys: &[&str],
+) -> Option<Vec<(String, String)>> {
+    let pid = Pid::from_u32(agent.fingerprint.pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_environ(UpdateKind::Always),
+    );
+    let process = system.process(pid)?;
+    if process_started_at(process) != agent.fingerprint.started_at_ticks {
+        return None;
+    }
+    Some(
+        process
+            .environ()
+            .iter()
+            .filter_map(|entry| {
+                let (key, value) = entry.to_str()?.split_once('=')?;
+                keys.contains(&key)
+                    .then(|| (key.to_owned(), value.to_owned()))
+            })
+            .collect(),
+    )
+}
+
 fn matches_live_process(agent: &AgentProcess, matches: impl FnOnce(&Process) -> bool) -> bool {
     let pid = Pid::from_u32(agent.fingerprint.pid);
     let mut system = System::new();
@@ -80,13 +177,111 @@ fn matches_live_process(agent: &AgentProcess, matches: impl FnOnce(&Process) -> 
             .with_exe(UpdateKind::Always)
             .with_cmd(UpdateKind::Always),
     );
-    system.process(pid).is_some_and(|process| {
-        process_started_at(process) != 0
-            && process_started_at(process) == agent.fingerprint.started_at_ticks
-            && process.exe().unwrap_or_else(|| Path::new(process.name()))
-                == Path::new(&agent.fingerprint.executable)
-            && matches(process)
-    })
+    system
+        .process(pid)
+        .is_some_and(|process| matches_fingerprint(process, &agent.fingerprint) && matches(process))
+}
+
+fn matches_fingerprint(process: &Process, expected: &ProcessFingerprint) -> bool {
+    live_identity_ticks(process, expected) == Some(expected.identity_ticks())
+        && process.exe().unwrap_or_else(|| Path::new(process.name()))
+            == Path::new(&expected.executable)
+}
+
+pub(crate) fn live_codex_control_socket(identity: &ProcessFingerprint) -> Option<PathBuf> {
+    let pid = Pid::from_u32(identity.pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    let process = system.process(pid)?;
+    if !matches_fingerprint(process, identity) || process.environ().is_empty() {
+        return None;
+    }
+    let args = process.cmd();
+    for (index, argument) in args.iter().enumerate().skip(1) {
+        let argument = argument.to_str()?;
+        let remote = if argument == "--remote" {
+            Some(args.get(index + 1)?.to_str()?)
+        } else {
+            argument.strip_prefix("--remote=")
+        };
+        if let Some(remote) = remote {
+            let path = Path::new(remote.strip_prefix("unix://")?);
+            return path.is_absolute().then(|| path.to_path_buf());
+        }
+    }
+    let env_path = |key: &str| {
+        process.environ().iter().find_map(|entry| {
+            let (name, value) = entry.to_str()?.split_once('=')?;
+            (name == key).then(|| PathBuf::from(value))
+        })
+    };
+    let home =
+        env_path("CODEX_HOME").or_else(|| env_path("HOME").map(|home| home.join(".codex")))?;
+    home.is_absolute()
+        .then(|| home.join("app-server-control/app-server-control.sock"))
+}
+
+/// Read only the path variables needed to locate a live Trae profile.
+pub fn live_trae_profiles(
+    identities: &[ProcessFingerprint],
+) -> HashMap<u32, HashMap<&'static str, String>> {
+    if identities.is_empty() {
+        return HashMap::new();
+    }
+    let pids: Vec<_> = identities
+        .iter()
+        .map(|item| Pid::from_u32(item.pid))
+        .collect();
+    let uid = unsafe { libc::geteuid() };
+    let aliases = agent_aliases();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_user(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    identities
+        .iter()
+        .zip(pids)
+        .filter_map(|(item, pid)| {
+            let process = system.process(pid)?;
+            if process.user_id().map(|id| **id) != Some(uid)
+                || process.effective_user_id().map(|id| **id) != Some(uid)
+                || !matches_fingerprint(process, item)
+                || identify(process, &aliases) != Some(AgentKind::Trae)
+                || !interactive_command(AgentKind::Trae, process.cmd())
+                || process.environ().is_empty()
+            {
+                return None;
+            }
+            let profile = ["HOME", "TRAE_HOME", "TRAECLI_HOME"]
+                .into_iter()
+                .filter_map(|key| {
+                    let value = process.environ().iter().find_map(|entry| {
+                        let (name, value) = entry.to_str()?.split_once('=')?;
+                        (name == key).then_some(value)
+                    })?;
+                    Path::new(value)
+                        .is_absolute()
+                        .then(|| (key, value.to_owned()))
+                })
+                .collect();
+            Some((item.pid, profile))
+        })
+        .collect()
 }
 
 fn interactive_command(kind: AgentKind, args: &[std::ffi::OsString]) -> bool {
@@ -349,7 +544,7 @@ pub fn current_agent_ancestor(kind: AgentKind) -> Option<u32> {
                 .with_cmd(UpdateKind::OnlyIfNotSet),
         );
         let process = system.process(pid)?;
-        if identify(process, &aliases) == Some(kind) {
+        if identify(process, &aliases) == Some(kind) && !sandbox_tool_helper(kind, process.cmd()) {
             // A TUI can proxy to one app-server shared by several panes. That
             // backend PID is not evidence of the owning terminal's identity.
             if is_shared_backend(kind, process.cmd()) {
@@ -372,10 +567,16 @@ pub(crate) enum DirectionCaller {
 }
 
 pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str> {
+    direction_caller_from(std::process::id())
+}
+
+pub(crate) fn direction_caller_from(start: u32) -> Result<Option<DirectionCaller>, &'static str> {
     let aliases = agent_aliases();
     let mut system = System::new();
-    let mut pid = Pid::from_u32(std::process::id());
+    let mut pid = Pid::from_u32(start);
     let mut child = None;
+    let mut managed_acp_backend = false;
+    let mut sandbox_provider = None;
     for _ in 0..64 {
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
@@ -389,6 +590,21 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
             break;
         };
         if let Some(kind) = identify(process, &aliases) {
+            if sandbox_provider.is_some_and(|provider| provider != kind) {
+                return Err("the sandbox tool has no verified Agent parent");
+            }
+            if sandbox_tool_helper(kind, process.cmd()) {
+                let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
+                    break;
+                };
+                sandbox_provider = Some(kind);
+                child = Some(pid);
+                pid = parent;
+                continue;
+            }
+            if managed_acp_backend && !crate::dsh::is_antigravity_workbench_process(process.cmd()) {
+                return Err("the Antigravity ACP tool has no verified Workbench terminal");
+            }
             if kind == AgentKind::Codex && is_shared_backend(kind, process.cmd()) {
                 // Shared servers own many threads. Read the environment of
                 // their immediate tool process, not a later shell's overrides.
@@ -407,7 +623,21 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
                     .map(|id| Some(DirectionCaller::CodexTool(id)))
                     .ok_or("could not verify the Codex tool thread");
             }
-            if !interactive_command(kind, process.cmd()) {
+            // AGY tools are children of the provider ACP process. Only its
+            // Workbench terminal wrapper owns a session. A standalone ACP
+            // process must never inherit a different caller's authority.
+            if kind == AgentKind::Antigravity
+                && process.cmd().get(1).is_some_and(|arg| arg == "acp")
+            {
+                let Some(parent) = process.parent().filter(|parent| *parent != pid) else {
+                    break;
+                };
+                managed_acp_backend = true;
+                child = Some(pid);
+                pid = parent;
+                continue;
+            }
+            if !workflow_command(kind, process.cmd()) {
                 return Err("could not verify the calling agent");
             }
             return Ok(Some(DirectionCaller::Agent {
@@ -420,6 +650,12 @@ pub(crate) fn direction_caller() -> Result<Option<DirectionCaller>, &'static str
         };
         child = Some(pid);
         pid = parent;
+    }
+    if managed_acp_backend {
+        return Err("the Antigravity ACP tool has no verified Workbench terminal");
+    }
+    if sandbox_provider.is_some() {
+        return Err("the sandbox tool has no verified Agent parent");
     }
     Ok(None)
 }
@@ -474,8 +710,13 @@ fn find_agents(
         }
     }
     best.into_iter()
-        .map(|(root, (_, process, kind))| {
-            (
+        .filter_map(|(root, (_, process, kind))| {
+            let proc_start_ticks = if uses_wsl1_proc_clock() {
+                Some(read_proc_start_ticks(process.pid())?)
+            } else {
+                None
+            };
+            Some((
                 root.as_u32(),
                 AgentProcess {
                     kind,
@@ -485,6 +726,7 @@ fn find_agents(
                     fingerprint: ProcessFingerprint {
                         pid: process.pid().as_u32(),
                         started_at_ticks: process_started_at(process),
+                        proc_start_ticks,
                         executable: process
                             .exe()
                             .unwrap_or_else(|| Path::new(process.name()))
@@ -492,7 +734,7 @@ fn find_agents(
                             .to_string(),
                     },
                 },
-            )
+            ))
         })
         .collect()
 }
@@ -640,6 +882,9 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
         .strip_suffix(".exe")
         .or_else(|| value.strip_suffix(".js"))
         .unwrap_or(&value);
+    // A local AGY launcher may exec agy.real. Honor the manifest's agy alias
+    // even when a machine overrides the built-in manifest.
+    let stem = if stem == "agy.real" { "agy" } else { stem };
     // DSH recognition requires its package entry and Web profile, regardless
     // of any manifest alias configured for the unrelated dsh executable.
     aliases
@@ -651,21 +896,69 @@ fn identify_token(token: &OsStr, aliases: &HashMap<String, AgentKind>) -> Option
 #[cfg(test)]
 mod tests {
     #[test]
-    fn android_identity_reads_start_ticks_after_the_complete_comm_field() {
+    fn recognizes_the_native_agy_wrapper_binary() {
+        let aliases = super::agent_aliases();
+        assert_eq!(
+            super::identify_token(std::ffi::OsStr::new("agy.real"), &aliases),
+            Some(crate::model::AgentKind::Antigravity)
+        );
+        assert_eq!(
+            super::identify_token(std::ffi::OsStr::new("unrelated.real"), &aliases),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_named_native_sandbox_runner_is_a_transparent_tool_parent() {
+        use super::{AgentKind, sandbox_tool_helper};
+        let argv = |name: &str, option: &str| [name.into(), option.into()];
+        assert!(sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv("codex-linux-sandbox", "--sandbox-policy-cwd")
+        ));
+        assert!(sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv(
+                "/profile/tmp/codex-linux-sandbox",
+                "--daemon-control-directory"
+            )
+        ));
+        assert!(!sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv("traex", "--sandbox-policy-cwd")
+        ));
+        assert!(!sandbox_tool_helper(
+            AgentKind::Trae,
+            &argv("codex-linux-sandbox", "--help")
+        ));
+        assert!(!sandbox_tool_helper(
+            AgentKind::Antigravity,
+            &argv("codex-linux-sandbox", "--sandbox-policy-cwd")
+        ));
+    }
+
+    #[test]
+    fn proc_identity_reads_start_ticks_after_the_complete_comm_field() {
         let tail = (4..=21)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join(" ");
         for name in ["codex", "agent (worker) name)"] {
             let stat = format!("123 ({name}) S {tail} 987654 23 24\n");
-            assert_eq!(super::android_start_ticks(&stat), Some(987654));
+            assert_eq!(super::proc_start_ticks(&stat), Some(987654));
         }
         for stat in ["", "123 (codex) S", "123 codex S 123"] {
-            assert_eq!(super::android_start_ticks(stat), None);
+            assert_eq!(super::proc_start_ticks(stat), None);
         }
         for ticks in ["0", "-1", "invalid"] {
             assert_eq!(
-                super::android_start_ticks(&format!("123 (codex) S {tail} {ticks}")),
+                super::proc_start_ticks(&format!("123 (codex) S {tail} {ticks}")),
+                None
+            );
+        }
+        for state in ["Z", "X", "x"] {
+            assert_eq!(
+                super::proc_start_ticks(&format!("123 (codex) {state} {tail} 987654")),
                 None
             );
         }

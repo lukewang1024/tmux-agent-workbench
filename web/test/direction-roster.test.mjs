@@ -56,6 +56,25 @@ test('a terminated remote Executor survives restart under the task Owner', async
   }], 13_000))[1].terminatedAgents.map(({ terminatedAt }) => terminatedAt), [13_000]);
 });
 
+test('a live instance keeps its roster history while the thread binding is unavailable', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'wb-direction-roster-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const agent = { ...executor, kind: 'trae' };
+  const unbound = { ...agent, thread: null };
+  const snapshots = (current, at) => [node('local', current, at)];
+  let roster = new DirectionRoster(path);
+  roster.apply(snapshots([agent], 1_000));
+  roster.apply(snapshots([unbound], 2_000));
+  assert.deepEqual(roster.apply(snapshots([unbound], 5_000))[0].terminatedAgents, []);
+  roster = new DirectionRoster(path);
+  assert.deepEqual(roster.apply(snapshots([unbound], 8_000))[0].terminatedAgents, []);
+  assert.deepEqual(roster.apply(snapshots([agent], 11_000))[0].terminatedAgents, []);
+  const ended = { ...unbound, exited: true, terminatedAt: 12_000 };
+  assert.deepEqual(roster.apply(snapshots([ended], 12_000))[0].terminatedAgents.map(({ id, thread, terminatedAt }) =>
+    ({ id, thread, terminatedAt })), [{ id: agent.id, thread: agent.thread, terminatedAt: 12_000 }]);
+  assert.deepEqual(roster.apply(snapshots([unbound], 13_000))[0].terminatedAgents, []);
+});
+
 test('a pending card handoff does not put its live Executor back under the source Owner', () => {
   const nextOwner = { ...owner, id: 'next-owner', direction: 'new-direction' };
   const moved = { ...executor, id: 'moved-executor', direction: nextOwner.direction, pane: { pane: '%2' } };
@@ -63,6 +82,30 @@ test('a pending card handoff does not put its live Executor back under the sourc
   const tree = directionForest([node('local', [owner, nextOwner, moved], 1)], [oldAssignment], () => false);
   assert.deepEqual(tree.find(({ agent }) => agent.id === owner.id).children, []);
   assert.equal(tree.find(({ agent }) => agent.id === nextOwner.id).children[0].agent, moved);
+});
+
+test('Owner counts include verified nested exits on offline hosts and exclude Checking Executors', async (t) => {
+  const path = await mkdtemp(join(tmpdir(), 'wb-direction-ended-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const roster = new DirectionRoster(path);
+  const hosted = { ...executor, direction: owner.direction, pane: { pane: '%1', directionHostOwner: 'local' } };
+  const child = { ...hosted, id: 'child', thread: 'child-thread', pane: { pane: '%2', directionParent: '%1' } };
+  const checking = { ...child, id: 'checking', thread: 'checking-thread', pane: { pane: '%3', directionParent: '%1' } };
+  const snapshots = (agents, at, options) => [node('local', [owner], at), node('remote', agents, at, options)];
+  roster.apply(snapshots([hosted, child, checking], 1000));
+  const check = { ...checking, thread: null, stale: true, state: 'unknown' };
+  const ended = { ...child, exited: true, terminatedAt: 2000 };
+  roster.apply(snapshots([hosted, ended, check], 2000));
+  roster.apply(snapshots([hosted, ended, check], 5000));
+  const machines = roster.apply(snapshots([], 6000, { state: 'offline' }));
+  assert.deepEqual(machines[1].terminatedAgents.map(({ id }) => id), [child.id]);
+  const visible = () => true;
+  assert.deepEqual(roster.endedDescendantCounts([], visible), new Map([['local', [[owner.id, 1]]]]));
+  assert.equal(roster.endedDescendantCounts([], (id) => id === 'local').size, 0);
+  const targets = roster.endedDescendants('local', owner.id, [], visible);
+  assert.deepEqual(targets.map(({ id }) => id), [child.thread]);
+  assert.deepEqual(roster.dismissEndedDescendants(targets, targets, [], visible), { dismissed: 1, skipped: 0 });
+  assert.equal(roster.endedDescendantCounts([], visible).size, 0);
 });
 
 test('a same-node subdirection retains its tmux parent and cyclic relationships stay visible', () => {
@@ -74,7 +117,7 @@ test('a same-node subdirection retains its tmux parent and cyclic relationships 
   assert.equal(cycle.length, 2);
 });
 
-test('pinned Executors and pin-only records remain visible in their saved order', () => {
+test('pinned Executors and pin-only records preserve their saved order within the selected states', () => {
   const pinnedOnly = { id: 'standalone-pin', title: 'Terminal', state: 'unknown' };
   const pinnedExecutor = { ...executor, pinOrderKey: 'executor-pin' };
   const machines = [
@@ -82,8 +125,10 @@ test('pinned Executors and pin-only records remain visible in their saved order'
     node('remote', [executor], 1, { pinnedAgents: [pinnedOnly, pinnedExecutor] }),
   ];
   for (const scope of [machines, machines.slice(1)]) {
-    const tree = directionForest(scope, [assignment], () => true, 'prioritized');
-    assert.deepEqual(tree.map(({ agent, pin }) => [agent.id, pin]), [[pinnedOnly.id, 0], [executor.id, 1]]);
+    const pins = (hidden) => directionForest(scope, [assignment], hidden, 'prioritized')
+      .filter(({ pin }) => pin !== undefined).map(({ agent, pin }) => [agent.id, pin]);
+    assert.deepEqual(pins(() => false), [[pinnedOnly.id, 0], [executor.id, 1]]);
+    assert.deepEqual(pins((state) => state !== 'idle'), [[executor.id, 1]]);
   }
 });
 
@@ -110,18 +155,26 @@ test('a manual close suppresses an exit and assignment history across restarts b
   const path = await mkdtemp(join(tmpdir(), 'wb-direction-manual-close-'));
   t.after(() => rm(path, { recursive: true, force: true }));
   const snapshots = (agents, at) => [node('local', [owner], at), node('remote', agents, at)];
-  const retired = { ...assignment, terminatedAt: 2000 };
+  const taskExecutor = { thread: 'f3286d84-bdfb-8278-a35f-60efd3837751', direction: executor.direction };
+  const bound = { ...executor, taskThread: taskExecutor.thread };
+  const active = { ...assignment, executorThread: taskExecutor.thread };
+  const retired = { ...active, terminatedAt: 2000 };
   let roster = new DirectionRoster(path);
-  roster.apply(snapshots([executor], 1000), [assignment]);
-  roster.recordClose('remote', [executor]);
+  roster.apply(snapshots([bound], 1000), [active]);
+  assert.equal(roster.taskExecutorHistory('remote', taskExecutor), null);
+  roster.recordClose('remote', [bound]);
   roster = new DirectionRoster(path);
-  const closed = roster.apply(snapshots([{ ...executor, exited: true, terminatedAt: 2000 }], 2000), [retired]);
+  const closed = roster.apply(snapshots([{ ...bound, exited: true, terminatedAt: 2000 }], 2000), [retired]);
   assert.deepEqual(closed[1].terminatedAgents, []);
   assert.equal(directionForest(closed, [retired], () => false)[0].children.length, 0);
   assert.equal(roster.terminated('remote', executor.thread, 2000, [retired]), null);
-  const replacement = { ...executor, id: 'new-instance' };
-  const reopened = roster.apply(snapshots([replacement], 3000), [assignment]);
-  assert.equal(directionForest(reopened, [assignment], () => false)[0].children[0].agent.id, replacement.id);
+  assert.equal(roster.taskExecutorHistory('remote', taskExecutor).thread, executor.thread);
+  assert.equal(roster.taskExecutorHistory('local', taskExecutor), null);
+  assert.equal(roster.taskExecutorHistory('remote', { ...taskExecutor, direction: 'different' }), null);
+  const replacement = { ...bound, id: 'new-instance' };
+  const reopened = roster.apply(snapshots([replacement], 3000), [active]);
+  assert.equal(directionForest(reopened, [active], () => false)[0].children[0].agent.id, replacement.id);
+  assert.equal(roster.taskExecutorHistory('remote', taskExecutor), null);
   const naturalExit = roster.apply(snapshots([{ ...replacement, exited: true, terminatedAt: 4000 }], 4000), []);
   assert.equal(naturalExit[1].terminatedAgents[0].id, replacement.id);
 });

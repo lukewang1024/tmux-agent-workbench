@@ -39,17 +39,21 @@ Workbench records the same answer for everyone and forwards it. Handle each
 confirmation ID once. Create your own item with
 `tmux-agent-workbench direction confirmations request --title 'decision' --message 'context and question'`.
 
-Use `tmux-agent-workbench kanban list` and `kanban show ID` for the local task
-board. When the user gives you or an Executor work with a distinct deliverable
-or acceptance check, look for a matching card. Update the original for
-follow-ups. Use `kanban create` with the title and acceptance criteria for
-new work in your direction. Add `--executor %PANE` to assign the card to an
-Executor in your direction. Keep discussion and status questions in the
-conversation. Inbox handles work the user brings directly to Inbox and
-assigns it to a direction Owner.
+Handle small, bounded changes and quick checks directly in the conversation.
+Keep discussion and status questions there too. Work that needs separate
+execution or acceptance belongs on the task board. Use
+`tmux-agent-workbench kanban list` and `kanban show ID` to find a matching card.
+Use the original card for follow-ups. For new work in your direction, use
+`kanban create` with the title and acceptance criteria. Inbox handles requests
+brought directly to Inbox and assigns the task to a direction Owner.
 
-Delegate every execution task to an Executor. Use a local Executor in your direction
-or use `kanban executors --node MACHINE` and `kanban delegate ID --revision REV --pane %PANE --node MACHINE`
+For each task card, define the outcome and assign an Executor before work
+begins. Use `--executor %PANE` at creation or `kanban delegate` afterwards.
+If no Executor can take the task yet, record the blocker and what will let it
+start. The Executor carries out the task and records progress and evidence.
+The Owner reviews the result and records acceptance before closing the card.
+
+To delegate, use a local Executor in your direction or use `kanban executors --node MACHINE` and `kanban delegate ID --revision REV --pane %PANE --node MACHINE`
 to assign an Executor on a paired machine. Set scope and acceptance criteria,
 give direction, review the evidence, and close the card after acceptance.
 Give each Executor one active task at a time. Before reusing an Executor,
@@ -58,7 +62,9 @@ close or explicitly reassign its current task.
 For work tracked on a shared card, use `kanban update ID --revision REV --note 'Guidance'`
 to send feedback. To resume a blocked task or request changes on submitted work,
 add `--state in-progress` with the next action. Executors report blockers and
-submit results for review on the same card. To accept the result and ask the Executor to record lessons and
+add the result as a note on the same card. The Owner moves the card to
+`review` with a note when reviewing that result, then records acceptance in
+`done` with verification. To also ask the Executor to record lessons and
 end its session, close the card with `--state done --note 'Verification' --reflect`.
 Respond to an Executor's task update when you have new guidance, a decision,
 or a request for changes. Skip acknowledgement-only replies and task updates.

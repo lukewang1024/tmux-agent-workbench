@@ -18,7 +18,7 @@ jobs:
   native_p0:
     name: Native P0
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -26,21 +26,7 @@ jobs:
           components: rustfmt
       - name: Install P0 test dependencies
         run: |
-          if timeout 8 getent ahostsv4 azure.archive.ubuntu.com >/dev/null 2>&1 &&
-             timeout 8 getent ahostsv4 archive.ubuntu.com >/dev/null 2>&1 &&
-             timeout 8 getent ahostsv4 security.ubuntu.com >/dev/null 2>&1 &&
-             sudo apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=15 update -qq &&
-             sudo apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=15 install -y libevent-dev libncurses-dev bison pkg-config; then
-            :
-          else
-            echo 'Ubuntu default archives unavailable; trying a signed mirror'
-            workbench_sources="$RUNNER_TEMP/workbench-ubuntu.sources.list"
-            for workbench_suite in noble noble-updates noble-backports noble-security; do
-              printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://mirrors.edge.kernel.org/ubuntu %s main universe\n' "$workbench_suite"
-            done > "$workbench_sources"
-            sudo apt-get -o Dir::Etc::sourcelist="$workbench_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=1 -o Acquire::https::Timeout=20 update -qq
-            sudo apt-get -o Dir::Etc::sourcelist="$workbench_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=1 -o Acquire::https::Timeout=20 install -y libevent-dev libncurses-dev bison pkg-config
-          fi
+          sh .github/scripts/install-ci-linux-test-deps.sh libevent-dev libncurses-dev bison pkg-config
           sh .github/scripts/install-ci-tmux.sh
       - run: sh tests/p0.sh
 
@@ -58,13 +44,10 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Check tmux for the Web integration fixtures
+      - name: Install the supported tmux for Web integration tests
         run: |
-          if ! command -v tmux >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y tmux
-          fi
-          tmux -V
+          sh ../.github/scripts/install-ci-linux-test-deps.sh libevent-dev libncurses-dev bison pkg-config
+          sh ../.github/scripts/install-ci-tmux.sh
       - run: npm ci --include=dev
       - run: npm exec --no -- playwright install --with-deps --only-shell chromium
       - run: npm test
@@ -101,21 +84,7 @@ jobs:
       - name: Install test dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          if timeout 8 getent ahostsv4 azure.archive.ubuntu.com >/dev/null 2>&1 &&
-             timeout 8 getent ahostsv4 archive.ubuntu.com >/dev/null 2>&1 &&
-             timeout 8 getent ahostsv4 security.ubuntu.com >/dev/null 2>&1 &&
-             sudo apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=15 update &&
-             sudo apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=15 install -y fzf libevent-dev libncurses-dev bison pkg-config; then
-            :
-          else
-            echo 'Ubuntu default archives unavailable; trying a signed mirror'
-            workbench_sources="$RUNNER_TEMP/workbench-ubuntu.sources.list"
-            for workbench_suite in noble noble-updates noble-backports noble-security; do
-              printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://mirrors.edge.kernel.org/ubuntu %s main universe\n' "$workbench_suite"
-            done > "$workbench_sources"
-            sudo apt-get -o Dir::Etc::sourcelist="$workbench_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=1 -o Acquire::https::Timeout=20 update
-            sudo apt-get -o Dir::Etc::sourcelist="$workbench_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=1 -o Acquire::https::Timeout=20 install -y fzf libevent-dev libncurses-dev bison pkg-config
-          fi
+          sh .github/scripts/install-ci-linux-test-deps.sh fzf libevent-dev libncurses-dev bison pkg-config
           sh .github/scripts/install-ci-tmux.sh
       - name: Install test dependencies (macOS)
         if: runner.os == 'macOS'

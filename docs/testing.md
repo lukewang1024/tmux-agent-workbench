@@ -7,7 +7,7 @@ validation.
 
 | Level | Coverage | Where it runs |
 | --- | --- | --- |
-| P0 | Rust library and binary unit tests; CLI startup; task/workspace isolation; pane routing; daemon shutdown | Every PR and main push on Ubuntu; five-minute job timeout |
+| P0 | Rust library and binary unit tests; CLI startup; task/workspace isolation; pane routing; daemon shutdown | Every PR and main push on Ubuntu; eight-minute job timeout |
 | Web | Node gateway, provider adapters, and desktop/mobile Chromium fixtures | Every PR and main push on Ubuntu, using Node 24 and the lockfile's Playwright version |
 | P1 | Full Rust suite, tmux UI/lifecycle integration, relay pairing, installer, and formatting | tests/verify.sh; manual CI dispatch on Ubuntu and macOS |
 | P2 | iSH i586 static target, Intel macOS title hooks, and release-target compatibility | Manual CI dispatch and release workflow |

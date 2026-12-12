@@ -99,6 +99,7 @@ impl Tracked {
         }
         self.active_hook_session_id = Some(session.into());
         self.snapshot.hook_session_id = Some(session.into());
+        self.snapshot.verified_session_id = Some(session.into());
         if let Some(name) = initial_name {
             // A CLI can name a discovered process before its first hook binds
             // the session. That initial binding is still the same task.
@@ -137,13 +138,7 @@ impl StateMachine {
                 .snapshot
                 .process
                 .as_ref()
-                .is_some_and(|process| {
-                    let current = format!(
-                        "{}:{}:{}",
-                        process.pid, process.started_at_ticks, process.executable
-                    );
-                    current == checkpoint.process_fingerprint
-                })
+                .is_some_and(|process| process.checkpoint_key() == checkpoint.process_fingerprint)
                 .then(|| instance.clone())
         });
         // Process start times can have one-second precision. Never let a
@@ -156,10 +151,7 @@ impl StateMachine {
                     .process
                     .as_ref()
                     .is_some_and(|process| {
-                        let current = format!(
-                            "{}:{}:{}",
-                            process.pid, process.started_at_ticks, process.executable
-                        );
+                        let current = process.checkpoint_key();
                         stable_process_fingerprint(&current)
                             == stable_process_fingerprint(&checkpoint.process_fingerprint)
                     })
@@ -201,6 +193,7 @@ impl StateMachine {
         tracked.seen_seq = checkpoint.seen_seq;
         tracked.active_hook_session_id = checkpoint.hook_session_id.clone();
         tracked.snapshot.hook_session_id = checkpoint.hook_session_id.clone();
+        tracked.snapshot.verified_session_id = checkpoint.hook_session_id.clone();
         tracked.conversation_identity = checkpoint
             .visible_session_id
             .clone()
@@ -339,6 +332,7 @@ impl StateMachine {
                     manifest_version: observation.manifest_version,
                     rule_id: observation.rule_id.clone(),
                     hook_session_id: observation.hook_session_id.clone(),
+                    verified_session_id: None,
                     relay_focus: None,
                     exited: false,
                     exited_at_unix_ms: None,
@@ -1234,7 +1228,10 @@ pub(crate) fn instance_id(pane_id: &str, process: &ProcessFingerprint) -> String
     let mut hash = Sha256::new();
     hash.update(pane_id.as_bytes());
     hash.update(process.pid.to_le_bytes());
-    hash.update(process.started_at_ticks.to_le_bytes());
+    if process.proc_start_ticks.is_some() {
+        hash.update(b"proc-");
+    }
+    hash.update(process.identity_ticks().to_le_bytes());
     hash.update(process.executable.as_bytes());
     format!("agent-{:x}", hash.finalize())[..30].to_owned()
 }
@@ -1288,6 +1285,7 @@ mod tests {
             process: ProcessFingerprint {
                 pid: 100,
                 started_at_ticks: 9,
+                proc_start_ticks: None,
                 executable: "codex".into(),
             },
             label: "task".into(),
@@ -1304,11 +1302,56 @@ mod tests {
     }
 
     #[test]
+    fn display_metadata_does_not_establish_a_formal_agent_session() {
+        let mut machine = StateMachine::default();
+        let mut update = observation(BaseState::Idle, 0);
+        update.hook_session_id = Some("display-only".into());
+        let agent = machine.observe(update);
+        assert_eq!(agent.hook_session_id.as_deref(), Some("display-only"));
+        assert!(agent.verified_session_id.is_none());
+
+        let event = event(
+            "trusted-event",
+            "live-session",
+            AgentEventType::SessionStart,
+            10,
+        );
+        let updated = machine
+            .report_event(&agent.instance_id, &event, false)
+            .unwrap();
+        assert_eq!(updated.verified_session_id.as_deref(), Some("live-session"));
+    }
+
+    #[test]
     fn initial_idle_does_not_create_done() {
         let mut machine = StateMachine::default();
         let result = machine.observe(observation(BaseState::Idle, 0));
         assert_eq!(result.display_state, DisplayState::Idle);
         assert!(result.attention.is_none());
+    }
+
+    #[test]
+    fn proc_clock_keeps_instance_and_checkpoint_identity_stable_across_epoch_drift() {
+        let mut machine = StateMachine::default();
+        let mut first = observation(BaseState::Idle, 0);
+        first.process.proc_start_ticks = Some(140);
+        let mut drifted = first.clone();
+        drifted.process.started_at_ticks += 1;
+        assert_eq!(first.process, drifted.process);
+        assert_eq!(
+            first.process.checkpoint_key(),
+            drifted.process.checkpoint_key()
+        );
+        let first_id = machine.observe(first).instance_id;
+        assert_eq!(first_id, machine.observe(drifted.clone()).instance_id);
+
+        // A recycled PID or a different clock domain is a different identity.
+        let mut legacy = drifted.clone();
+        legacy.process.proc_start_ticks = None;
+        legacy.process.started_at_ticks = 140;
+        assert_ne!(first_id, machine.observe(legacy).instance_id);
+        drifted.process.proc_start_ticks = Some(141);
+        assert_ne!(first_id, machine.observe(drifted).instance_id);
     }
 
     #[test]

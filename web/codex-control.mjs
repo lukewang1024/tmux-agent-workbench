@@ -81,6 +81,18 @@ export function readCodexQueue(path, threadId) {
   });
 }
 
+export function codexDispatchRelease(path, threadId) {
+  return readControl(path, 'The current Executor queue could not be verified.', async (request) => {
+    const { data, nextCursor } = await request('thread/queue/list', { threadId, limit: 1 });
+    if (!Array.isArray(data)) throw new Error();
+    if (data.length || nextCursor != null) return 'queued';
+    // The server removes a queue item after starting its turn. Read the
+    // thread after the queue so a just-consumed assignment cannot look idle.
+    const { thread } = await request('thread/read', { threadId });
+    return thread?.id === threadId && thread.status?.type === 'idle' ? 'idle' : 'not-idle';
+  });
+}
+
 const goalStatuses = new Set(['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete']);
 
 export function readCodexGoal(path, threadId) {

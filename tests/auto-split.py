@@ -38,7 +38,18 @@ with tempfile.TemporaryDirectory(prefix='wb-auto-split-') as root:
     bin_dir.mkdir()
     (bin_dir / 'tmux-agent-workbench').symlink_to(repo / 'bin/tmux-agent-workbench-cli')
     codex_stub = bin_dir / 'codex'
-    codex_stub.write_text('#!/bin/sh\ncase "$1" in\n  exec) printf \'%s\\n\' \'{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"}\' ;;\n  queue) exit 0 ;;\n  --no-alt-screen) exec sleep 300 ;;\nesac\nexit 0\n')
+    env['WB_FIXTURE_MANAGER_MESSAGES'] = root
+    codex_stub.write_text('''#!/bin/sh
+case "$1" in
+  exec)
+    for prompt do :; done
+    printf '%s' "$prompt" > "$WB_FIXTURE_MANAGER_MESSAGES/manager-ready"
+    printf '%s\\n' '{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"}' ;;
+  queue) printf '%s' "$5" > "$WB_FIXTURE_MANAGER_MESSAGES/manager-ticket" ;;
+  --no-alt-screen) exec sleep 300 ;;
+esac
+exit 0
+''')
     codex_stub.chmod(0o755)
     incoming_kind = 'claude' if incoming_claude else 'trae' if incoming_trae else 'opencode' if incoming_opencode else 'codex'
     incoming_fixture = bin_dir / ('traex' if incoming_trae else incoming_kind)
@@ -143,6 +154,15 @@ with tempfile.TemporaryDirectory(prefix='wb-auto-split-') as root:
             assert len(core('auto-split', 'status')['pending']) == 1
             wait(lambda: core('auto-split', 'status')['manager']['submitted_ticket_count'] == 1,
                  'singleton manager queue')
+            for name, kind in [('manager-ready', 'lifecycle.ready'), ('manager-ticket', 'manager.ticket')]:
+                head, body = Path(root, name).read_text().split('\n', 1)
+                header = json.loads(head.removeprefix('[Workbench message] '))
+                assert header['type'] == kind and header['instruction'], header
+                if kind == 'manager.ticket':
+                    assert header['id'] == json.loads(body)['id'] == ticket, (header, body)
+                    assert header['recipient']['thread'] == '00000000-0000-4000-8000-000000000001'
+                else:
+                    assert body == 'Waiting for a Workbench automatic split ticket.'
             manager = core('auto-split', 'status')['manager']
             manager_pane = tmux('list-panes', '-s', '-t', manager['session_name'],
                                 '-F', '#{pane_id}').splitlines()[0]

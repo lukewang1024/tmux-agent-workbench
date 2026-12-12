@@ -249,7 +249,8 @@ launch_target()
     exec "$command" "$prompt_file"
   fi
 
-  prompt=$(cat "$prompt_file")
+  prompt=$(cat "$prompt_file" && printf '.')
+  prompt=${prompt%.}
   case $adapter in
     codex)
       command -v codex >/dev/null 2>&1 || { echo "tmux-agent-workbench agent handoff: codex not found" >&2; exit 127; }
@@ -391,6 +392,7 @@ umask 077
 tmpdir=$(mktemp -d "$runtime_dir/mux-handoff.XXXXXX") || die "could not create temporary directory"
 summary_file=$tmpdir/summary
 prompt_file=$tmpdir/prompt
+context_file=$tmpdir/context
 cat > "$summary_file"
 [ -s "$summary_file" ] || die "handoff summary is empty"
 
@@ -407,8 +409,7 @@ source_profile=$(tmux show-option -pqv -t "$source" @workbench_profile 2>/dev/nu
 [ -n "$source_profile" ] || source_profile=${WORKBENCH_PROFILE:-$source_agent}
 timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 
-{
-  cat <<EOF
+cat > "$context_file" <<EOF
 You are taking over an in-progress coding task from another coding agent.
 Continue the task autonomously from the existing working directory. Inspect the
 current worktree before editing. Use the summary as the current state and consult
@@ -428,12 +429,17 @@ repo_root: ${repo_root:-unknown}
 branch: $branch
 HEAD: ${head:-unknown}
 timestamp: $timestamp
-
-[agent handoff]
 EOF
-  cat "$summary_file"
-  printf '\n'
-} > "$prompt_file"
+if ! "$self" format-agent-handoff --title="$window" --context="$context_file" \
+    < "$summary_file" > "$prompt_file" 2> "$tmpdir/format-error"; then
+  # The shell launcher can be updated before the installed Core.
+  {
+    cat "$context_file"
+    printf '\n[agent handoff]\n'
+    cat "$summary_file"
+    printf '\n'
+  } > "$prompt_file"
+fi
 
 launch_cmd="exec $(shell_quote "$self") agent handoff _launch $(shell_quote "$id") $(shell_quote "$profile") $(shell_quote "$prompt_file")"
 if ! target=$(tmux split-window -h -p 50 -d -P -F '#{pane_id}' -t "$source" -c "$cwd" "$launch_cmd" 2>&1); then

@@ -58,6 +58,9 @@ enum DirectionCommand {
         name: Option<String>,
         #[arg(long, requires = "name")]
         message: Option<String>,
+        /// Choose a configured model tier when starting an Executor.
+        #[arg(long, value_enum, requires_all = ["owner", "name"], conflicts_with = "message")]
+        dispatch_tier: Option<tmux_agent_workbench::kanban::DispatchTier>,
     },
     /// Add a named subdirection from a Workbench product surface.
     AddSubdirection {
@@ -332,6 +335,24 @@ enum Command {
     },
     #[command(hide = true)]
     WebLaunchProfiles,
+    #[command(hide = true)]
+    WebTraeProfiles,
+    #[command(hide = true)]
+    FormatAgentHandoff {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        context: PathBuf,
+    },
+    #[command(hide = true)]
+    WebTraeWriterLock {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        device: u64,
+        #[arg(long)]
+        inode: u64,
+    },
     #[command(hide = true)]
     WebMoveAgent {
         #[arg(long)]
@@ -1950,11 +1971,69 @@ fn termux_external_apps_enabled(path: &std::path::Path) -> bool {
     })
 }
 
+fn trae_writer_lock_held(path: &std::path::Path, device: u64, inode: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.dev() != device
+        || metadata.ino() != inode
+    {
+        return false;
+    }
+    // A shared lock is denied only while another open holds an exclusive lock.
+    FileExt::try_lock_shared(&file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if let Command::FormatAgentHandoff { title, context } = &cli.command {
+        use std::io::Read;
+        let instruction = fs::read_to_string(context)?;
+        let mut body = String::new();
+        std::io::stdin().read_to_string(&mut body)?;
+        print!(
+            "{}",
+            tmux_agent_workbench::format_agent_handoff(title.clone(), instruction, body)?
+        );
+        return Ok(());
+    }
     // Status sampling must not create or inspect workbench state directories.
     if matches!(&cli.command, Command::HostCpuCounters) {
         let (total, idle) = tmux_agent_workbench::host_metrics::cpu_counters()?;
         println!("{total} {idle}");
+        return Ok(());
+    }
+    if matches!(&cli.command, Command::WebTraeProfiles) {
+        use std::io::Read;
+        let mut input = Vec::new();
+        std::io::stdin().take(65_537).read_to_end(&mut input)?;
+        if input.len() > 65_536 {
+            return Err("Trae process profile request is too large".into());
+        }
+        let identities: Vec<tmux_agent_workbench::model::ProcessFingerprint> =
+            serde_json::from_slice(&input)?;
+        let profiles = tmux_agent_workbench::process::live_trae_profiles(&identities);
+        println!("{}", serde_json::to_string(&profiles)?);
+        return Ok(());
+    }
+    if let Command::WebTraeWriterLock {
+        path,
+        device,
+        inode,
+    } = &cli.command
+    {
+        println!("{}", trae_writer_lock_held(path, *device, *inode));
         return Ok(());
     }
     let paths = if matches!(
@@ -1972,7 +2051,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Paths::discover()?
     };
     match cli.command {
-        Command::HostCpuCounters => unreachable!(),
+        Command::HostCpuCounters
+        | Command::WebTraeProfiles
+        | Command::WebTraeWriterLock { .. }
+        | Command::FormatAgentHandoff { .. } => {
+            unreachable!()
+        }
         Command::AutoSplit { command } => match command {
             AutoSplitCommand::Status => println!(
                 "{}",
@@ -2387,6 +2471,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     owner,
                     name,
                     message,
+                    dispatch_tier,
                 } => {
                     let pane = direction::spawn(
                         &paths,
@@ -2395,6 +2480,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         owner,
                         name.as_deref(),
                         message.as_deref(),
+                        dispatch_tier,
                     )?;
                     serde_json::json!({ "pane": pane, "launchState": "starting" })
                 }
@@ -3601,6 +3687,29 @@ fn running_executable_matches(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trae_writer_probe_requires_an_exclusive_lock_on_the_expected_inode() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("thread.lock");
+        let file = fs::File::create(&path).unwrap();
+        let inode = file.metadata().unwrap();
+        let (dev, ino) = (inode.dev(), inode.ino());
+        assert!(!trae_writer_lock_held(&path, dev, ino));
+        FileExt::lock_shared(&file).unwrap();
+        assert!(!trae_writer_lock_held(&path, dev, ino));
+        FileExt::unlock(&file).unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        assert!(trae_writer_lock_held(&path, dev, ino));
+        assert!(!trae_writer_lock_held(&path, dev, ino + 1));
+        let alias = scratch.path().join("alias.lock");
+        symlink(&path, &alias).unwrap();
+        assert!(!trae_writer_lock_held(&alias, dev, ino));
+        FileExt::unlock(&file).unwrap();
+        assert!(!trae_writer_lock_held(&path, dev, ino));
+    }
 
     #[test]
     fn route_core_override_is_scoped_to_the_selected_route() {

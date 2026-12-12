@@ -20,6 +20,16 @@ export function sheetActions(...buttons) {
   return actions;
 }
 
+export function activityStatus(text, { loading = false, retry } = {}) {
+  const status = make('p', 'sheet-note', text);
+  status.setAttribute('role', 'status');
+  if (!loading && !retry) return status;
+  const row = make('div', loading ? 'chat-activity-loading' : 'chat-activity-error');
+  row.append(status);
+  if (retry) row.append(retry);
+  return row;
+}
+
 export function glyph(name, { inline = false } = {}) {
   const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   icon.setAttribute('class', 'glyph');

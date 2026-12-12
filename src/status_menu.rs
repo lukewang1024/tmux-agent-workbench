@@ -49,16 +49,28 @@ pub enum Tool {
     #[default]
     Codex,
     Claude,
+    #[value(hide = true)]
     ClaudeTrae,
     Traex,
     Opencode,
+    #[value(hide = true)]
     OpencodeTrae,
     Antigravity,
     Pi,
+    #[value(hide = true)]
     PiTrae,
     Dsh,
 }
 impl Tool {
+    fn native_replacement(self) -> Option<Self> {
+        match self {
+            Self::ClaudeTrae => Some(Self::Claude),
+            Self::OpencodeTrae => Some(Self::Opencode),
+            Self::PiTrae => Some(Self::Pi),
+            _ => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -316,10 +328,14 @@ impl MenuOptions {
                 route.push_str(" --no-fast");
             }
         }
-        if self.tool == Tool::Codex && self.yolo {
+        if (self.tool == Tool::Codex || self.trae_executor_permission()) && self.yolo {
             route.push_str(" --yolo");
         }
         route
+    }
+
+    fn trae_executor_permission(&self) -> bool {
+        self.tool == Tool::Traex && self.launch_target == LaunchTarget::Executor
     }
 
     fn at(&self, view: View) -> Self {
@@ -370,9 +386,11 @@ pub struct LaunchSettings {
     no_fast: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     speed: Option<CodexSpeed>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    yolo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yolo: Option<bool>,
     panes: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    show_model_status: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -391,7 +409,7 @@ fn agy_has_custom_statusline() -> bool {
     }
 }
 
-fn install_terminal_helper(
+pub(crate) fn install_terminal_helper(
     directory: &std::path::Path,
     filename: &str,
     bytes: &[u8],
@@ -416,6 +434,18 @@ fn install_terminal_helper(
 }
 
 impl LaunchSettings {
+    // Existing directions read their own profile to resume. Only fresh
+    // launches and reusable preferences move to the native CLI defaults.
+    pub(crate) fn for_new_launch(self) -> Self {
+        match self.tool.native_replacement() {
+            Some(tool) => Self {
+                tool,
+                ..Self::default()
+            },
+            None => self,
+        }
+    }
+
     fn from_options(options: &MenuOptions) -> Self {
         Self {
             tool: options.tool,
@@ -435,8 +465,11 @@ impl LaunchSettings {
             } else {
                 None
             },
-            yolo: options.tool == Tool::Codex && options.yolo,
+            yolo: (options.trae_executor_permission()
+                || (options.tool == Tool::Codex && options.yolo))
+                .then_some(options.yolo),
             panes: options.preset.is_team() && options.panes,
+            show_model_status: false,
         }
     }
 
@@ -450,7 +483,7 @@ impl LaunchSettings {
             effort: self.effort.clone(),
             no_fast: self.no_fast,
             speed: self.speed,
-            yolo: self.yolo,
+            yolo: self.yolo.unwrap_or(false),
             panes: self.panes,
             launch_error: None,
             ..options.clone()
@@ -484,7 +517,7 @@ impl LaunchSettings {
                 {
                     return Ok(None);
                 }
-                let settings: Self = serde_json::from_slice(&bytes)?;
+                let settings = serde_json::from_slice::<Self>(&bytes)?.for_new_launch();
                 if target == LaunchTarget::Agent {
                     launch_argv_with_agent_team(
                         &settings.options(&MenuOptions::default()),
@@ -526,6 +559,10 @@ impl LaunchSettings {
         result
     }
 
+    pub(crate) fn uses_codex(&self) -> bool {
+        self.tool == Tool::Codex
+    }
+
     pub(crate) fn direction_argv(&self, thread: &str, prompt: &str) -> Result<Vec<String>> {
         if !self.tool.supports_direction() {
             return Err(format!(
@@ -541,10 +578,11 @@ impl LaunchSettings {
         {
             return Err("Managed directions require a single Agent profile".into());
         }
-        if self.tool != Tool::Codex && (self.yolo || self.no_fast || self.speed.is_some()) {
-            return Err(
-                "The selected CLI does not support Codex permission or speed settings".into(),
-            );
+        if self.tool != Tool::Codex && (self.no_fast || self.speed.is_some()) {
+            return Err("The selected CLI does not support Codex speed settings".into());
+        }
+        if self.yolo == Some(true) && !matches!(self.tool, Tool::Codex | Tool::Traex) {
+            return Err("The selected CLI does not support the YOLO launch setting".into());
         }
         let options = self.options(&MenuOptions::default());
         let configured = configured_model_args(&options)?;
@@ -557,7 +595,13 @@ impl LaunchSettings {
         let mut args = vec![self.tool.executable().into()];
         let resume = uuid::Uuid::parse_str(thread).is_ok();
         if self.tool == Tool::Codex {
-            if self.yolo && resume {
+            if self.show_model_status {
+                args.extend([
+                    "-c".into(),
+                    r#"tui.status_line=["model-with-reasoning"]"#.into(),
+                ]);
+            }
+            if self.yolo == Some(true) && resume {
                 args.push("--yolo".into());
             }
             if resume {
@@ -568,7 +612,7 @@ impl LaunchSettings {
                 ]);
             } else {
                 args.extend(configured);
-                if self.yolo {
+                if self.yolo == Some(true) {
                     args.push("--yolo".into());
                 }
                 if self.speed.is_some() || self.no_fast {
@@ -577,6 +621,9 @@ impl LaunchSettings {
                 args.push(prompt.into());
             }
             return Ok(args);
+        }
+        if self.tool == Tool::Traex && self.yolo == Some(true) {
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
         if self.tool == Tool::Traex && resume {
             args.extend(["resume".into(), thread.into()]);
@@ -715,7 +762,7 @@ impl LaunchSettings {
 
     pub(crate) fn managed_default() -> Self {
         Self {
-            yolo: true,
+            yolo: Some(true),
             ..Self::default()
         }
     }
@@ -726,13 +773,45 @@ impl LaunchSettings {
             .unwrap_or_default();
         Self {
             tool,
-            yolo: tool == Tool::Codex,
+            yolo: (tool == Tool::Codex).then_some(true),
             ..Self::default()
         }
     }
 
+    pub(crate) fn for_executor_launch(mut self) -> Self {
+        if self.tool == Tool::Traex {
+            self.yolo.get_or_insert(true);
+        }
+        self
+    }
+
+    pub(crate) fn for_dispatch(
+        profile: &crate::kanban::routing::Profile,
+    ) -> std::result::Result<Self, String> {
+        let speed = match profile.speed.as_str() {
+            "standard" => None,
+            "fast" => Some(CodexSpeed::Fast),
+            "ultrafast" => Some(CodexSpeed::Ultrafast),
+            _ => {
+                return Err(
+                    "the configured speed cannot be set when starting this Executor".into(),
+                );
+            }
+        };
+        Ok(Self {
+            tool: Tool::Codex,
+            model: Some(profile.model.clone()),
+            effort: Some(profile.effort.clone()),
+            no_fast: speed.is_none(),
+            speed,
+            show_model_status: true,
+            yolo: Some(true),
+            ..Self::default()
+        })
+    }
+
     pub fn remember_direction_launch(&self, paths: &Paths, executor: bool) {
-        if let Err(error) = self.save_for(
+        if let Err(error) = self.clone().for_new_launch().save_for(
             paths,
             if executor {
                 LaunchTarget::Executor
@@ -779,7 +858,7 @@ impl LaunchSettings {
                 tr("Single", "单人").into()
             });
             parts.push(
-                if self.yolo {
+                if self.yolo == Some(true) {
                     "YOLO"
                 } else {
                     tr("Auto", "自动")
@@ -1169,6 +1248,15 @@ pub fn run(
     page: usize,
     options: &MenuOptions,
 ) -> Result<()> {
+    // A tmux popup that predates the upgrade can still send an old callback.
+    let native_options = options.tool.native_replacement().map(|tool| {
+        LaunchSettings {
+            tool,
+            ..LaunchSettings::default()
+        }
+        .options(options)
+    });
+    let options = native_options.as_ref().unwrap_or(options);
     if options.json && (action.is_some() || options.focus_agent) {
         return Err("JSON menu reads cannot execute an action or change focus".into());
     }
@@ -1758,14 +1846,14 @@ fn actions(
             if kind == StatusMenuKind::Menu {
                 actions.push(Action::new(
                     "new-direction",
-                    tr("New Direction", "新建方向"),
+                    crate::ui_language::owner_role(),
                     'd',
                     ActionCommand::NewDirection,
                 ));
                 if context.direction.is_some() {
                     actions.push(Action::new(
                         "new-subdirection",
-                        tr("Add Executor", "添加执行者"),
+                        crate::ui_language::executor_role(),
                         'u',
                         ActionCommand::NewSubdirection,
                     ));
@@ -1993,10 +2081,15 @@ fn actions(
         }
         View::Configure => {
             let managed = options.launch_target != LaunchTarget::Agent;
-            title = match options.launch_target {
-                LaunchTarget::Agent => format!("{} {}", tr("Launch", "启动"), options.tool.label()),
-                LaunchTarget::Direction => tr("Create Direction", "创建方向").into(),
-                LaunchTarget::Executor => tr("Add Executor", "添加执行者").into(),
+            let launch = match options.launch_target {
+                LaunchTarget::Agent => tr("Launch", "启动"),
+                LaunchTarget::Direction => tr("New Owner", "新建负责人"),
+                LaunchTarget::Executor => tr("Add Executor", "添加执行者"),
+            };
+            title = if managed {
+                launch.into()
+            } else {
+                format!("{launch} {}", options.tool.label())
             };
             back = if managed { View::Create } else { View::Launch };
             if managed {
@@ -2240,6 +2333,22 @@ fn actions(
                         },
                     ));
                 }
+            } else if options.trae_executor_permission() {
+                actions.push(nav(
+                    "permission:toggle",
+                    if options.yolo {
+                        tr("Permission: YOLO · toggle", "权限：YOLO · 切换")
+                    } else {
+                        tr("Permission: CLI default · toggle", "权限：CLI 默认 · 切换")
+                    },
+                    'p',
+                    kind,
+                    MenuOptions {
+                        yolo: !options.yolo,
+                        launch_error: None,
+                        ..options.at(View::Configure)
+                    },
+                ));
             } else if options.tool.team() {
                 actions.push(Action::note(tr("Auto approval", "自动审批")));
             }
@@ -2261,7 +2370,7 @@ fn actions(
             {
                 actions.push(Action::new(
                     "start",
-                    tr("▶ Launch", "▶ 启动"),
+                    &format!("▶ {launch}"),
                     '\r',
                     ActionCommand::Launch(LaunchSettings::from_options(options)),
                 ));
@@ -3254,6 +3363,9 @@ fn launch_argv_with_agent_team(
     options: &MenuOptions,
     agent_team_available: impl FnOnce() -> bool,
 ) -> Result<Vec<String>> {
+    if options.tool.native_replacement().is_some() {
+        return Err("Choose the native CLI for a new Agent".into());
+    }
     if options.tool == Tool::Dsh {
         if options.preset.is_team()
             || options.panes
@@ -3366,16 +3478,13 @@ fn web_launch_options(paths: &Paths) -> Result<Option<MenuOptions>> {
         }))
 }
 
-const TOOL_CHOICES: [(Tool, char); 10] = [
+const TOOL_CHOICES: [(Tool, char); 7] = [
     (Tool::Codex, 'x'),
     (Tool::Claude, 'c'),
-    (Tool::ClaudeTrae, 'b'),
     (Tool::Traex, 't'),
     (Tool::Opencode, 'o'),
-    (Tool::OpencodeTrae, 'u'),
     (Tool::Antigravity, 'g'),
     (Tool::Pi, 'i'),
-    (Tool::PiTrae, 'k'),
     (Tool::Dsh, 'd'),
 ];
 
@@ -3401,6 +3510,8 @@ fn append_provider_choices(actions: &mut Vec<Action>, kind: StatusMenuKind, opti
                     tool,
                     yolo: if managed {
                         tool == Tool::Codex
+                            || tool == Tool::Traex
+                                && options.launch_target == LaunchTarget::Executor
                     } else {
                         options.yolo
                     },
@@ -3449,11 +3560,15 @@ pub fn web_launch_options_catalog(paths: &Paths) -> serde_json::Value {
             if tool == Tool::Codex {
                 provider["explicitLaunchSpeed"] = true.into();
             }
+            if tool == Tool::Traex {
+                provider["executorPermission"] = true.into();
+            }
             provider
         })
         .collect();
     serde_json::json!({
         "providers": providers,
+        "dispatchRouting": true,
         "recommendations": codex_radar_menu_recommendations().into_iter().filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
             let label = entry.get("label")?.as_str()?;
@@ -3478,6 +3593,7 @@ pub fn launch_web_agent(
     session: &str,
     settings: Option<LaunchSettings>,
 ) -> Result<Option<String>> {
+    let settings = settings.map(LaunchSettings::for_new_launch);
     validate_pane(pane)?;
     let context = Context::read_launch(pane)?;
     if context.session != session {
@@ -3926,7 +4042,7 @@ fn execute_action(
         ActionCommand::NewDirection | ActionCommand::NewSubdirection => {
             let target = if matches!(action.command, ActionCommand::NewSubdirection) {
                 if context.direction.is_none() {
-                    return Err("Choose a Workbench direction".into());
+                    return Err(tr("Choose a Workbench Owner", "请选择一个工作台负责人").into());
                 }
                 LaunchTarget::Executor
             } else {
@@ -3942,6 +4058,11 @@ fn execute_action(
                         .then_some(saved)
                 })
                 .unwrap_or_else(LaunchSettings::installed_direction_default);
+            let settings = if target == LaunchTarget::Executor {
+                settings.for_executor_launch()
+            } else {
+                settings
+            };
             let next = settings.options(&MenuOptions {
                 launch_target: target,
                 view: View::Configure,
@@ -3969,7 +4090,7 @@ fn execute_action(
                         context
                             .direction
                             .clone()
-                            .ok_or("Choose a Workbench direction")?,
+                            .ok_or(tr("Choose a Workbench Owner", "请选择一个工作台负责人"))?,
                     ))
                 } else {
                     None
@@ -4036,7 +4157,7 @@ struct DirectionPrompt {
 impl DirectionPrompt {
     fn show(&self) -> Result<()> {
         let label = match (&self.executor, &self.name) {
-            (None, _) => tr("Direction name:", "方向名称："),
+            (None, _) => tr("Owner name:", "负责人名称："),
             (Some(_), None) => tr("Executor name:", "执行者名称："),
             (Some(_), Some(_)) => tr("Initial task (optional):", "初始目标（可选）："),
         };
@@ -4210,6 +4331,7 @@ mod tests {
                 fingerprint: ProcessFingerprint {
                     pid: 42,
                     started_at_ticks: 1,
+                    proc_start_ticks: None,
                     executable: "agent".into(),
                 },
             }),
@@ -4446,7 +4568,7 @@ mod tests {
                 ..Default::default()
             };
             let direct = [executable, "--model", "workbench-trae/DeepSeek-V4.1-Flash"];
-            assert_eq!(launch_argv(&options).unwrap(), direct);
+            assert!(launch_argv(&options).is_err());
             assert_eq!(
                 LaunchSettings::from_options(&options)
                     .direction_argv("", "first message")
@@ -4456,13 +4578,100 @@ mod tests {
         }
         assert!(
             !LaunchSettings {
-                yolo: false,
+                yolo: Some(false),
                 ..managed
             }
             .direction_argv("", "")
             .unwrap()
             .contains(&"--yolo".into())
         );
+    }
+
+    #[test]
+    fn trae_executors_default_to_native_yolo_unless_explicitly_disabled() {
+        let native = "--dangerously-bypass-approvals-and-sandbox";
+        for (input, expected) in [
+            (r#"{"tool":"traex","model":"DeepSeek-V4-Pro"}"#, true),
+            (
+                r#"{"tool":"traex","model":"DeepSeek-V4-Pro","yolo":false}"#,
+                false,
+            ),
+            (
+                r#"{"tool":"traex","model":"DeepSeek-V4-Pro","yolo":true}"#,
+                true,
+            ),
+        ] {
+            let profile: LaunchSettings = serde_json::from_str(input).unwrap();
+            let args = profile
+                .for_executor_launch()
+                .direction_argv("", "first message")
+                .unwrap();
+            let mut wanted = vec!["traex"];
+            if expected {
+                wanted.push(native);
+            }
+            wanted.extend(["--model", "DeepSeek-V4-Pro", "--", "first message"]);
+            assert_eq!(args, wanted);
+        }
+        let owner: LaunchSettings = serde_json::from_str(r#"{"tool":"traex"}"#).unwrap();
+        assert_eq!(
+            owner.direction_argv("", "first message").unwrap(),
+            ["traex", "--", "first message"]
+        );
+        let explicit = LaunchSettings::from_options(&MenuOptions {
+            tool: Tool::Traex,
+            launch_target: LaunchTarget::Executor,
+            ..MenuOptions::default()
+        });
+        assert_eq!(serde_json::to_value(&explicit).unwrap()["yolo"], false);
+        assert_eq!(explicit.for_executor_launch().yolo, Some(false));
+    }
+
+    #[test]
+    fn saved_bridge_profiles_use_native_cli_defaults_for_new_launches() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            cache_dir: directory.path().join("cache"),
+            runtime_dir: directory.path().join("runtime"),
+        };
+        std::fs::create_dir(&paths.state_dir).unwrap();
+        for (bridge, native) in [
+            (Tool::ClaudeTrae, Tool::Claude),
+            (Tool::OpencodeTrae, Tool::Opencode),
+            (Tool::PiTrae, Tool::Pi),
+        ] {
+            assert!(!launch_tools().any(|tool| tool == bridge));
+            let previous = LaunchSettings {
+                tool: bridge,
+                model: Some("workbench-trae/DeepSeek-V4.1-Flash".into()),
+                effort: Some("high".into()),
+                ..LaunchSettings::default()
+            };
+            for target in [
+                LaunchTarget::Agent,
+                LaunchTarget::Direction,
+                LaunchTarget::Executor,
+            ] {
+                previous.save_for(&paths, target).unwrap();
+                let saved = LaunchSettings::load_with_agent_team(&paths, target, || false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    saved,
+                    LaunchSettings {
+                        tool: native,
+                        ..LaunchSettings::default()
+                    }
+                );
+                let options = saved.options(&MenuOptions::default());
+                assert_eq!(
+                    launch_argv_with_agent_team(&options, || false).unwrap(),
+                    [native.name()]
+                );
+            }
+        }
     }
 
     #[test]
@@ -4944,7 +5153,7 @@ mod tests {
                 .filter(|action| action.id != "back")
                 .map(|action| action.label.as_str())
                 .collect::<Vec<_>>(),
-            ["New Direction", "Agent", "Pane", "Window", "Session"]
+            ["Owner", "Agent", "Pane", "Window", "Session"]
         );
         let (_, agents) = actions(
             StatusMenuKind::Menu,

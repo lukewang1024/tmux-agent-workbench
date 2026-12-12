@@ -1,5 +1,23 @@
 const legacyCodexControls = ['permission', 'speed'];
-const catalogOnly = new Set(['claude-trae', 'opencode-trae', 'pi-trae', 'dsh']);
+const nativeReplacements = new Map([
+  ['claude-trae', 'claude'],
+  ['opencode-trae', 'opencode'],
+  ['pi-trae', 'pi'],
+]);
+
+export function nativeLaunchProfile(profile) {
+  const tool = nativeReplacements.get(profile?.tool);
+  return tool ? { tool, preset: 'single' } : profile;
+}
+
+export function legacyLaunchFallback(options, target) {
+  const providers = Array.isArray(options?.providers) ? options.providers : [];
+  const first = providers.find((provider) => provider?.id && provider.available !== false
+    && (target === 'agent' || provider.managed !== false));
+  const fallback = (target === 'agent' ? options?.lastAgent : null) || { tool: first?.id };
+  const native = nativeLaunchProfile(fallback);
+  return native !== fallback ? native : undefined;
+}
 
 export function launchModels(provider, options) {
   if (Array.isArray(provider.models)) return provider.models;
@@ -10,7 +28,8 @@ export function launchModels(provider, options) {
 export function normalizeLaunchOptions(options) {
   const providers = [];
   for (const provider of Array.isArray(options?.providers) ? options.providers : []) {
-    if (typeof provider?.id !== 'string' || !provider.id || provider.id === 'gemini' || provider.available === false) continue;
+    if (typeof provider?.id !== 'string' || !provider.id || provider.id === 'gemini'
+        || nativeReplacements.has(provider.id) || provider.available === false) continue;
     const codex = provider.id === 'codex';
     const writable = provider.modelWritable !== false;
     const models = (writable ? launchModels(provider, options) || [] : []).filter((model) => typeof model?.id === 'string' && model.id
@@ -21,10 +40,14 @@ export function normalizeLaunchOptions(options) {
     providers.push({ ...provider, name: typeof provider.name === 'string' && provider.name ? provider.name : provider.id, models,
       managed: typeof provider.managed === 'boolean' ? provider.managed : codex,
       controls: Array.isArray(provider.controls) ? provider.controls : provider.controls == null && codex ? legacyCodexControls : [],
-      ...((!writable || catalogOnly.has(provider.id) && typeof provider.customModel !== 'boolean') && { customModel: false }),
+      ...((!writable || provider.id === 'dsh' && typeof provider.customModel !== 'boolean') && { customModel: false }),
     });
   }
-  return { ...options, providers, models: providers.find(({ id }) => id === 'codex')?.models || [] };
+  const result = { ...options, providers, models: providers.find(({ id }) => id === 'codex')?.models || [] };
+  for (const key of ['lastAgent', 'lastDirection', 'lastExecutor']) {
+    if (Object.hasOwn(result, key)) result[key] = nativeLaunchProfile(result[key]);
+  }
+  return result;
 }
 
 export const providerSupportsLaunch = (provider, target) => target === 'agent' || provider.managed;

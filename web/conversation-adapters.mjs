@@ -1,80 +1,83 @@
 import { Failure } from './state.mjs';
+import { border, claude, frame, opencode, pi, stripStyle, trae, traeBorders, traeFooter, traeTop } from './terminal-composer.mjs';
 import { acpWorkbenchSession } from './acp-workbench-session.mjs';
 import { antigravitySession } from './antigravity-session.mjs';
 import { openCodeSessionAdapter, openCodeSettings } from './opencode-session.mjs';
 import { piHistoryAdapter, piProfile, piStatus } from './pi-session.mjs';
 
-// A terminal composer is recognized by its cursor and surrounding controls, not by
-// a prompt glyph alone. Unknown screens stay in the terminal control path.
-const stripStyle = (line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-const border = /^\s*─{8,}\s*$/u;
-const traeBorders = [/^\s*▄{8,}\s*$/u, /^\s*▀{8,}\s*$/u];
 const imagePrefix = /^❯\s*/u;
 const screenRows = ({ text }) => text.split('\n').map(stripStyle);
 const effortText = /^(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+// Match the active chooser through the end of the viewport. Keep its shape
+// aligned with trae-authentication in the native manifest.
+const traeSignIn = new RegExp([
+  /(?:^|\n)[ \t]*Sign\s+in\s+to\s+use\s+TRAE\s+CLI[ \t]*\n\s*/.source,
+  /(?:[❯›>▸●○◉]\s*)?(?:1[.)]\s*)?ByteDance\s+Employee[ \t]*\n\s*/.source,
+  /(?:Sign\s+in\s+with\s+Codebase\s+Git\s+or\s+ByteDance\s+SSO[ \t]*\n\s*)?/.source,
+  /(?:[❯›>▸●○◉]\s*)?(?:2[.)]\s*)?Enterprise\s+User[ \t]*\n\s*/.source,
+  /(?:Sign\s+in\s+with\s+email,\s+a\s+custom\s+domain,\s+or\s+a\s+PAT[ \t]*\n\s*)?/.source,
+  /(?:Press\s+)?Enter\s+(?:to\s+)?(?:select|continue|confirm)[.!]?\s*$/.source,
+].join(''), 'i');
 
-function frame({ rows, cursor }, top = border, bottom = top) {
-  const before = rows.findLastIndex((line, index) => index < cursor && top.test(line));
-  const after = rows.findIndex((line, index) => index > cursor && bottom.test(line));
-  if (before < 0 || after < 0 || cursor - before > 6 || after - cursor > 6) return null;
-  return { before, after, lines: rows.slice(before + 1, after), footer: rows.slice(after + 1).join('\n') };
+function traeRunningComposer(screen) {
+  const { text, cursor, x, cursorVisible, bracketed } = screen;
+  if (!bracketed || cursorVisible === false || !Number.isInteger(cursor) || !Number.isInteger(x)) return null;
+  const raw = text.split('\n');
+  const view = { raw, rows: raw.map(stripStyle), cursor, x };
+  const box = frame(view, ...traeBorders) || frame(view, traeTop, border);
+  if (!box) return null;
+  // Trae replaces its usual model footer with the native queue shortcut
+  // while the editor contains a draft.
+  const composer = trae(view) || (imagePrefix.test(box.lines[0])
+    && /^[ \t]*tab to queue message\s*$/i.test(box.footer) ? 'draft' : null);
+  if (!composer) return null;
+  // The spinner has a dynamic label. Only accept its interrupt shortcut above
+  // the live editor, followed by native task, shell or tip rows.
+  const status = view.rows.slice(Math.max(0, box.before - 16), box.before);
+  const start = status.findLastIndex((line) => /^[ \t]*[◆◈❖⋄✧✦][ \t]+\S/u.test(line));
+  if (start < 0) return null;
+  const progress = status.slice(start).join('\n').trimEnd();
+  const hint = /^[ \t]*([◆◈❖⋄✧✦])[ \t]+(\S[^\n]*?)\s*\([^()]*\besc\s+to\s+interrupt\b[^()]*\)(?:\s+·\s+\d+ shells? running(?:…|\.\.\.)\s+·\s+\/ps\s+to\s+manage)?/iu.exec(progress);
+  if (!hint) return null;
+  const spinner = /(?:…|\.\.\.)$/u.test(hint[2].trimEnd());
+  if (!spinner && hint[1] !== '◈') return null;
+  const details = progress.slice(hint[0].length).split('\n');
+  if (details.shift().trim()) return null;
+  const taskSummary = /^[ \t]+\d+ tasks? \(\d+ (?:done|in progress|open)(?:, \d+ (?:done|in progress|open)){0,2}\)[ \t]*$/iu;
+  const openTask = /^[ \t]{4,}□[ \t]+\S/u;
+  const nativeDetail = /^(?:[ \t]*└ \S[^\n]*|[ \t]+(?:[✔✓…]|\.\.\.)[^\n]*)$/u;
+  let hasTaskSummary = false;
+  let wraps = false;
+  for (const row of details) {
+    if (!row.trim()) continue;
+    const summary = taskSummary.test(row);
+    if (summary || nativeDetail.test(row) || (hasTaskSummary && openTask.test(row))) {
+      hasTaskSummary ||= summary;
+      wraps = /^[ \t]*└ /u.test(row);
+      continue;
+    }
+    if (!(wraps && /^[ \t]{4,}\S/u.test(row))) return null;
+  }
+  return spinner || hasTaskSummary ? composer : null;
 }
 
-function claude(screen) {
-  const box = frame(screen);
-  const prompt = box?.lines[0].match(/^❯(?:[ \u00a0](.*))?$/u);
-  if (!prompt) return null;
-  if (box.lines.length !== 1 || screen.x !== 2) return 'draft';
-  const text = (prompt[1] || '').trim();
-  if (!text) return 'empty';
-  return /^Try ["“].+["”]$/u.test(text) ? 'placeholder' : 'draft';
-}
-
-// Some Trae builds render their built-in suggestions without dim styling.
-const traePlaceholders = new Set([
-  'Explain this codebase', 'Summarize recent commits', 'Implement {feature}', 'Find and fix a bug in @filename',
-  'Write tests for @filename', 'Improve documentation in @filename', 'Run /review on my current changes',
-  'Use /skills to list available skills', 'Check recently modified functions for compatibility',
-  'How many files have been modified?', 'Will this algorithm scale well?',
-]);
-
-function trae(screen) {
-  const shaded = frame(screen, ...traeBorders);
-  const box = shaded || frame(screen);
-  if (!box || !/^❯(?:\s|$)/u.test(box.lines[0])
-      || !/^\s*[^\n]+ · Context \d+% left(?: ·|$)/m.test(box.footer)) return null;
-  if (screen.x !== 2 || box.lines.slice(1).some((line) => line.trim())) return 'draft';
-  const text = box.lines[0].slice(1).trim();
-  if (!text) return 'empty';
-  if (!shaded && traePlaceholders.has(text)) return 'placeholder';
-  const hint = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[2m/u;
-  return hint.test(screen.raw[box.before + 1]) ? 'placeholder' : 'draft';
-}
-
-function pi(screen) {
-  const box = frame(screen);
-  if (!box || !/\([a-z\d_.-]+\)\s+\S+\s*$/imu.test(box.footer.replace(/\s+•[^\n]*$/mu, ''))) return null;
-  if (!screen.raw[screen.cursor]?.startsWith('\x1b[7m') && screen.x === 0 && !screen.rows[screen.cursor]?.trim()) return null;
-  return screen.x === 0 && box.lines.length === 1 && !box.lines[0].trim() ? 'empty' : 'draft';
-}
-
-function opencode({ raw, rows, cursor, x }) {
-  const row = rows[cursor] || '';
-  const prompt = /^( *)┃ {0,2}(.*)$/u.exec(row);
-  if (!prompt) return null;
-  const rail = prompt[1] + '┃';
-  const begin = rows.findLastIndex((line, index) => index < cursor && !line.startsWith(rail)) + 1;
-  const end = rows.findIndex((line, index) => index > cursor && !line.startsWith(rail));
-  if (end < 0 || end - begin > 8 || !rows[end].trimStart().startsWith('╹')
-      || !rows.slice(cursor + 1, end).some((line) => / · /u.test(line))) return null;
-  if (x !== prompt[1].length + 3 || rows.slice(begin, cursor).some((line) => line.slice(rail.length).trim())) return 'draft';
-  const text = prompt[2].trim();
-  if (!text) return 'empty';
-  if (!/^Ask anything(?:…|\.\.\.)(?: ["“].*["”])?$/u.test(text)) return 'draft';
-  // The modern TUI changes foreground color after the gutter spaces when
-  // drawing a hint. User-entered text inherits the editor foreground.
-  if (/┃(?:\x1b\[[0-9;]*m)*  \x1b\[38;(?:2|5);[0-9;]+mAsk anything/u.test(raw[cursor])) return 'empty';
-  return 'placeholder';
+function traeImageDraft(screen) {
+  const rows = screenRows(screen);
+  const view = { rows, cursor: screen.cursor };
+  const box = frame(view, ...traeBorders) || frame(view, traeTop, border);
+  if (!traeFooter(box) || screen.cursor !== box.after - 1) return null;
+  const last = rows[screen.cursor].trimEnd();
+  const value = box.lines.map((line) => line.slice(2).trimEnd()).join('\n');
+  const labels = [];
+  let rest = value;
+  for (let image; (image = /^\[Image #(\d+)\](?:[ \n]+|$)/u.exec(rest));) {
+    labels.push(image[1]);
+    rest = rest.slice(image[0].length);
+  }
+  const literal = rest.replaceAll('\n', '');
+  // Native attachments may leave one trailing space before the caret.
+  if (screen.x !== last.length && (literal || !labels.length || screen.x !== last.length + 1)) return null;
+  return { labels, literal };
 }
 
 function imageDraft(screen, prompt) {
@@ -88,7 +91,8 @@ function imageDraft(screen, prompt) {
 }
 
 function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, imageCount, permissions, controls,
-  send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt), operations = {}, features = {} } = {}) {
+  ownedImageDraft, inputBlock, runningComposer, send = (node, entry, prompt) => node.deliverTerminalPrompt(entry, prompt),
+  operations = {}, features = {} } = {}) {
   return Object.freeze({
     mode: 'terminal', history, session, cursorProbe, permissions, controls,
     features: Object.freeze({ ...((imagePrompt || imageCount) && { images: true }), ...(permissions && { permission: true }),
@@ -101,6 +105,9 @@ function terminal(read, { cursorProbe = 'End', history, session, imagePrompt, im
     },
     ...(imageCount && { imageCount }),
     ...(imagePrompt && { imageCount: (screen) => imageDraft(screen, imagePrompt) }),
+    ...(ownedImageDraft && { ownedImageDraft }),
+    ...(inputBlock && { inputBlock }),
+    ...(runningComposer && { runningComposer }),
     send,
     settings: (node, entry, args) => node.readTerminalSettings(entry, args),
   });
@@ -127,10 +134,10 @@ export function terminalSlash(screen, command) {
 
 function traeMenu(screen, heading) {
   const rows = screenRows(screen);
-  const start = rows.findLastIndex((line) => line.trim() === heading);
-  if (start < 0 || !rows.slice(start + 1).some((line) => /^\s*Press enter to confirm or esc to go back/i.test(line))) return;
-  return rows.slice(start + 1, rows.findIndex((line, index) => index > start
-    && /^\s*Press enter to confirm or esc to go back/i.test(line)));
+  const start = rows.findLastIndex((line) => typeof heading === 'string' ? line.trim() === heading : heading.test(line.trim()));
+  const end = rows.findIndex((line, index) => index > start
+    && /^\s*(?:Press enter to confirm or esc to go back|enter confirm\s*\|\s*esc go back)/i.test(line));
+  if (start >= 0 && end > start) return rows.slice(start + 1, end);
 }
 
 function numberedOptions(rows) {
@@ -158,33 +165,41 @@ const traePermissionOptions = Object.freeze([
   { id: 'full-access', mode: 'fullAccess', labelKey: 'fullAccessPermission', name: 'Full Access',
     descriptionKey: 'permission_providerFullAccessScope' },
 ]);
+const traeModernPermissions = Object.freeze([
+  { ...traePermissionOptions[0], name: 'Workspace Edit', labelKey: 'permission_workspaceEdit' },
+  traePermissionOptions[2], traePermissionOptions[3],
+]);
 
 function traeStatus(screen) {
   const rows = screenRows(screen);
   const view = { rows, cursor: screen.cursor };
-  const box = frame(view, ...traeBorders) || frame(view);
-  const footer = box?.footer.match(/^\s*(\S.*?)\s+·\s+Context \d+% left\b(.*)$/m);
+  const box = frame(view, ...traeBorders) || frame(view, traeTop, border);
+  const footer = traeFooter(box);
   if (!footer) return {};
-  const model = footer[1].replace(/ \(MAX\)$/i, '');
-  const variant = model === footer[1] ? 'standard' : 'max';
+  const { current, nativeMode } = footer;
+  const displayed = /^(.+?)(?: (\(max\)))?(?: (none|minimal|low|medium|high|xhigh|max|ultra))?(?: (\(max\)))?$/i.exec(current[1]);
+  const [, model, maxBeforeEffort, visibleEffort, maxAfterEffort] = displayed;
+  const variant = maxBeforeEffort || maxAfterEffort ? 'max' : 'standard';
   const change = rows.slice(0, box.before).findLast((line) => /^\s*[◆•]\s+Model changed to /.test(line));
   const last = change?.trim().split(/\s+/).at(-1);
-  const effort = change && last && effortText.test(last) && change.includes('Model changed to ' + model + ' ') ? last.toLowerCase() : null;
-  const mode = /\b(Plan|Auto|Full Access) mode\b/i.exec(footer[2])?.[1] || 'Default';
-  const permission = traePermissionOptions.find(({ name }) => name.toLowerCase() === mode.toLowerCase());
-  return { model, variant, effort, permission };
+  const effort = visibleEffort?.toLowerCase()
+    ?? (last && effortText.test(last) && change.includes('Model changed to ' + model + ' ') ? last.toLowerCase() : null);
+  const mode = nativeMode ? nativeMode.slice(1).find(Boolean) : /\b(Plan|Auto|Full Access) mode\b/i.exec(current[3])?.[1] || 'Default';
+  const permission = (nativeMode ? traeModernPermissions : traePermissionOptions)
+    .find(({ name }) => name.toLowerCase() === mode.toLowerCase());
+  return { model, variant, effort, permission, modernPermissions: Boolean(nativeMode) };
 }
 
 const traePermissions = Object.freeze({
   read: (screen) => traeStatus(screen).permission,
-  options: () => traePermissionOptions,
+  options: (_current, screen) => screen && traeStatus(screen).modernPermissions ? traeModernPermissions : traePermissionOptions,
   async change(menu, option) {
     const read = (screen) => {
       const rows = traeMenu(screen, 'Update Model Permissions');
       return rows && numberedOptions(rows);
     };
     await menu.open('/permissions', read);
-    await menu.choose(read, ({ label }) => label === option.name);
+    await menu.choose(read, ({ label }) => label === option.name || option.id === 'default' && label === 'Workspace Edit');
     const applied = (screen) => traeStatus(screen).permission?.id === option.id;
     if (option.id === 'full-access') {
       const confirmation = (screen) => {
@@ -203,16 +218,59 @@ const traePermissions = Object.freeze({
   },
 });
 
+const traeRecordedPermission = {
+  askForApproval: 'default', approveForMe: 'auto', yolo: 'full-access',
+};
+
 const traeControls = Object.freeze({
   models: (node, entry, options) => node.traeConversationModels(entry, options),
   read: traeStatus,
+  async observe(node, entry, _summary, screen) {
+    const visible = screen && traeStatus(screen);
+    if (visible?.model && visible.permission) return visible;
+    const recorded = await node.history.latestTraeSettings(node.agentHistories.get(entry)).catch(() => null);
+    if (!recorded) return visible;
+    const mode = recorded.permission?.mode;
+    const permissionId = Object.hasOwn(traeRecordedPermission, mode) ? traeRecordedPermission[mode] : undefined;
+    const permission = traeModernPermissions.find(({ id }) => id === permissionId);
+    const model = visible?.model || recorded.model;
+    const effort = visible?.effort ?? (model === recorded.model ? recorded.effort : null);
+    return { ...visible, model, effort, permission: visible?.permission || permission };
+  },
+  matchesModel: (option, model) => [option.id, option.label].some((name) => name?.toLowerCase() === model.toLowerCase()),
   async changeModel(menu, { id, label, effortLabelKey }, effort) {
     const picker = await menu.open('/model', traeModelMenu);
     if (picker.variants.length) throw new Failure(409, 'The Agent is already choosing a model mode.');
     const matches = (name) => [id, label].some((value) => value.toLowerCase() === name.toLowerCase());
     await menu.type(id);
     await menu.choose((screen) => traeModelMenu(screen)?.models, ({ label }) => matches(label));
-    await menu.choose((screen) => traeModelMenu(screen)?.variants, (option) => matches(option.model) && option.label === effort);
+    const modes = (screen) => {
+      const rows = traeMenu(screen, 'Select Model and Mode');
+      return rows && numberedOptions(rows);
+    };
+    const legacy = (screen) => {
+      const variants = traeModelMenu(screen)?.variants;
+      return variants?.length ? variants : null;
+    };
+    const read = await menu.wait((screen) => modes(screen) ? modes : legacy(screen) ? legacy : null);
+    await menu.follow(read);
+    if (read === modes) {
+      const variant = effortLabelKey === 'modelMode' ? effort : 'standard';
+      await menu.choose(modes, ({ label }) => {
+        const [model, mode] = label.split(' / ');
+        return matches(model) && mode?.toLowerCase() === variant;
+      });
+      if (effortLabelKey === 'thinkingLevel') {
+        const levels = (screen) => {
+          const rows = traeMenu(screen, /^Select Reasoning Level for /);
+          return rows && numberedOptions(rows);
+        };
+        await menu.follow(levels);
+        await menu.choose(levels, ({ label }) => label.toLowerCase() === effort);
+      }
+    } else {
+      await menu.choose(legacy, (option) => matches(option.model) && option.label === effort);
+    }
     return menu.wait((screen) => {
       const status = traeStatus(screen);
       return status.model && matches(status.model)
@@ -335,8 +393,15 @@ const claudeControls = Object.freeze({
     });
   },
 });
-const traeAdapter = terminal(trae, { history: 'trae', imagePrompt: { prefix: imagePrefix, borders: traeBorders },
-  permissions: traePermissions, controls: traeControls, operations: { changeSettings: 'changeTerminalSettings' } });
+const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImageDraft,
+  inputBlock: (screen) => traeSignIn.test(screenRows(screen).join('\n')) ? 'trae_sign_in' : null,
+  imageCount: (screen) => {
+    const draft = traeImageDraft(screen);
+    return draft && !draft.literal ? draft.labels.length : null;
+  },
+  permissions: traePermissions, controls: traeControls, runningComposer: traeRunningComposer,
+  features: { interrupt: true }, operations: { changeSettings: 'changeTerminalSettings', interrupt: 'interruptTraeTurn',
+    chatQueue: 'readTraeChatQueue' } });
 const codex = Object.freeze({
   mode: 'native', history: 'codex', hookThread: true,
   features: Object.freeze({ images: true, model: true, permission: true, speed: true,
@@ -359,8 +424,11 @@ const antigravity = Object.freeze({
     async discover(agent, env) {
       return await acpWorkbenchSession.discover(agent) || antigravitySession.session.discover(agent, env);
     },
-    features: acpWorkbenchSession.features,
-    page: (source, before) => source.socket ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
+    features(source) {
+      const features = acpWorkbenchSession.features(source);
+      if (features) return { ...features, interruptRequiresTurn: source.features?.interruptRequiresTurn === true };
+    },
+    page: (source, before) => source.socket || source.acpArchive ? acpWorkbenchSession.page(source, before) : antigravitySession.session.page(source, before),
     image: acpWorkbenchSession.image,
   }),
   controls: Object.freeze({ ...antigravitySession.controls,

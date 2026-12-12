@@ -307,6 +307,13 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     get hasActiveTerminal() { return visible && tabs.get(selected)?.source.kind === 'terminal'; },
     syncTerminals,
     openTerminal,
+    releaseInput({ node, pane }) {
+      const tab = visible && tabs.get(selected);
+      const source = tab?.source;
+      if (source?.kind === 'terminal' && !source.tool && source.node === node && source.pane.key === pane) {
+        return tab.terminal?.releaseInput();
+      }
+    },
     resumeTerminals() {
       if (visible) tabs.get(selected)?.terminal?.resume();
     },
