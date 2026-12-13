@@ -30,7 +30,7 @@ const workbenchAppearance = (() => {
     if (!themeChanged && root.dataset.motion === motion) return;
     root.dataset.theme = theme;
     root.dataset.motion = motion;
-    if (themeChanged) themeColor.content = themeColor.dataset[theme];
+    if (themeChanged && themeColor) themeColor.content = themeColor.dataset[theme];
     for (const listener of listeners) listener({ themeChanged });
   }
 

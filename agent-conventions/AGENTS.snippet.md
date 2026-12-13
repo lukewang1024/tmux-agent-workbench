@@ -174,6 +174,16 @@ yet, record why and what will let it start. Use the shared card for blockers, re
 feedback across machines. Use `direction assign` and `direction report`
 for local directions when the work has no card.
 
+Executors can record routine in-progress notes with `kanban update ID
+--revision REV --routine --note 'Progress'`. These notes stay on the card
+without an Owner notification. Omit `--routine` when the Owner needs to act,
+when importance is unclear, or when reporting a result. Use `--state blocked`
+for a blocker and `direction confirmations request` for a decision. Use
+`kanban notify ID --revision REV --note 'Action needed'` to send an immediate
+reminder, including when the same note was sent before.
+Older gateways may notify for `--routine` and reject `kanban notify`. On those
+versions, use an ordinary update with the next action or request a confirmation.
+
 Give each Executor one active task at a time. The Owner can coordinate several
 tasks in parallel using separate Executors. Before reusing an Executor for new
 work, close its current assignment or explicitly reassign that task.

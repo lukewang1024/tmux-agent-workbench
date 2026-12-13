@@ -175,7 +175,7 @@ export function kanbanTaskDetails(id, {
     }
 
     const history = (task.history || []).slice().reverse();
-    const latest = history.find((entry) => ['updated', 'status-corrected'].includes(entry.kind) && entry.note?.trim());
+    const latest = history.find((entry) => ['updated', 'progress', 'status-corrected'].includes(entry.kind) && entry.note?.trim());
     if (latest) {
       const update = make('section', 'kanban-task-section kanban-latest-update');
       update.append(make('h3', '', t('kanbanLatestUpdate')), activity(latest, '', latest.state !== task.state));
@@ -191,7 +191,7 @@ export function kanbanTaskDetails(id, {
       confirmationSection = make('section', 'kanban-task-section');
       const heading = make('h3', '', t('kanbanConfirmations'));
       confirmationSection.setAttribute('aria-label', heading.textContent);
-      confirmations = confirmationBoard({ t, items,
+      confirmations = confirmationBoard({ t, items, formatTime,
         update: updateConfirmation, openAgent: openRequester, canSkip: () => displayed.confirmationSkip === true });
       confirmationSection.append(heading, confirmations.panel);
     } else confirmations?.replaceItems(items);
@@ -201,7 +201,7 @@ export function kanbanTaskDetails(id, {
       const timeline = make('section', 'kanban-task-section');
       const list = make('ol', 'kanban-history');
       const kinds = { created: 'kanbanEventCreated', assigned: 'kanbanEventAssigned',
-        delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated',
+        delegated: 'kanbanEventDelegated', updated: 'kanbanEventUpdated', progress: 'kanbanEventUpdated',
         'status-corrected': 'kanbanEventStatusCorrected',
         'dispatch-routed': 'dispatchEventRouted',
         'execution-idle': 'kanbanExecutionIdle',

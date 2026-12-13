@@ -12,9 +12,21 @@ import { Auth } from '../auth.mjs';
 import { nodeProtocol, runConnector } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { directionForest } from '../public/direction-forest.js';
-import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskRequestLimit } from '../shared-tasks.mjs';
+import { requirePeerTaskCall, SharedTasks, startTaskBridge, taskBridgeRequest, taskRequestLimit } from '../shared-tasks.mjs';
 import { Failure, readJson, Store } from '../state.mjs';
 import { LocalNode } from '../tmux.mjs';
+
+test('the shared bridge preserves routine and immediate notification commands', () => {
+  const actor = { role: 'worker', title: 'Worker', direction: randomUUID(), thread: randomUUID() };
+  for (const command of [
+    { command: 'update', id: 7, revision: 3, note: 'Working', routine: true },
+    { command: 'notify', id: 7, revision: 4, note: 'Action needed' },
+  ]) {
+    const forwarded = taskBridgeRequest({ mode: 'run', actor, command }, 'worker-host');
+    assert.deepEqual(forwarded.command, command);
+    assert.equal(forwarded.actor.node, 'worker-host');
+  }
+});
 
 async function scratch(t) {
   const path = await mkdtemp(join(tmpdir(), 'wb-task-'));

@@ -133,10 +133,22 @@ pub enum Command {
         state: Option<Status>,
         #[arg(long)]
         note: Option<String>,
+        /// Record routine Executor progress without notifying the Owner. Omit for action, decisions, or results.
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        routine: bool,
         /// On acceptance, ask the Executor to record lessons and end its session.
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reflect: bool,
+    },
+    /// Record a note and immediately notify the other task participant, even if the note is repeated.
+    Notify {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        note: String,
     },
     /// Record the assigned Executor's reflection before ending its session.
     Retire {
@@ -434,11 +446,13 @@ impl Task {
 
     fn latest_update(&self) -> Option<&Event> {
         self.history.iter().rev().find(|entry| {
-            matches!(entry.kind.as_str(), "updated" | "status-corrected")
-                && entry
-                    .note
-                    .as_ref()
-                    .is_some_and(|note| !note.trim().is_empty())
+            matches!(
+                entry.kind.as_str(),
+                "updated" | "progress" | "status-corrected"
+            ) && entry
+                .note
+                .as_ref()
+                .is_some_and(|note| !note.trim().is_empty())
         })
     }
 
@@ -574,6 +588,7 @@ impl Task {
         state: Option<Status>,
         note: Option<String>,
         reflect: bool,
+        routine: bool,
     ) -> Result<bool, String> {
         let primary = self.primary(actor);
         if !primary && !self.secondary(actor) {
@@ -583,6 +598,12 @@ impl Task {
             return Err("choose an update for an open task".into());
         }
         let previous = self.state;
+        let routine = routine
+            && !primary
+            && previous == Status::InProgress
+            && state.is_none_or(|next| next == previous)
+            && note.is_some()
+            && !reflect;
         if let Some(next) = state.filter(|next| *next != previous) {
             let execution = !primary || self.executor.is_none();
             let allowed = match (self.state, next) {
@@ -605,12 +626,17 @@ impl Task {
             self.state = if send_back { Status::Todo } else { next };
         } else if note.is_none()
             || self.history.last().is_some_and(|event| {
-                event.kind == "updated" && event.state == previous && event.note == note
+                (event.kind == "updated" || routine && event.kind == "progress")
+                    && event.state == previous
+                    && event.note == note
             })
         {
             return Ok(false);
         }
-        self.record(actor, "updated", note);
+        self.record(actor, if routine { "progress" } else { "updated" }, note);
+        if routine {
+            return Ok(true);
+        }
         if reflect {
             self.request_retirement(actor)?;
         } else if !primary {
@@ -852,6 +878,14 @@ fn task_notice(
         ),
     };
     let legacy = legacy_task_text(task, &body, &instruction, separator);
+    let instruction = if matches!(content, Content::TaskAssigned { .. }) && address.thread.is_some()
+    {
+        format!(
+            "{instruction} For routine in-progress notes, use kanban update --routine when supported. Omit --routine for action, decisions, results, and uncertain importance."
+        )
+    } else {
+        instruction
+    };
     (
         agent_message::Envelope::new(
             key,
@@ -1868,6 +1902,7 @@ fn run_as(
             revision,
             state,
             note,
+            routine,
             reflect,
         } => {
             if reflect && state != Some(Status::Done) {
@@ -1878,7 +1913,35 @@ fn run_as(
                 .map(|note| text(&note, 6000, "an update note"))
                 .transpose()?;
             let task = edit(&path, id, revision, None, |task| {
-                task.update(&actor, state, note, reflect)
+                task.update(&actor, state, note, reflect, routine)
+            })?;
+            as_json(dispatch(&path, paths, server, task)?)
+        }
+        Command::Notify { id, revision, note } => {
+            let _lock = lock(id)?;
+            let note = text(&note, 6000, "a notification note")?;
+            let task = edit(&path, id, revision, None, |task| {
+                let primary = task.primary(&actor);
+                if !primary && !task.secondary(&actor) {
+                    return Err("only this task's current owners may notify".into());
+                }
+                if task.state == Status::Done {
+                    return Err("this task is complete".into());
+                }
+                if primary && task.executor.is_none() {
+                    return Err("this task has no Executor to notify".into());
+                }
+                task.record(&actor, "updated", Some(note));
+                task.notify(
+                    if primary {
+                        Destination::WindowSubagent
+                    } else {
+                        Destination::DirectionOwner
+                    },
+                    &actor,
+                    NoticeKind::Update(task.state),
+                );
+                Ok(true)
             })?;
             as_json(dispatch(&path, paths, server, task)?)
         }
@@ -1958,6 +2021,132 @@ mod task_list_tests {
     use super::*;
 
     #[test]
+    fn routine_progress_stays_on_card_and_actionable_updates_notify() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.json");
+        let direction = Uuid::new_v4();
+        let worker_thread = Uuid::new_v4();
+        let owner = Owner {
+            direction,
+            name: "Owner".into(),
+            session: String::new(),
+            node: Some("owner-host".into()),
+        };
+        let owner_actor = Actor {
+            role: ActorRole::Owner,
+            direction: Some(direction),
+            thread: Some(Uuid::new_v4()),
+            title: "Owner".into(),
+            node: owner.node.clone(),
+        };
+        let worker = Actor {
+            role: ActorRole::Worker,
+            direction: Some(direction),
+            thread: Some(worker_thread),
+            title: "Worker".into(),
+            node: Some("worker-host".into()),
+        };
+        let executor = Executor {
+            direction: Some(direction),
+            thread: worker_thread,
+            title: worker.title.clone(),
+            node: worker.node.clone(),
+        };
+        let mut task = create_task(
+            &path,
+            &owner_actor,
+            "Task",
+            "Details",
+            None,
+            Some((owner, None)),
+        )
+        .unwrap();
+        task.executor = Some(executor);
+        let (assignment, legacy) = task_notice(
+            &task,
+            NoticeKind::Assignment,
+            Uuid::new_v4(),
+            &owner_actor,
+            task.notice_address(Destination::WindowSubagent).unwrap(),
+        );
+        assert!(assignment.header.instruction.unwrap().contains("--routine"));
+        assert!(!legacy.contains("--routine"));
+        assert!(
+            task.update(&worker, Some(Status::InProgress), None, false, true)
+                .unwrap()
+        );
+        let state_notice = task.delivery.as_ref().unwrap().key;
+        assert!(task.mark_queued(state_notice));
+
+        assert!(
+            task.update(&worker, None, Some("Progress".into()), false, true)
+                .unwrap()
+        );
+        assert_eq!(task.delivery.as_ref().unwrap().key, state_notice);
+        assert!(task.pending_notices().next().is_none());
+        assert_eq!(task.history.last().unwrap().kind, "progress");
+        assert_eq!(
+            task.latest_update().unwrap().note.as_deref(),
+            Some("Progress")
+        );
+        assert!(
+            !task
+                .update(&worker, None, Some("Progress".into()), false, true)
+                .unwrap()
+        );
+        assert!(
+            task.update(&worker, None, Some("Progress".into()), false, false)
+                .unwrap()
+        );
+        assert_eq!(task.history.last().unwrap().kind, "updated");
+        assert!(notice_body(&task, task.delivery.as_ref().unwrap()).contains("Progress"));
+        assert_eq!(
+            task.delivery.as_ref().unwrap().to,
+            Destination::DirectionOwner
+        );
+
+        let mut legacy = task.clone();
+        legacy.delivery.as_mut().unwrap().body = None;
+        legacy.delivery.as_mut().unwrap().envelope = None;
+        state_file::update(&path, |board: &mut State| {
+            board.tasks.insert(legacy.id, legacy.clone());
+            Ok(())
+        })
+        .unwrap();
+        let resumed = edit(&path, legacy.id, legacy.revision, None, |task| {
+            task.update(&worker, None, Some("Later progress".into()), false, true)
+        })
+        .unwrap();
+        assert_eq!(resumed.pending_notices().count(), 1);
+        assert!(
+            notice_body(&resumed, resumed.delivery.as_ref().unwrap())
+                .contains("The task has an update.")
+        );
+
+        assert!(
+            task.update(
+                &worker,
+                Some(Status::Blocked),
+                Some("Decision needed".into()),
+                false,
+                true
+            )
+            .unwrap()
+        );
+        assert!(notice_body(&task, task.delivery.as_ref().unwrap()).contains("Decision needed"));
+        assert_eq!(task.pending_notices().count(), 2);
+        assert!(
+            task.update(&owner_actor, None, Some("Proceed".into()), false, true)
+                .unwrap()
+        );
+        assert_eq!(
+            task.delivery.as_ref().unwrap().to,
+            Destination::WindowSubagent
+        );
+        assert!(notice_body(&task, task.delivery.as_ref().unwrap()).contains("Proceed"));
+    }
+
+    #[test]
     fn direct_owner_can_submit_and_close_own_work_without_executor_notices() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("board.json");
@@ -1986,7 +2175,7 @@ mod task_list_tests {
         .unwrap();
         actor.direction = Some(Uuid::new_v4());
         assert!(
-            task.update(&actor, Some(Status::InProgress), None, false)
+            task.update(&actor, Some(Status::InProgress), None, false, false)
                 .is_err()
         );
         actor.direction = Some(direction);
@@ -1999,7 +2188,7 @@ mod task_list_tests {
             (Status::Done, Some("Accepted")),
         ] {
             assert!(
-                task.update(&actor, Some(state), note.map(str::to_owned), false)
+                task.update(&actor, Some(state), note.map(str::to_owned), false, false)
                     .unwrap()
             );
             assert_eq!(task.state, state);
@@ -2055,7 +2244,7 @@ mod task_list_tests {
         })
         .unwrap();
         assert!(
-            task.update(&owner_actor, Some(Status::InProgress), None, false)
+            task.update(&owner_actor, Some(Status::InProgress), None, false, false)
                 .is_err()
         );
         assert!(
@@ -2063,6 +2252,7 @@ mod task_list_tests {
                 &executor_actor,
                 Some(Status::Review),
                 Some("Result".into()),
+                false,
                 false
             )
             .is_err()
@@ -2099,14 +2289,21 @@ mod task_list_tests {
             Some(Status::Blocked),
             Some("Need input".into()),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(
             json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "owner-host"
         );
-        task.update(&owner_actor, None, Some("Proceed this way".into()), false)
-            .unwrap();
+        task.update(
+            &owner_actor,
+            None,
+            Some("Proceed this way".into()),
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
             "executor-host"
@@ -2116,10 +2313,11 @@ mod task_list_tests {
             Some(Status::InProgress),
             Some("Resume".into()),
             false,
+            false,
         )
         .unwrap();
         assert_eq!(task.state, Status::Todo);
-        task.update(&executor_actor, None, Some("Verified".into()), false)
+        task.update(&executor_actor, None, Some("Verified".into()), false, false)
             .unwrap();
         assert_eq!(
             json!(shared::remote_notice(&task, task.delivery.as_ref().unwrap()).unwrap())["node"],
@@ -2130,6 +2328,7 @@ mod task_list_tests {
             Some(Status::Review),
             Some("Reviewing the submitted result".into()),
             false,
+            false,
         )
         .unwrap();
         assert!(
@@ -2137,6 +2336,7 @@ mod task_list_tests {
                 &executor_actor,
                 Some(Status::Done),
                 Some("Close".into()),
+                false,
                 false
             )
             .is_err()
@@ -2146,6 +2346,7 @@ mod task_list_tests {
             Some(Status::Done),
             Some("Accepted".into()),
             true,
+            false,
         )
         .unwrap();
         assert!(task.retirement_pending());

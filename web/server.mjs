@@ -40,13 +40,20 @@ import { Favorites } from './favorites.mjs';
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
-  'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-fold.js', 'message-tools.js',
+  'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
   'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-viewport.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
 const diagramLibrary = '/vendor/mermaid.js';
+const diagramAssets = new Set([diagramRenderer, diagramScript, diagramLibrary]);
+const shellEntries = new Map([['/', '/app.js'], [browserSignIn, '/browser-sign-in.js']]);
+const shellStartupSource = (await readFile(new URL('public/shell-startup.js', import.meta.url), 'utf8')).trim();
+const startupScript = (recovery) => '(' + shellStartupSource + ')(' + (recovery ? JSON.stringify(recovery) : '') + ');';
+const shellStartup = startupScript();
+const integrity = (data) => 'sha256-' + createHash('sha256').update(data).digest('base64');
+const shellStartupPolicy = " '" + integrity(shellStartup) + "'";
 const loopbackHosts = ['localhost', '127.0.0.1'];
 const catalogMutations = new Set([
   'acknowledge-done', 'add-subdirection', 'answer-chat-question', 'close-target', 'create', 'create-session', 'exit-terminal-mode', 'interrupt', 'kanban-call', 'launch', 'move-agent-with-handoff',
@@ -89,14 +96,14 @@ const assets = new Map([
   [diagramLibrary, ['node_modules/mermaid/dist/mermaid.min.js', 'text/javascript; charset=utf-8']],
 ]);
 
-function security(res) {
+function security(res, scriptHash = '') {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('X-Frame-Options', 'DENY');
   const mdnContent = 'https://raw.githubusercontent.com/mdn/content/main/files/ https://raw.githubusercontent.com/mdn/translated-content/main/files/';
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'" + scriptHash + "; style-src 'self' 'unsafe-inline'; "
     + "img-src 'self' data: https:; "
     + "connect-src 'self' https://api.github.com/repos/ https://docs.github.com/api/article/body " + mdnContent + "; "
     + "frame-src https: http:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
@@ -153,6 +160,10 @@ async function cachedAssets(locale, palettes, app) {
     .replaceAll('WORKBENCH_THEME_DARK', sidebarPalettes.dark.paper));
   const signIn = loaded.get(browserSignIn);
   signIn.data = Buffer.from(renderDocument(signIn.data.toString(), locale));
+  for (const path of shellEntries.keys()) {
+    const page = loaded.get(path);
+    page.data = Buffer.from(page.data.toString().replace('WORKBENCH_SHELL_STARTUP', () => shellStartup));
+  }
   const reset = loaded.get('/reset.css');
   const normalize = await readFile(new URL('node_modules/modern-normalize/modern-normalize.css', import.meta.url));
   reset.data = Buffer.concat([normalize, Buffer.from('\n'), reset.data]);
@@ -200,6 +211,15 @@ async function cachedAssets(locale, palettes, app) {
     const asset = loaded.get(path);
     asset.data = Buffer.from(asset.data.toString().replaceAll('WORKBENCH_CACHE_VERSION', version));
   }
+  for (const [path, entry] of shellEntries) {
+    const page = loaded.get(path);
+    const script = loaded.get(entry);
+    page.data = Buffer.from(page.data.toString().replace('WORKBENCH_ENTRY_INTEGRITY', integrity(script.data)));
+    script.startupRecovery = Buffer.from(startupScript({
+      title: messages.shellLoadFailed, description: messages.shellTryAgain, retry: messages.shellRetry,
+    }));
+  }
+  for (const asset of loaded.values()) asset.version = version;
   return loaded;
 }
 
@@ -856,13 +876,13 @@ export async function startServer({ local, localName, store, listen, origin, cer
   }
 
   async function handle(req, res) {
-    security(res);
     const request = new URL(req.url, url);
     const path = request.pathname;
     const method = req.method;
+    const assetPath = workspacePathPattern.test(path) ? '/' : path;
+    security(res, method === 'GET' && shellEntries.has(assetPath) ? shellStartupPolicy : '');
     if (method === 'GET' && path === '/healthz') return json(res, { ok: true });
     const event = auditRoute(path, method);
-    const assetPath = workspacePathPattern.test(path) ? '/' : path;
     const staticAsset = method === 'GET' && staticFiles.has(assetPath);
     const policy = browserRequestPolicy(path, method, staticAsset);
     res.once('finish', () => traffic.observe(policy.route, res.statusCode));
@@ -876,6 +896,12 @@ export async function startServer({ local, localName, store, listen, origin, cer
     limits.consume('http.client.' + policy.bucket, client, policy.client);
     if (staticAsset) {
       const file = staticFiles.get(assetPath);
+      const requestedVersion = request.searchParams.get('v');
+      const versionedCode = /^(?:text\/javascript|text\/css);/.test(file.type) && !diagramAssets.has(assetPath);
+      const stale = versionedCode && /^[a-f0-9]{16}$/.test(requestedVersion) && requestedVersion !== file.version;
+      // A document from before startup recovery was introduced can still load this entry.
+      const data = stale ? file.startupRecovery : file.data;
+      if (!data) throw new Failure(409, 'This Workbench asset belongs to another version.');
       if (path === diagramRenderer) {
         // This frame has an opaque origin even when its URL is opened directly.
         res.removeHeader('X-Frame-Options');
@@ -887,8 +913,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (path.startsWith('/manifest') || path === '/icon-192.png' || path === '/icon-512.png') {
         res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       }
-      res.writeHead(200, { 'content-type': file.type, 'content-length': file.data.length });
-      return res.end(file.data);
+      res.writeHead(200, { 'content-type': file.type, 'content-length': data.length,
+        'x-workbench-asset-version': file.version });
+      return res.end(data);
     }
 
     if (path === '/node/enroll' && method === 'POST') {

@@ -1,6 +1,6 @@
 import { activityStatus, bindTextareaEnter, button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction, isCurrent, changed }) {
+export function confirmationBoard({ t, read, items: initialItems, update, openAgent, canSkip, taskAction, isCurrent, changed, formatTime }) {
   const panel = make('div', 'confirmation-board');
   const list = make('div', 'confirmation-list');
   const alert = make('p', 'message-error');
@@ -43,6 +43,14 @@ export function confirmationBoard({ t, read, items: initialItems, update, openAg
     summary.dataset.confirmationControl = 'summary';
     const labels = make('div', 'confirmation-title');
     labels.append(make('b', '', item.title), make('small', '', requester.title));
+    if (Number.isSafeInteger(item.createdAt) && item.createdAt > 0) {
+      const date = new Date(item.createdAt);
+      if (Number.isFinite(date.valueOf())) {
+        const time = make('time', 'confirmation-created', t('confirmationRequestedAt', { time: formatTime(date) }));
+        time.dateTime = date.toISOString();
+        labels.append(time);
+      }
+    }
     summary.append(labels);
     if (waiting) summary.append(make('span', 'confirmation-awaiting', t('confirmationDeliveryPending')));
     else if (keepSettled) summary.append(make('span', 'confirmation-status',

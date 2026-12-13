@@ -1,3 +1,4 @@
+import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 const completionKey = (node, id, pane) => JSON.stringify([node, id, pane]);
@@ -48,6 +49,7 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   const updateBadge = byId('navigation-update-badge');
   const badge = byId('notification-count');
   const popover = byId('notification-center');
+  const sheet = mountSheet(popover);
   const list = byId('notification-list');
   const clear = byId('notification-clear');
   const banner = byId('toast');
@@ -61,14 +63,9 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
   let current;
   let timeout;
 
-  const centerOpen = () => popover.matches(':popover-open');
   const canPresent = (item) => Boolean(item && (item.feedback || items.get(item.key) === item));
 
-  function hide() {
-    if (centerOpen()) popover.hidePopover();
-  }
-
-  function renderVisibility() { banner.hidden = !current || centerOpen(); }
+  function renderVisibility() { banner.hidden = !current || sheet.isOpen; }
 
   function present(item) {
     clearTimeout(timeout);
@@ -91,7 +88,7 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
 
   function activate(item) {
     if (!item?.action || item.busy || items.get(item.key) !== item) return;
-    hide();
+    sheet.close();
     item.action();
   }
 
@@ -142,20 +139,8 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
     render();
   }
 
-  function place() {
-    const { bottom, right, width } = trigger.getBoundingClientRect();
-    if (!width) return hide();
-    const popoverWidth = Math.min(330, innerWidth - 16);
-    popover.style.setProperty('--notice-top', bottom + 5 + 'px');
-    popover.style.setProperty('--notice-left', Math.min(innerWidth - popoverWidth - 8, Math.max(8, right - popoverWidth)) + 'px');
-  }
-
-  popover.addEventListener('beforetoggle', ({ newState }) => { if (newState === 'open') place(); });
-  popover.addEventListener('toggle', ({ newState }) => {
-    trigger.setAttribute('aria-expanded', String(newState === 'open'));
-    renderVisibility();
-  });
-  new ResizeObserver(() => { if (centerOpen()) place(); }).observe(trigger.closest('.home-bar'));
+  sheet.bind(trigger, () => sheet.open({ anchor: trigger, adaptive: true }));
+  popover.addEventListener('toggle', renderVisibility);
   bannerAction.addEventListener('click', () => activate(current));
   updateTrigger.addEventListener('click', () => activate(items.get(updateKey)));
   dismiss.addEventListener('click', showNext);
@@ -191,13 +176,13 @@ export function mountNotifications(root, { t, openAgent, reloadApp }) {
       if (added.length || changed) render();
     },
     readAgent(node, id, pane) { if (drop(completionKey(node, id, pane))) render(); },
-    hide,
+    hide: sheet.close,
     resetAccount() {
       completions.reset();
       for (const item of items.values()) if (!item.public) drop(item.key);
       pending = pending.filter((notice) => !notice.feedback);
       if (current?.feedback) present();
-      hide();
+      sheet.close();
       render();
     },
   };

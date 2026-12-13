@@ -1,3 +1,4 @@
+import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 export function matchesSelection(selected, value) {
@@ -11,39 +12,26 @@ export function changeSelection(selected, value) {
 
 export function mountStateFilters(root, { showAll, onChange }) {
   const trigger = root.querySelector('.state-filter-trigger');
-  const popover = root.querySelector('.state-filter-popover');
+  const sheet = mountSheet(root.querySelector('#state-filter-popover'));
+  const options = root.querySelector('.state-filter-options');
   let signature;
   let controls = new Map();
   let resets = new Map();
 
-  function close() {
-    if (popover.matches(':popover-open')) popover.hidePopover();
-  }
-
-  function place() {
-    const { right, bottom } = trigger.getBoundingClientRect();
-    popover.style.setProperty('--filter-anchor', right + 'px');
-    popover.style.setProperty('--filter-top', bottom + 5 + 'px');
-  }
-
-  popover.addEventListener('beforetoggle', ({ newState }) => { if (newState === 'open') place(); });
-  popover.addEventListener('toggle', ({ newState }) => {
-    trigger.setAttribute('aria-expanded', String(newState === 'open'));
-  });
-  new ResizeObserver(() => { if (popover.matches(':popover-open')) place(); }).observe(trigger.parentElement.parentElement);
+  sheet.bind(trigger, () => sheet.open({ anchor: trigger, menu: true, adaptive: true }));
   return {
-    close,
+    close: sheet.close,
     reset() {
-      close();
+      sheet.close();
       signature = undefined;
       controls.clear();
       resets.clear();
-      popover.replaceChildren();
+      options.replaceChildren();
       trigger.removeAttribute('data-filtered');
     },
     setVisible(visible) {
       root.hidden = !visible;
-      if (!visible) close();
+      if (!visible) sheet.close();
     },
     render(groups) {
       const next = JSON.stringify(groups.map(({ key, label, entries }) => [key, label,
@@ -54,7 +42,7 @@ export function mountStateFilters(root, { showAll, onChange }) {
         const activeReset = document.activeElement?.dataset.filterReset;
         controls = new Map();
         resets = new Map();
-        popover.replaceChildren();
+        options.replaceChildren();
         for (const { key, label, entries } of groups) {
           const section = make('div', 'filter-section');
           section.setAttribute('role', 'group');
@@ -69,7 +57,7 @@ export function mountStateFilters(root, { showAll, onChange }) {
           section.append(header);
           for (const { state, name } of entries) {
             const id = key + '/' + state;
-            const toggle = button('', 'filter-option', () => onChange(key, state));
+            const toggle = button('', 'sheet-row filter-option', () => onChange(key, state));
             const dot = make('span', 'state-dot');
             const count = make('b', 'filter-count');
             toggle.dataset.filter = state;
@@ -79,7 +67,7 @@ export function mountStateFilters(root, { showAll, onChange }) {
             section.append(toggle);
             controls.set(id, { toggle, dot, count });
           }
-          popover.append(section);
+          options.append(section);
         }
         (controls.get(active)?.toggle || resets.get(activeReset))?.focus({ preventScroll: true });
       }

@@ -1522,6 +1522,83 @@ mod tests {
     }
 
     #[test]
+    fn routine_progress_is_local_to_the_card_across_nodes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let paths = Paths {
+            state_dir: root.join("state"),
+            config_dir: root.join("config"),
+            cache_dir: root.join("cache"),
+            runtime_dir: root.join("run"),
+        };
+        let id =
+            create_operator_task(&paths, "Remote task", "Details", Uuid::new_v4()).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+        let owner_direction = Uuid::new_v4();
+        let worker_direction = Uuid::new_v4();
+        let worker_thread = Uuid::new_v4();
+        let inbox = json!({"role":"inbox","title":"Inbox"});
+        let owner = json!({"role":"owner","node":"owner-host","direction":owner_direction,"thread":Uuid::new_v4(),"title":"Owner"});
+        let worker = json!({"role":"worker","node":"worker-host","direction":worker_direction,"thread":worker_thread,"title":"Worker"});
+        let call = |value: Value| run_bridge(&paths, &value.to_string()).unwrap();
+        let pending = || call(json!({"mode":"pending"}))["deliveries"].clone();
+        let run = |actor: &Value, command: Value| {
+            call(json!({"mode":"run","actor":actor,"command":command}))
+        };
+
+        call(
+            json!({"mode":"run","actor":inbox,"command":{"command":"assign","id":id,"revision":1,"direction":owner_direction,"node":"owner-host"},"owner":{"node":"owner-host","direction":owner_direction,"name":"Owner"}}),
+        );
+        call(json!({"mode":"ack","task":id,"key":pending()[0]["key"]}));
+        call(
+            json!({"mode":"run","actor":owner,"command":{"command":"delegate","id":id,"revision":2,"pane":"%5","node":"worker-host"},"executor":{"node":"worker-host","direction":worker_direction,"thread":worker_thread,"title":"Worker"}}),
+        );
+        call(json!({"mode":"ack","task":id,"key":pending()[0]["key"]}));
+        run(
+            &worker,
+            json!({"command":"update","id":id,"revision":3,"state":"in-progress"}),
+        );
+        call(json!({"mode":"ack","task":id,"key":pending()[0]["key"]}));
+
+        let task = run(
+            &worker,
+            json!({"command":"update","id":id,"revision":4,"routine":true,"note":"Routine"}),
+        );
+        assert_eq!(task["revision"], 5);
+        assert_eq!(
+            task["history"].as_array().unwrap().last().unwrap()["kind"],
+            "progress"
+        );
+        assert_eq!(pending(), json!([]));
+        run(
+            &worker,
+            json!({"command":"update","id":id,"revision":5,"note":"Routine"}),
+        );
+        assert_eq!(pending().as_array().unwrap().len(), 1);
+        assert_eq!(pending()[0]["node"], "owner-host");
+        assert!(pending()[0]["body"].as_str().unwrap().contains("Routine"));
+        let reminder = run(
+            &worker,
+            json!({"command":"notify","id":id,"revision":6,"note":"Routine"}),
+        );
+        assert_eq!(reminder["revision"], 7);
+        assert_eq!(pending().as_array().unwrap().len(), 2);
+        assert!(pending()[1]["body"].as_str().unwrap().contains("Routine"));
+        run(
+            &worker,
+            json!({"command":"update","id":id,"revision":7,"state":"blocked","routine":true,"note":"Decision needed"}),
+        );
+        assert_eq!(pending().as_array().unwrap().len(), 3);
+        assert!(
+            pending()[2]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Decision needed")
+        );
+    }
+
+    #[test]
     fn one_board_checks_the_assigned_machine_and_retries_the_same_delivery() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();

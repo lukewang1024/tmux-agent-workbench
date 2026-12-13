@@ -37,8 +37,13 @@ When you receive a new Workbench Task assignment, open it with
 on the card assigned to you. Submit finished
 work with an evidence note so the Owner can move it to `review` and close it.
 Mark blockers as `blocked` with the next
-required action. Updates notify the Owner recorded on the shared card,
-including when that Owner runs on another machine.
+required action. Record routine in-progress notes with `kanban update ID
+--revision REV --routine --note 'Progress'`. Omit `--routine` for an action,
+decision, result, or update whose importance is unclear. Those updates notify
+the Owner on the shared card, including an Owner on another machine. Request
+decisions with `direction confirmations request`. Use `kanban notify ID
+--revision REV --note 'Action needed'` for an immediate reminder, including a
+repeated note.
 
 When a turn produces a result or a blocker, record it on the card. A task
 update notice carries the other participant's change. Act on any new

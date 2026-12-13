@@ -38,6 +38,7 @@ if (argv[0] === 'queue') {
     if (!command.trimStart().startsWith(process.env.WB_FIXTURE_DIRECTION_CORE + ' kanban assign ')) {
       throw new Error('Refusing to signal a process other than the fixture Kanban assign');
     }
+    appendFileSync(join(root, 'queue.jsonl'), JSON.stringify(argv) + '\n');
     process.kill(parent, 'SIGKILL');
     process.exit(0);
   }
@@ -194,9 +195,17 @@ def main():
         queue_check = root / 'dispatch-check'
         queue_check.write_text(f'#!/bin/sh\nexec {node} {shlex.quote(str(root / "dispatch-check.js"))} "$@"\n')
         queue_check.chmod(0o700)
+        (root / 'queued-notice.mjs').touch()
         (root / 'dispatch-check.js').write_text(r"""
+const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
-const { join } = require('node:path');
+const { basename, join } = require('node:path');
+if (basename(process.argv[2]) === 'queued-notice.mjs') {
+  const [, , , thread, digest] = process.argv;
+  const entries = readFileSync(join(__dirname, 'queue.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  process.exit(entries.some((entry) => entry[2] === thread
+    && createHash('sha256').update(entry[4]).digest('hex') === digest) ? 0 : 1);
+}
 let queue = {};
 try { queue = JSON.parse(readFileSync(join(__dirname, 'dispatch-queue-' + process.argv[4]), 'utf8')); }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -1094,13 +1103,16 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert task['revision'] == previous_revision + 1 and task['history'][-1]['kind'] == 'assigned'
                 assert task['state'] == 'todo' and task['owner']['direction'] == primary['direction']
                 assert task['delivery']['queuedAt'] is None and task['executor'] is None
-                assert not task_notices(task_id)
-                task = success(actor(inbox, 'kanban', 'dispatch', task_id))
+                queued = task_notices(task_id)
+                assert len(queued) == 1
+                task = success(actor(inbox, 'kanban', 'dispatch', task_id,
+                                     env={'TMUX_AGENT_WORKBENCH_WEB_DIR': str(root)}))
                 assert task['delivery']['queuedAt']
-                header, body = parse_message(task_notices(task_id)[0][4])
+                assert task_notices(task_id) == queued, 'A retry must acknowledge the existing queue entry'
+                header, body = parse_message(queued[0][4])
                 assert header['id'] == persisted['id'] == task['delivery']['key']
                 assert body == persisted['body'] and header['task']['revision'] == task['revision']
-                print('PASS Kanban survives SIGKILL during assignment and retries the saved notification')
+                print('PASS Kanban acknowledges an already queued notification after SIGKILL without sending it twice')
                 assert success(actor(expert, 'kanban', 'show', task_id)) == task
                 failure(actor(sibling, 'kanban', 'show', task_id), 'task not found')
                 failure(change(sibling, 'update', task, '--note', 'unrelated edit'), 'current owners')

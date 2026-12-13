@@ -71,7 +71,7 @@ test('task details preserve the Executor link and let an administrator adjust st
   const page = await browser.newPage({ serviceWorkers: 'block' });
   const executor = { title: 'Stopped Executor', thread: randomUUID(), node: 'local' };
   let task = { id: 72, title: 'Count rows', revision: 3, state: 'in-progress', owner: { name: 'Owner', direction: randomUUID() },
-    executor, history: [] };
+    executor, history: [{ kind: 'progress', actor: 'Executor', state: 'in-progress', note: 'Routine progress' }] };
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/session') return route.continue();
@@ -96,6 +96,7 @@ test('task details preserve the Executor link and let an administrator adjust st
   });
   await page.goto(origin + '/kanban/72');
   const taskDialog = page.locator('#kanban-task-dialog');
+  await taskDialog.locator('.kanban-latest-update').getByText('Routine progress', { exact: true }).waitFor();
   await taskDialog.getByRole('link', { name: /Stopped Executor/ }).click();
   const overlay = page.locator('#overlay');
   await overlay.getByText('Archived acceptance evidence', { exact: true }).waitFor();
@@ -241,6 +242,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await page.locator('#groups').getByText('Working agent', { exact: true }).waitFor();
     const filterSlot = page.locator('#workspace-actions #state-filter-slot');
     const filterTrigger = filterSlot.locator('#state-filter-trigger');
+    const closeFilter = filterSlot.getByRole('button', { name: 'Close dialog', exact: true });
     await filterTrigger.tap();
     const filter = filterSlot.locator('[data-filter="working"]:visible');
     assert.equal(await filter.getAttribute('aria-pressed'), 'false');
@@ -251,7 +253,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await filter.tap();
     await filtered;
     assert.equal(await filter.getAttribute('aria-pressed'), 'true');
-    if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
+    await closeFilter.tap();
 
     await page.locator('#modules').tap();
     const menu = page.locator('#sheet-body');
@@ -277,7 +279,7 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await review.tap();
     assert.equal(await review.getAttribute('aria-pressed'), 'true');
     await review.tap();
-    if (await filterTrigger.getAttribute('aria-expanded') === 'true') await filterTrigger.tap();
+    await closeFilter.tap();
     await openBoard.tap();
 
     const laneNames = () => page.locator('.kanban-lane:not([hidden])').evaluateAll((lanes) => lanes.map((lane) => lane.dataset.state));
@@ -340,12 +342,12 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await filterTrigger.tap();
     await filterSlot.getByRole('group', { name: 'Machines', exact: true })
       .getByRole('button', { name: 'Fixture', exact: true }).tap();
-    await filterTrigger.tap();
+    await closeFilter.tap();
     await page.reload();
     await filterTrigger.tap();
     assert.equal(await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).getAttribute('aria-pressed'), 'true');
     await filterSlot.getByRole('button', { name: 'Fixture', exact: true }).tap();
-    await filterTrigger.tap();
+    await closeFilter.tap();
 
     tasks = [{ id: 7, state: 'review', title: 'Review only' }];
     await page.locator('#modules').tap();
@@ -404,6 +406,8 @@ for (const mobile of [false, true]) {
     const act = (control) => mobile ? control.tap() : control.click();
     const trigger = page.locator('#state-filter-trigger');
     const popover = page.locator('#state-filter-popover');
+    const closeFilter = () => mobile ? act(popover.getByRole('button', { name: '关闭弹窗', exact: true }))
+      : page.keyboard.press('Escape');
     const option = (key) => popover.locator('[data-filter-key="' + key + '"]');
     const reset = (group) => popover.locator('[data-filter-reset="' + group + '"]');
     const chosen = () => popover.locator('.filter-option[aria-pressed="true"]').evaluateAll((items) =>
@@ -413,13 +417,13 @@ for (const mobile of [false, true]) {
     const row = (name) => agentRows.getByText(name, { exact: true });
     const visibleTasks = () => taskRows.evaluateAll((rows) => rows.map(({ dataset }) => dataset.task));
     async function switchTo(name) {
-      if (await popover.isVisible()) await act(trigger);
+      if (await popover.isVisible()) await closeFilter();
       await act(page.locator('#modules'));
       await act(page.locator('#sheet-body').getByRole('button', { name, exact: true }));
       await act(trigger);
     }
     async function expectResetLayout(height) {
-      const bounds = await popover.boundingBox();
+      const bounds = await popover.locator('.sheet').boundingBox();
       assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= (mobile ? 320 : 1440));
       for (const group of ['machine', 'state', 'message']) {
         const button = reset(group);
@@ -436,12 +440,28 @@ for (const mobile of [false, true]) {
     assert.equal(await trigger.getAttribute('data-filtered'), null);
     if (mobile) await act(trigger);
     else await trigger.press('Enter');
+    assert.equal(await popover.getAttribute('data-presentation'), mobile ? 'bottom' : 'anchored');
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
+    if (mobile) {
+      assert.equal(await popover.evaluate((dialog) => dialog.matches(':modal')), true);
+      const box = await popover.locator('.sheet').boundingBox();
+      assert.ok(Math.abs(box.y + box.height - 900) < 1);
+    } else {
+      assert.equal(await popover.evaluate((dialog) => dialog.matches(':popover-open')), true);
+      await page.keyboard.press('End');
+      assert.equal(await option('message/unsent').evaluate((button) => button === document.activeElement), true);
+      await act(trigger);
+      await popover.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      await trigger.press('Enter');
+    }
     assert.deepEqual(await chosen(), []);
     assert.equal(await reset('state').textContent(), mobile ? '显示全部' : 'Show all');
     assert.equal(await reset('state').getAttribute('aria-disabled'), 'true');
     await expectResetLayout(34);
     if (mobile) {
-      await act(trigger);
+      await closeFilter();
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       await act(page.locator('#modules'));
       await act(page.locator('#settings-trigger'));
       const preference = page.getByRole('checkbox', { name: '放大触屏按钮' });
@@ -1580,8 +1600,9 @@ for (const mobile of [false, true]) {
     { skip: !playwright, timeout: 30_000 }, async (t) => {
       const { origin, browser } = await fixture(t);
       const id = '01944000-1111-7777-aaaa-555555555555';
-      const requester = { title: 'Task owner', thread: id };
-      const confirmation = { id, title: 'Check the source', message: 'Can we proceed?', participants: [requester] };
+      const requester = { title: 'Task owner ' + 'long-name'.repeat(20), thread: id };
+      const confirmation = { id, title: 'Check the source', message: 'Can we proceed?', participants: [requester],
+        createdAt: Date.parse('2026-01-01T12:00:03Z') };
       const task = { id: 10, state: 'blocked', title: 'Review the task' };
       const options = {
         viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
@@ -1639,6 +1660,8 @@ for (const mobile of [false, true]) {
       await page.goto(origin + '/kanban/10');
       const summary = row.locator('summary');
       await summary.getByText('Awaiting answer').waitFor();
+      assert.equal(await summary.locator('time').getAttribute('datetime'), '2026-01-01T12:00:03.000Z');
+      assert.equal(await summary.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
       if (mobile) await summary.tap();
       else await summary.press('Enter');
       const input = row.getByRole('textbox', { name: 'Your answer' });
@@ -1676,6 +1699,7 @@ for (const mobile of [false, true]) {
 
       await page.reload();
       await summary.getByText('Answered', { exact: true }).waitFor();
+      assert.equal(await summary.locator('time').getAttribute('datetime'), '2026-01-01T12:00:03.000Z');
       await summary.click();
       await row.getByText('Proceed', { exact: true }).waitFor();
       assert.equal(await dialog.locator('#kanban-task-body').evaluate((body) => body.scrollWidth <= body.clientWidth), true);
@@ -1729,7 +1753,8 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       { id: 5, role: 'workbench', text: 'Confirmed by the executor.', time, workbench: { kind: 'report', title: 'Verifier' } },
       { id: 7, role: 'user', text: 'An older message without timing' },
     ];
-    const turnTimings = [{ id: 4, time: Date.parse(time), durationMs: 134120 }, { id: 6, time: Date.parse(time), durationMs: 820 }];
+    const turnTimings = [{ id: 4, time: Date.parse(time), durationMs: 134120 }, { id: 6, time: Date.parse(time), durationMs: 820 },
+      { id: 8, time: Date.parse(time), durationMs: 1000 }, { id: 9, time: Date.parse(time), durationMs: 2000 }];
     for (const mobile of [false, true]) {
       const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 },
         isMobile: mobile, hasTouch: mobile, timezoneId: 'UTC', serviceWorkers: 'block' });
@@ -1755,13 +1780,15 @@ test('chat shows message times and one elapsed footer per completed or stopped t
       const rows = page.locator('#messages > [data-history-id]');
       const row = (id) => page.locator('#messages > [data-history-id="' + id + '"]');
       await row(7).waitFor();
-      assert.deepEqual(await rows.evaluateAll((items) => items.map((item) => item.dataset.historyId)), ['1', '2', '3', '4', '5', '6', '7']);
+      assert.deepEqual(await rows.evaluateAll((items) => items.map((item) => item.dataset.historyId)), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
+      assert.equal(await row(8).isHidden(), true);
+      assert.equal(await row(9).isHidden(), true);
       assert.equal(await row(1).locator('time').getAttribute('datetime'), time);
       assert.equal(await row(5).locator('.message-meta > time').getAttribute('datetime'), time);
       assert.equal(await row(7).locator('time').count(), 0);
       assert.match(await row(4).innerText(), /Worked for 2m 14s/);
       assert.match(await row(6).innerText(), /Stopped\s*Worked for <1s/);
-      assert.equal(await page.locator('#messages .turn-timing').count(), 2);
+      assert.equal(await page.locator('#messages .turn-timing:visible').count(), 2);
       assert.equal(await row(2).locator('time').count(), 0);
       const overlay = page.locator('#overlay');
       const drawer = overlay.locator(':scope[data-drawer][open] > .sheet');
@@ -2583,6 +2610,7 @@ test('original confirmation messages load older context and Back restores the sa
   const openAndReturn = async (panel, useBrowserBack, sourceId) => {
     const summary = panel.locator('.confirmation-item summary');
     await summary.getByText(confirmation.title).waitFor();
+    assert.equal(await summary.locator('time').getAttribute('datetime'), '2026-01-01T12:00:03.000Z');
     if (await panel.locator('.confirmation-item').getAttribute('open') === null) await summary.click();
     const draft = panel.getByRole('textbox', { name: 'Your answer' });
     await draft.fill('Draft answer to keep');
@@ -2592,6 +2620,7 @@ test('original confirmation messages load older context and Back restores the sa
     const request = original.locator('.confirmation-context-card');
     await request.getByRole('heading', { name: confirmation.title }).waitFor();
     assert.equal(await request.getByText(confirmation.message, { exact: true }).isVisible(), true);
+    assert.equal(await request.locator('time').getAttribute('datetime'), '2026-01-01T12:00:03.000Z');
     assert.equal(await request.evaluate((element) => document.activeElement === element), true);
     await request.getByRole('button', { name: 'Open task #10', exact: true }).click();
     await kanban.getByRole('heading', { name: task.title, exact: true }).waitFor();
@@ -2796,7 +2825,7 @@ test('workspace search groups records and opens Kanban tasks from every page', {
 
       await page.locator('#state-filter-trigger').click();
       await page.locator('#state-filter-popover [data-filter-key="machine/remote"]').click();
-      await page.locator('#state-filter-trigger').click();
+      await page.keyboard.press('Escape');
       const scopedIndex = page.waitForResponse((response) => {
         const url = new URL(response.url());
         return url.pathname === '/api/kanban/index' && url.searchParams.get('node') === 'remote';
@@ -2840,7 +2869,8 @@ for (const mobile of [false, true]) {
     const confirmation = (confirmationId, title) => ({
       id: confirmationId, title, message: 'Please verify the input.', taskId: 21, participants: [requester],
     });
-    const remoteRequest = { ...confirmation(id(7), 'Remote request'), node: 'executor-node' };
+    const remoteRequest = { ...confirmation(id(7), 'Remote request'), node: 'executor-node',
+      createdAt: Date.parse('2026-01-01T12:00:03Z') };
     const localRequest = confirmation(id(8), 'Legacy request');
     const sharedActivity = { ...confirmation(id(9), 'Shared remote activity'), sharedTask: true };
     const legacyActivity = confirmation(id('a'), 'Legacy remote activity');
@@ -2899,7 +2929,7 @@ for (const mobile of [false, true]) {
       await page.locator('#state-filter-trigger').click();
       const machines = page.locator('#state-filter-popover').getByRole('group', { name: 'Machines', exact: true });
       await machines.getByRole('button', { name, exact: true }).click();
-      await page.locator('#state-filter-trigger').click();
+      await page.keyboard.press('Escape');
     };
     const openAgent = async (node, target, action) => {
       const history = page.waitForRequest((request) => {
@@ -2978,6 +3008,7 @@ for (const mobile of [false, true]) {
 
       await page.goto(origin + '/tasks/21');
       const remoteItem = detail.locator('.confirmation-item').filter({ hasText: 'Remote request' });
+      assert.equal(await remoteItem.locator('time').getAttribute('datetime'), '2026-01-01T12:00:03.000Z');
       await remoteItem.locator('summary').click();
       await remoteItem.getByRole('textbox', { name: 'Your answer' }).fill('Approved');
       await remoteItem.getByRole('button', { name: 'Submit answer' }).click();
@@ -2990,6 +3021,7 @@ for (const mobile of [false, true]) {
       await detail.locator('.confirmation-item[open]').getByText('Remote request', { exact: true }).waitFor();
       assert.equal(new URL(page.url()).pathname, '/tasks/21');
       const legacyItem = detail.locator('.confirmation-item').filter({ hasText: 'Legacy request' });
+      assert.equal(await legacyItem.locator('time').count(), 0);
       await legacyItem.locator('summary').click();
       await openAgent('local', localRequester, () => legacyItem.getByRole('button', { name: 'Open original message' }).click());
       assert.deepEqual(errors, []);
@@ -3745,6 +3777,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
     await desktop.locator('#chat-header-terminal').click();
     await enable(side).waitFor();
+    await desktop.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
     await checkInputLayout(side, false);
 
     const expected = [
@@ -6418,6 +6451,7 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       state = 'done';
       await page.waitForFunction(() => document.querySelector('#notification-count').textContent === '1');
       await trigger.click();
+      assert.equal(await center.getAttribute('data-presentation'), mobile ? 'bottom' : 'anchored');
       const rows = list.locator('.notification-row');
       assert.equal(await rows.count(), 1);
       assert.match(await rows.first().innerText(), /Verify upgrade/);
@@ -6433,7 +6467,10 @@ test('Main nav keeps its update badge until the app is current on mobile and des
       await updateBadge.waitFor({ state: 'hidden' });
       assert.equal(await navigation.getAttribute('aria-label'), 'Main nav');
       assert.equal(await rows.count(), 0);
-      await trigger.click();
+      await page.keyboard.press('Escape');
+      await center.waitFor({ state: 'hidden' });
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      await page.waitForFunction(() => document.activeElement?.id === 'notification-trigger');
       await version('aabbccddeeff1122');
       await navigation.click();
       const reloaded = page.waitForEvent('framenavigated', { predicate: (frame) => frame === page.mainFrame() });
@@ -6924,7 +6961,7 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
         await click(filters);
         await click(gateway);
         await row(remote).waitFor({ state: 'hidden' });
-        if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
+        await page.keyboard.press('Escape');
 
         await openMenu();
         await overlay.getByText('2 ended records', { exact: true }).waitFor();
@@ -6948,7 +6985,7 @@ test('desktop and mobile Owner menus count ended records hidden by machine filte
         await page.reload();
         await click(filters);
         await click(gateway);
-        if (await filters.getAttribute('aria-expanded') === 'true') await click(filters);
+        await page.keyboard.press('Escape');
         await row(working).waitFor();
         assert.equal(await row(remote).count(), 0);
         await openMenu();
@@ -7079,5 +7116,153 @@ test('a completed task opens the original provider history for its ended Executo
     await page.getByText('Native history from the ended Executor', { exact: true }).waitFor();
   } finally {
     await page.close();
+  }
+});
+
+test('message filters persist across active and archived conversations on desktop and mobile', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = { id: 'filter-agent', kind: 'codex', title: 'Filter agent', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', pane: { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2' } };
+  const secondAgent = { ...agent, id: 'filter-agent-2', title: 'Second agent',
+    thread: '01944000-1111-7777-aaaa-666666666666', pane: { ...agent.pane, key: '1.2.3.5', pane: '%5' } };
+  const executor = { title: 'Archived executor', thread: randomUUID(), node: 'local' };
+  const task = { id: 72, title: 'Filter archive', revision: 1, state: 'done',
+    owner: { name: 'Owner', direction: randomUUID() }, executor, history: [] };
+  const initialMessages = [
+    { id: 1, role: 'user', text: 'User message' },
+    { id: 2, role: 'workbench', text: 'Report body', workbench: { kind: 'report', title: 'Executor' } },
+    { id: 3, role: 'workbench', text: 'Task body', workbench: { kind: 'task', id: 3, title: 'Task card' } },
+    { id: 4, role: 'workbench', text: 'Future body', workbench: { kind: 'futureType' } },
+  ];
+  for (const mobile of [false, true]) {
+    const messages = [...initialMessages];
+    const context = await browser.newContext({ viewport: { width: mobile ? 320 : 1440, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      localStorage.setItem('workbench-chat-v1/message-filter', JSON.stringify(['user', 'assistant', 'task', 'other']));
+    });
+    page.setDefaultTimeout(6500);
+    await page.route('**/api/**', (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/api/session') return route.continue();
+      if (url.pathname === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent, secondAgent],
+      }] } });
+      if (url.pathname === '/api/history') {
+        if (url.searchParams.get('thread') === secondAgent.thread) {
+          return route.fulfill({ json: { messages: messages.slice(2, 4), stopped: [], before: null } });
+        }
+        const older = url.searchParams.has('before');
+        return route.fulfill({ json: { messages: older ? [{ id: 0, role: 'assistant', text: 'Assistant message' }, ...messages.slice(0, 2)] : messages.slice(2),
+          stopped: [], turnTimings: !older && messages.length > 4
+            ? [{ id: 5, durationMs: 1000 }, { id: 7, durationMs: 2000 }] : [], before: older ? null : 2 } });
+      }
+      if (url.pathname === '/api/kanban/72') return route.fulfill({ json: task });
+      if (url.pathname === '/api/tasks') return route.fulfill({ json: { tasks: [task] } });
+      return route.fulfill({ json: {} });
+    });
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      await page.locator('[data-history-id="3"]').waitFor();
+      assert.equal(await page.locator('#message-filter').count(), 0);
+      assert.equal(await page.locator('[data-history-id="3"]').isVisible(), true);
+      assert.equal(await page.locator('[data-history-id="4"]').isVisible(), true);
+      const openFilter = async () => {
+        await page.locator('#chat-menu').click();
+        await page.locator('#sheet-body').getByRole('button', { name: /Filter messages/ }).click();
+      };
+      const bounds = await page.locator('#chat-menu').boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= (mobile ? 320 : 1440));
+      const filterDialog = page.getByRole('dialog', { name: 'Filters', exact: true });
+      const filterPanel = filterDialog.locator('.sheet');
+      await openFilter();
+      await page.waitForTimeout(400);
+      const menuBounds = await filterPanel.boundingBox();
+      assert.ok(menuBounds.x >= 0 && menuBounds.x + menuBounds.width <= (mobile ? 320 : 1440));
+      if (mobile) assert.ok(menuBounds.y + menuBounds.height > 800);
+      else assert.ok(Math.abs(menuBounds.y - (bounds.y + bounds.height)) < 12);
+      assert.equal(await filterDialog.locator('.filter-option').count(), 4);
+      await page.keyboard.press('Home');
+      assert.equal(await page.getByRole('checkbox', { name: 'Tasks', exact: true }).evaluate((el) => document.activeElement === el), true);
+      assert.equal(await page.getByRole('button', { name: 'Show all', exact: true }).isVisible(), false);
+      await page.mouse.click(4, 300);
+      await filterDialog.waitFor({ state: 'hidden' });
+      await openFilter();
+      await page.waitForTimeout(400);
+      const optionBounds = await page.getByRole('checkbox', { name: 'Tasks', exact: true }).boundingBox();
+      await page.getByRole('checkbox', { name: 'Tasks', exact: true }).uncheck();
+      assert.deepEqual(await page.getByRole('checkbox', { name: 'Tasks', exact: true }).boundingBox(), optionBounds);
+      assert.deepEqual(await filterPanel.boundingBox(), menuBounds);
+      assert.deepEqual(await page.locator('#chat-menu').boundingBox(), bounds);
+      await page.getByRole('checkbox', { name: 'Other system cards', exact: true }).uncheck();
+      assert.equal(await page.locator('[data-history-id="3"]').isVisible(), false);
+      await page.getByRole('checkbox', { name: 'Tasks', exact: true }).check();
+      await page.locator('[data-history-id="3"]').getByRole('link', { name: 'Task card' }).waitFor();
+      await page.getByRole('checkbox', { name: 'Tasks', exact: true }).uncheck();
+      assert.equal(await page.locator('[data-history-id="4"]').isVisible(), false);
+      await page.locator('[data-history-id="2"]').waitFor();
+      messages.push({ id: 6, role: 'workbench', text: 'New task', workbench: { kind: 'task', id: 5, title: 'New task' } });
+      await page.locator('[data-history-id="6"]').waitFor({ state: 'attached', timeout: 12000 });
+      assert.equal(await page.locator('[data-history-id="6"]').isVisible(), false);
+      assert.equal(await page.locator('[data-history-id="7"]').isHidden(), true);
+      await page.getByRole('checkbox', { name: 'Tasks', exact: true }).check();
+      assert.equal(await page.locator('[data-history-id="7"]').isVisible(), true);
+      await page.getByRole('checkbox', { name: 'Tasks', exact: true }).uncheck();
+      await page.keyboard.press('Escape');
+      await filterDialog.waitFor({ state: 'hidden' });
+      assert.equal(await page.locator('#chat-menu').getAttribute('aria-expanded'), 'false');
+      await page.waitForFunction(() => document.activeElement.id === 'chat-menu');
+      assert.equal(await page.locator('#chat-menu').getAttribute('data-filtered'), null);
+      await page.locator('#chat-menu').click();
+      const labels = await page.locator('#sheet-body button').allTextContents();
+      const filterIndex = labels.findIndex((label) => label.includes('Filter messages'));
+      const closeIndex = labels.findIndex((label) => /Close/.test(label));
+      assert.ok(filterIndex >= 0 && closeIndex > filterIndex);
+      await page.keyboard.press('Escape');
+      await page.reload();
+      if (await page.locator('#groups').getByText(agent.title, { exact: true }).isVisible()) {
+        await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      }
+      await page.locator('[data-history-id="2"]').waitFor();
+      assert.equal(await page.locator('[data-history-id="3"]').isVisible(), false);
+      assert.match(await page.locator('#chat-menu').getAttribute('aria-label'), /2/);
+      if (mobile) await page.locator('#back').click();
+      await page.locator('#groups').getByText(secondAgent.title, { exact: true }).click();
+      await page.locator('[data-history-id="3"]').waitFor({ state: 'attached' });
+      assert.equal(await page.locator('[data-history-id="3"]').isVisible(), false);
+      assert.equal(await page.locator('[data-history-id="4"]').isVisible(), false);
+      await openFilter();
+      await page.waitForTimeout(400);
+      const beforeReset = await filterPanel.boundingBox();
+      const beforeResetOption = await page.getByRole('checkbox', { name: 'Tasks', exact: true }).boundingBox();
+      await page.getByRole('button', { name: 'Show all', exact: true }).click();
+      assert.deepEqual(await filterPanel.boundingBox(), beforeReset);
+      assert.deepEqual(await page.getByRole('checkbox', { name: 'Tasks', exact: true }).boundingBox(), beforeResetOption);
+      assert.equal(await page.locator('[data-history-id="3"]').isVisible(), true);
+      assert.equal(await page.locator('[data-history-id="4"]').isVisible(), true);
+      await page.getByRole('checkbox', { name: 'Tasks', exact: true }).uncheck();
+      await page.keyboard.press('Escape');
+      await page.goto(origin + '/kanban/72');
+      await page.locator('#kanban-task-dialog').getByRole('link', { name: /Archived executor/ }).click();
+      const archive = page.locator('.archived-transcript');
+      await page.getByRole('button', { name: 'Load older messages' }).click();
+      await archive.getByText('Report body').waitFor();
+      assert.equal(await archive.getByText('User message').isVisible(), true);
+      assert.equal(await archive.getByText('Assistant message').isVisible(), true);
+      assert.equal(await archive.getByText('Task body').isVisible(), false);
+      const archivedFilter = page.locator('.archived-message-filter');
+      await archivedFilter.click();
+      assert.equal(await filterDialog.getAttribute('data-presentation'), mobile ? 'bottom' : 'anchored');
+      await page.getByRole('button', { name: 'Show all', exact: true }).click();
+      assert.equal(await archive.getByText('Task body').isVisible(), true);
+      await page.keyboard.press('Escape');
+      await filterDialog.waitFor({ state: 'hidden' });
+      assert.equal(await archive.isVisible(), true);
+      await page.waitForFunction(() => document.activeElement.matches('.archived-message-filter'));
+    } finally { await context.close(); }
   }
 });

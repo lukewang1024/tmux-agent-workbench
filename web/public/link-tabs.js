@@ -1,3 +1,4 @@
+import { mountSheet } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
 function bindMiddleClose(element, close) {
@@ -16,27 +17,15 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
   const trigger = slot.querySelector('#link-tab-trigger');
   const triggerLabel = trigger.querySelector('.picker-value');
   const picker = slot.querySelector('#link-tab-picker');
-  const pickerOpen = () => picker.matches(':popover-open');
+  const list = picker.querySelector('.link-tab-options');
+  const sheet = mountSheet(picker);
   let tabs = new Map();
   let selected = '';
 
-  function closePicker() {
-    if (!pickerOpen()) return false;
-    picker.hidePopover();
-    return true;
-  }
-
   function focusCurrent() {
-    const current = pickerOpen() ? picker.querySelector('[aria-current="true"]')
+    const current = sheet.isOpen ? list.querySelector('[aria-current="true"]')
       : slot.hasAttribute('data-compact') ? trigger : strip.querySelector('[aria-selected="true"]');
     current?.focus();
-  }
-
-  function positionPicker() {
-    const { left, bottom, width } = trigger.getBoundingClientRect();
-    picker.style.setProperty('--picker-left', left + 'px');
-    picker.style.setProperty('--picker-top', bottom + 4 + 'px');
-    picker.style.setProperty('--picker-width', width + 'px');
   }
 
   function fit() {
@@ -46,8 +35,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
     const changed = slot.hasAttribute('data-compact') !== compact;
     const hadFocus = changed && slot.contains(document.activeElement);
     slot.toggleAttribute('data-compact', compact);
-    if (!compact) closePicker();
-    else if (pickerOpen()) positionPicker();
+    if (!compact) sheet.close();
     if (hadFocus) focusCurrent();
   }
 
@@ -55,8 +43,8 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
     return Array.from(tabs, ([key, tab]) => {
       const current = key === selected;
       const controls = make('div', 'link-tab');
-      const title = button(tab.label, 'link-tab-title', () => {
-        if (vertical) closePicker();
+      const title = button(tab.label, vertical ? 'link-tab-title sheet-row' : 'link-tab-title', () => {
+        if (vertical) sheet.close();
         selectTab(key);
       });
       title.dataset.tooltip = tab.url?.href || tab.source.entry || tab.source.path || '';
@@ -75,49 +63,44 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       remove.dataset.tooltip = t('closeLinkTab', { page: tab.label });
       remove.setAttribute('aria-label', remove.dataset.tooltip);
       remove.append(glyph('close'));
-      controls.addEventListener('contextmenu', (event) => onTabMenu(event, key, vertical ? trigger : title));
+      controls.addEventListener('contextmenu', (event) => {
+        if (vertical && picker.open) sheet.close();
+        onTabMenu(event, key, vertical ? trigger : title);
+      });
       bindMiddleClose(controls, () => closeTab(key, { preserveFocus: true }));
       controls.append(title, remove);
       return controls;
     });
   }
 
-  function move(event, previous, next, activate) {
+  function moveTab(event) {
     const buttons = [...event.currentTarget.querySelectorAll('.link-tab-title')];
     const index = buttons.indexOf(event.target);
     if (index < 0) return;
     const target = {
-      [previous]: (index + buttons.length - 1) % buttons.length,
-      [next]: (index + 1) % buttons.length,
+      ArrowLeft: (index + buttons.length - 1) % buttons.length,
+      ArrowRight: (index + 1) % buttons.length,
       Home: 0,
       End: buttons.length - 1,
     }[event.key];
     if (!Number.isInteger(target)) return;
     event.preventDefault();
-    if (activate) buttons[target].click();
-    else buttons[target].focus();
+    buttons[target].click();
   }
 
-  picker.addEventListener('beforetoggle', (event) => {
-    if (event.newState !== 'open') return;
-    picker.replaceChildren(...rows(true));
-    positionPicker();
-  });
-  picker.addEventListener('toggle', (event) => {
-    const open = event.newState === 'open';
-    trigger.setAttribute('aria-expanded', String(open));
-    if (open) focusCurrent();
+  sheet.bind(trigger, () => {
+    list.replaceChildren(...rows(true));
+    sheet.open({ anchor: trigger, menu: true, adaptive: true, align: 'start' });
   });
   trigger.addEventListener('contextmenu', (event) => {
     if (tabs.has(selected)) onTabMenu(event, selected, trigger);
   });
   bindMiddleClose(trigger, () => closeTab(selected, { preserveFocus: true }));
-  strip.addEventListener('keydown', (event) => move(event, 'ArrowLeft', 'ArrowRight', true));
-  picker.addEventListener('keydown', (event) => move(event, 'ArrowUp', 'ArrowDown', false));
+  strip.addEventListener('keydown', moveTab);
   new ResizeObserver(fit).observe(slot);
 
   return {
-    closePicker,
+    closePicker: sheet.close,
     focusCurrent,
     render(entries, current) {
       tabs = entries;
@@ -127,7 +110,11 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       trigger.setAttribute('aria-label', t('rightPanelTabs') + ' · ' + label);
       strip.replaceChildren(...rows(false));
       fit();
-      picker.replaceChildren(...(pickerOpen() ? rows(true) : []));
+      if (sheet.isOpen) {
+        const hadFocus = list.contains(document.activeElement);
+        list.replaceChildren(...rows(true));
+        if (hadFocus) focusCurrent();
+      }
     },
   };
 }

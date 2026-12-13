@@ -2041,6 +2041,26 @@ fn is_native_codex_path(path: &str) -> bool {
             })
 }
 
+const QUEUE_ENVIRONMENT: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "CODEX_HOME",
+    "CODEX_SQLITE_HOME",
+    "TRAE_HOME",
+    "TRAECLI_HOME",
+];
+
+fn queue_command(program: &str, environment: &[(String, String)]) -> std::process::Command {
+    let mut command = crate::command::new(program);
+    for &key in QUEUE_ENVIRONMENT {
+        command.env_remove(key);
+    }
+    command.envs(environment.iter().map(|(key, value)| (key, value)));
+    command
+}
+
 fn queue_with(
     program: &str,
     thread: &str,
@@ -2048,21 +2068,8 @@ fn queue_with(
     environment: &[(String, String)],
     kind: AgentKind,
 ) -> Result<(), String> {
-    let mut command = crate::command::new(program);
+    let mut command = queue_command(program, environment);
     command.args(["queue", "--thread", thread, "--message", body]);
-    for key in [
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_STATE_HOME",
-        "XDG_DATA_HOME",
-        "CODEX_HOME",
-        "CODEX_SQLITE_HOME",
-        "TRAE_HOME",
-        "TRAECLI_HOME",
-    ] {
-        command.env_remove(key);
-    }
-    command.envs(environment.iter().map(|(key, value)| (key, value)));
     let output = crate::manager_session::command_output(&mut command, Duration::from_secs(6))
         .map_err(|error| error.to_string())?;
     if !output.status.success() {

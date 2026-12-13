@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
+  <script>WORKBENCH_SHELL_STARTUP</script>
   <meta name="theme-color" id="page-theme-color" content="WORKBENCH_THEME_LIGHT"
         data-light="WORKBENCH_THEME_LIGHT" data-dark="WORKBENCH_THEME_DARK">
   <script src="/appearance.js?v=WORKBENCH_CACHE_VERSION"></script>
@@ -26,9 +27,14 @@
   <script src="/vendor/readability.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/highlight.js?v=WORKBENCH_CACHE_VERSION" defer></script>
   <script src="/vendor/panzoom.js?v=WORKBENCH_CACHE_VERSION" defer></script>
-  <script type="module" src="/app.js?v=WORKBENCH_CACHE_VERSION"></script>
+  <script id="workbench-entry" type="module" src="/app.js?v=WORKBENCH_CACHE_VERSION" integrity="WORKBENCH_ENTRY_INTEGRITY"></script>
 </head>
 <body>
+  <dialog id="shell-recovery" aria-labelledby="shell-recovery-title" style="max-width:min(24rem, calc(100% - 2rem));padding:1.25rem">
+    <h2 id="shell-recovery-title">{{shellLoadFailed}}</h2>
+    <p>{{shellTryAgain}}</p>
+    <button type="button">{{shellRetry}}</button>
+  </dialog>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
     <symbol id="icon-agents" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="14" rx="3"/><path d="M8 9.5h.01m4 0h.01m4 0h.01M8 14h8"/></symbol>
     <symbol id="icon-machines" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/></symbol>
@@ -85,11 +91,19 @@
       </button>
       <div class="workspace-actions" id="workspace-actions" hidden>
         <div class="state-filter-slot" id="state-filter-slot" hidden>
-          <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" popovertarget="state-filter-popover"
+          <button class="row-action state-filter-trigger" id="state-filter-trigger" type="button" aria-haspopup="dialog"
             aria-controls="state-filter-popover" aria-expanded="false" aria-label="{{filters}}" data-tooltip="{{filters}}">
             <svg class="glyph" aria-hidden="true"><use href="#icon-filter"></use></svg>
           </button>
-          <div class="state-filter-popover" id="state-filter-popover" popover="auto" role="group" aria-label="{{filters}}"></div>
+          <dialog class="overlay" id="state-filter-popover" aria-labelledby="state-filter-title">
+            <section class="sheet scrollable" tabindex="-1">
+              <header class="sheet-head">
+                <h2 id="state-filter-title">{{filters}}</h2>
+                <button class="plain icon" type="button" data-sheet-close aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+              </header>
+              <div class="state-filter-options"></div>
+            </section>
+          </dialog>
         </div>
         <button class="row-action workspace-sort-trigger" id="workspace-sort-trigger" type="button" hidden
           aria-controls="overlay" aria-haspopup="dialog" aria-expanded="false" aria-label="{{viewOptions}}">
@@ -99,7 +113,7 @@
           aria-haspopup="dialog" aria-expanded="false" aria-label="{{searchWorkspace}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-search"></use></svg>
         </button>
-        <button class="row-action notification-trigger" id="notification-trigger" type="button" popovertarget="notification-center" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
+        <button class="row-action notification-trigger" id="notification-trigger" type="button" aria-haspopup="dialog" aria-controls="notification-center" aria-expanded="false" aria-label="{{notifications}}" data-tooltip="{{notifications}}">
           <svg class="glyph" aria-hidden="true"><use href="#icon-bell"></use></svg>
           <span id="notification-count" aria-hidden="true" hidden></span>
         </button>
@@ -302,11 +316,19 @@
             </button>
             <div class="link-tab-slot">
               <div class="link-tabs" id="link-tabs" role="tablist" aria-label="{{rightPanelTabs}}"></div>
-              <button class="picker-button link-tab-trigger" id="link-tab-trigger" type="button" popovertarget="link-tab-picker" aria-controls="link-tab-picker" aria-expanded="false" data-tooltip-overflow=".picker-value">
+              <button class="picker-button link-tab-trigger" id="link-tab-trigger" type="button" aria-haspopup="dialog" aria-controls="link-tab-picker" aria-expanded="false" data-tooltip-overflow=".picker-value">
                 <span class="picker-value"></span>
                 <svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
               </button>
-              <div class="link-tab-picker scrollable" id="link-tab-picker" popover="auto" role="group" aria-label="{{rightPanelTabs}}"></div>
+              <dialog class="overlay link-tab-picker" id="link-tab-picker" aria-labelledby="link-tab-picker-title">
+                <section class="sheet scrollable" tabindex="-1">
+                  <header class="sheet-head">
+                    <h2 id="link-tab-picker-title">{{rightPanelTabs}}</h2>
+                    <button class="plain icon" type="button" data-sheet-close aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+                  </header>
+                  <div class="link-tab-options"></div>
+                </section>
+              </dialog>
             </div>
             <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" data-tooltip="{{openInBrowser}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-external"></use></svg>
@@ -480,6 +502,15 @@
         <div id="picker-options"></div>
       </section>
     </dialog>
+    <dialog class="overlay" id="message-filter-dialog" aria-labelledby="message-filter-title">
+      <section class="sheet scrollable" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="message-filter-title">{{filters}}</h2>
+          <button class="plain icon" type="button" data-sheet-close aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+        </header>
+        <div id="message-filter-options"></div>
+      </section>
+    </dialog>
     <dialog class="overlay" id="workspace-search" aria-labelledby="workspace-search-title">
       <section class="sheet" tabindex="-1">
         <header class="sheet-head search-bar">
@@ -494,27 +525,38 @@
         <p class="search-empty" role="status"></p>
       </section>
     </dialog>
-    <aside class="tool-detail scrollable" id="tool-detail" popover="auto" aria-labelledby="tool-detail-name">
-      <header>
-        <h2 class="tool-name" id="tool-detail-name"></h2>
+    <dialog class="overlay tool-detail" id="tool-detail" aria-labelledby="tool-detail-name">
+      <section class="sheet scrollable" tabindex="-1">
+        <header class="sheet-head">
+          <h2 class="tool-name" id="tool-detail-name"></h2>
+          <button class="plain icon" type="button" data-sheet-close aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+        </header>
         <p id="tool-detail-state"></p>
-      </header>
-      <section id="tool-detail-command" aria-labelledby="tool-command-label" hidden>
-        <h3 id="tool-command-label">{{toolInvocation}}</h3>
-        <pre class="scrollable" tabindex="0" aria-labelledby="tool-command-label"></pre>
-        <p hidden>{{toolInvocationTruncated}}</p>
+        <section id="tool-detail-command" aria-labelledby="tool-command-label" hidden>
+          <h3 id="tool-command-label">{{toolInvocation}}</h3>
+          <pre class="scrollable" tabindex="0" aria-labelledby="tool-command-label"></pre>
+          <p hidden>{{toolInvocationTruncated}}</p>
+        </section>
+        <section id="tool-detail-result" aria-labelledby="tool-result-label" hidden>
+          <h3 id="tool-result-label">{{toolOutput}}</h3>
+          <p id="tool-result-exit" hidden></p>
+          <pre class="scrollable" tabindex="0" aria-labelledby="tool-result-label" hidden></pre>
+          <p id="tool-result-note" role="status" hidden></p>
+        </section>
       </section>
-      <section id="tool-detail-result" aria-labelledby="tool-result-label" hidden>
-        <h3 id="tool-result-label">{{toolOutput}}</h3>
-        <p id="tool-result-exit" hidden></p>
-        <pre class="scrollable" tabindex="0" aria-labelledby="tool-result-label" hidden></pre>
-        <p id="tool-result-note" role="status" hidden></p>
+    </dialog>
+    <dialog class="overlay notification-center" id="notification-center" aria-labelledby="notification-heading">
+      <section class="sheet scrollable" tabindex="-1">
+        <header class="sheet-head">
+          <h2 id="notification-heading">{{notifications}}</h2>
+          <div class="notification-actions">
+            <button class="plain" id="notification-clear" type="button">{{clearNotifications}}</button>
+            <button class="plain icon" type="button" data-sheet-close aria-label="{{close}}"><svg class="glyph" aria-hidden="true"><use href="#icon-close"></use></svg></button>
+          </div>
+        </header>
+        <div id="notification-list"></div>
       </section>
-    </aside>
-    <section class="notification-center scrollable" id="notification-center" popover="auto" aria-labelledby="notification-heading">
-      <header><h2 id="notification-heading">{{notifications}}</h2><button class="plain" id="notification-clear" type="button">{{clearNotifications}}</button></header>
-      <div id="notification-list"></div>
-    </section>
+    </dialog>
     <div class="notification-toast" id="toast" hidden>
       <span class="notification-icon" id="notification-icon" aria-hidden="true"></span>
       <span class="notification-title" id="notification-title" role="status"></span>
