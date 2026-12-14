@@ -870,6 +870,83 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   assert.equal(task.state, 'backlog');
 });
 
+test('Favorites uses the same record rows as Agents, Sessions and Tasks on desktop and touch screens', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2', index: 0 };
+  const agent = { id: 'fixture', title: 'Agent fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', pane };
+  const session = { id: '$2', title: 'Session fixture', pane, windows: [{ id: '@3', index: 0, panes: [pane] }] };
+  const task = { id: 42, title: 'Task fixture', state: 'todo' };
+  const favorite = { kind: 'file', node: 'local', path: '/fixture/report.md', name: 'Favorite fixture' };
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [agent], sessions: [session] };
+    if (method === 'favorite-file-preview') return {
+      name: 'report.md', path: favorite.path, mime: 'text/markdown', content: Buffer.from('# Favorite report').toString('base64'),
+    };
+    return {};
+  });
+  const saved = await fetch(origin + '/api/favorites', { method: 'POST', headers: {
+    Origin: origin, 'Content-Type': 'application/json',
+  }, body: JSON.stringify(favorite) });
+  assert.equal(saved.status, 200);
+
+  for (const mobile of [false, true]) await t.test(mobile ? '390px touch' : 'desktop', async () => {
+    const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 } });
+    try {
+      page.setDefaultTimeout(5000);
+      await page.route('**/api/tasks', (route) => route.fulfill({ json: { tasks: [task] } }));
+      const click = (locator) => mobile ? locator.tap() : locator.click();
+      const styles = [];
+      await page.goto(origin + '/agents');
+      for (const [module, title] of [['Agents', agent.title], ['Sessions', session.title],
+        ['Tasks', task.title], ['Favorites', favorite.name]]) {
+        if (module !== 'Agents') {
+          await click(page.locator('#modules'));
+          await click(page.locator('#overlay').getByRole('button', { name: module, exact: true }));
+        }
+        const titleElement = page.locator('#list').getByText(title, { exact: true });
+        await titleElement.waitFor();
+        styles.push(await titleElement.evaluate((text) => {
+          const row = text.closest('.record-row');
+          if (!row) return null;
+          const open = row.querySelector('.record-open');
+          const icon = open.querySelector('.agent-tag');
+          return [getComputedStyle(row).borderRadius, getComputedStyle(open).minHeight,
+            getComputedStyle(text).fontWeight, getComputedStyle(icon).width, getComputedStyle(icon).height];
+        }));
+      }
+      assert.ok(styles[0]);
+      assert.deepEqual(styles[3], styles[0], 'Favorites row styles match Agents');
+      assert.deepEqual(styles[3], styles[1], 'Favorites row styles match Sessions');
+      assert.deepEqual(styles[3], styles[2], 'Favorites row styles match Tasks');
+
+      const list = page.locator('#favorite-rows').getByRole('list');
+      const row = list.getByRole('listitem');
+      const open = row.getByRole('button', { name: favorite.name, exact: true });
+      const remove = row.getByRole('button', { name: 'Remove Favorite fixture from Favorites', exact: true });
+      assert.equal(await row.locator('.record-actions').getByRole('button').count(), 1);
+      assert.equal(await open.getAttribute('aria-current'), null);
+      if (mobile) {
+        const size = await remove.boundingBox();
+        assert.ok(size.width >= 40 && size.height >= 44);
+        await open.tap();
+      } else {
+        await open.press('Enter');
+      }
+      const panel = page.locator('#link-panel');
+      await panel.getByRole('heading', { name: 'Favorite report' }).waitFor();
+      assert.equal(await page.locator('#favorite-rows .record-open').getAttribute('aria-current'), 'true');
+      if (mobile) {
+        await panel.getByRole('button', { name: 'Back to Favorites' }).tap();
+        assert.ok(await open.evaluate((button) => button === document.activeElement));
+        assert.equal(await open.getAttribute('aria-current'), null);
+      }
+    } finally { await page.close(); }
+  });
+});
+
 test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',
   { skip: !playwright, timeout: 30_000 }, async (t) => {
     const { origin, browser } = await fixture(t);

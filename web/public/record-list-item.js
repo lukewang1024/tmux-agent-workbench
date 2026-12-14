@@ -17,7 +17,7 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
 
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
-  state, grip, menu, disclosure, expanded, focusId,
+  state, grip, menu, action, disclosure, expanded, focusId,
 }) {
   const row = make('div', 'record-row ' + className);
   const primary = href ? make('a', 'record-open ' + openClass) : button('', 'record-open ' + openClass, open);
@@ -26,7 +26,7 @@ export function recordListItem({
     primary.addEventListener('click', (event) => {
       if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       event.preventDefault();
-      open();
+      open(event);
     });
   }
   if (current) primary.setAttribute('aria-current', 'true');
@@ -44,7 +44,7 @@ export function recordListItem({
   row.append(group);
   if (disclosure?.position === 'after-title') row.append(disclosure.control);
 
-  if (grip || state || menu) {
+  if (grip || state || menu || action) {
     const actions = make('div', 'record-actions');
     if (grip) {
       const handle = make('button', 'row-action pin-grip');
@@ -66,6 +66,7 @@ export function recordListItem({
         primary.append(make('span', 'sr-only', state.label));
       }
     }
+    if (action) actions.append(action);
     row.append(actions);
     menu?.(row, actions);
   }

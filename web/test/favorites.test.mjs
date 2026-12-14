@@ -712,6 +712,26 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await main(a.page).getByRole('button', { name: 'Remove ' + manual + ' from Favorites', exact: true }).click();
   await favorite(a.page, manual).waitFor({ state: 'detached' });
   assert.equal(await main(a.page).evaluate((list) => list.contains(document.activeElement)), true);
+
+  const removeDesktop = main(a.page).getByRole('button', { name: 'Remove Desktop source from Favorites', exact: true });
+  await removeDesktop.focus();
+  const oldControl = await removeDesktop.elementHandle();
+  const synced = await call('owner-b', 'POST', { url: 'https://favorites-fixture.test/synced', name: 'Synced favorite' });
+  assert.equal(synced.status, 200);
+  await a.page.clock.fastForward(7_501);
+  await favorite(a.page, 'Synced favorite').waitFor();
+  assert.ok(await removeDesktop.evaluate((button, previous) => button !== previous && button === document.activeElement, oldControl));
+  const saved = synced.data.links.find((item) => item.name === 'Synced favorite');
+  assert.equal((await call('owner-b', 'DELETE', { id: saved.id })).status, 200);
+
+  const browserTab = a.context.waitForEvent('page', { timeout: 5500 });
+  await favorite(a.page, 'Desktop source').click({ modifiers: ['ControlOrMeta'] });
+  const modifiedClick = await browserTab;
+  await modifiedClick.waitForURL(first, { timeout: 5500 });
+  assert.equal(await modifiedClick.evaluate(() => window.opener), null);
+  assert.equal(await preview(a.page).getByRole('tab').count(), 0);
+  await modifiedClick.close();
+
   const viewer = await client('viewer');
   await viewer.page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
   await viewer.page.goto(origin + '/favorites');

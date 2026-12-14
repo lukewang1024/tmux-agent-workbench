@@ -1,5 +1,6 @@
 import { button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { favoriteFile, favoriteNameLimit, favoriteURL, validFavoriteEntry, validFavoriteFile } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
+import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 
 const endpoint = '/api/favorites';
 const refreshInterval = 7_500;
@@ -8,8 +9,9 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
   openEditor, isEditorOpen, closeEditor, openFavorite, activeFavorite }) {
   const panel = make('div', 'favorites-panel');
   const shared = make('p', 'sheet-note', t('favoritesShared'));
-  const list = make('ul', 'favorites-list');
-  const note = make('p', 'sheet-note favorites-status');
+  const list = make('div', 'favorites-list');
+  list.setAttribute('role', 'list');
+  const note = make('p', 'empty favorites-status');
   note.setAttribute('role', 'status');
   const writeNote = make('p', 'sheet-note favorites-status');
   writeNote.setAttribute('role', 'status');
@@ -62,7 +64,7 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
   function previewChanged() {
     const active = activeFavorite();
     for (const row of list.children) {
-      const link = row.querySelector('.favorite-link');
+      const link = row.querySelector('.record-open');
       if (row.dataset.favorite === active) link.setAttribute('aria-current', 'true');
       else link.removeAttribute('aria-current');
     }
@@ -71,7 +73,7 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
   function focusTarget(invoker) {
     const id = invoker?.closest('.favorite-row')?.dataset.favorite;
     const row = id && [...list.children].find((row) => row.dataset.favorite === id);
-    if (row) return row.querySelector('.favorite-link');
+    if (row) return row.querySelector('.record-open');
     return createButton;
   }
 
@@ -80,49 +82,51 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     retry.hidden = !failed;
   }
 
+  function favoriteRow(item) {
+    const { id, url, name } = item;
+    const address = item.kind === 'file' && validFavoriteFile(item.path, item.node, item.line)
+      && (item.entry === undefined || validFavoriteEntry(item.entry))
+      ? item : favoriteURL(url);
+    if (!address) return [];
+
+    const focusId = 'favorite/' + id;
+    const icon = make('span', 'agent-tag');
+    icon.append(glyph('attach'));
+    icon.setAttribute('aria-hidden', 'true');
+    const remove = button('', 'row-action favorite-remove', () => void mutate('DELETE', { id }));
+    remove.disabled = writing;
+    remove.setAttribute('aria-label', t('favoriteRemove', { name }));
+    remove.dataset.tooltip = t('remove');
+    remove.dataset.listItemFocus = focusId + '/remove';
+    remove.append(glyph('close'));
+
+    const row = recordListItem({
+      className: 'favorite-row', title: name, icon, focusId, action: remove,
+      subtitle: address.host || item.node + ' · ' + item.path + (item.entry ? ' / ' + item.entry : ''),
+      href: address.href,
+      open(event) {
+        if (canUse()) openFavorite(item, event.currentTarget);
+      },
+    });
+    row.dataset.favorite = id;
+    row.setAttribute('role', 'listitem');
+    const link = row.querySelector('.record-open');
+    link.setAttribute('aria-label', name);
+    if (address.href) {
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+    }
+    return [row];
+  }
+
   function accept(next) {
     if (!Number.isSafeInteger(next?.revision) || !Array.isArray(next.links)) throw new Error('Invalid favorites list.');
     if (snapshot && next.revision <= snapshot.revision) return;
     snapshot = next;
-    const focused = document.activeElement;
-    const focusedId = focused?.closest('.favorite-row')?.dataset.favorite;
-    list.replaceChildren(...next.links.flatMap((item) => {
-      const { id, url, name } = item;
-      const address = item.kind === 'file' && validFavoriteFile(item.path, item.node, item.line)
-        && (item.entry === undefined || validFavoriteEntry(item.entry))
-        ? item : favoriteURL(url);
-      if (!address) return [];
-      const row = make('li', 'favorite-row');
-      row.dataset.favorite = id;
-      const link = make(address.href ? 'a' : 'button', 'favorite-link');
-      if (address.href) {
-        link.href = address.href;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-      } else link.type = 'button';
-      link.setAttribute('aria-label', name);
-      link.append(make('span', 'favorite-name', name), make('span', 'favorite-host',
-        address.host || item.node + ' · ' + item.path + (item.entry ? ' / ' + item.entry : '')));
-      link.addEventListener('click', (event) => {
-        if (address.href && (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
-        event.preventDefault();
-        if (!canUse()) return;
-        openFavorite(item, link);
-      });
-      const remove = button('', 'row-action favorite-remove', () => void mutate('DELETE', { id }));
-      remove.disabled = writing;
-      remove.setAttribute('aria-label', t('favoriteRemove', { name }));
-      remove.dataset.tooltip = t('remove');
-      remove.append(glyph('close'));
-      row.append(link, remove);
-      return [row];
-    }));
+    const restoreFocus = preserveRecordListFocus(list, null, createButton);
+    list.replaceChildren(...next.links.flatMap(favoriteRow));
     previewChanged();
-    if (focusedId && isActive()) {
-      const row = [...list.children].find((row) => row.dataset.favorite === focusedId);
-      const selector = focused.classList.contains('favorite-remove') ? '.favorite-remove' : '.favorite-link';
-      (row?.querySelector(selector) || createButton).focus({ preventScroll: true });
-    }
+    if (isActive()) restoreFocus();
   }
 
   function unavailable(error) {
@@ -186,7 +190,7 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
         controls();
         if (removedIndex >= 0 && isActive() && document.activeElement === document.body) {
           const row = list.children[Math.min(removedIndex, list.children.length - 1)];
-          const selector = row?.dataset.favorite === data.id ? '.favorite-remove' : '.favorite-link';
+          const selector = row?.dataset.favorite === data.id ? '.favorite-remove' : '.record-open';
           (row?.querySelector(selector) || createButton).focus({ preventScroll: true });
         }
       }

@@ -108,25 +108,11 @@ button:disabled { opacity: .51; cursor: default; }
 .group-header > h3 { display: flex; align-items: center; gap: 6px; min-height: 35px; padding: 0 3px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 700; }
 .group-name { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-count { flex: none; white-space: nowrap; color: var(--muted); font-weight: 500; font-size: 12px; -webkit-user-select: none; user-select: none; }
-.favorites-panel { display: grid; gap: 8px; min-inline-size: 0; }
+.favorites-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 #favorite-rows { padding-block: 12px; }
-.favorites-list { list-style: none; margin: 0; padding: 0; }
+.favorites-panel > .sheet-note { padding-inline: 7px; }
 .favorites-list:empty, .favorites-status:empty { display: none; }
-.favorite-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-block-end: 1px solid var(--line); }
-.favorite-link { display: grid; gap: 1px; min-inline-size: 0; padding: 7px 5px; color: var(--ink); text-decoration: none; }
-button.favorite-link { border: 0; background: transparent; text-align: start; }
-.favorite-name, .favorite-host { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.favorite-name { font-size: 13px; font-weight: 650; }
-.favorite-host { color: var(--muted); font-size: 11px; }
-.favorite-row:has(> [aria-current="true"]) { background: var(--active); }
-.favorite-link[aria-current="true"] { color: var(--accent); }
-.favorite-link:hover .favorite-name { text-decoration: underline; }
-.favorite-remove { min-inline-size: 32px; min-block-size: 32px; }
 .favorite-retry { justify-self: start; }
-@media (pointer: coarse) {
-  .favorite-link, .favorite-remove { min-block-size: 44px; }
-  .favorite-remove { min-inline-size: 40px; }
-}
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--state-idle); flex: none; }
 .dot.off { background: var(--muted); }
 .record-row { --record-indent-step: 8px; position: relative; display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); border-radius: 6px; }
@@ -182,6 +168,7 @@ button.favorite-link { border: 0; background: transparent; text-align: start; }
 .record-state { display: inline-flex; }
 .row-action { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-width: 32px; min-height: 34px; padding: 0 4px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 11px; }
 .row-action .glyph { width: 16px; height: 16px; }
+@media (pointer: coarse) { .favorite-remove { min-inline-size: 40px; min-block-size: 44px; } }
 .record-actions > .item-menu {
   min-inline-size: 0;
   margin-inline: calc(-1 * var(--record-icon-gap));
