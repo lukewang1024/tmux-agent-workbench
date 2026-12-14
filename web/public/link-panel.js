@@ -1,4 +1,4 @@
-import { bindBackButton, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindBackButton } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { favoriteURL } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 import { revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { linkPreviewSource, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
@@ -8,9 +8,8 @@ import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VE
 
 export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
   fullScreen, onVisibilityChange = () => {}, onTerminalChange = () => {}, onLayoutChange = () => {},
-  onKeydown, onTabMenu, onUnauthorized, onHold, dialog }) {
-  const prefix = dialog ? 'favorite-' : '';
-  const part = (id) => panel.querySelector('#' + prefix + id);
+  onKeydown, onTabMenu, onUnauthorized, onHold, onTabsChange = () => {}, favoriteFocus }) {
+  const part = (id) => panel.querySelector('#' + id);
   const backButton = part('back-link-panel');
   const closeButton = part('close-link-panel');
   const openInBrowser = part('open-link-browser');
@@ -18,18 +17,19 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   const tabBar = mountLinkTabs(tabSlot, { t, selectTab, closeTab, onTabMenu: showTabMenu, onHold });
   const pages = part('link-pages');
   const empty = part('link-preview-empty');
-  const tabs = new Map();
+  const agentView = { tabs: new Map(), selected: '', opener: null };
+  const favoriteView = { tabs: new Map(), selected: '', opener: null };
+  let view = agentView;
+  let tabs = view.tabs;
   const announcedTerminals = new Set();
   let tools = new Map();
   let terminalOwner = '';
-  let selected = '';
   let visible = false;
-  let opener;
   let transition;
   let nextId = 0;
 
   function paintToggle() {
-    if (dialog) return;
+    if (view === favoriteView) return;
     toggle.setAttribute('aria-expanded', String(visible));
     toggle.toggleAttribute('data-tool-pending', tools.size > 0);
     const label = t(visible ? 'closeRightPanel' : tools.size ? 'openRightPanelWithTerminal' : 'openRightPanel');
@@ -46,7 +46,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       tab.request = new AbortController();
       page = createLinkPage(tab.url, tab.source, {
         t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
-        onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal, favoriteBrowser: Boolean(dialog),
+        onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal, favoritePreview: view === favoriteView,
       });
     }
     page.id = tab.id;
@@ -60,12 +60,12 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
 
   function renderTabs() {
     empty.hidden = tabs.size !== 0;
-    const selectedTab = tabs.get(selected);
+    const selectedTab = tabs.get(view.selected);
     openInBrowser.hidden = !selectedTab?.url;
     if (selectedTab?.url) openInBrowser.href = selectedTab.url.href;
     else openInBrowser.removeAttribute('href');
     for (const [key, tab] of tabs) {
-      const current = key === selected;
+      const current = key === view.selected;
       if (current && visible && !tab.page) mountPage(tab, true);
       if (tab.page) {
         tab.page.hidden = !current;
@@ -74,7 +74,8 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
         if (current && tab.source.kind === 'file' && tab.source.line) revealWorkspaceLine(tab.page);
       }
     }
-    tabBar.render(tabs, selected);
+    tabBar.render(tabs, view.selected);
+    onTabsChange();
   }
 
   function restore(open, returnFocus = false) {
@@ -91,21 +92,25 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     const away = { opacity: 0, transform: 'translateX(8px)' };
     if (visible) {
       panel.hidden = false;
-      if (dialog && !dialog.open) dialog.showModal();
       onLayoutChange();
       renderTabs();
-      if (!wasVisible && !dialog && fullScreen.matches) backButton.focus({ preventScroll: true });
-      if (!wasVisible && !dialog && animate) transition = panel.animate([away, rest], { duration: 145, easing: 'ease-out' });
+      if (!wasVisible && fullScreen.matches) backButton.focus({ preventScroll: true });
+      if (!wasVisible && animate) transition = panel.animate([away, rest], { duration: 145, easing: 'ease-out' });
     } else {
       for (const tab of tabs.values()) tab.terminal?.close();
       function hide() {
-        if (dialog?.open) dialog.close();
         panel.hidden = true;
         panel.inert = false;
         onLayoutChange();
-        if (wasVisible && returnFocus) (opener?.getClientRects().length ? opener : toggle).focus({ preventScroll: true });
+        onTabsChange();
+        if (wasVisible && returnFocus) {
+          const { opener } = view;
+          const focus = opener?.isConnected && opener.getClientRects().length ? opener
+            : view === favoriteView ? favoriteFocus(opener) : toggle;
+          focus.focus({ preventScroll: true });
+        }
       }
-      if (wasVisible && returnFocus && !dialog && animate) {
+      if (wasVisible && returnFocus && animate) {
         panel.inert = true;
         const closing = panel.animate([rest, away], { duration: 130, easing: 'ease-in', fill: 'forwards' });
         transition = closing;
@@ -132,17 +137,18 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function addTab(key, label, source, url) {
-    if (!tabs.has(key)) tabs.set(key, { id: prefix + 'link-preview-' + ++nextId, label, url, source, page: null });
+    if (!tabs.has(key)) tabs.set(key, { id: 'link-preview-' + ++nextId, label, url, source, page: null });
   }
 
-  function openTab(key, label, source, url, trigger) {
+  function openTab(key, label, source, url, trigger, favoriteId) {
     const tab = tabs.get(key);
-    if (!dialog && source.kind === 'file' && tab) {
+    if (view === agentView && source.kind === 'file' && tab) {
       removePage(tab);
       tab.source = source;
     } else addTab(key, label, source, url);
-    if (trigger?.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) opener = trigger;
-    selected = key;
+    if (favoriteId) tabs.get(key).favoriteId = favoriteId;
+    if (trigger?.ownerDocument === panel.ownerDocument && !panel.contains(trigger)) view.opener = trigger;
+    view.selected = key;
     show();
     tabBar.focusCurrent();
     return true;
@@ -161,7 +167,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       source = { kind: 'file', target, href, ...local };
       key = linkKey(target, local.path, null, local.line);
     } else {
-      if (dialog) return openFavorite({ url: link.href, name: link.textContent.trim() }, link);
+      if (view === favoriteView) return openFavorite({ url: link.href, name: link.textContent.trim() }, link);
       try { url = new URL(link.href); } catch { return false; }
       source = linkPreviewSource(url, getMode());
       if (!source || url.origin === location.origin) return false;
@@ -172,18 +178,19 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function openFavorite(item, trigger) {
+    if (view !== favoriteView) return false;
     if (item.kind === 'file') {
       const { node, path, entry } = item;
       if (typeof node !== 'string' || typeof path !== 'string' || !/^\/[^/]/.test(path)) return false;
       const line = Number.isSafeInteger(item.line) && item.line > 0 ? item.line : null;
       const target = { node, favorite: true };
-      return openTab(linkKey(target, path, entry ?? null, line), item.name, { kind: 'file', target, path, entry, line }, undefined, trigger);
+      return openTab(linkKey(target, path, entry ?? null, line), item.name, { kind: 'file', target, path, entry, line }, undefined, trigger, item.id);
     }
     const url = favoriteURL(item.url);
     if (!url) return false;
     const mode = getMode() === 'browser' ? 'browser' : 'iframe';
     const source = (url.origin !== location.origin && linkPreviewSource(url, mode)) || { kind: 'external' };
-    return openTab('web:' + url.href, item.name || url.hostname, source, url, trigger);
+    return openTab('web:' + url.href, item.name || url.hostname, source, url, trigger, item.id);
   }
 
   function openArchiveEntry(source, entry, trigger, line = null) {
@@ -193,16 +200,16 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function selectTab(url) {
-    selected = url;
+    view.selected = url;
     renderTabs();
     rememberTerminal();
     tabBar.focusCurrent();
   }
 
   function rememberTerminal() {
-    const source = tabs.get(selected)?.source;
+    const source = tabs.get(view.selected)?.source;
     onTerminalChange(source?.kind === 'terminal' && !source.tool
-      ? { node: source.node, pane: source.pane.key, title: tabs.get(selected).label } : undefined);
+      ? { node: source.node, pane: source.pane.key, title: tabs.get(view.selected).label } : undefined);
   }
 
   function removePage(tab) {
@@ -230,22 +237,22 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       tabs.delete(key);
       changed = true;
     }
-    if (selected && !tabs.has(selected)) selected = [...tabs.keys()].at(-1) || '';
+    if (view.selected && !tabs.has(view.selected)) view.selected = [...tabs.keys()].at(-1) || '';
     const incoming = [...tools].filter(([key]) => !announcedTerminals.has(key));
     if (incoming.length) {
       for (const [key, source] of incoming) addTerminal(key, source);
-      if (!visible || !selected) selected = incoming[0][0];
+      if (!visible || !view.selected) view.selected = incoming[0][0];
       if (!visible && autoOpen) {
-        opener = toggle;
+        view.opener = toggle;
         show();
       } else renderTabs();
     } else if (changed) {
       renderTabs();
-      if (!selected) {
+      if (!view.selected) {
         if (changedOwner) restore(false);
         else close();
       } else if (visible) rememberTerminal();
-    } else if (visible) tabs.get(selected)?.terminal?.refreshPicker?.();
+    } else if (visible) tabs.get(view.selected)?.terminal?.refreshPicker?.();
   }
 
   function openTerminal(node, pane, { context, label, trigger, takeInput = false, restoring = false } = {}) {
@@ -259,7 +266,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     const source = { kind: 'terminal', node, pane };
     if (restoring) {
       addTab(key, label, source);
-      selected = key;
+      view.selected = key;
       restore(true);
     } else openTab(key, label, source, undefined, trigger);
     if (takeInput) tabs.get(key)?.terminal?.takeInput();
@@ -267,20 +274,20 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
 
   function closeTabs(keys, { preserveFocus = false } = {}) {
     const order = [...tabs.keys()];
-    const index = order.indexOf(selected);
+    const index = order.indexOf(view.selected);
     const hadTabFocus = tabSlot.contains(document.activeElement);
     for (const key of keys) {
       removePage(tabs.get(key));
       tabs.delete(key);
     }
     if (tabs.size === order.length) return;
-    const selectionChanged = !tabs.has(selected);
+    const selectionChanged = !tabs.has(view.selected);
     if (selectionChanged) {
-      selected = order.slice(index + 1).find((key) => tabs.has(key))
+      view.selected = order.slice(index + 1).find((key) => tabs.has(key))
         ?? order.slice(0, index).findLast((key) => tabs.has(key)) ?? '';
     }
     renderTabs();
-    if (selected) {
+    if (view.selected) {
       rememberTerminal();
       if (selectionChanged || !preserveFocus || hadTabFocus) tabBar.focusCurrent();
     } else {
@@ -304,7 +311,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       refresh: tab.source.kind === 'file' ? () => {
         if (tabs.get(key) !== tab) return;
         removePage(tab);
-        if (visible) mountPage(tab, key === selected);
+        if (visible) mountPage(tab, key === view.selected);
       } : undefined,
       closeTab: () => closeTab(key),
       closeOtherTabs: tabs.size > 1 ? () => {
@@ -314,49 +321,69 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     });
   }
 
-  if (!dialog) toggle.addEventListener('click', () => {
-    opener = toggle;
+  toggle.addEventListener('click', () => {
+    view.opener = toggle;
     if (visible) close();
     else {
       for (const [key, source] of tools) addTerminal(key, source);
-      if (!selected) selected = tools.keys().next().value || '';
+      if (!view.selected) view.selected = tools.keys().next().value || '';
       show();
     }
   });
-  if (dialog) {
-    dialog.addEventListener('keydown', onKeydown);
-    dialog.addEventListener('cancel', (event) => {
-      event.preventDefault();
-      if (!tabBar.closePicker()) close();
-    });
-  } else bindBackButton(backButton, close);
+  bindBackButton(backButton, close);
   closeButton.addEventListener('click', close);
   fullScreen.addEventListener('change', () => {
-    if (!visible || dialog) return;
+    if (!visible) return;
     if (fullScreen.matches && (!panel.contains(document.activeElement) || document.activeElement === closeButton)) backButton.focus();
     else if (!fullScreen.matches && document.activeElement === backButton) closeButton.focus();
   });
+  function activeFavorite() {
+    return visible ? tabs.get(view.selected)?.favoriteId : undefined;
+  }
+
+  function clearView(target) {
+    if (target === view) restore(false);
+    for (const tab of target.tabs.values()) removePage(tab);
+    target.tabs.clear();
+    target.selected = '';
+    target.opener = null;
+    if (target === view) renderTabs();
+  }
+
   return {
     get isOpen() { return visible; },
+    setFavoritesView(favorites) {
+      const next = favorites ? favoriteView : agentView;
+      if (next === view) return;
+      restore(false);
+      for (const tab of tabs.values()) if (tab.page) tab.page.hidden = true;
+      view = next;
+      tabs = view.tabs;
+      backButton.setAttribute('aria-label', t(favorites ? 'backToFavorites' : 'backToConversation'));
+      paintToggle();
+      renderTabs();
+    },
+    activeFavorite,
+    resetFavorites() { clearView(favoriteView); },
     get hasTabs() { return tabs.size > 0; },
-    get hasActiveTerminal() { return visible && tabs.get(selected)?.source.kind === 'terminal'; },
+    get hasActiveTerminal() { return visible && tabs.get(view.selected)?.source.kind === 'terminal'; },
     syncTerminals,
     openTerminal,
     releaseInput({ node, pane }) {
-      const tab = visible && tabs.get(selected);
+      const tab = visible && tabs.get(view.selected);
       const source = tab?.source;
       if (source?.kind === 'terminal' && !source.tool && source.node === node && source.pane.key === pane) {
         return tab.terminal?.releaseInput();
       }
     },
     resumeTerminals() {
-      if (visible) tabs.get(selected)?.terminal?.resume();
+      if (visible) tabs.get(view.selected)?.terminal?.resume();
     },
     openLink,
     openFavorite,
     reopen(trigger) {
       if (!tabs.size) return;
-      opener = trigger;
+      view.opener = trigger;
       show();
       tabBar.focusCurrent();
     },
@@ -367,7 +394,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       return openTab('diagram:' + text, t('mermaidDiagram'), { kind: 'diagram', text }, undefined, trigger);
     },
     close,
-    closeCurrentTab() { if (selected) closeTab(selected); else close(); },
+    closeCurrentTab() { if (view.selected) closeTab(view.selected); else close(); },
     closeTabPicker: tabBar.closePicker,
     restore,
     updateAppearance(themeChanged) {
@@ -379,44 +406,12 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       }
     },
     reset() {
-      restore(false);
-      for (const tab of tabs.values()) removePage(tab);
-      tabs.clear();
+      clearView(agentView);
+      clearView(favoriteView);
       announcedTerminals.clear();
       tools.clear();
-      paintToggle();
       terminalOwner = '';
-      selected = '';
-      renderTabs();
-      opener = null;
+      paintToggle();
     },
   };
-}
-
-export function mountFavoriteBrowser(template, fallbackFocus, { t, canBrowse, openFavorites, ...options }) {
-  const dialog = make('dialog', 'favorite-browser');
-  dialog.setAttribute('aria-label', t('favoriteBrowser'));
-  const panel = template.cloneNode(true);
-  panel.id = 'favorite-link-panel';
-  panel.removeAttribute('aria-label');
-  for (const element of panel.querySelectorAll('[id], [aria-controls], [aria-labelledby]')) {
-    for (const name of ['id', 'aria-controls', 'aria-labelledby']) {
-      if (element.hasAttribute(name)) element.setAttribute(name, 'favorite-' + element.getAttribute(name));
-    }
-  }
-  panel.querySelector('#favorite-back-link-panel').hidden = true;
-  const close = panel.querySelector('#favorite-close-link-panel');
-  close.setAttribute('aria-label', t('closeFavoriteBrowser'));
-  close.dataset.tooltip = t('closeFavoriteBrowser');
-  const browse = button('', 'row-action', () => {
-    if (!canBrowse()) return;
-    openFavorites(browse);
-  });
-  browse.append(glyph('priority-sort'));
-  browse.setAttribute('aria-label', t('favorites'));
-  browse.dataset.tooltip = t('favorites');
-  close.before(browse);
-  dialog.append(panel);
-  document.body.append(dialog);
-  return mountRightPanel(panel, fallbackFocus, { t, ...options, dialog });
 }

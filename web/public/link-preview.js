@@ -422,7 +422,7 @@ export function createLinkPage(url, source, options) {
       frame.focus({ preventScroll: true });
     });
     status.append(load);
-    if (options.favoriteBrowser) status.append(element('p', '', options.t('favoriteBrowserEmbedHint')));
+    if (options.favoritePreview) status.append(element('p', '', options.t('favoriteBrowserEmbedHint')));
     page.append(status);
     return page;
   }

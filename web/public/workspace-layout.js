@@ -38,7 +38,11 @@ export function mountWorkspaceLayout(workspace) {
     if (!measuredWidth) { endDrag(); return; }
     let layout = 'single';
     let sides = [];
-    if (measuredWidth >= twoColumnsAt && workspace.dataset.module !== 'favorites') {
+    const favorites = workspace.dataset.module === 'favorites';
+    if (measuredWidth >= twoColumnsAt && favorites) {
+      sides = ['list'];
+      layout = 'list-preview';
+    } else if (measuredWidth >= twoColumnsAt) {
       sides = preview.hidden || workspace.dataset.module === 'kanban' ? ['list'] : measuredWidth < threeColumnsAt ? ['preview'] : ['list', 'preview'];
       layout = sides.length === 2 ? 'three' : sides[0];
     }

@@ -5807,6 +5807,18 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await open(desktop, 'Tool owner');
     await desktop.locator('#toggle-link-panel').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
+    const navigate = async (name) => {
+      await desktop.locator('#modules').click();
+      await desktop.locator('#overlay').getByRole('button', { name, exact: true }).click();
+    };
+    await navigate('Favorites');
+    await desktop.locator('#favorite-rows').getByText('No favorites yet.', { exact: true }).waitFor();
+    await toolPanel(desktop).waitFor({ state: 'detached' });
+    assert.ok((await local.panes()).some(({ pane }) => pane === paneId));
+    await navigate('Agents');
+    await open(desktop, 'Tool owner');
+    await desktop.locator('#toggle-link-panel[data-tool-pending]').click();
+    await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);

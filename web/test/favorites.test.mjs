@@ -156,9 +156,15 @@ test('message file and preview tab actions save node-bound favorites through the
   assert.equal(requests.filter((method) => method === 'POST').length, 2, JSON.stringify(requests));
   await switchView(page);
   await page.locator('#favorite-rows').getByRole('button', { name: 'Local file', exact: true }).click();
-  const preview = page.getByRole('dialog', { name: 'Favorites browser' });
-  await preview.getByText('Fixture file', { exact: true }).waitFor();
+  const preview = page.locator('#link-panel');
+  await preview.getByRole('tabpanel').getByText('Fixture file', { exact: true }).waitFor();
   assert.equal(await preview.getByRole('tab', { name: 'Local file', exact: true }).count(), 1);
+  await switchView(page, 'Agents');
+  await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+  await page.locator('#toggle-link-panel').click();
+  await preview.getByRole('tabpanel').getByText('Fixture file', { exact: true }).waitFor();
+  assert.equal(await preview.getByRole('tab').count(), 1);
+  assert.equal(await page.locator('#favorite-rows').isVisible(), false);
 
   const mobile = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 390, height: 844 },
     isMobile: true, hasTouch: true });
@@ -251,12 +257,6 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const pageErrors = [];
   async function client(id, options = {}) {
     const context = await browser.newContext({ serviceWorkers: 'block', ...options });
-    if (options.isMobile) await context.addInitScript(() => {
-      const addEventListener = HTMLDialogElement.prototype.addEventListener;
-      HTMLDialogElement.prototype.addEventListener = function (type, listener, options) {
-        if (type !== 'beforetoggle' || this.id !== 'overlay') addEventListener.call(this, type, listener, options);
-      };
-    });
     const [name, value] = cookies[id].split('=');
     await context.addCookies([{ name, value, url: origin }]);
     await context.route('https://favorites-fixture.test/**', (route) => {
@@ -264,7 +264,11 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
       return route.fulfill({ contentType: 'text/html', body: '<title>Fixture destination</title>Destination' });
     });
     const page = await context.newPage();
-    page.on('pageerror', (error) => pageErrors.push(error));
+    page.on('pageerror', (error) => {
+      // Playwright's serviceWorkers: 'block' script also runs in the sandboxed fixture iframe.
+      if (error.name === 'SecurityError' && error.message.includes('Service worker is disabled because the context is sandboxed')) return;
+      pageErrors.push(error);
+    });
     page.setDefaultTimeout(5500);
     await page.goto(origin + '/agents');
     return { page, context };
@@ -283,7 +287,8 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(new URL(a.page.url()).pathname, '/favorites');
   assert.equal(await a.page.locator('#groups').isVisible(), false);
   assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
-  assert.ok((await a.page.locator('#list').boundingBox()).width >= 1439);
+  assert.ok((await a.page.locator('#list').boundingBox()).width <= 480);
+  assert.equal(await a.page.locator('#link-panel').isVisible(), false);
   await a.page.goBack();
   assert.equal(new URL(a.page.url()).pathname, '/agents');
   await a.page.goForward();
@@ -359,40 +364,58 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await main(a.page).getByRole('button', { name: 'Retry loading favorites' }).click();
   await main(a.page).getByRole('button', { name: 'Retry loading favorites' }).waitFor({ state: 'hidden' });
 
+  const preview = (page) => page.locator('#link-panel');
+  const tab = (page, name) => preview(page).getByRole('tab', { name, exact: true });
+  await a.page.setViewportSize({ width: 1000, height: 900 });
   await favorite(a.page, 'Desktop source').click();
-  const browserModal = (page) => page.getByRole('dialog', { name: 'Favorites browser' });
-  const modalFavorites = (page) => browserModal(page).getByRole('button', { name: 'Favorites', exact: true });
-  const tab = (page, name) => browserModal(page).getByRole('tab', { name, exact: true });
   await tab(a.page, 'Desktop source').waitFor();
+  const sidebar = await a.page.locator('#list').boundingBox();
+  const right = await preview(a.page).boundingBox();
+  assert.ok(sidebar.x + sidebar.width <= right.x);
+  assert.equal(await popup(a.page).isVisible(), false);
+  assert.equal(await favorite(a.page, 'Desktop source').getAttribute('aria-current'), 'true');
   assert.equal(external.length, 1);
-  await modalFavorites(a.page).click();
   await favorite(a.page, manual).click();
   assert.equal(await tab(a.page, 'Desktop source').getAttribute('aria-selected'), 'false');
   assert.equal(await tab(a.page, manual).getAttribute('aria-selected'), 'true');
+  assert.equal(await favorite(a.page, manual).getAttribute('aria-current'), 'true');
   await a.page.keyboard.press('ArrowLeft');
   assert.equal(await tab(a.page, 'Desktop source').getAttribute('aria-selected'), 'true');
-  await modalFavorites(a.page).click();
+  assert.equal(await favorite(a.page, 'Desktop source').getAttribute('aria-current'), 'true');
   await favorite(a.page, 'Desktop source').click();
-  assert.equal(await browserModal(a.page).getByRole('tab').count(), 2);
+  assert.equal(await preview(a.page).getByRole('tab').count(), 2);
   const externalTab = a.page.waitForEvent('popup');
-  await browserModal(a.page).getByRole('link', { name: 'Open in browser', exact: true }).click();
+  await preview(a.page).getByRole('link', { name: 'Open in browser', exact: true }).click();
   const destination = await externalTab;
   await destination.waitForLoadState();
   assert.equal(destination.url(), first);
   await destination.close();
   assert.equal(external.length, 2);
+  await preview(a.page).getByRole('button', { name: /Load external page/i }).press('Enter');
+  await preview(a.page).frameLocator('iframe').getByText('Destination', { exact: true }).waitFor();
+  assert.equal(await preview(a.page).locator('iframe').getAttribute('sandbox'), 'allow-scripts allow-forms');
+  assert.equal(external.length, 3);
+  assert.equal(await favorite(a.page, manual).isVisible(), true);
+  await tab(a.page, 'Desktop source').focus();
   await a.page.keyboard.press('Escape');
-  await browserModal(a.page).waitFor({ state: 'hidden' });
+  await preview(a.page).waitFor({ state: 'hidden' });
   assert.equal(await favorite(a.page, 'Desktop source').evaluate((link) => document.activeElement === link), true);
   await main(a.page).getByRole('button', { name: 'Resume preview tabs' }).click();
-  assert.equal(await browserModal(a.page).getByRole('tab').count(), 2);
-  await browserModal(a.page).getByRole('button', { name: 'Close ' + manual, exact: false }).click();
-  assert.equal(await browserModal(a.page).getByRole('tab').count(), 1);
-  await browserModal(a.page).getByRole('button', { name: 'Close favorites browser' }).click();
+  assert.equal(await preview(a.page).getByRole('tab').count(), 2);
+  await preview(a.page).getByRole('button', { name: 'Close ' + manual, exact: false }).click();
+  assert.equal(await preview(a.page).getByRole('tab').count(), 1);
   await switchView(a.page, 'Sessions');
+  assert.equal(await preview(a.page).isVisible(), false);
   const afterClose = reads.length;
   await a.page.clock.fastForward(15_001);
   assert.equal(reads.length, afterClose);
+  await a.page.goBack();
+  await tab(a.page, 'Desktop source').waitFor();
+  assert.equal(await favorite(a.page, 'Desktop source').isVisible(), true);
+  await tab(a.page, 'Desktop source').press('ControlOrMeta+w');
+  await preview(a.page).waitFor({ state: 'hidden' });
+  assert.equal(await favorite(a.page, 'Desktop source').getAttribute('aria-current'), null);
+  assert.equal(await main(a.page).getByRole('button', { name: 'Resume preview tabs' }).isVisible(), false);
 
   await switchView(b.page, 'Agents');
   await chat(b.page);
@@ -406,18 +429,24 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await mobileSave.click();
   await b.page.getByText('Link added to Favorites.', { exact: true }).waitFor();
-  assert.equal(external.length, 2);
+  assert.equal(external.length, 3);
   await b.page.locator('#back').tap();
   await open(b.page);
   await favorite(b.page, 'Desktop source').tap();
-  await modalFavorites(b.page).tap();
+  assert.equal(await main(b.page).isVisible(), false);
+  await preview(b.page).getByRole('button', { name: 'Back to Favorites', exact: true }).tap();
+  await favorite(b.page, 'Desktop source').waitFor();
+  assert.equal(await favorite(b.page, 'Desktop source').evaluate((link) => document.activeElement === link), true);
   await favorite(b.page, manual).tap();
-  const compact = browserModal(b.page).locator('.link-tab-trigger');
+  await b.page.goBack();
+  await favorite(b.page, manual).waitFor();
+  await b.page.goForward();
+  const compact = preview(b.page).locator('.link-tab-trigger');
   await compact.waitFor();
   await compact.tap();
-  const tabPicker = browserModal(b.page).locator('.link-tab-picker');
+  const tabPicker = preview(b.page).locator('.link-tab-picker');
   await tabPicker.getByRole('button', { name: 'Desktop source', exact: true }).tap();
-  const previewBounds = await browserModal(b.page).boundingBox();
+  const previewBounds = await preview(b.page).boundingBox();
   assert.equal(previewBounds.width, 320);
   const tabBounds = await compact.boundingBox();
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart',
@@ -427,7 +456,12 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await tabPicker.waitFor({ state: 'hidden' });
   await popup(b.page).getByRole('button', { name: 'Close tab', exact: true }).tap();
   assert.ok((await compact.textContent()).includes(manual) || await tab(b.page, manual).isVisible());
-  await browserModal(b.page).getByRole('button', { name: 'Close favorites browser' }).tap();
+  await preview(b.page).getByRole('button', { name: 'Back to Favorites', exact: true }).tap();
+  await favorite(b.page, manual).waitFor();
+  await main(b.page).getByRole('button', { name: 'Resume preview tabs' }).tap();
+  await preview(b.page).waitFor();
+  await b.page.keyboard.press('Escape');
+  await favorite(b.page, manual).waitFor();
 
   await open(a.page);
   await favorite(a.page, 'Mobile source').waitFor();
