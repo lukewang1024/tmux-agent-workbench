@@ -1,5 +1,6 @@
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTerminalLinks, terminalLinks } from './terminal-links.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalViewport } from './terminal-viewport.js?v=WORKBENCH_CACHE_VERSION';
 
 const terminalFontSize = 13;
@@ -38,6 +39,7 @@ export class TerminalView {
   #form;
   #input;
   #keys;
+  #links;
   #options;
 
   constructor(root, options) {
@@ -45,6 +47,7 @@ export class TerminalView {
     this.#screen = root.querySelector('[data-terminal-screen]');
     this.#status = root.querySelector('[data-terminal-state]');
     this.#control = root.querySelector('[data-terminal-control]');
+    this.#links = root.querySelector('[data-terminal-links]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
     this.#keys = mountTerminalKeys(root.querySelector('.keys'), {
@@ -57,6 +60,9 @@ export class TerminalView {
     this.#control.addEventListener('click', () => {
       if (this.#current?.writable) this.releaseInput();
       else this.takeInput();
+    });
+    this.#links?.addEventListener('click', () => {
+      if (this.#current?.ready) options.showLinks(terminalLinks(this.#current.xterm), this.#links);
     });
     this.#form.addEventListener('submit', (event) => {
       event.preventDefault();
@@ -126,6 +132,7 @@ export class TerminalView {
       current.surface.className = 'terminal-surface';
     }
     xterm.open(current.surface || this.#screen);
+    if (this.#links) mountTerminalLinks(xterm, this.#options.openLink, this.#options.translate('terminalLinkFollow'));
     current.grid = xterm.element.querySelector('.xterm-screen');
     current.viewport = new TerminalViewport(this.#screen, current.grid, xterm);
     xterm.onData((data) => {
@@ -156,6 +163,7 @@ export class TerminalView {
     this.#current = null;
     this.#keys.update(false);
     this.#form.hidden = true;
+    if (this.#links) this.#links.disabled = true;
     this.#finishRelease(current, false);
     clearTimeout(current.retry);
     clearTimeout(current.resizeTimer);
@@ -210,7 +218,9 @@ export class TerminalView {
         if (redraw) current.xterm.write('\x1b[!p\x1b[2J\x1b[H');
         else current.xterm.reset();
         current.xterm.write(decode(packet.initial), () => {
-          if (this.#current === current) current.viewport.layoutChanging();
+          if (this.#current !== current || current.socket !== socket || !current.ready) return;
+          current.viewport.layoutChanging();
+          if (this.#links) this.#links.disabled = false;
         });
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
         if (current.surface) this.#schedulePanelFit(current);
@@ -255,6 +265,7 @@ export class TerminalView {
     this.#status.replaceChildren(dot, t(message));
     this.#control.textContent = t(current.release ? 'releasingInput' : writable ? 'releaseInput' : 'enableInput');
     this.#control.disabled = !current.ready || Boolean(current.release);
+    if (this.#links && !current.ready) this.#links.disabled = true;
     this.#control.setAttribute('aria-pressed', String(writable));
     this.#form.hidden = !writable;
     if (writable) current.inputLease ??= {};
@@ -421,6 +432,16 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   if (tool) picker.remove();
   for (const item of page.querySelectorAll('[id]')) item.removeAttribute('id');
   page.classList.add('link-page', 'side-terminal');
+  const links = page.ownerDocument.createElement('button');
+  links.type = 'button';
+  links.disabled = true;
+  links.className = 'terminal-links';
+  links.textContent = options.translate('terminalLinks');
+  links.dataset.terminalLinks = '';
+  links.dataset.tooltip = options.translate('terminalLinksTooltip');
+  links.setAttribute('aria-haspopup', 'dialog');
+  links.setAttribute('aria-expanded', 'false');
+  page.querySelector('.terminal-bar').append(links);
   page.dataset.target = node + '/' + pane.key;
   if (tool) page.dataset.tool = '';
   const input = page.querySelector('[data-terminal-form] input');

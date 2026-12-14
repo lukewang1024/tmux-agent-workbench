@@ -4350,6 +4350,148 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
   }
 });
 
+test('Preview Terminal opens wrapped web links and preserves terminal selection and mouse reporting', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-links-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout;
+  const local = new LocalNode({ socket });
+  t.after(async () => {
+    local.close();
+    await tmux('kill-server').catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  });
+  const preview = 'https://docs.github.com/en/get-started/getting-started-with-git/about-git';
+  const external = 'http://example.test/search?q=one(two)&mode=fast#fragment';
+  const localized = 'http://localized.test/path';
+  const hardBreak = 'https://hard.test/left';
+  const shell = String.raw`stty -echo
+    printf '界 (\033[36m%s\033[0m).\r\n(%s),\r\n地址%s。下一句\r\n%48s\r\nright/path\r\n%s\r\n%s\r\n' "$1" "$2" "$3" "$4" "$5" "$6"
+    while IFS= read -r line; do
+      case "$line" in
+        mouse) printf '\033[?1000h\033[?1006h' ;;
+      esac
+    done`;
+  await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'Sandbox links', '-x', '48', '-y', '24',
+    '/bin/sh', '-c', shell, 'fixture', preview, external, localized, hardBreak,
+    'javascript:alert(1) data:text/html,demo ftp://x file:///tmp/x', 'https://u:p@example.test/private');
+  await tmux('set-option', '-t', 'sandbox', 'mouse', 'on');
+  await tmux('split-window', '-d', '-v', '-l', '4', '-t', 'sandbox:0', 'sleep 120');
+  const [pane] = (await local.panes()).filter((item) => item.index === 0);
+  const agent = { id: 'fixture', title: 'Terminal links fixture', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const sent = [];
+  const request = local.request.bind(local);
+  local.request = (method, args) => {
+    if (method === 'input') sent.push(args.data);
+    return ['open', 'read', 'close', 'input'].includes(method) ? request(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+
+  async function openTerminal(page) {
+    page.setDefaultTimeout(6500);
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+          constructor(options) { super(options); window.testTerminal = this; }
+        } });
+      } });
+    });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } }));
+    await page.route('https://docs.github.com/api/article/body?*', (route) => route.fulfill({
+      contentType: 'text/markdown', body: '# Git link fixture', headers: { 'access-control-allow-origin': '*' },
+    }));
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+    else {
+      await page.locator('#chat-menu').filter({ visible: true }).first().click();
+      await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+    }
+    const terminal = page.locator('#link-panel .side-terminal');
+    const links = terminal.getByRole('button', { name: 'Links', exact: true });
+    await page.waitForFunction(() => window.testTerminal?.buffer.active.getLine(0)?.translateToString().includes('docs.github.com'));
+    return { terminal, links, sheet: page.locator('#overlay') };
+  }
+
+  const page = await browser.newPage({ viewport: { width: 1560, height: 900 }, serviceWorkers: 'block',
+    permissions: ['clipboard-read', 'clipboard-write'] });
+  await page.context().route('http://example.test/**', (route) => route.fulfill({ body: 'External link fixture' }));
+  const { terminal, links, sheet } = await openTerminal(page);
+  const terminalTab = page.locator('#link-panel [role="tab"][id="' + await terminal.getAttribute('aria-labelledby') + '"]');
+  function point(col, row) {
+    return terminal.locator('.xterm-screen').evaluate((element, { col, row }) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return [x + (col + .5) * width / window.testTerminal.cols, y + (row + .5) * height / window.testTerminal.rows];
+    }, { col, row });
+  }
+  const continuation = await point(5, 1);
+  await page.mouse.move(...continuation);
+  await terminal.locator('.xterm[title*="click to open"]').waitFor();
+  await page.mouse.click(...continuation);
+  assert.equal(await terminal.isVisible(), true);
+
+  // A plain drag across a URL still selects text for the browser's copy command.
+  await page.mouse.move(...await point(4, 0));
+  await page.mouse.down();
+  await page.mouse.move(...await point(14, 0), { steps: 5 });
+  await page.mouse.up();
+  const selected = await page.evaluate(() => window.testTerminal.getSelection());
+  assert.match(selected, /^https:\/\//);
+  await page.evaluate(() => document.execCommand('copy'));
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), selected);
+  assert.equal(await terminal.isVisible(), true);
+
+  await page.keyboard.down('Control');
+  await page.mouse.click(...continuation);
+  await page.keyboard.up('Control');
+  const previewTab = page.getByRole('tab', { name: 'docs.github.com' });
+  await previewTab.waitFor();
+  assert.equal(await previewTab.getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('#open-link-browser').getAttribute('href'), preview);
+  await terminalTab.click();
+
+  await page.waitForFunction(() => !document.querySelector('.side-terminal [data-terminal-links]').disabled);
+  await links.focus();
+  await links.press('Enter');
+  await sheet.getByRole('link', { name: preview, exact: true }).waitFor();
+  assert.deepEqual(await sheet.getByRole('link').evaluateAll((items) => items.map((item) => item.href)),
+    [preview, external, localized, hardBreak]);
+  assert.equal(await sheet.getByRole('link', { name: preview, exact: true }).evaluate((link) => link === document.activeElement), true);
+  await page.keyboard.press('ArrowDown');
+  const popupReady = page.waitForEvent('popup');
+  await page.keyboard.press('Enter');
+  const popup = await popupReady;
+  await popup.waitForURL(external);
+  assert.equal(await popup.evaluate(() => window.opener), null);
+  await popup.close();
+
+  await terminal.getByRole('button', { name: 'Enable input' }).click();
+  await terminal.getByRole('button', { name: 'Release input' }).waitFor();
+  await tmux('send-keys', '-t', pane.pane, 'mouse', 'Enter');
+  await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
+  await page.keyboard.down('Control');
+  await page.mouse.click(...await point(7, 0));
+  await page.keyboard.up('Control');
+  assert.equal(await terminal.isVisible(), true);
+  await t.waitFor(() => assert.ok(sent.some((data) => /^\x1b\[<\d+;\d+;\d+M$/.test(data))));
+  await links.click();
+  await sheet.getByRole('link', { name: preview, exact: true }).waitFor();
+  await page.close();
+
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const mobile = await openTerminal(phone);
+  await mobile.links.tap();
+  await mobile.sheet.getByRole('link', { name: preview, exact: true }).tap();
+  await phone.getByRole('tab', { name: 'docs.github.com', selected: true }).waitFor();
+  assert.equal(await phone.locator('#open-link-browser').getAttribute('href'), preview);
+  await phone.close();
+});
+
 test('the side Terminal fits an independent tmux window and preserves a shared window', {
   skip: !playwright, timeout: 35_000,
 }, async (t) => {

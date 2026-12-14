@@ -2566,7 +2566,9 @@ export class LocalNode {
         if (/(?:unknown|invalid) (?:flag|option).*M/.test(error.stderr || '')) this.modeCapture = false;
       }
     }
-    text ??= await this.tmux(capture, 'buffer');
+    // Let xterm re-create soft wraps in the preview's initial and resize snapshots.
+    // Hard line breaks still arrive as CRLF and cannot join two URL fragments.
+    text ??= await this.tmux(watch.sidePanel ? [...capture, '-J'] : capture, 'buffer');
     const lines = text.toString('utf8').trimEnd().replaceAll('\n', '\r\n');
     const cursor = current.terminalMode ? '\x1b[?25l' : '\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
     const initial = Buffer.from('\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');

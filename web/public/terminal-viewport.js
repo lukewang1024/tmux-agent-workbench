@@ -2,7 +2,7 @@ function lastVisibleRow(layout, scrollTop = layout.scrollTop) {
   return Math.max(0, Math.min(layout.rows - 1, Math.floor((layout.height + scrollTop) / layout.cell + 0.001) - 1));
 }
 
-function wrappedCells(buffer, row, cols) {
+export function wrappedCells(buffer, row, cols) {
   const last = buffer.getLine(row)?.getCell(cols - 1);
   // Xterm leaves one empty cell when a wide glyph wraps onto the next row.
   return last?.getWidth() === 1 && !last.getChars()

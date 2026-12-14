@@ -179,20 +179,24 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   function openLink(link, target) {
     const href = link.getAttribute('href');
     const local = target && workspaceLink(href);
-    let source, url, key;
+    const label = link.textContent.trim();
     if (local) {
       if (target.favorite && !local.path.startsWith('/')) return false;
-      source = { kind: 'file', target, href, ...local };
-      key = linkKey(target, local.path, null, local.line);
-    } else {
-      if (view === favoriteView) return openFavorite({ url: link.href, name: link.textContent.trim() }, link);
-      try { url = new URL(link.href); } catch { return false; }
-      source = linkPreviewSource(url, getMode());
-      if (!source || url.origin === location.origin) return false;
-      key = source.kind + ':' + url.href;
+      const source = { kind: 'file', target, href, ...local };
+      const key = linkKey(target, local.path, null, local.line);
+      return openTab(key, label || local.path.split('/').at(-1), source, undefined, link);
     }
-    const label = link.textContent.trim() || local?.path.split('/').at(-1) || url?.hostname;
-    return openTab(key, label, source, url, link);
+    if (view === favoriteView) return openFavorite({ url: link.href, name: label }, link);
+    let url;
+    try { url = new URL(link.href); } catch { return false; }
+    return openWebLink(url, { label, trigger: link });
+  }
+
+  function openWebLink(url, { label, trigger } = {}) {
+    if (view !== agentView) return false;
+    const source = linkPreviewSource(url, getMode());
+    if (!source || url.origin === location.origin) return false;
+    return openTab(source.kind + ':' + url.href, label || url.hostname, source, url, trigger);
   }
 
   function openFavorite(item, trigger) {
@@ -415,7 +419,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     resumeTerminals() {
       if (visible) tabs.get(view.selected)?.terminal?.resume();
     },
-    openLink,
+    openLink, openWebLink,
     openFavorite,
     openSkill(name, endpoint, trigger) {
       return openTab('skill:' + endpoint, '$' + name, { kind: 'skill', endpoint }, undefined, trigger);

@@ -6064,10 +6064,32 @@ byId('chat-status-retry').addEventListener('click', () => refreshChatStatus(true
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
+function showTerminalLinks(urls, trigger) {
+  const rows = urls.map((url) => {
+    const link = make('a', 'sheet-row');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.append(glyph('external'), make('span', 'choice terminal-link-choice', url));
+    link.addEventListener('click', (event) => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      closeSheet();
+      if (rightPanel.openWebLink(new URL(url))) event.preventDefault();
+    });
+    return link;
+  });
+  if (!rows.length) rows.push(activityStatus(t('noTerminalLinks')));
+  actionSheet(t('terminalLinks'), rows, trigger, trigger);
+}
+
 function mountChatTerminal(source) {
   const { node, pane } = source;
   const terminal = mountSideTerminal(sideTerminalTemplate, {
     translate: t, mobile, available: () => !disconnected, requirePasskey,
+    showLinks: showTerminalLinks,
+    openLink(href) {
+      if (!rightPanel.openWebLink(new URL(href))) window.open(href, '_blank', 'noopener,noreferrer');
+    },
     onClose() {
       const settings = activeChatStatus();
       if (active?.pane.inMode) refresh();
