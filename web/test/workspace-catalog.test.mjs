@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -12,6 +13,7 @@ import { Auth } from '../auth.mjs';
 import { nodeProtocol } from '../connector.mjs';
 import { startServer } from '../server.mjs';
 import { Store } from '../state.mjs';
+import { LocalNode } from '../tmux.mjs';
 import { WorkspaceCatalog } from '../workspace-catalog.mjs';
 
 const catalog = (title) => ({ snapshotAvailable: true, agents: [{ id: title, title }] });
@@ -103,6 +105,68 @@ test('a failed or invalidated catalog read makes even a recent snapshot stale un
   assert.equal(afterWrite.agents[0].title, 'renewed');
   assert.equal(afterWrite.catalogStale, true);
   held.resolve(catalog('after write'));
+});
+
+test('a tmux Session leaves the catalog when its last user pane exits', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-ended-'));
+  const socket = join(directory, 'tmux.sock');
+  const tmux = (...args) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8' }).trim();
+  t.after(async () => {
+    try { tmux('kill-server'); } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  const pane = tmux('-f', '/dev/null', 'new-session', '-ds', 'fixture', '-PF', '#{pane_id}', 'exec /bin/sh -i');
+  const id = tmux('display-message', '-pt', pane, '#{session_id}');
+  tmux('set-option', '-w', '-t', pane, 'remain-on-exit', 'on');
+  const sidebar = tmux('split-window', '-dt', pane, '-PF', '#{pane_id}', 'sleep 60');
+  tmux('set-option', '-p', '-t', sidebar, '@pane_role', 'sidebar');
+  const node = new LocalNode({ socket, core: '/bin/false' });
+  t.after(() => node.close());
+  const archived = [{ id: 'history', terminatedAt: 1 }];
+  node.snapshot = () => ({
+    sessions: [{ session_id: id, session_name: 'fixture', last_active_pane_id: pane }],
+    sidebar: { sessionRows: [id], pinnedSessions: [id] },
+  });
+  const createCatalog = () => new WorkspaceCatalog({
+    inventory: () => [{ id: 'local', state: 'online' }],
+    lookup: () => node,
+    pinnedOrders: () => ({}),
+    wait: 4000,
+  });
+  const catalog = createCatalog();
+  // Include the same archived history on each read to check that only Sessions change.
+  const request = node.request.bind(node);
+  node.request = async (...args) => ({ ...await request(...args), terminatedAgents: archived });
+  const read = async (service = catalog) => (await service.read([], withScope('local'))).nodes[0];
+  assert.deepEqual((await read()).sessions.map(({ id }) => id), [id]);
+  tmux('send-keys', '-t', pane, 'exit', 'Enter');
+  for (let i = 0; i < 40 && tmux('display-message', '-pt', pane, '#{pane_dead}') !== '1'; i++) await delay(25);
+  assert.equal(tmux('display-message', '-pt', pane, '#{pane_dead}'), '1');
+  assert.equal(tmux('display-message', '-pt', sidebar, '#{pane_dead}'), '0');
+  assert.equal((await node.catalog(true)).sessions[0].retainedOnly, true);
+  catalog.invalidate('local');
+  for (const service of [catalog, createCatalog()]) {
+    const record = await read(service);
+    assert.equal(record.snapshotAvailable, true);
+    assert.deepEqual(record.sessions, []);
+    assert.deepEqual(record.sidebar.sessionRows, []);
+    assert.deepEqual(record.sidebar.pinnedSessions, []);
+    assert.deepEqual(record.terminatedAgents, archived);
+  }
+  const revived = tmux('split-window', '-dt', sidebar, '-PF', '#{pane_id}', 'sleep 60');
+  catalog.invalidate('local');
+  assert.deepEqual((await read()).sessions.map(({ id }) => id), [id]);
+  const tmuxCall = node.tmux.bind(node);
+  const pidField = new RegExp('^(' + revived + '\\|[^|]+\\|[^|]+\\|)[^|]*', 'm');
+  node.tmux = async (args) => {
+    const result = await tmuxCall(args);
+    // An unaddressable live pane still prevents a dead-only classification.
+    return args[0] === 'list-panes' ? result.replace(pidField, '$1') : result;
+  };
+  catalog.invalidate('local');
+  const [unaddressable] = (await read()).sessions;
+  assert.equal(unaddressable.id, id);
+  assert.equal(unaddressable.pane, undefined);
+  assert.equal(unaddressable.closeKey, undefined);
 });
 
 test('a directory mutation starts a fresh read only for its node and discards the pre-mutation reply', async () => {
@@ -221,6 +285,35 @@ test('workspace publishes the fast node to two clients while keeping the slow no
     await delay(20);
   }
   assert.deepEqual(nodes.map(({ id, agents }) => [id, agents[0].title]), [['peer', 'now available']]);
+});
+
+test('legacy retained Sessions stay hidden across connector reconnects and viewer scope', async (t) => {
+  const active = { id: '$1', pane: { key: '1.2.3.4' }, windows: [] };
+  const retained = { id: '$1', closeKey: '5.6.7.8', canClose: true, windows: [] };
+  const unknown = { id: '$2', windows: [] };
+  const reply = (...sessions) => ({ snapshotAvailable: true, sessions,
+    sidebar: { pinnedSessions: sessions.map(({ id }) => id) } });
+  const { connect, workspace, call } = await fixture(t, () => reply(active));
+  const read = async (actor) => (await (await workspace(actor)).json()).nodes;
+  const peer = await connect(() => reply(retained, unknown));
+  const online = await read('owner');
+  assert.deepEqual(online.map(({ id, sessions }) => [id, sessions.map((session) => session.id)]),
+    [['local', ['$1']], ['peer', ['$2']]]);
+  assert.deepEqual(online[1].sidebar.pinnedSessions, ['$2']);
+  assert.deepEqual((await read('viewer')).map(({ id }) => id), ['peer']);
+  const protectedClose = await call('/api/close', 'viewer',
+    { node: 'peer', scope: 'session', session: retained.id, pane: retained.closeKey });
+  assert.equal(protectedClose.status, 403);
+  const closed = once(peer, 'close');
+  peer.close();
+  await closed;
+  const [offline] = await read('viewer');
+  assert.equal(offline.state, 'offline');
+  assert.equal(offline.sessions, undefined);
+  await connect(() => reply(retained, { ...active, id: '$3' }));
+  const [reconnected] = await read('viewer');
+  assert.equal(reconnected.state, 'online');
+  assert.deepEqual(reconnected.sessions.map(({ id }) => id), ['$3']);
 });
 
 test('two browser tabs render the fast directory before a connector replies', {

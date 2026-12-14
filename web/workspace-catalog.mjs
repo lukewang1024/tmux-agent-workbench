@@ -33,6 +33,24 @@ export function orderedSessionPins(catalog, savedOrder) {
   return orderPins((catalog.sidebar?.pinnedSessions || []).map((id) => ({ id, pinOrderKey: keys.get(id) })), savedOrder);
 }
 
+function withoutRetainedSessions(catalog) {
+  if (catalog.snapshotAvailable !== true || catalog.catalogStale || !catalog.sessions?.length) return catalog;
+  // Older connectors expose the dead pane as a close target when group close is supported.
+  const retained = new Set(catalog.sessions.filter((session) => !session.pane && session.windows?.length === 0
+    && (session.retainedOnly === true || (session.canClose === true && session.closeKey))).map(({ id }) => id));
+  if (!retained.size) return catalog;
+  const visible = (id) => !retained.has(id);
+  const sidebar = catalog.sidebar;
+  return {
+    ...catalog,
+    sessions: catalog.sessions.filter(({ id }) => visible(id)),
+    ...(sidebar && { sidebar: { ...sidebar,
+      ...(sidebar.sessionRows && { sessionRows: sidebar.sessionRows.filter(visible) }),
+      ...(sidebar.pinnedSessions && { pinnedSessions: sidebar.pinnedSessions.filter(visible) }),
+    } }),
+  };
+}
+
 function orderedAgentPins(pins, savedOrder, shared = false) {
   const fixed = [];
   const other = [];
@@ -115,7 +133,7 @@ export class WorkspaceCatalog {
       const raw = await machine.request('catalog', { hidden });
       if (!current()) return;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid workspace catalog');
-      const display = withAssistantTitles(raw, this.assistantTitle);
+      const display = withAssistantTitles(withoutRetainedSessions(raw), this.assistantTitle);
       const payload = {
         ...display,
         ...(display.agents && { agents: display.agents.map((agent) => {

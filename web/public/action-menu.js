@@ -128,9 +128,9 @@ export function mountSheet(dialog, { root } = {}) {
         if (!dismissedByPointer) open(event);
       });
     },
-    open({ anchor: target, trigger, menu = false, position, drawer, adaptive = false, align: side = 'end' } = {}) {
+    open({ anchor: target, trigger, menu = false, position, drawer, adaptive = false,
+      presentation = adaptive ? sheetPresentation(target) : undefined, align: side = 'end' } = {}) {
       const source = trigger || (target instanceof Element ? target : undefined);
-      const presentation = adaptive ? sheetPresentation(target) : undefined;
       if (presentation && presentation !== 'anchored') target = undefined;
       drawer ??= menu && (presentation ? presentation === 'bottom' : !target && !position && matchMedia(singleColumnQuery).matches);
       if (isOpen() && (anchor !== target || invoker !== source || Boolean(target) !== isPopover())) close();

@@ -2,7 +2,7 @@
 // Agent, machine or pane identifiers appear in the address bar.
 const referencePattern = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 export const workspacePathPattern = new RegExp('^/(?:(agents|sessions)(?:/(' + referencePattern
-  + '))?|(kanban|tasks)(?:/([1-9]\\d{0,15}))?)/?$');
+  + '))?|(kanban|tasks)(?:/([1-9]\\d{0,15}))?|(favorites))/?$');
 const prefix = 'workbench.navigation-v1/';
 const viewOptionsKey = prefix + 'options';
 const sidebarExpansionKey = prefix + 'sidebar-expansion';
@@ -10,7 +10,7 @@ const sidebarExpansionKey = prefix + 'sidebar-expansion';
 export function parseWorkspacePath(path) {
   const match = workspacePathPattern.exec(path);
   if (!match) return null;
-  return { route: match[1] || 'kanban', reference: match[2], task: match[3] === 'kanban' ? match[4] : undefined,
+  return { route: match[1] || match[5] || 'kanban', reference: match[2], task: match[3] === 'kanban' ? match[4] : undefined,
     selectedTask: match[3] === 'tasks' ? match[4] : undefined };
 }
 

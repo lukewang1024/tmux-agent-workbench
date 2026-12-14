@@ -36,13 +36,14 @@ import { makeInstanceIcon } from './instance-icon.mjs';
 import { profiles } from './instances.mjs';
 import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
 import { Favorites } from './favorites.mjs';
+import { validAbsolutePreviewPath, validRelativePreviewPath } from './file-preview.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
   'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-viewport.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -978,13 +979,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (session !== localSession && policy.credential) {
       limits.consume('http.credential.' + policy.bucket, actor(session), policy.credential);
     }
-    if (path === '/api/favorites' && ['GET', 'POST', 'DELETE'].includes(method)) {
+    const favoritePin = path === '/api/favorites/pin' && method === 'POST';
+    if (favoritePin || (path === '/api/favorites' && ['GET', 'POST', 'DELETE'].includes(method))) {
       // Workbench owners share a workspace; restricted passkeys cannot read it.
       requireOwner(session);
       if (method === 'GET') return json(res, favorites.read());
       const input = await body(req, 24 * 1024);
       requireOwner(session);
-      return json(res, method === 'POST' ? favorites.add(input) : favorites.remove(input?.id));
+      if (favoritePin) return json(res, favorites.setPinned(input?.ids, input?.pinned));
+      if (method === 'POST') return json(res, favorites.add(input));
+      return json(res, favorites.remove(input?.ids === undefined ? [input?.id] : input.ids));
     }
     if (path === '/api/branding' && method === 'GET') return json(res, { ...branding, appId });
     if (path === '/api/branding' && method === 'PUT') {
@@ -1026,14 +1030,35 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if ((path === '/api/file-preview' || path === '/api/file-download') && method === 'POST') {
       const input = await body(req);
-      const allowOutsideWorkspace = access(session).role === 'owner';
       const download = path === '/api/file-download';
+      if (!download && input.resolveFavorite === true) {
+        requireOwner(session);
+        if (!validRelativePreviewPath(input.path) || !hasThread(input.thread)
+            || typeof input.agent !== 'string' || typeof input.pane !== 'string') {
+          throw new Failure(400, 'Invalid file path.');
+        }
+        const file = await requestNode(req, session, input.node, 'favorite-file-resolve', {
+          agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
+        });
+        requireOwner(session);
+        return json(res, file);
+      }
+      const options = download ? { offset: input.offset ?? 0, version: input.version } : {
+        ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
+        ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
+      };
+      if (input.favorite === true) {
+        requireOwner(session);
+        if (!validAbsolutePreviewPath(input.path)) throw new Failure(400, 'Invalid file path.');
+        const file = await requestNode(req, session, input.node, download ? 'favorite-file-download' : 'favorite-file-preview',
+          { path: input.path, ...options });
+        requireOwner(session);
+        return json(res, file);
+      }
+      const allowOutsideWorkspace = access(session).role === 'owner';
       const file = await requestNode(req, session, input.node, download ? 'file-download' : 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
-        ...(download ? { offset: input.offset ?? 0, version: input.version } : {
-          ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
-          ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
-        }),
+        ...options,
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);

@@ -93,6 +93,8 @@ const logoutKey = 'workbench.logout-pending';
 const sessionEndedKey = 'workbench.session-ended';
 const sessionViewKey = 'workbench.session-view';
 const mobile = window.matchMedia(singleColumnQuery);
+const appWindowMode = window.matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay)');
+const isAppWindow = () => appWindowMode.matches || navigator.standalone === true;
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
 const paintChatQuestion = mountChatQuestion(byId('chat-question'), { t, openTerminal: openActiveTerminal, answer: answerChatQuestion });
@@ -153,7 +155,8 @@ function agentProvider(kind) {
 function agentKindName(kind) {
   return kind === 'shell' ? t('terminal') : agentProvider(kind)?.name;
 }
-const labels = { agents: t('agents'), kanban: t('tasks'), sessions: t('sessions') };
+const labels = { agents: t('agents'), kanban: t('tasks'), sessions: t('sessions'), favorites: t('favorites') };
+const navigationIcon = (name) => name === 'favorites' ? 'priority-sort' : name;
 const agentSortOptions = {
   grouped: { label: 'groupBySession', icon: 'grouped-sort' },
   prioritized: { label: 'prioritized', icon: 'priority-sort' },
@@ -171,6 +174,8 @@ let accessNodes = null;
 let activityGrant;
 let localAccess = true;
 const canWrite = () => accessRole !== 'viewer';
+const canNavigate = (name) => Object.hasOwn(labels, name)
+  && (name !== 'kanban' || localAccess) && (name !== 'favorites' || signedIn && accessRole === 'owner');
 
 function viewFor(session) {
   return session.viewId || (session.loopback ? 'loopback' : 'signed-in');
@@ -195,8 +200,11 @@ function applyAccess(session) {
   byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
   if (grantChanged && signedIn) {
+    rightPanel.resetFavorites();
     usageSettings.update();
-    favorites.availabilityChanged();
+    favorites.reset();
+    if (!canNavigate(route)) selectWorkspaceLocation(new URL(location.href));
+    else favorites.availabilityChanged();
     const activity = chatActivityContext();
     chatQueue.setTarget(activity.queue ? activity.target : null, activity.queue);
     paintChatActivity(activity);
@@ -288,27 +296,52 @@ const terminalView = new TerminalView(terminalPanel, {
   reportError: toast,
 });
 let suppressHoldClick = false;
-const favoriteTrigger = byId('favorites-trigger');
-const favorites = mountFavorites(favoriteTrigger, {
-  dialog: overlay, api, t, notify: toast, canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
-  show: (panel) => anchoredSheet(favoriteTrigger, t('favorites'), panel),
-  close: mainSheet.close,
-  isOpen: () => mainSheet.isOpen && mainSheet.invoker === favoriteTrigger,
+let rightPanel;
+const createButton = byId('new-agent');
+const previewToggle = byId('toggle-link-panel');
+const favorites = mountFavorites(byId('favorite-rows'), {
+  createButton, previewToggle, api, t, notify: toast,
+  canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
+  isActive: () => route === 'favorites',
+  openEditor: (form) => showSheet(t('favoriteAddLink'), [form], {
+    anchor: createButton, trigger: createButton, presentation: mobile.matches ? 'bottom' : 'anchored',
+  }),
+  isEditorOpen: (form) => mainSheet.isOpen && mainSheet.invoker === createButton && overlay.contains(form),
+  closeEditor: mainSheet.close,
+  mountMenu: itemMenu, showMenu: actionSheet, closeMenu: mainSheet.close, dismissMenu: dismissRecordMenu, choice,
+  openFavorite: (item, trigger) => rightPanel.openFavorite(item, trigger),
+  activeFavorite: () => route === 'favorites' ? rightPanel?.activeFavorite() : undefined,
 });
-const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites });
+const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites,
+  target: () => active ? chatTarget() : null,
+  async resolveFile(target, path) {
+    try {
+      return await api('/api/file-preview', 'POST', { ...target, path, resolveFavorite: true });
+    } catch (error) {
+      if (error.code !== 'unsupported_node_operation') throw error;
+      return api('/api/file-preview', 'POST', { ...target, path });
+    }
+  } });
 const rightPanelElement = byId('link-panel');
 const detailElement = byId('detail');
-const rightPanel = mountRightPanel(rightPanelElement, byId('toggle-link-panel'), {
-  t, markdown, fileMarkdown, getMode: () => linkMode, onVisibilityChange: updateRightPanelHistory, onUnauthorized: requirePasskey,
-  fullScreen: mobile, onLayoutChange: workspaceLayout.refresh,
-  onKeydown(event) {
-    if (!handleCloseView(event) && event.key === 'Escape') handleChatEscape(event);
-  },
+const previewOptions = {
+  t, markdown, fileMarkdown, getMode: () => linkMode, onUnauthorized: requirePasskey, fullScreen: mobile, onHold,
   onTabMenu: linkActions.openTab,
-  mountTerminal: mountChatTerminal,
-  onTerminalChange: rememberPanelTerminal,
   readFile: (target, path, options, signal) => api('/api/file-preview', 'POST', { ...target, path, ...options }, signal),
   downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
+};
+rightPanel = mountRightPanel(rightPanelElement, previewToggle, {
+  ...previewOptions, onVisibilityChange: updateRightPanelHistory, onLayoutChange: workspaceLayout.refresh,
+  workspaceWelcome: byId('workspace-welcome'),
+  onKeydown(event) {
+    if (handleCloseView(event)) {
+      if (isAppWindow()) event.stopPropagation();
+    } else if (event.key === 'Escape') handlePreviewEscape(event);
+  },
+  mountTerminal: mountChatTerminal,
+  onTerminalChange: rememberPanelTerminal,
+  onTabsChange: favorites.previewChanged,
+  favoriteFocus: favorites.focusTarget,
 });
 const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
@@ -365,8 +398,8 @@ const workspaceSearch = mountWorkspaceSearch(searchDialog, byId('search-trigger'
   },
   commands: [
     ...Object.keys(labels).map((name) => ({
-      key: 'go-to-' + name, label: () => t('goToView', { view: labels[name] }), icon: name,
-      available: () => name !== 'kanban' || localAccess,
+      key: 'go-to-' + name, label: () => t('goToView', { view: labels[name] }), icon: navigationIcon(name),
+      available: () => canNavigate(name),
       run: () => navigate(name),
     })),
     {
@@ -729,7 +762,8 @@ function writeHistoryView(method, view) {
   if (view.route === 'kanban') {
     url.pathname = previousPath?.task && !view.taskSelection && method === 'replaceState'
       ? kanbanTaskHref(previousPath.task) : taskHref(view.taskSelection);
-  } else if (view.route === 'agents' || view.route === 'sessions') {
+  } else if (view.route === 'favorites') url.pathname = '/favorites';
+  else if (view.route === 'agents' || view.route === 'sessions') {
     const details = view.selected || view.scope !== 'all' || view.agentTerminal;
     url.pathname = '/' + view.route + (details ? '/' + reference : '');
     if (details) writeWorkspaceView(reference, accessView, view);
@@ -802,7 +836,7 @@ function restoreWorkspaceView() {
 function selectWorkspaceLocation(url) {
   const parsed = parseWorkspacePath(url.pathname);
   const requested = parsed?.route || (url.searchParams.get('view') === 'kanban' || kanbanTaskId(url) ? 'kanban' : 'agents');
-  route = requested === 'kanban' && !localAccess ? 'agents' : requested;
+  route = canNavigate(requested) ? requested : 'agents';
   taskSelection = route === 'kanban' ? parsed?.selectedTask : undefined;
   const cached = readWorkspaceView(parsed?.reference, accessView);
   pendingWorkspaceView = cached?.route === route ? cached : null;
@@ -836,7 +870,8 @@ function selectWorkspaceLocation(url) {
 }
 
 function save(method, up = false, backAgent = null, detailBack = false) {
-  if (currentHistoryView()?.messageSelection || currentHistoryView()?.panelOpen) {
+  const current = currentHistoryView();
+  if (current?.route === 'agents' && (current.messageSelection || current.panelOpen)) {
     clearMessageSelection();
     rightPanel.restore(false);
     method = 'replaceState';
@@ -846,7 +881,7 @@ function save(method, up = false, backAgent = null, detailBack = false) {
   viewRevision++;
 }
 
-function pushChatLayer(layer) {
+function pushWorkspaceLayer(layer) {
   const view = { ...currentHistoryView(), ...historyView(Boolean(currentHistoryView()?.up)) };
   writeHistoryView('replaceState', view);
   writeHistoryView('pushState', { ...view, ...layer });
@@ -854,7 +889,8 @@ function pushChatLayer(layer) {
 }
 
 function navigate(target, node = scope) {
-  if (target === 'kanban' && !localAccess) return;
+  if (!canNavigate(target)) return;
+  if (target === 'favorites') node = 'all';
   if (target === route && node === scope) {
     if (isAgentWorkspace() && opened) back();
     if (route === 'kanban' && taskSelection) selectTask();
@@ -874,7 +910,7 @@ function navigate(target, node = scope) {
 
 function back() {
   if (exitMessageSelection()) return;
-  if (route === 'agents' && rightPanel.isOpen) { rightPanel.close(); return; }
+  if ((route === 'agents' || route === 'favorites') && rightPanel.isOpen) { rightPanel.close(); return; }
   if (currentHistoryView()?.panelOpen) { history.back(); return; }
   if (currentHistoryView()?.up) { history.back(); return; }
   closeWorkspaceDetail();
@@ -893,13 +929,17 @@ function closeWorkspaceDetail() {
 function paint(workspaceOptions) {
   const previous = workspace.dataset.module;
   const taskView = route === 'kanban';
+  const favoritesView = route === 'favorites';
   if (signedIn && previous && route !== previous && !workspace.hidden) listScroll.set(previous, listContent.scrollTop);
   app.dataset.route = route;
   workspace.dataset.module = route;
-  workspace.hidden = !isAgentWorkspace() && !taskView;
+  workspace.hidden = !isAgentWorkspace() && !taskView && !favoritesView;
   byId('login').hidden = route !== 'login';
-  agentGroups.hidden = taskView;
+  agentGroups.hidden = taskView || favoritesView;
   byId('task-rows').hidden = !taskView;
+  byId('favorite-rows').hidden = !favoritesView;
+  if (favoritesView && previous === 'agents') rightPanel.syncTerminals('', null, []);
+  rightPanel.setFavoritesView(favoritesView);
   if (!taskView && taskDetails) {
     taskDetails = null;
     byId('task-view-body').replaceChildren();
@@ -908,9 +948,9 @@ function paint(workspaceOptions) {
   else {
     paintPalette();
     terminalView.close();
-    rightPanel.syncTerminals('', null, []);
+    if (!favoritesView) rightPanel.syncTerminals('', null, []);
     paintHeader();
-    if (taskView) {
+    if (taskView || favoritesView) {
       active = null;
       activeKey = '';
       syncChatView();
@@ -918,10 +958,15 @@ function paint(workspaceOptions) {
       byId('detail-empty').hidden = true;
       byId('list-heading').textContent = labels[route];
       paintMessageSelection();
-      paintTasks();
+      if (taskView) paintTasks();
+      else {
+        workspace.dataset.mobileView = 'list';
+        workspaceLayout.refresh();
+      }
     }
   }
   if (route !== previous && !workspace.hidden) listContent.scrollTop = listScroll.get(route) || 0;
+  if (route !== previous) favorites.availabilityChanged();
 }
 
 function paintHeader() {
@@ -933,11 +978,20 @@ function paintHeader() {
   if (hidden) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !signedIn;
-  byId('new-agent').hidden = !creationOptions().length;
+  const favoritesView = route === 'favorites';
+  const previewAnchor = favoritesView ? createButton : byId('new-shell');
+  if (previewToggle.parentElement !== previewAnchor.parentElement) {
+    previewAnchor.before(previewToggle);
+    previewToggle.disabled = createButton.disabled = false;
+    const label = t(favoritesView ? 'favoriteAddLink' : 'createItem');
+    createButton.dataset.tooltip = label;
+    createButton.setAttribute('aria-label', label);
+  }
+  createButton.hidden = favoritesView ? accessRole !== 'owner' : !creationOptions().length;
   byId('kanban-trigger').hidden = !localAccess || workspace.hidden;
   paintSidebarSort();
   paintStateFilters();
-  stateFilters.setVisible(!hidden);
+  stateFilters.setVisible(!hidden && route !== 'favorites');
 }
 
 function saveWorkspaceOptions() {
@@ -1173,6 +1227,7 @@ function paintWorkspace({ revealDirection = false } = {}) {
 }
 
 function paintStateFilters() {
+  if (route === 'favorites') return;
   const active = machineFilterActive();
   const group = { key: 'machine', label: t('machines'), active, entries: machines.map((machine) => ({
     state: machine.id, name: machine.name, selected: active && matchesMachine(machine.id),
@@ -2025,7 +2080,7 @@ function buildDirectionForest(machinesToPaint) {
   const matches = [];
   function collect(entries) {
     for (const entry of entries) {
-      if (matchesUnsent({ ...entry.agent, node: entry.machine.id })) matches.push({ ...entry, children: [] });
+      if (matchesUnsent({ ...entry.agent, node: entry.machine.id })) matches.push({ ...entry, children: [], ownedChildren: [] });
       collect(entry.children);
     }
   }
@@ -2041,16 +2096,16 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
     if (agent.pinOrderKey) pinCounts.set(machine.id, (pinCounts.get(machine.id) || 0) + 1);
   }
   function append(container, entry, depth, pinnedSection = false) {
-    const { machine, agent, pin, children } = entry;
+    const { machine, agent, pin, children, ownedChildren = children } = entry;
     const key = machine.id + '/' + agent.id;
     if (!entry.dismissed) {
       const item = withMachine({
         ...agent,
         ...(depth > 0 && !agent.expert && { worker: { direction: true, title: agent.title } }),
-        team: children.length ? {
-          direction: true, workers: children.length,
-          blocked: children.filter(({ agent }) => agent.state === 'blocked').length,
-          done: children.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
+        team: ownedChildren.length ? {
+          direction: true, workers: ownedChildren.length, visibleWorkers: children.length,
+          blocked: ownedChildren.filter(({ agent }) => agent.state === 'blocked').length,
+          done: ownedChildren.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
         } : undefined,
       }, machine);
       const reorderable = !agent.terminatedAt && pinnedSection && canWrite() && machine.state === 'online'
@@ -2507,7 +2562,7 @@ function paintDetail() {
   paintInteractiveTerminals();
   workspaceDetail.show(Boolean(active));
   byId('new-shell').hidden = route !== 'sessions' || !opened || !active?.pane;
-  byId('toggle-link-panel').hidden = route !== 'agents' || !active;
+  previewToggle.hidden = route !== 'agents' || !active;
   const empty = byId('detail-empty');
   byId('chat').hidden = !(route === 'agents' && supportsChat());
   paintMessageSelection();
@@ -3750,7 +3805,7 @@ function bindChatPress(region, actions = {}) {
 function updateRightPanelHistory(visible) {
   const { panelOpen, messageSelection } = currentHistoryView() || {};
   if (visible) {
-    if (!panelOpen) pushChatLayer({ panelOpen: true });
+    if (!panelOpen) pushWorkspaceLayer({ panelOpen: true });
   } else if (panelOpen && messageSelection) {
     writeHistoryView('replaceState', { ...currentHistoryView(), panelOpen: false, panelDismissed: true });
   } else if (panelOpen) history.back();
@@ -4866,7 +4921,7 @@ function renderHistory(target, added, older) {
     const startSelection = () => {
       if (target !== chatSession.transcript) return;
       if (!target.selected) {
-        pushChatLayer({ messageSelection: target.key });
+        pushWorkspaceLayer({ messageSelection: target.key });
         target.selected = new Set();
       }
       select(true);
@@ -5006,13 +5061,13 @@ function choice(label, detail, action) {
 
 function switchModule() {
   stateFilters.close();
-  const rows = Object.entries(labels).filter(([name]) => name !== 'kanban' || localAccess).map(([name, label]) => {
+  const rows = Object.entries(labels).filter(([name]) => canNavigate(name)).map(([name, label]) => {
     const shortcut = shortcuts.navigation[name];
     const row = choice(label, shortcut.label, () => { closeSheet(); navigate(name); });
     row.setAttribute('aria-label', label);
     row.setAttribute('aria-keyshortcuts', shortcut.aria);
     row.classList.add('navigation-option');
-    row.prepend(glyph(name));
+    row.prepend(glyph(navigationIcon(name)));
     row.setAttribute('aria-current', String(name === route));
     return row;
   });
@@ -5140,6 +5195,7 @@ function terminalTargets(kind) {
 
 function creationOptions() {
   if (!signedIn || !canWrite() || workspace.hidden) return [];
+  if (route === 'favorites') return [];
   if (route === 'kanban') return localAccess ? [['task', 'createTaskOption', 'select', true]] : [];
   if (route === 'sessions') {
     const choices = Object.entries(terminalCreation).map(([kind, [label, , icon]]) =>
@@ -5867,7 +5923,10 @@ kanbanBoardDialog.addEventListener('close', () => {
   byId('kanban-content').replaceChildren();
   setBoardLocation(false);
 });
-byId('new-agent').addEventListener('click', ({ currentTarget }) => showCreateMenu(currentTarget));
+mainSheet.bind(createButton, () => {
+  if (route === 'favorites') favorites.edit();
+  else showCreateMenu(createButton);
+});
 byId('new-shell').addEventListener('click', () => shellSheet());
 new ResizeObserver(paintChatHeaderActions).observe(detailBar);
 chatHeaderTerminal.addEventListener('click', () => {
@@ -5917,29 +5976,53 @@ function hasOpenDialog() {
   return document.querySelector('dialog:is([open], :popover-open)');
 }
 
-function handleChatEscape(event) {
-  if (event.key !== 'Escape' || disconnected || route !== 'agents' || hasOpenDialog()
+function handlePreviewEscape(event) {
+  if (event.key !== 'Escape' || disconnected || (route !== 'agents' && route !== 'favorites') || hasOpenDialog()
       || (!chatSession.transcript?.selected && !rightPanel.isOpen)) return false;
   event.preventDefault();
   if (!exitMessageSelection()) rightPanel.close();
   return true;
 }
 
+let handledCloseShortcut = false;
+
 function handleCloseView(event) {
-  if (event.defaultPrevented || !signedIn || route !== 'agents' || !shortcuts.closeView.matches(event)
-      || hasOpenDialog()) return false;
-  if (event.repeat) {
-    event.preventDefault();
-    return true;
-  }
+  if (event.defaultPrevented || !event.cancelable || !shortcuts.closeView.matches(event)) return false;
+  const repeating = event.repeat && handledCloseShortcut;
+  if (!event.repeat) handledCloseShortcut = false;
+
   const focused = document.activeElement;
-  const preview = rightPanel.isOpen && rightPanelElement.contains(focused);
-  if (!preview && (!active || !detailElement.contains(focused))) return false;
+  const target = event.target;
+  const terminal = target.closest?.('.terminal-screen, .side-terminal, .terminal-input-row');
+  const editing = target.isContentEditable || target.closest?.('input, textarea, select, [role="textbox"]');
+  const dialog = hasOpenDialog();
+  const available = signedIn && !disconnected;
+  const favoritesOpen = available && route === 'favorites' && rightPanel.hasTabs;
+  const agentPreviewOpen = available && route === 'agents' && rightPanel.isOpen && rightPanel.hasTabs;
+  const chatOpen = available && route === 'agents' && active && !byId('chat').hidden && (opened || !mobile.matches);
+  const previewOpen = favoritesOpen || agentPreviewOpen;
+  const previewPicker = previewOpen && dialog === byId('link-tab-picker');
+  const chatFocused = chatOpen && detailElement.contains(focused);
+  const previewFocused = previewPicker || rightPanelElement.contains(focused);
+  let close;
+  if (!terminal && (!dialog || previewPicker) && (!editing || chatFocused && target === chatInput)) {
+    if (previewOpen && (favoritesOpen || previewFocused || !chatFocused)) close = rightPanel.closeCurrentTab;
+    else if (chatOpen) close = closeWorkspaceDetail;
+  }
+
+  // Keep Control-W available to native editors and terminals. Command-W can
+  // protect an app window or an open view without dismissing a form or terminal.
+  const protect = (isAppWindow() || previewOpen || chatOpen) && (event.metaKey || !editing && !terminal);
+  if (!close && !protect && !repeating) return false;
   event.preventDefault();
-  if (preview) rightPanel.closeCurrentTab();
-  else closeWorkspaceDetail();
+  handledCloseShortcut = true;
+  if (!event.repeat) close?.();
   return true;
 }
+
+document.addEventListener('keydown', (event) => {
+  if (isAppWindow() && handleCloseView(event)) event.stopPropagation();
+}, { capture: true });
 
 document.addEventListener('keydown', (event) => {
   if (handleCloseView(event)) return;
@@ -5954,15 +6037,18 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.repeat || hasOpenDialog()) return;
   const match = Object.entries(shortcuts.navigation).find(([, shortcut]) => shortcut.matches(event));
-  if (!match || (match[0] === 'kanban' && !localAccess)) return;
+  if (!match || !canNavigate(match[0])) return;
   event.preventDefault();
   navigate(match[0]);
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.defaultPrevented || event.target.closest?.('.side-terminal') || route !== 'agents'
-      || hasOpenDialog()) return;
-  if (handleChatEscape(event)) return;
+  if (event.defaultPrevented || event.target.closest?.('.side-terminal') || hasOpenDialog()) return;
+  if (event.key === 'Escape' && route === 'favorites' && favorites.cancelSelection()) {
+    event.preventDefault();
+    return;
+  }
+  if (handlePreviewEscape(event) || route !== 'agents') return;
   if (chatSession.transcript?.selected && !event.repeat && shortcuts.copySelectedMessages(event)
       && !event.target.closest?.('input:not([type="checkbox"]),textarea,[contenteditable]')
       && !window.getSelection()?.toString() && chatSession.transcript.selected.size) {
@@ -5978,10 +6064,32 @@ byId('chat-status-retry').addEventListener('click', () => refreshChatStatus(true
 byId('chat-settings').addEventListener('click', showChatSettings);
 byId('chat-permission').addEventListener('click', showPermissionSettings);
 byId('command-dismiss').addEventListener('click', () => { byId('command-result').hidden = true; });
+function showTerminalLinks(urls, trigger) {
+  const rows = urls.map((url) => {
+    const link = make('a', 'sheet-row');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.append(glyph('external'), make('span', 'choice terminal-link-choice', url));
+    link.addEventListener('click', (event) => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      closeSheet();
+      if (rightPanel.openWebLink(new URL(url))) event.preventDefault();
+    });
+    return link;
+  });
+  if (!rows.length) rows.push(activityStatus(t('noTerminalLinks')));
+  actionSheet(t('terminalLinks'), rows, trigger, trigger);
+}
+
 function mountChatTerminal(source) {
   const { node, pane } = source;
   const terminal = mountSideTerminal(sideTerminalTemplate, {
     translate: t, mobile, available: () => !disconnected, requirePasskey,
+    showLinks: showTerminalLinks,
+    openLink(href) {
+      if (!rightPanel.openWebLink(new URL(href))) window.open(href, '_blank', 'noopener,noreferrer');
+    },
     onClose() {
       const settings = activeChatStatus();
       if (active?.pane.inMode) refresh();
@@ -6262,8 +6370,11 @@ window.addEventListener('popstate', (event) => {
   workspaceSearch.close();
   closeSheet();
   appSettings.close();
+  const leftFavorites = route === 'favorites';
   if (!saved) {
+    if (leftFavorites) rightPanel.restore(false);
     selectWorkspaceLocation(url);
+    if (leftFavorites || route === 'favorites') focus('list-heading');
     restoreBoardLocation(url);
     openWorkbenchLink(url);
     return;
@@ -6275,22 +6386,26 @@ window.addEventListener('popstate', (event) => {
     history.back();
     return;
   }
-  if (!sameChat) {
+  const sameFavorites = route === 'favorites' && saved.route === route && canNavigate(route);
+  if (!sameChat && !sameFavorites) {
     clearMessageSelection();
-    route = Object.hasOwn(labels, saved.route) && (saved.route !== 'kanban' || localAccess) ? saved.route : 'agents';
+    route = canNavigate(saved.route) ? saved.route : 'agents';
     scope = saved.scope;
     taskSelection = saved.taskSelection;
     opened = saved.opened;
     if (saved.selected || saved.selected === null) selection.set(route, saved.selected);
     if (route === 'sessions' && saved.selected && saved.pane) selectedPane.set(saved.selected, saved.pane);
     paint({ revealDirection: opened });
+    if (leftFavorites || route === 'favorites') focus('list-heading');
   }
   if (route === 'agents' && chatSession.transcript && saved.messageSelection === chatSession.transcript.key) {
     chatSession.transcript.selected ??= new Set();
     paintMessageSelection();
   } else clearMessageSelection();
   paintDetailBack();
-  if (route !== 'agents' || !restoreAgentTerminal(saved.agentTerminal)) {
+  if (route === 'favorites') {
+    rightPanel.restore(Boolean(saved.panelOpen && rightPanel.hasTabs), sameFavorites);
+  } else if (route !== 'agents' || !restoreAgentTerminal(saved.agentTerminal)) {
     rightPanel.restore(route === 'agents' && Boolean(saved.panelOpen && !saved.agentTerminal), sameChat);
   }
   restoreBoardLocation(url);

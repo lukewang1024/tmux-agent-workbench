@@ -258,16 +258,16 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await page.locator('#modules').tap();
     const menu = page.locator('#sheet-body');
     assert.deepEqual(await menu.locator('.navigation-option').evaluateAll((rows) =>
-      rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
+      rows.map((row) => [row.getAttribute('aria-label'), getComputedStyle(row).borderBottomWidth])),
+    ['Agents', 'Tasks', 'Sessions', 'Favorites'].map((name) => [name, '0px']));
     const gear = page.locator('#overlay .sheet-head #settings-trigger');
     await gear.waitFor();
     assert.equal(await page.locator('#overlay .sheet-head #machine').count(), 0);
     assert.equal(await page.locator('#overlay #close').isVisible(), false);
-    assert.equal(await menu.locator('button').count(), 3);
     await page.touchscreen.tap(380, 800);
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
-    await menu.locator('.sheet-row').nth(1).tap();
+    await menu.getByRole('button', { name: 'Tasks', exact: true }).tap();
     assert.equal(new URL(page.url()).pathname, '/tasks');
     assert.equal(await page.locator('#module-label').textContent(), 'Tasks');
     const openBoard = page.locator('#home-bar #kanban-trigger');
@@ -868,6 +868,84 @@ test('the shared toolbar opens Kanban on every page, sorts Agents, and creates a
   await page.waitForURL('**/tasks/42');
   await page.locator('#task-view').getByText('Confirm all the creation paths.').waitFor();
   assert.equal(task.state, 'backlog');
+});
+
+test('Favorites uses the same record rows as Agents, Sessions and Tasks on desktop and touch screens', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%4', window: '@3', session: '$2', index: 0 };
+  const agent = { id: 'fixture', title: 'Agent fixture', kind: 'codex', state: 'idle', chat: true,
+    thread: '01944000-1111-7777-aaaa-555555555555', pane };
+  const session = { id: '$2', title: 'Session fixture', pane, windows: [{ id: '@3', index: 0, panes: [pane] }] };
+  const task = { id: 42, title: 'Task fixture', state: 'todo' };
+  const favorite = { kind: 'file', node: 'local', path: '/fixture/report.md', name: 'Favorite fixture' };
+  const { origin, browser } = await fixture(t, (method) => {
+    if (method === 'catalog') return { snapshotAvailable: true, agents: [agent], sessions: [session] };
+    if (method === 'favorite-file-preview') return {
+      name: 'report.md', path: favorite.path, mime: 'text/markdown', content: Buffer.from('# Favorite report').toString('base64'),
+    };
+    return {};
+  });
+  const saved = await fetch(origin + '/api/favorites', { method: 'POST', headers: {
+    Origin: origin, 'Content-Type': 'application/json',
+  }, body: JSON.stringify(favorite) });
+  assert.equal(saved.status, 200);
+
+  for (const mobile of [false, true]) await t.test(mobile ? '390px touch' : 'desktop', async () => {
+    const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 } });
+    try {
+      page.setDefaultTimeout(5000);
+      await page.route('**/api/tasks', (route) => route.fulfill({ json: { tasks: [task] } }));
+      const click = (locator) => mobile ? locator.tap() : locator.click();
+      const styles = [];
+      await page.goto(origin + '/agents');
+      for (const [module, title] of [['Agents', agent.title], ['Sessions', session.title],
+        ['Tasks', task.title], ['Favorites', favorite.name]]) {
+        if (module !== 'Agents') {
+          await click(page.locator('#modules'));
+          await click(page.locator('#overlay').getByRole('button', { name: module, exact: true }));
+        }
+        const titleElement = page.locator('#list').getByText(title, { exact: true });
+        await titleElement.waitFor();
+        styles.push(await titleElement.evaluate((text) => {
+          const row = text.closest('.record-row');
+          if (!row) return null;
+          const open = row.querySelector('.record-open');
+          const icon = open.querySelector('.agent-tag');
+          return [getComputedStyle(row).borderRadius, getComputedStyle(open).minHeight,
+            getComputedStyle(text).fontWeight, getComputedStyle(icon).width, getComputedStyle(icon).height];
+        }));
+      }
+      assert.ok(styles[0]);
+      assert.deepEqual(styles[3], styles[0], 'Favorites row styles match Agents');
+      assert.deepEqual(styles[3], styles[1], 'Favorites row styles match Sessions');
+      assert.deepEqual(styles[3], styles[2], 'Favorites row styles match Tasks');
+
+      const list = page.locator('#favorite-rows').getByRole('list');
+      const row = list.getByRole('listitem');
+      const open = row.getByRole('button', { name: favorite.name, exact: true });
+      const menu = row.getByRole('button', { name: 'More actions', exact: true });
+      assert.equal(await row.locator('.record-actions').getByRole('button').count(), 1);
+      assert.equal(await row.getByRole('button', { name: 'Remove Favorite fixture from Favorites' }).count(), 0);
+      assert.equal(await open.getAttribute('aria-current'), null);
+      if (mobile) {
+        const size = await menu.boundingBox();
+        assert.ok(size.width >= 40 && size.height >= 44);
+        await open.tap();
+      } else {
+        await open.press('Enter');
+      }
+      const panel = page.locator('#link-panel');
+      await panel.getByRole('heading', { name: 'Favorite report' }).waitFor();
+      assert.equal(await page.locator('#favorite-rows .record-open').getAttribute('aria-current'), 'true');
+      if (mobile) {
+        await panel.getByRole('button', { name: 'Back to Favorites' }).tap();
+        assert.ok(await open.evaluate((button) => button === document.activeElement));
+        assert.equal(await open.getAttribute('aria-current'), null);
+      }
+    } finally { await page.close(); }
+  });
 });
 
 test('page paths restore the same Agent, browser history, and expanded Sessions after refresh',
@@ -1582,13 +1660,10 @@ test('Session, Window, and Pane close menus confirm and send the scoped target',
         await response;
         assert.deepEqual(requests.at(-1), { scope: kind.toLowerCase(), node: 'local', pane: pane.key, ...expected });
       }
-      await tree.locator('.session-record').filter({ hasText: retained.title }).locator('.item-menu').click();
-      const close = menu.getByRole('button', { name: 'Close Session', exact: true });
-      await close.click();
-      const response = page.waitForResponse((res) => res.url().endsWith('/api/close') && res.ok());
-      await close.click();
-      await response;
-      assert.deepEqual(requests.at(-1), { node: 'local', scope: 'session', session: retained.id, pane: retained.closeKey });
+      assert.equal(await tree.locator('.session-record').filter({ hasText: retained.title }).count(), 0);
+      await page.reload();
+      await sessionRow.waitFor();
+      assert.equal(await tree.locator('.session-record').filter({ hasText: retained.title }).count(), 0);
     } finally {
       await page.close();
     }
@@ -4275,6 +4350,148 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
   }
 });
 
+test('Preview Terminal opens wrapped web links and preserves terminal selection and mouse reporting', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-links-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout;
+  const local = new LocalNode({ socket });
+  t.after(async () => {
+    local.close();
+    await tmux('kill-server').catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  });
+  const preview = 'https://docs.github.com/en/get-started/getting-started-with-git/about-git';
+  const external = 'http://example.test/search?q=one(two)&mode=fast#fragment';
+  const localized = 'http://localized.test/path';
+  const hardBreak = 'https://hard.test/left';
+  const shell = String.raw`stty -echo
+    printf '界 (\033[36m%s\033[0m).\r\n(%s),\r\n地址%s。下一句\r\n%48s\r\nright/path\r\n%s\r\n%s\r\n' "$1" "$2" "$3" "$4" "$5" "$6"
+    while IFS= read -r line; do
+      case "$line" in
+        mouse) printf '\033[?1000h\033[?1006h' ;;
+      esac
+    done`;
+  await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'Sandbox links', '-x', '48', '-y', '24',
+    '/bin/sh', '-c', shell, 'fixture', preview, external, localized, hardBreak,
+    'javascript:alert(1) data:text/html,demo ftp://x file:///tmp/x', 'https://u:p@example.test/private');
+  await tmux('set-option', '-t', 'sandbox', 'mouse', 'on');
+  await tmux('split-window', '-d', '-v', '-l', '4', '-t', 'sandbox:0', 'sleep 120');
+  const [pane] = (await local.panes()).filter((item) => item.index === 0);
+  const agent = { id: 'fixture', title: 'Terminal links fixture', kind: 'claude', state: 'idle', chat: true,
+    conversation: 'terminal', pane };
+  const sent = [];
+  const request = local.request.bind(local);
+  local.request = (method, args) => {
+    if (method === 'input') sent.push(args.data);
+    return ['open', 'read', 'close', 'input'].includes(method) ? request(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+
+  async function openTerminal(page) {
+    page.setDefaultTimeout(6500);
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal {
+          constructor(options) { super(options); window.testTerminal = this; }
+        } });
+      } });
+    });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+    }] } }));
+    await page.route('https://docs.github.com/api/article/body?*', (route) => route.fulfill({
+      contentType: 'text/markdown', body: '# Git link fixture', headers: { 'access-control-allow-origin': '*' },
+    }));
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+    else {
+      await page.locator('#chat-menu').filter({ visible: true }).first().click();
+      await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+    }
+    const terminal = page.locator('#link-panel .side-terminal');
+    const links = terminal.getByRole('button', { name: 'Links', exact: true });
+    await page.waitForFunction(() => window.testTerminal?.buffer.active.getLine(0)?.translateToString().includes('docs.github.com'));
+    return { terminal, links, sheet: page.locator('#overlay') };
+  }
+
+  const page = await browser.newPage({ viewport: { width: 1560, height: 900 }, serviceWorkers: 'block',
+    permissions: ['clipboard-read', 'clipboard-write'] });
+  await page.context().route('http://example.test/**', (route) => route.fulfill({ body: 'External link fixture' }));
+  const { terminal, links, sheet } = await openTerminal(page);
+  const terminalTab = page.locator('#link-panel [role="tab"][id="' + await terminal.getAttribute('aria-labelledby') + '"]');
+  function point(col, row) {
+    return terminal.locator('.xterm-screen').evaluate((element, { col, row }) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return [x + (col + .5) * width / window.testTerminal.cols, y + (row + .5) * height / window.testTerminal.rows];
+    }, { col, row });
+  }
+  const continuation = await point(5, 1);
+  await page.mouse.move(...continuation);
+  await terminal.locator('.xterm[title*="click to open"]').waitFor();
+  await page.mouse.click(...continuation);
+  assert.equal(await terminal.isVisible(), true);
+
+  // A plain drag across a URL still selects text for the browser's copy command.
+  await page.mouse.move(...await point(4, 0));
+  await page.mouse.down();
+  await page.mouse.move(...await point(14, 0), { steps: 5 });
+  await page.mouse.up();
+  const selected = await page.evaluate(() => window.testTerminal.getSelection());
+  assert.match(selected, /^https:\/\//);
+  await page.evaluate(() => document.execCommand('copy'));
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), selected);
+  assert.equal(await terminal.isVisible(), true);
+
+  await page.keyboard.down('Control');
+  await page.mouse.click(...continuation);
+  await page.keyboard.up('Control');
+  const previewTab = page.getByRole('tab', { name: 'docs.github.com' });
+  await previewTab.waitFor();
+  assert.equal(await previewTab.getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('#open-link-browser').getAttribute('href'), preview);
+  await terminalTab.click();
+
+  await page.waitForFunction(() => !document.querySelector('.side-terminal [data-terminal-links]').disabled);
+  await links.focus();
+  await links.press('Enter');
+  await sheet.getByRole('link', { name: preview, exact: true }).waitFor();
+  assert.deepEqual(await sheet.getByRole('link').evaluateAll((items) => items.map((item) => item.href)),
+    [preview, external, localized, hardBreak]);
+  assert.equal(await sheet.getByRole('link', { name: preview, exact: true }).evaluate((link) => link === document.activeElement), true);
+  await page.keyboard.press('ArrowDown');
+  const popupReady = page.waitForEvent('popup');
+  await page.keyboard.press('Enter');
+  const popup = await popupReady;
+  await popup.waitForURL(external);
+  assert.equal(await popup.evaluate(() => window.opener), null);
+  await popup.close();
+
+  await terminal.getByRole('button', { name: 'Enable input' }).click();
+  await terminal.getByRole('button', { name: 'Release input' }).waitFor();
+  await tmux('send-keys', '-t', pane.pane, 'mouse', 'Enter');
+  await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
+  await page.keyboard.down('Control');
+  await page.mouse.click(...await point(7, 0));
+  await page.keyboard.up('Control');
+  assert.equal(await terminal.isVisible(), true);
+  await t.waitFor(() => assert.ok(sent.some((data) => /^\x1b\[<\d+;\d+;\d+M$/.test(data))));
+  await links.click();
+  await sheet.getByRole('link', { name: preview, exact: true }).waitFor();
+  await page.close();
+
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const mobile = await openTerminal(phone);
+  await mobile.links.tap();
+  await mobile.sheet.getByRole('link', { name: preview, exact: true }).tap();
+  await phone.getByRole('tab', { name: 'docs.github.com', selected: true }).waitFor();
+  assert.equal(await phone.locator('#open-link-browser').getAttribute('href'), preview);
+  await phone.close();
+});
+
 test('the side Terminal fits an independent tmux window and preserves a shared window', {
   skip: !playwright, timeout: 35_000,
 }, async (t) => {
@@ -5807,6 +6024,18 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await open(desktop, 'Tool owner');
     await desktop.locator('#toggle-link-panel').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
+    const navigate = async (name) => {
+      await desktop.locator('#modules').click();
+      await desktop.locator('#overlay').getByRole('button', { name, exact: true }).click();
+    };
+    await navigate('Favorites');
+    await desktop.locator('#favorite-rows').getByText('No favorites yet.', { exact: true }).waitFor();
+    await toolPanel(desktop).waitFor({ state: 'detached' });
+    assert.ok((await local.panes()).some(({ pane }) => pane === paneId));
+    await navigate('Agents');
+    await open(desktop, 'Tool owner');
+    await desktop.locator('#toggle-link-panel[data-tool-pending]').click();
+    await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);
@@ -6827,6 +7056,69 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       await row(clean.title).waitFor();
       assert.equal(await trigger.getAttribute('data-filtered'), null);
     } finally { await page.close(); }
+  }
+});
+
+test('Owner count survives pinned remote Executors on desktop and mobile', {
+  skip: !playwright, timeout: 40_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const owner = { id: 'owner', title: 'Count Owner', direction: 'release', expert: true, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
+  const executors = ['First', 'Second'].map((title, index) => ({ id: title, thread: title, title, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.' + index, pane: '%' + (index + 5), window: '@' + (index + 5) } }));
+  let pins = [];
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 375 : 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/pins') {
+        const payload = route.request().postDataJSON();
+        assert.equal(payload.node, 'peer');
+        assert.equal(payload.target, '@5');
+        pins = payload.pinned ? [executors[0]] : [];
+        return route.fulfill({ json: {} });
+      }
+      if (pathname === '/api/workspace') return route.fulfill({ json: { sharedTasks: true,
+        directionAssignments: executors.map(({ thread }) => ({ ownerNode: 'local', ownerDirection: 'release',
+          executorNode: 'peer', executorThread: thread })),
+        nodes: [{ id: 'local', state: 'online', agents: [owner] },
+          { id: 'peer', state: 'online', sidebar: {}, agents: executors, pinnedAgents: pins }] } });
+      return route.fulfill({ json: {} });
+    });
+    for (const count of [0, 1, 2, 0]) {
+      pins = executors.slice(0, count);
+      await page.goto(origin + '/agents');
+      const row = page.locator('#groups .record-row').filter({ hasText: owner.title });
+      await row.waitFor();
+      assert.match(await row.innerText(), /2 executors/);
+      assert.equal(await row.locator('.direction-toggle').count(), count === 2 ? 0 : 1);
+      if (count < 2) {
+        await row.locator('.direction-toggle').click();
+        assert.equal(await page.locator('#groups .direction-branch .record-row').count(), 2 - count);
+        await row.locator('.direction-toggle').click();
+      }
+    }
+    const ownerRow = page.locator('#groups .record-row').filter({ hasText: owner.title });
+    await ownerRow.locator('.direction-toggle').click();
+    const first = () => page.locator('#groups .record-row').filter({ hasText: 'First' });
+    await first().locator('.item-menu').click();
+    await page.getByRole('button', { name: 'Pin', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('#groups .pinned-records')?.textContent.includes('First'));
+    assert.match(await ownerRow.innerText(), /2 executors/);
+    await page.reload();
+    await page.locator('#groups .pinned-records').getByText('First', { exact: true }).waitFor();
+    assert.match(await ownerRow.innerText(), /2 executors/);
+    await first().locator('.item-menu').click();
+    await page.getByRole('button', { name: 'Unpin', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('#groups .pinned-records')?.textContent.includes('First'));
+    await page.reload();
+    await ownerRow.waitFor();
+    assert.match(await ownerRow.innerText(), /2 executors/);
+    assert.deepEqual(pins, []);
+    await page.close();
   }
 });
 

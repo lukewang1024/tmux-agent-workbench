@@ -71,7 +71,7 @@ async function loadContent(status, read, t, url) {
       original.rel = 'noopener noreferrer';
       actions.append(original);
     }
-    if (message === 'linkPreviewTemporary' || (!known && !url)) {
+    if (['linkPreviewTemporary', 'filePreviewFavoriteOffline'].includes(message) || (!known && !url)) {
       actions.append(action(t('retryLinkPreview'), () => loadContent(status, read, t, url)));
     }
     if (actions.childElementCount) status.append(actions);
@@ -366,16 +366,18 @@ async function readFilePreview(source, readFile) {
   if (!entry) return readFile(target, path);
 
   const readEntry = (archiveVersion) => readFile(target, path, { archiveEntry: entry, archiveVersion });
-  try {
-    return await readEntry(source.archiveVersion);
-  } catch (error) {
-    if (error.code !== 'archive_changed') throw error;
-    const { archive } = await readFile(target, path);
-    if (!archive?.version) throw error;
-    const file = await readEntry(archive.version);
-    source.archiveVersion = archive.version;
-    return file;
+  if (source.archiveVersion) {
+    try {
+      return await readEntry(source.archiveVersion);
+    } catch (error) {
+      if (error.code !== 'archive_changed') throw error;
+    }
   }
+  const { archive } = await readFile(target, path);
+  if (!archive?.version) throw new PreviewError('archiveEntryChanged');
+  const file = await readEntry(archive.version);
+  source.archiveVersion = archive.version;
+  return file;
 }
 
 export function createLinkPage(url, source, options) {
@@ -404,6 +406,12 @@ export function createLinkPage(url, source, options) {
     }, options.t);
     return page;
   }
+  if (source.kind === 'external') {
+    const status = statusBlock();
+    status.textContent = options.t('favoriteBrowserExternal');
+    page.append(status);
+    return page;
+  }
   if (source.kind === 'iframe') {
     const status = statusBlock();
     const load = action(options.t('loadExternalPage', { host: url.host }), (event) => {
@@ -414,6 +422,7 @@ export function createLinkPage(url, source, options) {
       frame.focus({ preventScroll: true });
     });
     status.append(load);
+    if (options.favoritePreview) status.append(element('p', '', options.t('favoriteBrowserEmbedHint')));
     page.append(status);
     return page;
   }
@@ -439,12 +448,14 @@ export function createLinkPage(url, source, options) {
           return [fileDownloadPanel(source, options, message)];
         }
         if (error instanceof PreviewError) throw error;
-        const key = error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
+        const key = error.code === 'unsupported_node_operation' || error.message === 'Unknown node operation.' ? 'filePreviewUpdateNode'
+          : source.target.favorite && [503, 504].includes(error.status) ? 'filePreviewFavoriteOffline'
           : error.code === 'archive_changed' ? 'archiveEntryChanged'
           : error.code === 'archive_entry_missing' ? 'archiveEntryMissing'
           : error.code === 'file_preview_outside' ? 'filePreviewOutside'
           : error.code === 'file_preview_access_denied' ? 'filePreviewAccessDenied'
-          : { 403: 'filePreviewRestricted', 404: 'filePreviewMissing', 413: 'filePreviewTooLarge', 415: 'filePreviewUnsupported' }[error.status];
+          : { 403: 'filePreviewRestricted', 404: 'filePreviewMissing', 413: 'filePreviewTooLarge',
+              415: 'filePreviewUnsupported', 503: 'linkPreviewTemporary' }[error.status];
         if (key) throw new PreviewError(key);
         throw error;
       }

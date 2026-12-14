@@ -26,7 +26,7 @@ export function recordListItem({
     primary.addEventListener('click', (event) => {
       if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       event.preventDefault();
-      open();
+      open(event);
     });
   }
   if (current) primary.setAttribute('aria-current', 'true');
@@ -70,7 +70,7 @@ export function recordListItem({
     menu?.(row, actions);
   }
   row.addEventListener('click', (event) => {
-    if (!event.target.closest('button, a')) primary.click();
+    if (!event.target.closest('button, a, input')) primary.click();
   });
   return row;
 }

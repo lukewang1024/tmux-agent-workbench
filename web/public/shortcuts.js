@@ -17,7 +17,7 @@ export const shortcuts = {
   search: primary('k'),
   settings: primary(','),
   closeView: primary('w'),
-  navigation: { agents: primary('1'), kanban: primary('2'), sessions: primary('3') },
+  navigation: { agents: primary('1'), kanban: primary('2'), sessions: primary('3'), favorites: primary('4') },
   submitText: 'Enter',
   removeLastAttachment: (event) => event.key === 'Backspace' && !event.repeat
     && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey,

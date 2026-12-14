@@ -132,6 +132,23 @@ test('pinned Executors and pin-only records preserve their saved order within th
   }
 });
 
+test('pinning preserves ownership counts across nodes and state filters', () => {
+  const second = { ...executor, id: 'second', thread: 'second-thread', state: 'blocked' };
+  const assignments = [assignment, { ...assignment, executorThread: second.thread }];
+  const machines = (pins) => [node('local', [owner], 1),
+    node('remote', [executor, second], 1, { pinnedAgents: pins })];
+  const ownerEntry = (pins, hidden = () => false) => directionForest(machines(pins), assignments, hidden)
+    .find((entry) => entry.machine.id === 'local' && entry.agent.id === owner.id);
+  assert.equal(ownerEntry([]).ownedChildren.length, 2);
+  assert.equal(ownerEntry([executor]).ownedChildren.length, 2);
+  assert.equal(ownerEntry([executor]).children.length, 1);
+  assert.equal(ownerEntry([executor, second]).ownedChildren.length, 2);
+  assert.equal(ownerEntry([executor, second]).children.length, 0);
+  assert.equal(ownerEntry([], (state) => state === 'blocked').ownedChildren.length, 1);
+  assert.equal(ownerEntry([executor], (state) => state === 'blocked').ownedChildren.length, 1);
+  assert.equal(ownerEntry([]).children.length, 2);
+});
+
 test('dismissing a stopped Owner validates the whole direction before writing dismissals', async (t) => {
   const path = await mkdtemp(join(tmpdir(), 'wb-direction-dismiss-'));
   t.after(() => rm(path, { recursive: true, force: true }));
