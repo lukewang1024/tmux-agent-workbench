@@ -169,13 +169,18 @@ function paneFrom(line, includeDead = false) {
     windowIndex, paneIndex, direction, expert, subdirectionOwner, subowner, complete, parent, teamRole, team, linked, toolFor,
     directionHostOwner, paneMode, ...windowName] = line.split('|');
   if (!/^%\d+$/.test(pane) || !/^\$\d+$/.test(session) || !/^@\d+$/.test(window)
-      || ![processId, serverId, startTime].every((value) => /^\d+$/.test(value)) || (!includeDead && dead === '1')) return null;
+      || (!includeDead && dead === '1')) return null;
+  const sidebar = role === 'sidebar';
+  if (![processId, serverId, startTime].every((value) => /^\d+$/.test(value))) {
+    // tmux may clear pane_pid on exit. Keep presence evidence without issuing a target key.
+    return includeDead ? { session, dead: dead === '1', sidebar } : null;
+  }
   return {
     pane, session, window, cols: Number(cols), rows: Number(rows), x: Number(x), y: Number(y),
     key: [serverId, startTime, pane.slice(1), processId].join('.'),
     owned: ['window', 'split'].includes(tag), resizable: tag === 'window', inMode: Number(mode) > 0,
     ...(terminalModes.has(paneMode) && { terminalMode: paneMode }),
-    sidebar: role === 'sidebar',
+    sidebar,
     ...(role === 'tool' && /^\d+(?:\.\d+){3}$/.test(toolFor) && { toolFor }),
     ...(dead === '1' && { dead: true }),
     ...((team || teamRole) && { teamPane: true }),
@@ -453,8 +458,13 @@ export class LocalNode {
     ]);
     const confirmationCounts = confirmations.status === 'fulfilled' ? confirmations.value : null;
     const inventory = panes.status === 'fulfilled' ? panes.value : [];
-    const raw = inventory.filter((pane) => !pane.dead);
-    const retained = new Map(inventory.filter((pane) => pane.dead).map((pane) => [pane.session, pane.key]));
+    const live = inventory.filter((pane) => !pane.dead);
+    const liveSessions = new Set(live.map((pane) => pane.session));
+    const raw = live.filter((pane) => pane.key);
+    const retained = new Map();
+    for (const { session, dead, key } of inventory) {
+      if (dead && (key || !retained.has(session))) retained.set(session, key);
+    }
     const data = snapshot.status === 'fulfilled' ? snapshot.value : null;
     const sidebar = data?.sidebar;
     const byPane = new Map(raw.map((pane) => [pane.pane, pane]));
@@ -612,7 +622,8 @@ export class LocalNode {
     const sessions = (data?.sessions || []).map((session) => {
       const id = session.session_id;
       const pane = byLocation.get(id + '/' + session.last_active_pane_id) || raw.find((pane) => pane.session === id);
-      const closeKey = pane?.key || retained.get(id);
+      const retainedOnly = !liveSessions.has(id) && retained.has(id);
+      const closeKey = pane?.key || (retainedOnly ? retained.get(id) : undefined);
       const canCloseGroup = groupClose.status === 'fulfilled' && groupClose.value && !session.session_name.startsWith('__workbench_manager_');
       const windows = [...(sessionWindows.get(id)?.values() || [])].map((window) => canCloseGroup ? {
         ...window, canClose: window.panes[0].linked || window.panes.every((pane) => pane.canClose),
@@ -622,6 +633,7 @@ export class LocalNode {
         ...(movable && directionSessions.has(id) && { moveDirection: directionSessions.get(id) }),
         attentionCount: session.attention_count, branch: sidebar?.branches?.[session.current_path],
         windows,
+        ...(retainedOnly && { retainedOnly: true }),
         ...(canCloseGroup && closeKey && { closeKey, canClose: windows.every((window) => window.canClose) }),
         pane,
       };

@@ -1660,13 +1660,10 @@ test('Session, Window, and Pane close menus confirm and send the scoped target',
         await response;
         assert.deepEqual(requests.at(-1), { scope: kind.toLowerCase(), node: 'local', pane: pane.key, ...expected });
       }
-      await tree.locator('.session-record').filter({ hasText: retained.title }).locator('.item-menu').click();
-      const close = menu.getByRole('button', { name: 'Close Session', exact: true });
-      await close.click();
-      const response = page.waitForResponse((res) => res.url().endsWith('/api/close') && res.ok());
-      await close.click();
-      await response;
-      assert.deepEqual(requests.at(-1), { node: 'local', scope: 'session', session: retained.id, pane: retained.closeKey });
+      assert.equal(await tree.locator('.session-record').filter({ hasText: retained.title }).count(), 0);
+      await page.reload();
+      await sessionRow.waitFor();
+      assert.equal(await tree.locator('.session-record').filter({ hasText: retained.title }).count(), 0);
     } finally {
       await page.close();
     }
