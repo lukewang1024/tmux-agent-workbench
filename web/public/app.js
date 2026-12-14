@@ -301,6 +301,11 @@ const favorites = mountFavorites(byId('favorite-rows'), {
   createButton, previewToggle, api, t, notify: toast,
   canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
   isActive: () => route === 'favorites',
+  openEditor: (form) => showSheet(t('favoriteAddLink'), [form], {
+    anchor: createButton, trigger: createButton, presentation: mobile.matches ? 'bottom' : 'anchored',
+  }),
+  isEditorOpen: (form) => mainSheet.isOpen && mainSheet.invoker === createButton && overlay.contains(form),
+  closeEditor: mainSheet.close,
   openFavorite: (item, trigger) => rightPanel.openFavorite(item, trigger),
   activeFavorite: () => route === 'favorites' ? rightPanel?.activeFavorite() : undefined,
 });
@@ -975,10 +980,6 @@ function paintHeader() {
     const label = t(favoritesView ? 'favoriteAddLink' : 'createItem');
     createButton.dataset.tooltip = label;
     createButton.setAttribute('aria-label', label);
-    createButton.setAttribute('aria-controls', favoritesView ? favorites.formId : 'overlay');
-    createButton.setAttribute('aria-expanded', 'false');
-    if (favoritesView) createButton.removeAttribute('aria-haspopup');
-    else createButton.setAttribute('aria-haspopup', 'dialog');
   }
   createButton.hidden = favoritesView ? accessRole !== 'owner' : !creationOptions().length;
   byId('kanban-trigger').hidden = !localAccess || workspace.hidden;
@@ -5916,8 +5917,8 @@ kanbanBoardDialog.addEventListener('close', () => {
   byId('kanban-content').replaceChildren();
   setBoardLocation(false);
 });
-createButton.addEventListener('click', () => {
-  if (route === 'favorites') favorites.toggleEditor();
+mainSheet.bind(createButton, () => {
+  if (route === 'favorites') favorites.edit();
   else showCreateMenu(createButton);
 });
 byId('new-shell').addEventListener('click', () => shellSheet());
@@ -5985,7 +5986,8 @@ function handleCloseView(event) {
     return true;
   }
   const focused = document.activeElement;
-  const preview = rightPanel.isOpen && rightPanelElement.contains(focused);
+  const dockedFavorites = route === 'favorites' && !mobile.matches && rightPanel.hasTabs;
+  const preview = (rightPanel.isOpen || dockedFavorites) && rightPanelElement.contains(focused);
   if (!preview && (!active || !detailElement.contains(focused))) return false;
   event.preventDefault();
   if (preview) rightPanel.closeCurrentTab();

@@ -5,7 +5,7 @@ const endpoint = '/api/favorites';
 const refreshInterval = 7_500;
 
 export function mountFavorites(host, { createButton, previewToggle, api, t, isActive, canAccess, available, notify,
-  openFavorite, activeFavorite }) {
+  openEditor, isEditorOpen, closeEditor, openFavorite, activeFavorite }) {
   const panel = make('div', 'favorites-panel');
   const shared = make('p', 'sheet-note', t('favoritesShared'));
   const list = make('ul', 'favorites-list');
@@ -34,8 +34,9 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
   const retry = button(t('favoriteRetry'), 'plain favorite-retry', () => void refresh());
   const submit = make('button', 'primary', t('favoriteSave'));
   submit.type = 'submit';
-  form.append(urlLabel, locationNote, nameLabel, sheetActions(button(t('cancel'), 'plain', () => edit(false, true)), submit));
-  panel.append(form, writeNote, shared, note, retry, list);
+  form.append(urlLabel, locationNote, nameLabel, writeNote,
+    sheetActions(button(t('cancel'), 'plain', () => closeEditor()), submit));
+  panel.append(shared, note, retry, list);
   host.append(panel);
 
   let session = new AbortController();
@@ -52,10 +53,7 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
   function controls() {
     const disabled = !canUse() || writing;
     submit.disabled = disabled;
-    if (isActive()) {
-      createButton.disabled = previewToggle.disabled = disabled;
-      createButton.setAttribute('aria-expanded', String(!form.hidden));
-    }
+    if (isActive()) createButton.disabled = previewToggle.disabled = disabled;
     retry.disabled = !canUse() || Boolean(reading);
     for (const control of list.querySelectorAll('button')) control.disabled = disabled;
     previewChanged();
@@ -74,17 +72,7 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     const id = invoker?.closest('.favorite-row')?.dataset.favorite;
     const row = id && [...list.children].find((row) => row.dataset.favorite === id);
     if (row) return row.querySelector('.favorite-link');
-    return form.hidden ? createButton : url;
-  }
-
-  function edit(shown, focus = false) {
-    form.hidden = !shown;
-    if (isActive()) createButton.setAttribute('aria-expanded', String(shown));
-    if (shown) url.focus();
-    else {
-      form.reset();
-      if (focus && isActive()) createButton.focus();
-    }
+    return createButton;
   }
 
   function status(message = '', failed = false) {
@@ -167,14 +155,14 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     }
   }
 
-  async function mutate(method, data) {
+  async function mutate(method, data, fromEditor = false) {
     if (!canUse() || writing) return false;
     const focusedRow = document.activeElement?.closest('.favorite-row');
     const removedIndex = method === 'DELETE' && focusedRow?.dataset.favorite === data.id
       ? [...list.children].indexOf(focusedRow) : -1;
     const scope = session;
     writing = true;
-    writeNote.textContent = '';
+    if (fromEditor) writeNote.textContent = '';
     controls();
     try {
       const next = await api(endpoint, method, data, scope.signal);
@@ -188,7 +176,7 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
         const message = t(error.code === 'favorites_full' ? 'favoritesFull'
           : error.code === 'invalid_favorite_url' ? 'favoriteInvalidURL'
           : error.code === 'invalid_favorite_name' ? 'favoriteInvalidName' : 'favoritesWriteFailed');
-        if (isActive()) writeNote.textContent = message;
+        if (fromEditor && isEditorOpen(form)) writeNote.textContent = message;
         else notify(message);
       }
       return false;
@@ -205,15 +193,18 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     }
   }
 
-  function save(link, title) {
-    return mutate('POST', { ...(typeof link === 'string' ? { url: link } : link), name: title });
+  function save(link, title, fromEditor = false) {
+    return mutate('POST', { ...(typeof link === 'string' ? { url: link } : link), name: title }, fromEditor);
   }
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const address = favoriteURL(url.value) || favoriteFile(url.value);
     if (!address) { writeNote.textContent = t('favoriteInvalidURL'); url.focus(); return; }
-    if (await save(address.href || address, name.value) && isActive()) edit(false, true);
+    const saved = await save(address.href || address, name.value, true);
+    if (!isEditorOpen(form)) return;
+    if (saved) closeEditor();
+    else submit.focus({ preventScroll: true });
   });
 
   function stopReading() {
@@ -233,14 +224,14 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     blocked = disabled;
     snapshot = undefined;
     writing = false;
-    edit(false);
+    if (isEditorOpen(form)) closeEditor();
+    form.reset();
     list.replaceChildren();
     status(disabled ? t('favoritesUnavailable') : '');
     writeNote.textContent = '';
     controls();
   }
 
-  edit(false);
   status();
   controls();
   return {
@@ -249,9 +240,12 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
     previewChanged,
     save,
     reset,
-    formId: form.id,
-    toggleEditor() {
-      if (canUse() && !writing) edit(form.hidden, true);
+    edit() {
+      if (!canUse() || writing) return;
+      form.reset();
+      writeNote.textContent = '';
+      openEditor(form);
+      url.focus({ preventScroll: true });
     },
     availabilityChanged() {
       if (!canAccess()) reset();

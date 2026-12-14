@@ -193,11 +193,11 @@ test('favorite files use the source node without a running Agent and retain owne
   const main = page.locator('#favorite-rows');
   const menu = page.locator('#overlay');
   await page.locator('#home-bar').getByRole('button', { name: 'Add link' }).click();
-  await main.getByText('Absolute paths refer to the Workbench gateway (local).', { exact: true }).waitFor();
+  await menu.getByText('Absolute paths refer to the Workbench gateway (local).', { exact: true }).waitFor();
   const address = 'file://' + file.split('/').map(encodeURIComponent).join('/') + '#L1';
-  await main.getByLabel('Link URL or absolute file path').fill(address);
-  await main.getByLabel('Name (optional)').fill('Gateway report');
-  await main.getByRole('button', { name: 'Save link' }).click();
+  await menu.getByLabel('Link URL or absolute file path').fill(address);
+  await menu.getByLabel('Name (optional)').fill('Gateway report');
+  await menu.getByRole('button', { name: 'Save link' }).click();
   await main.getByRole('button', { name: 'Gateway report', exact: true }).click();
   const previewPane = page.locator('#link-panel');
   const report = previewPane.getByRole('tabpanel').getByRole('heading', { name: 'Private source report' });
