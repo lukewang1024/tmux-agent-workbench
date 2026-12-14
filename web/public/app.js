@@ -93,6 +93,8 @@ const logoutKey = 'workbench.logout-pending';
 const sessionEndedKey = 'workbench.session-ended';
 const sessionViewKey = 'workbench.session-view';
 const mobile = window.matchMedia(singleColumnQuery);
+const appWindowMode = window.matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay)');
+const isAppWindow = () => appWindowMode.matches || navigator.standalone === true;
 const chatInput = byId('chat-input');
 const chatForm = byId('chat-form');
 const paintChatQuestion = mountChatQuestion(byId('chat-question'), { t, openTerminal: openActiveTerminal, answer: answerChatQuestion });
@@ -330,7 +332,9 @@ const previewOptions = {
 rightPanel = mountRightPanel(rightPanelElement, previewToggle, {
   ...previewOptions, onVisibilityChange: updateRightPanelHistory, onLayoutChange: workspaceLayout.refresh,
   onKeydown(event) {
-    if (!handleCloseView(event) && event.key === 'Escape') handlePreviewEscape(event);
+    if (handleCloseView(event)) {
+      if (isAppWindow()) event.stopPropagation();
+    } else if (event.key === 'Escape') handlePreviewEscape(event);
   },
   mountTerminal: mountChatTerminal,
   onTerminalChange: rememberPanelTerminal,
@@ -5978,22 +5982,45 @@ function handlePreviewEscape(event) {
   return true;
 }
 
+let handledCloseShortcut = false;
+
 function handleCloseView(event) {
-  if (event.defaultPrevented || !signedIn || (route !== 'agents' && route !== 'favorites') || !shortcuts.closeView.matches(event)
-      || hasOpenDialog()) return false;
-  if (event.repeat) {
-    event.preventDefault();
-    return true;
-  }
+  if (event.defaultPrevented || !event.cancelable || !shortcuts.closeView.matches(event)) return false;
+  const repeating = event.repeat && handledCloseShortcut;
+  if (!event.repeat) handledCloseShortcut = false;
+
   const focused = document.activeElement;
-  const dockedFavorites = route === 'favorites' && !mobile.matches && rightPanel.hasTabs;
-  const preview = (rightPanel.isOpen || dockedFavorites) && rightPanelElement.contains(focused);
-  if (!preview && (!active || !detailElement.contains(focused))) return false;
+  const target = event.target;
+  const terminal = target.closest?.('.terminal-screen, .side-terminal, .terminal-input-row');
+  const editing = target.isContentEditable || target.closest?.('input, textarea, select, [role="textbox"]');
+  const dialog = hasOpenDialog();
+  const available = signedIn && !disconnected;
+  const favoritesOpen = available && route === 'favorites' && rightPanel.hasTabs;
+  const agentPreviewOpen = available && route === 'agents' && rightPanel.isOpen && rightPanel.hasTabs;
+  const chatOpen = available && route === 'agents' && active && !byId('chat').hidden && (opened || !mobile.matches);
+  const previewOpen = favoritesOpen || agentPreviewOpen;
+  const previewPicker = previewOpen && dialog === byId('link-tab-picker');
+  const chatFocused = chatOpen && detailElement.contains(focused);
+  const previewFocused = previewPicker || rightPanelElement.contains(focused);
+  let close;
+  if (!terminal && (!dialog || previewPicker) && (!editing || chatFocused && target === chatInput)) {
+    if (previewOpen && (favoritesOpen || previewFocused || !chatFocused)) close = rightPanel.closeCurrentTab;
+    else if (chatOpen) close = closeWorkspaceDetail;
+  }
+
+  // Keep Control-W available to native editors and terminals. Command-W can
+  // protect an app window or an open view without dismissing a form or terminal.
+  const protect = (isAppWindow() || previewOpen || chatOpen) && (event.metaKey || !editing && !terminal);
+  if (!close && !protect && !repeating) return false;
   event.preventDefault();
-  if (preview) rightPanel.closeCurrentTab();
-  else closeWorkspaceDetail();
+  handledCloseShortcut = true;
+  if (!event.repeat) close?.();
   return true;
 }
+
+document.addEventListener('keydown', (event) => {
+  if (isAppWindow() && handleCloseView(event)) event.stopPropagation();
+}, { capture: true });
 
 document.addEventListener('keydown', (event) => {
   if (handleCloseView(event)) return;

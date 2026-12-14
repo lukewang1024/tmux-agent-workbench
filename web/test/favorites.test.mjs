@@ -85,9 +85,15 @@ async function fixture(t) {
       assert.deepEqual(args, { agent: agent.id, thread: agent.thread, pane: agent.pane.key, path: './fixture.md' });
       return { path: '/fixture/fixture.md' };
     }
-    if (method === 'file-preview' || method === 'favorite-file-preview') return {
-      path: '/fixture/fixture.md', name: 'fixture.md', mime: 'text/markdown', content: Buffer.from('# One\n\nFixture file').toString('base64'),
-    };
+    if (method === 'file-preview' || method === 'favorite-file-preview') {
+      if (args.path === '/fixture/index.html') return {
+        path: args.path, name: 'index.html', mime: 'text/html',
+        content: Buffer.from('<h1 id="top">Local HTML preview</h1><a href="#top">Top of preview</a>').toString('base64'),
+      };
+      return {
+        path: '/fixture/fixture.md', name: 'fixture.md', mime: 'text/markdown', content: Buffer.from('# One\n\nFixture file').toString('base64'),
+      };
+    }
     return {};
   } };
   async function start({ loopbackAuth = false, locale = 'en-US' } = {}) {
@@ -203,6 +209,148 @@ test('message file and preview tab actions save node-bound favorites through the
     && response.request().method() === 'POST');
   await phoneSave.click();
   assert.equal((await (await phoneDuplicate).json()).added, false);
+});
+
+test('Favorites close shortcut works from the list and previews with standalone window protection', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, cookies, call } = await fixture(t);
+  const browser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  t.after(() => browser.close());
+  for (const item of [
+    { url: first, name: 'First preview' },
+    { kind: 'file', node: 'local', path: '/fixture/index.html', name: 'Middle preview' },
+    { url: second, name: 'Last preview' },
+  ]) assert.equal((await call('owner-a', 'POST', item)).status, 200);
+
+  const [name, value] = cookies['owner-a'].split('=');
+  async function client({ apple, installed, ...options }) {
+    const context = await browser.newContext({ serviceWorkers: 'block', ...options });
+    await context.addCookies([{ name, value, url: origin }]);
+    await context.addInitScript(({ apple, installed }) => {
+      if (window !== window.top) return;
+      Object.defineProperty(navigator, 'userAgentData', { value: { platform: apple ? 'macOS' : 'Linux' } });
+      Object.defineProperty(navigator, 'standalone', { value: Boolean(installed) });
+    }, { apple, installed });
+    await context.route('https://favorites-fixture.test/**', (route) => route.fulfill({
+      contentType: 'text/html', body: '<button>Inside external preview</button>',
+    }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(origin + '/favorites');
+    return page;
+  }
+  const favorites = (page) => page.locator('#favorite-rows');
+  const panel = (page) => page.locator('#link-panel');
+  const openTab = (page, title) => {
+    const list = favorites(page);
+    return title === 'Middle preview' ? list.getByRole('button', { name: title, exact: true })
+      : list.getByRole('link', { name: title, exact: true });
+  };
+  const selected = (page, title) => panel(page).locator('[role="tab"][aria-selected="true"]').filter({ hasText: title });
+  const defaultAllowed = (page, key) => page.evaluate((key) => {
+    const event = new KeyboardEvent('keydown', { key, metaKey: true, bubbles: true, cancelable: true });
+    return document.activeElement.dispatchEvent(event);
+  }, key);
+
+  const desktop = await client({ apple: true, viewport: { width: 1440, height: 900 } });
+  for (const title of ['First preview', 'Middle preview', 'Last preview']) await openTab(desktop, title).click();
+  const add = desktop.locator('#new-agent');
+  await add.click();
+  const address = desktop.locator('#overlay').getByLabel('Link URL or absolute file path');
+  await address.fill('https://favorites-fixture.test/unsaved');
+  await desktop.keyboard.press('Meta+w');
+  assert.equal(await address.inputValue(), 'https://favorites-fixture.test/unsaved');
+  assert.equal(await panel(desktop).getByRole('tab').count(), 3);
+  await desktop.keyboard.press('Escape');
+  await address.waitFor({ state: 'hidden' });
+
+  await panel(desktop).getByRole('tab', { name: 'Middle preview' }).click();
+  const localFrame = panel(desktop).frameLocator('iframe');
+  await localFrame.getByRole('heading', { name: 'Local HTML preview' }).waitFor();
+  await localFrame.getByRole('link', { name: 'Top of preview' }).focus();
+  await desktop.keyboard.press('Meta+w');
+  await selected(desktop, 'Last preview').waitFor();
+  assert.equal(await panel(desktop).getByRole('tab').count(), 2);
+
+  await panel(desktop).getByRole('button', { name: /Load external page/ }).click();
+  const externalFrame = panel(desktop).frameLocator('iframe');
+  const externalButton = externalFrame.getByRole('button', { name: 'Inside external preview' });
+  await externalButton.evaluate((button) => {
+    button.addEventListener('keydown', (event) => { button.dataset.key = event.key; });
+    button.focus();
+  });
+  await desktop.keyboard.press('Meta+w');
+  assert.equal(await externalButton.getAttribute('data-key'), 'w');
+  assert.equal(await panel(desktop).getByRole('tab').count(), 2);
+
+  await openTab(desktop, 'First preview').focus();
+  await desktop.keyboard.press('Meta+w');
+  await selected(desktop, 'First preview').waitFor();
+  assert.equal(await panel(desktop).getByRole('tab').count(), 1);
+  await desktop.keyboard.press('Meta+w');
+  await panel(desktop).getByText('No tabs open yet.').waitFor();
+  assert.equal(new URL(desktop.url()).pathname, '/favorites');
+  assert.equal(await favorites(desktop).isVisible(), true);
+  assert.equal(await defaultAllowed(desktop, 'w'), true);
+  await switchView(desktop, 'Agents');
+  await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
+  await desktop.locator('#list-heading').focus();
+  await desktop.keyboard.press('Meta+w');
+  await desktop.locator('#workspace-welcome').waitFor();
+  assert.equal(await defaultAllowed(desktop, 'w'), true);
+  await desktop.context().close();
+
+  const standalone = await client({ apple: true, installed: true, viewport: { width: 1440, height: 900 } });
+  await favorites(standalone).getByRole('link', { name: 'First preview' }).waitFor();
+  assert.equal(await defaultAllowed(standalone, 'w'), false);
+  assert.equal(await defaultAllowed(standalone, 'q'), true);
+  await standalone.locator('#new-agent').click();
+  const unsaved = standalone.locator('#overlay').getByLabel('Link URL or absolute file path');
+  await unsaved.fill('https://favorites-fixture.test/standalone-draft');
+  await standalone.keyboard.press('Meta+w');
+  assert.equal(await unsaved.inputValue(), 'https://favorites-fixture.test/standalone-draft');
+  await standalone.keyboard.press('Escape');
+  await unsaved.waitFor({ state: 'hidden' });
+  await openTab(standalone, 'First preview').click();
+  await openTab(standalone, 'Last preview').focus();
+  await standalone.keyboard.press('Meta+w');
+  await panel(standalone).getByText('No tabs open yet.').waitFor();
+  await switchView(standalone, 'Sessions');
+  assert.equal(await defaultAllowed(standalone, 'w'), false);
+  assert.equal(await defaultAllowed(standalone, 'q'), true);
+  await switchView(standalone, 'Agents');
+  await standalone.locator('#groups').getByText(agent.title, { exact: true }).click();
+  const draft = standalone.locator('#chat-input');
+  await draft.fill('Keep the active conversation draft');
+  await standalone.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.send(JSON.stringify({ initial: '', cols: 80, rows: 24, writable: false }));
+  });
+  await standalone.locator('#chat-header-terminal').click();
+  const terminal = panel(standalone).locator('.terminal-screen');
+  await terminal.focus();
+  await standalone.keyboard.press('Meta+w');
+  assert.equal(await terminal.isVisible(), true);
+  assert.equal(await draft.inputValue(), 'Keep the active conversation draft');
+  await panel(standalone).getByRole('tab').focus();
+  await standalone.keyboard.press('Meta+w');
+  await terminal.waitFor({ state: 'detached' });
+  assert.equal(await draft.inputValue(), 'Keep the active conversation draft');
+  await standalone.context().close();
+
+  const phone = await client({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await openTab(phone, 'First preview').tap();
+  await panel(phone).getByRole('button', { name: 'Back to Favorites' }).tap();
+  await openTab(phone, 'Last preview').tap();
+  await phone.keyboard.press('Control+w');
+  await selected(phone, 'First preview').waitFor();
+  await phone.keyboard.press('Control+w');
+  await favorites(phone).waitFor();
+  assert.equal(await phone.locator('#toggle-link-panel').isVisible(), false);
+  assert.equal(new URL(phone.url()).pathname, '/favorites');
+  await phone.context().close();
 });
 
 test('favorites share the owner workspace with bounded private storage and retry-safe writes', async (t) => {
