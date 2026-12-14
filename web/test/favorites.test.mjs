@@ -174,7 +174,8 @@ test('message file and preview tab actions save node-bound favorites through the
   phone.setDefaultTimeout(5500);
   await phone.goto(origin + '/agents');
   await switchView(phone);
-  await phone.locator('#favorite-rows').getByRole('button', { name: 'Add link', exact: true }).click();
+  const add = phone.locator('#home-bar').getByRole('button', { name: 'Add link', exact: true });
+  await add.tap();
   assert.equal(await phone.getByLabel('Link URL or absolute file path').evaluate((input) => document.activeElement === input), true);
   await phone.getByLabel('Link URL or absolute file path').fill('file:///tmp/%E4%B8%AD%E6%96%87%20file.md#L7');
   const manual = phone.waitForResponse((response) => response.url().endsWith('/api/favorites')
@@ -185,6 +186,9 @@ test('message file and preview tab actions save node-bound favorites through the
   assert.equal(links[0].node, 'local');
   assert.equal(links[0].path, '/tmp/中文 file.md');
   assert.equal(links[0].line, 7);
+  await phone.getByLabel('Link URL or absolute file path').waitFor({ state: 'hidden' });
+  assert.equal(await add.getAttribute('aria-expanded'), 'false');
+  assert.ok(await add.evaluate((button) => document.activeElement === button));
   await switchView(phone, 'Agents');
   await phone.locator('#groups').getByText(agent.title, { exact: true }).click();
   const phoneLink = phone.locator('#messages').getByRole('link', { name: 'Local file' });
@@ -277,6 +281,9 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const b = await client('owner-b', { viewport: { width: 320, height: 740 }, isMobile: true, hasTouch: true });
   const popup = (page) => page.locator('#overlay');
   const main = (page) => page.locator('#favorite-rows');
+  const toolbar = (page) => page.locator('#home-bar');
+  const add = (page) => toolbar(page).getByRole('button', { name: 'Add link', exact: true });
+  const toggle = (page) => toolbar(page).locator('#toggle-link-panel');
   const open = (page) => switchView(page);
   const favorite = (page, name) => page.locator('.favorites-panel').getByRole('link', { name, exact: true });
   const chat = (page) => page.locator('#groups').getByText(agent.title, { exact: true }).click();
@@ -289,6 +296,17 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
   assert.ok((await a.page.locator('#list').boundingBox()).width <= 480);
   assert.equal(await a.page.locator('#link-panel').isVisible(), false);
+  assert.equal(await toggle(a.page).isVisible(), false);
+  assert.equal(await add(a.page).getAttribute('aria-expanded'), 'false');
+  assert.equal(await add(a.page).getAttribute('aria-haspopup'), null);
+  assert.equal(await add(a.page).getAttribute('aria-controls'), 'favorite-form');
+  assert.ok(await add(a.page).evaluate((button) => button.parentElement.lastElementChild === button));
+  assert.equal(await main(a.page).getByRole('button', { name: 'Add link' }).count(), 0);
+  await add(a.page).press('Enter');
+  assert.equal(await add(a.page).getAttribute('aria-expanded'), 'true');
+  await main(a.page).getByRole('button', { name: 'Cancel' }).click();
+  assert.equal(await add(a.page).getAttribute('aria-expanded'), 'false');
+  assert.ok(await add(a.page).evaluate((button) => document.activeElement === button));
   await a.page.goBack();
   assert.equal(new URL(a.page.url()).pathname, '/agents');
   await a.page.goForward();
@@ -323,7 +341,10 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await favorite(a.page, 'Desktop source').waitFor();
   await open(b.page);
   await favorite(b.page, 'Desktop source').waitFor();
-  await main(b.page).getByRole('button', { name: 'Add link', exact: true }).click();
+  assert.equal(await toggle(b.page).isVisible(), false);
+  assert.ok(await add(b.page).evaluate((button) => button.parentElement.lastElementChild === button));
+  await add(b.page).tap();
+  assert.equal(await add(b.page).getAttribute('aria-expanded'), 'true');
   const manual = 'Long favorite ' + 'x'.repeat(120);
   await main(b.page).getByLabel('Link URL or absolute file path').fill('https://favorites-fixture.test/manual');
   await main(b.page).getByLabel('Name (optional)', { exact: true }).fill(manual);
@@ -369,6 +390,11 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await a.page.setViewportSize({ width: 1000, height: 900 });
   await favorite(a.page, 'Desktop source').click();
   await tab(a.page, 'Desktop source').waitFor();
+  assert.equal((await tab(a.page, 'Desktop source').boundingBox()).height, 31);
+  assert.equal(await toggle(a.page).getAttribute('aria-controls'), 'link-panel');
+  assert.equal(await toggle(a.page).getAttribute('aria-expanded'), 'true');
+  assert.equal(await toggle(a.page).getAttribute('aria-label'), 'Close right panel');
+  assert.ok((await toggle(a.page).boundingBox()).x < (await add(a.page).boundingBox()).x);
   const sidebar = await a.page.locator('#list').boundingBox();
   const right = await preview(a.page).boundingBox();
   assert.ok(sidebar.x + sidebar.width <= right.x);
@@ -400,12 +426,20 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await a.page.keyboard.press('Escape');
   await preview(a.page).waitFor({ state: 'hidden' });
   assert.equal(await favorite(a.page, 'Desktop source').evaluate((link) => document.activeElement === link), true);
-  await main(a.page).getByRole('button', { name: 'Resume preview tabs' }).click();
+  assert.equal(await main(a.page).getByRole('button', { name: 'Resume preview tabs' }).count(), 0);
+  assert.equal(await toggle(a.page).getAttribute('aria-expanded'), 'false');
+  await toolbar(a.page).getByRole('button', { name: 'Open right panel' }).click();
   assert.equal(await preview(a.page).getByRole('tab').count(), 2);
+  await toolbar(a.page).getByRole('button', { name: 'Close right panel' }).click();
+  await preview(a.page).waitFor({ state: 'hidden' });
+  assert.ok(await toggle(a.page).evaluate((button) => document.activeElement === button));
+  await toolbar(a.page).getByRole('button', { name: 'Open right panel' }).click();
   await preview(a.page).getByRole('button', { name: 'Close ' + manual, exact: false }).click();
   assert.equal(await preview(a.page).getByRole('tab').count(), 1);
   await switchView(a.page, 'Sessions');
   assert.equal(await preview(a.page).isVisible(), false);
+  assert.equal(await toggle(a.page).count(), 0);
+  assert.equal(await a.page.locator('#detail #toggle-link-panel').count(), 1);
   const afterClose = reads.length;
   await a.page.clock.fastForward(15_001);
   assert.equal(reads.length, afterClose);
@@ -415,7 +449,9 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await tab(a.page, 'Desktop source').press('ControlOrMeta+w');
   await preview(a.page).waitFor({ state: 'hidden' });
   assert.equal(await favorite(a.page, 'Desktop source').getAttribute('aria-current'), null);
-  assert.equal(await main(a.page).getByRole('button', { name: 'Resume preview tabs' }).isVisible(), false);
+  assert.equal(await toggle(a.page).isVisible(), false);
+  assert.equal(await toggle(a.page).getAttribute('aria-expanded'), 'false');
+  assert.equal(await toggle(a.page).getAttribute('aria-label'), 'Open right panel');
 
   await switchView(b.page, 'Agents');
   await chat(b.page);
@@ -434,9 +470,13 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await open(b.page);
   await favorite(b.page, 'Desktop source').tap();
   assert.equal(await main(b.page).isVisible(), false);
+  assert.equal(await toggle(b.page).getAttribute('aria-expanded'), 'true');
+  assert.equal((await tab(b.page, 'Desktop source').boundingBox()).height, 36);
   await preview(b.page).getByRole('button', { name: 'Back to Favorites', exact: true }).tap();
   await favorite(b.page, 'Desktop source').waitFor();
   assert.equal(await favorite(b.page, 'Desktop source').evaluate((link) => document.activeElement === link), true);
+  assert.equal(await toggle(b.page).getAttribute('aria-expanded'), 'false');
+  assert.equal(await toggle(b.page).getAttribute('aria-label'), 'Open right panel');
   await favorite(b.page, manual).tap();
   await b.page.goBack();
   await favorite(b.page, manual).waitFor();
@@ -449,6 +489,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const previewBounds = await preview(b.page).boundingBox();
   assert.equal(previewBounds.width, 320);
   const tabBounds = await compact.boundingBox();
+  assert.equal(tabBounds.height, 36);
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart',
     touchPoints: [{ x: tabBounds.x + tabBounds.width / 2, y: tabBounds.y + tabBounds.height / 2 }] });
   await popup(b.page).getByRole('button', { name: 'Close tab', exact: true }).waitFor();
@@ -458,10 +499,14 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.ok((await compact.textContent()).includes(manual) || await tab(b.page, manual).isVisible());
   await preview(b.page).getByRole('button', { name: 'Back to Favorites', exact: true }).tap();
   await favorite(b.page, manual).waitFor();
-  await main(b.page).getByRole('button', { name: 'Resume preview tabs' }).tap();
+  await toolbar(b.page).getByRole('button', { name: 'Open right panel' }).tap();
   await preview(b.page).waitFor();
-  await b.page.keyboard.press('Escape');
+  const closeLast = preview(b.page).getByRole('button', { name: 'Close ' + manual, exact: true });
+  assert.equal((await closeLast.boundingBox()).height, 36);
+  await closeLast.tap();
   await favorite(b.page, manual).waitFor();
+  assert.equal(await toggle(b.page).isVisible(), false);
+  assert.equal(await toggle(b.page).getAttribute('aria-expanded'), 'false');
 
   await open(a.page);
   await favorite(a.page, 'Mobile source').waitFor();

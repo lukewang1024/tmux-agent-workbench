@@ -295,13 +295,14 @@ const terminalView = new TerminalView(terminalPanel, {
 });
 let suppressHoldClick = false;
 let rightPanel;
+const createButton = byId('new-agent');
+const previewToggle = byId('toggle-link-panel');
 const favorites = mountFavorites(byId('favorite-rows'), {
-  api, t, notify: toast, canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
+  createButton, previewToggle, api, t, notify: toast,
+  canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
   isActive: () => route === 'favorites',
   openFavorite: (item, trigger) => rightPanel.openFavorite(item, trigger),
   activeFavorite: () => route === 'favorites' ? rightPanel?.activeFavorite() : undefined,
-  canResume: () => Boolean(route === 'favorites' && rightPanel?.hasTabs && !rightPanel.isOpen),
-  resume: (trigger) => rightPanel.reopen(trigger),
 });
 const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites,
   target: () => active ? chatTarget() : null,
@@ -321,7 +322,7 @@ const previewOptions = {
   readFile: (target, path, options, signal) => api('/api/file-preview', 'POST', { ...target, path, ...options }, signal),
   downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
 };
-rightPanel = mountRightPanel(rightPanelElement, byId('toggle-link-panel'), {
+rightPanel = mountRightPanel(rightPanelElement, previewToggle, {
   ...previewOptions, onVisibilityChange: updateRightPanelHistory, onLayoutChange: workspaceLayout.refresh,
   onKeydown(event) {
     if (!handleCloseView(event) && event.key === 'Escape') handlePreviewEscape(event);
@@ -966,7 +967,20 @@ function paintHeader() {
   if (hidden) notifications.hide();
   byId('module-label').textContent = labels[route] || '';
   byId('workspace-actions').hidden = !signedIn;
-  byId('new-agent').hidden = !creationOptions().length;
+  const favoritesView = route === 'favorites';
+  const previewAnchor = favoritesView ? createButton : byId('new-shell');
+  if (previewToggle.parentElement !== previewAnchor.parentElement) {
+    previewAnchor.before(previewToggle);
+    previewToggle.disabled = createButton.disabled = false;
+    const label = t(favoritesView ? 'favoriteAddLink' : 'createItem');
+    createButton.dataset.tooltip = label;
+    createButton.setAttribute('aria-label', label);
+    createButton.setAttribute('aria-controls', favoritesView ? favorites.formId : 'overlay');
+    createButton.setAttribute('aria-expanded', 'false');
+    if (favoritesView) createButton.removeAttribute('aria-haspopup');
+    else createButton.setAttribute('aria-haspopup', 'dialog');
+  }
+  createButton.hidden = favoritesView ? accessRole !== 'owner' : !creationOptions().length;
   byId('kanban-trigger').hidden = !localAccess || workspace.hidden;
   paintSidebarSort();
   paintStateFilters();
@@ -2541,7 +2555,7 @@ function paintDetail() {
   paintInteractiveTerminals();
   workspaceDetail.show(Boolean(active));
   byId('new-shell').hidden = route !== 'sessions' || !opened || !active?.pane;
-  byId('toggle-link-panel').hidden = route !== 'agents' || !active;
+  previewToggle.hidden = route !== 'agents' || !active;
   const empty = byId('detail-empty');
   byId('chat').hidden = !(route === 'agents' && supportsChat());
   paintMessageSelection();
@@ -5902,7 +5916,10 @@ kanbanBoardDialog.addEventListener('close', () => {
   byId('kanban-content').replaceChildren();
   setBoardLocation(false);
 });
-byId('new-agent').addEventListener('click', ({ currentTarget }) => showCreateMenu(currentTarget));
+createButton.addEventListener('click', () => {
+  if (route === 'favorites') favorites.toggleEditor();
+  else showCreateMenu(createButton);
+});
 byId('new-shell').addEventListener('click', () => shellSheet());
 new ResizeObserver(paintChatHeaderActions).observe(detailBar);
 chatHeaderTerminal.addEventListener('click', () => {

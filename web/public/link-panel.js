@@ -29,10 +29,11 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   let nextId = 0;
 
   function paintToggle() {
-    if (view === favoriteView) return;
+    if (view === favoriteView) toggle.hidden = tabs.size === 0;
+    const hasTools = view === agentView && tools.size > 0;
     toggle.setAttribute('aria-expanded', String(visible));
-    toggle.toggleAttribute('data-tool-pending', tools.size > 0);
-    const label = t(visible ? 'closeRightPanel' : tools.size ? 'openRightPanelWithTerminal' : 'openRightPanel');
+    toggle.toggleAttribute('data-tool-pending', hasTools);
+    const label = t(visible ? 'closeRightPanel' : hasTools ? 'openRightPanelWithTerminal' : 'openRightPanel');
     toggle.dataset.tooltip = label;
     toggle.setAttribute('aria-label', label);
   }
@@ -75,6 +76,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       }
     }
     tabBar.render(tabs, view.selected);
+    if (view === favoriteView) paintToggle();
     onTabsChange();
   }
 
@@ -323,12 +325,16 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
 
   toggle.addEventListener('click', () => {
     view.opener = toggle;
-    if (visible) close();
-    else {
+    if (visible) {
+      close();
+      return;
+    }
+    if (view === agentView) {
       for (const [key, source] of tools) addTerminal(key, source);
       if (!view.selected) view.selected = tools.keys().next().value || '';
-      show();
-    }
+    } else if (!tabs.size) return;
+    show();
+    if (view === favoriteView) tabBar.focusCurrent();
   });
   bindBackButton(backButton, close);
   closeButton.addEventListener('click', close);
@@ -381,12 +387,6 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     },
     openLink,
     openFavorite,
-    reopen(trigger) {
-      if (!tabs.size) return;
-      view.opener = trigger;
-      show();
-      tabBar.focusCurrent();
-    },
     openSkill(name, endpoint, trigger) {
       return openTab('skill:' + endpoint, '$' + name, { kind: 'skill', endpoint }, undefined, trigger);
     },

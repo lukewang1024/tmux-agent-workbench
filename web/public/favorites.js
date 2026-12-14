@@ -4,8 +4,8 @@ import { favoriteFile, favoriteNameLimit, favoriteURL, validFavoriteEntry, valid
 const endpoint = '/api/favorites';
 const refreshInterval = 7_500;
 
-export function mountFavorites(host, { api, t, isActive, canAccess, available, notify,
-  openFavorite, activeFavorite, canResume, resume }) {
+export function mountFavorites(host, { createButton, previewToggle, api, t, isActive, canAccess, available, notify,
+  openFavorite, activeFavorite }) {
   const panel = make('div', 'favorites-panel');
   const shared = make('p', 'sheet-note', t('favoritesShared'));
   const list = make('ul', 'favorites-list');
@@ -14,6 +14,7 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
   const writeNote = make('p', 'sheet-note favorites-status');
   writeNote.setAttribute('role', 'status');
   const form = make('form', 'workspace-form favorites-form');
+  form.id = 'favorite-form';
   const url = make('input');
   url.type = 'text';
   url.required = true;
@@ -30,16 +31,11 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
   const nameLabel = make('label', '', t('favoriteLinkName'));
   urlLabel.append(url);
   nameLabel.append(name);
-  const add = button(t('favoriteAddLink'), 'secondary favorite-add', () => edit(true));
-  add.prepend(glyph('plus'));
-  const openTabs = button(t('resumeFavoriteTabs'), 'plain favorite-retry', (event) => resume(event.currentTarget));
   const retry = button(t('favoriteRetry'), 'plain favorite-retry', () => void refresh());
   const submit = make('button', 'primary', t('favoriteSave'));
   submit.type = 'submit';
   form.append(urlLabel, locationNote, nameLabel, sheetActions(button(t('cancel'), 'plain', () => edit(false, true)), submit));
-  const actions = make('div', 'favorites-actions');
-  actions.append(add, openTabs);
-  panel.append(actions, form, writeNote, shared, note, retry, list);
+  panel.append(form, writeNote, shared, note, retry, list);
   host.append(panel);
 
   let session = new AbortController();
@@ -55,14 +51,17 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
 
   function controls() {
     const disabled = !canUse() || writing;
-    add.disabled = submit.disabled = openTabs.disabled = disabled;
+    submit.disabled = disabled;
+    if (isActive()) {
+      createButton.disabled = previewToggle.disabled = disabled;
+      createButton.setAttribute('aria-expanded', String(!form.hidden));
+    }
     retry.disabled = !canUse() || Boolean(reading);
     for (const control of list.querySelectorAll('button')) control.disabled = disabled;
     previewChanged();
   }
 
   function previewChanged() {
-    openTabs.hidden = !canResume();
     const active = activeFavorite();
     for (const row of list.children) {
       const link = row.querySelector('.favorite-link');
@@ -75,17 +74,16 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
     const id = invoker?.closest('.favorite-row')?.dataset.favorite;
     const row = id && [...list.children].find((row) => row.dataset.favorite === id);
     if (row) return row.querySelector('.favorite-link');
-    if (invoker === openTabs && !openTabs.hidden) return openTabs;
-    return form.hidden ? add : url;
+    return form.hidden ? createButton : url;
   }
 
   function edit(shown, focus = false) {
-    add.hidden = shown;
     form.hidden = !shown;
+    if (isActive()) createButton.setAttribute('aria-expanded', String(shown));
     if (shown) url.focus();
     else {
       form.reset();
-      if (focus && isActive()) add.focus();
+      if (focus && isActive()) createButton.focus();
     }
   }
 
@@ -135,7 +133,7 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
     if (focusedId && isActive()) {
       const row = [...list.children].find((row) => row.dataset.favorite === focusedId);
       const selector = focused.classList.contains('favorite-remove') ? '.favorite-remove' : '.favorite-link';
-      (row?.querySelector(selector) || add).focus({ preventScroll: true });
+      (row?.querySelector(selector) || createButton).focus({ preventScroll: true });
     }
   }
 
@@ -201,7 +199,7 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
         if (removedIndex >= 0 && isActive() && document.activeElement === document.body) {
           const row = list.children[Math.min(removedIndex, list.children.length - 1)];
           const selector = row?.dataset.favorite === data.id ? '.favorite-remove' : '.favorite-link';
-          (row?.querySelector(selector) || add).focus({ preventScroll: true });
+          (row?.querySelector(selector) || createButton).focus({ preventScroll: true });
         }
       }
     }
@@ -245,8 +243,19 @@ export function mountFavorites(host, { api, t, isActive, canAccess, available, n
   edit(false);
   status();
   controls();
-  return { enabled: canUse, focusTarget, previewChanged, save, reset, availabilityChanged() {
-    if (!canAccess()) reset();
-    else { controls(); foreground(); }
-  } };
+  return {
+    enabled: canUse,
+    focusTarget,
+    previewChanged,
+    save,
+    reset,
+    formId: form.id,
+    toggleEditor() {
+      if (canUse() && !writing) edit(form.hidden, true);
+    },
+    availabilityChanged() {
+      if (!canAccess()) reset();
+      else { controls(); foreground(); }
+    },
+  };
 }
