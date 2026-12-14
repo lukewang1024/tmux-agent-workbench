@@ -710,8 +710,14 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
 
   const preview = (page) => page.locator('#link-panel');
   const tab = (page, name) => preview(page).getByRole('tab', { name, exact: true });
+  const wideListWidth = await a.page.locator('[data-resize-panel="list"]').getAttribute('aria-valuenow');
   await a.page.setViewportSize({ width: 1000, height: 900 });
-  await a.page.locator('#workspace[data-layout="list-preview"]').waitFor();
+  // Both widths use the same layout. Wait for ResizeObserver to update the separator.
+  await a.page.waitForFunction((previousWidth) => {
+    const separator = document.querySelector('#workspace[data-layout="list-preview"] [data-resize-panel="list"]');
+    const width = separator?.getAttribute('aria-valuenow');
+    return width != null && width !== previousWidth;
+  }, wideListWidth);
   const sidebar = await a.page.locator('#list').boundingBox();
   const right = await preview(a.page).boundingBox();
   assert.ok(sidebar.x + sidebar.width <= right.x);
