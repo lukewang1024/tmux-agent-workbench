@@ -979,13 +979,16 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (session !== localSession && policy.credential) {
       limits.consume('http.credential.' + policy.bucket, actor(session), policy.credential);
     }
-    if (path === '/api/favorites' && ['GET', 'POST', 'DELETE'].includes(method)) {
+    const favoritePin = path === '/api/favorites/pin' && method === 'POST';
+    if (favoritePin || (path === '/api/favorites' && ['GET', 'POST', 'DELETE'].includes(method))) {
       // Workbench owners share a workspace; restricted passkeys cannot read it.
       requireOwner(session);
       if (method === 'GET') return json(res, favorites.read());
       const input = await body(req, 24 * 1024);
       requireOwner(session);
-      return json(res, method === 'POST' ? favorites.add(input) : favorites.remove(input?.id));
+      if (favoritePin) return json(res, favorites.setPinned(input?.ids, input?.pinned));
+      if (method === 'POST') return json(res, favorites.add(input));
+      return json(res, favorites.remove(input?.ids === undefined ? [input?.id] : input.ids));
     }
     if (path === '/api/branding' && method === 'GET') return json(res, { ...branding, appId });
     if (path === '/api/branding' && method === 'PUT') {

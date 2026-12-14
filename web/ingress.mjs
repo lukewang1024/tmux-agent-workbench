@@ -10,7 +10,7 @@ const writes = new Set([
   'prompt', 'interrupt', 'chat-settings', 'chat-permission', 'chat-command', 'chat-speed',
   'terminal-mode', 'panes', 'sessions', 'agents', 'subdirections', 'move-agent', 'close', 'attention', 'confirmations',
   'pins', 'pinned-agent-order', 'pinned-session-order', 'sidebar-sort', 'tasks', 'tasks/sort', 'tasks/pin-order',
-  'usage', 'file-preview', 'file-download', 'push', 'logout', 'favorites',
+  'usage', 'file-preview', 'file-download', 'push', 'logout', 'favorites', 'favorites/pin',
   'passkeys', 'passkeys/invitations', 'passkeys/access', 'branding',
 ]);
 const reads = new Set(['history-image', 'history-tool-result', 'history-skill', 'passkeys', 'branding', 'favorites']);

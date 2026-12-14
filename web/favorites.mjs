@@ -5,6 +5,15 @@ import { validArchiveEntry } from './archive-preview.mjs';
 import { Failure, readJson, writeJson } from './state.mjs';
 
 const maxFavorites = 200;
+const favoriteIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+
+function favoriteIDs(ids) {
+  if (!Array.isArray(ids) || !ids.length || ids.length > maxFavorites
+      || !ids.every((id) => typeof id === 'string' && favoriteIdPattern.test(id))) {
+    throw new Failure(400, 'Invalid favorite link.');
+  }
+  return new Set(ids);
+}
 
 export class Favorites {
   constructor(directory) {
@@ -41,13 +50,27 @@ export class Favorites {
     return { ...this.#save(snapshot, [link, ...snapshot.links]), added: true };
   }
 
-  remove(id) {
-    if (typeof id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) {
-      throw new Failure(400, 'Invalid favorite link.');
-    }
+  remove(ids) {
+    const selected = favoriteIDs(ids);
     const snapshot = this.read();
-    const links = snapshot.links.filter((link) => link.id !== id);
+    const links = snapshot.links.filter((link) => !selected.has(link.id));
     return links.length === snapshot.links.length ? snapshot : this.#save(snapshot, links);
+  }
+
+  setPinned(ids, pinned) {
+    const selected = favoriteIDs(ids);
+    if (typeof pinned !== 'boolean') throw new Failure(400, 'Invalid favorite pin state.');
+    const snapshot = this.read();
+    let changed = false;
+    const links = snapshot.links.map((link) => {
+      if (!selected.has(link.id) || (link.pinned === true) === pinned) return link;
+      changed = true;
+      const next = { ...link };
+      if (pinned) next.pinned = true;
+      else delete next.pinned;
+      return next;
+    });
+    return changed ? this.#save(snapshot, links) : snapshot;
   }
 
   #save(snapshot, links) {

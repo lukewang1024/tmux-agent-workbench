@@ -925,11 +925,12 @@ test('Favorites uses the same record rows as Agents, Sessions and Tasks on deskt
       const list = page.locator('#favorite-rows').getByRole('list');
       const row = list.getByRole('listitem');
       const open = row.getByRole('button', { name: favorite.name, exact: true });
-      const remove = row.getByRole('button', { name: 'Remove Favorite fixture from Favorites', exact: true });
+      const menu = row.getByRole('button', { name: 'More actions', exact: true });
       assert.equal(await row.locator('.record-actions').getByRole('button').count(), 1);
+      assert.equal(await row.getByRole('button', { name: 'Remove Favorite fixture from Favorites' }).count(), 0);
       assert.equal(await open.getAttribute('aria-current'), null);
       if (mobile) {
-        const size = await remove.boundingBox();
+        const size = await menu.boundingBox();
         assert.ok(size.width >= 40 && size.height >= 44);
         await open.tap();
       } else {

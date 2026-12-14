@@ -308,6 +308,7 @@ const favorites = mountFavorites(byId('favorite-rows'), {
   }),
   isEditorOpen: (form) => mainSheet.isOpen && mainSheet.invoker === createButton && overlay.contains(form),
   closeEditor: mainSheet.close,
+  mountMenu: itemMenu, showMenu: actionSheet, closeMenu: mainSheet.close, dismissMenu: dismissRecordMenu, choice,
   openFavorite: (item, trigger) => rightPanel.openFavorite(item, trigger),
   activeFavorite: () => route === 'favorites' ? rightPanel?.activeFavorite() : undefined,
 });
@@ -6043,6 +6044,10 @@ document.addEventListener('keydown', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.target.closest?.('.side-terminal') || hasOpenDialog()) return;
+  if (event.key === 'Escape' && route === 'favorites' && favorites.cancelSelection()) {
+    event.preventDefault();
+    return;
+  }
   if (handlePreviewEscape(event) || route !== 'agents') return;
   if (chatSession.transcript?.selected && !event.repeat && shortcuts.copySelectedMessages(event)
       && !event.target.closest?.('input:not([type="checkbox"]),textarea,[contenteditable]')

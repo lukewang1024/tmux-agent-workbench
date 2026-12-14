@@ -109,10 +109,10 @@ async function fixture(t) {
     }
   }
   await start();
-  const call = async (id, method = 'GET', data, requestOrigin = origin) => {
+  const call = async (id, method = 'GET', data, requestOrigin = origin, path = '/api/favorites') => {
     const headers = { Origin: requestOrigin, ...(id && { Cookie: cookies[id] }),
       ...(data && { 'Content-Type': 'application/json' }) };
-    const response = await fetch(origin + '/api/favorites', { method, headers, ...(data && { body: JSON.stringify(data) }) });
+    const response = await fetch(origin + path, { method, headers, ...(data && { body: JSON.stringify(data) }) });
     return { status: response.status, cache: response.headers.get('cache-control'), data: await response.json() };
   };
   return { origin, directory, cookies, start, call };
@@ -395,6 +395,140 @@ test('favorites share the owner workspace with bounded private storage and retry
   assert.deepEqual((await call('owner-a', 'DELETE', { id: link.id })).data, snapshot);
   const audit = await readFile(join(directory, 'access-audit.jsonl'), 'utf8');
   assert.doesNotMatch(audit, /favorites-fixture\.test|First link/);
+});
+
+test('favorite pins and batch removal are owner-shared, atomic and compatible with existing records', async (t) => {
+  const { start, call } = await fixture(t);
+  const file = { kind: 'file', node: 'source', path: '/fixture/报告.tar', entry: 'docs/readme.md', line: 4, name: 'Source file' };
+  const added = await call('owner-a', 'POST', { url: first, name: 'Website' });
+  const addedFile = await call('owner-a', 'POST', file);
+  const [source, website] = addedFile.data.links;
+  const ids = [source.id, website.id];
+  const pin = { ids, pinned: true };
+  const setPin = (owner, data, requestOrigin) => call(owner, 'POST', data, requestOrigin, '/api/favorites/pin');
+  const remove = (owner, data, requestOrigin) => call(owner, 'DELETE', data, requestOrigin);
+  for (const [update, input] of [[setPin, pin], [remove, { ids }]]) {
+    assert.equal((await update(undefined, input)).status, 401);
+    for (const role of ['viewer', 'operator']) assert.equal((await update(role, input)).status, 403);
+    assert.equal((await update('owner-a', input, 'https://other.test')).status, 403);
+    assert.equal((await update('owner-a', { ...input, ids: [source.id, '../invalid'] })).status, 400);
+  }
+  assert.equal((await setPin('owner-a', { ids: [], pinned: true })).status, 400);
+  assert.equal((await setPin('owner-a', { ids, pinned: 'true' })).status, 400);
+  assert.deepEqual((await call('owner-b')).data.links, addedFile.data.links);
+
+  const pinned = await setPin('owner-b', pin);
+  assert.equal(pinned.status, 200);
+  assert.equal(pinned.data.revision, addedFile.data.revision + 1);
+  assert.deepEqual(pinned.data.links, [{ ...source, pinned: true }, { ...website, pinned: true }]);
+  assert.deepEqual((await setPin('owner-a', pin)).data, pinned.data);
+  assert.equal((await call('owner-a', 'POST', { url: first })).data.added, false);
+  await start();
+  assert.deepEqual((await call('owner-a')).data, pinned.data);
+
+  const unpinned = await setPin('owner-a', { ids: [source.id], pinned: false });
+  assert.deepEqual(unpinned.data.links, [source, { ...website, pinned: true }]);
+  assert.equal(website.id, added.data.links[0].id);
+  const removed = await call('owner-b', 'DELETE', { ids: [source.id, website.id, source.id] });
+  assert.deepEqual(removed.data, { revision: unpinned.data.revision + 1, links: [] });
+  assert.deepEqual((await setPin('owner-a', pin)).data, removed.data);
+  assert.deepEqual((await call('owner-a', 'DELETE', { id: website.id })).data, removed.data);
+});
+
+test('favorite row menus support selection, shared pins and batch removal on desktop and touch', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const { origin, cookies, call } = await fixture(t);
+  const browser = await playwright.chromium.launch({
+    ...(process.env.WORKBENCH_CHROMIUM && { executablePath: process.env.WORKBENCH_CHROMIUM }),
+  });
+  t.after(() => browser.close());
+  for (const entry of [
+    { url: first, name: 'Website' }, { kind: 'file', node: 'source', path: '/fixture/报告.md', name: 'Source file' },
+    { url: second, name: 'Keep this link' },
+  ]) assert.equal((await call('owner-a', 'POST', entry)).status, 200);
+
+  async function client(owner, mobile = false) {
+    const context = await browser.newContext({ serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile,
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 } });
+    const [name, value] = cookies[owner].split('=');
+    await context.addCookies([{ name, value, url: origin }]);
+    await context.route('https://favorites-fixture.test/**', (route) => route.abort());
+    const page = await context.newPage();
+    page.setDefaultTimeout(5500);
+    await page.goto(origin + '/favorites');
+    return page;
+  }
+  const rows = (page) => page.locator('#favorite-rows');
+  const row = (page, title) => rows(page).getByRole('listitem').filter({ hasText: title });
+  const pinned = (page) => rows(page).locator('.pinned-records');
+  const menu = (page, name) => page.locator('#overlay').getByRole('button', { name, exact: true });
+  const trigger = (page, title) => row(page, title).getByRole('button', { name: 'More actions' });
+  const selection = (page) => rows(page).getByRole('button', { name: 'Selected favorites actions' });
+
+  const desktop = await client('owner-a');
+  await trigger(desktop, 'Website').waitFor();
+  assert.equal(await rows(desktop).getByText('Shared by Workbench owners.', { exact: true }).count(), 0);
+  assert.equal(await row(desktop, 'Website').getByRole('button', { name: /Remove/ }).count(), 0);
+  await trigger(desktop, 'Website').press('Enter');
+  await menu(desktop, 'Pin').click();
+  await pinned(desktop).getByRole('link', { name: 'Website', exact: true }).waitFor();
+  assert.equal(await row(desktop, 'Website').count(), 1);
+
+  await row(desktop, 'Source file').getByRole('button', { name: 'Source file', exact: true }).click({ button: 'right' });
+  await menu(desktop, 'Select favorites').click();
+  const sourcePick = rows(desktop).getByRole('checkbox', { name: 'Select Source file' });
+  assert.equal(await sourcePick.isChecked(), true);
+  assert.ok(await sourcePick.evaluate((input) => input === document.activeElement));
+  const websitePick = rows(desktop).getByRole('checkbox', { name: 'Select Website' });
+  await websitePick.press('Space');
+  await rows(desktop).getByText('Selected 2', { exact: true }).waitFor();
+  assert.equal(await websitePick.isChecked(), true);
+  assert.equal(await desktop.locator('#link-panel').getByRole('tab').count(), 0);
+  await selection(desktop).click();
+  await menu(desktop, 'Pin').click();
+  await pinned(desktop).getByRole('button', { name: 'Source file', exact: true }).waitFor();
+  assert.equal(await pinned(desktop).getByRole('listitem').count(), 2);
+  assert.equal(await rows(desktop).getByRole('checkbox').count(), 0);
+
+  await trigger(desktop, 'Source file').click();
+  await menu(desktop, 'Select favorites').click();
+  await desktop.keyboard.press('Escape');
+  assert.equal(await rows(desktop).getByRole('checkbox').count(), 0);
+  assert.ok(await trigger(desktop, 'Source file').evaluate((button) => button === document.activeElement));
+
+  const phone = await client('owner-b', true);
+  await pinned(phone).getByRole('link', { name: 'Website', exact: true }).waitFor();
+  await trigger(phone, 'Website').tap();
+  await menu(phone, 'Unpin').waitFor();
+  assert.equal(await phone.locator('#overlay').getAttribute('data-presentation'), 'bottom');
+  await menu(phone, 'Unpin').tap();
+  await pinned(phone).getByRole('link', { name: 'Website', exact: true }).waitFor({ state: 'detached' });
+  await row(phone, 'Website').getByRole('link', { name: 'Website', exact: true }).waitFor();
+
+  const box = await row(phone, 'Keep this link').getByRole('link', { name: 'Keep this link' }).boundingBox();
+  const touch = await phone.context().newCDPSession(phone);
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart',
+    touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+  await menu(phone, 'Select favorites').waitFor();
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.equal(await phone.locator('#link-panel').isVisible(), false);
+  await menu(phone, 'Select favorites').tap();
+  await selection(phone).tap();
+  await menu(phone, 'Select all favorites').tap();
+  await rows(phone).getByText('Selected 3', { exact: true }).waitFor();
+  await row(phone, 'Keep this link').getByRole('button', { name: 'Keep this link', exact: true }).tap();
+  assert.equal(await rows(phone).getByRole('checkbox', { name: 'Select Keep this link' }).isChecked(), false);
+  await selection(phone).tap();
+  const deleted = phone.waitForResponse((response) => response.url().endsWith('/api/favorites') && response.request().method() === 'DELETE');
+  await menu(phone, 'Remove selected favorites (2)').tap();
+  assert.equal((await deleted).request().postDataJSON().ids.length, 2);
+  await row(phone, 'Source file').waitFor({ state: 'detached' });
+  assert.equal(await rows(phone).getByRole('checkbox').count(), 0);
+  assert.deepEqual((await call('owner-a')).data.links.map(({ name }) => name), ['Keep this link']);
+  await desktop.reload();
+  await row(desktop, 'Keep this link').waitFor();
+  assert.equal(await rows(desktop).getByRole('listitem').count(), 1);
 });
 
 test('desktop and mobile owners add, open, remove, and resync favorites through the gateway', {
@@ -709,18 +843,20 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
 
   await open(a.page);
   await favorite(a.page, 'Mobile source').waitFor();
-  await main(a.page).getByRole('button', { name: 'Remove ' + manual + ' from Favorites', exact: true }).click();
+  await main(a.page).locator('.favorite-row').filter({ hasText: manual }).getByRole('button', { name: 'More actions' }).click();
+  await popup(a.page).getByRole('button', { name: 'Remove ' + manual + ' from Favorites', exact: true }).click();
   await favorite(a.page, manual).waitFor({ state: 'detached' });
   assert.equal(await main(a.page).evaluate((list) => list.contains(document.activeElement)), true);
 
-  const removeDesktop = main(a.page).getByRole('button', { name: 'Remove Desktop source from Favorites', exact: true });
-  await removeDesktop.focus();
-  const oldControl = await removeDesktop.elementHandle();
+  const desktopMenu = main(a.page).locator('.favorite-row').filter({ hasText: 'Desktop source' })
+    .getByRole('button', { name: 'More actions' });
+  await desktopMenu.focus();
+  const oldControl = await desktopMenu.elementHandle();
   const synced = await call('owner-b', 'POST', { url: 'https://favorites-fixture.test/synced', name: 'Synced favorite' });
   assert.equal(synced.status, 200);
   await a.page.clock.fastForward(7_501);
   await favorite(a.page, 'Synced favorite').waitFor();
-  assert.ok(await removeDesktop.evaluate((button, previous) => button !== previous && button === document.activeElement, oldControl));
+  assert.ok(await desktopMenu.evaluate((button, previous) => button !== previous && button === document.activeElement, oldControl));
   const saved = synced.data.links.find((item) => item.name === 'Synced favorite');
   assert.equal((await call('owner-b', 'DELETE', { id: saved.id })).status, 200);
 
