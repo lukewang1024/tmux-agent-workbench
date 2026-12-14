@@ -1,10 +1,11 @@
 import { button, glyph, make, sheetActions } from './dom.js?v=WORKBENCH_CACHE_VERSION';
-import { favoriteNameLimit, favoriteURL, favoriteURLLimit } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
+import { favoriteFile, favoriteNameLimit, favoriteURL, validFavoriteEntry, validFavoriteFile } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 
 const endpoint = '/api/favorites';
 const refreshInterval = 7_500;
 
-export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, canAccess, available, notify }) {
+export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, canAccess, available, notify,
+  openFavorite, canResume, resume }) {
   const panel = make('div', 'favorites-panel');
   const shared = make('p', 'sheet-note', t('favoritesShared'));
   const list = make('ul', 'favorites-list');
@@ -14,11 +15,14 @@ export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, c
   writeNote.setAttribute('role', 'status');
   const form = make('form', 'workspace-form favorites-form');
   const url = make('input');
-  url.type = 'url';
+  url.type = 'text';
   url.required = true;
-  url.maxLength = favoriteURLLimit;
+  url.maxLength = 8192;
   url.autocomplete = 'off';
   url.spellcheck = false;
+  const locationNote = make('p', 'sheet-note', t('favoriteFileLocation'));
+  locationNote.id = 'favorite-file-location';
+  url.setAttribute('aria-describedby', locationNote.id);
   const name = make('input');
   name.maxLength = favoriteNameLimit;
   name.autocomplete = 'off';
@@ -28,11 +32,15 @@ export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, c
   nameLabel.append(name);
   const add = button(t('favoriteAddLink'), 'secondary favorite-add', () => edit(true));
   add.prepend(glyph('plus'));
+  const openTabs = button(t('resumeFavoriteBrowser'), 'plain favorite-retry', () => {
+    close();
+    resume();
+  });
   const retry = button(t('favoriteRetry'), 'plain favorite-retry', () => void refresh());
   const submit = make('button', 'primary', t('favoriteSave'));
   submit.type = 'submit';
-  form.append(urlLabel, nameLabel, sheetActions(button(t('cancel'), 'plain', () => edit(false, true)), submit));
-  panel.append(shared, list, note, retry, writeNote, add, form);
+  form.append(urlLabel, locationNote, nameLabel, sheetActions(button(t('cancel'), 'plain', () => edit(false, true)), submit));
+  panel.append(shared, list, note, retry, writeNote, openTabs, add, form);
 
   let session = new AbortController();
   let blocked = false;
@@ -73,18 +81,29 @@ export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, c
     if (snapshot && next.revision <= snapshot.revision) return;
     snapshot = next;
     const focused = document.activeElement?.closest('.favorite-row')?.dataset.favorite;
-    list.replaceChildren(...next.links.flatMap(({ id, url, name }) => {
-      const address = favoriteURL(url);
+    list.replaceChildren(...next.links.flatMap((item) => {
+      const { id, url, name } = item;
+      const address = item.kind === 'file' && validFavoriteFile(item.path, item.node, item.line)
+        && (item.entry === undefined || validFavoriteEntry(item.entry))
+        ? item : favoriteURL(url);
       if (!address) return [];
       const row = make('li', 'favorite-row');
       row.dataset.favorite = id;
-      const link = make('a', 'favorite-link');
-      link.href = address.href;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
+      const link = make(address.href ? 'a' : 'button', 'favorite-link');
+      if (address.href) {
+        link.href = address.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      } else link.type = 'button';
       link.setAttribute('aria-label', name);
-      link.append(make('span', 'favorite-name', name), make('span', 'favorite-host', address.host));
-      link.addEventListener('click', () => setTimeout(() => { if (isOpen()) close(); }, 0));
+      link.append(make('span', 'favorite-name', name), make('span', 'favorite-host',
+        address.host || item.node + ' · ' + item.path + (item.entry ? ' / ' + item.entry : '')));
+      link.addEventListener('click', (event) => {
+        if (address.href && (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
+        event.preventDefault();
+        if (isOpen()) close();
+        openFavorite(item, trigger);
+      });
       const remove = button('', 'row-action favorite-remove', () => void mutate('DELETE', { id }));
       remove.disabled = writing;
       remove.setAttribute('aria-label', t('favoriteRemove', { name }));
@@ -95,7 +114,7 @@ export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, c
     }));
     if (focused && isOpen()) {
       const row = [...list.children].find((row) => row.dataset.favorite === focused);
-      (row?.querySelector('a') || add).focus({ preventScroll: true });
+      (row?.querySelector('.favorite-link') || add).focus({ preventScroll: true });
     }
   }
 
@@ -157,23 +176,26 @@ export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, c
   }
 
   function save(link, title) {
-    return mutate('POST', { url: link, name: title });
+    return mutate('POST', { ...(typeof link === 'string' ? { url: link } : link), name: title });
   }
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const address = favoriteURL(url.value);
+    const address = favoriteURL(url.value) || favoriteFile(url.value);
     if (!address) { writeNote.textContent = t('favoriteInvalidURL'); url.focus(); return; }
-    if (await save(address.href, name.value) && isOpen()) edit(false, true);
+    if (await save(address.href || address, name.value) && isOpen()) edit(false, true);
   });
 
-  trigger.addEventListener('click', () => {
+  function open(invoker = trigger) {
     if (!canUse()) return;
     edit(false);
+    openTabs.hidden = !canResume();
     writeNote.textContent = '';
-    show(panel);
+    show(panel, invoker);
     void refresh();
-  });
+  }
+
+  trigger.addEventListener('click', () => open());
   function stopReading() {
     clearTimeout(timer);
     reading?.abort();
@@ -204,7 +226,7 @@ export function mountFavorites(trigger, { dialog, api, t, show, close, isOpen, c
   edit(false);
   status();
   controls();
-  return { enabled: canUse, save, reset, availabilityChanged() {
+  return { enabled: canUse, open, save, reset, availabilityChanged() {
     if (!canAccess()) reset();
     else { controls(); foreground(); }
   } };

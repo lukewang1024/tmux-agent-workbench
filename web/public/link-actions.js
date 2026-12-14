@@ -1,7 +1,7 @@
 import { openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
-import { favoriteNameLimit, favoriteURL } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
+import { favoriteNameLimit, favoriteURL, validFavoriteFile } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 
 function linkAddress(link) {
   const href = link.getAttribute('href') || '';
@@ -10,7 +10,7 @@ function linkAddress(link) {
   return null;
 }
 
-export function createLinkActions({ t, showMenu, closeMenu, notify, favorites }) {
+export function createLinkActions({ t, showMenu, closeMenu, notify, favorites, target, resolveFile }) {
   function prepare(link) {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -24,11 +24,11 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites })
     if (!link) return false;
     const address = linkAddress(link);
     if (!address) return false;
-    menu(event, link, t('linkActions'), linkItems(address, link.textContent));
+    menu(event, link, t('linkActions'), linkItems(address, link.textContent, target()));
     return true;
   }
 
-  function linkItems(address, title) {
+  function linkItems(address, title, sourceTarget, entry) {
     const copy = button('', 'sheet-row', async () => {
       closeMenu();
       try {
@@ -48,15 +48,32 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites })
       browser.append(glyph('external'), make('span', 'choice', t('openInBrowser')));
       browser.addEventListener('click', () => setTimeout(closeMenu, 0));
       actions.push(browser);
-      const url = title !== undefined && favorites.enabled() && favoriteURL(address.browser);
-      if (url) {
-        const save = button('', 'sheet-row', () => {
-          closeMenu();
-          void favorites.save(url.href, title.trim().replace(/\s+/g, ' ').slice(0, favoriteNameLimit));
-        });
-        save.append(glyph('priority-sort'), make('span', 'choice', t('favoriteSaveLink')));
-        actions.push(save);
-      }
+    }
+    const local = address.local || (!address.browser && (!/^file:/i.test(address.text) || /^file:\/\/\//i.test(address.text))
+      && workspaceLink(address.text));
+    const node = sourceTarget?.node;
+    const favorite = address.browser ? favoriteURL(address.browser)?.href
+      : local && validFavoriteFile(local.path, node, local.line || undefined)
+        ? { kind: 'file', node, path: local.path, ...(local.line && { line: local.line }), ...(entry && { entry }) } : null;
+    const unsupportedFile = local && node && !favorite;
+    if (title !== undefined && favorites.enabled() && (favorite || unsupportedFile)) {
+      const save = button('', 'sheet-row', async () => {
+        closeMenu();
+        let item = favorite;
+        if (unsupportedFile) {
+          try {
+            const result = await resolveFile(sourceTarget, local.path);
+            if (!validFavoriteFile(result.path, node, local.line || undefined)) throw new Error();
+            item = { kind: 'file', node, path: result.path, ...(local.line && { line: local.line }), ...(entry && { entry }) };
+          } catch {
+            notify(t('favoriteFileResolveFailed'));
+            return;
+          }
+        }
+        void favorites.save(item, title.trim().replace(/\s+/g, ' ').slice(0, favoriteNameLimit));
+      });
+      save.append(glyph('priority-sort'), make('span', 'choice', t('favoriteSaveLink')));
+      actions.push(save);
     }
     return actions;
   }
@@ -80,8 +97,14 @@ export function createLinkActions({ t, showMenu, closeMenu, notify, favorites })
         row.append(glyph(label === 'refresh' ? 'refresh' : 'close'), make('span', 'choice', t(label)));
         items.push(row);
       }
-      if (tab.url) items.push(...linkItems({ text: tab.url.href, browser: tab.url.href }));
-      else if (tab.source.kind === 'file' && tab.source.href) items.push(...linkItems({ text: tab.source.href }));
+      if (tab.url) items.push(...linkItems({ text: tab.url.href, browser: tab.url.href }, tab.label));
+      else if (tab.source.kind === 'file' && tab.source.href) {
+        items.push(...linkItems({ text: tab.source.href }, tab.label, tab.source.target));
+      }
+      else if (tab.source.kind === 'file') {
+        const { path, line, entry, target } = tab.source;
+        items.push(...linkItems({ text: path, local: { path, line } }, tab.label, target, entry));
+      }
       menu(event, trigger, tab.label, items);
     },
   };

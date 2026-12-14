@@ -12,11 +12,11 @@ function bindMiddleClose(element, close) {
   });
 }
 
-export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
-  const strip = slot.querySelector('#link-tabs');
-  const trigger = slot.querySelector('#link-tab-trigger');
+export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu, onHold }) {
+  const strip = slot.querySelector('.link-tabs');
+  const trigger = slot.querySelector('.link-tab-trigger');
   const triggerLabel = trigger.querySelector('.picker-value');
-  const picker = slot.querySelector('#link-tab-picker');
+  const picker = slot.querySelector('.link-tab-picker');
   const list = picker.querySelector('.link-tab-options');
   const sheet = mountSheet(picker);
   let tabs = new Map();
@@ -63,10 +63,14 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
       remove.dataset.tooltip = t('closeLinkTab', { page: tab.label });
       remove.setAttribute('aria-label', remove.dataset.tooltip);
       remove.append(glyph('close'));
-      controls.addEventListener('contextmenu', (event) => {
+      const menu = (event) => {
         if (vertical && picker.open) sheet.close();
         onTabMenu(event, key, vertical ? trigger : title);
-      });
+      };
+      onHold(controls, (event) => {
+        if (event.target.closest('.link-tab-close')) return false;
+        menu(event);
+      }, menu);
       bindMiddleClose(controls, () => closeTab(key, { preserveFocus: true }));
       controls.append(title, remove);
       return controls;
@@ -92,9 +96,12 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu }) {
     list.replaceChildren(...rows(true));
     sheet.open({ anchor: trigger, menu: true, adaptive: true, align: 'start' });
   });
-  trigger.addEventListener('contextmenu', (event) => {
-    if (tabs.has(selected)) onTabMenu(event, selected, trigger);
-  });
+  const compactMenu = (event) => {
+    if (!tabs.has(selected)) return false;
+    sheet.close();
+    onTabMenu(event, selected, trigger);
+  };
+  onHold(trigger, compactMenu, compactMenu);
   bindMiddleClose(trigger, () => closeTab(selected, { preserveFocus: true }));
   strip.addEventListener('keydown', moveTab);
   new ResizeObserver(fit).observe(slot);

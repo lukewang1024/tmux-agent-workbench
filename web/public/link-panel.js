@@ -1,4 +1,5 @@
-import { bindBackButton } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { bindBackButton, button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
+import { favoriteURL } from './favorite-url.js?v=WORKBENCH_CACHE_VERSION';
 import { revealWorkspaceLine } from './file-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { linkPreviewSource, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkPage, syncFrameAppearance } from './link-preview.js?v=WORKBENCH_CACHE_VERSION';
@@ -6,14 +7,17 @@ import { mountLinkTabs } from './link-tabs.js?v=WORKBENCH_CACHE_VERSION';
 import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 
 export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
-  fullScreen, onVisibilityChange, onTerminalChange, onLayoutChange, onKeydown, onTabMenu, onUnauthorized }) {
-  const backButton = panel.querySelector('#back-link-panel');
-  const closeButton = panel.querySelector('#close-link-panel');
-  const openInBrowser = panel.querySelector('#open-link-browser');
+  fullScreen, onVisibilityChange = () => {}, onTerminalChange = () => {}, onLayoutChange = () => {},
+  onKeydown, onTabMenu, onUnauthorized, onHold, dialog }) {
+  const prefix = dialog ? 'favorite-' : '';
+  const part = (id) => panel.querySelector('#' + prefix + id);
+  const backButton = part('back-link-panel');
+  const closeButton = part('close-link-panel');
+  const openInBrowser = part('open-link-browser');
   const tabSlot = panel.querySelector('.link-tab-slot');
-  const tabBar = mountLinkTabs(tabSlot, { t, selectTab, closeTab, onTabMenu: showTabMenu });
-  const pages = panel.querySelector('#link-pages');
-  const empty = panel.querySelector('#link-preview-empty');
+  const tabBar = mountLinkTabs(tabSlot, { t, selectTab, closeTab, onTabMenu: showTabMenu, onHold });
+  const pages = part('link-pages');
+  const empty = part('link-preview-empty');
   const tabs = new Map();
   const announcedTerminals = new Set();
   let tools = new Map();
@@ -25,6 +29,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   let nextId = 0;
 
   function paintToggle() {
+    if (dialog) return;
     toggle.setAttribute('aria-expanded', String(visible));
     toggle.toggleAttribute('data-tool-pending', tools.size > 0);
     const label = t(visible ? 'closeRightPanel' : tools.size ? 'openRightPanelWithTerminal' : 'openRightPanel');
@@ -41,7 +46,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       tab.request = new AbortController();
       page = createLinkPage(tab.url, tab.source, {
         t, markdown, fileMarkdown, readFile, downloadFile, openLink, openArchiveEntry,
-        onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal,
+        onKeydown, onUnauthorized, label: tab.label, signal: tab.request.signal, favoriteBrowser: Boolean(dialog),
       });
     }
     page.id = tab.id;
@@ -86,19 +91,21 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     const away = { opacity: 0, transform: 'translateX(8px)' };
     if (visible) {
       panel.hidden = false;
+      if (dialog && !dialog.open) dialog.showModal();
       onLayoutChange();
       renderTabs();
-      if (!wasVisible && fullScreen.matches) backButton.focus({ preventScroll: true });
-      if (!wasVisible && animate) transition = panel.animate([away, rest], { duration: 145, easing: 'ease-out' });
+      if (!wasVisible && !dialog && fullScreen.matches) backButton.focus({ preventScroll: true });
+      if (!wasVisible && !dialog && animate) transition = panel.animate([away, rest], { duration: 145, easing: 'ease-out' });
     } else {
       for (const tab of tabs.values()) tab.terminal?.close();
       function hide() {
+        if (dialog?.open) dialog.close();
         panel.hidden = true;
         panel.inert = false;
         onLayoutChange();
         if (wasVisible && returnFocus) (opener?.isConnected ? opener : toggle).focus({ preventScroll: true });
       }
-      if (wasVisible && returnFocus && animate) {
+      if (wasVisible && returnFocus && !dialog && animate) {
         panel.inert = true;
         const closing = panel.animate([rest, away], { duration: 130, easing: 'ease-in', fill: 'forwards' });
         transition = closing;
@@ -125,12 +132,12 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function addTab(key, label, source, url) {
-    if (!tabs.has(key)) tabs.set(key, { id: 'link-preview-' + ++nextId, label, url, source, page: null });
+    if (!tabs.has(key)) tabs.set(key, { id: prefix + 'link-preview-' + ++nextId, label, url, source, page: null });
   }
 
   function openTab(key, label, source, url, trigger) {
     const tab = tabs.get(key);
-    if (source.kind === 'file' && tab) {
+    if (!dialog && source.kind === 'file' && tab) {
       removePage(tab);
       tab.source = source;
     } else addTab(key, label, source, url);
@@ -141,14 +148,20 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     return true;
   }
 
+  function linkKey(target, path, entry, line) {
+    return JSON.stringify([target.node, target.pane, target.thread, path, entry, line]);
+  }
+
   function openLink(link, target) {
     const href = link.getAttribute('href');
     const local = target && workspaceLink(href);
     let source, url, key;
     if (local) {
+      if (target.favorite && !local.path.startsWith('/')) return false;
       source = { kind: 'file', target, href, ...local };
-      key = JSON.stringify([target.node, target.pane, target.thread, local.path, local.line]);
+      key = linkKey(target, local.path, null, local.line);
     } else {
+      if (dialog) return openFavorite({ url: link.href, name: link.textContent.trim() }, link);
       try { url = new URL(link.href); } catch { return false; }
       source = linkPreviewSource(url, getMode());
       if (!source || url.origin === location.origin) return false;
@@ -158,9 +171,24 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     return openTab(key, label, source, url, link);
   }
 
+  function openFavorite(item, trigger) {
+    if (item.kind === 'file') {
+      const { node, path, entry } = item;
+      if (typeof node !== 'string' || typeof path !== 'string' || !/^\/[^/]/.test(path)) return false;
+      const line = Number.isSafeInteger(item.line) && item.line > 0 ? item.line : null;
+      const target = { node, favorite: true };
+      return openTab(linkKey(target, path, entry ?? null, line), item.name, { kind: 'file', target, path, entry, line }, undefined, trigger);
+    }
+    const url = favoriteURL(item.url);
+    if (!url) return false;
+    const mode = getMode() === 'browser' ? 'browser' : 'iframe';
+    const source = (url.origin !== location.origin && linkPreviewSource(url, mode)) || { kind: 'external' };
+    return openTab('web:' + url.href, item.name || url.hostname, source, url, trigger);
+  }
+
   function openArchiveEntry(source, entry, trigger, line = null) {
     const { target, path, archiveVersion } = source;
-    const key = JSON.stringify([target.node, target.pane, target.thread, path, entry, line]);
+    const key = linkKey(target, path, entry, line);
     openTab(key, entry.split('/').at(-1), { kind: 'file', target, path, archiveVersion, entry, line }, null, trigger);
   }
 
@@ -286,7 +314,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     });
   }
 
-  toggle.addEventListener('click', () => {
+  if (!dialog) toggle.addEventListener('click', () => {
     opener = toggle;
     if (visible) close();
     else {
@@ -295,15 +323,22 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       show();
     }
   });
-  bindBackButton(backButton, close);
+  if (dialog) {
+    dialog.addEventListener('keydown', onKeydown);
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      if (!tabBar.closePicker()) close();
+    });
+  } else bindBackButton(backButton, close);
   closeButton.addEventListener('click', close);
   fullScreen.addEventListener('change', () => {
-    if (!visible) return;
+    if (!visible || dialog) return;
     if (fullScreen.matches && (!panel.contains(document.activeElement) || document.activeElement === closeButton)) backButton.focus();
     else if (!fullScreen.matches && document.activeElement === backButton) closeButton.focus();
   });
   return {
     get isOpen() { return visible; },
+    get hasTabs() { return tabs.size > 0; },
     get hasActiveTerminal() { return visible && tabs.get(selected)?.source.kind === 'terminal'; },
     syncTerminals,
     openTerminal,
@@ -318,6 +353,13 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       if (visible) tabs.get(selected)?.terminal?.resume();
     },
     openLink,
+    openFavorite,
+    reopen(trigger) {
+      if (!tabs.size) return;
+      opener = trigger;
+      show();
+      tabBar.focusCurrent();
+    },
     openSkill(name, endpoint, trigger) {
       return openTab('skill:' + endpoint, '$' + name, { kind: 'skill', endpoint }, undefined, trigger);
     },
@@ -349,4 +391,32 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       opener = null;
     },
   };
+}
+
+export function mountFavoriteBrowser(template, favoriteTrigger, { t, openFavorites, ...options }) {
+  const dialog = make('dialog', 'favorite-browser');
+  dialog.setAttribute('aria-label', t('favoriteBrowser'));
+  const panel = template.cloneNode(true);
+  panel.id = 'favorite-link-panel';
+  panel.removeAttribute('aria-label');
+  for (const element of panel.querySelectorAll('[id], [aria-controls], [aria-labelledby]')) {
+    for (const name of ['id', 'aria-controls', 'aria-labelledby']) {
+      if (element.hasAttribute(name)) element.setAttribute(name, 'favorite-' + element.getAttribute(name));
+    }
+  }
+  panel.querySelector('#favorite-back-link-panel').hidden = true;
+  const close = panel.querySelector('#favorite-close-link-panel');
+  close.setAttribute('aria-label', t('closeFavoriteBrowser'));
+  close.dataset.tooltip = t('closeFavoriteBrowser');
+  const browse = button('', 'row-action', () => {
+    if (favoriteTrigger.disabled || favoriteTrigger.hidden) return;
+    openFavorites(browse);
+  });
+  browse.append(glyph('priority-sort'));
+  browse.setAttribute('aria-label', t('favorites'));
+  browse.dataset.tooltip = t('favorites');
+  close.before(browse);
+  dialog.append(panel);
+  document.body.append(dialog);
+  return mountRightPanel(panel, favoriteTrigger, { t, ...options, dialog });
 }

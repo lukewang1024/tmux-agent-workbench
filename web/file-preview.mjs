@@ -40,6 +40,14 @@ function validPath(path) {
   return typeof path === 'string' && path.length > 0 && path.length <= 8192 && !/[\x00-\x1f\x7f]/.test(path);
 }
 
+export function validAbsolutePreviewPath(path) {
+  return validPath(path) && /^\/[^/]/.test(path) && !path.includes('\\');
+}
+
+export function validRelativePreviewPath(path) {
+  return validPath(path) && !isAbsolute(path) && !path.includes('\\');
+}
+
 function fileVersion({ dev, ino, size, mtimeMs, ctimeMs }) {
   return [dev, ino, size, mtimeMs, ctimeMs].join(':');
 }

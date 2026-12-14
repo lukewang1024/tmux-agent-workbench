@@ -24,7 +24,7 @@ import { mountWorkspaceDetail } from './workspace-detail.js?v=WORKBENCH_CACHE_VE
 import { bindMarkdownImage, closeImageViewers, renderMarkdownContent } from './image-viewer.js?v=WORKBENCH_CACHE_VERSION';
 import { launchFields } from './launch-fields.js?v=WORKBENCH_CACHE_VERSION';
 import { createLinkActions } from './link-actions.js?v=WORKBENCH_CACHE_VERSION';
-import { mountRightPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
+import { mountFavoriteBrowser, mountRightPanel } from './link-panel.js?v=WORKBENCH_CACHE_VERSION';
 import { linkModes, linkPreference, saveLinkPreference, workspaceLink } from './link-policy.js?v=WORKBENCH_CACHE_VERSION';
 import { addDiagramButtons } from './mermaid-preview.js?v=WORKBENCH_CACHE_VERSION';
 import { defaultUnfoldedTurns, historicalMessageLimits, prepareMessageFold, refreshMessageFolds } from './message-fold.js?v=WORKBENCH_CACHE_VERSION';
@@ -195,6 +195,7 @@ function applyAccess(session) {
   byId('kanban-empty-lanes-row').hidden = !localAccess;
   document.querySelector('.settings-section.usage').hidden = !localAccess;
   if (grantChanged && signedIn) {
+    favoriteBrowser.reset();
     usageSettings.update();
     favorites.availabilityChanged();
     const activity = chatActivityContext();
@@ -289,27 +290,58 @@ const terminalView = new TerminalView(terminalPanel, {
 });
 let suppressHoldClick = false;
 const favoriteTrigger = byId('favorites-trigger');
+let favoriteInvoker = favoriteTrigger;
 const favorites = mountFavorites(favoriteTrigger, {
   dialog: overlay, api, t, notify: toast, canAccess: () => signedIn && accessRole === 'owner', available: () => !disconnected,
-  show: (panel) => anchoredSheet(favoriteTrigger, t('favorites'), panel),
+  show: (panel, trigger) => {
+    favoriteInvoker = trigger;
+    anchoredSheet(trigger, t('favorites'), panel);
+  },
   close: mainSheet.close,
-  isOpen: () => mainSheet.isOpen && mainSheet.invoker === favoriteTrigger,
+  isOpen: () => mainSheet.isOpen && mainSheet.invoker === favoriteInvoker,
+  openFavorite: (item, trigger) => rightPanel.openFavorite(item, trigger),
+  canResume: () => favoriteBrowser.hasTabs && !favoriteBrowser.isOpen,
+  resume: () => favoriteBrowser.reopen(favoriteTrigger),
 });
-const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites });
+const linkActions = createLinkActions({ t, showMenu: actionSheet, closeMenu: closeSheet, notify: toast, favorites,
+  target: () => active ? chatTarget() : null,
+  async resolveFile(target, path) {
+    try {
+      return await api('/api/file-preview', 'POST', { ...target, path, resolveFavorite: true });
+    } catch (error) {
+      if (error.code !== 'unsupported_node_operation') throw error;
+      return api('/api/file-preview', 'POST', { ...target, path });
+    }
+  } });
 const rightPanelElement = byId('link-panel');
 const detailElement = byId('detail');
+const previewOptions = {
+  t, markdown, fileMarkdown, getMode: () => linkMode, onUnauthorized: requirePasskey, fullScreen: mobile, onHold,
+  onTabMenu: linkActions.openTab,
+  readFile: (target, path, options, signal) => api('/api/file-preview', 'POST', { ...target, path, ...options }, signal),
+  downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
+};
 const rightPanel = mountRightPanel(rightPanelElement, byId('toggle-link-panel'), {
-  t, markdown, fileMarkdown, getMode: () => linkMode, onVisibilityChange: updateRightPanelHistory, onUnauthorized: requirePasskey,
-  fullScreen: mobile, onLayoutChange: workspaceLayout.refresh,
+  ...previewOptions, onVisibilityChange: updateRightPanelHistory, onLayoutChange: workspaceLayout.refresh,
   onKeydown(event) {
     if (!handleCloseView(event) && event.key === 'Escape') handleChatEscape(event);
   },
-  onTabMenu: linkActions.openTab,
   mountTerminal: mountChatTerminal,
   onTerminalChange: rememberPanelTerminal,
-  readFile: (target, path, options, signal) => api('/api/file-preview', 'POST', { ...target, path, ...options }, signal),
-  downloadFile: (target, path, offset, version) => api('/api/file-download', 'POST', { ...target, path, offset, version }),
 });
+const favoriteBrowser = mountFavoriteBrowser(rightPanelElement, favoriteTrigger, {
+  ...previewOptions, openFavorites: (trigger) => favorites.open(trigger),
+  onKeydown(event) {
+    if (event.key === 'Escape' && !mainSheet.isOpen) {
+      event.preventDefault();
+      if (!favoriteBrowser.closeTabPicker()) favoriteBrowser.close();
+    } else if (shortcuts.closeView.matches(event) && !mainSheet.isOpen) {
+      event.preventDefault();
+      if (!event.repeat) favoriteBrowser.closeCurrentTab();
+    }
+  },
+});
+rightPanel.openFavorite = (item, trigger) => signedIn && accessRole === 'owner' && favoriteBrowser.openFavorite(item, trigger);
 const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: closeWorkspaceDetail });
 const notifications = mountNotifications(app, { t, openAgent: openCompletedAgent, reloadApp: () => location.reload() });
 const pushSettings = mountPushSettings(settingsDialog, { api, t, worker: () => appWorker });
@@ -617,7 +649,7 @@ function showSheet(title, contents, { navigation = false, wide = false, ...optio
   byId('navigation-actions').hidden = !navigation;
   byId('overlay').toggleAttribute('data-wide', wide);
   byId('sheet-body').replaceChildren(...contents);
-  mainSheet.open(options);
+  mainSheet.open(favoriteBrowser.isOpen ? { ...options, anchor: undefined } : options);
 }
 
 function sheet(title, ...contents) {
@@ -5628,6 +5660,7 @@ function signedOut() {
   toolDetails.reset();
   appSettings.close();
   rightPanel.reset();
+  favoriteBrowser.reset();
   notifications.resetAccount();
   favorites.reset();
   pushSettings.reset();
@@ -6314,6 +6347,7 @@ workbenchAppearance.subscribe(({ themeChanged }) => {
     terminalView.updateTheme();
   }
   rightPanel.updateAppearance(themeChanged);
+  favoriteBrowser.updateAppearance(themeChanged);
 });
 syncInstallTheme();
 for (const dialog of [overlay, pickerDialog, kanbanBoardDialog, kanbanTaskDialog, settingsDialog]) {

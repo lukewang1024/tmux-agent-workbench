@@ -36,6 +36,7 @@ import { makeInstanceIcon } from './instance-icon.mjs';
 import { profiles } from './instances.mjs';
 import { WorkspaceCatalog, orderedSessionPins, withAssistantTitles } from './workspace-catalog.mjs';
 import { Favorites } from './favorites.mjs';
+import { validAbsolutePreviewPath, validRelativePreviewPath } from './file-preview.mjs';
 
 const run = promisify(execFile);
 const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item.js', 'agent-roles.js', 'appearance.js', 'branding-settings.js', 'browser-sign-in.js', 'chat-question.js', 'chat-queue.js', 'chat-quote.js', 'chat-session.js', 'chat-speed.js', 'chat-state.js', 'composer-focus.js', 'composer-images.js',
@@ -1026,14 +1027,35 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }
     if ((path === '/api/file-preview' || path === '/api/file-download') && method === 'POST') {
       const input = await body(req);
-      const allowOutsideWorkspace = access(session).role === 'owner';
       const download = path === '/api/file-download';
+      if (!download && input.resolveFavorite === true) {
+        requireOwner(session);
+        if (!validRelativePreviewPath(input.path) || !hasThread(input.thread)
+            || typeof input.agent !== 'string' || typeof input.pane !== 'string') {
+          throw new Failure(400, 'Invalid file path.');
+        }
+        const file = await requestNode(req, session, input.node, 'favorite-file-resolve', {
+          agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
+        });
+        requireOwner(session);
+        return json(res, file);
+      }
+      const options = download ? { offset: input.offset ?? 0, version: input.version } : {
+        ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
+        ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
+      };
+      if (input.favorite === true) {
+        requireOwner(session);
+        if (!validAbsolutePreviewPath(input.path)) throw new Failure(400, 'Invalid file path.');
+        const file = await requestNode(req, session, input.node, download ? 'favorite-file-download' : 'favorite-file-preview',
+          { path: input.path, ...options });
+        requireOwner(session);
+        return json(res, file);
+      }
+      const allowOutsideWorkspace = access(session).role === 'owner';
       const file = await requestNode(req, session, input.node, download ? 'file-download' : 'file-preview', {
         agent: input.agent, thread: input.thread, pane: input.pane, path: input.path,
-        ...(download ? { offset: input.offset ?? 0, version: input.version } : {
-          ...(input.htmlImage !== undefined && { htmlImage: input.htmlImage }),
-          ...(input.archiveEntry !== undefined && { archiveEntry: input.archiveEntry, archiveVersion: input.archiveVersion }),
-        }),
+        ...options,
         ...(allowOutsideWorkspace && { allowOutsideWorkspace }),
       });
       if (allowOutsideWorkspace) requireOwner(session);

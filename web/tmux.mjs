@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { mkdir, readFile, readlink, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -13,7 +13,7 @@ import { sessionControl } from './local-agent-session.mjs';
 import { readAntigravityTurn } from './antigravity-session.mjs';
 import { archivedAcpSource } from './acp-workbench-session.mjs';
 import { archiveOpenCodeBinding, archivedOpenCodeSource, openCodeSessionId } from './opencode-session.mjs';
-import { readWorkspaceFile } from './file-preview.mjs';
+import { readWorkspaceFile, validAbsolutePreviewPath, validRelativePreviewPath } from './file-preview.mjs';
 import { completionSummary } from './completion-summary.mjs';
 import { History, activeTraeRollouts, archivedTraeSource, hasThread, processEnvironment, sameProcess, sameProcessFingerprint } from './history.mjs';
 import { readTraeCanonical } from './trae-history.mjs';
@@ -2333,6 +2333,16 @@ export class LocalNode {
     return readWorkspaceFile(path, cwd, { ...options, repository: isAbsolute(repository) ? repository : cwd, additionalRoots: roots });
   }
 
+  async resolveFavoriteFile({ agent, thread, pane, path }) {
+    if (!hasThread(thread) || !validRelativePreviewPath(path)) throw new Failure(400, 'Invalid file path.');
+    const entry = await this.chatAgent(agent, thread, pane);
+    const cwd = await this.codexDirectory(entry);
+    await this.chatAgent(agent, thread, pane);
+    const absolute = resolve(cwd, path);
+    if (!validAbsolutePreviewPath(absolute)) throw new Failure(400, 'Invalid file path.');
+    return { path: absolute };
+  }
+
   async codexCapabilities(entry, { kind }) {
     if (kind === 'commands') return { suggestions: await this.commands(entry) };
     const cwd = await this.codexDirectory(entry);
@@ -2777,6 +2787,15 @@ export class LocalNode {
       case 'history-skill': return this.transcriptSkill(args);
       case 'file-preview': return this.previewFile(args);
       case 'file-download': return this.previewFile({ ...args, download: { offset: args.offset, version: args.version } });
+      case 'favorite-file-resolve': return this.resolveFavoriteFile(args);
+      case 'favorite-file-preview':
+      case 'favorite-file-download': {
+        const { path, htmlImage, archiveEntry, archiveVersion, offset, version } = args;
+        if (!validAbsolutePreviewPath(path)) throw new Failure(400, 'Invalid file path.');
+        const options = method === 'favorite-file-download'
+          ? { download: { offset, version } } : { htmlImage, archiveEntry, archiveVersion };
+        return readWorkspaceFile(path, '/', { ...options, allowOutsideWorkspace: true });
+      }
       case 'prompt': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings);
       case 'prompt-with-images': return this.sendPrompt(args.agent, args.thread, args.text, args.pane, args.requestId, args.settings, args.images);
       case 'queue-prompt': {
