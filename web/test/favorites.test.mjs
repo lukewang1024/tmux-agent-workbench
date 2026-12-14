@@ -22,6 +22,10 @@ const agent = {
 };
 const first = 'https://favorites-fixture.test/alpha?keep=1#section';
 const second = 'https://favorites-fixture.test/beta';
+async function switchView(page, label = 'Favorites') {
+  await page.locator('#modules').click();
+  await page.locator('#overlay').getByRole('button', { name: label, exact: true }).click();
+}
 const message = 'Message actions fixture\n\n[Desktop source](' + first + ')\n\n[Mobile source](' + second
   + ')\n\n[Local file](./fixture.md#L3)';
 
@@ -150,8 +154,8 @@ test('message file and preview tab actions save node-bound favorites through the
   assert.equal(links.length, 1, JSON.stringify(links));
   assert.deepEqual(errors, []);
   assert.equal(requests.filter((method) => method === 'POST').length, 2, JSON.stringify(requests));
-  await page.locator('#favorites-trigger').click();
-  await page.locator('#overlay').getByRole('button', { name: 'Local file', exact: true }).click();
+  await switchView(page);
+  await page.locator('#favorite-rows').getByRole('button', { name: 'Local file', exact: true }).click();
   const preview = page.getByRole('dialog', { name: 'Favorites browser' });
   await preview.getByText('Fixture file', { exact: true }).waitFor();
   assert.equal(await preview.getByRole('tab', { name: 'Local file', exact: true }).count(), 1);
@@ -163,8 +167,9 @@ test('message file and preview tab actions save node-bound favorites through the
   const phone = await mobile.newPage();
   phone.setDefaultTimeout(5500);
   await phone.goto(origin + '/agents');
-  await phone.getByRole('button', { name: 'Favorites', exact: true }).click();
-  await phone.locator('#overlay').getByRole('button', { name: 'Add link', exact: true }).click();
+  await switchView(phone);
+  await phone.locator('#favorite-rows').getByRole('button', { name: 'Add link', exact: true }).click();
+  assert.equal(await phone.getByLabel('Link URL or absolute file path').evaluate((input) => document.activeElement === input), true);
   await phone.getByLabel('Link URL or absolute file path').fill('file:///tmp/%E4%B8%AD%E6%96%87%20file.md#L7');
   const manual = phone.waitForResponse((response) => response.url().endsWith('/api/favorites')
     && response.request().method() === 'POST');
@@ -174,7 +179,7 @@ test('message file and preview tab actions save node-bound favorites through the
   assert.equal(links[0].node, 'local');
   assert.equal(links[0].path, '/tmp/中文 file.md');
   assert.equal(links[0].line, 7);
-  await phone.locator('#overlay').getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await switchView(phone, 'Agents');
   await phone.locator('#groups').getByText(agent.title, { exact: true }).click();
   const phoneLink = phone.locator('#messages').getByRole('link', { name: 'Local file' });
   const bounds = await phoneLink.boundingBox();
@@ -246,6 +251,12 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const pageErrors = [];
   async function client(id, options = {}) {
     const context = await browser.newContext({ serviceWorkers: 'block', ...options });
+    if (options.isMobile) await context.addInitScript(() => {
+      const addEventListener = HTMLDialogElement.prototype.addEventListener;
+      HTMLDialogElement.prototype.addEventListener = function (type, listener, options) {
+        if (type !== 'beforetoggle' || this.id !== 'overlay') addEventListener.call(this, type, listener, options);
+      };
+    });
     const [name, value] = cookies[id].split('=');
     await context.addCookies([{ name, value, url: origin }]);
     await context.route('https://favorites-fixture.test/**', (route) => {
@@ -261,13 +272,24 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const a = await client('owner-a', { viewport: { width: 1440, height: 900 } });
   const b = await client('owner-b', { viewport: { width: 320, height: 740 }, isMobile: true, hasTouch: true });
   const popup = (page) => page.locator('#overlay');
-  const entry = (page) => page.locator('#favorites-trigger');
-  const open = (page) => entry(page).click();
-  const close = (page) => popup(page).getByRole('button', { name: 'Close dialog', exact: true }).click();
-  const favorite = (page, name) => popup(page).getByRole('link', { name, exact: true });
+  const main = (page) => page.locator('#favorite-rows');
+  const open = (page) => switchView(page);
+  const favorite = (page, name) => page.locator('.favorites-panel').getByRole('link', { name, exact: true });
   const chat = (page) => page.locator('#groups').getByText(agent.title, { exact: true }).click();
   const source = (page, label) => page.locator('#messages').getByRole('link', { name: label, exact: true });
 
+  await open(a.page);
+  await main(a.page).getByText('No favorites yet.', { exact: true }).waitFor();
+  assert.equal(new URL(a.page.url()).pathname, '/favorites');
+  assert.equal(await a.page.locator('#groups').isVisible(), false);
+  assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
+  assert.ok((await a.page.locator('#list').boundingBox()).width >= 1439);
+  await a.page.goBack();
+  assert.equal(new URL(a.page.url()).pathname, '/agents');
+  await a.page.goForward();
+  await main(a.page).getByText('No favorites yet.', { exact: true }).waitFor();
+  assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
+  await a.page.goBack();
   await chat(a.page);
   await source(a.page, 'Desktop source').click({ button: 'right' });
   await popup(a.page).getByRole('button', { name: 'Copy link', exact: true }).waitFor();
@@ -296,24 +318,24 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await favorite(a.page, 'Desktop source').waitFor();
   await open(b.page);
   await favorite(b.page, 'Desktop source').waitFor();
-  await popup(b.page).getByRole('button', { name: 'Add link', exact: true }).click();
+  await main(b.page).getByRole('button', { name: 'Add link', exact: true }).click();
   const manual = 'Long favorite ' + 'x'.repeat(120);
-  await popup(b.page).getByLabel('Link URL or absolute file path').fill('https://favorites-fixture.test/manual');
-  await popup(b.page).getByLabel('Name (optional)', { exact: true }).fill(manual);
+  await main(b.page).getByLabel('Link URL or absolute file path').fill('https://favorites-fixture.test/manual');
+  await main(b.page).getByLabel('Name (optional)', { exact: true }).fill(manual);
   let deniedWrite = false;
   await b.page.route('**/api/favorites', (route) => {
     if (route.request().method() !== 'POST' || deniedWrite) return route.continue();
     deniedWrite = true;
     return route.fulfill({ status: 503, json: { error: 'Fixture write unavailable' } });
   });
-  const save = popup(b.page).getByRole('button', { name: 'Save link', exact: true });
+  const save = main(b.page).getByRole('button', { name: 'Save link', exact: true });
   await save.click();
-  await popup(b.page).getByText('Couldn’t update favorites. Try again.').waitFor();
-  assert.equal(await popup(b.page).getByLabel('Name (optional)').inputValue(), manual);
+  await main(b.page).getByText('Couldn’t update favorites. Try again.').waitFor();
+  assert.equal(await main(b.page).getByLabel('Name (optional)').inputValue(), manual);
   await save.click();
   await favorite(b.page, manual).waitFor();
   assert.equal(external.length, 1);
-  assert.ok(await popup(b.page).locator('.favorites-panel').evaluate((panel) =>
+  assert.ok(await main(b.page).locator('.favorites-panel').evaluate((panel) =>
     panel.scrollWidth <= panel.clientWidth && panel.getBoundingClientRect().right <= innerWidth));
   await a.page.clock.fastForward(7_501);
   await favorite(a.page, manual).waitFor();
@@ -334,8 +356,8 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(reads.length, beforeHidden);
   await visibility(false);
   await favorite(a.page, 'Desktop source').waitFor();
-  await popup(a.page).getByRole('button', { name: 'Retry loading favorites' }).click();
-  await popup(a.page).getByRole('button', { name: 'Retry loading favorites' }).waitFor({ state: 'hidden' });
+  await main(a.page).getByRole('button', { name: 'Retry loading favorites' }).click();
+  await main(a.page).getByRole('button', { name: 'Retry loading favorites' }).waitFor({ state: 'hidden' });
 
   await favorite(a.page, 'Desktop source').click();
   const browserModal = (page) => page.getByRole('dialog', { name: 'Favorites browser' });
@@ -361,18 +383,18 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(external.length, 2);
   await a.page.keyboard.press('Escape');
   await browserModal(a.page).waitFor({ state: 'hidden' });
-  await open(a.page);
-  await popup(a.page).getByRole('button', { name: 'Resume preview tabs' }).click();
+  assert.equal(await favorite(a.page, 'Desktop source').evaluate((link) => document.activeElement === link), true);
+  await main(a.page).getByRole('button', { name: 'Resume preview tabs' }).click();
   assert.equal(await browserModal(a.page).getByRole('tab').count(), 2);
   await browserModal(a.page).getByRole('button', { name: 'Close ' + manual, exact: false }).click();
   assert.equal(await browserModal(a.page).getByRole('tab').count(), 1);
   await browserModal(a.page).getByRole('button', { name: 'Close favorites browser' }).click();
-  await popup(a.page).waitFor({ state: 'hidden' });
+  await switchView(a.page, 'Sessions');
   const afterClose = reads.length;
   await a.page.clock.fastForward(15_001);
   assert.equal(reads.length, afterClose);
 
-  await close(b.page);
+  await switchView(b.page, 'Agents');
   await chat(b.page);
   const touch = await b.context.newCDPSession(b.page);
   const bounds = await source(b.page, 'Mobile source').boundingBox();
@@ -409,11 +431,17 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
 
   await open(a.page);
   await favorite(a.page, 'Mobile source').waitFor();
-  await popup(a.page).getByRole('button', { name: 'Remove ' + manual + ' from Favorites', exact: true }).click();
+  await main(a.page).getByRole('button', { name: 'Remove ' + manual + ' from Favorites', exact: true }).click();
   await favorite(a.page, manual).waitFor({ state: 'detached' });
+  assert.equal(await main(a.page).evaluate((list) => list.contains(document.activeElement)), true);
   const viewer = await client('viewer');
   await viewer.page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
-  assert.equal(await entry(viewer.page).isVisible(), false);
+  await viewer.page.goto(origin + '/favorites');
+  await viewer.page.locator('#groups').getByText(agent.title, { exact: true }).waitFor();
+  assert.equal(new URL(viewer.page.url()).pathname, '/agents');
+  await viewer.page.locator('#modules').click();
+  assert.equal(await popup(viewer.page).getByRole('button', { name: 'Favorites', exact: true }).count(), 0);
+  await viewer.page.keyboard.press('Escape');
   await chat(viewer.page);
   await source(viewer.page, 'Desktop source').click({ button: 'right' });
   await popup(viewer.page).getByRole('button', { name: 'Copy link', exact: true }).waitFor();
@@ -422,8 +450,8 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
 
   await start({ locale: 'zh-CN' });
   await b.page.reload();
-  await b.page.getByRole('button', { name: '收藏', exact: true }).click();
   await favorite(b.page, 'Mobile source').waitFor();
+  assert.equal(new URL(b.page.url()).pathname, '/favorites');
   assert.equal(await favorite(b.page, manual).count(), 0);
   const downgraded = await a.context.request.post(origin + '/api/passkeys/access', {
     headers: { Origin: origin }, data: { id: 'owner-b', grant: { role: 'viewer', nodes: ['local'] } },
@@ -432,6 +460,6 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await b.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await b.page.locator('#login').waitFor();
   assert.equal(await b.page.locator('.favorite-row').count(), 0);
-  assert.equal(await b.page.locator('#favorites-trigger').isVisible(), false);
+  assert.equal(await main(b.page).isVisible(), false);
   assert.deepEqual(pageErrors, []);
 });

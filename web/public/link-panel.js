@@ -103,7 +103,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
         panel.hidden = true;
         panel.inert = false;
         onLayoutChange();
-        if (wasVisible && returnFocus) (opener?.isConnected ? opener : toggle).focus({ preventScroll: true });
+        if (wasVisible && returnFocus) (opener?.getClientRects().length ? opener : toggle).focus({ preventScroll: true });
       }
       if (wasVisible && returnFocus && !dialog && animate) {
         panel.inert = true;
@@ -393,7 +393,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   };
 }
 
-export function mountFavoriteBrowser(template, favoriteTrigger, { t, openFavorites, ...options }) {
+export function mountFavoriteBrowser(template, fallbackFocus, { t, canBrowse, openFavorites, ...options }) {
   const dialog = make('dialog', 'favorite-browser');
   dialog.setAttribute('aria-label', t('favoriteBrowser'));
   const panel = template.cloneNode(true);
@@ -409,7 +409,7 @@ export function mountFavoriteBrowser(template, favoriteTrigger, { t, openFavorit
   close.setAttribute('aria-label', t('closeFavoriteBrowser'));
   close.dataset.tooltip = t('closeFavoriteBrowser');
   const browse = button('', 'row-action', () => {
-    if (favoriteTrigger.disabled || favoriteTrigger.hidden) return;
+    if (!canBrowse()) return;
     openFavorites(browse);
   });
   browse.append(glyph('priority-sort'));
@@ -418,5 +418,5 @@ export function mountFavoriteBrowser(template, favoriteTrigger, { t, openFavorit
   close.before(browse);
   dialog.append(panel);
   document.body.append(dialog);
-  return mountRightPanel(panel, favoriteTrigger, { t, ...options, dialog });
+  return mountRightPanel(panel, fallbackFocus, { t, ...options, dialog });
 }

@@ -258,16 +258,16 @@ test('mobile Kanban skips empty lanes and shares a header filter with Agents',
     await page.locator('#modules').tap();
     const menu = page.locator('#sheet-body');
     assert.deepEqual(await menu.locator('.navigation-option').evaluateAll((rows) =>
-      rows.map((row) => getComputedStyle(row).borderBottomWidth)), ['0px', '0px', '0px']);
+      rows.map((row) => [row.getAttribute('aria-label'), getComputedStyle(row).borderBottomWidth])),
+    ['Agents', 'Tasks', 'Sessions', 'Favorites'].map((name) => [name, '0px']));
     const gear = page.locator('#overlay .sheet-head #settings-trigger');
     await gear.waitFor();
     assert.equal(await page.locator('#overlay .sheet-head #machine').count(), 0);
     assert.equal(await page.locator('#overlay #close').isVisible(), false);
-    assert.equal(await menu.locator('button').count(), 3);
     await page.touchscreen.tap(380, 800);
     await gear.waitFor({ state: 'hidden' });
     await page.locator('#modules').tap();
-    await menu.locator('.sheet-row').nth(1).tap();
+    await menu.getByRole('button', { name: 'Tasks', exact: true }).tap();
     assert.equal(new URL(page.url()).pathname, '/tasks');
     assert.equal(await page.locator('#module-label').textContent(), 'Tasks');
     const openBoard = page.locator('#home-bar #kanban-trigger');
