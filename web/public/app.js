@@ -331,6 +331,7 @@ const previewOptions = {
 };
 rightPanel = mountRightPanel(rightPanelElement, previewToggle, {
   ...previewOptions, onVisibilityChange: updateRightPanelHistory, onLayoutChange: workspaceLayout.refresh,
+  workspaceWelcome: byId('workspace-welcome'),
   onKeydown(event) {
     if (handleCloseView(event)) {
       if (isAppWindow()) event.stopPropagation();

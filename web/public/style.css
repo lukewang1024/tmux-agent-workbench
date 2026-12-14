@@ -987,8 +987,7 @@ button { touch-action: manipulation; }
 .workspace[data-module="kanban"] > .link-panel,
 .workspace[data-module="favorites"] > #detail { display: none; }
 .workspace[data-layout="list-preview"] .link-panel-close { display: none; }
-.workspace[data-layout="list-preview"] #link-preview-empty:not([hidden]) { display: grid; flex: 1; place-items: center; }
-.workspace[data-layout="list-preview"] .link-panel:has(#link-preview-empty:not([hidden])) > :not(#link-preview-empty) { display: none; }
+.workspace[data-layout="list-preview"] .link-panel:has(> .workspace-welcome:not([hidden])) > :not(.workspace-welcome) { display: none; }
 @container (max-width: 360px) {
   .home-bar { column-gap: 4px; }
   .module-trigger .brand-mark { width: 19px; height: 19px; }

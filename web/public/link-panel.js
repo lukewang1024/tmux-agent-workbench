@@ -8,7 +8,7 @@ import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VE
 
 export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
   fullScreen, onVisibilityChange = () => {}, onTerminalChange = () => {}, onLayoutChange = () => {},
-  onKeydown, onTabMenu, onUnauthorized, onHold, onTabsChange = () => {}, favoriteFocus }) {
+  onKeydown, onTabMenu, onUnauthorized, onHold, onTabsChange = () => {}, favoriteFocus, workspaceWelcome }) {
   const part = (id) => panel.querySelector('#' + id);
   const backButton = part('back-link-panel');
   const closeButton = part('close-link-panel');
@@ -17,6 +17,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   const tabBar = mountLinkTabs(tabSlot, { t, selectTab, closeTab, onTabMenu: showTabMenu, onHold });
   const pages = part('link-pages');
   const empty = part('link-preview-empty');
+  const welcomeHome = workspaceWelcome.parentElement;
   const agentView = { tabs: new Map(), selected: '', opener: null };
   const favoriteView = { tabs: new Map(), selected: '', opener: null };
   let view = agentView;
@@ -61,7 +62,8 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   function renderTabs() {
-    empty.hidden = tabs.size !== 0;
+    empty.hidden = view === favoriteView || tabs.size !== 0;
+    if (view === favoriteView) workspaceWelcome.hidden = !docked() || tabs.size !== 0;
     const showing = visible || docked();
     const selectedTab = tabs.get(view.selected);
     openInBrowser.hidden = !selectedTab?.url;
@@ -391,6 +393,8 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       }
       view = next;
       tabs = view.tabs;
+      workspaceWelcome.hidden = true;
+      (favorites ? panel : welcomeHome).append(workspaceWelcome);
       backButton.setAttribute('aria-label', t(favorites ? 'backToFavorites' : 'backToConversation'));
       restore(false);
       if (!docked()) renderTabs();

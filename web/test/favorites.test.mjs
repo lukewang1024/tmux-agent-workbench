@@ -291,7 +291,7 @@ test('Favorites close shortcut works from the list and previews with standalone 
   await selected(desktop, 'First preview').waitFor();
   assert.equal(await panel(desktop).getByRole('tab').count(), 1);
   await desktop.keyboard.press('Meta+w');
-  await panel(desktop).getByText('No tabs open yet.').waitFor();
+  await panel(desktop).locator('#workspace-welcome').waitFor();
   assert.equal(new URL(desktop.url()).pathname, '/favorites');
   assert.equal(await favorites(desktop).isVisible(), true);
   assert.equal(await defaultAllowed(desktop, 'w'), true);
@@ -317,7 +317,7 @@ test('Favorites close shortcut works from the list and previews with standalone 
   await openTab(standalone, 'First preview').click();
   await openTab(standalone, 'Last preview').focus();
   await standalone.keyboard.press('Meta+w');
-  await panel(standalone).getByText('No tabs open yet.').waitFor();
+  await panel(standalone).locator('#workspace-welcome').waitFor();
   await switchView(standalone, 'Sessions');
   assert.equal(await defaultAllowed(standalone, 'w'), false);
   assert.equal(await defaultAllowed(standalone, 'q'), true);
@@ -437,13 +437,22 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const chat = (page) => page.locator('#groups').getByText(agent.title, { exact: true }).click();
   const source = (page, label) => page.locator('#messages').getByRole('link', { name: label, exact: true });
 
+  const welcome = a.page.locator('#workspace-welcome');
+  const originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
   await open(a.page);
   await main(a.page).getByText('No favorites yet.', { exact: true }).waitFor();
   assert.equal(new URL(a.page.url()).pathname, '/favorites');
   assert.equal(await a.page.locator('#groups').isVisible(), false);
   assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
   assert.ok((await a.page.locator('#list').boundingBox()).width <= 480);
-  await a.page.locator('#link-preview-empty').waitFor();
+  await welcome.waitFor();
+  assert.ok(await welcome.evaluate((node, original) => node === original && node.parentElement.id === 'link-panel', originalWelcome));
+  const logo = welcome.locator('img');
+  await logo.evaluate((img) => img.decode());
+  const welcomeBox = await welcome.boundingBox();
+  const logoBox = await logo.boundingBox();
+  assert.equal(logoBox.width, 80);
+  assert.ok(Math.abs(welcomeBox.x + welcomeBox.width / 2 - logoBox.x - logoBox.width / 2) <= 1);
   assert.equal(await toggle(a.page).isVisible(), false);
   assert.equal(await add(a.page).getAttribute('aria-expanded'), 'false');
   assert.equal(await add(a.page).getAttribute('aria-haspopup'), 'dialog');
@@ -474,6 +483,10 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
   await a.page.goBack();
   await chat(a.page);
+  await a.page.locator('#toggle-link-panel').click();
+  await a.page.locator('#link-panel').getByText('No tabs open yet.').waitFor();
+  assert.equal(await a.page.locator('#link-panel #workspace-welcome').count(), 0);
+  await a.page.locator('#close-link-panel').click();
   await source(a.page, 'Desktop source').click({ button: 'right' });
   await popup(a.page).getByRole('button', { name: 'Copy link', exact: true }).waitFor();
   await popup(a.page).getByRole('link', { name: 'Open in browser', exact: true }).waitFor();
@@ -570,6 +583,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.ok(sidebar.x + sidebar.width <= right.x);
   await favorite(a.page, 'Desktop source').click();
   await tab(a.page, 'Desktop source').waitFor();
+  assert.equal(await welcome.isVisible(), false);
   assert.equal((await tab(a.page, 'Desktop source').boundingBox()).height, 31);
   assert.equal(await toggle(a.page).isVisible(), false);
   assert.equal(await preview(a.page).getByRole('button', { name: 'Close right panel' }).isVisible(), false);
@@ -613,6 +627,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await toggle(a.page).isVisible(), false);
   await switchView(a.page, 'Sessions');
   assert.equal(await preview(a.page).isVisible(), false);
+  assert.ok(await welcome.evaluate((node, original) => node === original && node.parentElement.id === 'detail', originalWelcome));
   assert.equal(await toggle(a.page).count(), 0);
   assert.equal(await a.page.locator('#detail #toggle-link-panel').count(), 1);
   const afterClose = reads.length;
@@ -622,7 +637,8 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   await tab(a.page, 'Desktop source').waitFor();
   assert.equal(await favorite(a.page, 'Desktop source').isVisible(), true);
   await tab(a.page, 'Desktop source').press('ControlOrMeta+w');
-  await a.page.locator('#link-preview-empty').waitFor();
+  await preview(a.page).locator('#workspace-welcome').waitFor();
+  assert.ok(await welcome.evaluate((node, original) => node === original, originalWelcome));
   assert.deepEqual(await preview(a.page).boundingBox(), right);
   assert.equal(await favorite(a.page, 'Desktop source').getAttribute('aria-current'), null);
   assert.equal(await toggle(a.page).isVisible(), false);
@@ -683,6 +699,8 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal((await closeLast.boundingBox()).height, 36);
   await closeLast.tap();
   await favorite(b.page, manual).waitFor();
+  assert.equal(await b.page.locator('#workspace-welcome').isVisible(), false);
+  assert.equal(await preview(b.page).isVisible(), false);
   assert.equal(await toggle(b.page).isVisible(), false);
   assert.equal(await toggle(b.page).getAttribute('aria-expanded'), 'false');
   assert.deepEqual(await add(b.page).boundingBox(), toolbarBeforePreview);
