@@ -2025,7 +2025,7 @@ function buildDirectionForest(machinesToPaint) {
   const matches = [];
   function collect(entries) {
     for (const entry of entries) {
-      if (matchesUnsent({ ...entry.agent, node: entry.machine.id })) matches.push({ ...entry, children: [] });
+      if (matchesUnsent({ ...entry.agent, node: entry.machine.id })) matches.push({ ...entry, children: [], ownedChildren: [] });
       collect(entry.children);
     }
   }
@@ -2041,16 +2041,16 @@ function paintDirectionForest(groups, pinnedScroll, forest, rackId = 'agents/all
     if (agent.pinOrderKey) pinCounts.set(machine.id, (pinCounts.get(machine.id) || 0) + 1);
   }
   function append(container, entry, depth, pinnedSection = false) {
-    const { machine, agent, pin, children } = entry;
+    const { machine, agent, pin, children, ownedChildren = children } = entry;
     const key = machine.id + '/' + agent.id;
     if (!entry.dismissed) {
       const item = withMachine({
         ...agent,
         ...(depth > 0 && !agent.expert && { worker: { direction: true, title: agent.title } }),
-        team: children.length ? {
-          direction: true, workers: children.length,
-          blocked: children.filter(({ agent }) => agent.state === 'blocked').length,
-          done: children.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
+        team: ownedChildren.length ? {
+          direction: true, workers: ownedChildren.length, visibleWorkers: children.length,
+          blocked: ownedChildren.filter(({ agent }) => agent.state === 'blocked').length,
+          done: ownedChildren.filter(({ agent }) => !agent.terminatedAt && agent.state === 'done').length,
         } : undefined,
       }, machine);
       const reorderable = !agent.terminatedAt && pinnedSection && canWrite() && machine.state === 'online'

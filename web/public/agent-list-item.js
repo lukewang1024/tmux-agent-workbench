@@ -18,7 +18,7 @@ function subtitle(item, role, { t, sidebar, pinnedSection, kindName }) {
 
 function disclosure(item, { t, sessionExpanded, teamExpanded, toggleSession, toggleTeam }, focusId) {
   const session = item.sessionRecord;
-  if (session ? !item.windows?.length : !(item.team?.workers > 0)) return null;
+  if (session ? !item.windows?.length : !((item.team?.visibleWorkers ?? item.team?.workers) > 0)) return null;
 
   const direction = item.team?.direction;
   const kind = session ? 'session-toggle' : direction ? 'team-toggle direction-toggle' : 'team-toggle';

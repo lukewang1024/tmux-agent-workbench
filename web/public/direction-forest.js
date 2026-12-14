@@ -108,7 +108,26 @@ export function directionForest(machines, assignments, isHidden, sortMode, { sep
     if (isHidden(entry.agent.state)) return entry.children;
     return !entry.dismissed || entry.children.length ? [entry] : [];
   }
-  return roots.sort(sort).flatMap(visible);
+  const forest = roots.sort(sort).flatMap(visible);
+  if (separatePins) {
+    const complete = directionForest(machines, assignments, isHidden, sortMode, { separatePins: false });
+    const childrenByIdentity = new Map();
+    const collect = (entries) => {
+      for (const entry of entries) {
+        childrenByIdentity.set(JSON.stringify([entry.machine.id, entry.agent.id]), entry.children);
+        collect(entry.children);
+      }
+    };
+    collect(complete);
+    const annotate = (entries) => {
+      for (const entry of entries) {
+        entry.ownedChildren = childrenByIdentity.get(JSON.stringify([entry.machine.id, entry.agent.id])) || [];
+        annotate(entry.children);
+      }
+    };
+    annotate(forest);
+  }
+  return forest;
 }
 
 export function directionDescendants(machines, assignments, node, agent) {

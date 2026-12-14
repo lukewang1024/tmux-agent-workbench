@@ -6830,6 +6830,69 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
   }
 });
 
+test('Owner count survives pinned remote Executors on desktop and mobile', {
+  skip: !playwright, timeout: 40_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const owner = { id: 'owner', title: 'Count Owner', direction: 'release', expert: true, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.4', pane: '%4' } };
+  const executors = ['First', 'Second'].map((title, index) => ({ id: title, thread: title, title, kind: 'codex',
+    state: 'idle', pane: { key: '1.2.3.' + index, pane: '%' + (index + 5), window: '@' + (index + 5) } }));
+  let pins = [];
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 375 : 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/pins') {
+        const payload = route.request().postDataJSON();
+        assert.equal(payload.node, 'peer');
+        assert.equal(payload.target, '@5');
+        pins = payload.pinned ? [executors[0]] : [];
+        return route.fulfill({ json: {} });
+      }
+      if (pathname === '/api/workspace') return route.fulfill({ json: { sharedTasks: true,
+        directionAssignments: executors.map(({ thread }) => ({ ownerNode: 'local', ownerDirection: 'release',
+          executorNode: 'peer', executorThread: thread })),
+        nodes: [{ id: 'local', state: 'online', agents: [owner] },
+          { id: 'peer', state: 'online', sidebar: {}, agents: executors, pinnedAgents: pins }] } });
+      return route.fulfill({ json: {} });
+    });
+    for (const count of [0, 1, 2, 0]) {
+      pins = executors.slice(0, count);
+      await page.goto(origin + '/agents');
+      const row = page.locator('#groups .record-row').filter({ hasText: owner.title });
+      await row.waitFor();
+      assert.match(await row.innerText(), /2 executors/);
+      assert.equal(await row.locator('.direction-toggle').count(), count === 2 ? 0 : 1);
+      if (count < 2) {
+        await row.locator('.direction-toggle').click();
+        assert.equal(await page.locator('#groups .direction-branch .record-row').count(), 2 - count);
+        await row.locator('.direction-toggle').click();
+      }
+    }
+    const ownerRow = page.locator('#groups .record-row').filter({ hasText: owner.title });
+    await ownerRow.locator('.direction-toggle').click();
+    const first = () => page.locator('#groups .record-row').filter({ hasText: 'First' });
+    await first().locator('.item-menu').click();
+    await page.getByRole('button', { name: 'Pin', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('#groups .pinned-records')?.textContent.includes('First'));
+    assert.match(await ownerRow.innerText(), /2 executors/);
+    await page.reload();
+    await page.locator('#groups .pinned-records').getByText('First', { exact: true }).waitFor();
+    assert.match(await ownerRow.innerText(), /2 executors/);
+    await first().locator('.item-menu').click();
+    await page.getByRole('button', { name: 'Unpin', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('#groups .pinned-records')?.textContent.includes('First'));
+    await page.reload();
+    await ownerRow.waitFor();
+    assert.match(await ownerRow.innerText(), /2 executors/);
+    assert.deepEqual(pins, []);
+    await page.close();
+  }
+});
+
 test('shared Tasks presents one Agents tree and keeps a terminated remote Executor under its Owner', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
