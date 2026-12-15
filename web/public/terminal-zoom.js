@@ -26,7 +26,7 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
       pinch = { ...touchPair(event.touches), scale: magnification() };
       pan = undefined;
       own(event);
-    } else if (event.touches.length === 1 && (magnification() > 1 || screen.hasAttribute('data-fixed-grid'))) {
+    } else if (event.touches.length === 1) {
       const { clientX, clientY } = event.touches[0];
       pan = { x: clientX, y: clientY };
     }
@@ -44,10 +44,12 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
       const y = pan.y - clientY;
       if (!pan.moving && Math.hypot(x, y) < 5) return;
       own(event);
+      const fixed = magnification() > 1 || screen.hasAttribute('data-fixed-grid');
       const top = screen.scrollTop;
-      screen.scrollBy(x, y);
-      if (magnification() === 1 && screen.hasAttribute('data-fixed-grid')
-          && Math.abs(y) > Math.abs(x) && screen.scrollTop === top) scrollHistory(y);
+      if (fixed) screen.scrollBy(x, y);
+      if (Math.abs(y) > Math.abs(x) && (!fixed || screen.scrollTop === top)) {
+        scrollHistory(y, clientX, clientY);
+      }
       if (magnification() === 1 && screen.hasAttribute('data-fixed-grid')) observePan();
       pan = { x: clientX, y: clientY, moving: true };
     }

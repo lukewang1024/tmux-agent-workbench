@@ -258,9 +258,14 @@ export class TerminalView {
     current.events = new AbortController();
     mountTerminalZoom(this.#screen, () => current.magnification,
       (size, point, previous) => this.#zoom(current, size, point, previous), current.events.signal,
-      (pixels) => {
-        const rowHeight = current.grid.offsetHeight / current.xterm.rows;
-        if (rowHeight) current.xterm.scrollLines(Math.sign(pixels) * Math.max(1, Math.round(Math.abs(pixels) / rowHeight)));
+      (pixels, clientX, clientY) => {
+        if (current.xterm.buffer.active.type === 'normal' && current.xterm.modes.mouseTrackingMode === 'none') {
+          const rowHeight = current.grid.offsetHeight / current.xterm.rows;
+          if (rowHeight) current.xterm.scrollLines(Math.sign(pixels) * Math.max(1, Math.round(Math.abs(pixels) / rowHeight)));
+        } else {
+          current.grid.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true,
+            deltaY: pixels, clientX, clientY }));
+        }
       }, () => current.viewport.observe());
     current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
