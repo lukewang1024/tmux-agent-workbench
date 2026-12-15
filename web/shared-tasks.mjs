@@ -157,6 +157,7 @@ function targetNode(value) {
 
 export class SharedTasks {
   #busy = false;
+  #recovering = false;
   #scheduled = false;
   #timer;
   #stopped = false;
@@ -253,7 +254,7 @@ export class SharedTasks {
             launch: !choice.preview && pendingRecovery === undefined,
             ...(ownerNode !== executionNode && executorDirection === owner.direction && { hostOwner: ownerNode ?? 'local' }),
           });
-          if (pendingRecovery && (original?.status !== 'ready' || pendingRecovery.expiresAt <= Date.now()
+          if (pendingRecovery && (this.#stopped || original?.status !== 'ready' || pendingRecovery.expiresAt <= Date.now()
               || (pendingRecovery.pane !== null && original.pane !== pendingRecovery.pane))) return;
           const replacement = choice.fallbackPane && (!executor || original.status === 'unavailable')
             ? await this.#call(ownerNode, { mode: 'continue-fallback', direction: owner.direction,
@@ -333,6 +334,24 @@ export class SharedTasks {
     if (!this.#busy) void this.#pump();
   }
 
+  async #recover(jobs) {
+    this.#recovering = true;
+    try {
+      for (const job of jobs) {
+        if (this.#stopped) break;
+        try {
+          await this.run({ mode: 'run', actor: job.actor,
+            command: { command: 'continue', id: job.task, revision: job.revision, ...job.choice } },
+          job.actor.node, job);
+        } catch {
+          // Keep the authorized request while the node or its session is unavailable.
+        }
+      }
+    } finally {
+      this.#recovering = false;
+    }
+  }
+
   async #pump() {
     this.#busy = true;
     this.#scheduled = false;
@@ -346,16 +365,7 @@ export class SharedTasks {
         }
       }
       const { deliveries, continuations = [] } = await this.local.kanbanCall({ mode: 'pending' });
-      for (const job of continuations) {
-        if (this.#stopped) break;
-        try {
-          await this.run({ mode: 'run', actor: job.actor,
-            command: { command: 'continue', id: job.task, revision: job.revision, ...job.choice } },
-          job.actor.node, job);
-        } catch {
-          // Keep the authorized request while the node or its session is unavailable.
-        }
-      }
+      if (!this.#recovering && continuations.length) void this.#recover(continuations);
       const byNode = new Map();
       for (const notice of deliveries) {
         const batch = byNode.get(notice.node) ?? [];

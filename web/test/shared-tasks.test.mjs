@@ -1023,6 +1023,48 @@ test('the gateway settles a pending recovery only on its recorded pane and witho
   assert.equal(applied[0].command.requestId, job.choice.requestId);
 });
 
+test('a slow paired recovery leaves the task outbox available on subsequent polls', { timeout: 2500 }, async (t) => {
+  const direction = randomUUID();
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  const executor = { thread: randomUUID(), node: 'executor-node', direction };
+  const job = { task: 42, revision: 3, actor, pane: '%28', expiresAt: Date.now() + 10_000,
+    choice: { note: 'New work', requestId: randomUUID() } };
+  const notice = { node: 'local', task: 51, key: randomUUID() };
+  const started = Promise.withResolvers();
+  const recovery = Promise.withResolvers();
+  const delivered = Promise.withResolvers();
+  let observations = 0;
+  let deliveries = [];
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries, continuations: [job] };
+      if (input.mode === 'continue-authorize') return { executor, owner: { direction }, executorDirection: direction };
+      assert.deepEqual(input, { mode: 'retry-local', task: notice.task, key: notice.key });
+      delivered.resolve();
+      return {};
+    },
+  }, () => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      if (input.mode === 'confirmations') return { items: [] };
+      assert.equal(input.mode, 'continue-target');
+      observations += 1;
+      started.resolve();
+      return recovery.promise;
+    },
+  }), () => ['executor-node'], await scratch(t));
+  t.after(() => {
+    shared.stop();
+    recovery.resolve({ status: 'starting', pane: '%28' });
+  });
+  shared.schedule();
+  await started.promise;
+  deliveries = [notice];
+  shared.schedule();
+  await delivered.promise;
+  assert.equal(observations, 1);
+});
+
 test('the default intake forwards the verified paired Owner when a new card may be opened', async (t) => {
   const directory = await scratch(t);
   const direction = randomUUID();
