@@ -13,6 +13,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   const backButton = part('back-link-panel');
   const closeButton = part('close-link-panel');
   const openInBrowser = part('open-link-browser');
+  const tabActions = part('link-tab-actions');
   const tabSlot = panel.querySelector('.link-tab-slot');
   const tabBar = mountLinkTabs(tabSlot, { t, selectTab, closeTab, onTabMenu: showTabMenu, onHold });
   const pages = part('link-pages');
@@ -83,9 +84,15 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
         if (current && tab.source.kind === 'file' && tab.source.line) revealWorkspaceLine(tab.page);
       }
     }
+    showTabActions(showing ? selectedTab?.terminal?.actions : undefined);
     tabBar.render(tabs, view.selected);
     paintToggle();
     onTabsChange();
+  }
+
+  function showTabActions(actions) {
+    if (tabActions.firstElementChild !== (actions || null)) tabActions.replaceChildren(...(actions ? [actions] : []));
+    tabActions.hidden = !actions;
   }
 
   function focusOpener() {
@@ -125,6 +132,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       for (const tab of tabs.values()) tab.terminal?.close();
       function hide() {
         panel.hidden = true;
+        showTabActions();
         panel.inert = false;
         onLayoutChange();
         onTabsChange();

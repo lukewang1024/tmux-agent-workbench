@@ -548,7 +548,16 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
     await links.getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
     await page.locator('#chat-header-terminal').click();
     await panel.locator('.side-terminal').waitFor();
-    assert.equal(await panel.getByRole('tab').count(), 2);
+    await panel.getByRole('button', { name: 'Enable input' }).waitFor();
+    const compactTabs = panel.locator('#link-tab-trigger');
+    if (await compactTabs.isVisible()) {
+      await compactTabs.click();
+      const choices = panel.locator('.link-tab-options .link-tab-title');
+      await choices.nth(1).waitFor();
+      assert.equal(await choices.count(), 2);
+      await page.keyboard.press('Escape');
+      await choices.first().waitFor({ state: 'hidden' });
+    } else assert.equal(await panel.getByRole('tab').count(), 2);
     assert.equal(await chat.isVisible(), true);
     await page.keyboard.press('Meta+w');
     await panel.getByRole('heading', { name: 'File preview' }).waitFor();

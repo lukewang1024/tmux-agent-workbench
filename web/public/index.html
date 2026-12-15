@@ -280,15 +280,17 @@
             <div class="terminal">
               <div class="terminal-bar">
                 <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button>
-                <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
-                  <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
-                </button>
-                <button class="row-action terminal-fullscreen" type="button" data-terminal-fullscreen aria-label="{{terminalFullscreen}}" aria-pressed="false" data-tooltip="{{terminalFullscreen}}">
-                  <svg class="glyph" aria-hidden="true"><use href="#icon-expand-diagram"></use></svg>
-                </button>
-                <button class="terminal-input-toggle" id="control" type="button" data-terminal-control disabled aria-pressed="false">
-                  <span class="state-dot" aria-hidden="true"></span><span id="term-state" data-terminal-state aria-live="polite">{{connecting}}</span>
-                </button>
+                <div class="terminal-actions" role="group" aria-label="{{terminal}}">
+                  <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
+                    <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
+                  </button>
+                  <button class="row-action terminal-fullscreen" type="button" data-terminal-fullscreen aria-label="{{terminalFullscreen}}" aria-pressed="false" data-tooltip="{{terminalFullscreen}}">
+                    <svg class="glyph" aria-hidden="true"><use href="#icon-expand-diagram"></use></svg>
+                  </button>
+                  <button class="terminal-input-toggle" id="control" type="button" data-terminal-control disabled aria-pressed="false">
+                    <span class="state-dot" aria-hidden="true"></span><span id="term-state" data-terminal-state aria-live="polite">{{connecting}}</span>
+                  </button>
+                </div>
               </div>
               <div class="terminal-screen" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
             </div>
@@ -334,6 +336,7 @@
                 </section>
               </dialog>
             </div>
+            <div id="link-tab-actions" hidden></div>
             <a class="row-action" id="open-link-browser" target="_blank" rel="noopener noreferrer" aria-label="{{openInBrowser}}" data-tooltip="{{openInBrowser}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-external"></use></svg>
             </a>

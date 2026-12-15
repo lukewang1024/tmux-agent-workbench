@@ -6067,7 +6067,7 @@ function handleCloseView(event) {
 
   const focused = document.activeElement;
   const target = event.target;
-  const terminal = target.closest?.('.terminal-screen, .side-terminal, .terminal-input-row');
+  const terminal = target.closest?.('.terminal-screen, .side-terminal, .terminal-input-row, .terminal-actions');
   const editing = target.isContentEditable || target.closest?.('input, textarea, select, [role="textbox"]');
   const dialog = hasOpenDialog();
   const available = signedIn && !disconnected;
@@ -6102,7 +6102,7 @@ document.addEventListener('keydown', (event) => {
   if (handleCloseView(event)) return;
   if (event.defaultPrevented || !signedIn || disconnected
       || pickerSheet.isOpen || kanbanBoardSheet.isOpen || kanbanTaskSheet.isOpen
-      || workspaceSearch.isOpen || event.target.closest?.('.terminal-screen, .side-terminal')) return;
+      || workspaceSearch.isOpen || event.target.closest?.('.terminal-screen, .side-terminal, .terminal-actions')) return;
   const navigationOpen = mainSheet.isOpen && !byId('navigation-actions').hidden;
   if (shortcuts.settings.matches(event) && (!mainSheet.isOpen || navigationOpen)) {
     event.preventDefault();
@@ -6117,7 +6117,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.defaultPrevented || event.target.closest?.('.side-terminal') || hasOpenDialog()) return;
+  if (event.defaultPrevented || event.target.closest?.('.side-terminal, .terminal-actions') || hasOpenDialog()) return;
   if (event.key === 'Escape' && route === 'favorites' && favorites.cancelSelection()) {
     event.preventDefault();
     return;

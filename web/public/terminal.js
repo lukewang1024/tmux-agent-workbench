@@ -87,6 +87,7 @@ export class TerminalView {
   #keys;
   #links;
   #fitButton;
+  #fullscreenButton;
   #options;
   #root;
 
@@ -98,9 +99,10 @@ export class TerminalView {
     this.#control = root.querySelector('[data-terminal-control]');
     this.#links = root.querySelector('[data-terminal-links]');
     this.#fitButton = root.querySelector('[data-terminal-fit]');
+    this.#fullscreenButton = root.querySelector('[data-terminal-fullscreen]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
-    root.querySelector('[data-terminal-fullscreen]').addEventListener('click', () => {
+    this.#fullscreenButton.addEventListener('click', () => {
       this.#fullscreen(!root.hasAttribute('data-fullscreen'));
     });
     this.#fitButton.addEventListener('click', () => {
@@ -130,7 +132,7 @@ export class TerminalView {
   }
 
   #fullscreen(enabled) {
-    const button = this.#root.querySelector('[data-terminal-fullscreen]');
+    const button = this.#fullscreenButton;
     const label = this.#options.translate(enabled ? 'terminalExitFullscreen' : 'terminalFullscreen');
     this.#root.toggleAttribute('data-fullscreen', enabled);
     button.setAttribute('aria-pressed', String(enabled));
@@ -406,7 +408,7 @@ export class TerminalView {
       current.surface.style.removeProperty('width');
       current.surface.style.removeProperty('height');
       if (this.#fitButton === document.activeElement) {
-        this.#root.querySelector('[data-terminal-fullscreen]').focus({ preventScroll: true });
+        this.#fullscreenButton.focus({ preventScroll: true });
       }
       this.#fitButton.hidden = true;
       this.#fit(current);
@@ -641,8 +643,10 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
     error.textContent = message;
     error.hidden = false;
   } });
+  const actions = page.querySelector('.terminal-actions');
+  actions.remove();
   let shown = false;
-  return { page, picker: tool ? null : picker, takeInput: () => view.takeInput(), releaseInput: () => view.releaseInput(), show() {
+  return { page, actions, picker: tool ? null : picker, takeInput: () => view.takeInput(), releaseInput: () => view.releaseInput(), show() {
     if (shown) return;
     shown = true;
     error.hidden = true;

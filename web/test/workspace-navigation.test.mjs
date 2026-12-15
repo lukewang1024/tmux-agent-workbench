@@ -64,6 +64,8 @@ async function fixture(t, request = () => ({}), options = {}) {
   return { origin, browser, store };
 }
 
+const previewActions = (page) => page.locator('#link-tab-actions .terminal-actions');
+
 test('task details preserve the Executor link and let an administrator adjust status', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3929,7 +3931,7 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
-test('the terminal toolbar keeps its right-aligned input size and follows the pane agent color', {
+test('terminal tab actions are compact and borderless and follow the pane agent color', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -3962,43 +3964,50 @@ test('the terminal toolbar keeps its right-aligned input size and follows the pa
       }
       const socket = await opened.promise;
       const send = (packet) => socket.send(JSON.stringify(packet));
-      const toolbar = page.locator('#link-panel .side-terminal .terminal-bar');
+      const toolbar = previewActions(page);
       const toggle = toolbar.locator('[data-terminal-control]');
       const dot = toggle.locator('.state-dot');
       await page.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
+      assert.equal(await page.locator('#link-panel .side-terminal .terminal-bar').isVisible(), false);
+      assert.ok(await toolbar.locator('button').evaluateAll((buttons) => buttons.every((button) => getComputedStyle(button).borderTopWidth === '0px')));
       const bounds = () => toolbar.locator('[data-terminal-links], [data-terminal-fullscreen], [data-terminal-control]')
         .evaluateAll((buttons) => buttons.map((button) => ({ key: Object.keys(button.dataset).find((key) => key.startsWith('terminal')),
           x: button.getBoundingClientRect().x, width: button.getBoundingClientRect().width })));
-      const initial = await bounds();
-      const bar = await toolbar.boundingBox();
-      assert.deepEqual(initial.map(({ key }) => key), ['terminalLinks', 'terminalFullscreen', 'terminalControl']);
-      assert.ok(initial[0].x < initial[1].x && initial[1].x < initial[2].x && initial[2].width >= 104);
-      const rightPadding = bar.x + bar.width - initial[2].x - initial[2].width;
-      assert.ok(rightPadding >= 0 && rightPadding <= 7);
+      const header = await page.locator('#link-panel .link-bar').boundingBox();
+      async function checkAlignment() {
+        const positions = await bounds();
+        assert.deepEqual(positions.map(({ key }) => key), ['terminalLinks', 'terminalFullscreen', 'terminalControl']);
+        assert.ok(positions[0].x < positions[1].x && positions[1].x < positions[2].x);
+        const rightPadding = header.x + header.width - positions[2].x - positions[2].width;
+        assert.ok(rightPadding >= 0 && rightPadding <= 7);
+        return positions[2].width;
+      }
+      await checkAlignment();
       assert.equal(await toggle.evaluate((button) => button.style.getPropertyValue('--state-color')), '');
 
       send({ initial: '', cols: pane.cols, rows: pane.rows, control: null });
       await toolbar.getByRole('button', { name: 'Enable input' }).waitFor();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(23, 103, 51)');
-      assert.deepEqual(await bounds(), initial);
+      const viewingWidth = await checkAlignment();
+      assert.ok(viewingWidth >= 84 && viewingWidth <= 96);
       agent.state = 'working';
       await page.waitForFunction(() => {
-        const dot = document.querySelector('#link-panel .side-terminal [data-terminal-control] .state-dot');
+        const dot = document.querySelector('#link-tab-actions [data-terminal-control] .state-dot');
         return dot && getComputedStyle(dot).backgroundColor === 'rgb(180, 109, 25)';
       });
-      assert.deepEqual(await bounds(), initial);
+      assert.equal(await checkAlignment(), viewingWidth);
       await click(toolbar.getByRole('button', { name: 'Enable input' }));
       await received.take.promise;
-      assert.deepEqual(await bounds(), initial);
+      await checkAlignment();
       send({ writable: true, control: 'holder' });
       await toolbar.getByRole('button', { name: 'Release input' }).waitFor();
-      assert.deepEqual(await bounds(), initial);
+      await checkAlignment();
       await click(toolbar.getByRole('button', { name: 'Release input' }));
       await received.release.promise;
-      assert.deepEqual(await bounds(), initial);
+      await checkAlignment();
       send({ writable: false, control: 'other' });
       await toolbar.getByRole('button', { name: 'Take control' }).waitFor();
-      assert.deepEqual(await bounds(), initial);
+      await checkAlignment();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(180, 109, 25)');
     } finally { await page.close(); }
   }
@@ -4150,13 +4159,14 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const key = (terminal, name) => terminal.locator('[data-key=' + JSON.stringify(name) + ']');
   const primary = phone.locator('#term');
   const side = desktop.locator('#link-panel .side-terminal');
+  const sideActions = previewActions(desktop);
   const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
   const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
-  const checkInputLayout = async (terminal, writable, occupied = false) => {
+  const checkInputLayout = async (terminal, writable, actions = terminal.locator('.terminal-actions'), occupied = false) => {
     const row = terminal.locator('.terminal-input-row');
     const keyboard = terminal.locator('.keys');
-    const toggle = terminal.locator('.terminal-bar [data-terminal-control]');
-    assert.equal(await terminal.locator('.terminal-bar [data-terminal-control]').count(), 1);
+    const toggle = actions.locator('[data-terminal-control]');
+    assert.equal(await toggle.count(), 1);
     assert.equal(await terminal.locator('.terminal-input-row [data-terminal-control]').count(), 0);
     const label = writable ? 'Input enabled' : occupied ? 'In use · Take over' : 'Viewing';
     assert.equal(await toggle.locator('[data-terminal-state]').textContent(), label);
@@ -4201,9 +4211,9 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
     assert.equal(await desktop.locator('#toggle-link-panel').isVisible(), false);
     await desktop.locator('#chat-header-terminal').click();
-    await side.getByRole('button', { name: 'Take control' }).waitFor();
+    await sideActions.getByRole('button', { name: 'Take control' }).waitFor();
     await desktop.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
-    await checkInputLayout(side, false, true);
+    await checkInputLayout(side, false, sideActions, true);
 
     const expected = [
       ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
@@ -4381,9 +4391,9 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await release(primary).evaluate((button) => button.click());
     await enable(primary).waitFor();
     await checkInputLayout(primary, false);
-    await enable(side).click();
-    await release(side).waitFor();
-    await checkInputLayout(side, true);
+    await enable(sideActions).click();
+    await release(sideActions).waitFor();
+    await checkInputLayout(side, true, sideActions);
     await sendTouch('touchEnd');
     assert.equal(await shift.getAttribute('aria-pressed'), 'false');
     assert.equal(await shift.getAttribute('data-locked'), null);
@@ -4631,6 +4641,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       }
       const panel = page.locator('#link-panel .side-terminal');
       const screen = panel.locator('.terminal-screen');
+      const actions = previewActions(page);
       await page.waitForFunction(() => window.testTerminal?.buffer.active.baseY > 170);
       await screen.evaluate(() => window.testTerminal.scrollToLine(60));
       await settleTerminalLayout(page);
@@ -4640,12 +4651,12 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         () => page.setViewportSize({ width, height: 540 }),
         () => page.setViewportSize({ width, height: 740 }),
         async () => {
-          await panel.getByRole('button', { name: 'Enable input' }).click();
-          await panel.getByRole('button', { name: 'Release input' }).waitFor();
+          await actions.getByRole('button', { name: 'Enable input' }).click();
+          await actions.getByRole('button', { name: 'Release input' }).waitFor();
         },
         async () => {
-          await panel.getByRole('button', { name: 'Release input' }).click();
-          await panel.getByRole('button', { name: 'Enable input' }).waitFor();
+          await actions.getByRole('button', { name: 'Release input' }).click();
+          await actions.getByRole('button', { name: 'Enable input' }).waitFor();
         },
       ]) {
         await change();
@@ -4676,7 +4687,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       await screen.getByText(line(241), { exact: true }).waitFor();
       assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(241));
 
-      const toolbar = panel.locator('.terminal-bar');
+      const toolbar = page.locator('#link-panel .link-bar');
       const controls = await toolbar.boundingBox();
       const size = await screen.evaluate((element) => ({
         font: window.testTerminal.options.fontSize, cols: window.testTerminal.cols, rows: window.testTerminal.rows,
@@ -4701,7 +4712,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         await page.keyboard.up('Control');
       }
       await screen.locator('.xterm-screen').waitFor();
-      const fit = toolbar.getByRole('button', { name: 'Fit terminal to view' });
+      const fit = actions.getByRole('button', { name: 'Fit terminal to view' });
       await fit.waitFor();
       assert.deepEqual(await toolbar.boundingBox(), controls);
       assert.deepEqual(await page.evaluate(() => [window.testTerminal.cols, window.testTerminal.rows]), [size.cols, size.rows]);
@@ -4814,15 +4825,16 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
       await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
     }
     const terminal = page.locator('#link-panel .side-terminal');
-    const links = terminal.getByRole('button', { name: 'Links', exact: true });
+    const actions = previewActions(page);
+    const links = actions.getByRole('button', { name: 'Links', exact: true });
     await page.waitForFunction(() => window.testTerminal?.buffer.active.getLine(0)?.translateToString().includes('docs.github.com'));
-    return { terminal, links, sheet: page.locator('#overlay') };
+    return { terminal, actions, links, sheet: page.locator('#overlay') };
   }
 
   const page = await browser.newPage({ viewport: { width: 1560, height: 900 }, serviceWorkers: 'block',
     permissions: ['clipboard-read', 'clipboard-write'] });
   await page.context().route('http://example.test/**', (route) => route.fulfill({ body: 'External link fixture' }));
-  const { terminal, links, sheet } = await openTerminal(page);
+  const { terminal, actions, links, sheet } = await openTerminal(page);
   assert.equal(await links.textContent(), '');
   assert.equal(await links.locator('svg use').getAttribute('href'), '#icon-link');
   await links.hover();
@@ -4882,9 +4894,10 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await previewTab.waitFor();
   assert.equal(await previewTab.getAttribute('aria-selected'), 'true');
   assert.equal(await page.locator('#open-link-browser').getAttribute('href'), preview);
+  assert.equal(await actions.isVisible(), false);
   await terminalTab.click();
 
-  await page.waitForFunction(() => !document.querySelector('.side-terminal [data-terminal-links]').disabled);
+  await page.waitForFunction(() => !document.querySelector('#link-tab-actions [data-terminal-links]')?.disabled);
   await links.focus();
   await links.press('Enter');
   await sheet.getByRole('link', { name: preview, exact: true }).waitFor();
@@ -4899,8 +4912,8 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   assert.equal(await popup.evaluate(() => window.opener), null);
   await popup.close();
 
-  await terminal.getByRole('button', { name: 'Enable input' }).click();
-  await terminal.getByRole('button', { name: 'Release input' }).waitFor();
+  await actions.getByRole('button', { name: 'Enable input' }).click();
+  await actions.getByRole('button', { name: 'Release input' }).waitFor();
   await tmux('send-keys', '-t', pane.pane, 'mouse', 'Enter');
   await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
   const zoom = await page.context().newCDPSession(page);
@@ -4918,11 +4931,11 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2.75,
     isMobile: true, hasTouch: true, serviceWorkers: 'block' });
   const mobile = await openTerminal(phone);
-  await mobile.terminal.getByRole('button', { name: 'Full screen', exact: true }).tap();
-  assert.deepEqual(await mobile.terminal.boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
+  await mobile.actions.getByRole('button', { name: 'Full screen', exact: true }).tap();
+  assert.deepEqual(await phone.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
   await phone.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
-  await mobile.terminal.getByRole('button', { name: 'Enable input' }).tap();
-  await mobile.terminal.getByRole('button', { name: 'Release input' }).waitFor();
+  await mobile.actions.getByRole('button', { name: 'Enable input' }).tap();
+  await mobile.actions.getByRole('button', { name: 'Release input' }).waitFor();
   const tapCell = () => mobile.terminal.locator('.xterm-screen').tap({ position: { x: 31, y: 8 } });
   await tapCell();
   await t.waitFor(() => assert.ok(sent.some((data) => /^\x1b\[<0;\d+;1M$/.test(data))));
@@ -5022,6 +5035,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   };
   const terminal = page.locator('#link-panel .side-terminal');
   const screen = terminal.locator('.terminal-screen');
+  const actions = previewActions(page);
   async function checkFixedGrid() {
     await page.waitForFunction(() => {
       const surface = window.testTerminal?.element.parentElement;
@@ -5036,9 +5050,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
     await page.locator('#chat-header-terminal').click();
-    await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
+    await actions.getByRole('button', { name: 'Enable input' }).waitFor();
   };
-  const enable = () => terminal.getByRole('button', { name: 'Enable input' }).click();
+  const enable = () => actions.getByRole('button', { name: 'Enable input' }).click();
   const drag = async (delta) => {
     const { x, y, width, height } = await separator.boundingBox();
     await page.mouse.move(x + width / 2, y + height / 2);
@@ -5061,12 +5075,12 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await waitForFit();
   const narrow = await geometry();
   assert.deepEqual(await webGeometry(), narrow);
-  const enterFullScreen = terminal.getByRole('button', { name: 'Full screen', exact: true });
+  const enterFullScreen = actions.getByRole('button', { name: 'Full screen', exact: true });
   await enterFullScreen.click();
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
   await waitForFit();
-  assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width: 1560, height: 900 });
-  await terminal.getByRole('button', { name: 'Exit full screen' }).click();
+  assert.deepEqual(await page.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 1560, height: 900 });
+  await actions.getByRole('button', { name: 'Exit full screen' }).click();
   await page.waitForFunction(([cols, rows]) => window.testTerminal.cols === cols && window.testTerminal.rows === rows, narrow);
   assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
   await terminal.locator('[data-terminal-form] input').fill('history');
@@ -5095,8 +5109,8 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await terminal.locator('[data-terminal-form] button[type="submit"]').click();
   await checkScreen('First pane', phone[1] + ' ' + phone[0]);
 
-  await terminal.getByRole('button', { name: 'Release input' }).click();
-  await terminal.getByRole('button', { name: 'Enable input' }).waitFor();
+  await actions.getByRole('button', { name: 'Release input' }).click();
+  await actions.getByRole('button', { name: 'Enable input' }).waitFor();
   const requestCount = requests.length;
   await page.evaluate(() => window.testTerminal.scrollToTop());
   await page.setViewportSize({ width: 1560, height: 900 });
@@ -5129,8 +5143,8 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     await checkFixedGrid();
     await enterFullScreen.click();
     await checkFixedGrid();
-    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width: 320, height: 530 });
-    await terminal.getByRole('button', { name: 'Exit full screen' }).click();
+    assert.deepEqual(await page.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 320, height: 530 });
+    await actions.getByRole('button', { name: 'Exit full screen' }).click();
     await page.setViewportSize({ width: 1560, height: 900 });
     await tmux('send-keys', '-t', second.pane, 'Enter');
     await checkScreen('Second pane', '31 110');
@@ -5923,8 +5937,8 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     await page.locator('#groups').getByText(agent.title, { exact: true }).click();
     await queuePermission();
     await page.locator('#chat-header-terminal').click();
-    await terminal.getByRole('button', { name: 'Enable input' }).click();
-    await terminal.getByRole('button', { name: 'Release input' }).waitFor();
+    await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
+    await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
     await terminal.locator('[data-key="Esc"]').click();
     assert.deepEqual(await inputStarted.promise, { watch: 1, data: '\x1b', bracketed: false, submit: false });
     await terminalDraft.fill('Unsent terminal text');
@@ -5938,7 +5952,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
       await firstTerminalClosed.promise;
       await retry();
     } else {
-      await terminal.getByRole('button', { name: 'Releasing input…' }).waitFor();
+      await previewActions(page).getByRole('button', { name: 'Releasing input…' }).waitFor();
       assert.deepEqual(promptRequests, []);
       inputFinished.resolve();
     }
@@ -5949,7 +5963,7 @@ for (const mobile of [false, true]) test(`chat send protects terminal input and 
     assert.deepEqual(promptRequests, Array(mobile ? 2 : 1).fill(delivered[0]));
     if (mobile) {
       await page.locator('#chat-header-terminal').click();
-      await terminal.getByRole('button', { name: 'Enable input' }).click();
+      await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
       await terminalDraft.waitFor();
     }
     assert.equal(await terminalDraft.inputValue(), 'Unsent terminal text');
@@ -6516,7 +6530,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await phone.locator('#toggle-link-panel[data-tool-pending]').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);
-    await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
+    await previewActions(phone).getByRole('button', { name: 'Enable input' }).tap();
     const input = toolPanel(phone).getByLabel('Type hidden terminal input');
     await input.waitFor();
     assert.equal(await toolPanel(phone).locator('.keys button:enabled').count(), 20);
@@ -6637,13 +6651,14 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       await terminal.and(page.locator(`[data-target="local/${shell.key}"]`)).waitFor();
       const picker = terminal.locator('.terminal-bar .picker-button');
       assert.match(await picker.innerText(), /3: Build shell/);
+      assert.equal(await picker.evaluate((button) => getComputedStyle(button).borderTopWidth), '1px');
       await click(picker);
       const options = page.locator('#picker-options');
       await options.getByRole('button', { name: '2: OpenCode · Pane 1 · %5', exact: true }).waitFor();
       assert.equal(await options.locator('button').count(), 4);
       await click(options.getByRole('button', { name: '2: OpenCode · Pane 1 · %5', exact: true }));
       await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
-      await terminal.locator('[data-terminal-state]').getByText('Viewing', { exact: true }).waitFor();
+      await previewActions(page).locator('[data-terminal-state]').getByText('Viewing', { exact: true }).waitFor();
       assert.deepEqual(watches, [['local', shell.key], ['local', opencode.pane.key]]);
       assert.equal(control.includes('take'), false);
       await click(page.locator('#close-link-panel:visible, #back-link-panel:visible'));
