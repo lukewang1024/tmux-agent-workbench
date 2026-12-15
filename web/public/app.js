@@ -713,6 +713,11 @@ function unsentKey(item) {
   return item.sessionRecord || item.terminatedAt || item.exited ? '' : conversationKey(item);
 }
 
+function showUnsentBadge(key) {
+  const foreground = route === 'agents' && active && (opened || !mobile.matches) ? unsentKey(active) : '';
+  return Boolean(key && key !== foreground && chatState.hasUnsent(key));
+}
+
 function matchesUnsent(item) {
   return matchesSelection(selectedAgentStates, item.state) && chatState.hasUnsent(unsentKey(item));
 }
@@ -728,7 +733,7 @@ function refreshUnsentAgents() {
       if (onlyUnsent) paintCollection();
     }
     for (const badge of document.querySelectorAll('[data-unsent-conversation]')) {
-      badge.hidden = !chatState.hasUnsent(badge.dataset.unsentConversation);
+      badge.hidden = !showUnsentBadge(badge.dataset.unsentConversation);
     }
   });
 }
@@ -2050,7 +2055,7 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
   const draftKey = unsentKey(item);
   const row = agentListItem(item, {
     t, key, pinnedSection, pinnedMember, reorderable, showHost,
-    unsentKey: draftKey, unsent: chatState.hasUnsent(draftKey),
+    unsentKey: draftKey, unsent: showUnsentBadge(draftKey),
     current: key === activeKey && (opened || !mobile.matches || isWorkbenchInbox(item)),
     sidebar: machine.sidebar,
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
@@ -2493,7 +2498,7 @@ function showConversationSwitcher() {
       const row = agentListItem(record, {
         t, key, current, state, metadata, title: item.title, nested: item.role === AgentRole.Executor, menuChoice: true,
         showHost: true, icon: agentTag(record.kind),
-        unsentKey: draftKey, unsent: draftKey && chatState.hasUnsent(draftKey),
+        unsentKey: draftKey, unsent: showUnsentBadge(draftKey),
         open() {
           closeSheet();
           const latest = conversationSwitcher();

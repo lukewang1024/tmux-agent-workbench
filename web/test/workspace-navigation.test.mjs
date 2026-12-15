@@ -6397,10 +6397,10 @@ test('terminal-backed conversations retry or delete failed prompts without reque
     const input = page.locator('#chat-input');
     const unsent = page.locator('#groups .record-unsent:not([hidden])');
     await input.fill('Send from Workbench');
-    await unsent.waitFor();
+    assert.equal(await unsent.count(), 0);
     await page.locator('#send').click();
     await page.locator('#chat-error').getByText(/Finish the draft/).waitFor();
-    await unsent.waitFor();
+    assert.equal(await unsent.count(), 0);
     assert.equal(await page.locator('#chat-draft-terminal').isVisible(), true);
     const measured = await page.locator('#chat-draft-terminal').evaluate((action) => {
       const label = document.getElementById('chat-error');
@@ -6939,6 +6939,10 @@ test('the conversation switcher aligns Executor roles and shares Sidebar badges 
       await page.locator('#detail-name').getByText(reviewer.title, { exact: true }).waitFor();
       const draft = page.locator('#chat-input');
       assert.equal(await draft.inputValue(), 'Draft for peer');
+      await act(switcher);
+      const currentReviewer = sheet.getByRole('button', { name: /Transfer reviewer.*Idle/ });
+      assert.equal(await currentReviewer.locator('.record-unsent:not([hidden])').count(), 0);
+      await page.keyboard.press('Escape');
       await draft.fill('');
       await act(switcher);
       await idle.waitFor();
@@ -7911,6 +7915,13 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       await row(worker.title).locator('.record-open').click();
       const input = page.locator('#chat-input');
       assert.equal(await input.inputValue(), 'Saved draft');
+      assert.equal(await badge(worker.title).count(), 0);
+      await row(pinned.title).locator('.record-open').click();
+      await badge(worker.title).waitFor();
+      assert.equal(await badge(pinned.title).count(), 0);
+      await row(worker.title).locator('.record-open').click();
+      assert.equal(await input.inputValue(), 'Saved draft');
+      assert.equal(await badge(worker.title).count(), 0);
       await input.fill('');
       await row(worker.title).waitFor({ state: 'detached' });
       assert.equal(await input.isVisible(), true);
