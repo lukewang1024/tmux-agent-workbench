@@ -67,6 +67,22 @@ async function fixture(t, request = () => ({}), options = {}) {
 const previewActions = (page) => page.locator('#link-tab-actions .terminal-actions');
 const sessionActions = (page) => page.locator('#detail-terminal-actions .terminal-actions');
 
+async function setToolbarSafeArea(page) {
+  const devtools = await page.context().newCDPSession(page);
+  await devtools.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 26, left: 10, right: 14, bottom: 15 } });
+}
+
+function terminalHeaderGeometry(header) {
+  return header.evaluate((element) => {
+    const { y, height } = element.getBoundingClientRect();
+    const buttons = Array.from(element.querySelectorAll('.terminal-actions button')).filter((button) => !button.hidden);
+    return { y, height, buttons: buttons.map((button) => {
+      const { x, y, width, height } = button.getBoundingClientRect();
+      return [x, y, width, height].map((value) => Math.round(value * 10) / 10);
+    }) };
+  });
+}
+
 test('task details preserve the Executor link and let an administrator adjust status', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3942,6 +3958,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
   for (const mobile of [false, true]) {
     const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: mobile ? 320 : 1200, height: 800 },
       isMobile: mobile, hasTouch: mobile });
+    if (mobile) await setToolbarSafeArea(page);
     page.setDefaultTimeout(6500);
     const opened = Promise.withResolvers();
     const received = { take: Promise.withResolvers(), release: Promise.withResolvers() };
@@ -3974,13 +3991,13 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       const bounds = () => toolbar.locator('[data-terminal-links], [data-terminal-fullscreen], [data-terminal-control]')
         .evaluateAll((buttons) => buttons.map((button) => ({ key: Object.keys(button.dataset).find((key) => key.startsWith('terminal')),
           x: button.getBoundingClientRect().x, width: button.getBoundingClientRect().width })));
-      const header = await page.locator('#link-panel .link-bar').boundingBox();
+      const header = page.locator('#link-panel .link-bar');
       async function checkAlignment() {
         const positions = await bounds();
         assert.deepEqual(positions.map(({ key }) => key), ['terminalLinks', 'terminalFullscreen', 'terminalControl']);
         assert.ok(positions[0].x < positions[1].x && positions[1].x < positions[2].x);
-        const rightPadding = header.x + header.width - positions[2].x - positions[2].width;
-        assert.ok(rightPadding >= 0 && rightPadding <= 7);
+        const right = await header.evaluate((bar) => bar.getBoundingClientRect().right - parseFloat(getComputedStyle(bar).paddingRight));
+        assert.ok(Math.abs(right - positions[2].x - positions[2].width) < 1);
         return positions[2].width;
       }
       await checkAlignment();
@@ -3991,6 +4008,11 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(23, 103, 51)');
       const viewingWidth = await checkAlignment();
       assert.ok(viewingWidth >= 84 && viewingWidth <= 96);
+      const dockedHeader = await terminalHeaderGeometry(header);
+      await click(toolbar.getByRole('button', { name: 'Full screen', exact: true }));
+      assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
+      await click(toolbar.getByRole('button', { name: 'Exit full screen', exact: true }));
+      assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
       agent.state = 'working';
       await page.waitForFunction(() => {
         const dot = document.querySelector('#link-tab-actions [data-terminal-control] .state-dot');
@@ -6613,6 +6635,7 @@ test('the Sessions header switches panes within one session and keeps the termin
   for (const mobile of [false, true]) {
     const viewport = { width: mobile ? 390 : 1440, height: 844 };
     const page = await browser.newPage({ serviceWorkers: 'block', viewport, isMobile: mobile, hasTouch: mobile });
+    if (mobile) await setToolbarSafeArea(page);
     page.setDefaultTimeout(6000);
     const click = (element) => mobile ? element.tap() : element.click();
     const watches = [];
@@ -6640,8 +6663,12 @@ test('the Sessions header switches panes within one session and keeps the termin
       assert.equal(await header.getByRole('button', { name: 'New terminal' }).count(), 0);
       assert.equal(await terminal.locator('.terminal-actions, .picker-button').count(), 0);
       await actions.getByRole('button', { name: 'Enable input' }).waitFor();
+      await header.evaluate((element) => element.style.setProperty('--toolbar-height', '52px'));
+      const dockedHeader = await terminalHeaderGeometry(header);
+      assert.equal(dockedHeader.height, mobile ? 78 : 52);
       await click(actions.getByRole('button', { name: 'Full screen', exact: true }));
       assert.deepEqual(await page.locator('#detail').boundingBox(), { x: 0, y: 0, ...viewport });
+      assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
       await click(picker);
       assert.deepEqual(await choices.getByRole('button').allTextContents(), ['0: Build · Pane 0 · %3', '0: Build · Pane 1 · %4', '1: Logs']);
       assert.equal(await choices.locator('[aria-current="true"]').textContent(), '0: Build · Pane 0 · %3');
@@ -6655,6 +6682,7 @@ test('the Sessions header switches panes within one session and keeps the termin
       assert.equal(await header.locator('#detail-name').textContent(), session.title);
       assert.match(new URL(page.url()).pathname, /^\/sessions\//);
       await click(actions.getByRole('button', { name: 'Exit full screen', exact: true }));
+      assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
       await page.goBack();
       await showing(worker);
       await page.goForward();
