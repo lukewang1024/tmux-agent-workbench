@@ -305,7 +305,7 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   cached = quota(start, 40, true);
   fetched = quota(start + 120, 88, true);
   await page.clock.fastForward(60_001);
-  await page.locator('#usage-note').getByText('Last recorded usage', { exact: true }).waitFor();
+  await page.locator('#usage-note').getByText('Last recorded', { exact: false }).waitFor();
   assert.equal(await page.locator('#usage-windows meter').getAttribute('value'), '12');
   assert.deepEqual(methods.slice(-2), ['GET', 'automatic']);
 
@@ -325,6 +325,32 @@ test('visible Usage refreshes by clock and by hand, preserving newer readings', 
   const afterClose = methods.length;
   await page.clock.fastForward(180_001);
   assert.equal(methods.length, afterClose);
+  assert.deepEqual(errors, []);
+});
+
+test('touch Usage shows sample time, refresh failure and recovery', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { browser, origin } = await fixture(t);
+  const harness = await browserFixture(browser, origin, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const { page, errors } = await harness.page();
+  const start = 1_800_000_000;
+  let fail = true;
+  await page.route('**/api/usage*', (route) => {
+    const result = route.request().method() === 'GET' ? quota(start, 40) :
+      fail ? { ...quota(start, 40, true), refresh_failed: true } : quota(start + 60, 70);
+    return route.fulfill({ json: result });
+  });
+  await page.clock.install({ time: new Date(start * 1000) });
+  await page.goto(origin);
+  await page.locator('#modules').tap();
+  await page.locator('#settings-trigger').tap();
+  await page.locator('#usage-note').getByText('Updated', { exact: false }).waitFor();
+  await page.locator('#usage-refresh').tap();
+  await page.locator('#usage-note').getByText('Refresh failed. Last recorded', { exact: false }).waitFor();
+  assert.match(await page.locator('#usage-note').textContent(), /\d/);
+  fail = false;
+  await page.locator('#usage-refresh').tap();
+  await page.locator('#usage-windows meter[value="30"]').waitFor();
+  await page.locator('#usage-note').getByText('Updated', { exact: false }).waitFor();
   assert.deepEqual(errors, []);
 });
 

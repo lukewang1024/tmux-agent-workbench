@@ -2782,7 +2782,6 @@ export class LocalNode {
   async usage(refresh, automatic) {
     const cached = this.refreshedUsage = latestUsage(this.refreshedUsage);
     const now = Date.now();
-    let attempted = false;
     if (refresh && this.usageCommand) {
       const due = now >= this.nextUsageRefresh
         && (!cached || now - cached.updated_at * 1_000 >= usageRefreshInterval);
@@ -2802,16 +2801,15 @@ export class LocalNode {
           });
       }
       if (this.refreshingUsage) {
-        attempted = true;
         await this.refreshingUsage;
       }
     }
     const latest = this.refreshedUsage = latestUsage(this.refreshedUsage);
-    if (!latest) return null;
+    if (!latest) return (this.usageRefreshFailed || !this.usageCommand) ? { refresh_failed: true } : null;
     const age = Date.now() - latest.updated_at * 1_000;
-    const stale = (refresh && (!this.usageCommand || (this.usageRefreshFailed && (attempted || age >= usageRefreshInterval))))
-      || age > usageMaxAge * 1_000;
-    return { ...latest, stale };
+    const refreshFailed = !this.usageCommand || this.usageRefreshFailed;
+    const stale = refreshFailed || age > usageMaxAge * 1_000;
+    return { ...latest, stale, ...(refreshFailed ? { refresh_failed: true } : {}) };
   }
 
   request(method, args) {

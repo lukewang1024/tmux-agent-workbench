@@ -75,8 +75,8 @@ print((root / 'result.json').read_text())
     console.log(JSON.stringify([older, failed, backoff, await manual()]));
   `);
   assert.deepEqual(older, { ...fresh, stale: false });
-  assert.deepEqual(failed, { ...fresh, stale: true });
-  assert.deepEqual(backoff, { ...fresh, stale: true });
+  assert.deepEqual(failed, { ...fresh, stale: true, refresh_failed: true });
+  assert.deepEqual(backoff, { ...fresh, stale: true, refresh_failed: true });
   assert.deepEqual(recovered, { ...next, stale: false });
   assert.equal(await readFile(calls, 'utf8'), 'query\n'.repeat(4));
   assert.deepEqual(JSON.parse(await readFile(shared)), next);
@@ -86,4 +86,46 @@ print((root / 'result.json').read_text())
   const restarted = await inGateway(`clock += 62_000; console.log(JSON.stringify(await auto()));`);
   assert.deepEqual(restarted, { ...next, stale: false });
   assert.equal(await readFile(calls, 'utf8'), 'query\n'.repeat(4));
+});
+
+test('direct CLI launch finds its quota sampler without wrapper environment', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const { createServer } = await import('node:net');
+  const { chmod } = await import('node:fs/promises');
+  const root = await mkdtemp(join(tmpdir(), 'wb-direct-usage-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const codex = join(root, 'codex');
+  await writeFile(codex, `#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get('id') == 1:
+        print(json.dumps({'id': 1, 'result': {}}), flush=True)
+    if msg.get('id') == 2:
+        print(json.dumps({'id': 2, 'result': {'rateLimits': {'primary': {'usedPercent': 42, 'windowDurationMins': 300}}}}), flush=True)
+`);
+  await chmod(codex, 0o755);
+  const port = await new Promise((resolve, reject) => {
+    const socket = createServer().listen(0, '127.0.0.1', () => {
+      const port = socket.address().port;
+      socket.close(() => resolve(port));
+    });
+    socket.on('error', reject);
+  });
+  const env = { ...process.env, PATH: root + ':' + process.env.PATH, XDG_STATE_HOME: root };
+  delete env.WORKBENCH_WEB_USAGE;
+  const child = spawn(process.execPath, [new URL('../cli.mjs', import.meta.url).pathname, 'serve',
+    '--origin', `http://localhost:${port}`, '--listen', `127.0.0.1:${port}`, '--state', join(root, 'web')],
+  { env, stdio: 'ignore' });
+  t.after(async () => { if (child.exitCode === null) { child.kill(); await new Promise((resolve) => child.once('exit', resolve)); } });
+  let response;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try { response = await fetch(`http://localhost:${port}/api/usage`, { method: 'POST', headers: { Origin: `http://localhost:${port}` } }); break; }
+    catch { await new Promise((resolve) => setTimeout(resolve, 50)); }
+  }
+  assert.ok(response, 'gateway started');
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.payload.rate_limits.primary.used_percent, 42);
+  assert.equal(result.stale, false);
 });

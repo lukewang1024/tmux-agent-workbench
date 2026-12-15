@@ -14,17 +14,28 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
   const active = () => dialog.open && !document.hidden && canRead();
   const writable = () => canWrite() && !refreshDenied;
 
+  function status(result, failed = false) {
+    const date = new Date(result.updated_at * 1_000).toLocaleString(language);
+    const key = failed || result.refresh_failed ? 'usageRefreshFailed' : result.stale ? 'usageStaleAt' : 'usageUpdatedAt';
+    note.textContent = t(key, { date });
+  }
+
   function paint(result) {
-    if (result?.updated_at < latest?.updated_at) return;
+    if (result?.updated_at < latest?.updated_at) {
+      if (result.refresh_failed) status(latest, true);
+      return;
+    }
     if (latest && result?.updated_at === latest.updated_at) {
-      note.textContent = result.stale ? t('lastRecordedUsage') : '';
+      latest = result;
+      status(result);
       return;
     }
     const limits = result?.payload?.rate_limits;
     const windows = [limits?.primary, limits?.secondary, limits?.individual_limit].filter((window) =>
       Number.isFinite(window?.used_percent) && Number.isFinite(window.window_minutes) && window.window_minutes > 0);
     if (!Number.isFinite(result?.updated_at) || !windows.length) {
-      note.textContent = t(latest ? 'lastRecordedUsage' : 'noUsage');
+      if (latest) status(latest, !!result?.refresh_failed);
+      else note.textContent = t(result?.refresh_failed ? 'usageRefreshFailedEmpty' : 'noUsage');
       return;
     }
     latest = result;
@@ -47,7 +58,7 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
       }
       return row;
     }));
-    note.textContent = result.stale ? t('lastRecordedUsage') : '';
+    status(result);
   }
 
   function cancel() {
@@ -93,7 +104,8 @@ export function mountUsageSettings(dialog, { api, t, language, canRead, canWrite
     } catch (error) {
       if (signal.aborted) return;
       if (error.status === 403) clear();
-      note.textContent = !manual && latest ? t('lastRecordedUsage') : error.message;
+      if (latest) status(latest, true);
+      else note.textContent = error.message;
     } finally {
       if (request === current) {
         request = undefined;
