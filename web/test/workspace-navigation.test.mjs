@@ -3926,12 +3926,14 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await phone.locator('#groups').getByText(shell.title, { exact: true }).tap();
     await phone.locator('#groups .pane-row').tap();
     await enable(primary).waitFor();
+    assert.equal(await phone.locator('#toggle-link-panel').isVisible(), false);
     await checkInputLayout(primary, false);
     await enable(primary).tap();
     await release(primary).waitFor();
     await checkInputLayout(primary, true);
     await desktop.goto(origin + '/agents');
     await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
+    assert.equal(await desktop.locator('#toggle-link-panel').isVisible(), false);
     await desktop.locator('#chat-header-terminal').click();
     await enable(side).waitFor();
     await desktop.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
@@ -6047,6 +6049,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
       page.setDefaultTimeout(6500);
       await page.goto(origin + '/agents');
       await open(page, 'Tool owner');
+      await page.locator('#toggle-link-panel').waitFor({ state: 'hidden' });
     }
     await desktop.locator('#chat-input').focus();
     const receipt = join(directory, 'receipt');
@@ -6102,7 +6105,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     assert.equal(await phone.locator('#link-panel').isVisible(), false);
     await open(desktop, 'Sibling conversation');
     assert.equal(await toolPanel(desktop).count(), 0);
-    assert.equal(await desktop.locator('#toggle-link-panel[data-tool-pending]').isVisible(), false);
+    assert.equal(await desktop.locator('#toggle-link-panel').isVisible(), false);
     await open(desktop, 'Tool owner');
     await desktop.locator('#toggle-link-panel').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
@@ -6119,6 +6122,10 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await desktop.locator('#toggle-link-panel[data-tool-pending]').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
+    await screen(phone).getByText('Password:', { exact: false }).waitFor();
+    await phone.locator('#link-panel #link-tabs .link-tab-close').tap();
+    await toolPanel(phone).waitFor({ state: 'detached' });
+    await phone.locator('#toggle-link-panel[data-tool-pending]').tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     assert.equal(await toolPanel(phone).locator('.keys').isVisible(), false);
     await toolPanel(phone).getByRole('button', { name: 'Enable input' }).tap();
@@ -6164,7 +6171,7 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await terminalInput.press('c');
     await screen(phone).getByText('Interrupted 2', { exact: false }).waitFor();
     await terminalInput.press('Control+c');
-    await phone.locator('#toggle-link-panel[data-tool-pending]').waitFor({ state: 'hidden' });
+    await phone.locator('#toggle-link-panel').waitFor({ state: 'hidden' });
     await toolPanel(phone).waitFor({ state: 'detached' });
     await toolPanel(desktop).waitFor({ state: 'detached' });
     assert.equal(await readFile(receipt, 'utf8'), 'acceptedinterruptinterruptinterruptcomplete');
@@ -6251,6 +6258,8 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       assert.equal(page.url(), chatUrl);
       assert.equal(await page.locator('#detail-name').innerText(), opencode.title);
       await page.goForward();
+      await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
+      await page.reload();
       await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
       assert.deepEqual(errors, []);
     } finally { await page.close(); }

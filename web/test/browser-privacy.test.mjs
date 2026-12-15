@@ -98,8 +98,8 @@ function bounded(promise) {
   })]);
 }
 
-async function browserFixture(browser, origin, { direct = false } = {}) {
-  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 } });
+async function browserFixture(browser, origin, { direct = false, ...options } = {}) {
+  const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 }, ...options });
   let session = 'valid';
   let viewId;
   let logout;
@@ -585,6 +585,57 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
   } finally { await harness.context.close(); }
 });
 
+test('Agents show the right panel button only while a preview can be reopened', { skip: !playwright, timeout: 30_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  for (const mobile of [false, true]) {
+    const harness = await browserFixture(browser, origin, mobile ? {
+      viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    } : {});
+    try {
+      const { page, errors } = await harness.page();
+      await openChat(page, origin);
+      const panel = page.locator('#link-panel');
+      const toggle = page.locator('#toggle-link-panel');
+      const terminal = page.locator('#chat-header-terminal');
+      const menu = page.locator('#chat-menu');
+      const link = page.locator('#messages').getByRole('link', { name: 'Workspace Markdown', exact: true });
+      await toggle.waitFor({ state: 'hidden' });
+      assert.equal(await page.getByRole('button', { name: 'Open right panel', exact: true }).count(), 0);
+      assert.equal(await terminal.isVisible(), true);
+      await menu.waitFor();
+      const anchor = await menu.boundingBox();
+
+      if (mobile) await link.tap();
+      else await link.press('Enter');
+      await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+      if (mobile) await panel.getByRole('button', { name: 'Back to conversation' }).tap();
+      else await page.keyboard.press('Escape');
+      await panel.waitFor({ state: 'hidden' });
+      const reopen = page.getByRole('button', { name: 'Open right panel', exact: true });
+      await reopen.waitFor();
+      assert.equal(await reopen.getAttribute('aria-expanded'), 'false');
+      assert.deepEqual(await menu.boundingBox(), anchor);
+      if (mobile) await reopen.tap();
+      else await reopen.press('Enter');
+      await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      const openEntry = await page.evaluate(() => history.state.workbench);
+      const close = panel.getByRole('button', { name: 'Close Workspace Markdown' });
+      if (mobile) await close.tap();
+      else await close.press('Enter');
+      await panel.waitFor({ state: 'hidden' });
+      await toggle.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement.id === 'detail-name');
+      await page.waitForFunction((reference) => history.state.workbench !== reference, openEntry);
+      await page.goForward();
+      assert.equal(await panel.isVisible(), false);
+      assert.equal(await toggle.isVisible(), false);
+      assert.equal(await terminal.isVisible(), true);
+      assert.deepEqual(errors, []);
+    } finally { await harness.context.close(); }
+  }
+});
+
 test('right panel tabs support middle click and scoped tab actions', { skip: !playwright, timeout: 25_000 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const harness = await browserFixture(browser, origin);
@@ -796,8 +847,15 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
 
   const sibling = await harness.page();
   await openChat(sibling.page, origin);
+  await page.locator('#messages').getByRole('link', { name: 'Workspace Markdown', exact: true }).click();
+  await page.locator('#link-panel').getByRole('heading', { name: 'File preview' }).waitFor();
+  await page.locator('#close-link-panel').click();
+  const reopen = page.getByRole('button', { name: 'Open right panel', exact: true });
+  await reopen.waitFor();
   harness.session('offline');
   await page.locator('#connection-overlay').waitFor({ timeout: 12_000 });
+  assert.equal(await reopen.isVisible(), true);
+  assert.equal(await sibling.page.locator('#toggle-link-panel').isVisible(), false);
   assert.equal(await page.locator('#chat-input').inputValue(), 'Private draft');
   assert.ok(await page.evaluate((key) => localStorage.getItem(key), expansionKey));
   assert.equal(await page.locator('#messages').getByText('Private response').count(), 1);
@@ -805,6 +863,9 @@ test('browser keeps drafts across refresh and outages, and clears every signed-i
 
   harness.session('valid');
   await page.locator('#connection-overlay').waitFor({ state: 'hidden' });
+  await reopen.click();
+  await page.locator('#link-panel').getByRole('heading', { name: 'File preview' }).waitFor();
+  await page.locator('#close-link-panel').click();
   const viewerButton = page.locator('#draft-images .image-preview');
   await viewerButton.press('Enter');
   await page.locator('.image-viewer[open]').waitFor();

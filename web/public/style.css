@@ -400,6 +400,7 @@ a.kanban-task-source { color: var(--accent); }
   border: 1px solid var(--outline); border-radius: 7px; background: var(--paper); color: var(--ink); font-size: 14px;
 }
 .preview-toggle { position: relative; flex: none; }
+.workspace[data-module="agents"] .detail-bar .preview-toggle[hidden] { display: inline-flex !important; visibility: hidden; }
 .detail-bar .preview-toggle[aria-expanded="true"] { color: var(--accent); }
 .preview-toggle[data-tool-pending][aria-expanded="false"]::after {
   position: absolute; inset-block-start: 3px; inset-inline-end: 3px;

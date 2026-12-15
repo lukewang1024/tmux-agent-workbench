@@ -8,7 +8,7 @@ import { refreshDiagramFigures } from './mermaid-preview.js?v=WORKBENCH_CACHE_VE
 
 export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getMode, readFile, downloadFile, mountTerminal,
   fullScreen, onVisibilityChange = () => {}, onTerminalChange = () => {}, onLayoutChange = () => {},
-  onKeydown, onTabMenu, onUnauthorized, onHold, onTabsChange = () => {}, favoriteFocus, workspaceWelcome }) {
+  onKeydown, onTabMenu, onUnauthorized, onHold, onTabsChange = () => {}, canToggleAgent, agentFocus, favoriteFocus, workspaceWelcome }) {
   const part = (id) => panel.querySelector('#' + id);
   const backButton = part('back-link-panel');
   const closeButton = part('close-link-panel');
@@ -31,8 +31,12 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   const docked = () => view === favoriteView && !fullScreen.matches;
 
   function paintToggle() {
-    if (view === favoriteView) toggle.hidden = docked() || tabs.size === 0;
     const hasTools = view === agentView && tools.size > 0;
+    const hidden = view === favoriteView ? docked() || tabs.size === 0
+      : !canToggleAgent() || !(tabs.size || hasTools);
+    const lostAgentFocus = hidden && view === agentView && document.activeElement === toggle;
+    toggle.hidden = hidden;
+    if (lostAgentFocus) agentFocus().focus({ preventScroll: true });
     toggle.setAttribute('aria-expanded', String(visible));
     toggle.toggleAttribute('data-tool-pending', hasTools);
     const label = t(visible ? 'closeRightPanel' : hasTools ? 'openRightPanelWithTerminal' : 'openRightPanel');
@@ -80,18 +84,20 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       }
     }
     tabBar.render(tabs, view.selected);
-    if (view === favoriteView) paintToggle();
+    paintToggle();
     onTabsChange();
   }
 
   function focusOpener() {
     const { opener } = view;
     const focus = opener?.isConnected && !opener.hidden && !opener.disabled && opener.getClientRects().length ? opener
-      : view === favoriteView ? favoriteFocus(opener) : toggle;
+      : view === favoriteView ? favoriteFocus(opener) : toggle.hidden ? agentFocus() : toggle;
     focus.focus({ preventScroll: true });
   }
 
   function restore(open, returnFocus = false) {
+    if (open && !tabs.size && view === agentView) restoreToolTabs();
+    open = open && tabs.size > 0;
     if (!open && !visible && transition && returnFocus) return;
     const wasVisible = visible;
     visible = open;
@@ -124,7 +130,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
         onTabsChange();
         if (wasVisible && returnFocus) focusOpener();
       }
-      if (wasVisible && returnFocus && animate) {
+      if (wasVisible && returnFocus && animate && tabs.size) {
         panel.inert = true;
         const closing = panel.animate([rest, away], { duration: 130, easing: 'ease-in', fill: 'forwards' });
         transition = closing;
@@ -247,11 +253,15 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     announcedTerminals.add(key);
   }
 
+  function restoreToolTabs() {
+    for (const [key, source] of tools) addTerminal(key, source);
+    if (!view.selected) view.selected = tools.keys().next().value || '';
+  }
+
   function syncTerminals(context, node, panes, { autoOpen = false } = {}) {
     const changedOwner = context !== terminalOwner;
     terminalOwner = context;
     tools = new Map(panes.map((pane) => ['tool:' + node + '/' + pane.key, { kind: 'terminal', node, pane, tool: true }]));
-    paintToggle();
     let changed = false;
     for (const [key, tab] of tabs) {
       if (tab.source.kind !== 'terminal' || (tab.source.tool ? tools.has(key) : !changedOwner)) continue;
@@ -274,7 +284,10 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
         if (changedOwner) restore(false);
         else close();
       } else if (visible) rememberTerminal();
-    } else if (visible) tabs.get(view.selected)?.terminal?.refreshPicker?.();
+    } else {
+      paintToggle();
+      if (visible) tabs.get(view.selected)?.terminal?.refreshPicker?.();
+    }
   }
 
   function openTerminal(node, pane, { context, label, trigger, takeInput = false, restoring = false } = {}) {
@@ -345,15 +358,13 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
   }
 
   toggle.addEventListener('click', () => {
+    if (toggle.hidden) return;
     view.opener = toggle;
     if (visible) {
       close();
       return;
     }
-    if (view === agentView) {
-      for (const [key, source] of tools) addTerminal(key, source);
-      if (!view.selected) view.selected = tools.keys().next().value || '';
-    } else if (!tabs.size) return;
+    if (view === agentView) restoreToolTabs();
     show();
     if (view === favoriteView) tabBar.focusCurrent();
   });

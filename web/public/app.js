@@ -341,6 +341,8 @@ rightPanel = mountRightPanel(rightPanelElement, previewToggle, {
   mountTerminal: mountChatTerminal,
   onTerminalChange: rememberPanelTerminal,
   onTabsChange: favorites.previewChanged,
+  canToggleAgent: () => route === 'agents' && Boolean(active),
+  agentFocus: () => byId(active && (opened || !mobile.matches) ? 'detail-name' : 'list-heading'),
   favoriteFocus: favorites.focusTarget,
 });
 const workspaceDetail = mountWorkspaceDetail(detailElement, { back, close: closeWorkspaceDetail });
@@ -2563,7 +2565,6 @@ function paintDetail() {
   paintInteractiveTerminals();
   workspaceDetail.show(Boolean(active));
   byId('new-shell').hidden = route !== 'sessions' || !opened || !active?.pane;
-  previewToggle.hidden = route !== 'agents' || !active;
   const empty = byId('detail-empty');
   byId('chat').hidden = !(route === 'agents' && supportsChat());
   paintMessageSelection();
