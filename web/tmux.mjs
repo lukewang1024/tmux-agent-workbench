@@ -2594,7 +2594,7 @@ export class LocalNode {
   }
 
   async screen(watch, current) {
-    current ??= await this.verify(watch.pane, undefined, watch.sidePanel, true);
+    current ??= await this.verify(watch.pane, undefined, true, true);
     const capture = ['capture-pane', '-p', '-e', '-t', current.pane];
     let text;
     if (current.terminalMode && this.modeCapture !== false) {
@@ -2673,7 +2673,7 @@ export class LocalNode {
     let panelResizable;
     if (Date.now() - watch.checked >= 1200) {
       watch.checked = Date.now();
-      const current = await this.verify(watch.pane, undefined, watch.sidePanel, true);
+      const current = await this.verify(watch.pane, undefined, true, true);
       const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols
         || current.terminalMode !== watch.pane.terminalMode;
       if (current.panelResizable !== watch.pane.panelResizable) panelResizable = current.panelResizable;
@@ -2737,11 +2737,11 @@ export class LocalNode {
 
   async watchResize(id, cols, rows) {
     const watch = this.watchFor(id);
-    const pane = await this.verify(watch.pane, undefined, watch.sidePanel);
+    const pane = await this.verify(watch.pane, undefined, true);
     if (!Number.isInteger(cols) || !Number.isInteger(rows)
          || cols < 24 || cols > 360 || rows < 6 || rows > 160) return {};
     const resize = ['resize-window', '-t', pane.window, '-x', String(cols), '-y', String(rows)];
-    if (watch.sidePanel) {
+    {
       if (!pane.panelResizable || (pane.cols === cols && pane.rows === rows)) return {};
       // resize-window switches tmux to manual sizing. Reapply the prior policy
       // so a client that later attaches can size the window normally.
@@ -2753,9 +2753,6 @@ export class LocalNode {
       // Recheck in tmux's command queue in case a client attached or the
       // window was split while the browser's resize was in flight.
       await this.tmux(['if-shell', '-F', '-t', pane.pane, panelResizeAllowed, [...resize, ';', ...restore].join(' ')]);
-      watch.checked = 0;
-    } else if (pane.resizable) {
-      await this.tmux(resize);
       watch.checked = 0;
     }
     return {};

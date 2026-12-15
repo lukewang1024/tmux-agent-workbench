@@ -8,10 +8,12 @@ import { mountTerminalZoom } from './terminal-zoom.js?v=WORKBENCH_CACHE_VERSION'
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
 const minimumColumns = 24;
-const mobileColumns = 28;
+const mobileColumns = 24;
+const minimumMobileFontSize = 11;
 const minimumRows = 6;
 const scrollbarWidth = 14;
-const measurement = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1).getContext('2d') : undefined;
+const measurement = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1).getContext('2d')
+  : document.createElement('canvas').getContext('2d');
 const physicalKeys = new Map([
   ['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowLeft', '←'], ['ArrowRight', '→'],
   ['Escape', 'Esc'], [' ', 'Space'],
@@ -30,8 +32,10 @@ function cellDimensions(xterm, size) {
   if (!measurement) return;
   // Use the DOM renderer's font sample and pixel rounding.
   measurement.font = size + 'px ' + xterm.options.fontFamily;
-  const { width, fontBoundingBoxAscent, fontBoundingBoxDescent } = measurement.measureText('W');
-  const height = Math.ceil((fontBoundingBoxAscent + fontBoundingBoxDescent) * devicePixelRatio);
+  const { width, fontBoundingBoxAscent, fontBoundingBoxDescent, actualBoundingBoxAscent, actualBoundingBoxDescent } = measurement.measureText('W');
+  const ascent = fontBoundingBoxAscent ?? actualBoundingBoxAscent ?? size;
+  const descent = fontBoundingBoxDescent ?? actualBoundingBoxDescent ?? size * .2;
+  const height = Math.ceil((ascent + descent) * devicePixelRatio);
   if (width > 0 && height > 0) return { width, height: height / devicePixelRatio };
 }
 
@@ -87,6 +91,7 @@ export class TerminalView {
   #keys;
   #links;
   #fitButton;
+  #widthHint;
   #fullscreenButton;
   #options;
   #root;
@@ -95,6 +100,11 @@ export class TerminalView {
     this.#options = options;
     this.#root = root;
     this.#screen = root.querySelector('[data-terminal-screen]');
+    this.#widthHint = document.createElement('p');
+    this.#widthHint.className = 'terminal-width-hint';
+    this.#widthHint.setAttribute('role', 'status');
+    this.#widthHint.hidden = true;
+    this.#screen.before(this.#widthHint);
     this.#status = root.querySelector('[data-terminal-state]');
     this.#control = root.querySelector('[data-terminal-control]');
     this.#links = root.querySelector('[data-terminal-links]');
@@ -218,7 +228,18 @@ export class TerminalView {
     xterm.open(current.surface);
     current.grid = xterm.element.querySelector('.xterm-screen');
     if (this.#links) mountTerminalLinks(xterm, this.#options.openLink, this.#options.translate('terminalLinkFollow'));
-    current.viewport = new TerminalViewport(xterm);
+    current.viewport = new TerminalViewport(xterm, {
+      lastVisibleRow: () => {
+        if (!this.#screen.hasAttribute('data-fixed-grid') || this.#screen.hasAttribute('data-zoomed')) return xterm.rows - 1;
+        const screen = this.#screen.getBoundingClientRect();
+        const grid = current.grid.getBoundingClientRect();
+        const rowHeight = grid.height / xterm.rows;
+        return rowHeight ? Math.floor((screen.top + this.#screen.clientTop + this.#screen.clientHeight - grid.top) / rowHeight + .001) - 1 : xterm.rows - 1;
+      },
+      follow: () => {
+        if (this.#screen.hasAttribute('data-fixed-grid') && !this.#screen.hasAttribute('data-zoomed')) this.#screen.scrollTop = this.#screen.scrollHeight;
+      },
+    });
     xterm.onData((data) => {
       if (this.#current !== current) return;
       if (current.pastingClipboard) this.#writeKeys(data, { literal: true });
@@ -236,7 +257,11 @@ export class TerminalView {
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.events = new AbortController();
     mountTerminalZoom(this.#screen, () => current.magnification,
-      (size, point, previous) => this.#zoom(current, size, point, previous), current.events.signal);
+      (size, point, previous) => this.#zoom(current, size, point, previous), current.events.signal,
+      (pixels) => {
+        const rowHeight = current.grid.offsetHeight / current.xterm.rows;
+        if (rowHeight) current.xterm.scrollLines(Math.sign(pixels) * Math.max(1, Math.round(Math.abs(pixels) / rowHeight)));
+      }, () => current.viewport.observe());
     current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
     window.addEventListener('resize', () => this.#scheduleFit(current), { signal: current.events.signal });
@@ -252,6 +277,8 @@ export class TerminalView {
     this.#fullscreen(false);
     this.#fitButton.hidden = true;
     this.#screen.removeAttribute('data-zoomed');
+    this.#screen.removeAttribute('data-fixed-grid');
+    this.#widthHint.hidden = true;
     this.#keys.update(false);
     this.#form.hidden = true;
     this.#form.parentElement.hidden = true;
@@ -276,7 +303,7 @@ export class TerminalView {
     clearTimeout(current.retry);
     this.#finishRelease(current, false);
     current.ready = current.writable = current.taking = false;
-    current.panelResizable = false;
+    current.panelResizable = undefined;
     current.control = current.canControl = undefined;
     current.requestedSize = undefined;
     this.#paint('connecting');
@@ -289,8 +316,14 @@ export class TerminalView {
     socket.addEventListener('message', (event) => {
       if (this.#current !== current || current.socket !== socket) return;
       const packet = JSON.parse(event.data);
-      if (Object.hasOwn(packet, 'control')) current.control = packet.control;
-      if (typeof packet.canControl === 'boolean') current.canControl = packet.canControl;
+      if (Object.hasOwn(packet, 'control')) {
+        current.control = packet.control;
+        this.#scheduleFit(current);
+      }
+      if (typeof packet.canControl === 'boolean') {
+        current.canControl = packet.canControl;
+        this.#scheduleFit(current);
+      }
       if (packet.error) {
         if (!packet.action || packet.action === 'take') {
           current.taking = false;
@@ -448,17 +481,40 @@ export class TerminalView {
     }
     const { surface, fit, xterm } = current;
     if (!surface.clientWidth || !surface.clientHeight) return;
-    const resizable = this.#options.sidePanel ? current.panelResizable : current.resizable;
-    const canResize = current.ready && resizable && current.writable && !current.release && this.#options.available();
     const mobile = this.#options.mobile.matches;
+    const resizable = typeof current.panelResizable === 'boolean' ? current.panelResizable
+      : (!mobile && !this.#options.sidePanel && current.resizable);
+    let canResize = current.ready && resizable && current.writable && !current.release && this.#options.available();
     const normalFontSize = this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize;
-    const key = [surface.clientWidth, surface.clientHeight, xterm.cols, xterm.rows, devicePixelRatio, canResize, mobile].join('/');
+    const padding = getComputedStyle(this.#screen);
+    const available = { clientWidth: this.#screen.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight),
+      clientHeight: this.#screen.clientHeight - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom) };
+    const minimum = mobile && canResize && gridCapacity({ surface: available, xterm }, minimumMobileFontSize);
+    const tooSmall = minimum && (minimum.cols < mobileColumns || minimum.rows < minimumRows);
+    if (tooSmall) canResize = false;
+    const fixedMobile = current.ready && mobile && !canResize;
+    const hint = tooSmall ? 'terminalWidthTooSmall' : current.canControl === false ? 'terminalWidthViewOnly'
+      : current.panelResizable === false ? 'terminalWidthShared'
+      : current.panelResizable === undefined && (mobile || this.#options.sidePanel || !current.resizable)
+        ? 'terminalWidthUnavailable' : current.control === 'busy' ? 'terminalWidthBusy'
+          : current.control && !current.writable ? 'terminalWidthTakeControl' : 'terminalWidthEnableInput';
+    this.#widthHint.hidden = !fixedMobile;
+    if (fixedMobile) this.#widthHint.textContent = this.#options.translate(hint);
+    this.#screen.toggleAttribute('data-fixed-grid', fixedMobile);
+    if (!fixedMobile) {
+      surface.style.removeProperty('width');
+      surface.style.removeProperty('height');
+    }
+    const key = [this.#screen.clientWidth, this.#screen.clientHeight, surface.clientWidth, surface.clientHeight,
+      xterm.cols, xterm.rows, devicePixelRatio, canResize, mobile].join('/');
     if (current.fitKey !== key) {
       current.fitKey = key;
       current.fitTarget = undefined;
       current.viewport.layoutChanging();
       let fontSize = normalFontSize;
-      if (!canResize) {
+      if (fixedMobile) {
+        fontSize = normalFontSize;
+      } else if (!canResize) {
         if (!cellDimensions(xterm, 20)) xterm.options.lineHeight = 1;
         fontSize = fitGridFont(current, xterm.cols, xterm.rows, 20);
       } else {
@@ -486,7 +542,7 @@ export class TerminalView {
       }
       setFontSize(xterm, fontSize);
       let lineHeight = 1;
-      if (!canResize && (mobile || xterm.rows >= 24)) {
+      if (!canResize && !fixedMobile && xterm.rows >= 24) {
         let cell = cellDimensions(xterm, fontSize);
         if (!cell) {
           xterm.options.lineHeight = 1;
@@ -503,6 +559,7 @@ export class TerminalView {
       }
       xterm.options.lineHeight = lineHeight;
     }
+    if (fixedMobile) this.#sizeZoomSurface(current);
     const dimensions = canResize && current.fitTarget;
     if (!dimensions) return;
     const { cols, rows } = dimensions;

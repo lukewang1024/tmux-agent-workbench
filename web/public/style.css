@@ -759,9 +759,12 @@ a.kanban-task-source { color: var(--accent); }
 .sheet-row .terminal-link-choice { white-space: normal; overflow-wrap: anywhere; }
 .side-terminal-error { margin: 0; }
 .terminal-screen { flex: 1; min-width: 0; min-height: 0; margin: 0; overflow: clip; padding: 5px; touch-action: pan-x pan-y; }
+.terminal-screen[data-fixed-grid] { overflow: auto; overscroll-behavior: contain; touch-action: none; }
+.terminal-width-hint { flex: none; margin: 0; padding: 5px 8px; font-size: 12px; line-height: 1.3; color: var(--terminal-ink); }
+.terminal-width-hint[hidden] { display: none; }
 .terminal-screen[data-zoomed] { overflow: auto; overscroll-behavior: contain; touch-action: none; }
 .terminal-surface { width: 100%; height: 100%; }
-.terminal-screen[data-zoomed] > .terminal-surface { min-width: 100%; min-height: 100%; }
+.terminal-screen:is([data-zoomed], [data-fixed-grid]) > .terminal-surface { min-width: 100%; min-height: 100%; }
 .terminal-screen .xterm {
   --terminal-glyph-overhang: max(10px, 3.5em);
   width: 100%; height: 100%; padding-inline-end: var(--terminal-glyph-overhang);

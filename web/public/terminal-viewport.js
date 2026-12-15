@@ -35,18 +35,28 @@ function resolveLine(buffer, anchor, cols) {
 export class TerminalViewport {
   #anchor;
   #frame;
+  #lastOffset;
 
-  constructor(terminal) {
+  constructor(terminal, view = {}) {
     this.terminal = terminal;
+    this.view = view;
   }
+
+  #offset() {
+    const row = this.view.lastVisibleRow?.();
+    return Number.isFinite(row) ? Math.max(0, Math.min(this.terminal.rows - 1, row)) : this.terminal.rows - 1;
+  }
+
+  observe() { this.#lastOffset = this.#offset(); }
 
   #capture() {
     const { terminal } = this;
     const buffer = terminal.buffer.active;
-    if (buffer.viewportY === buffer.baseY) {
+    const visibleOffset = this.#lastOffset ?? this.#offset();
+    if (buffer.viewportY === buffer.baseY && visibleOffset === terminal.rows - 1) {
       return { follow: true, type: buffer.type };
     }
-    const last = Math.min(buffer.length - 1, buffer.viewportY + terminal.rows - 1);
+    const last = Math.min(buffer.length - 1, buffer.viewportY + visibleOffset);
     if (last < 0) return;
     let start = last;
     while (start > 0 && buffer.getLine(start)?.isWrapped) start--;
@@ -74,18 +84,22 @@ export class TerminalViewport {
     const anchor = this.#anchor;
     this.#anchor = undefined;
     if (anchor?.type === buffer.type) {
-      if (anchor.follow) scrollToLine(terminal, buffer.baseY);
-      else {
+      if (anchor.follow) {
+        scrollToLine(terminal, buffer.baseY);
+        this.view.follow?.();
+      } else {
         const line = resolveLine(buffer, anchor, terminal.cols);
-        if (line >= 0) scrollToLine(terminal, Math.max(0, Math.min(buffer.baseY, line - terminal.rows + 1)));
+        if (line >= 0) scrollToLine(terminal, Math.max(0, Math.min(buffer.baseY, line - this.#offset())));
       }
     }
+    this.observe();
     anchor?.marker?.dispose();
   }
 
   reset() {
     this.#anchor?.marker?.dispose();
     this.#anchor = undefined;
+    this.#lastOffset = undefined;
     cancelAnimationFrame(this.#frame);
   }
 }

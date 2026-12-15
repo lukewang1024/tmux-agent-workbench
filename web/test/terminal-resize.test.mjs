@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { LocalNode } from '../tmux.mjs';
+
+test('terminal resize preserves linked and split tmux windows', { timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-resize-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const paneId = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'first', '-x', '100', '-y', '35', '/bin/sh');
+  const window = await tmux('display-message', '-p', '-t', paneId, '#{window_id}');
+  await tmux('new-session', '-d', '-s', 'second', '/bin/sh');
+  await tmux('link-window', '-s', window, '-t', 'second:');
+  const pane = (await local.panes()).find((item) => item.pane === paneId && item.session !== undefined);
+  const opened = await local.watchOpen(pane.key, false);
+  assert.equal(opened.panelResizable, false);
+  await local.watchResize(opened.watch, 40, 20);
+  assert.equal(await tmux('display-message', '-p', '-t', paneId, '#{pane_width} #{pane_height}'), '100 35');
+  await tmux('unlink-window', '-t', 'second:' + window);
+  await local.watchResize(opened.watch, 40, 20);
+  assert.equal(await tmux('display-message', '-p', '-t', paneId, '#{pane_width} #{pane_height}'), '40 20');
+  const sibling = await tmux('split-window', '-dPF', '#{pane_id}', '-t', paneId, '/bin/sh');
+  const before = await tmux('display-message', '-p', '-t', paneId, '#{window_width} #{window_height}');
+  await local.watchResize(opened.watch, 60, 25);
+  assert.equal(await tmux('display-message', '-p', '-t', paneId, '#{window_width} #{window_height}'), before);
+  assert.equal(await tmux('display-message', '-p', '-t', sibling, '#{pane_id}'), sibling);
+  local.watchClose(opened.watch);
+});
