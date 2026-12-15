@@ -22,6 +22,9 @@ const maxHistoryImage = 1024 * 1024;
 const selectedSkillKind = 'skills.selected_skill_instructions';
 const turnAbortedKind = 'generic.turn_aborted';
 const turnAbortedBlock = /^<turn_aborted>\r?\n([\s\S]+)\r?\n<\/turn_aborted>$/;
+const hookPromptHeader = /^<hook_prompt hook_run_id="([^"<>\p{Cc}]+)">/u;
+const hookPromptEnd = '</hook_prompt>';
+const hookPromptEntities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 const selectedSkillHeader = /^<skill>\r?\n<name>([^<>\r\n]{1,160})<\/name>\r?\n<path>[^<>\r\n]+<\/path>\r?\n/;
 const selectedSkillEnd = '\n</skill>';
 // Even text that expands sixfold under JSON escaping fits the paired-node reply.
@@ -557,12 +560,32 @@ function selectedSkill(text) {
   return { name, start: header[0].length, end: clean.length - selectedSkillEnd.length };
 }
 
+function codexHookPrompt(content, parts, time) {
+  const metadata = content.internal_chat_message_metadata_passthrough?.content_item_metadata;
+  const provenance = Array.isArray(metadata) && metadata.length === 1 && metadata[0]?.provenance;
+  const part = parts[0];
+  // The rollout marks the hook on the content item. The wrapper alone can be pasted or quoted.
+  if (content.role !== 'user' || parts.length !== 1 || provenance?.type !== 'harness' || provenance.hook !== true
+      || part?.type !== 'input_text' || typeof part.text !== 'string') return null;
+  const header = hookPromptHeader.exec(part.text);
+  if (!header || !part.text.endsWith(hookPromptEnd)) return null;
+  const decodeEntity = (text) => text.replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => hookPromptEntities[name]);
+  const text = decodeEntity(part.text.slice(header[0].length, -hookPromptEnd.length));
+  if (!text.trim()) return null;
+  return { role: 'workbench', text: text.slice(0, 32_000), time,
+    workbench: { kind: 'hookPrompt', runId: decodeEntity(header[1]) } };
+}
+
 function visibleMessage(row, format, includeSkills) {
   const content = row?.payload;
   if (row?.type !== 'response_item' || content?.type !== 'message'
       || !['user', 'assistant'].includes(content.role)) return null;
-  const images = imageItems(content, format).length;
   const parts = Array.isArray(content.content) ? content.content : [];
+  if (format == null || format === 'codex') {
+    const hook = codexHookPrompt(content, parts, row.timestamp);
+    if (hook) return hook;
+  }
+  const images = imageItems(content, format).length;
   // Codex records selected skill instructions as user content. Use its
   // per-part provenance so a user-pasted <skill> example stays visible.
   const userKinds = userContentKinds(content, parts);

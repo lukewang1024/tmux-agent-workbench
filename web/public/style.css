@@ -580,6 +580,9 @@ a.kanban-task-source { color: var(--accent); }
 #history > .confirmation-context-card { flex: none; width: min(100%, 710px); margin-inline: auto; }
 .confirmation-context-title { margin-block-end: 3px; color: var(--ink); font-size: 13px; }
 .workbench-notice { --workbench-notice-line: var(--terminal-ansi-6); }
+.hook-prompt-body { white-space: pre-wrap; }
+.hook-prompt-run { margin-block-start: 4px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.hook-prompt-run summary { cursor: pointer; }
 .workbench-field-label { display: block; color: var(--muted); font-size: 11px; font-weight: 600; }
 .workbench-confirmation-question { margin-block: 4px 8px; }
 .task-notice-title { display: block; color: var(--ink); font-weight: 680; }

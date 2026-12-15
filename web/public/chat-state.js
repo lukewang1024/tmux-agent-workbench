@@ -97,6 +97,9 @@ export function workbenchMessage(message, direction, agents, t) {
   if (kind === 'task' && Number.isSafeInteger(metadata.id) && metadata.id > 0
       && typeof metadata.title === 'string' && metadata.title) return metadata;
   if (kind === 'confirmation') return metadata;
+  if (kind === 'hookPrompt' && typeof metadata.runId === 'string' && metadata.runId) {
+    return { kind: 'notice', labelKey: 'workbenchCodexHookPrompt', runId: metadata.runId };
+  }
   if (kind === 'turnInterrupted') return { kind, labelKey: 'workbenchTurnInterrupted' };
   if (kind === 'watch' && !(typeof metadata.title === 'string' && metadata.title)) return null;
   if (Object.hasOwn(noticeLabels, kind)) return {

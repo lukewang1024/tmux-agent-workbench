@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7128,6 +7128,80 @@ test('Codex renders a native turn interruption as a system card and leaves paste
   }
 });
 
+test('Codex Hook prompts render in history and arrive through polling without reclassifying pasted prompts', {
+  skip: !playwright, timeout: 25_000,
+}, async (t) => {
+  const agent = { id: 'hook', title: 'Hook fixture', kind: 'codex', state: 'working', chat: true,
+    thread: randomUUID(), pane: { key: '1.2.3.4', session: '$2', window: '@3', pane: '%4' } };
+  const directory = await mkdtemp(join(tmpdir(), 'workbench-hook-prompt-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = join(directory, 'rollout.jsonl');
+  const runId = 'stop:2:/fixture/' + 'long-name-'.repeat(14) + '/hooks.json';
+  const wrap = (text) => `<hook_prompt hook_run_id="${runId}">${text}</hook_prompt>`;
+  const raw = 'First line\r\n\r\n  &lt;img src=&quot;https://example.invalid/hook.png&quot;&gt; &amp;lt;\r\nLast line';
+  const body = 'First line\r\n\r\n  <img src="https://example.invalid/hook.png"> &lt;\r\nLast line';
+  const prompt = (text, provenance, role = 'user', content = [{ type: 'input_text', text }]) => ({
+    type: 'response_item', timestamp: '2026-12-15T06:00:24Z', payload: {
+      type: 'message', role, content, internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ['unknown'], ...(provenance && { content_item_metadata: [{ provenance }] }),
+      },
+    },
+  });
+  const hook = { type: 'harness', hook: true };
+  const pasted = wrap('Pasted hook markup');
+  const quoted = '[Workbench quote v1: notice message 0]\n> ' + pasted
+    + '\n[/Workbench quote]\n\nQuestion about the quote';
+  const malformed = wrap('Malformed hook') + ' trailing text';
+  const records = [
+    { type: 'session_meta', payload: { id: agent.thread } },
+    prompt(pasted),
+    prompt(quoted, { type: 'user', hook: true }),
+    prompt(malformed, hook),
+    prompt(wrap('Assistant example'), hook, 'assistant'),
+    prompt('', hook, 'user', [{ type: 'input_text', text: pasted }, { type: 'input_text', text: 'Unrelated part' }]),
+    prompt(wrap(body), { type: 'harness', hook: 'true' }),
+    prompt(wrap(raw), hook),
+  ];
+  const jsonl = (row) => JSON.stringify(row) + '\n';
+  const history = new History(directory);
+  const { origin, browser } = await fixture(t, (method, args) => {
+    if (method === 'catalog') return { agents: [agent], snapshotAvailable: true };
+    if (method === 'history') return history.page(args.thread, args.before, { filename });
+    return {};
+  }, { locale: 'zh-CN' });
+
+  for (const mobile of [false, true]) {
+    await writeFile(filename, records.map(jsonl).join(''));
+    const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1240, height: 844 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(6500);
+    try {
+      await page.goto(origin + '/agents');
+      await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+      const cards = page.getByRole('article', { name: 'Codex Hook 提示', exact: true });
+      const content = cards.first().locator('.hook-prompt-body');
+      await content.waitFor();
+      assert.equal(await cards.count(), 1);
+      assert.equal(await content.textContent(), body);
+      assert.equal(await content.evaluate((node) => getComputedStyle(node).whiteSpace), 'pre-wrap');
+      assert.equal(await content.locator('a, img').count(), 0);
+      assert.equal(await page.locator('#messages .message.human').count(), 5);
+      assert.match(await page.locator('#messages .chat-quote-excerpt').innerText(), /<hook_prompt/);
+      await cards.first().locator('summary').click();
+      const run = cards.first().locator('.hook-prompt-run code');
+      assert.equal(await run.textContent(), runId);
+      assert.equal(await run.evaluate((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getBoundingClientRect().right <= node.closest('article').getBoundingClientRect().right;
+      }), true);
+      await appendFile(filename, jsonl(prompt(wrap('Arrived during the turn'), hook)));
+      await cards.getByText('Arrived during the turn', { exact: true }).waitFor();
+      assert.equal(await cards.count(), 2);
+    } finally { await page.close(); }
+  }
+});
+
 test('chat commands work from the keyboard, history preferences persist, and notices follow the palette', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -7996,6 +8070,7 @@ test('stopped direction history is read-only and stopped records are dismissed t
         { id: 15, role: 'workbench', text: 'Raw interruption text', workbench: { kind: 'turnInterrupted' } },
         { id: 16, role: 'workbench', text: 'The recorded answer', workbench: { kind: 'confirmation', question: 'What did you choose?' } },
         { id: 17, role: 'workbench', text: 'Generic notification body', workbench: { kind: 'system' } },
+        { id: 18, role: 'workbench', text: 'Archived hook prompt', workbench: { kind: 'hookPrompt', runId: 'stop:0:/fixture/hooks.json' } },
       ] } });
     }
     if (url.pathname === '/api/direction-roster/dismiss') {
@@ -8036,6 +8111,7 @@ test('stopped direction history is read-only and stopped records are dismissed t
         await confirmation.getByText('What did you choose?', { exact: true }).waitFor();
         await confirmation.getByText('The recorded answer', { exact: true }).waitFor();
         await sheet.getByRole('article', { name: 'Workbench message' }).getByText('Generic notification body').waitFor();
+        await sheet.getByRole('article', { name: 'Codex Hook prompt' }).getByText('Archived hook prompt').waitFor();
         await sheet.getByRole('button', { name: 'Load older messages' }).click();
         await sheet.getByRole('article', { name: 'User assignment' }).getByText('Assigned body').waitFor();
         await sheet.getByRole('link', { name: 'Parity task' }).waitFor();

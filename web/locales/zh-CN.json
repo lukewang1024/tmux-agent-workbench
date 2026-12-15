@@ -549,6 +549,8 @@
     "directionReportFrom": "来自",
     "workbenchUserAssignment": "用户指派",
     "workbenchSystemMessage": "工作台消息",
+    "workbenchCodexHookPrompt": "Codex Hook 提示",
+    "workbenchCodexHookRun": "Hook 运行 ID",
     "workbenchManagerTicket": "自动拆分票据",
     "workbenchAssignmentUpdate": "派单更新",
     "workbenchScopeUpdate": "范围更新",

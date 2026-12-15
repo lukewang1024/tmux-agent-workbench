@@ -552,6 +552,8 @@
     "directionReportFrom": "from",
     "workbenchUserAssignment": "User assignment",
     "workbenchSystemMessage": "Workbench message",
+    "workbenchCodexHookPrompt": "Codex Hook prompt",
+    "workbenchCodexHookRun": "Hook run ID",
     "workbenchManagerTicket": "Automatic split ticket",
     "workbenchAssignmentUpdate": "Assignment update",
     "workbenchScopeUpdate": "Scope update",

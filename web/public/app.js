@@ -3721,7 +3721,7 @@ function readableMessages(rows) {
     if (workbench) {
       const { label, fromLabel } = workbenchNoticeStyle(workbench);
       const heading = workbench.author ? [fromLabel || label, workbench.author].join(' ') : label;
-      return [heading, !workbench.headerLength && workbench.title,
+      return [heading, !workbench.headerLength && workbench.title, workbench.runId,
         workbenchNoticeText(workbench, row.text)].filter(Boolean).join('\n');
     }
     return row.quote
@@ -4415,6 +4415,10 @@ function paintWorkbenchHistoryCard(element, notice, row, { pick, linkSender } = 
     const body = make('div', 'message-content');
     body.append(question, answer);
     element.append(body);
+  } else if (notice.runId) {
+    const run = make('details', 'hook-prompt-run');
+    run.append(make('summary', '', t('workbenchCodexHookRun')), make('code', '', notice.runId));
+    element.append(make('div', 'message-content hook-prompt-body', row.text), run);
   } else {
     element.append(messageContent(workbenchNoticeText(notice, row.text), false));
   }
