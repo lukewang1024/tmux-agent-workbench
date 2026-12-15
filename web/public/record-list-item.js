@@ -1,5 +1,20 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
+export function recordStateBadge({ label, color }, { showLabel = false } = {}) {
+  const badge = make('span', 'record-state');
+  badge.style.setProperty('--state-color', color);
+  const dot = make('span', 'state-dot');
+  dot.setAttribute('aria-hidden', 'true');
+  badge.append(dot);
+  if (showLabel) {
+    badge.append(make('span', 'record-state-label', label));
+  } else {
+    badge.setAttribute('aria-hidden', 'true');
+    if (label) badge.dataset.tooltip = label;
+  }
+  return badge;
+}
+
 // A list can replace its rows while the user has focus in an action menu.
 // Capture the stable control key before removing the old invoker.
 export function preserveRecordListFocus(root, dismissMenu, fallback) {
@@ -57,14 +72,8 @@ export function recordListItem({
     }
     if (state) {
       row.style.setProperty('--state-color', state.color);
-      const badge = make('span', 'record-state');
-      badge.setAttribute('aria-hidden', 'true');
-      badge.append(make('span', 'state-dot'));
-      actions.append(badge);
-      if (state.label) {
-        badge.dataset.tooltip = state.label;
-        primary.append(make('span', 'sr-only', state.label));
-      }
+      actions.append(recordStateBadge(state));
+      if (state.label) primary.append(make('span', 'sr-only', state.label));
     }
     row.append(actions);
     menu?.(row, actions);

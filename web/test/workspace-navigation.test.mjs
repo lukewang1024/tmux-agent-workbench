@@ -6235,6 +6235,10 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       const choices = page.locator('#overlay .direction-chat-row');
       assert.equal(await choices.count(), 3);
       assert.match(await choices.and(page.locator('[aria-current="true"]')).innerText(), /1: Claude Code.*Current window/s);
+      await choices.and(page.getByRole('button', { name: /1: Claude Code Idle/ })).waitFor();
+      const terminalChoice = choices.and(page.getByRole('button', { name: '3: Build shell Open terminal', exact: true }));
+      await terminalChoice.waitFor();
+      assert.equal(await terminalChoice.locator('.record-state').count(), 0);
       await click(choices.getByText('2: OpenCode', { exact: true }));
       await page.locator('#detail-name').getByText(opencode.title, { exact: true }).waitFor();
       const chatUrl = page.url();
@@ -6261,6 +6265,115 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
       await page.reload();
       await terminal.and(page.locator(`[data-target="local/${opencode.pane.key}"]`)).waitFor();
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  }
+});
+
+test('the conversation switcher reflects Sidebar statuses on the hosting machine while open', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const direction = randomUUID();
+  const pane = (index, markers) => ({
+    key: '1.2.' + index + '.4', session: '$2', window: '@3', pane: '%' + index, index, direction, ...markers,
+  });
+  const owner = { id: 'owner', title: 'Parent direction', kind: 'claude', state: 'idle', direction,
+    pane: pane(3, { directionExpert: true }), expert: true, chat: true };
+  const hosted = { ...owner, id: 'hosted', title: 'Hosted Executor', state: 'working', expert: false,
+    pane: pane(3, { directionSubowner: true, directionHostOwner: 'local' }) };
+  const peerAgent = (index, title, state, markers) => ({
+    ...hosted, id: 'peer-agent-' + index, title, state,
+    pane: pane(index, { directionHostOwner: 'local', directionParent: hosted.pane.pane, ...markers }),
+  });
+  const reviewer = { ...peerAgent(4, 'Transfer reviewer', 'blocked', { directionTeamWorker: true }), blockedReason: 'hook_review' };
+  const finished = peerAgent(5, 'Finished Executor with a long title for the small-screen switcher',
+    'done', { directionSubowner: true, directionComplete: true });
+  const archived = { id: 'archive', title: 'Archived Executor', kind: 'claude', direction, state: 'done',
+    terminatedAt: Date.now(), parentPane: hosted.pane.pane };
+  const node = (id, name, agents, colors) => ({
+    id, name, agents, state: 'online', snapshotAvailable: true, sidebar: { colors },
+    sessions: [{ id: '$2', title: name, pane: agents[0].pane, windows: [{
+      id: '@3', panes: agents.map(({ pane }) => pane),
+    }] }],
+  });
+  const local = node('local', 'Owner machine', [owner], { idle: '#4466aa', working: '#aa2222' });
+  for (const mobile of [false, true]) {
+    const peer = node('peer', 'Hosting machine', [hosted, reviewer, finished], { working: '#cc8833', blocked: '#aa3355' });
+    let remote = { ...peer, terminatedAgents: [archived] };
+    let ownerMachine = local;
+    const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
+      viewport: mobile ? { width: 320, height: 680 } : { width: 1440, height: 900 } });
+    page.setDefaultTimeout(6500);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error));
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === '/api/session') return route.continue();
+      if (pathname === '/api/workspace') return route.fulfill({ json: { nodes: [ownerMachine, remote], sharedTasks: true } });
+      return route.fulfill({ json: { messages: [] } });
+    });
+    const act = (element) => mobile ? element.tap() : element.click();
+    const groups = page.locator('#groups');
+    const sidebarRow = (title) => groups.locator('.record-row').filter({ has: page.getByText(title, { exact: true }) });
+    const sheet = page.locator('#sheet-body');
+    const switcher = page.getByRole('button', { name: 'Switch conversation in Parent direction', exact: true });
+    const badgeColor = (row) => row.locator('.state-dot').evaluate((dot) => getComputedStyle(dot).backgroundColor);
+    try {
+      await page.goto(origin + '/agents');
+      await act(page.getByRole('button', { name: 'View options', exact: true }));
+      await act(page.getByRole('group', { name: 'Tree layout', exact: true })
+        .getByText('Separate tree for each machine', { exact: true }));
+      await act(sidebarRow(owner.title).locator('.direction-toggle'));
+      const hostedRow = sidebarRow(hosted.title);
+      await act(hostedRow.locator('.direction-toggle'));
+      await sidebarRow(archived.title).getByRole('button', { name: /Archived Executor.*Terminated/ }).waitFor();
+      await act(hostedRow.getByRole('button', { name: /Hosted Executor.*Working/ }));
+      if (mobile) await act(switcher);
+      else await switcher.press('Enter');
+      const current = sheet.getByRole('button', { name: /Hosted Executor Working.*Current conversation/ });
+      const blocked = sheet.getByRole('button', { name: /Transfer reviewer Blocked · Hook review/ });
+      await current.waitFor();
+      assert.equal(await current.getAttribute('aria-current'), 'true');
+      assert.equal(await badgeColor(current), 'rgb(204, 136, 51)');
+      assert.equal(await badgeColor(current), await badgeColor(hostedRow));
+      const done = sheet.getByRole('button', { name: /Finished Executor.* Done/ });
+      await done.waitFor();
+      assert.equal(await done.getByText('Done', { exact: true }).count(), 1);
+      assert.equal(await sheet.getByText(archived.title, { exact: true }).count(), 0);
+      if (mobile) {
+        const row = await done.boundingBox();
+        assert.ok(row.width <= 320 && row.height >= 43);
+      } else {
+        assert.equal(await current.evaluate((row) => row === document.activeElement), true);
+        await page.keyboard.press('End');
+        assert.equal(await blocked.evaluate((row) => row === document.activeElement), true);
+      }
+      remote = { ...remote, agents: [hosted, { ...reviewer, state: 'idle', blockedReason: undefined }, finished] };
+      const idle = sheet.getByRole('button', { name: /Transfer reviewer Idle/ });
+      await idle.waitFor();
+      if (mobile) await act(idle);
+      else {
+        assert.equal(await idle.evaluate((row) => row === document.activeElement), true);
+        await page.keyboard.press('Escape');
+        assert.equal(await switcher.evaluate((trigger) => trigger === document.activeElement), true);
+        await page.keyboard.press('Enter');
+        await page.keyboard.press('End');
+        await page.keyboard.press('Enter');
+      }
+      await page.locator('#detail-name').getByText(reviewer.title, { exact: true }).waitFor();
+      await act(switcher);
+      ownerMachine = { id: local.id, name: local.name, state: 'offline' };
+      await page.locator('#sheet-title').filter({ hasText: /^Switch conversation in Hosting machine$/ })
+        .waitFor({ state: 'attached' });
+      await idle.waitFor();
+      ownerMachine = local;
+      remote = { ...remote, catalogStale: true };
+      await sheet.getByRole('button', { name: /Transfer reviewer Snapshot delayed/ }).waitFor();
+      remote = { id: 'peer', name: peer.name, state: 'offline', terminatedAgents: [archived] };
+      await sheet.getByRole('button', { name: /Transfer reviewer/ }).waitFor({ state: 'hidden' });
+      await switcher.waitFor({ state: 'hidden' });
+      await groups.getByText('Offline', { exact: true }).waitFor();
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   }

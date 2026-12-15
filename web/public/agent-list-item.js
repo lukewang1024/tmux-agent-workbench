@@ -36,7 +36,7 @@ function disclosure(item, { t, sessionExpanded, teamExpanded, toggleSession, tog
 }
 
 export function agentListItem(item, options) {
-  const { t, key, current, sidebar, icon, state, color, pinnedSection, pinnedMember, open, mountMenu, dismissable } = options;
+  const { t, key, current, sidebar, icon, state, pinnedSection, pinnedMember, open, mountMenu, dismissable } = options;
   const role = agentRole(item);
   const name = item.worker?.direction ? item.worker.title : item.worker?.name || item.title;
   const title = agentRoleTitle(t, name, role);
@@ -60,7 +60,7 @@ export function agentListItem(item, options) {
     ].filter(Boolean).join(' '),
     openClass: 'agent-row',
     title, subtitle: meta, detail: item.exited && t('agentExited'), icon, open, current,
-    state: { label: state, color }, focusId,
+    state, focusId,
     expanded: item.sessionRecord && toggle ? options.sessionExpanded : undefined,
     disclosure: toggle && {
       control: toggle,

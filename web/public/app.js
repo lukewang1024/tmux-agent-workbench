@@ -4,7 +4,7 @@ import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_
 import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
-import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { preserveRecordListFocus, recordListItem, recordStateBadge } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQuestion } from './chat-question.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
@@ -265,6 +265,7 @@ const chatTerminalMinimumWidth = 360;
 const confirmationBoards = new Map();
 const activityTaskReads = new Map();
 let openChatActivity;
+let updateConversationSwitcher;
 let openKanbanBoard;
 let taskSelection;
 let taskDetails;
@@ -580,7 +581,7 @@ function setDisconnected(value) {
     rightPanel.closeTabPicker();
     toolDetails.close();
     if (pickerSheet.isOpen && !pickerDialog.open) pickerSheet.close();
-    if (mainSheet.isOpen && !overlay.open) mainSheet.close();
+    if (mainSheet.isOpen && (!overlay.open || updateConversationSwitcher)) mainSheet.close();
     placeConnectionOverlay();
     hideSuggestions();
   }
@@ -643,6 +644,7 @@ function pathWith(path, query) {
 
 function showSheet(title, contents, { navigation = false, wide = false, ...options } = {}) {
   closeChatActivity();
+  updateConversationSwitcher = undefined;
   workspaceSearch.close();
   pickerSheet.close();
   messageFilterSheet.close();
@@ -1094,6 +1096,15 @@ function stateToken(state, machine) {
   const index = machinePaletteIndexes.get(machine?.id);
   if (index === undefined || !Object.hasOwn(stateRoles, state)) return fallback;
   return 'var(--machine-' + index + '-' + state + ', ' + fallback + ')';
+}
+
+function recordState(item, machine) {
+  if (item.terminatedAt) return { label: t('agentTerminated'), color: 'var(--muted)' };
+  if (machine.state === 'offline') return { label: t('offline'), color: 'var(--muted)' };
+  if (machine.catalogStale) return { label: t('snapshotDelayed'), color: 'var(--muted)' };
+  const label = item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
+    ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason);
+  return { label, color: stateToken(item.state, machine) };
 }
 
 function withMachine(item, machine) {
@@ -2030,9 +2041,7 @@ function recordRow(item, machine, pinned, { pinnedSection = false, pinnedMember 
     icon: agentTag(item.kind, item.sessionRecord ? 'sessions' : 'terminal'),
     kindName: agentKindName(item.kind),
     dismissable: canWrite() && Boolean(item.terminatedAt),
-    state: item.terminatedAt ? t('agentTerminated') : item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
-      ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason),
-    color: item.terminatedAt ? 'var(--muted)' : stateToken(item.state, machine),
+    state: recordState(item, machine),
     sessionExpanded: sessions.has(key),
     teamExpanded: expandedTeams.has(teamKey),
     open: item.terminatedAt ? () => openTerminatedHistory(item, row.querySelector('.record-open'))
@@ -2424,6 +2433,10 @@ function paintConversationContext() {
     trigger.querySelector('span').textContent = chats.name;
     trigger.setAttribute('aria-label', switcherLabel(chats));
   }
+  if (updateConversationSwitcher && mainSheet.isMenu && mainSheet.invoker === trigger) {
+    if (show && !trigger.disabled) updateConversationSwitcher(chats);
+    else mainSheet.close();
+  }
 }
 
 function showConversationSwitcher() {
@@ -2433,34 +2446,77 @@ function showConversationSwitcher() {
   if (trigger.disabled || (!direction && (chats?.members.length || 0) < 2)) return;
   const from = activeKey;
   const originRoute = route;
-  const rows = chats.members.map((item) => {
-    const key = item.pane.key;
-    const current = key === chats.pane;
-    const detail = [
-      agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
-      item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && t('done'),
-      item.agent?.blockedReason === 'hook_review' && t('blockedHookReview'),
-      !item.chat && t('openTerminal'), current && t(chats.direction ? 'currentConversation' : 'currentWindow'),
-    ].filter(Boolean).join(' · ');
-    const row = choice(agentRoleTitle(t, item.title, item.role), detail, () => {
-      closeSheet();
-      const latest = conversationSwitcher();
-      if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
-      const target = latest.members.find((entry) => entry.pane.key === key);
-      if (!target) { toast(t(chats.direction ? 'directionChatUnavailable' : 'noSessionPane')); return; }
-      openDirectionMember(latest.machine, target);
-    });
-    row.classList.add('direction-chat-row');
-    row.setAttribute('aria-current', String(current));
-    if (current) row.append(glyph('check'));
-    return row;
+  const rows = new Map();
+  const sheetBody = byId('sheet-body');
+  const sheetTitle = byId('sheet-title');
+  const add = choice(t('addSubdirection'), '', () => {
+    const latest = conversationSwitcher();
+    const target = switcherDirection(latest);
+    if (target) showSubdirectionForm(target, trigger, latest.machine.id);
   });
-  if (direction) {
-    const add = choice(t('addSubdirection'), '', () => showSubdirectionForm(direction, trigger, chats.machine.id));
-    add.prepend(glyph('plus'));
-    rows.push(add);
+  add.prepend(glyph('plus'));
+
+  function render(currentChats) {
+    const { machine, members, pane, direction } = currentChats;
+    const nextRows = members.map((item) => {
+      const key = item.pane.key;
+      const current = key === pane;
+      let entry = rows.get(key);
+      if (!entry) {
+        const row = choice('', '', () => {
+          closeSheet();
+          const latest = conversationSwitcher();
+          if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
+          const target = latest.members.find((member) => member.pane.key === key);
+          if (!target) { toast(t(direction ? 'directionChatUnavailable' : 'noSessionPane')); return; }
+          openDirectionMember(latest.machine, target);
+        });
+        row.classList.add('direction-chat-row');
+        row.setAttribute('aria-current', String(current));
+        if (current) row.append(glyph('check'));
+        entry = { row };
+        rows.set(key, entry);
+      }
+      const title = agentRoleTitle(t, item.title, item.role);
+      const agent = item.agent || machine.agents?.find((agent) => agent.stale && !agent.exited
+        && agent.pane?.key === key && agent.pane.session === item.pane.session);
+      const state = agent && recordState(agent, machine);
+      const detail = [
+        agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
+        item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && state?.label !== t('done') && t('done'),
+        !item.chat && t('openTerminal'), current && t(direction ? 'currentConversation' : 'currentWindow'),
+      ].filter(Boolean).join(' · ');
+      const fingerprint = JSON.stringify([title, detail, state]);
+      if (entry.fingerprint !== fingerprint) {
+        entry.row.querySelector('.choice').textContent = title;
+        const subtitle = entry.row.querySelector('small');
+        subtitle.textContent = detail;
+        if (state) subtitle.prepend(recordStateBadge(state, { showLabel: true }), detail ? ' · ' : '');
+        entry.fingerprint = fingerprint;
+      }
+      return entry.row;
+    });
+    if (switcherDirection(currentChats)) nextRows.push(add);
+    return nextRows;
   }
-  actionSheet(switcherLabel(chats), rows, trigger, trigger);
+  actionSheet(switcherLabel(chats), render(chats), trigger, trigger);
+  updateConversationSwitcher = (latest) => {
+    if (route !== originRoute || activeKey !== from || latest.pane !== chats.pane) { mainSheet.close(); return; }
+    const title = switcherLabel(latest);
+    if (sheetTitle.textContent !== title) sheetTitle.textContent = title;
+    const next = render(latest);
+    const focused = document.activeElement;
+    const focusWasInList = sheetBody.contains(focused);
+    const keep = new Set(next);
+    for (const row of [...sheetBody.children]) if (!keep.has(row)) row.remove();
+    next.forEach((row, index) => {
+      if (sheetBody.children[index] !== row) sheetBody.insertBefore(row, sheetBody.children[index] || null);
+    });
+    if (focusWasInList && document.activeElement !== focused) {
+      (keep.has(focused) ? focused : next.find((row) => row.getAttribute('aria-current') === 'true') || next[0])
+        ?.focus({ preventScroll: true });
+    }
+  };
 }
 
 function openDirectionMember(machine, member, ownerNode = machine.id) {
@@ -2570,7 +2626,9 @@ function paintDetail() {
   paintMessageSelection();
   if (route !== 'sessions' || !active) terminalPanel.hidden = true;
   if (!active) {
-    byId('detail-direction').hidden = true;
+    const switcher = byId('detail-direction');
+    switcher.hidden = true;
+    if (mainSheet.isMenu && mainSheet.invoker === switcher) mainSheet.close();
     empty.hidden = true;
     return;
   }
@@ -6282,7 +6340,12 @@ chatInput.addEventListener('keydown', (event) => {
   }
 });
 byId('close').addEventListener('click', mainSheet.close);
-overlay.addEventListener('beforetoggle', ({ newState }) => { if (newState === 'closed') closeChatActivity(); });
+overlay.addEventListener('beforetoggle', ({ newState }) => {
+  if (newState === 'closed') {
+    updateConversationSwitcher = undefined;
+    closeChatActivity();
+  }
+});
 overlay.addEventListener('close', () => {
   if (!mainSheet.isOpen) closeChatActivity();
   const selection = window.getSelection();
