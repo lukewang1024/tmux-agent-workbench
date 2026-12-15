@@ -118,6 +118,45 @@ async function fixture(t) {
   return { origin, directory, cookies, start, call };
 }
 
+test('Favorites uses the same link preference and browser-only domains as chat', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, cookies, call } = await fixture(t);
+  for (const [name, url] of [
+    ['Feishu', 'https://bytedance.feishuapp.cn/baseapp/example'],
+    ['Cloud', 'https://cloud.bytedance.net/goofy/channel/example'],
+    ['Unknown', 'https://preview-fixture.test/page'],
+  ]) assert.equal((await call('owner-a', 'POST', { name, url })).status, 200);
+  const browser = await playwright.chromium.launch();
+  t.after(() => browser.close());
+  const [name, value] = cookies['owner-a'].split('=');
+  for (const [mode, touch] of [['balanced', false], ['balanced', true], ['browser', false], ['iframe', false]]) {
+    const context = await browser.newContext({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
+      viewport: touch ? { width: 390, height: 844 } : { width: 1280, height: 820 } });
+    await context.addCookies([{ name, value, url: origin }]);
+    await context.addInitScript((preference) => localStorage.setItem('workbench.link-opening', preference), mode);
+    await context.route('https://**/*', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<h1>Destination</h1>' }));
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(origin + '/favorites');
+    for (const label of mode !== 'iframe' ? ['Feishu', 'Cloud', 'Unknown'] : ['Feishu', 'Cloud']) {
+      const link = page.locator('#favorite-rows').getByRole('link', { name: label, exact: true });
+      const popup = page.waitForEvent('popup');
+      if (touch) await link.tap(); else await link.click();
+      const destination = await popup;
+      await destination.waitForLoadState();
+      assert.equal(destination.url(), await link.getAttribute('href'));
+      await destination.close();
+      assert.equal(await page.locator('#link-panel iframe').count(), 0);
+    }
+    if (mode === 'iframe') {
+      await page.locator('#favorite-rows').getByRole('link', { name: 'Unknown', exact: true }).click();
+      await page.getByRole('button', { name: /Load external page/ }).waitFor();
+    }
+    await context.close();
+  }
+});
+
 test('message file and preview tab actions save node-bound favorites through the gateway', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -231,6 +270,7 @@ test('Favorites close shortcut works from the list and previews with standalone 
     await context.addCookies([{ name, value, url: origin }]);
     await context.addInitScript(({ apple, installed }) => {
       if (window !== window.top) return;
+      localStorage.setItem('workbench.link-opening', 'iframe');
       Object.defineProperty(navigator, 'userAgentData', { value: { platform: apple ? 'macOS' : 'Linux' } });
       Object.defineProperty(navigator, 'standalone', { value: Boolean(installed) });
     }, { apple, installed });
@@ -572,7 +612,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   const source = (page, label) => page.locator('#messages').getByRole('link', { name: label, exact: true });
 
   const welcome = a.page.locator('#workspace-welcome');
-  const originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
+  let originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
   await open(a.page);
   await main(a.page).getByText('No favorites yet.', { exact: true }).waitFor();
   assert.equal(new URL(a.page.url()).pathname, '/favorites');
@@ -637,6 +677,12 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(new URL(ordinaryTab.url()).hash, '#section');
   await ordinaryTab.close();
   assert.equal(external.length, 1);
+
+  for (const client of [a, b]) {
+    await client.page.evaluate(() => localStorage.setItem('workbench.link-opening', 'iframe'));
+    await client.page.reload();
+  }
+  originalWelcome = await a.page.locator('#detail #workspace-welcome').elementHandle();
 
   const reads = [];
   a.page.on('request', (request) => {

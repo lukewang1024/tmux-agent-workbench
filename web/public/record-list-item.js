@@ -33,8 +33,7 @@ export function recordListItem({
     primary.href = href;
     primary.addEventListener('click', (event) => {
       if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-      event.preventDefault();
-      open(event);
+      if (open(event) !== false) event.preventDefault();
     });
   }
   if (current) primary.setAttribute('aria-current', 'true');

@@ -224,8 +224,8 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
     }
     const url = favoriteURL(item.url);
     if (!url) return false;
-    const mode = getMode() === 'browser' ? 'browser' : 'iframe';
-    const source = (url.origin !== location.origin && linkPreviewSource(url, mode)) || { kind: 'external' };
+    const source = url.origin !== location.origin && linkPreviewSource(url, getMode());
+    if (!source) return false;
     return openTab('web:' + url.href, item.name || url.hostname, source, url, trigger, item.id);
   }
 

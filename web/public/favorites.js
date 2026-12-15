@@ -197,7 +197,8 @@ export function mountFavorites(host, { createButton, previewToggle, api, t, isAc
       href: selected ? undefined : address.href,
       open(event) {
         if (selected) select(id, !selected.has(id));
-        else if (canUse()) openFavorite(item, event.currentTarget);
+        else if (canUse()) return openFavorite(item, event.currentTarget);
+        return true;
       },
       menu: !selected && ((row, actions) => mountMenu(row, (anchor, trigger) => showRowMenu(item, anchor, trigger), actions)),
     });

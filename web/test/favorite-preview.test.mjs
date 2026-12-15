@@ -239,6 +239,7 @@ test('favorite files use the source node without a running Agent and retain owne
     const view = await browser.newContext({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
       viewport: touch ? { width: 390, height: 844 } : { width: 1280, height: 820 } });
     await view.addCookies([{ name, value, url: origin }]);
+    await view.addInitScript(() => localStorage.setItem('workbench.link-opening', 'iframe'));
     const screen = await view.newPage();
     screen.setDefaultTimeout(5000);
     const consoleErrors = [];
