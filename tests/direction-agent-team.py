@@ -858,7 +858,8 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             hosted = success(result(run([core, 'direction', 'add-hosted-subdirection',
                                          '--owner-node', 'owner-node', '--direction', hosted_direction,
                                          '--name', 'Past paired Executor', '--request-id', str(uuid.uuid4()),
-                                         '--profile={"tool":"codex"}'])))['pane']
+                                         '--profile={"tool":"codex","model":"gpt-6.1-terra",'
+                                         '"effort":"high","speed":"standard"}'])))['pane']
             previous, native = ready_executor(hosted, 'codex')
             target = {'mode': 'continue-target', 'executor': {
                 'thread': previous['thread'], 'title': previous['title'], 'direction': hosted_direction,
