@@ -288,6 +288,7 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       paintToggle();
       if (visible) tabs.get(view.selected)?.terminal?.refreshPicker?.();
     }
+    if (visible) tabs.get(view.selected)?.terminal?.updateAgentColor();
   }
 
   function openTerminal(node, pane, { context, label, trigger, takeInput = false, restoring = false } = {}) {

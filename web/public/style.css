@@ -740,12 +740,11 @@ a.kanban-task-source { color: var(--accent); }
 
 .terminal-panel { padding: 6px 7px max(7px, env(safe-area-inset-bottom)); gap: 4px; }
 .terminal { display: flex; flex: 1; min-height: 0; flex-direction: column; background: var(--terminal); color: var(--terminal-ink); border-radius: 8px; overflow: hidden; }
-.terminal-bar { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 2px 6px; border-bottom: 1px solid var(--terminal-line); font-size: 11px; }
-.terminal-bar .picker-button { min-height: 27px; margin-right: auto; padding: 0 4px; border-color: var(--terminal-line); color: var(--terminal-ink); background: var(--terminal); font: 600 12px/1.4 var(--mono); }
+.terminal-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-height: 34px; padding: 2px 6px; border-bottom: 1px solid var(--terminal-line); font-size: 11px; }
+.terminal-bar .picker-button { min-height: 27px; margin-inline-end: auto; padding: 0 4px; border-color: var(--terminal-line); color: var(--terminal-ink); background: var(--terminal); font: 600 12px/1.4 var(--mono); }
 .terminal-bar .picker-button .glyph { flex: none; color: inherit; }
-.terminal-bar .terminal-links { flex: none; min-height: 30px; margin-inline: auto 0; color: var(--terminal-ink); border: 1px solid var(--terminal-line); border-radius: 5px; }
-.terminal-fit, .terminal-fullscreen { flex: none; min-width: 32px; min-height: 30px; margin-inline-start: auto; color: var(--terminal-ink); }
-.terminal-links + .terminal-fullscreen, .terminal-fit:not([hidden]) + :is(.terminal-links, .terminal-fullscreen) { margin-inline-start: 0; }
+.terminal-bar .terminal-links { flex: none; min-height: 30px; color: var(--terminal-ink); border: 1px solid var(--terminal-line); border-radius: 5px; }
+.terminal-fit, .terminal-fullscreen { flex: none; min-width: 32px; min-height: 30px; color: var(--terminal-ink); }
 .workspace:has(.terminal-panel[data-fullscreen]:not([hidden])) > * { visibility: hidden; }
 .terminal-panel[data-fullscreen] {
   position: fixed; inset: 0; z-index: 5; width: 100%; height: var(--ime-height, 100dvh);
@@ -782,12 +781,12 @@ a.kanban-task-source { color: var(--accent); }
 .keys button[data-locked] { box-shadow: inset 0 -2px var(--accent); }
 .terminal-input-row, .term-entry { display: flex; gap: 4px; }
 .terminal-input-toggle {
-  display: inline-flex; flex: none; align-items: center; gap: 5px; min-width: 0; max-width: 50%; min-height: 30px;
+  display: inline-flex; flex: 0 0 128px; align-items: center; justify-content: center; gap: 5px;
+  min-inline-size: min(104px, 46%); max-inline-size: 46%; min-height: 30px;
   padding-inline: 6px; border: 1px solid var(--terminal-line); border-radius: 5px;
   background: var(--terminal); color: var(--terminal-ink); font-size: 11px; white-space: nowrap;
 }
 .terminal-input-toggle:not(:disabled):hover, .terminal-input-toggle[aria-pressed="true"] { background: var(--terminal-control); }
-.terminal-input-toggle .dot { flex: none; }
 .terminal-input-toggle [data-terminal-state] { overflow: hidden; text-overflow: ellipsis; }
 .term-entry { flex: 1; min-width: 0; }
 .term-entry input { width: 100%; min-width: 0; min-height: 33px; padding: 0 7px; border: 1px solid var(--line); border-radius: 6px; }

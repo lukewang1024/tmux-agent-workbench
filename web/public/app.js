@@ -293,7 +293,7 @@ let settingsEditor = null;
 const terminalPanel = byId('term');
 const sideTerminalTemplate = terminalPanel.cloneNode(true);
 const terminalView = new TerminalView(terminalPanel, {
-  translate: t, mobile, available: () => !disconnected, requirePasskey,
+  translate: t, mobile, available: () => !disconnected, requirePasskey, agentColor: terminalAgentColor,
   reportError: toast,
 });
 let suppressHoldClick = false;
@@ -1107,6 +1107,13 @@ function recordState(item, machine) {
   const label = item.state === 'unknown' && agentProvider(item.kind)?.observationOnly
     ? t('providerStatusUnavailable') : directionStateName(item.state, item.blockedReason);
   return { label, color: stateToken(item.state, machine) };
+}
+
+function terminalAgentColor(node, pane) {
+  const machine = machines.find(({ id }) => id === node);
+  const key = pane.toolFor || pane.key;
+  const agent = machine?.agents?.find((item) => item.pane?.key === key);
+  return agent ? recordState(agent, machine).color : '';
 }
 
 function withMachine(item, machine) {
@@ -6152,7 +6159,7 @@ function showTerminalLinks(urls, trigger) {
 function mountChatTerminal(source) {
   const { node, pane } = source;
   const terminal = mountSideTerminal(sideTerminalTemplate, {
-    translate: t, mobile, available: () => !disconnected, requirePasskey,
+    translate: t, mobile, available: () => !disconnected, requirePasskey, agentColor: terminalAgentColor,
     showLinks: showTerminalLinks,
     openLink(href) {
       if (!rightPanel.openWebLink(new URL(href))) window.open(href, '_blank', 'noopener,noreferrer');

@@ -187,7 +187,10 @@ export class TerminalView {
 
   open(node, pane) {
     const key = node + '/' + pane.key;
-    if (this.#current?.key === key) return;
+    if (this.#current?.key === key) {
+      this.updateAgentColor();
+      return;
+    }
     this.close();
     const xterm = new window.Terminal({
       cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows),
@@ -359,8 +362,7 @@ export class TerminalView {
     else if (occupied) state = available ? 'terminalInputTakeover' : 'terminalInputHeld';
     const status = t(state);
     const action = t(writable ? 'releaseInput' : occupied && occupied !== 'busy' ? 'takeTerminalControl' : 'enableInput');
-    const dot = this.#control.firstElementChild;
-    dot.classList.toggle('off', !writable);
+    this.updateAgentColor();
     if (this.#status.textContent !== status) this.#status.textContent = status;
     this.#control.disabled = !available || (!writable && occupied === 'busy');
     this.#control.setAttribute('aria-label', this.#control.disabled ? status : action);
@@ -379,6 +381,12 @@ export class TerminalView {
       current.controlsVisible = writable;
       this.#keys.update(writable, current.modifiers);
     }
+  }
+
+  updateAgentColor() {
+    const current = this.#current;
+    const color = current?.ready ? this.#options.agentColor(current.node, current.pane) : '';
+    this.#control.style.setProperty('--state-color', color);
   }
 
   #scheduleFit(current) {
@@ -615,7 +623,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   links.dataset.tooltipWide = '';
   links.setAttribute('aria-haspopup', 'dialog');
   links.setAttribute('aria-expanded', 'false');
-  page.querySelector('[data-terminal-fit]').after(links);
+  page.querySelector('[data-terminal-fit]').before(links);
   page.dataset.target = node + '/' + pane.key;
   if (tool) page.dataset.tool = '';
   const input = page.querySelector('[data-terminal-form] input');
@@ -644,5 +652,5 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
     shown = false;
     view.close({ preserveDraft: !tool });
     if (!tool) options.onClose();
-  }, resume: () => view.resume(), updateTheme: () => view.updateTheme() };
+  }, resume: () => view.resume(), updateTheme: () => view.updateTheme(), updateAgentColor: () => view.updateAgentColor() };
 }

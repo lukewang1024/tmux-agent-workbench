@@ -3929,6 +3929,81 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
+test('the terminal toolbar keeps its right-aligned input size and follows the pane agent color', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 80, rows: 24 };
+  const agent = { id: 'toolbar-agent', title: 'Toolbar fixture', kind: 'claude', state: 'idle',
+    chat: true, conversation: 'terminal', pane };
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: mobile ? 320 : 1200, height: 800 },
+      isMobile: mobile, hasTouch: mobile });
+    page.setDefaultTimeout(6500);
+    const opened = Promise.withResolvers();
+    const received = { take: Promise.withResolvers(), release: Promise.withResolvers() };
+    agent.state = 'idle';
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [agent],
+      sidebar: { colors: { idle: '#176733', working: '#b46d19' } },
+    }] } }));
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      socket.onMessage((message) => received[JSON.parse(message).type]?.resolve());
+      opened.resolve(socket);
+    });
+    const click = (button) => mobile ? button.tap() : button.click();
+    try {
+      await page.goto(origin + '/agents');
+      await click(page.locator('#groups').getByText(agent.title, { exact: true }));
+      if (await page.locator('#chat-header-terminal').isVisible()) await click(page.locator('#chat-header-terminal'));
+      else {
+        await click(page.locator('#chat-menu').filter({ visible: true }).first());
+        await click(page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last());
+      }
+      const socket = await opened.promise;
+      const send = (packet) => socket.send(JSON.stringify(packet));
+      const toolbar = page.locator('#link-panel .side-terminal .terminal-bar');
+      const toggle = toolbar.locator('[data-terminal-control]');
+      const dot = toggle.locator('.state-dot');
+      await page.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
+      const bounds = () => toolbar.locator('[data-terminal-links], [data-terminal-fullscreen], [data-terminal-control]')
+        .evaluateAll((buttons) => buttons.map((button) => ({ key: Object.keys(button.dataset).find((key) => key.startsWith('terminal')),
+          x: button.getBoundingClientRect().x, width: button.getBoundingClientRect().width })));
+      const initial = await bounds();
+      const bar = await toolbar.boundingBox();
+      assert.deepEqual(initial.map(({ key }) => key), ['terminalLinks', 'terminalFullscreen', 'terminalControl']);
+      assert.ok(initial[0].x < initial[1].x && initial[1].x < initial[2].x && initial[2].width >= 104);
+      const rightPadding = bar.x + bar.width - initial[2].x - initial[2].width;
+      assert.ok(rightPadding >= 0 && rightPadding <= 7);
+      assert.equal(await toggle.evaluate((button) => button.style.getPropertyValue('--state-color')), '');
+
+      send({ initial: '', cols: pane.cols, rows: pane.rows, control: null });
+      await toolbar.getByRole('button', { name: 'Enable input' }).waitFor();
+      assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(23, 103, 51)');
+      assert.deepEqual(await bounds(), initial);
+      agent.state = 'working';
+      await page.waitForFunction(() => {
+        const dot = document.querySelector('#link-panel .side-terminal [data-terminal-control] .state-dot');
+        return dot && getComputedStyle(dot).backgroundColor === 'rgb(180, 109, 25)';
+      });
+      assert.deepEqual(await bounds(), initial);
+      await click(toolbar.getByRole('button', { name: 'Enable input' }));
+      await received.take.promise;
+      assert.deepEqual(await bounds(), initial);
+      send({ writable: true, control: 'holder' });
+      await toolbar.getByRole('button', { name: 'Release input' }).waitFor();
+      assert.deepEqual(await bounds(), initial);
+      await click(toolbar.getByRole('button', { name: 'Release input' }));
+      await received.release.promise;
+      assert.deepEqual(await bounds(), initial);
+      send({ writable: false, control: 'other' });
+      await toolbar.getByRole('button', { name: 'Take control' }).waitFor();
+      assert.deepEqual(await bounds(), initial);
+      assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(180, 109, 25)');
+    } finally { await page.close(); }
+  }
+});
+
 test('terminal input across devices reports ownership and waits for an admitted write on takeover', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3975,6 +4050,7 @@ test('terminal input across devices reports ownership and waits for an admitted 
   };
   try {
     await control(phone, 'Enable input').waitFor();
+    assert.equal(await control(phone, 'Enable input').evaluate((button) => button.style.getPropertyValue('--state-color')), '');
     const screen = phone.locator('.terminal-screen');
     await settleTerminalLayout(screen.page());
     const geometry = await screen.evaluate((element) => {
