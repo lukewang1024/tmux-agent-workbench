@@ -617,10 +617,9 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await a.page.locator('#list-heading').evaluate((heading) => document.activeElement === heading), true);
   await a.page.goBack();
   await chat(a.page);
-  await a.page.locator('#toggle-link-panel').click();
-  await a.page.locator('#link-panel').getByText('No tabs open yet.').waitFor();
+  assert.equal(await a.page.locator('#toggle-link-panel').isVisible(), false);
+  assert.equal(await a.page.locator('#link-panel').isVisible(), false);
   assert.equal(await a.page.locator('#link-panel #workspace-welcome').count(), 0);
-  await a.page.locator('#close-link-panel').click();
   await source(a.page, 'Desktop source').click({ button: 'right' });
   await popup(a.page).getByRole('button', { name: 'Copy link', exact: true }).waitFor();
   await popup(a.page).getByRole('link', { name: 'Open in browser', exact: true }).waitFor();
