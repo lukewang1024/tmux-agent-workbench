@@ -5,6 +5,8 @@ import { TerminalViewport } from './terminal-viewport.js?v=WORKBENCH_CACHE_VERSI
 
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
+const minimumColumns = 24;
+const minimumRows = 6;
 const physicalKeys = new Map([
   ['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowLeft', '←'], ['ArrowRight', '→'],
   ['Escape', 'Esc'], [' ', 'Space'],
@@ -13,10 +15,22 @@ const physicalKeys = new Map([
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
 
-function fitDimensions(fit) {
-  const size = fit.proposeDimensions();
-  if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return;
-  return { cols: Math.max(24, Math.min(360, size.cols)), rows: Math.max(6, Math.min(160, size.rows)) };
+function fitGridFont(fit, xterm, cols, rows, maxFontSize) {
+  let smallest = 1;
+  let largest = maxFontSize;
+  let fontSize = smallest;
+  // Measure real cells at each size. Font metrics round differently at
+  // different pixel ratios, particularly when the font is small.
+  while (smallest <= largest) {
+    const candidate = Math.floor((smallest + largest) / 2);
+    xterm.options.fontSize = candidate;
+    const dimensions = fit.proposeDimensions();
+    if (dimensions && dimensions.cols >= cols && dimensions.rows >= rows) {
+      fontSize = candidate;
+      smallest = candidate + 1;
+    } else largest = candidate - 1;
+  }
+  xterm.options.fontSize = fontSize;
 }
 
 function terminalTheme() {
@@ -41,15 +55,20 @@ export class TerminalView {
   #keys;
   #links;
   #options;
+  #root;
 
   constructor(root, options) {
     this.#options = options;
+    this.#root = root;
     this.#screen = root.querySelector('[data-terminal-screen]');
     this.#status = root.querySelector('[data-terminal-state]');
     this.#control = root.querySelector('[data-terminal-control]');
     this.#links = root.querySelector('[data-terminal-links]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
+    root.querySelector('[data-terminal-fullscreen]').addEventListener('click', () => {
+      this.#fullscreen(!root.hasAttribute('data-fullscreen'));
+    });
     this.#keys = mountTerminalKeys(root.querySelector('.keys'), {
       translate: options.translate,
       retainsFocus: () => document.activeElement === this.#input
@@ -71,6 +90,16 @@ export class TerminalView {
     this.#form.addEventListener('pointerdown', (event) => {
       if (document.activeElement === this.#input && event.target.closest('button')) event.preventDefault();
     });
+  }
+
+  #fullscreen(enabled) {
+    const button = this.#root.querySelector('[data-terminal-fullscreen]');
+    const label = this.#options.translate(enabled ? 'terminalExitFullscreen' : 'terminalFullscreen');
+    this.#root.toggleAttribute('data-fullscreen', enabled);
+    button.setAttribute('aria-pressed', String(enabled));
+    button.setAttribute('aria-label', label);
+    button.dataset.tooltip = label;
+    button.querySelector('use').setAttribute('href', enabled ? '#icon-fit-diagram' : '#icon-expand-diagram');
   }
 
   updateTheme() {
@@ -117,28 +146,31 @@ export class TerminalView {
     const xterm = new window.Terminal({
       cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows),
       fontSize: this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize,
+      fontFamily: getComputedStyle(this.#root).getPropertyValue('--mono').trim(),
+      allowProposedApi: true,
       cursorBlink: false, scrollback: 2000, theme: terminalTheme(), disableStdin: true, cursorInactiveStyle: 'outline',
     });
     const fit = new window.FitAddon.FitAddon();
     const current = { key, node, pane, xterm, fit, writable: false, ready: false, modifiers: {} };
     this.#current = current;
     xterm.loadAddon(fit);
+    xterm.loadAddon(new window.UnicodeGraphemesAddon.UnicodeGraphemesAddon());
     // tmux answers CSI 6 n itself, but also includes the query in control-mode output.
     // A second reply from xterm would be sent to the pane as keyboard input.
     xterm.parser.registerCsiHandler({ final: 'n' }, (params) => params.length === 1 && params[0] === 6);
-    if (this.#options.sidePanel) {
-      this.#screen.tabIndex = 0;
-      current.surface = this.#screen.appendChild(document.createElement('div'));
-      current.surface.className = 'terminal-surface';
-    }
-    xterm.open(current.surface || this.#screen);
+    if (this.#options.sidePanel) this.#screen.tabIndex = 0;
+    current.surface = this.#screen.appendChild(document.createElement('div'));
+    current.surface.className = 'terminal-surface';
+    xterm.open(current.surface);
     if (this.#links) mountTerminalLinks(xterm, this.#options.openLink, this.#options.translate('terminalLinkFollow'));
-    current.grid = xterm.element.querySelector('.xterm-screen');
-    current.viewport = new TerminalViewport(this.#screen, current.grid, xterm);
+    current.viewport = new TerminalViewport(xterm);
     xterm.onData((data) => {
       if (this.#current !== current) return;
       if (current.pastingClipboard) this.#writeKeys(data, { literal: true });
       else this.#sendKeys(data);
+    });
+    xterm.onBinary((data) => {
+      if (this.#current === current) this.#send({ type: 'input', data, binary: true });
     });
     xterm.element.addEventListener('paste', (event) => {
       if (!event.clipboardData) return;
@@ -147,12 +179,11 @@ export class TerminalView {
       this.#pasteText(current, event.clipboardData.getData('text/plain'));
     }, { capture: true });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
-    current.observer = new ResizeObserver(() => {
-      current.viewport.layoutChanging();
-      if (current.surface) this.#schedulePanelFit(current);
-      else this.#fit(current);
-    });
+    current.events = new AbortController();
+    current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
+    window.addEventListener('resize', () => this.#scheduleFit(current), { signal: current.events.signal });
+    this.#scheduleFit(current);
     this.#paint('connecting');
     this.resume();
   }
@@ -161,6 +192,7 @@ export class TerminalView {
     const current = this.#current;
     if (!current) return;
     this.#current = null;
+    this.#fullscreen(false);
     this.#keys.update(false);
     this.#form.hidden = true;
     if (this.#links) this.#links.disabled = true;
@@ -168,13 +200,13 @@ export class TerminalView {
     clearTimeout(current.retry);
     clearTimeout(current.resizeTimer);
     cancelAnimationFrame(current.fitFrame);
+    current.events.abort();
     current.observer.disconnect();
-    current.viewport.dispose();
+    current.viewport.reset();
     current.socket?.close();
     current.xterm.dispose();
     if (!preserveDraft) this.#input.value = '';
     this.#screen.replaceChildren();
-    this.#screen.scrollTo(0, 0);
   }
 
   resume() {
@@ -189,7 +221,7 @@ export class TerminalView {
     this.#paint('connecting');
     const url = new URL('/api/terminal', location.href);
     url.search = new URLSearchParams({ node: current.node, pane: current.pane.key });
-    if (current.surface) url.searchParams.set('panel', 'preview');
+    if (this.#options.sidePanel) url.searchParams.set('panel', 'preview');
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url);
     current.socket = socket;
@@ -204,7 +236,7 @@ export class TerminalView {
       if (typeof packet.panelResizable === 'boolean' && packet.panelResizable !== current.panelResizable) {
         current.panelResizable = packet.panelResizable;
         current.requestedSize = undefined;
-        if (current.surface) this.#schedulePanelFit(current);
+        this.#scheduleFit(current);
       }
       if (typeof packet.initial === 'string') {
         const redraw = current.ready;
@@ -223,7 +255,7 @@ export class TerminalView {
           if (this.#links) this.#links.disabled = false;
         });
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
-        if (current.surface) this.#schedulePanelFit(current);
+        this.#scheduleFit(current);
         if (current.takeOnReady) this.takeInput();
       }
       if (packet.data) current.xterm.write(decode(packet.data));
@@ -234,14 +266,9 @@ export class TerminalView {
         const canInput = current.writable && !current.release;
         current.xterm.options.disableStdin = !canInput;
         this.#paint(canInput ? 'inputEnabled' : 'watching');
-        if (current.surface) {
-          current.requestedSize = undefined;
-          this.#schedulePanelFit(current);
-        }
-        if (canInput) {
-          if (!current.surface) this.#fit(current);
-          if (!this.#options.mobile.matches) current.xterm.focus();
-        }
+        current.requestedSize = undefined;
+        this.#scheduleFit(current);
+        if (canInput && !this.#options.mobile.matches) current.xterm.focus();
       }
     });
     socket.addEventListener('close', (event) => {
@@ -250,7 +277,7 @@ export class TerminalView {
       current.writable = current.ready = current.taking = false;
       current.xterm.options.disableStdin = true;
       this.#paint('disconnected');
-      if (current.surface) this.#schedulePanelFit(current);
+      this.#scheduleFit(current);
       if (event.code === 4001) this.#options.requirePasskey();
       else current.retry = setTimeout(() => this.resume(), 2000);
     });
@@ -276,56 +303,48 @@ export class TerminalView {
     this.#keys.update(writable, current.modifiers);
   }
 
-  #fit(current) {
-    if (this.#current !== current || !current.resizable || !current.writable || !this.#options.available()) return;
-    const dimensions = fitDimensions(current.fit);
-    if (!dimensions) return;
-    const { cols, rows } = dimensions;
-    if (cols === current.xterm.cols && rows === current.xterm.rows) return;
-    if (this.#send({ type: 'resize', cols, rows })) {
-      current.viewport.layoutChanging();
-      current.xterm.resize(cols, rows);
-    }
-  }
-
-  #schedulePanelFit(current) {
+  #scheduleFit(current) {
     cancelAnimationFrame(current.fitFrame);
-    current.fitFrame = requestAnimationFrame(() => this.#fitPanel(current));
+    current.fitFrame = requestAnimationFrame(() => this.#fit(current));
   }
 
-  #fitPanel(current) {
+  #fit(current) {
     clearTimeout(current.resizeTimer);
-    if (this.#current !== current || !current.ready || !this.#options.available()) return;
-    const { surface, grid, xterm } = current;
-    const width = surface.clientWidth;
-    const height = surface.clientHeight;
-    if (!width || !height) return;
-    // A fixed tmux grid keeps its rows and columns. Change the cell size
-    // within readable bounds and let the panel scroll when it still overflows.
-    if (!current.cell && grid.offsetWidth && grid.offsetHeight) {
-      current.cell = { width: grid.offsetWidth / xterm.cols, height: grid.offsetHeight / xterm.rows };
-    }
-    if (!current.panelResizable || !current.writable) {
-      if (!current.cell) return;
-      const scale = Math.min(width / (current.cell.width * xterm.cols), height / (current.cell.height * xterm.rows));
-      const fontSize = Math.max(sideTerminalFontSize, Math.min(20, Math.floor(sideTerminalFontSize * scale)));
-      if (xterm.options.fontSize !== fontSize) {
-        current.viewport.layoutChanging();
-        xterm.options.fontSize = fontSize;
+    if (this.#current !== current) return;
+    const { surface, fit, xterm } = current;
+    if (!surface.clientWidth || !surface.clientHeight) return;
+    const resizable = this.#options.sidePanel ? current.panelResizable : current.resizable;
+    const canResize = current.ready && resizable && current.writable && !current.release && this.#options.available();
+    const normalFontSize = this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize;
+    const key = [surface.clientWidth, surface.clientHeight, xterm.cols, xterm.rows, devicePixelRatio, canResize].join('/');
+    if (current.fitKey !== key) {
+      current.fitKey = key;
+      xterm.options.fontSize = normalFontSize;
+      let proposed = fit.proposeDimensions();
+      if (!canResize) {
+        fitGridFont(fit, xterm, xterm.cols, xterm.rows, 20);
+      } else if (proposed) {
+        if (proposed.cols < minimumColumns || proposed.rows < minimumRows) {
+          fitGridFont(fit, xterm, minimumColumns, minimumRows, normalFontSize);
+          proposed = fit.proposeDimensions();
+        }
+        current.fitTarget = {
+          cols: Math.max(minimumColumns, Math.min(360, proposed.cols)),
+          rows: Math.max(minimumRows, Math.min(160, proposed.rows)),
+        };
+        // Keep the full previous grid visible until tmux acknowledges its new size.
+        if (proposed.cols < xterm.cols || proposed.rows < xterm.rows) {
+          fitGridFont(fit, xterm, xterm.cols, xterm.rows, xterm.options.fontSize);
+        }
       }
-      return;
     }
-    if (xterm.options.fontSize !== sideTerminalFontSize) {
-      current.viewport.layoutChanging();
-      xterm.options.fontSize = sideTerminalFontSize;
-    }
-    const dimensions = fitDimensions(current.fit);
+    const dimensions = canResize && current.fitTarget;
     if (!dimensions) return;
     const { cols, rows } = dimensions;
     const size = cols + 'x' + rows;
     if (size === current.requestedSize || (cols === xterm.cols && rows === xterm.rows)) return;
     current.resizeTimer = setTimeout(() => {
-      if (this.#current === current && current.panelResizable && this.#send({ type: 'resize', cols, rows })) {
+      if (this.#current === current && this.#send({ type: 'resize', cols, rows })) {
         current.requestedSize = size;
       }
     }, 80);
@@ -343,6 +362,7 @@ export class TerminalView {
           type: 'input', data: characters.slice(offset, offset + 2500).join(''),
           bracketed: packet.submit, submit: packet.submit && offset + 2500 >= characters.length,
           ...(packet.literal && { literal: true }),
+          ...(packet.binary && { binary: true }),
         }));
       }
     } else if (packet.type !== 'input' || packet.submit) current.socket.send(JSON.stringify(packet));
@@ -441,7 +461,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   links.dataset.tooltip = options.translate('terminalLinksTooltip');
   links.setAttribute('aria-haspopup', 'dialog');
   links.setAttribute('aria-expanded', 'false');
-  page.querySelector('.terminal-bar').append(links);
+  page.querySelector('[data-terminal-fullscreen]').before(links);
   page.dataset.target = node + '/' + pane.key;
   if (tool) page.dataset.tool = '';
   const input = page.querySelector('[data-terminal-form] input');

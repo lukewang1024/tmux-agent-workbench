@@ -88,6 +88,8 @@ const assets = new Map([
   ['/vendor/xterm.js', ['node_modules/@xterm/xterm/lib/xterm.js', 'text/javascript; charset=utf-8']],
   ['/vendor/xterm.css', ['node_modules/@xterm/xterm/css/xterm.css', 'text/css; charset=utf-8']],
   ['/vendor/fit.js', ['node_modules/@xterm/addon-fit/lib/addon-fit.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/terminal-unicode.js',
+    ['node_modules/@xterm/addon-unicode-graphemes/lib/addon-unicode-graphemes.js', 'text/javascript; charset=utf-8']],
   ['/vendor/markdown-it.js', ['node_modules/markdown-it/dist/browser/markdown-it.umd.min.js', 'text/javascript; charset=utf-8']],
   ['/vendor/readability.js', ['node_modules/@mozilla/readability/Readability.js', 'text/javascript; charset=utf-8']],
   ['/vendor/highlight.js', ['node_modules/@highlightjs/cdn-assets/highlight.min.js', 'text/javascript; charset=utf-8']],
@@ -1745,6 +1747,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
             await node(machineId).request('input', {
               watch, data, bracketed: packet.bracketed === true, submit,
               ...(packet.literal === true && { literal: true }),
+              ...(packet.binary === true && { binary: true }),
             });
           } else if (!sidePanel || panelResizeSupported) {
             await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });

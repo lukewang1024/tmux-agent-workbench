@@ -4478,10 +4478,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       const panel = page.locator('#link-panel .side-terminal');
       const screen = panel.locator('.terminal-screen');
       await page.waitForFunction(() => window.testTerminal?.buffer.active.baseY > 170);
-      await screen.evaluate((element) => {
-        window.testTerminal.scrollToLine(60);
-        element.scrollTop = 160;
-      });
+      await screen.evaluate(() => window.testTerminal.scrollToLine(60));
       await settleTerminalLayout(page);
       const anchor = await screen.evaluate(lastVisibleTerminalRow);
       assert.match(anchor, /^Terminal history \d{3}$/);
@@ -4516,10 +4513,7 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         await settleTerminalLayout(page);
         assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
       }
-      await screen.evaluate((element) => {
-        window.testTerminal.scrollToBottom();
-        element.scrollTop = element.scrollHeight;
-      });
+      await screen.evaluate(() => window.testTerminal.scrollToBottom());
       await settleTerminalLayout(page);
       await page.setViewportSize({ width, height: 620 });
       await settleTerminalLayout(page);
@@ -4534,10 +4528,8 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         const buffer = window.testTerminal.buffer.active;
         return buffer.type === 'alternate' && buffer.cursorY === 57;
       });
-      await screen.evaluate((element) => { element.scrollTop = 360; });
-      await settleTerminalLayout(page);
       const alternateRow = await screen.evaluate(lastVisibleTerminalRow);
-      assert.match(alternateRow, /^Alternate row \d+$/);
+      assert.equal(alternateRow, 'Alternate row 58');
       await page.setViewportSize({ width, height: 545 });
       await settleTerminalLayout(page);
       assert.equal(await screen.evaluate(lastVisibleTerminalRow), alternateRow);
@@ -4565,23 +4557,32 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   const hardBreak = 'https://hard.test/left';
   const shell = String.raw`stty -echo
     printf '界 (\033[36m%s\033[0m).\r\n(%s),\r\n地址%s。下一句\r\n%48s\r\nright/path\r\n%s\r\n%s\r\n' "$1" "$2" "$3" "$4" "$5" "$6"
+    printf '│界🎉 e\314\201│\r\n└───────┘\r\n'
+    printf '│👩‍💻🇨🇳☑️│\r\n└──────┘\r\n'
+    printf '%47s宽末列\r\n' 'right-edge'
     while IFS= read -r line; do
       case "$line" in
         mouse) printf '\033[?1000h\033[?1006h' ;;
+        legacy) printf '\033[?1006l\r\nlegacy mode ready\r\n' ;;
+        *) printf '%s' "$line" | od -An -tx1 >> "$7" ;;
       esac
     done`;
   await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '-n', 'Sandbox links', '-x', '48', '-y', '24',
     '/bin/sh', '-c', shell, 'fixture', preview, external, localized, hardBreak,
-    'javascript:alert(1) data:text/html,demo ftp://x file:///tmp/x', 'https://u:p@example.test/private');
+    'javascript:alert(1) data:text/html,demo ftp://x file:///tmp/x', 'https://u:p@example.test/private', join(directory, 'mouse'));
   await tmux('set-option', '-t', 'sandbox', 'mouse', 'on');
   await tmux('split-window', '-d', '-v', '-l', '4', '-t', 'sandbox:0', 'sleep 120');
   const [pane] = (await local.panes()).filter((item) => item.index === 0);
   const agent = { id: 'fixture', title: 'Terminal links fixture', kind: 'claude', state: 'idle', chat: true,
     conversation: 'terminal', pane };
   const sent = [];
+  let liveWatch;
   const request = local.request.bind(local);
   local.request = (method, args) => {
-    if (method === 'input') sent.push(args.data);
+    if (method === 'input') {
+      sent.push(args.data);
+      liveWatch = args.watch;
+    }
     return ['open', 'read', 'close', 'input'].includes(method) ? request(method, args) : {};
   };
   const { origin, browser } = await fixture(t, undefined, { local });
@@ -4618,6 +4619,20 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     permissions: ['clipboard-read', 'clipboard-write'] });
   await page.context().route('http://example.test/**', (route) => route.fulfill({ body: 'External link fixture' }));
   const { terminal, links, sheet } = await openTerminal(page);
+  const nativeScreen = (await tmux('capture-pane', '-p', '-t', pane.pane)).trimEnd().split('\n');
+  const webScreen = await page.evaluate(() => {
+    const term = window.testTerminal;
+    return Array.from({ length: term.rows }, (_, row) => term.buffer.active.getLine(row).translateToString(true));
+  });
+  assert.deepEqual(webScreen.slice(0, nativeScreen.length).map((row) => row.trimEnd()),
+    nativeScreen.map((row) => row.trimEnd()));
+  assert.deepEqual(await page.evaluate(() => {
+    const line = Array.from({ length: window.testTerminal.rows }, (_, row) => window.testTerminal.buffer.active.getLine(row))
+      .find((row) => row.translateToString(true).startsWith('│界'));
+    const joined = Array.from({ length: window.testTerminal.rows }, (_, row) => window.testTerminal.buffer.active.getLine(row))
+      .find((row) => row.translateToString(true).startsWith('│👩'));
+    return [line.getCell(1).getWidth(), line.getCell(3).getWidth(), line.getCell(7).getChars(), joined.getCell(7).getChars()];
+  }), [2, 2, '│', '│']);
   const terminalTab = page.locator('#link-panel [role="tab"][id="' + await terminal.getAttribute('aria-labelledby') + '"]');
   function point(col, row) {
     return terminal.locator('.xterm-screen').evaluate((element, { col, row }) => {
@@ -4670,17 +4685,42 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await terminal.getByRole('button', { name: 'Release input' }).waitFor();
   await tmux('send-keys', '-t', pane.pane, 'mouse', 'Enter');
   await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
+  const zoom = await page.context().newCDPSession(page);
+  await zoom.send('Emulation.setDeviceMetricsOverride', { width: 1248, height: 720, deviceScaleFactor: 1.25, mobile: false });
+  await settleTerminalLayout(page);
   await page.keyboard.down('Control');
   await page.mouse.click(...await point(7, 0));
   await page.keyboard.up('Control');
   assert.equal(await terminal.isVisible(), true);
-  await t.waitFor(() => assert.ok(sent.some((data) => /^\x1b\[<\d+;\d+;\d+M$/.test(data))));
+  await t.waitFor(() => assert.ok(sent.includes('\x1b[<16;8;1M')));
   await links.click();
   await sheet.getByRole('link', { name: preview, exact: true }).waitFor();
   await page.close();
 
-  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2.75,
+    isMobile: true, hasTouch: true, serviceWorkers: 'block' });
   const mobile = await openTerminal(phone);
+  await mobile.terminal.getByRole('button', { name: 'Full screen', exact: true }).tap();
+  assert.deepEqual(await mobile.terminal.boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
+  await phone.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
+  await mobile.terminal.getByRole('button', { name: 'Enable input' }).tap();
+  await mobile.terminal.getByRole('button', { name: 'Release input' }).waitFor();
+  const tapCell = () => mobile.terminal.locator('.xterm-screen').tap({ position: { x: 31, y: 8 } });
+  await tapCell();
+  await t.waitFor(() => assert.ok(sent.some((data) => /^\x1b\[<0;\d+;1M$/.test(data))));
+  await tmux('send-keys', '-t', pane.pane, 'Enter', 'legacy', 'Enter');
+  await t.waitFor(async () => {
+    assert.match(await readFile(join(directory, 'mouse'), 'utf8'), /1b 5b 3c 31 36 3b 38 3b 31 4d/);
+  });
+  await mobile.terminal.getByText('legacy mode ready', { exact: true }).waitFor();
+  await tapCell();
+  await t.waitFor(() => assert.ok(sent.some((data) => data.startsWith('\x1b[M'))));
+  await request('input', { watch: liveWatch, data: '\x1b[M \xbf!', binary: true });
+  await tmux('send-keys', '-t', pane.pane, 'Enter');
+  await t.waitFor(async () => {
+    const bytes = (await readFile(join(directory, 'mouse'), 'utf8')).trim().replace(/\s+/g, ' ');
+    assert.match(bytes, /1b 5b 4d 20 bf 21/);
+  });
   await mobile.links.tap();
   await mobile.sheet.getByRole('link', { name: preview, exact: true }).tap();
   await phone.getByRole('tab', { name: 'docs.github.com', selected: true }).waitFor();
@@ -4745,10 +4785,10 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     const term = window.testTerminal;
     const surface = term?.element?.parentElement;
     const grid = surface?.querySelector('.xterm-screen');
-    if (!grid || term.options.fontSize !== 14) return false;
+    if (!grid || term.options.fontSize > 14) return false;
     const spareWidth = surface.clientWidth - grid.offsetWidth;
     const spareHeight = surface.clientHeight - grid.offsetHeight;
-    const fitsWidth = spareWidth < 0 ? term.cols === 24 : spareWidth <= 14 + grid.offsetWidth / term.cols;
+    const fitsWidth = spareWidth >= 0 && (term.cols === 24 || spareWidth <= 15 + grid.offsetWidth / term.cols);
     return fitsWidth && spareHeight >= 0 && spareHeight <= grid.offsetHeight / term.rows;
   });
   const checkScreen = async (label, size) => {
@@ -4760,16 +4800,16 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   };
   const terminal = page.locator('#link-panel .side-terminal');
   const screen = terminal.locator('.terminal-screen');
-  async function checkReadableOverflow() {
-    await page.waitForFunction(() => window.testTerminal.options.fontSize === 14);
-    const [horizontal, vertical] = await screen.evaluate((element) => {
-      element.scrollTo(element.scrollWidth, element.scrollHeight);
-      const offsets = [element.scrollLeft, element.scrollTop];
-      element.scrollTo(0, 0);
-      return offsets;
+  async function checkFixedGrid() {
+    await page.waitForFunction(() => {
+      const surface = window.testTerminal?.element.parentElement;
+      const grid = surface?.querySelector('.xterm-screen');
+      return grid && grid.offsetWidth <= surface.clientWidth && grid.offsetHeight <= surface.clientHeight;
     });
-    assert.ok(horizontal > 0, 'the full-width grid can be scrolled horizontally');
-    return vertical;
+    assert.deepEqual(await screen.evaluate((element) => {
+      element.scrollTo(element.scrollWidth, element.scrollHeight);
+      return [element.scrollLeft, element.scrollTop, getComputedStyle(element).overflow];
+    }), [0, 0, 'clip']);
   }
   const separator = page.locator('[data-resize-panel="preview"]');
   const open = async () => {
@@ -4789,9 +4829,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await open();
   await checkScreen('First pane');
   await separator.press('Home');
-  await checkReadableOverflow();
-  await screen.press('ArrowRight');
-  await page.waitForFunction(() => document.activeElement?.scrollLeft > 0);
+  await checkFixedGrid();
   assert.deepEqual(await geometry(), [90, 34]);
   assert.deepEqual(await webGeometry(), [90, 34]);
   assert.equal(requests.length, 0);
@@ -4800,6 +4838,13 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await waitForFit();
   const narrow = await geometry();
   assert.deepEqual(await webGeometry(), narrow);
+  const enterFullScreen = terminal.getByRole('button', { name: 'Full screen', exact: true });
+  await enterFullScreen.click();
+  await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
+  await waitForFit();
+  assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width: 1560, height: 900 });
+  await terminal.getByRole('button', { name: 'Exit full screen' }).click();
+  await page.waitForFunction(([cols, rows]) => window.testTerminal.cols === cols && window.testTerminal.rows === rows, narrow);
   assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
   await terminal.locator('[data-terminal-form] input').fill('history');
   await terminal.locator('[data-terminal-form] button[type="submit"]').click();
@@ -4855,9 +4900,13 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     await waitForGrid([110, 31]);
     const sharedRequestCount = requests.length;
     await separator.press('Home');
-    await checkReadableOverflow();
+    await checkFixedGrid();
     await page.setViewportSize({ width: 320, height: 530 });
-    assert.ok(await checkReadableOverflow() > 0, 'the narrow layout also scrolls the grid vertically');
+    await checkFixedGrid();
+    await enterFullScreen.click();
+    await checkFixedGrid();
+    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width: 320, height: 530 });
+    await terminal.getByRole('button', { name: 'Exit full screen' }).click();
     await page.setViewportSize({ width: 1560, height: 900 });
     await tmux('send-keys', '-t', second.pane, 'Enter');
     await checkScreen('Second pane', '31 110');
@@ -5042,11 +5091,11 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
   const wrapped = picker.replace('TRAE CLI', 'TRAE\n CLI').replace('ByteDance Employee', 'ByteDance\n Employee')
     .replace('a custom domain,', 'a custom\n domain,').replace('Enter to continue', 'Enter to\n continue');
   const border = '──────────────────────────';
-  const composer = (text) => [border, '❯ ' + text, border, '  GPT · Context 100% left · /work', ''].join('\n');
+  const composer = (text) => [border, '❯ ' + text, border, 'GPT · Context 100% left', ''].join('\n');
   const cursor = (row, column) => `\x1b[${row};${column}H`;
   const scenes = {
     picker, wrapped: 'Session expired.\n\n' + wrapped,
-    ready: picker + composer('') + cursor(picker.split('\n').length + 1, 3),
+    ready: picker + composer('') + '\x1b[3A\x1b[3G',
     draft: composer('A native draft') + cursor(2, 16),
     hooks: 'Hooks need review\n❯ 1. Review hooks\n2. Trust all and continue\nenter confirm | esc go back\n',
   };
@@ -5075,7 +5124,7 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
       isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
     page.setDefaultTimeout(7000);
     const show = (name) => tmux('send-keys', '-t', pane.pane, name, 'Enter');
-    const status = (name) => page.locator('#chat-status').getByText(name, { exact: true }).waitFor();
+    const status = (name) => page.locator('#chat-status').getByText(name, { exact: true }).waitFor({ timeout: 11_000 });
     const signIn = () => page.getByText('Sign in to TraeX in the terminal to continue.', { exact: true }).waitFor();
     const send = page.locator('#send');
     try {
@@ -5102,6 +5151,9 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
       const terminal = page.locator('#chat-blocked').getByRole('button', { name: 'Open terminal', exact: true });
       await terminal.click();
       await page.locator('#link-panel .side-terminal .xterm').waitFor();
+      await t.waitFor(async () => {
+        assert.ok(Number(await tmux('display-message', '-p', '-t', pane.pane, '#{pane_width}')) < pane.cols);
+      });
       await show('ready');
       await page.locator('#close-link-panel:visible, #back-link-panel:visible').click();
       await status('Idle');

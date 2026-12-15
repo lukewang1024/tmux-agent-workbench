@@ -49,6 +49,9 @@ const sizeObserver = '#{&&:#{client_control_mode},#{m:*ignore-size*,#{client_fla
 const panelClients = '#{L:#{?#{==:#{client_session},#{session_name}},#{?' + sizeObserver + ',o,c},}}';
 // Require an observer so tmux builds without the client loop fail closed.
 const panelResizeAllowed = '#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}},#{m/r:^o+$,' + panelClients + '}}';
+const terminalFlags = ['alternate_on', 'cursor_flag', 'keypad_cursor_flag', 'bracket_paste_flag',
+  'mouse_standard_flag', 'mouse_button_flag', 'mouse_all_flag', 'mouse_sgr_flag'];
+const terminalFlagsFormat = terminalFlags.map((flag) => '#{' + flag + '}').join('|');
 // Older tmux builds can replace tabs in format output.
 const paletteFormat = ['@adaptive_appearance', '@adaptive_mode', '@adaptive_accent', 'status-style', '@adaptive_palette']
   .map((field) => '#{' + field + '}').join('|');
@@ -701,13 +704,16 @@ export class LocalNode {
     return pane;
   }
 
-  async verify(target, location = target.pane, sidePanel = false) {
+  async verify(target, location = target.pane, sidePanel = false, restoreModes = false) {
     let current;
     try {
-      const format = sidePanel ? panelResizeAllowed + '|' + paneFormat : paneFormat;
-      const line = (await this.tmux(['display-message', '-p', '-t', location, format])).trimEnd();
-      current = paneFrom(sidePanel ? line.slice(line.indexOf('|') + 1) : line);
-      if (current && sidePanel) current.panelResizable = line.startsWith('1|');
+      const format = [sidePanel && panelResizeAllowed, restoreModes && terminalFlagsFormat, paneFormat].filter(Boolean).join('|');
+      const fields = (await this.tmux(['display-message', '-p', '-t', location, format])).trimEnd().split('|');
+      const panelResizable = sidePanel && fields.shift() === '1';
+      const flags = restoreModes && fields.splice(0, terminalFlags.length);
+      current = paneFrom(fields.join('|'));
+      if (current && sidePanel) current.panelResizable = panelResizable;
+      if (current && flags) current.terminalFlags = flags;
     } catch {
       throw new Failure(404, 'Pane closed or no longer accessible.');
     }
@@ -1508,7 +1514,7 @@ export class LocalNode {
     if (entry.kind === 'trae' && entry.state === 'blocked' && entry.blockedReason === 'authentication') throw signIn();
     if (!adapter || !canSend(entry) || this.terminalControls.has(entry.pane.key)) throw unavailable();
     const read = async () => {
-      const screen = await this.agentScreen(entry.pane);
+      const screen = await this.agentScreen(entry.pane, undefined, 0, entry.kind === 'trae');
       if (adapter.inputBlock?.(screen) === 'trae_sign_in') throw signIn();
       const composer = adapter.read(screen);
       if (composer === 'draft') throw draft();
@@ -1771,7 +1777,7 @@ export class LocalNode {
           if (home && isAbsolute(home)) env.TRAE_HOME = home;
           else delete env.TRAE_HOME;
           const after = await this.history.endOffset(thread, live.filename, live.binding).catch(() => undefined);
-          const screen = await this.agentScreen(current.pane).catch(() => null);
+          const screen = await this.agentScreen(current.pane, undefined, 0, true).catch(() => null);
           if (!screen || adapter.inputBlock?.(screen)) throw traeQueueUnavailable();
           const turn = await readTraeCanonical(thread, live.binding, { turn: true }).catch(() => null);
           if (turn?.id !== turnId || turn.state !== 'running') throw traeQueueUnavailable();
@@ -1798,18 +1804,26 @@ export class LocalNode {
     return codexInputScreen(await this.agentScreen(pane, 'Leave tmux copy mode before changing the model.'));
   }
 
-  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.', scrollback = 0) {
+  async agentScreen(pane, copyModeError = 'Leave tmux copy mode before sending this message.', scrollback = 0,
+    joinWrapped = false) {
     const target = await this.verify(pane);
     if (target.inMode) throw new Failure(409, copyModeError);
     const header = '#{cursor_y}|#{cursor_x}|#{pane_width}|#{bracket_paste_flag}|#{cursor_flag}'
       + (scrollback ? '|#{history_size}' : '');
+    const boundary = joinWrapped && secret();
+    // Keep physical rows for cursor-based detection and join soft wraps for
+    // text such as the Trae sign-in chooser on a narrow terminal.
     const output = await this.tmux(['display-message', '-p', '-t', target.pane, header,
-      ';', 'capture-pane', '-p', '-e', ...(scrollback ? ['-S', '-' + scrollback] : []), '-t', target.pane]);
+      ';', 'capture-pane', '-p', '-e', ...(scrollback ? ['-S', '-' + scrollback] : []), '-t', target.pane,
+      ...(boundary ? [';', 'display-message', '-p', boundary, ';', 'capture-pane', '-p', '-e', '-J', '-t', target.pane] : [])]);
     const headerEnd = output.indexOf('\n');
     const [cursor, x, cols, bracketed, cursorFlag, history] = output.slice(0, headerEnd).split('|');
-    const rows = output.slice(headerEnd + 1).split('\n');
+    const [physical, joinedText] = boundary ? output.slice(headerEnd + 1).split('\n' + boundary + '\n')
+      : [output.slice(headerEnd + 1)];
+    const rows = physical.split('\n');
     const prior = scrollback ? rows.splice(0, Math.min(scrollback, Number(history))) : undefined;
-    return { text: rows.join('\n'), ...(prior && { scrollback: prior }), cursor: Number(cursor), x: Number(x), cols: Number(cols),
+    return { text: rows.join('\n'), ...(joinedText !== undefined && { joinedText }),
+      ...(prior && { scrollback: prior }), cursor: Number(cursor), x: Number(x), cols: Number(cols),
       bracketed: bracketed === '1', cursorVisible: cursorFlag === '1' ? true : cursorFlag === '0' ? false : undefined };
   }
 
@@ -1858,7 +1872,7 @@ export class LocalNode {
     const nativeAgy = agy && !bound && Boolean(entry.thread);
     const operations = bound ? adapter.operations : adapter.terminalOperations || adapter.operations;
     const [screen, profile] = await Promise.all([
-      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0).catch(() => null),
+      this.agentScreen(entry.pane, undefined, nativeAgy ? antigravityStopScrollback : 0, entry.kind === 'trae').catch(() => null),
       adapter.controls?.profile?.(this, entry),
     ]);
     const inputBlock = screen ? adapter.inputBlock?.(screen) : undefined;
@@ -2579,7 +2593,7 @@ export class LocalNode {
   }
 
   async screen(watch, current) {
-    current ??= await this.verify(watch.pane, undefined, watch.sidePanel);
+    current ??= await this.verify(watch.pane, undefined, watch.sidePanel, true);
     const capture = ['capture-pane', '-p', '-e', '-t', current.pane];
     let text;
     if (current.terminalMode && this.modeCapture !== false) {
@@ -2593,8 +2607,17 @@ export class LocalNode {
     // Hard line breaks still arrive as CRLF and cannot join two URL fragments.
     text ??= await this.tmux(watch.sidePanel ? [...capture, '-J'] : capture, 'buffer');
     const lines = text.toString('utf8').trimEnd().replaceAll('\n', '\r\n');
-    const cursor = current.terminalMode ? '\x1b[?25l' : '\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
-    const initial = Buffer.from('\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');
+    const [alternate, visible, cursorKeys, bracketed, standard, drag, move, sgr] = current.terminalFlags;
+    const mode = (number, enabled) => enabled === '' ? '' : '\x1b[?' + number + (enabled === '1' ? 'h' : 'l');
+    // capture-pane emits cell text and styles. Applications may already have
+    // enabled mouse tracking or alternate screen before an observer opens.
+    const mouse = current.terminalMode ? '' : [[1000, standard], [1002, drag], [1003, move]]
+      .findLast(([, active]) => active === '1');
+    const modes = mode(1049, alternate) + mode(1, cursorKeys) + mode(2004, bracketed)
+      + '\x1b[?1000;1002;1003;1006l' + (mouse ? mode(mouse[0], '1') + mode(1006, sgr) : '');
+    const cursor = mode(25, current.terminalMode ? '0' : visible)
+      + '\x1b[' + (current.y + 1) + ';' + (current.x + 1) + 'H';
+    const initial = Buffer.from(modes + '\x1b[2J\x1b[H' + lines + '\x1b[0m' + cursor).toString('base64');
     watch.pane = current;
     watch.modeFrame = current.terminalMode ? initial : undefined;
     return { initial, seq: watch.seq, rows: current.rows, cols: current.cols, resizable: current.resizable,
@@ -2649,7 +2672,7 @@ export class LocalNode {
     let panelResizable;
     if (Date.now() - watch.checked >= 1200) {
       watch.checked = Date.now();
-      const current = await this.verify(watch.pane, undefined, watch.sidePanel);
+      const current = await this.verify(watch.pane, undefined, watch.sidePanel, true);
       const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols
         || current.terminalMode !== watch.pane.terminalMode;
       if (current.panelResizable !== watch.pane.panelResizable) panelResizable = current.panelResizable;
@@ -2682,11 +2705,14 @@ export class LocalNode {
     return {};
   }
 
-  async watchInput(id, data, { bracketed = false, submit = false, literal = false } = {}) {
+  async watchInput(id, data, { bracketed = false, submit = false, literal = false, binary = false } = {}) {
     if (typeof data !== 'string' || (!data.length && !submit) || Buffer.byteLength(data) > 12_288) {
       throw new Failure(400, 'Terminal input exceeds the supported size.');
     }
     const watch = this.watchFor(id);
+    if (binary && (bracketed || submit || literal || data.length !== 6 || !/^\x1b\[M[\x20-\xff]{3}$/.test(data))) {
+      throw new Failure(400, 'Invalid terminal mouse report.');
+    }
     const paneKey = watch.pane.key;
     if (this.terminalControls.has(paneKey)) throw new Failure(409, 'The Agent terminal is already in use.');
     this.terminalControls.add(paneKey);
@@ -2699,7 +2725,7 @@ export class LocalNode {
         if (key === 'Escape' && target.terminalMode) await this.cancelPaneMode(target, target.terminalMode);
         else {
           // Native input preserves every byte of a sequence. Paste quotes control characters.
-          const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data), (byte) => byte.toString(16).padStart(2, '0'))];
+          const args = key ? [key] : ['-H', ...Array.from(Buffer.from(data, binary ? 'latin1' : 'utf8'), (byte) => byte.toString(16).padStart(2, '0'))];
           await this.tmux(['send-keys', '-t', target.pane, ...args]);
         }
         if (target.terminalMode) watch.checked = 0;
@@ -2727,7 +2753,10 @@ export class LocalNode {
       // window was split while the browser's resize was in flight.
       await this.tmux(['if-shell', '-F', '-t', pane.pane, panelResizeAllowed, [...resize, ';', ...restore].join(' ')]);
       watch.checked = 0;
-    } else if (pane.resizable) await this.tmux(resize);
+    } else if (pane.resizable) {
+      await this.tmux(resize);
+      watch.checked = 0;
+    }
     return {};
   }
 
@@ -2854,7 +2883,8 @@ export class LocalNode {
       case 'input': {
         const submit = args.submit === true && typeof args.data === 'string' && args.data.endsWith('\r');
         const data = submit ? args.data.slice(0, -1) : args.data;
-        return this.watchInput(args.watch, data, { bracketed: args.bracketed === true, submit, literal: args.literal === true });
+        return this.watchInput(args.watch, data, { bracketed: args.bracketed === true, submit,
+          literal: args.literal === true, binary: args.binary === true });
       }
       case 'resize': return this.watchResize(args.watch, args.cols, args.rows);
       case 'close': return this.watchClose(args.watch);

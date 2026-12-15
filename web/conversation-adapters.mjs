@@ -394,7 +394,7 @@ const claudeControls = Object.freeze({
   },
 });
 const traeAdapter = terminal(trae, { history: 'trae', ownedImageDraft: traeImageDraft,
-  inputBlock: (screen) => traeSignIn.test(screenRows(screen).join('\n')) ? 'trae_sign_in' : null,
+  inputBlock: (screen) => traeSignIn.test(screenRows({ text: screen.joinedText ?? screen.text }).join('\n')) ? 'trae_sign_in' : null,
   imageCount: (screen) => {
     const draft = traeImageDraft(screen);
     return draft && !draft.literal ? draft.labels.length : null;
