@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, createReadStream, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,7 +13,13 @@ const provider = basename(directory) === 'agy-acp' ? 'antigravity' : 'dsh';
 const name = provider === 'antigravity' ? 'Antigravity' : 'DeepSeek Harness';
 const promptLabel = (provider === 'dsh' ? 'DeepSeek' : name) + ' > ';
 const options = optionsJson ? JSON.parse(optionsJson) : {};
-const id = randomUUID();
+const resume = options.resume;
+if (resume && (provider !== 'antigravity' || initial
+    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(resume.workbenchId)
+    || !/^[a-z0-9_-]{1,128}$/i.test(resume.nativeId))) {
+  throw new Error('Invalid Workbench ACP continuation.');
+}
+const id = resume?.workbenchId || randomUUID();
 const filename = join(directory, id + '.jsonl');
 const metadata = join(directory, process.pid + '.json');
 const socket = join(directory, process.pid + '.sock');
@@ -326,10 +332,19 @@ function terminateBackend() {
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => void stop());
 
 try {
-  connection = await connectAgentAcp({ provider, input: child.stdin, output: child.stdout, cwd, session: 'new',
+  connection = await connectAgentAcp({ provider, input: child.stdin, output: child.stdout, cwd, session: resume ? { id: resume.nativeId } : 'new',
     onPermission: askPermission, promptTimeoutMs: options.promptTimeoutMs, cancelTimeoutMs: options.cancelTimeoutMs });
   await applyLaunchSettings();
-  writeFileSync(filename, '', { mode: 0o600, flag: 'wx' });
+  if (resume) {
+    const history = createInterface({ input: createReadStream(filename), crlfDelay: Infinity });
+    for await (const line of history) {
+      const { id: message } = JSON.parse(line);
+      if (!Number.isSafeInteger(message) || message <= next) throw new Error('Invalid Workbench ACP history.');
+      next = message;
+    }
+  } else {
+    writeFileSync(filename, '', { mode: 0o600, flag: 'wx' });
+  }
   await listen();
   writeFileSync(metadata + '.tmp', JSON.stringify({ id, nativeId: connection.id, pid: process.pid, cwd, filename, startedAt,
     features: { images: connection.features.images, interrupt: true, permission: connection.features.permissions,

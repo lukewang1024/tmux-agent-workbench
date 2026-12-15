@@ -280,6 +280,7 @@ mod tests {
             }),
             delivery: None,
             pending_deliveries: Vec::new(),
+            continuations: Vec::new(),
             history: vec![Event {
                 at,
                 state,

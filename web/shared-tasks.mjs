@@ -6,7 +6,7 @@ import { Failure, nodeName, readJson, writeJson } from './state.mjs';
 export const taskRequestLimit = 16 * 1024;
 const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
 const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations', 'answer-confirmation',
-  'dispatch-target', 'dispatch-owner']);
+  'dispatch-target', 'dispatch-owner', 'continue-target', 'continue-fallback']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 function isObject(value) {
@@ -229,6 +229,32 @@ export class SharedTasks {
           mode: 'executor', pane: command.pane, ...(target === actor.node && actor.direction && { direction: actor.direction }),
         });
         call.executor = { thread, title, direction, ...(target && { node: target }) };
+      }
+      if (command.command === 'continue') {
+        const { id, revision, command: _command, ...choice } = command;
+        const authorization = await this.local.kanbanCall({
+          mode: 'continue-authorize', actor, task: id, revision, choice,
+        });
+        if (!authorization.recorded) {
+          const { owner, executor, executorDirection } = authorization;
+          const executionNode = targetNode(executor?.node);
+          const ownerNode = targetNode(owner.node);
+          for (const participant of new Set([ownerNode, executionNode].filter(Boolean))) {
+            const { items } = await this.#call(participant, { mode: 'confirmations', task: id });
+            if (!Array.isArray(items) || items.some((item) => !item.skippedAt
+                && (!item.resolution || item.resolution.awaitingDelivery?.length !== 0))) {
+              throw new Failure(409, 'Settle the task’s confirmations on its paired nodes before continuing.');
+            }
+          }
+          const original = executor && await this.#call(executionNode, {
+            mode: 'continue-target', executor, direction: executorDirection, launch: !choice.preview,
+            ...(ownerNode !== executionNode && executorDirection === owner.direction && { hostOwner: ownerNode ?? 'local' }),
+          });
+          const replacement = choice.fallbackPane && (!executor || original.status === 'unavailable')
+            ? await this.#call(ownerNode, { mode: 'continue-fallback', direction: owner.direction,
+              pane: choice.fallbackPane, thread: choice.fallbackThread }) : undefined;
+          call.continuation = { original, replacement };
+        }
       }
       if (command.command === 'route') {
         const { recorded } = await this.local.kanbanCall({

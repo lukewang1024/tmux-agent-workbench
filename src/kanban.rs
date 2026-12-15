@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, state_file};
 
 pub(crate) mod classification;
+mod continuation;
 mod popup;
 pub(crate) mod routing;
 mod settle;
@@ -43,6 +44,21 @@ pub enum Command {
         limit: u16,
         #[arg(long)]
         unreviewed: bool,
+    },
+    /// Search your historical cards, including completed tasks.
+    Search {
+        query: String,
+        #[arg(long)]
+        before: Option<u64>,
+    },
+    /// Reuse or reopen an original Executor and send only the follow-up.
+    Continue {
+        id: u64,
+        #[arg(long)]
+        revision: u64,
+        #[command(flatten)]
+        #[serde(flatten)]
+        choice: continuation::Choice,
     },
     /// Read a card, including its history and current revision.
     Show { id: u64 },
@@ -279,6 +295,7 @@ struct Delivery {
 enum NoticeKind {
     Assignment,
     Continuation,
+    FollowUp,
     Update(Status),
     Retirement,
 }
@@ -313,6 +330,8 @@ struct Task {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_deliveries: Vec<Delivery>,
     history: Vec<Event>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    continuations: Vec<continuation::Receipt>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -786,6 +805,8 @@ fn dispatch_notice(
             && envelope.header.sender.address.node.is_none()
         {
             Ok(())
+        } else if continuation::follow_up(&task, key) {
+            direction::queue_follow_up(paths, server, thread, envelope)
         } else {
             envelope.queue(paths, server, thread)
         }
@@ -853,10 +874,15 @@ fn task_notice(
             assignment_instruction(task.id),
             "\n\n",
         ),
-        NoticeKind::Continuation => (
+        NoticeKind::Continuation | NoticeKind::FollowUp => (
             Content::TaskAssigned { task: reference },
             format!(
-                "Continue the existing task in its current state.\n\n{}",
+                "{}\n\n{}",
+                if matches!(kind, NoticeKind::FollowUp) {
+                    "Carry out this new follow-up only. Use previous task history as context and do not repeat work already completed."
+                } else {
+                    "Continue the existing task in its current state."
+                },
                 task.history
                     .last()
                     .and_then(|entry| entry.note.as_deref())
@@ -1452,6 +1478,7 @@ fn create_task(
             delivery: None,
             pending_deliveries: Vec::new(),
             history: Vec::new(),
+            continuations: Vec::new(),
         };
         task.record(actor, "created", None);
         if let Some((owner, executor)) = assignment {
@@ -1496,6 +1523,20 @@ fn run_as(
     match command {
         Command::DispatchPolicy => Ok(json!(routing::Policy::load(paths)?)),
         Command::DispatchStats => Ok(routing::stats(&load()?, &actor)),
+        Command::Search { query, before } => continuation::search(&load()?, &actor, &query, before),
+        Command::Continue {
+            id,
+            revision,
+            choice,
+        } => continuation::run(
+            paths,
+            server,
+            &actor,
+            id,
+            revision,
+            choice,
+            inputs.continuation,
+        ),
         Command::Route {
             id,
             revision,
@@ -2452,6 +2493,7 @@ mod task_list_tests {
                         delivery: None,
                         pending_deliveries: Vec::new(),
                         history: Vec::new(),
+                        continuations: Vec::new(),
                     },
                 );
             }

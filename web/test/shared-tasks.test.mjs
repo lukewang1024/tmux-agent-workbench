@@ -908,3 +908,60 @@ test('graded routing checks the task ACL and obtains settings from the target co
   await gateway.run({ ...input, command: { ...command, action: 'resume' } }, 'source');
   assert.equal(pumps, beforeResume);
 });
+
+test('historical follow-ups resolve the original node before considering any replacement', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const original = { thread: randomUUID(), node: 'executor-node', direction };
+  const replacement = { thread: randomUUID(), direction, title: 'Fresh executor' };
+  const command = { command: 'continue', id: 42, revision: 3, note: 'New work',
+    requestId: randomUUID(), fallbackPane: '%31', fallbackThread: replacement.thread };
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  let recorded = false;
+  let authorized = true;
+  let online = true;
+  let observation = { status: 'starting', pane: '%28' };
+  const operations = [];
+  const local = {
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [] };
+      operations.push({ node: 'local', ...input });
+      if (input.mode === 'continue-authorize') {
+        if (!authorized) throw new Failure(403, 'Owner required');
+        return { recorded, executor: original, owner: { direction }, executorDirection: direction };
+      }
+      if (input.mode === 'continue-fallback') return replacement;
+      return input.continuation ?? {};
+    },
+  };
+  const shared = new SharedTasks(local, (node) => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      requirePeerTaskCall(input, node);
+      operations.push({ node, ...input });
+      if (!online) throw new Failure(503, 'Original executor node is offline.');
+      if (input.mode === 'confirmations') return { items: [] };
+      assert.deepEqual(input, { mode: 'continue-target', executor: original, direction, launch: true, hostOwner: 'local' });
+      return observation;
+    },
+  }), () => online ? ['executor-node'] : [], directory);
+  t.after(() => shared.stop());
+  const request = { mode: 'run', actor, command };
+  authorized = false;
+  await assert.rejects(shared.run(request), /Owner required/);
+  assert.equal(operations.length, 1);
+  authorized = true;
+  online = false;
+  await assert.rejects(shared.run(request), /offline/);
+  assert.equal(operations.at(-1).mode, 'confirmations');
+  online = true;
+  assert.deepEqual(await shared.run(request), { original: observation, replacement: undefined });
+  assert.ok(!operations.some(({ mode }) => mode === 'continue-fallback'));
+  observation = { status: 'unavailable', reason: 'Missing session' };
+  assert.deepEqual(await shared.run(request), { original: observation, replacement });
+  assert.equal(operations.at(-2).mode, 'continue-fallback');
+  recorded = true;
+  operations.length = 0;
+  await shared.run(request);
+  assert.deepEqual(operations.map(({ mode }) => mode), ['continue-authorize', 'run']);
+});

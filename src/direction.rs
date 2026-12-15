@@ -23,8 +23,12 @@ use crate::server::ServerIdentity;
 use crate::status_menu::{LaunchSettings, shell_quote};
 use crate::tmux::Tmux;
 
+mod continuation;
 mod reports;
 mod workflow;
+pub(crate) use continuation::{
+    ContinuationTarget, continue_executor, verify_continuation_fallback,
+};
 pub use reports::stage_report;
 use workflow::Session;
 pub(crate) use workflow::observed_thread as workflow_thread;
@@ -4058,6 +4062,7 @@ pub(crate) fn verified_kanban_executor(
     if Session::by_thread(paths, &snapshot, session.thread).is_none() {
         return Err("the Executor session is present in more than one pane".into());
     }
+    continuation::remember(paths, server, &role, &session);
     Ok(Executor {
         thread: session.thread,
         title: session.agent.label.clone(),
@@ -4461,6 +4466,42 @@ pub(crate) fn queue_verified(
     let session = Session::by_thread(paths, &snapshot, thread)
         .ok_or("Workbench could not verify one live Agent for this session")?;
     session.send(paths, server, body, delivery)
+}
+
+/// A follow-up can have side effects. A crash or timeout after sending must not
+/// allow the local outbox or a paired gateway to submit it a second time.
+pub(crate) fn queue_follow_up(
+    paths: &Paths,
+    server: &ServerIdentity,
+    thread: Uuid,
+    envelope: &MessageEnvelope,
+) -> Result<(), String> {
+    let key = Uuid::parse_str(&envelope.header.id).map_err(|error| error.to_string())?;
+    let body = envelope.queue_text(thread)?;
+    let path = paths
+        .state_dir
+        .join("kanban")
+        .join("continuation-deliveries")
+        .join(format!("{key}.json"));
+    let _lock = crate::state_file::lock(&path.with_extension("attempt.lock"))?;
+    match crate::state_file::read::<Option<bool>>(&path)? {
+        Some(true) => return Ok(()),
+        Some(false) => return Err("Follow-up delivery is uncertain. Check the original terminal and its queue by message ID before recording or sending any additional instruction.".into()),
+        None => {}
+    }
+    let snapshot = snapshot(paths, server)?;
+    let session = Session::by_thread(paths, &snapshot, thread)
+        .ok_or("Workbench could not verify one live Agent for this follow-up")?;
+    session.require_delivery()?;
+    crate::state_file::update(&path, |attempt: &mut Option<bool>| {
+        *attempt = Some(false);
+        Ok(())
+    })?;
+    session.send(paths, server, &body, Some(&envelope.header.id))?;
+    crate::state_file::update(&path, |attempt: &mut Option<bool>| {
+        *attempt = Some(true);
+        Ok(())
+    })
 }
 
 fn is_native_codex_path(path: &str) -> bool {

@@ -823,6 +823,38 @@ impl LaunchSettings {
         Ok(())
     }
 
+    pub(crate) fn antigravity_continuation(
+        paths: &Paths,
+        workbench_id: &str,
+        native_id: &str,
+    ) -> Result<Vec<String>> {
+        let directory = paths.state_dir.join("agy-acp");
+        install_terminal_helper(
+            &directory,
+            "acp-session.mjs",
+            include_bytes!("../web/acp-session.mjs"),
+        )?;
+        let terminal = install_terminal_helper(
+            &directory,
+            "terminal.mjs",
+            include_bytes!("../web/acp-workbench-terminal.mjs"),
+        )?;
+        let options = serde_json::json!({
+            "core": std::env::current_exe()?,
+            "resume": {"workbenchId": workbench_id, "nativeId": native_id},
+        });
+        Ok(vec![
+            "node".into(),
+            terminal
+                .to_str()
+                .ok_or("invalid Workbench ACP helper path")?
+                .into(),
+            "agy".into(),
+            String::new(),
+            options.to_string(),
+        ])
+    }
+
     pub(crate) fn bind_direction_session(
         &self,
         paths: &Paths,

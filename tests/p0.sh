@@ -14,6 +14,7 @@ cargo build --locked --example codex
 "$python_runner" "$repo/tests/snapshot-observe.py" "$repo/target/debug/tmux-agent-workbench" "$repo/target/debug/examples/codex"
 if command -v node >/dev/null 2>&1; then
   "$python_runner" "$repo/tests/direction-agent-team.py" "$repo/target/debug/tmux-agent-workbench" --mixed-only
+  "$python_runner" "$repo/tests/direction-agent-team.py" "$repo/target/debug/tmux-agent-workbench" --continuation-only
   "$python_runner" "$repo/tests/direction-agent-team.py" "$repo/target/debug/tmux-agent-workbench"
 fi
 if [ "$(uname -s)" = Darwin ]; then

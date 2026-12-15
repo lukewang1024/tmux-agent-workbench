@@ -867,6 +867,34 @@ command checks the revision it was given. A Workbench administrator can use
 **Adjust status** in Web task details. The new state and reason are recorded
 in the card's history and its Owner and Executor assignments are retained.
 
+#### Continue work from an earlier task
+
+Direction Owners can search their own cards, including completed cards, with
+`kanban search 'service or task title'`. Open the exact result using
+`kanban show ID` and preview its Executor with
+`kanban continue ID --revision REV --preview`. Confirm a follow-up with
+`kanban continue ID --revision REV --request-id UUID --note 'New scope and acceptance'`.
+When Workbench returns `starting`, repeat the same confirmation after the
+original session has initialized. Codex and TraeX reopen by exact session ID.
+An AGY Workbench terminal uses its original ACP conversation and appends to
+the existing Workbench history. The task becomes active again only after
+Workbench verifies the Executor and records the new instruction.
+
+When the original is busy, ambiguous, or its node is offline, inspect that
+session before continuing. A recovery that exits leaves its pane available
+for diagnosis. After fixing credentials or CLI support, close that failed
+recovery pane and rerun the same request. If the preview explicitly returns
+`unavailable`, launch a new Executor using the normal dispatch flow, verify
+that it is idle, and add `--fallback-pane %PANE --fallback-thread UUID`.
+Workbench records the replacement and the reason on the same card. Use
+`kanban create` when search finds no related task.
+
+If `deliveryPending` persists, inspect the Executor's terminal and queue
+before sending additional instructions. The Workbench message uses a single
+delivery ID. An acknowledged retry returns the existing receipt. If a send
+was attempted and its outcome is unknown, Workbench keeps the result pending
+and suppresses automatic resubmission.
+
 #### Executor dispatch tiers
 
 Choose the tier for the card's next stage. Inbox can suggest a tier during

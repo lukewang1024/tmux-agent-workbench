@@ -78,7 +78,10 @@ pub(super) fn routes_command(paths: &Paths, command: &Command) -> Result<bool, S
         Some(Route::Gateway) => Ok(requested.is_some_and(|node| node != "local")
             || matches!(
                 command,
-                Command::Directions | Command::Reassign { .. } | Command::Route { .. }
+                Command::Directions
+                    | Command::Reassign { .. }
+                    | Command::Route { .. }
+                    | Command::Continue { .. }
             ) && bridge_socket(paths).exists()),
         None if requested.is_some_and(|node| node != "local") => {
             Err("enable the shared Tasks gateway before choosing another machine".into())
@@ -94,6 +97,7 @@ pub(super) struct Inputs {
     pub node: Option<String>,
     pub previous_executor_checked: bool,
     pub dispatch: Option<routing::Target>,
+    pub continuation: Option<continuation::Observation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +113,26 @@ pub(super) enum Request {
         previous_executor_checked: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch: Option<routing::Target>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation: Option<continuation::Observation>,
+    },
+    ContinueAuthorize {
+        actor: Actor,
+        task: u64,
+        revision: u64,
+        choice: continuation::Choice,
+    },
+    ContinueTarget {
+        executor: Executor,
+        direction: Uuid,
+        #[serde(rename = "hostOwner", default)]
+        host_owner: Option<String>,
+        launch: bool,
+    },
+    ContinueFallback {
+        direction: Uuid,
+        pane: String,
+        thread: Uuid,
     },
     Confirm {
         actor: Actor,
@@ -202,6 +226,7 @@ impl Request {
             executor: None,
             previous_executor_checked: false,
             dispatch: None,
+            continuation: None,
         }
     }
 
@@ -268,6 +293,8 @@ pub(super) struct Notice {
     envelope: Option<agent_message::Envelope>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     handoff: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    follow_up: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -473,6 +500,7 @@ fn handoff(
                 sender_thread: None,
                 envelope: None,
                 handoff: true,
+                follow_up: false,
             });
         }
         board.handoffs.insert(
@@ -708,6 +736,7 @@ fn record_executor_transfer(
         sender_thread: None,
         envelope: None,
         handoff: true,
+        follow_up: false,
     })
     .collect();
     transfers.insert(
@@ -756,6 +785,7 @@ pub(super) fn remote_notice(task: &Task, delivery: &Delivery) -> Option<Notice> 
         body: notice_body(task, delivery),
         sender_thread: delivery.sender_thread,
         handoff: false,
+        follow_up: continuation::follow_up(task, delivery.key),
         envelope: delivery.envelope.clone(),
     })
 }
@@ -807,6 +837,8 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
         || (notice.node == "local" && !notice.handoff)
         || !header_ok
         || invalid_envelope
+        || (notice.follow_up
+            && (notice.handoff || notice.thread.is_none() || notice.envelope.is_none()))
         || notice.body.len() > 16_384
         || notice.body.contains('\0')
     {
@@ -851,7 +883,11 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                 if envelope.header.sender.address.thread != Some(thread)
                     || envelope.header.sender.address.node.as_deref() != Some(notice.node.as_str())
                 {
-                    envelope.queue(paths, server, thread)?;
+                    if notice.follow_up {
+                        direction::queue_follow_up(paths, server, thread, envelope)?;
+                    } else {
+                        envelope.queue(paths, server, thread)?;
+                    }
                 }
             } else if notice.sender_thread != Some(thread) {
                 direction::queue_verified(paths, server, thread, &notice.body, None)?;
@@ -937,6 +973,7 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             executor,
             previous_executor_checked,
             dispatch,
+            continuation,
         } => {
             validate_actor(&actor)?;
             if matches!(&command, Command::List { limit, .. } if !(1..=200).contains(limit)) {
@@ -953,9 +990,50 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                     node: None,
                     previous_executor_checked,
                     dispatch,
+                    continuation,
                 },
             )
         }
+        Request::ContinueAuthorize {
+            actor,
+            task,
+            revision,
+            choice,
+        } => {
+            validate_actor(&actor)?;
+            continuation::authorize_bridge(
+                paths,
+                server.as_ref().ok(),
+                &actor,
+                task,
+                revision,
+                choice,
+            )
+        }
+        Request::ContinueTarget {
+            executor,
+            direction,
+            host_owner,
+            launch,
+        } => Ok(json!(direction::continue_executor(
+            paths,
+            tmux()?,
+            &executor,
+            direction,
+            host_owner.as_deref(),
+            launch,
+        )?)),
+        Request::ContinueFallback {
+            direction,
+            pane,
+            thread,
+        } => Ok(json!(direction::verify_continuation_fallback(
+            paths,
+            tmux()?,
+            direction,
+            &pane,
+            thread
+        )?)),
         Request::Confirm { actor, task } => {
             validate_actor(&actor)?;
             authorize_confirmation(paths, task, &actor)?;
@@ -1220,6 +1298,7 @@ mod tests {
             delivery: None,
             pending_deliveries: vec![],
             history: vec![],
+            continuations: Vec::new(),
         };
         state_file::update(&board_path(&paths), |board: &mut State| {
             board.tasks.insert(card.id, card.clone());
@@ -1370,6 +1449,7 @@ mod tests {
             delivery: None,
             pending_deliveries: vec![],
             history: vec![],
+            continuations: Vec::new(),
         };
         let place = |transfer: &Transfer, id| {
             transfer_executor(&paths, id, transfer.clone(), "New Owner".into())

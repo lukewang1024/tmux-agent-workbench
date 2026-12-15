@@ -51,6 +51,21 @@ if (process.env.WB_FIXTURE_TOOL === 'claude' && argv[0] === 'auth' && argv[1] ==
   console.log(JSON.stringify({ apiProvider: 'firstParty', loggedIn: true }));
   process.exit(0);
 }
+if (argv[0] === 'login' && argv[1] === 'status') {
+  const missing = require('node:fs').existsSync(join(root, 'missing-auth'));
+  console.log(missing ? 'Not logged in' : 'Logged in');
+  process.exit(missing ? 1 : 0);
+}
+if (argv[0] === 'resume') {
+  try {
+    if (readFileSync(join(root, 'failed-resume-id'), 'utf8') === argv[1]) {
+      process.stderr.write('Fixture: provider cannot open the selected session.\n');
+      process.exit(42);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
 if (argv[0] === 'queue') {
   if (process.env.WB_FIXTURE_KILL_KANBAN_ASSIGN === '1' && argv[4].startsWith('[Workbench message] ')) {
     const header = JSON.parse(argv[4].slice('[Workbench message] '.length).split('\n', 1)[0]);
@@ -170,7 +185,7 @@ const { spawnSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { join } = require('node:path');
 const pane = process.env.TMUX_PANE;
-const id = 'agy-' + pane;
+let id = 'agy-' + pane.slice(1);
 const options = [
   { id: 'model', type: 'select', currentValue: 'other',
     options: [{ value: 'other', name: 'Other' }, { value: 'neon', name: 'Gemini Neon' }] },
@@ -184,8 +199,13 @@ frames.on('line', (line) => {
   const { id: request, method, params } = JSON.parse(line);
   let result;
   if (method === 'initialize') result = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
-    agentCapabilities: { sessionCapabilities: { close: {} } } };
+    agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } } };
   else if (method === 'session/new') result = { sessionId: id, configOptions: options };
+  else if (method === 'session/resume') {
+    id = params.sessionId;
+    log({ text: '', resumed: id });
+    result = { sessionId: id, configOptions: options };
+  }
   else if (method === 'session/set_config_option') {
     options.find(({ id }) => id === params.configId).currentValue = params.value;
     result = { configOptions: options };
@@ -280,6 +300,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
         }
         for key in ('TMUX', 'TMUX_PANE', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'NO_COLOR'):
             environment.pop(key, None)
+        if '--continuation-only' in sys.argv:
+            environment['CODEX_HOME'] = str(root / 'codex-home')
+            environment['TRAE_HOME'] = str(root / 'trae-home')
 
         def run(argv, *, input=None, env=None):
             return subprocess.run(argv, env={**environment, **(env or {})}, input=input, text=True,
@@ -346,9 +369,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             assert response.returncode == 0, response.stderr
             return json.loads(response.stdout)
 
-        def register(pane, kind='codex', **fields):
+        def register(pane, kind='codex', session_id=None, **fields):
             pid = ready(pane)['pid']
-            thread = str(uuid.uuid4())
+            thread = session_id or str(uuid.uuid4())
             observed = lambda: json.loads(run([core, 'snapshot', '--json']).stdout)['agents']
 
             def present():
@@ -647,6 +670,157 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             assert success(change(agy_inbox, 'assign', new_task, '--direction', agy_direction))['state'] == 'todo'
             print('PASS AGY formal Inbox creates and assigns an active direction')
 
+        def historical_continuation():
+            owner, session, _, _ = make_owner('Historical continuation')
+            outsider, _, _, _ = make_owner('Other direction')
+
+            def command(action, task, *args, pane=owner):
+                return actor(pane, 'kanban', action, str(task['id']), '--revision', str(task['revision']), *args)
+
+            def spawn(name, tool):
+                if tool == 'codex':
+                    return success(actor(owner, 'spawn', '--title', name))['pane']
+                direction = tmux('display-message', '-pt', owner, '#{@workbench_direction}')
+                return success(result(run([core, 'direction', 'add-subdirection', '--session', session,
+                                           '--direction', direction, '--name', name,
+                                           '--profile=' + json.dumps({'tool': tool})])))['pane']
+
+            def ready_executor(pane, tool):
+                native = None
+                if tool != 'antigravity':
+                    kind = 'codex' if tool == 'codex' else 'trae'
+                    native = register(pane, kind=kind)
+                    hook(pane, native, 'Stop', kind=kind)
+                def find():
+                    data = success(actor(owner, 'kanban', 'executors'))['executors']
+                    return next((row for row in data if row['pane'] == pane), None)
+                found = wait(find, 'verified Executor was absent')
+                return found, native
+
+            def card(title, pane=None):
+                return success(actor(owner, 'kanban', 'create', '--title', title,
+                                     '--description', 'Old instruction with a unique marker',
+                                     *(['--executor', pane] if pane else [])))
+
+            def follow_args():
+                return '--request-id', str(uuid.uuid4()), '--note', 'New work only'
+
+            for tool in ('codex', 'traex', 'antigravity'):
+                pane = spawn(tool + ' historical Executor', tool)
+                original, native = ready_executor(pane, tool)
+                task = card(tool + ' searchable history', pane)
+                assert task['delivery']['queuedAt'], task
+                task = success(command('update', task, '--state', 'in-progress', pane=pane))
+                task = success(command('update', task, '--state', 'review', '--note', 'Review recorded outcome'))
+                task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+                hits = success(actor(owner, 'kanban', 'search', tool + ' history'))['tasks']
+                assert [item['id'] for item in hits] == [task['id']] and hits[0]['state'] == 'done', hits
+                assert not success(actor(outsider, 'kanban', 'search', tool + ' history'))['tasks']
+                failure(command('continue', task, '--preview', pane=outsider), 'current direction Owner')
+                def original_ready():
+                    plan = success(command('continue', task, '--preview'))
+                    return plan if plan['target']['status'] == 'ready' else None
+
+                wait(original_ready, 'original Executor did not become idle',
+                     diagnostic=lambda: command('continue', task, '--preview'))
+                if tool == 'codex':
+                    args = follow_args()
+                    current = success(command('continue', task, *args))
+                    assert current['status'] == 'reused' and current['executor']['thread'] == original['thread'], current
+                    assert success(command('continue', task, *args))['repeated']
+                    assert len([row for row in task_notices(task['id']) if 'New work only' in row[4]]) == 1
+                    task = success(command('update', current, '--state', 'review', '--note', 'Review recorded outcome'))
+                    task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+                    # Simulate a deployed card from before Workbench recorded
+                    # Executor identity, with the same native rollout layout.
+                    direction = tmux('display-message', '-pt', owner, '#{@workbench_direction}')
+                    history = Path(environment['CODEX_HOME']) / 'sessions' / '2025' / '04' / '01'
+                    history.mkdir(parents=True)
+                    cwd = ready(pane)['cwd']
+                    (history / ('rollout-2025-04-01T12-00-00-' + native + '.jsonl')).write_text(
+                        json.dumps({'type': 'session_meta', 'payload': {'id': native, 'cwd': cwd}}) + '\n')
+                tmux('kill-pane', '-t', pane)
+                if tool == 'codex':
+                    archive = root / 'state/tmux-agent-workbench/executor-sessions' / direction / (native + '.json')
+                    archive.unlink()
+                def restorable():
+                    plan = success(command('continue', task, '--preview'))['target']
+                    return plan if plan['status'] == 'restorable' else None
+                wait(restorable, 'closed original did not become recoverable', diagnostic=lambda: command('continue', task, '--preview'))
+                args = follow_args()
+                if tool == 'traex':
+                    missing = root / 'missing-auth'
+                    missing.touch()
+                    guarded = success(command('continue', task, *args))
+                    assert guarded['target']['status'] == 'unavailable' and 'login' in guarded['target']['reason'], guarded
+                    missing.unlink()
+                launched = success(command('continue', task, *args))
+                assert launched['target']['status'] == 'starting', launched
+                recovered = launched['target']['pane']
+                if tool != 'antigravity':
+                    retry = success(command('continue', task, *args))
+                    assert retry['target']['status'] == 'starting' and retry['target']['pane'] == recovered, retry
+                    failure(command('continue', task, *follow_args()), 'already prepared')
+                    assert ready(recovered)['argv'] == ['resume', native], ready(recovered)
+                    kind = 'codex' if tool == 'codex' else 'trae'
+                    register(recovered, kind=kind, session_id=native)
+                    hook(recovered, native, 'Stop', kind=kind)
+                else:
+                    wait(lambda: any(row.get('pane') == recovered and row.get('resumed')
+                                     for line in (root / 'agy.jsonl').read_text().splitlines()
+                                     if (row := json.loads(line))), 'AGY did not resume its native conversation')
+                wait(lambda: success(command('continue', task, '--preview'))['target']['status'] == 'ready',
+                     'original thread was not bound to the recovered pane')
+                current = success(command('continue', task, *args))
+                assert current['status'] == 'recovered' and current['executor']['thread'] == original['thread'], current
+                assert current['revision'] == task['revision'] + 1, current
+                assert success(command('continue', task, *args))['repeated']
+                failure(command('continue', task, *args[:2], '--note', 'Different instructions'), 'different inputs')
+                if tool == 'antigravity':
+                    wait(lambda: any(row.get('pane') == recovered and 'New work only' in row['text']
+                                     for line in (root / 'agy.jsonl').read_text().splitlines()
+                                     if (row := json.loads(line))), 'AGY did not receive the follow-up')
+                    after = [json.loads(line) for line in (root / 'agy.jsonl').read_text().splitlines()]
+                    delivered = [row['text'] for row in after if row['pane'] == recovered and row['text']]
+                else:
+                    delivered = [row[4] for row in task_notices(task['id']) if native == row[2] and 'Carry out this new follow-up' in row[4]]
+                    if tool == 'codex':
+                        assert len(delivered) == 2
+                        delivered = delivered[-1:]
+                assert len(delivered) == 1 and 'New work only' in delivered[0], delivered
+                assert 'Old instruction' not in delivered[0], delivered
+                print('PASS historical task search, closed-session recovery, and deduplication for ' + tool)
+
+            missing = card('Fallback without history')
+            unassigned = success(command('continue', missing, '--preview'))
+            assert unassigned['target']['status'] == 'unavailable', unassigned
+            old = spawn('Unavailable Executor', 'codex')
+            former, native = ready_executor(old, 'codex')
+            task = card('Fallback when recovery exits', old)
+            task = success(command('update', task, '--state', 'in-progress', pane=old))
+            task = success(command('update', task, '--state', 'review', '--note', 'Review recorded outcome'))
+            task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+            tmux('kill-pane', '-t', old)
+            (root / 'failed-resume-id').write_text(native)
+            request = follow_args()
+            recovery = success(command('continue', task, *request))
+            pane = recovery['target']['pane']
+            wait(lambda: pane_dead(pane), 'failed recovery did not remain available for diagnosis')
+            fallback = success(command('continue', task, *request))
+            assert fallback['target']['status'] == 'unavailable' and pane in fallback['target']['reason'], fallback
+            replacement = spawn('Fresh verified replacement', 'codex')
+            executor, _ = ready_executor(replacement, 'codex')
+            args = (*request, '--fallback-pane', replacement, '--fallback-thread', executor['thread'])
+            fallback = success(command('continue', task, *args))
+            assert fallback['status'] == 'replacement' and fallback['fallbackReason'], fallback
+            assert success(command('continue', task, *args))['repeated']
+            verified = success(actor(owner, 'kanban', 'show', str(task['id'])))
+            assert verified['history'][-1]['previous_executor']['thread'] == former['thread']
+            assert verified['continuations'][-1]['fallbackReason'] == fallback['fallbackReason']
+            notices = [row for row in task_notices(task['id']) if 'New work only' in row[4]]
+            assert len(notices) == 1 and 'Old instruction' not in notices[0][4]
+            print('PASS no-history feedback, diagnosed recovery failure, and recorded fallback without replay')
+
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')
             tmux('set-option', '-w', '-t', 'unmanaged:', 'remain-on-exit', 'on')
@@ -658,6 +832,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             tmux('set-option', '-p', '-t', legacy, '@workbench_direction_thread', legacy_thread)
             tmux('set-option', '-w', '-t', legacy, 'remain-on-exit', 'on')
             with running_daemon(core, environment):
+                if '--continuation-only' in sys.argv:
+                    historical_continuation()
+                    return
                 if '--mixed-only' in sys.argv:
                     mixed_providers()
                     return

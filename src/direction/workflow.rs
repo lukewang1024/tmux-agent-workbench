@@ -9,14 +9,15 @@ use super::*;
 pub(super) struct Session<'a> {
     pub agent: &'a AgentSnapshot,
     pub thread: Uuid,
-    native_id: String,
+    pub(super) native_id: String,
     socket: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionMarker {
+pub(super) struct SessionMarker {
     id: String,
+    pub(super) native_id: Option<String>,
     pid: u32,
     started_at: u64,
 }
@@ -29,7 +30,10 @@ fn private_path(path: &Path, matches_kind: impl FnOnce(fs::FileType) -> bool) ->
     })
 }
 
-fn local_session(paths: &Paths, agent: &AgentSnapshot) -> Option<(SessionMarker, PathBuf)> {
+pub(super) fn local_session(
+    paths: &Paths,
+    agent: &AgentSnapshot,
+) -> Option<(SessionMarker, PathBuf)> {
     let profile = match agent.kind {
         AgentKind::Antigravity => "agy-acp",
         AgentKind::Dsh => "dsh-live",
