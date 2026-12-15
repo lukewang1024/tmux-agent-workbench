@@ -393,10 +393,12 @@
               <input id="brand-name" maxlength="60" autocomplete="off" required>
             </label>
             <div class="brand-profiles" id="brand-profiles" role="group" aria-label="{{brandIconColor}}"></div>
-            <label class="preference-row brand-custom-color"><span>{{brandCustomColor}}</span>
-              <input id="brand-color" type="color" aria-label="{{brandCustomColor}}">
-            </label>
-            <button class="secondary brand-save" id="brand-save" type="button">{{brandSave}}</button>
+            <div class="preference-row settings-action-row">
+              <label class="preference-row brand-custom-color"><span>{{brandCustomColor}}</span>
+                <input id="brand-color" type="color" aria-label="{{brandCustomColor}}">
+              </label>
+              <button class="secondary" id="brand-save" type="button">{{brandSave}}</button>
+            </div>
             <p class="quota-note" id="brand-status" role="status"></p>
             <p class="quota-note">{{brandInstalledUpdate}}</p>
           </section>
