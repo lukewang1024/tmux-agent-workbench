@@ -294,7 +294,6 @@ export function mountRightPanel(panel, toggle, { t, markdown, fileMarkdown, getM
       } else if (visible) rememberTerminal();
     } else {
       paintToggle();
-      if (visible) tabs.get(view.selected)?.terminal?.refreshPicker?.();
     }
     if (visible) tabs.get(view.selected)?.terminal?.updateAgentColor();
   }

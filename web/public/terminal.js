@@ -193,7 +193,10 @@ export class TerminalView {
       this.updateAgentColor();
       return;
     }
+    const fullscreen = this.#root.hasAttribute('data-fullscreen')
+      && this.#current?.node === node && this.#current.pane.session === pane.session;
     this.close();
+    if (fullscreen) this.#fullscreen(true);
     const xterm = new window.Terminal({
       cols: Math.max(1, pane.cols), rows: Math.max(1, pane.rows),
       fontSize: this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize,
@@ -610,8 +613,6 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   const page = template.cloneNode(true);
   page.removeAttribute('id');
   // The side panel reuses the terminal controls with its own accessible tab.
-  const picker = page.querySelector('#terminal-pane');
-  if (tool) picker.remove();
   for (const item of page.querySelectorAll('[id]')) item.removeAttribute('id');
   page.classList.add('link-page', 'side-terminal');
   const links = page.ownerDocument.createElement('button');
@@ -646,7 +647,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   const actions = page.querySelector('.terminal-actions');
   actions.remove();
   let shown = false;
-  return { page, actions, picker: tool ? null : picker, takeInput: () => view.takeInput(), releaseInput: () => view.releaseInput(), show() {
+  return { page, actions, takeInput: () => view.takeInput(), releaseInput: () => view.releaseInput(), show() {
     if (shown) return;
     shown = true;
     error.hidden = true;

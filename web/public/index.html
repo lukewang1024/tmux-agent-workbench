@@ -152,6 +152,7 @@
                 <button id="detail-direction" class="direction-switch" type="button" aria-haspopup="dialog" aria-controls="overlay" hidden>
                   <span></span><svg class="glyph" aria-hidden="true"><use href="#icon-down"></use></svg>
                 </button>
+                <button id="detail-session-pane" class="direction-switch" type="button" aria-haspopup="dialog" aria-controls="picker-dialog" hidden></button>
               </div>
             </div>
             <button class="row-action chat-activity-trigger" id="chat-activity" type="button" aria-label="{{chatActivity}}" data-tooltip="{{chatActivity}}"
@@ -178,7 +179,7 @@
             <button class="row-action preview-toggle" id="toggle-link-panel" type="button" aria-controls="link-panel" aria-expanded="false" aria-label="{{openRightPanel}}" data-tooltip="{{openRightPanel}}" hidden>
               <svg class="glyph" aria-hidden="true"><use href="#icon-preview-panel"></use></svg>
             </button>
-            <button class="secondary" id="new-shell" type="button" hidden><svg class="glyph" aria-hidden="true"><use href="#icon-plus"></use></svg>{{newTerminal}}</button>
+            <div id="detail-terminal-actions" hidden></div>
           </header>
           <div class="panel" id="chat" aria-label="{{conversation}}" hidden>
             <div class="scroll-edges">
@@ -277,21 +278,18 @@
             </div>
           </div>
           <div class="panel terminal-panel" id="term" aria-label="{{terminal}}" hidden>
+            <div class="terminal-actions" role="group" aria-label="{{terminal}}">
+              <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
+                <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
+              </button>
+              <button class="row-action terminal-fullscreen" type="button" data-terminal-fullscreen aria-label="{{terminalFullscreen}}" aria-pressed="false" data-tooltip="{{terminalFullscreen}}">
+                <svg class="glyph" aria-hidden="true"><use href="#icon-expand-diagram"></use></svg>
+              </button>
+              <button class="terminal-input-toggle" id="control" type="button" data-terminal-control disabled aria-pressed="false">
+                <span class="state-dot" aria-hidden="true"></span><span id="term-state" data-terminal-state aria-live="polite">{{connecting}}</span>
+              </button>
+            </div>
             <div class="terminal">
-              <div class="terminal-bar">
-                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button>
-                <div class="terminal-actions" role="group" aria-label="{{terminal}}">
-                  <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
-                    <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
-                  </button>
-                  <button class="row-action terminal-fullscreen" type="button" data-terminal-fullscreen aria-label="{{terminalFullscreen}}" aria-pressed="false" data-tooltip="{{terminalFullscreen}}">
-                    <svg class="glyph" aria-hidden="true"><use href="#icon-expand-diagram"></use></svg>
-                  </button>
-                  <button class="terminal-input-toggle" id="control" type="button" data-terminal-control disabled aria-pressed="false">
-                    <span class="state-dot" aria-hidden="true"></span><span id="term-state" data-terminal-state aria-live="polite">{{connecting}}</span>
-                  </button>
-                </div>
-              </div>
               <div class="terminal-screen" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
             </div>
             <div class="keys" role="group" aria-label="{{terminalShortcuts}}" hidden></div>
