@@ -6,6 +6,13 @@ export function wrappedCells(buffer, row, cols) {
 }
 
 function scrollToLine(terminal, line) {
+  const viewport = terminal._core?._viewport;
+  if (viewport?.scrollToLine) {
+    // The public API scrolls relative to the old pixel position, which can
+    // still represent a different row after the cell height changes.
+    viewport.scrollToLine(line, true);
+    return;
+  }
   terminal.scrollToLine(line);
   // The first scroll can synchronize xterm's pixel offset with the buffer
   // position after a row-count change. Use the resulting row for the correction.
@@ -51,6 +58,9 @@ export class TerminalViewport {
 
   layoutChanging() {
     this.#anchor ??= this.#capture();
+    // Xterm 6 syncs the viewport after row-count changes. Font and line-height
+    // changes also need new pixel scroll bounds before restoring the anchor.
+    this.terminal._core?._viewport?.queueSync?.();
     cancelAnimationFrame(this.#frame);
     // Xterm synchronizes its scrollbar dimensions on a render frame after resize.
     this.#frame = requestAnimationFrame(() => {
@@ -78,5 +88,4 @@ export class TerminalViewport {
     this.#anchor = undefined;
     cancelAnimationFrame(this.#frame);
   }
-
 }

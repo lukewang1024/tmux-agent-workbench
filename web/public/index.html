@@ -280,6 +280,9 @@
             <div class="terminal">
               <div class="terminal-bar">
                 <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state" data-terminal-state>{{connecting}}</span>
+                <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
+                  <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
+                </button>
                 <button class="row-action terminal-fullscreen" type="button" data-terminal-fullscreen aria-label="{{terminalFullscreen}}" aria-pressed="false" data-tooltip="{{terminalFullscreen}}">
                   <svg class="glyph" aria-hidden="true"><use href="#icon-expand-diagram"></use></svg>
                 </button>

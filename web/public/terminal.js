@@ -3,6 +3,7 @@ import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalLinks, terminalLinks } from './terminal-links.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalViewport } from './terminal-viewport.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTerminalZoom } from './terminal-zoom.js?v=WORKBENCH_CACHE_VERSION';
 
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
@@ -61,6 +62,7 @@ export class TerminalView {
   #input;
   #keys;
   #links;
+  #fitButton;
   #options;
   #root;
 
@@ -71,10 +73,14 @@ export class TerminalView {
     this.#status = root.querySelector('[data-terminal-state]');
     this.#control = root.querySelector('[data-terminal-control]');
     this.#links = root.querySelector('[data-terminal-links]');
+    this.#fitButton = root.querySelector('[data-terminal-fit]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
     root.querySelector('[data-terminal-fullscreen]').addEventListener('click', () => {
       this.#fullscreen(!root.hasAttribute('data-fullscreen'));
+    });
+    this.#fitButton.addEventListener('click', () => {
+      if (this.#current) this.#zoom(this.#current, 1);
     });
     this.#keys = mountTerminalKeys(root.querySelector('.keys'), {
       translate: options.translate,
@@ -158,7 +164,7 @@ export class TerminalView {
       cursorBlink: false, scrollback: 2000, theme: terminalTheme(), disableStdin: true, cursorInactiveStyle: 'outline',
     });
     const fit = new window.FitAddon.FitAddon();
-    const current = { key, node, pane, xterm, fit, writable: false, ready: false, modifiers: {} };
+    const current = { key, node, pane, xterm, fit, magnification: 1, writable: false, ready: false, modifiers: {} };
     this.#current = current;
     xterm.loadAddon(fit);
     xterm.loadAddon(new window.UnicodeGraphemesAddon.UnicodeGraphemesAddon());
@@ -169,6 +175,7 @@ export class TerminalView {
     current.surface = this.#screen.appendChild(document.createElement('div'));
     current.surface.className = 'terminal-surface';
     xterm.open(current.surface);
+    current.grid = xterm.element.querySelector('.xterm-screen');
     if (this.#links) mountTerminalLinks(xterm, this.#options.openLink, this.#options.translate('terminalLinkFollow'));
     current.viewport = new TerminalViewport(xterm);
     xterm.onData((data) => {
@@ -187,6 +194,8 @@ export class TerminalView {
     }, { capture: true });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.events = new AbortController();
+    mountTerminalZoom(this.#screen, () => current.magnification,
+      (size, point, previous) => this.#zoom(current, size, point, previous), current.events.signal);
     current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
     window.addEventListener('resize', () => this.#scheduleFit(current), { signal: current.events.signal });
@@ -200,6 +209,8 @@ export class TerminalView {
     if (!current) return;
     this.#current = null;
     this.#fullscreen(false);
+    this.#fitButton.hidden = true;
+    this.#screen.removeAttribute('data-zoomed');
     this.#keys.update(false);
     this.#form.hidden = true;
     if (this.#links) this.#links.disabled = true;
@@ -315,9 +326,53 @@ export class TerminalView {
     current.fitFrame = requestAnimationFrame(() => this.#fit(current));
   }
 
+  #zoom(current, magnification, point, previous = point) {
+    if (this.#current !== current || !current.grid.offsetWidth) return;
+    const next = magnification <= 1.02 ? 1 : Math.min(10, magnification);
+    if (next === 1) {
+      if (current.magnification === 1) return;
+      current.magnification = 1;
+      current.fitKey = current.requestedSize = undefined;
+      this.#screen.scrollTo(0, 0);
+      this.#screen.removeAttribute('data-zoomed');
+      current.surface.style.removeProperty('width');
+      current.surface.style.removeProperty('height');
+      if (this.#fitButton === document.activeElement) {
+        this.#root.querySelector('[data-terminal-fullscreen]').focus({ preventScroll: true });
+      }
+      this.#fitButton.hidden = true;
+      this.#fit(current);
+      return;
+    }
+    if (!point || !previous || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    const before = current.grid.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (previous.x - before.left) / before.width));
+    const y = Math.max(0, Math.min(1, (previous.y - before.top) / before.height));
+    if (current.magnification === 1) current.zoomBase = current.xterm.options.fontSize;
+    current.magnification = next;
+    clearTimeout(current.resizeTimer);
+    current.viewport.layoutChanging();
+    this.#screen.setAttribute('data-zoomed', '');
+    this.#fitButton.hidden = false;
+    setFontSize(current.xterm, Math.round(current.zoomBase * next * 4) / 4);
+    this.#sizeZoomSurface(current);
+    const after = current.grid.getBoundingClientRect();
+    this.#screen.scrollBy(after.left + x * after.width - point.x, after.top + y * after.height - point.y);
+  }
+
+  #sizeZoomSurface({ surface, grid, xterm }) {
+    const padding = parseFloat(getComputedStyle(xterm.element).paddingRight);
+    surface.style.width = Math.ceil(grid.offsetWidth + padding) + 'px';
+    surface.style.height = grid.offsetHeight + 'px';
+  }
+
   #fit(current) {
     clearTimeout(current.resizeTimer);
     if (this.#current !== current) return;
+    if (current.magnification !== 1) {
+      this.#sizeZoomSurface(current);
+      return;
+    }
     const { surface, fit, xterm } = current;
     if (!surface.clientWidth || !surface.clientHeight) return;
     const resizable = this.#options.sidePanel ? current.panelResizable : current.resizable;
@@ -326,10 +381,17 @@ export class TerminalView {
     const key = [surface.clientWidth, surface.clientHeight, xterm.cols, xterm.rows, devicePixelRatio, canResize].join('/');
     if (current.fitKey !== key) {
       current.fitKey = key;
+      current.viewport.layoutChanging();
+      xterm.options.lineHeight = 1;
       setFontSize(xterm, normalFontSize);
       let proposed = fit.proposeDimensions();
       if (!canResize) {
         fitGridFont(fit, xterm, xterm.cols, xterm.rows, 20);
+        // A shared pane keeps its columns. Use spare height for its rows
+        // without stretching glyphs or changing the underlying tmux grid.
+        if (this.#options.mobile.matches && current.grid.offsetHeight) {
+          xterm.options.lineHeight = Math.max(1, Math.min(2.2, (surface.clientHeight - 1) / current.grid.offsetHeight));
+        }
       } else if (proposed) {
         if (proposed.cols < minimumColumns || proposed.rows < minimumRows) {
           fitGridFont(fit, xterm, minimumColumns, minimumRows, normalFontSize);
@@ -470,7 +532,7 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   links.dataset.tooltipWide = '';
   links.setAttribute('aria-haspopup', 'dialog');
   links.setAttribute('aria-expanded', 'false');
-  page.querySelector('[data-terminal-fullscreen]').before(links);
+  page.querySelector('[data-terminal-fit]').after(links);
   page.dataset.target = node + '/' + pane.key;
   if (tool) page.dataset.tool = '';
   const input = page.querySelector('[data-terminal-form] input');

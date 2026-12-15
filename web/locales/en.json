@@ -312,6 +312,7 @@
     "terminalLinksTooltip": "Show links in this terminal. Ctrl- or ⌘-click a highlighted URL to open it directly.",
     "terminalLinkFollow": "Ctrl- or ⌘-click to open this link",
     "terminalFullscreen": "Full screen",
+    "terminalFit": "Fit terminal to view",
     "terminalExitFullscreen": "Exit full screen",
     "noTerminalLinks": "No web links in this terminal view.",
     "terminalShortcuts": "Terminal shortcuts",

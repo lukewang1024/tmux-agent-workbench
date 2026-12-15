@@ -4522,6 +4522,55 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
       await screen.getByText(line(241), { exact: true }).waitFor();
       assert.equal(await screen.evaluate(lastVisibleTerminalRow), line(241));
 
+      const toolbar = panel.locator('.terminal-bar');
+      const controls = await toolbar.boundingBox();
+      const size = await screen.evaluate((element) => ({
+        font: window.testTerminal.options.fontSize, cols: window.testTerminal.cols, rows: window.testTerminal.rows,
+        gridFraction: element.querySelector('.xterm-screen').clientHeight / element.clientHeight,
+      }));
+      assert.ok(size.gridFraction > .7, 'the fixed grid should use the available height');
+      const region = await screen.boundingBox();
+      const x = region.x + region.width / 2;
+      const y = region.y + region.height / 2;
+      let touchInput;
+      if (mobile) {
+        const devtools = await page.context().newCDPSession(page);
+        touchInput = (type, touchPoints = []) => devtools.send('Input.dispatchTouchEvent', { type, touchPoints });
+        await touchInput('touchStart', [{ x: x - 25, y, id: 1 }, { x: x + 25, y, id: 2 }]);
+        await touchInput('touchMove', [{ x: x - 100, y, id: 1 }, { x: x + 100, y, id: 2 }]);
+        await touchInput('touchEnd');
+        assert.equal(await page.evaluate(() => visualViewport.scale), 1);
+      } else {
+        await page.mouse.move(x, y);
+        await page.keyboard.down('Control');
+        await page.mouse.wheel(0, -570);
+        await page.keyboard.up('Control');
+      }
+      await screen.locator('.xterm-screen').waitFor();
+      const fit = toolbar.getByRole('button', { name: 'Fit terminal to view' });
+      await fit.waitFor();
+      assert.deepEqual(await toolbar.boundingBox(), controls);
+      assert.deepEqual(await page.evaluate(() => [window.testTerminal.cols, window.testTerminal.rows]), [size.cols, size.rows]);
+      assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize) > size.font);
+      assert.ok(await screen.evaluate((element) => {
+        const overflowX = element.scrollWidth > element.clientWidth;
+        const overflowY = element.scrollHeight > element.clientHeight;
+        element.scrollLeft = element.scrollWidth;
+        element.scrollTop = element.scrollHeight;
+        return (overflowX || overflowY) && (!overflowX || element.scrollLeft > 0) && (!overflowY || element.scrollTop > 0);
+      }));
+      if (mobile) {
+        await screen.evaluate((element) => element.scrollTo(0, 0));
+        await touchInput('touchStart', [{ x, y, id: 1 }]);
+        await touchInput('touchMove', [{ x: x - 55, y: y - 65, id: 1 }]);
+        await touchInput('touchEnd');
+        assert.ok(await screen.evaluate((element) => element.scrollLeft >= 50 && element.scrollTop >= 60));
+      }
+      if (mobile) await fit.tap(); else await fit.click();
+      await fit.waitFor({ state: 'hidden' });
+      assert.deepEqual(await screen.evaluate((element) => [element.scrollLeft, element.scrollTop]), [0, 0]);
+      assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize), size.font);
+
       const alternate = Array.from({ length: pane.rows }, (_, i) => 'Alternate row ' + (i + 1));
       terminalSocket.send(JSON.stringify({ data: base64('\x1b[?1049h\x1b[H' + alternate.join('\r\n')) }));
       await page.waitForFunction(() => {

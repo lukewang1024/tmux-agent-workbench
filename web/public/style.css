@@ -744,8 +744,8 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-bar .picker-button { min-height: 27px; margin-right: auto; padding: 0 4px; border-color: var(--terminal-line); color: var(--terminal-ink); background: var(--terminal); font: 600 12px/1.4 var(--mono); }
 .terminal-bar .picker-button .glyph { flex: none; color: inherit; }
 .terminal-bar .terminal-links { flex: none; min-height: 30px; margin-inline: auto 0; color: var(--terminal-ink); border: 1px solid var(--terminal-line); border-radius: 5px; }
-.terminal-fullscreen { flex: none; min-width: 32px; min-height: 30px; margin-inline-start: auto; color: var(--terminal-ink); }
-.terminal-links + .terminal-fullscreen { margin-inline-start: 0; }
+.terminal-fit, .terminal-fullscreen { flex: none; min-width: 32px; min-height: 30px; margin-inline-start: auto; color: var(--terminal-ink); }
+.terminal-links + .terminal-fullscreen, .terminal-fit:not([hidden]) + :is(.terminal-links, .terminal-fullscreen) { margin-inline-start: 0; }
 .workspace:has(.terminal-panel[data-fullscreen]:not([hidden])) > * { visibility: hidden; }
 .terminal-panel[data-fullscreen] {
   position: fixed; inset: 0; z-index: 5; width: 100%; height: var(--ime-height, 100dvh);
@@ -756,8 +756,10 @@ a.kanban-task-source { color: var(--accent); }
 .sheet-row .terminal-link-choice { white-space: normal; overflow-wrap: anywhere; }
 .terminal-state { display: flex; align-items: center; gap: 6px; }
 .side-terminal-error { margin: 0; }
-.terminal-screen { flex: 1; min-width: 0; min-height: 0; margin: 0; overflow: clip; padding: 5px; }
+.terminal-screen { flex: 1; min-width: 0; min-height: 0; margin: 0; overflow: clip; padding: 5px; touch-action: pan-x pan-y; }
+.terminal-screen[data-zoomed] { overflow: auto; overscroll-behavior: contain; touch-action: none; }
 .terminal-surface { width: 100%; height: 100%; }
+.terminal-screen[data-zoomed] > .terminal-surface { min-width: 100%; min-height: 100%; }
 .terminal-screen .xterm {
   --terminal-glyph-overhang: max(10px, 3.5em);
   width: 100%; height: 100%; padding-inline-end: var(--terminal-glyph-overhang);
@@ -1328,7 +1330,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
 @keyframes sheet-in { from { transform: translateY(8px); opacity: .65; } }
 @media (max-width: 767px) {
   .app[data-ime] { height: var(--ime-height, 100dvh); }
-  .composer textarea, .term-entry input, .pane-form input { font-size: 16px; }
+  .composer textarea, .term-entry input, .pane-form input, .terminal-screen .xterm-helper-textarea { font-size: 16px; }
   #list { --list-background: var(--paper); }
   .list-content { --scroll-padding-inline: 9px; --scroll-safe-start: env(safe-area-inset-left); --scroll-safe-end: env(safe-area-inset-right); }
   .list-content { padding-bottom: max(9px, env(safe-area-inset-bottom)); }

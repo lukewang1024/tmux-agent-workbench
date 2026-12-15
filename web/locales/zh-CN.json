@@ -312,6 +312,7 @@
     "terminalLinksTooltip": "显示终端中的链接。按住 Ctrl 或 ⌘ 点击高亮链接可直接打开。",
     "terminalLinkFollow": "按住 Ctrl 或 ⌘ 点击打开链接",
     "terminalFullscreen": "全屏",
+    "terminalFit": "适应终端窗口",
     "terminalExitFullscreen": "退出全屏",
     "noTerminalLinks": "当前终端画面中没有网页链接。",
     "terminalShortcuts": "终端快捷键",
