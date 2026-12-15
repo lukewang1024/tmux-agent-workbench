@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { createServer as createHTTPServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -222,4 +223,45 @@ test('favorite files use the source node without a running Agent and retain owne
   await previewPane.getByRole('tab', { name: 'Gateway report' }).click();
   await report.waitFor();
   assert.equal((await call('file-preview', preview)).data.content, opened.data.content);
+
+  const fixture = createHTTPServer((req, res) => {
+    if (req.url === '/denied') res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><title>Fixture</title><h1>Embeddable fixture</h1>');
+  }).listen(0, '127.0.0.1');
+  await once(fixture, 'listening');
+  t.after(() => new Promise((resolve) => fixture.close(resolve)));
+  const fixtureOrigin = 'http://127.0.0.1:' + fixture.address().port;
+  for (const [path, name] of [['/allowed', 'Allowed fixture'], ['/denied', 'Denied fixture']]) {
+    assert.equal((await call('favorites', { url: fixtureOrigin + path, name })).status, 200);
+  }
+  for (const touch of [false, true]) {
+    const view = await browser.newContext({ serviceWorkers: 'block', hasTouch: touch, isMobile: touch,
+      viewport: touch ? { width: 390, height: 844 } : { width: 1280, height: 820 } });
+    await view.addCookies([{ name, value, url: origin }]);
+    const screen = await view.newPage();
+    screen.setDefaultTimeout(5000);
+    const consoleErrors = [];
+    screen.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
+    await screen.goto(origin + '/favorites');
+    for (const [path, label] of [['/allowed', 'Allowed fixture'], ['/denied', 'Denied fixture']]) {
+      const open = screen.locator('#favorite-rows').getByRole('link', { name: label, exact: true });
+      if (touch) await open.tap(); else await open.click();
+      const load = screen.getByRole('button', { name: /Load external page from/ });
+      if (touch) await load.tap(); else await load.click();
+      const panel = screen.locator('#link-panel [role="tabpanel"]:visible');
+      const fallback = panel.locator('.favorite-frame-fallback a');
+      await fallback.waitFor({ state: 'visible' });
+      assert.equal(await fallback.getAttribute('href'), fixtureOrigin + path);
+      assert.equal(await fallback.getAttribute('rel'), 'noopener noreferrer');
+      if (path === '/allowed') await panel.frameLocator('iframe.link-frame').getByRole('heading', { name: 'Embeddable fixture' }).waitFor();
+      else {
+        const deadline = Date.now() + 5000;
+        while (!consoleErrors.some((message) => /X-Frame-Options/i.test(message)) && Date.now() < deadline) await delay(20);
+        assert.ok(consoleErrors.some((message) => /X-Frame-Options/i.test(message)), 'browser rejected the denied fixture');
+      }
+      if (touch) await screen.locator('#back-link-panel').click();
+    }
+    await view.close();
+  }
 });

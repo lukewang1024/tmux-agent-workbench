@@ -173,7 +173,7 @@
     "linkActions": "Link actions",
     "favorites": "Favorites",
     "favoriteBrowserExternal": "Use Open in browser to view this website.",
-    "favoriteBrowserEmbedHint": "If the site blocks the preview, use Open in browser.",
+    "favoriteBrowserEmbedHint": "If the page or sign-in does not work, open it in your browser.",
     "filePreviewFavoriteOffline": "The source machine is offline or did not respond.",
     "favoritesEmpty": "No favorites yet.",
     "favoritesLoading": "Loading favorites…",

@@ -418,7 +418,16 @@ export function createLinkPage(url, source, options) {
       if (!event.isTrusted || !load.isConnected) return;
       const frame = linkFrame(options.label, 'allow-scripts allow-forms');
       frame.src = url.href;
-      status.replaceWith(frame);
+      if (options.favoritePreview) {
+        const fallback = element('div', 'favorite-frame-fallback');
+        const original = element('a', '', options.t('openInBrowser'));
+        original.href = url.href;
+        original.target = '_blank';
+        original.rel = 'noopener noreferrer';
+        fallback.append(element('span', '', options.t('favoriteBrowserEmbedHint')), original);
+        page.classList.add('favorite-frame-page');
+        status.replaceWith(fallback, frame);
+      } else status.replaceWith(frame);
       frame.focus({ preventScroll: true });
     });
     status.append(load);

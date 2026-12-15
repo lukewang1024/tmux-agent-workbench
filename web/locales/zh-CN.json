@@ -173,7 +173,7 @@
     "linkActions": "链接操作",
     "favorites": "收藏",
     "favoriteBrowserExternal": "点击「在浏览器中打开」查看此网站。",
-    "favoriteBrowserEmbedHint": "如果网站阻止预览，请点击「在浏览器中打开」。",
+    "favoriteBrowserEmbedHint": "如果页面无法显示或登录，请在浏览器中打开。",
     "filePreviewFavoriteOffline": "来源机器离线或未响应。",
     "favoritesEmpty": "暂无收藏。",
     "favoritesLoading": "正在读取收藏…",

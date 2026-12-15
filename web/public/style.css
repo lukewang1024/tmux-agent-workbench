@@ -1041,6 +1041,9 @@ button { touch-action: manipulation; }
 .link-page { min-width: 0; min-height: 0; }
 .link-panel:has(.link-tab-picker:popover-open) .link-page { pointer-events: none; }
 .link-frame { display: block; width: 100%; height: 100%; border: 0; background: var(--paper); }
+.favorite-frame-page:not([hidden]) { display: flex; flex-direction: column; }
+.favorite-frame-page > .link-frame { flex: 1; min-height: 0; }
+.favorite-frame-fallback { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; color: var(--muted); }
 .link-framed > .link-preview-status { padding: 12px; }
 .link-document { overflow: auto; overscroll-behavior: contain; padding: 12px; font-size: 13px; }
 .workspace-file-source { --file-line-height: 1.6em; position: relative; display: grid; grid-template-columns: auto 1fr; min-inline-size: 100%; inline-size: max-content; font: 12px/var(--file-line-height) var(--mono); }
