@@ -4011,8 +4011,13 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       const dockedHeader = await terminalHeaderGeometry(header);
       await click(toolbar.getByRole('button', { name: 'Full screen', exact: true }));
       assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
+      const fullscreenGlyph = toolbar.getByRole('button', { name: 'Exit full screen', exact: true }).locator('use');
+      const fitGlyph = toolbar.locator('[data-terminal-fit] use');
+      assert.equal(await fullscreenGlyph.getAttribute('href'), '#icon-collapse-diagram');
+      assert.equal(await fitGlyph.getAttribute('href'), '#icon-fit-diagram');
       await click(toolbar.getByRole('button', { name: 'Exit full screen', exact: true }));
       assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
+      assert.equal(await toolbar.getByRole('button', { name: 'Full screen', exact: true }).locator('use').getAttribute('href'), '#icon-expand-diagram');
       agent.state = 'working';
       await page.waitForFunction(() => {
         const dot = document.querySelector('#link-tab-actions [data-terminal-control] .state-dot');

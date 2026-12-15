@@ -138,7 +138,7 @@ export class TerminalView {
     button.setAttribute('aria-pressed', String(enabled));
     button.setAttribute('aria-label', label);
     button.dataset.tooltip = label;
-    button.querySelector('use').setAttribute('href', enabled ? '#icon-fit-diagram' : '#icon-expand-diagram');
+    button.querySelector('use').setAttribute('href', enabled ? '#icon-collapse-diagram' : '#icon-expand-diagram');
   }
 
   updateTheme() {
