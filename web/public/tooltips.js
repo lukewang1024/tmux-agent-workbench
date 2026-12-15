@@ -67,6 +67,7 @@ export function mountTooltips() {
     if (!label || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return hide();
     const surface = target.closest('dialog[open], :popover-open') || document.body;
     surface.append(tooltip);
+    tooltip.toggleAttribute('data-wide', target.hasAttribute('data-tooltip-wide'));
     tooltip.textContent = label;
     tooltip.showPopover();
     const anchor = target.getBoundingClientRect();

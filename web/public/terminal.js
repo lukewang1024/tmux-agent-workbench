@@ -1,3 +1,4 @@
+import { glyph } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalLinks, terminalLinks } from './terminal-links.js?v=WORKBENCH_CACHE_VERSION';
@@ -15,22 +16,28 @@ const physicalKeys = new Map([
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
 
+function setFontSize(xterm, size) {
+  xterm.element.style.fontSize = size + 'px';
+  xterm.options.fontSize = size;
+}
+
 function fitGridFont(fit, xterm, cols, rows, maxFontSize) {
-  let smallest = 1;
-  let largest = maxFontSize;
-  let fontSize = smallest;
+  const stepsPerPixel = 4;
+  let smallest = stepsPerPixel;
+  let largest = Math.floor(maxFontSize * stepsPerPixel);
+  let fontSize = 1;
   // Measure real cells at each size. Font metrics round differently at
   // different pixel ratios, particularly when the font is small.
   while (smallest <= largest) {
     const candidate = Math.floor((smallest + largest) / 2);
-    xterm.options.fontSize = candidate;
+    setFontSize(xterm, candidate / stepsPerPixel);
     const dimensions = fit.proposeDimensions();
     if (dimensions && dimensions.cols >= cols && dimensions.rows >= rows) {
-      fontSize = candidate;
+      fontSize = candidate / stepsPerPixel;
       smallest = candidate + 1;
     } else largest = candidate - 1;
   }
-  xterm.options.fontSize = fontSize;
+  setFontSize(xterm, fontSize);
 }
 
 function terminalTheme() {
@@ -319,7 +326,7 @@ export class TerminalView {
     const key = [surface.clientWidth, surface.clientHeight, xterm.cols, xterm.rows, devicePixelRatio, canResize].join('/');
     if (current.fitKey !== key) {
       current.fitKey = key;
-      xterm.options.fontSize = normalFontSize;
+      setFontSize(xterm, normalFontSize);
       let proposed = fit.proposeDimensions();
       if (!canResize) {
         fitGridFont(fit, xterm, xterm.cols, xterm.rows, 20);
@@ -455,10 +462,12 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   const links = page.ownerDocument.createElement('button');
   links.type = 'button';
   links.disabled = true;
-  links.className = 'terminal-links';
-  links.textContent = options.translate('terminalLinks');
+  links.className = 'row-action terminal-links';
+  links.setAttribute('aria-label', options.translate('terminalLinks'));
+  links.append(glyph('link'));
   links.dataset.terminalLinks = '';
   links.dataset.tooltip = options.translate('terminalLinksTooltip');
+  links.dataset.tooltipWide = '';
   links.setAttribute('aria-haspopup', 'dialog');
   links.setAttribute('aria-expanded', 'false');
   page.querySelector('[data-terminal-fullscreen]').before(links);

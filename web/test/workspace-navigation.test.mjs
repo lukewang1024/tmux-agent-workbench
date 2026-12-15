@@ -4560,6 +4560,7 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     printf '│界🎉 e\314\201│\r\n└───────┘\r\n'
     printf '│👩‍💻🇨🇳☑️│\r\n└──────┘\r\n'
     printf '%47s宽末列\r\n' 'right-edge'
+    printf '%s界\r\n' 'WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW'
     while IFS= read -r line; do
       case "$line" in
         mouse) printf '\033[?1000h\033[?1006h' ;;
@@ -4619,6 +4620,19 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     permissions: ['clipboard-read', 'clipboard-write'] });
   await page.context().route('http://example.test/**', (route) => route.fulfill({ body: 'External link fixture' }));
   const { terminal, links, sheet } = await openTerminal(page);
+  assert.equal(await links.textContent(), '');
+  assert.equal(await links.locator('svg use').getAttribute('href'), '#icon-link');
+  await links.hover();
+  const tooltip = page.locator('#workbench-tooltip');
+  await tooltip.waitFor();
+  assert.equal(await tooltip.getAttribute('data-wide'), '');
+  const tooltipBounds = await tooltip.boundingBox();
+  assert.ok(tooltipBounds.width > 325 && tooltipBounds.x + tooltipBounds.width <= 1560);
+  assert.equal(await terminal.locator('.xterm-rows > div').filter({ hasText: /WWW界$/ }).evaluate((row) => {
+    const cell = row.lastElementChild.getBoundingClientRect();
+    const right = Math.min(row.getBoundingClientRect().right, row.closest('.terminal-screen').getBoundingClientRect().right);
+    return cell.right <= right + 0.5;
+  }), true);
   const nativeScreen = (await tmux('capture-pane', '-p', '-t', pane.pane)).trimEnd().split('\n');
   const webScreen = await page.evaluate(() => {
     const term = window.testTerminal;
@@ -4790,7 +4804,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
     if (!grid || term.options.fontSize > 14) return false;
     const spareWidth = surface.clientWidth - grid.offsetWidth;
     const spareHeight = surface.clientHeight - grid.offsetHeight;
-    const fitsWidth = spareWidth >= 0 && (term.cols === 24 || spareWidth <= 15 + grid.offsetWidth / term.cols);
+    const glyphAllowance = parseFloat(getComputedStyle(term.element).paddingRight);
+    const fitsWidth = spareWidth >= glyphAllowance - 1
+      && (term.cols === 24 || spareWidth <= glyphAllowance + 15 + grid.offsetWidth / term.cols);
     return fitsWidth && spareHeight >= 0 && spareHeight <= grid.offsetHeight / term.rows;
   });
   const checkScreen = async (label, size) => {

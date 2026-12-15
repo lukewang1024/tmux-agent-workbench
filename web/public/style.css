@@ -741,9 +741,9 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-panel { padding: 6px 7px max(7px, env(safe-area-inset-bottom)); gap: 4px; }
 .terminal { display: flex; flex: 1; min-height: 0; flex-direction: column; background: var(--terminal); color: var(--terminal-ink); border-radius: 8px; overflow: hidden; }
 .terminal-bar { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 2px 6px; border-bottom: 1px solid var(--terminal-line); font-size: 11px; }
-.terminal-bar .picker-button, .terminal-bar .terminal-links { min-height: 27px; margin-right: auto; padding: 0 4px; border-color: var(--terminal-line); color: var(--terminal-ink); background: var(--terminal); font: 600 12px/1.4 var(--mono); }
+.terminal-bar .picker-button { min-height: 27px; margin-right: auto; padding: 0 4px; border-color: var(--terminal-line); color: var(--terminal-ink); background: var(--terminal); font: 600 12px/1.4 var(--mono); }
 .terminal-bar .picker-button .glyph { flex: none; color: inherit; }
-.terminal-bar .terminal-links { flex: none; margin-inline: auto 0; border: 1px solid var(--terminal-line); border-radius: 5px; }
+.terminal-bar .terminal-links { flex: none; min-height: 30px; margin-inline: auto 0; color: var(--terminal-ink); border: 1px solid var(--terminal-line); border-radius: 5px; }
 .terminal-fullscreen { flex: none; min-width: 32px; min-height: 30px; margin-inline-start: auto; color: var(--terminal-ink); }
 .terminal-links + .terminal-fullscreen { margin-inline-start: 0; }
 .workspace:has(.terminal-panel[data-fullscreen]:not([hidden])) > * { visibility: hidden; }
@@ -758,8 +758,14 @@ a.kanban-task-source { color: var(--accent); }
 .side-terminal-error { margin: 0; }
 .terminal-screen { flex: 1; min-width: 0; min-height: 0; margin: 0; overflow: clip; padding: 5px; }
 .terminal-surface { width: 100%; height: 100%; }
-.terminal-screen .xterm { width: 100%; height: 100%; text-size-adjust: none; -webkit-text-size-adjust: none; }
-.terminal-screen .xterm-rows { font-variant-ligatures: none; }
+.terminal-screen .xterm {
+  --terminal-glyph-overhang: max(10px, 3.5em);
+  width: 100%; height: 100%; padding-inline-end: var(--terminal-glyph-overhang);
+  font-variant-ligatures: none; text-size-adjust: none; -webkit-text-size-adjust: none;
+}
+/* The DOM renderer clips each row at its cell grid. Keep room for fallback
+   glyphs and fractional text advances at the right edge. Fit reserves it as padding. */
+.terminal-screen .xterm-rows > div { box-sizing: content-box; padding-inline-end: var(--terminal-glyph-overhang); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
 .cursor { background: var(--terminal-caret); color: var(--terminal); padding-inline: 2px; }
 .keys { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 3px; width: min(100%, 560px); }
@@ -1454,6 +1460,7 @@ h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+.tooltip[data-wide] { inline-size: max-content; max-inline-size: min(440px, calc(100vw - 16px)); }
 .empty .plain { margin-top: 8px; }
 .terminal-screen .xterm .xterm-viewport { background-color: var(--terminal); }
 .terminal-screen .xterm-screen { max-width: none; }
