@@ -114,6 +114,12 @@ fn execution<'a>(
 }
 
 fn quiet(task: &Task, observed_at: u64) -> bool {
+    if task
+        .pending_notices()
+        .any(|notice| super::continuation::follow_up(task, notice.key))
+    {
+        return false;
+    }
     let Some(event) = task.history.last() else {
         return false;
     };
@@ -168,6 +174,7 @@ impl ExecutionChecks {
     pub(crate) fn update(
         &mut self,
         paths: &Paths,
+        server: Option<&crate::server::ServerIdentity>,
         snapshot: &Snapshot,
         roles: &[PaneRole],
     ) -> Result<(), String> {
@@ -176,6 +183,9 @@ impl ExecutionChecks {
             return Ok(());
         }
         self.next_check = Some(time + CHECK_INTERVAL);
+        if let Some(server) = server {
+            super::continuation::advance_local(paths, server)?;
+        }
         if self.last_observation.replace(time).is_some_and(|previous| {
             time.duration_since(previous) > Duration::from_millis(RECENT_ACTIVITY_MS)
         }) {
@@ -375,7 +385,7 @@ mod tests {
         })
         .unwrap();
         let mut checks = ExecutionChecks::default();
-        checks.update(&paths, &snapshot, &roles).unwrap();
+        checks.update(&paths, None, &snapshot, &roles).unwrap();
         let read = || state_file::read::<State>(&path).unwrap();
         assert_eq!(read().tasks[&1].state, Status::InProgress);
         assert_eq!(read().tasks[&6].state, Status::InProgress);
@@ -387,7 +397,7 @@ mod tests {
         let worker = &mut snapshot.agents[0];
         worker.base_state = BaseState::Idle;
         worker.display_state = DisplayState::Done;
-        checks.update(&paths, &snapshot, &roles).unwrap();
+        checks.update(&paths, None, &snapshot, &roles).unwrap();
         let saved = read();
         let paused = &saved.tasks[&1];
         assert_eq!(paused.state, Status::Blocked);
@@ -406,7 +416,7 @@ mod tests {
         assert_eq!(paused.executor.as_ref().unwrap().thread, worker_thread);
 
         checks.next_check = None;
-        checks.update(&paths, &snapshot, &roles).unwrap();
+        checks.update(&paths, None, &snapshot, &roles).unwrap();
         assert_eq!(read().tasks[&1].revision, 5);
     }
 }

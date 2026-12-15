@@ -966,6 +966,52 @@ test('historical follow-ups resolve the original node before considering any rep
   assert.deepEqual(operations.map(({ mode }) => mode), ['continue-authorize', 'run']);
 });
 
+test('the gateway settles a pending recovery only on its recorded pane and without launching another', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  const original = { thread: randomUUID(), node: 'executor-node', direction };
+  const job = { task: 42, revision: 3, actor, pane: '%28',
+    choice: { note: 'New work', requestId: randomUUID(), fallbackPane: '%31', fallbackThread: randomUUID() } };
+  let observed = { status: 'ready', pane: '%29' };
+  let resumed = Promise.withResolvers();
+  const applied = [];
+  const settled = Promise.withResolvers();
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [], continuations: [job] };
+      if (input.mode === 'continue-authorize') {
+        return { executor: original, owner: { direction }, executorDirection: direction };
+      }
+      applied.push(input);
+      settled.resolve();
+      return {};
+    },
+  }, () => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      if (input.mode === 'confirmations') return { items: [] };
+      assert.equal(input.mode, 'continue-target');
+      assert.equal(input.launch, false);
+      resumed.resolve();
+      return observed;
+    },
+  }), () => ['executor-node'], directory);
+  t.after(() => shared.stop());
+  shared.schedule();
+  await resumed.promise;
+  await delay(0);
+  assert.deepEqual(applied, []);
+
+  observed = { status: 'ready', pane: '%28' };
+  resumed = Promise.withResolvers();
+  shared.schedule();
+  await settled.promise;
+  assert.equal(applied.length, 1);
+  assert.deepEqual(applied[0].continuation.original, observed);
+  assert.equal(applied[0].command.requestId, job.choice.requestId);
+});
+
 test('the default intake forwards the verified paired Owner when a new card may be opened', async (t) => {
   const directory = await scratch(t);
   const direction = randomUUID();

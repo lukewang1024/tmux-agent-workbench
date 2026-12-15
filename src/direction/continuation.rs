@@ -4,7 +4,15 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::kanban::Executor;
 
-const RESUME_OPTION: &str = "@workbench_continuation_thread";
+pub(crate) const RESUME_OPTION: &str = "@workbench_continuation_thread";
+const RESUME_STARTED_OPTION: &str = "@workbench_continuation_started";
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
@@ -136,16 +144,27 @@ pub(super) fn remember(
     }
 }
 
-fn members(tmux: &Tmux, session: &str) -> Result<Vec<(String, bool, String)>, String> {
-    let format = format!("#{{pane_id}}\t#{{pane_dead}}\t#{{{RESUME_OPTION}}}");
+struct Member {
+    pane: String,
+    dead: bool,
+    thread: String,
+    started: Option<u64>,
+}
+
+fn members(tmux: &Tmux, session: &str) -> Result<Vec<Member>, String> {
+    let format =
+        format!("#{{pane_id}}\t#{{pane_dead}}\t#{{{RESUME_OPTION}}}\t#{{{RESUME_STARTED_OPTION}}}");
     super::tmux(tmux, &["list-panes", "-s", "-t", session, "-F", &format])?
         .lines()
-        .map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            match (fields.next(), fields.next(), fields.next()) {
-                (Some(pane), Some(dead @ ("0" | "1")), Some(thread)) if id(pane, '%') => {
-                    Ok((pane.to_owned(), dead == "1", thread.to_owned()))
-                }
+        .map(|row| {
+            let fields: Vec<_> = row.split('\t').collect();
+            match fields.as_slice() {
+                [pane, dead @ ("0" | "1"), thread, started] if id(pane, '%') => Ok(Member {
+                    pane: (*pane).to_owned(),
+                    dead: *dead == "1",
+                    thread: (*thread).to_owned(),
+                    started: started.parse().ok(),
+                }),
                 _ => Err("Workbench could not verify the direction's panes".into()),
             }
         })
@@ -414,6 +433,13 @@ fn launch_saved(
             "-p",
             "-t",
             &pane,
+            RESUME_STARTED_OPTION,
+            &unix_seconds().to_string(),
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            &pane,
             "remain-on-exit",
             "on",
             ";",
@@ -445,7 +471,12 @@ fn launch_saved(
         let _ = super::tmux(tmux, &["kill-pane", "-t", &pane]);
         return Err(error);
     }
-    respawn(tmux, &pane, cwd, &command, None)?;
+    if let Err(error) = respawn(tmux, &pane, cwd, &command, None) {
+        let _ = super::tmux(tmux, &["kill-pane", "-t", &pane]);
+        return Ok(unavailable(format!(
+            "Workbench could not start the original Executor: {error}. No follow-up was sent."
+        )));
+    }
     Ok(ContinuationTarget::Starting { pane })
 }
 
@@ -554,6 +585,13 @@ pub(crate) fn continue_executor(
         .filter_map(|line| line.strip_suffix("\t0"))
         .collect::<HashSet<_>>();
     let thread = executor.thread.to_string();
+    let mut recovery_panes = panes.iter().filter(|member| member.thread == thread);
+    let recovery = recovery_panes.next();
+    if recovery_panes.next().is_some() {
+        return Ok(waiting(
+            "Multiple panes are marked for the original session. Inspect its node before retrying.",
+        ));
+    }
     let mut observed = snap.agents.iter().filter(|agent| {
         !agent.exited
             && live_panes.contains(agent.target.pane_id.as_str())
@@ -568,6 +606,7 @@ pub(crate) fn continue_executor(
         if observed.next().is_some()
             || agent.stale
             || Some(agent.target.session_id.as_str()) != session.as_deref()
+            || recovery.is_some_and(|member| !member.dead && member.pane != agent.target.pane_id)
         {
             return Ok(waiting(
                 "The original thread is active, duplicated or still being checked. Inspect its node before retrying.",
@@ -592,19 +631,25 @@ pub(crate) fn continue_executor(
                 ));
             }
         };
-        let resumed = panes
-            .iter()
-            .any(|(id, _, saved)| id == pane && saved == &thread);
+        let resumed = recovery.is_some_and(|member| &member.pane == pane);
         return Ok(ContinuationTarget::Ready {
             executor: checked,
             pane: pane.clone(),
             resumed,
         });
     }
-    if let Some((pane, dead, _)) = panes.iter().find(|(_, _, saved)| saved == &thread) {
-        return Ok(if *dead {
+    if let Some(member) = recovery {
+        let pane = &member.pane;
+        return Ok(if member.dead {
             unavailable(format!(
                 "Recovery exited in {pane}. Inspect the retained terminal. After fixing login or CLI support, close this failed recovery pane and retry; use a verified replacement when the original history cannot be opened."
+            ))
+        } else if member
+            .started
+            .is_some_and(|started| unix_seconds().saturating_sub(started) >= 45)
+        {
+            waiting(format!(
+                "Recovery is open in {pane}, but Workbench still has not verified the original session. Inspect the terminal for session, login, or hook confirmation. No follow-up has been queued."
             ))
         } else {
             ContinuationTarget::Starting { pane: pane.clone() }

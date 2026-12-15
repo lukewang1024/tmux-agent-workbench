@@ -295,6 +295,8 @@ pub(super) struct Notice {
     handoff: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     follow_up: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow_up_pane: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -501,6 +503,7 @@ fn handoff(
                 envelope: None,
                 handoff: true,
                 follow_up: false,
+                follow_up_pane: None,
             });
         }
         board.handoffs.insert(
@@ -737,6 +740,7 @@ fn record_executor_transfer(
         envelope: None,
         handoff: true,
         follow_up: false,
+        follow_up_pane: None,
     })
     .collect();
     transfers.insert(
@@ -786,6 +790,7 @@ pub(super) fn remote_notice(task: &Task, delivery: &Delivery) -> Option<Notice> 
         sender_thread: delivery.sender_thread,
         handoff: false,
         follow_up: continuation::follow_up(task, delivery.key),
+        follow_up_pane: continuation::follow_up_pane(task, delivery.key).map(str::to_owned),
         envelope: delivery.envelope.clone(),
     })
 }
@@ -884,7 +889,13 @@ fn receive(paths: &Paths, server: &ServerIdentity, notice: Notice) -> Result<Val
                     || envelope.header.sender.address.node.as_deref() != Some(notice.node.as_str())
                 {
                     if notice.follow_up {
-                        direction::queue_follow_up(paths, server, thread, envelope)?;
+                        direction::queue_follow_up(
+                            paths,
+                            server,
+                            thread,
+                            notice.follow_up_pane.as_deref(),
+                            envelope,
+                        )?;
                     } else {
                         envelope.queue(paths, server, thread)?;
                     }
@@ -1176,7 +1187,14 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
                 .collect();
             let transfers = read_executor_transfers(paths)?;
             deliveries.extend(pending_handoffs(&board, &transfers).map(|notice| json!(notice)));
-            Ok(json!({ "deliveries": deliveries }))
+            let mut pending = json!({ "deliveries": deliveries });
+            if let Ok(server) = tmux() {
+                let continuations = continuation::pending(paths, server, true)?;
+                if !continuations.is_empty() {
+                    pending["continuations"] = json!(continuations);
+                }
+            }
+            Ok(pending)
         }
         Request::RetryLocal { task, key } => {
             let path = board_path(paths);

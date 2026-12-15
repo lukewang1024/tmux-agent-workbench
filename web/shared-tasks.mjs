@@ -177,7 +177,7 @@ export class SharedTasks {
       : this.lookup(node).request('kanban-call', input);
   }
 
-  async run(input, source) {
+  async run(input, source, resumePane) {
     const call = taskBridgeRequest(input, source);
     if (call.mode === 'run') {
       const { actor, command } = call;
@@ -247,9 +247,12 @@ export class SharedTasks {
             }
           }
           const original = executor && await this.#call(executionNode, {
-            mode: 'continue-target', executor, direction: executorDirection, launch: !choice.preview,
+            mode: 'continue-target', executor, direction: executorDirection,
+            launch: !choice.preview && resumePane === undefined,
             ...(ownerNode !== executionNode && executorDirection === owner.direction && { hostOwner: ownerNode ?? 'local' }),
           });
+          if (resumePane !== undefined && (original?.status !== 'ready'
+              || (resumePane !== null && original.pane !== resumePane))) return;
           const replacement = choice.fallbackPane && (!executor || original.status === 'unavailable')
             ? await this.#call(ownerNode, { mode: 'continue-fallback', direction: owner.direction,
               pane: choice.fallbackPane, thread: choice.fallbackThread }) : undefined;
@@ -269,7 +272,8 @@ export class SharedTasks {
       }
     }
     const result = await this.local.kanbanCall(call);
-    if (call.command?.command !== 'route' || (!call.command.preview && call.command.action !== 'resume')) this.schedule();
+    if (resumePane === undefined && (call.command?.command !== 'route'
+        || (!call.command.preview && call.command.action !== 'resume'))) this.schedule();
     return result;
   }
 
@@ -339,7 +343,17 @@ export class SharedTasks {
           // Keep the receipt so a later request or gateway tick can retry.
         }
       }
-      const { deliveries } = await this.local.kanbanCall({ mode: 'pending' });
+      const { deliveries, continuations = [] } = await this.local.kanbanCall({ mode: 'pending' });
+      for (const job of continuations) {
+        if (this.#stopped) break;
+        try {
+          await this.run({ mode: 'run', actor: job.actor,
+            command: { command: 'continue', id: job.task, revision: job.revision, ...job.choice } },
+          job.actor.node, job.pane);
+        } catch {
+          // Keep the authorized request while the node or its session is unavailable.
+        }
+      }
       const byNode = new Map();
       for (const notice of deliveries) {
         const batch = byNode.get(notice.node) ?? [];

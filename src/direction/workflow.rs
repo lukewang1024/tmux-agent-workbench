@@ -170,6 +170,17 @@ impl<'a> Session<'a> {
         body: &str,
         delivery: Option<&str>,
     ) -> Result<(), String> {
+        self.send_after(paths, server, body, delivery, || Ok(()))
+    }
+
+    pub(super) fn send_after(
+        &self,
+        paths: &Paths,
+        server: &ServerIdentity,
+        body: &str,
+        delivery: Option<&str>,
+        before_send: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         self.require_delivery()?;
         let moved = "the recipient Agent moved or is unavailable; retry after Workbench refreshes";
         let live_target = crate::task_placement::target(server, &self.agent.target.pane_id)?;
@@ -186,7 +197,7 @@ impl<'a> Session<'a> {
                 "deliveryId": delivery, "images": [],
             });
             let pid = self.agent.process.as_ref().ok_or(moved)?.pid;
-            return local_request(socket, pid, &request).and_then(|reply| {
+            return local_request(socket, pid, &request, before_send).and_then(|reply| {
                 if reply["accepted"] == true {
                     Ok(())
                 } else {
@@ -234,6 +245,7 @@ impl<'a> Session<'a> {
             }
             // Do not fall through to the sender's profile when the receiving
             // terminal has deliberately selected a different CLI home.
+            before_send()?;
             return queue_with(
                 program,
                 &self.native_id,
@@ -260,6 +272,7 @@ impl<'a> Session<'a> {
             AgentKind::Opencode => "opencode",
             _ => return Err("this Agent has no Workbench notification transport".into()),
         };
+        before_send()?;
         let output = crate::manager_session::command_output(
             crate::command::new("node")
                 .arg(helper)
@@ -298,7 +311,12 @@ fn already_queued(thread: &str, body: &str, environment: &[(String, String)]) ->
         .is_ok_and(|output| output.status.success())
 }
 
-fn local_request(socket: &Path, pid: u32, message: &Value) -> Result<Value, String> {
+fn local_request(
+    socket: &Path,
+    pid: u32,
+    message: &Value,
+    before_send: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
     let unavailable = "the Agent session did not confirm receipt; retry when it is available";
     if !private_path(socket, |kind| kind.is_socket()) {
         return Err(unavailable.into());
@@ -313,6 +331,7 @@ fn local_request(socket: &Path, pid: u32, message: &Value) -> Result<Value, Stri
     connection
         .set_write_timeout(Some(Duration::from_secs(4)))
         .map_err(|_| unavailable)?;
+    before_send()?;
     serde_json::to_writer(&mut connection, message).map_err(|_| unavailable)?;
     connection.write_all(b"\n").map_err(|_| unavailable)?;
     let mut response = String::new();

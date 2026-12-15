@@ -133,7 +133,9 @@ fn start_sidebar_worker(
                 &roles,
                 &closed,
             );
-            if let Err(error) = kanban.update(&direction_paths, &snapshot, &roles) {
+            if let Err(error) =
+                kanban.update(&direction_paths, Some(&direction_server), &snapshot, &roles)
+            {
                 eprintln!("tmux-agent-workbench: Kanban execution status: {error}");
             }
         }

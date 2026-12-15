@@ -800,12 +800,26 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     missing.unlink()
                 launched = success(command('continue', task, *args))
                 assert launched['target']['status'] == 'starting', launched
+                assert launched['deliveryPending'] is True and launched['state'] == 'done', launched
                 recovered = launched['target']['pane']
                 if tool != 'antigravity':
                     retry = success(command('continue', task, *args))
                     assert retry['target']['status'] == 'starting' and retry['target']['pane'] == recovered, retry
                     failure(command('continue', task, *follow_args()), 'already prepared')
                     assert ready(recovered)['argv'] == ['resume', native], ready(recovered)
+                    if tool == 'codex':
+                        tmux('set-option', '-p', '-t', recovered, '@workbench_continuation_started',
+                             str(int(time.time()) - 46))
+                        delayed = success(command('continue', task, '--preview'))
+                        assert delayed['target']['status'] == 'waiting', delayed
+                        assert 'No follow-up has been queued' in delayed['target']['reason'], delayed
+                        assert len([row for row in task_notices(task['id'])
+                                    if 'Carry out this new follow-up' in row[4]]) == 1
+                        different = register(recovered)
+                        hook(recovered, different, 'Stop')
+                        mismatched = success(command('continue', task, '--preview'))
+                        assert mismatched['target']['status'] == 'waiting', mismatched
+                        assert success(actor(owner, 'kanban', 'show', str(task['id'])))['state'] == 'done'
                     kind = 'codex' if tool == 'codex' else 'trae'
                     register(recovered, kind=kind, session_id=native)
                     hook(recovered, native, 'Stop', kind=kind)
@@ -813,10 +827,15 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     wait(lambda: any(row.get('pane') == recovered and row.get('resumed')
                                      for line in (root / 'agy.jsonl').read_text().splitlines()
                                      if (row := json.loads(line))), 'AGY did not resume its native conversation')
-                wait(lambda: success(command('continue', task, '--preview'))['target']['status'] == 'ready',
-                     'original thread was not bound to the recovered pane')
+                def sent_without_retry():
+                    result = success(actor(owner, 'kanban', 'show', str(task['id'])))
+                    return result['revision'] == task['revision'] + 1 \
+                        and result['state'] == 'in-progress' and result['delivery']['queuedAt']
+
+                wait(sent_without_retry, 'recovery did not dispatch without a second continue request')
                 current = success(command('continue', task, *args))
-                assert current['status'] == 'recovered' and current['executor']['thread'] == original['thread'], current
+                assert current['status'] == 'recovered' and current['repeated'], current
+                assert current['executor']['thread'] == original['thread'], current
                 assert current['revision'] == task['revision'] + 1, current
                 assert success(command('continue', task, *args))['repeated']
                 failure(command('continue', task, *args[:2], '--note', 'Different instructions'), 'different inputs')

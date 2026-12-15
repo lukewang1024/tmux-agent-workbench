@@ -828,8 +828,8 @@ fn dispatch_notice(
             && envelope.header.sender.address.node.is_none()
         {
             Ok(())
-        } else if continuation::follow_up(&task, key) {
-            direction::queue_follow_up(paths, server, thread, envelope)
+        } else if let Some(pane) = continuation::follow_up_pane(&task, key) {
+            direction::queue_follow_up(paths, server, thread, Some(pane), envelope)
         } else {
             envelope.queue(paths, server, thread)
         }

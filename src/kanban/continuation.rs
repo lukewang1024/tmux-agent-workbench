@@ -491,6 +491,247 @@ struct Intent {
     note: String,
 }
 
+const RECOVERY_WINDOW_MS: u64 = 120_000;
+
+// A request prepared by this version can advance when its original terminal
+// becomes ready, even after the submitting command has returned.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Pending {
+    task: u64,
+    revision: u64,
+    actor: Actor,
+    choice: Choice,
+    executor: Executor,
+    pane: Option<String>,
+    expires_at: u64,
+}
+
+fn pending_path(paths: &Paths, server: &ServerIdentity) -> std::path::PathBuf {
+    paths
+        .state_dir
+        .join("kanban")
+        .join(format!("continuations-{}.json", server.key))
+}
+
+fn prepare(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    task: &Task,
+    executor: &Executor,
+    actor: &Actor,
+    choice: &Choice,
+) -> Result<(), String> {
+    let Some(server) = server.filter(|_| !choice.preview) else {
+        return Ok(());
+    };
+    let path = pending_path(paths, server);
+    let time = now();
+    let matches = |job: &Pending| {
+        job.revision == task.revision
+            && job.choice.request_id == choice.request_id
+            && job.expires_at > time
+    };
+    if state_file::read::<BTreeMap<u64, Pending>>(&path)?
+        .get(&task.id)
+        .is_some_and(matches)
+    {
+        return Ok(());
+    }
+    state_file::update(&path, |jobs: &mut BTreeMap<u64, Pending>| {
+        jobs.insert(
+            task.id,
+            Pending {
+                task: task.id,
+                revision: task.revision,
+                actor: actor.clone(),
+                choice: choice.clone(),
+                executor: executor.clone(),
+                pane: None,
+                expires_at: time + RECOVERY_WINDOW_MS,
+            },
+        );
+        Ok(())
+    })
+}
+
+fn remember_pane(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    task: u64,
+    choice: &Choice,
+    pane: &str,
+) -> Result<(), String> {
+    if let Some(server) = server {
+        state_file::update(
+            &pending_path(paths, server),
+            |jobs: &mut BTreeMap<u64, Pending>| {
+                if let Some(job) = jobs
+                    .get_mut(&task)
+                    .filter(|job| job.choice.request_id == choice.request_id)
+                {
+                    job.pane = Some(pane.to_owned());
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn forget(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    task: u64,
+    request: Option<Uuid>,
+    expires_at: Option<u64>,
+) -> Result<(), String> {
+    let Some(server) = server else {
+        return Ok(());
+    };
+    let path = pending_path(paths, server);
+    let matches = |job: &Pending| {
+        job.choice.request_id == request && expires_at.is_none_or(|time| job.expires_at == time)
+    };
+    if state_file::read::<BTreeMap<u64, Pending>>(&path)?
+        .get(&task)
+        .is_some_and(matches)
+    {
+        state_file::update(&path, |jobs: &mut BTreeMap<u64, Pending>| {
+            if jobs.get(&task).is_some_and(matches) {
+                jobs.remove(&task);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn pending(
+    paths: &Paths,
+    server: &ServerIdentity,
+    paired: bool,
+) -> Result<Vec<Pending>, String> {
+    let jobs: BTreeMap<u64, Pending> = state_file::read(&pending_path(paths, server))?;
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let board: State = state_file::read(&board_path(paths))?;
+    let mut active = Vec::new();
+    for job in jobs.into_values() {
+        if paired != (job.actor.node.is_some() || job.executor.node.is_some()) {
+            continue;
+        }
+        let Some(task) = board
+            .tasks
+            .get(&job.task)
+            .filter(|task| task.primary(&job.actor))
+        else {
+            forget(
+                paths,
+                Some(server),
+                job.task,
+                job.choice.request_id,
+                Some(job.expires_at),
+            )?;
+            continue;
+        };
+        if let Some(receipt) = task
+            .continuations
+            .iter()
+            .find(|receipt| receipt.choice.request_id == job.choice.request_id)
+        {
+            // Paired outbox delivery is already handled by the gateway pump.
+            if paired
+                || receipt.choice != job.choice
+                || !task
+                    .pending_notices()
+                    .any(|notice| notice.key == Some(receipt.notice))
+            {
+                forget(
+                    paths,
+                    Some(server),
+                    job.task,
+                    job.choice.request_id,
+                    Some(job.expires_at),
+                )?;
+                continue;
+            }
+        } else if task.revision != job.revision
+            || task.executor.as_ref() != Some(&job.executor)
+            || job.expires_at <= now()
+        {
+            forget(
+                paths,
+                Some(server),
+                job.task,
+                job.choice.request_id,
+                Some(job.expires_at),
+            )?;
+            continue;
+        }
+        active.push(job);
+    }
+    Ok(active)
+}
+
+pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<(), String> {
+    for job in pending(paths, server, false)? {
+        let result = (|| {
+            let board: State = state_file::read(&board_path(paths))?;
+            let task = read_task(&board, &job.actor, job.task)?;
+            let observation = if recorded(task, job.revision, &job.choice)?.is_some() {
+                None
+            } else {
+                if check_task(paths, Some(server), &board, task, job.revision).is_err() {
+                    return Ok(());
+                }
+                let owner = task.owner.as_ref().expect("authorized task Owner");
+                let target = direction::continue_executor(
+                    paths,
+                    server,
+                    &job.executor,
+                    job.executor.direction.unwrap_or(owner.direction),
+                    None,
+                    false,
+                )?;
+                match &target {
+                    ContinuationTarget::Ready { pane, .. }
+                        if job.pane.as_ref().is_none_or(|expected| expected == pane) => {}
+                    ContinuationTarget::Unavailable { .. } => {
+                        return forget(
+                            paths,
+                            Some(server),
+                            job.task,
+                            job.choice.request_id,
+                            Some(job.expires_at),
+                        );
+                    }
+                    _ => return Ok(()),
+                }
+                Some(Observation {
+                    original: Some(target),
+                    replacement: None,
+                })
+            };
+            run(
+                paths,
+                Some(server),
+                &job.actor,
+                job.task,
+                job.revision,
+                job.choice,
+                observation,
+            )?;
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = result {
+            eprintln!("tmux-agent-workbench: task {} follow-up: {error}", job.task);
+        }
+    }
+    Ok(())
+}
+
 fn reserve(
     paths: &Paths,
     actor: &Actor,
@@ -564,6 +805,13 @@ pub(super) fn authorize_bridge(
     check_task(paths, server, &board, task, revision)?;
     reserve(paths, actor, id, revision, &choice)?;
     let owner = task.owner.as_ref().expect("authorized task Owner");
+    let executor = task
+        .executor
+        .as_ref()
+        .filter(|_| original(task, &board).is_none());
+    if let Some(executor) = executor {
+        prepare(paths, server, task, executor, actor, &choice)?;
+    }
     let direction = task
         .executor
         .as_ref()
@@ -572,19 +820,24 @@ pub(super) fn authorize_bridge(
     Ok(json!({
         "recorded": false,
         "owner": owner,
-        "executor": task.executor.as_ref().filter(|_| original(task, &board).is_none()),
+        "executor": executor,
         "executorDirection": direction,
     }))
 }
 
 fn response(task: &Task, receipt: &Receipt, repeated: bool) -> Value {
+    let pending = task
+        .pending_notices()
+        .any(|notice| notice.key == Some(receipt.notice));
     json!({
-        "status": receipt.outcome, "id": task.id, "revision": task.revision, "state": task.state,
+        "status": if pending { json!("delivery-pending") } else { json!(receipt.outcome) },
+        "outcome": receipt.outcome, "id": task.id, "revision": task.revision, "state": task.state,
         "requestId": receipt.choice.request_id, "executor": receipt.executor, "pane": receipt.pane,
         "fallbackReason": receipt.fallback_reason,
         "repeated": repeated,
         "delivery": task.delivery_status(),
-        "deliveryPending": task.pending_notices().any(|notice| notice.key == Some(receipt.notice)),
+        "deliveryPending": pending,
+        "deliveryReason": pending.then_some("The original Executor was verified, but transport has not confirmed the follow-up. Keep the same request ID and check the original terminal before manually sending anything."),
 
     })
 }
@@ -621,6 +874,7 @@ pub(super) fn run(
         }
     } else {
         let executor = task.executor.as_ref().expect("original Executor exists");
+        prepare(paths, server, task, executor, actor, &choice)?;
         let direction = executor.direction.unwrap_or(owner.direction);
         if let Some(verified) = observation
             .as_ref()
@@ -648,6 +902,17 @@ pub(super) fn run(
     };
     if choice.preview {
         return make_plan();
+    }
+    if let ContinuationTarget::Starting { pane } = &target {
+        remember_pane(paths, server, id, &choice, pane)?;
+        let mut plan = make_plan()?;
+        plan["status"] = json!("starting");
+        plan["requestId"] = json!(choice.request_id);
+        plan["deliveryPending"] = json!(true);
+        plan["deliveryReason"] = json!(
+            "Waiting for the original Executor's verified session before sending the follow-up."
+        );
+        return Ok(plan);
     }
     let (mut executor, pane, outcome, fallback_reason) = match target {
         ContinuationTarget::Ready {
@@ -725,10 +990,16 @@ pub(super) fn run(
                 Some(reason.clone()),
             )
         }
+        ContinuationTarget::Unavailable { .. } => {
+            forget(paths, server, id, choice.request_id, None)?;
+            return make_plan();
+        }
         _ => return make_plan(),
     };
     executor.title = text(&executor.title, 240, "an Executor title")?;
     let task = edit(&path, id, revision, Some(&executor), |task| {
+        // The Executor may read the card as soon as its queue accepts the
+        // envelope. Reserve the work and write the outbox in the same edit.
         if matches!(
             task.state,
             Status::Done | Status::Review | Status::Blocked | Status::Todo
@@ -771,9 +1042,12 @@ pub(super) fn run(
 }
 
 pub(super) fn follow_up(task: &Task, key: Option<Uuid>) -> bool {
-    key.is_some_and(|key| {
-        task.continuations
-            .iter()
-            .any(|receipt| receipt.notice == key)
-    })
+    follow_up_pane(task, key).is_some()
+}
+
+pub(super) fn follow_up_pane(task: &Task, key: Option<Uuid>) -> Option<&str> {
+    task.continuations
+        .iter()
+        .find(|receipt| Some(receipt.notice) == key)
+        .map(|receipt| receipt.pane.as_str())
 }
