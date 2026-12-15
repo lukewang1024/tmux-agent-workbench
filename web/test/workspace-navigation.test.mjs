@@ -6234,9 +6234,10 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       await click(switcher);
       const choices = page.locator('#overlay .record-row');
       assert.equal(await choices.count(), 3);
-      assert.match(await choices.locator('[aria-current="true"]').innerText(), /1: Claude Code.*Current window/s);
-      await choices.getByRole('button', { name: /1: Claude Code.*Current window.*Idle/ }).waitFor();
-      const terminalChoice = choices.filter({ has: page.getByRole('button', { name: '3: Build shell Open terminal', exact: true }) });
+      const currentChoice = choices.locator('[aria-current="true"]');
+      assert.match(await currentChoice.innerText(), /1: Claude Code.*Fixture.*Idle/s);
+      assert.doesNotMatch(await currentChoice.innerText(), /Current window/);
+      const terminalChoice = choices.filter({ has: page.getByRole('button', { name: /3: Build shell.*Open terminal.*Fixture/ }) });
       await terminalChoice.waitFor();
       assert.equal(await terminalChoice.locator('.record-state').count(), 0);
       await click(choices.getByText('2: OpenCode', { exact: true }));
@@ -6270,11 +6271,12 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
   }
 });
 
-test('the conversation switcher uses Sidebar Agent items and reflects live statuses on the hosting machine', {
+test('the conversation switcher shares Sidebar Agent badges and live statuses on the hosting machine', {
   skip: !playwright, timeout: 65_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const direction = randomUUID();
+  const thread = randomUUID();
   const pane = (index, markers) => ({
     key: '1.2.' + index + '.4', session: '$2', window: '@3', pane: '%' + index, index, direction, ...markers,
   });
@@ -6286,7 +6288,8 @@ test('the conversation switcher uses Sidebar Agent items and reflects live statu
     ...hosted, id: 'peer-agent-' + index, title, state,
     pane: pane(index, { directionHostOwner: 'local', directionParent: hosted.pane.pane, ...markers }),
   });
-  const reviewer = { ...peerAgent(4, 'Transfer reviewer', 'blocked', { directionTeamWorker: true }), blockedReason: 'hook_review' };
+  const reviewer = { ...peerAgent(4, 'Transfer reviewer', 'blocked', { directionTeamWorker: true }),
+    blockedReason: 'hook_review', thread, confirmationCount: 1 };
   const finished = peerAgent(5, 'Finished Executor with a long title for the small-screen switcher',
     'done', { directionSubowner: true, directionComplete: true });
   const archived = { id: 'archive', title: 'Archived Executor', kind: 'claude', direction, state: 'done',
@@ -6306,6 +6309,9 @@ test('the conversation switcher uses Sidebar Agent items and reflects live statu
     const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
       viewport: { width, height: mobile ? 680 : 900 } });
     page.setDefaultTimeout(6500);
+    await page.addInitScript(({ thread }) => {
+      localStorage.setItem('workbench-chat-v1/draft/peer/thread/' + thread, JSON.stringify({ text: 'Draft for peer' }));
+    }, { thread });
     const errors = [];
     page.on('pageerror', (error) => errors.push(error));
     await page.route('**/api/**', (route) => {
@@ -6342,13 +6348,16 @@ test('the conversation switcher uses Sidebar Agent items and reflects live statu
       const hostedRow = sidebarRow(hosted.title);
       await act(hostedRow.locator('.direction-toggle'));
       await sidebarRow(archived.title).getByRole('button', { name: /Archived Executor.*Terminated/ }).waitFor();
+      const reviewerSidebar = sidebarRow(reviewer.title);
+      await reviewerSidebar.getByText('Unsent', { exact: true }).waitFor();
+      const confirmation = await reviewerSidebar.locator('.record-confirmation-count').textContent();
       const { rightGap: sidebarGap, ...sidebarLayout } = await itemLayout(hostedRow);
       assert.ok(sidebarGap > 0);
       assert.equal(sidebarLayout.dotColor, 'rgb(204, 136, 51)');
       await act(hostedRow.getByRole('button', { name: /Hosted Executor.*Working/ }));
       if (mobile) await act(switcher);
       else await switcher.press('Enter');
-      const currentButton = page.getByRole('button', { name: /Hosted Executor.*Current conversation.*Working/ });
+      const currentButton = page.getByRole('button', { name: /Hosted Executor.*Hosting machine.*Working/ });
       const current = sheet.locator('.record-row').filter({ has: currentButton }).getByRole('button');
       const blocked = sheet.getByRole('button', { name: /Transfer reviewer.*Blocked · Hook review/ });
       await current.waitFor();
@@ -6357,9 +6366,16 @@ test('the conversation switcher uses Sidebar Agent items and reflects live statu
       const { rightGap, ...switcherLayout } = await itemLayout(currentRow);
       assert.deepEqual(switcherLayout, sidebarLayout);
       assert.ok(Math.abs(rightGap - switcherLayout.actionPadding) <= 1);
-      assert.equal(await sheet.locator('.item-menu, .team-toggle, .pin-grip, .record-unsent').count(), 0);
+      assert.equal(await sheet.locator('.item-menu, .team-toggle, .pin-grip').count(), 0);
       assert.equal(await currentRow.locator('.record-state').getAttribute('data-tooltip'), 'Working');
       assert.ok(await sheet.locator('.direction-member-row').count() > 0);
+      assert.doesNotMatch(await sheet.innerText(), /Current conversation|Under Hosted Executor/);
+      await blocked.getByText('Unsent', { exact: true }).waitFor();
+      assert.match(await blocked.innerText(), /Hosting machine/);
+      const confirmationBadge = blocked.locator('.record-confirmation-count');
+      assert.equal(await confirmationBadge.textContent(), confirmation);
+      assert.ok(await confirmationBadge.evaluate((badge) =>
+        badge.getBoundingClientRect().right <= badge.parentElement.getBoundingClientRect().right + 1));
       const done = sheet.getByRole('button', { name: /Finished Executor.* Done/ });
       await done.waitFor();
       assert.equal(await done.getByText('Done', { exact: true }).count(), 1);
@@ -6377,9 +6393,10 @@ test('the conversation switcher uses Sidebar Agent items and reflects live statu
         assert.equal(await current.evaluate((row) => row === document.activeElement), true);
         await page.keyboard.press('End');
       }
-      remote = { ...remote, agents: [hosted, { ...reviewer, state: 'idle', blockedReason: undefined }, finished] };
+      remote = { ...remote, agents: [hosted, { ...reviewer, state: 'idle', blockedReason: undefined, confirmationCount: 3 }, finished] };
       const idle = sheet.getByRole('button', { name: /Transfer reviewer.*Idle/ });
       await idle.waitFor();
+      await idle.getByText('3 to confirm', { exact: true }).waitFor();
       if (mobile) await act(idle);
       else {
         assert.equal(await idle.evaluate((row) => row === document.activeElement), true);
@@ -6390,7 +6407,12 @@ test('the conversation switcher uses Sidebar Agent items and reflects live statu
         await page.keyboard.press('Enter');
       }
       await page.locator('#detail-name').getByText(reviewer.title, { exact: true }).waitFor();
+      const draft = page.locator('#chat-input');
+      assert.equal(await draft.inputValue(), 'Draft for peer');
+      await draft.fill('');
       await act(switcher);
+      await idle.waitFor();
+      await idle.getByText('Unsent', { exact: true }).waitFor({ state: 'hidden' });
       ownerMachine = { id: local.id, name: local.name, state: 'offline' };
       await page.locator('#sheet-title').filter({ hasText: /^Switch conversation in Hosting machine$/ })
         .waitFor({ state: 'attached' });

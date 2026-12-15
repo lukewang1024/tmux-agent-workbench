@@ -41,7 +41,7 @@ export function recordListItem({
   if (menuChoice) primary.dataset.menuChoice = '';
   if (typeof expanded === 'boolean') primary.setAttribute('aria-expanded', String(expanded));
   if (focusId) primary.dataset.listItemFocus = focusId;
-  primary.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
+  primary.dataset.tooltipOverflow = '.record-copy b, .agent-meta, .agent-meta-context';
   const copy = make('span', 'record-copy');
   copy.append(make('b', '', title));
   if (subtitle) copy.append(typeof subtitle === 'string' ? make('span', 'agent-meta', subtitle) : subtitle);

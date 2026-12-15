@@ -716,14 +716,16 @@ function matchesUnsent(item) {
 }
 
 function refreshUnsentAgents() {
-  if (!signedIn || route !== 'agents' || unsentPaintScheduled) return;
+  if (!signedIn || unsentPaintScheduled) return;
   unsentPaintScheduled = true;
   queueMicrotask(() => {
     unsentPaintScheduled = false;
-    if (!signedIn || route !== 'agents') return;
-    paintStateFilters();
-    if (onlyUnsent) paintCollection();
-    for (const badge of agentGroups.querySelectorAll('[data-unsent-conversation]')) {
+    if (!signedIn) return;
+    if (route === 'agents') {
+      paintStateFilters();
+      if (onlyUnsent) paintCollection();
+    }
+    for (const badge of document.querySelectorAll('[data-unsent-conversation]')) {
       badge.hidden = !chatState.hasUnsent(badge.dataset.unsentConversation);
     }
   });
@@ -2465,17 +2467,21 @@ function showConversationSwitcher() {
       const agent = item.agent || machine.agents?.find((agent) => agent.stale && !agent.exited
         && agent.pane?.key === key && agent.pane.session === item.pane.session);
       const state = agent && recordState(agent, machine);
+      const record = { ...agent, pane: item.pane, node: machine.id, host: machine.name };
+      const draftKey = agent && unsentKey(record);
       const metadata = [
-        agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
+        agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane,
         item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && state?.label !== t('done') && t('done'),
-        !item.chat && t('openTerminal'), current && t(direction ? 'currentConversation' : 'currentWindow'),
+        !item.chat && t('openTerminal'),
       ].filter(Boolean).join(' · ');
-      const fingerprint = JSON.stringify([item.title, item.role, agent?.kind, Boolean(item.owner), metadata, state]);
+      const fingerprint = JSON.stringify([item.title, item.role, record.kind, record.host, record.confirmationCount,
+        Boolean(item.owner), metadata, state, draftKey]);
       const entry = rows.get(key);
       if (entry?.fingerprint === fingerprint) return entry.row;
-      const row = agentListItem({ ...item.agent, pane: item.pane }, {
+      const row = agentListItem(record, {
         t, key, current, state, metadata, title: item.title, nested: Boolean(item.owner), menuChoice: true,
-        icon: agentTag(agent?.kind),
+        showHost: true, icon: agentTag(record.kind),
+        unsentKey: draftKey, unsent: draftKey && chatState.hasUnsent(draftKey),
         open() {
           closeSheet();
           const latest = conversationSwitcher();

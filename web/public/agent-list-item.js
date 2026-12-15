@@ -42,13 +42,14 @@ export function agentListItem(item, options) {
   const role = agentRole(item);
   const name = titleOverride ?? (item.worker?.direction ? item.worker.title : item.worker?.name || item.title);
   const title = agentRoleTitle(t, name, role);
-  const meta = make('span', 'agent-meta', metadata ?? [
-    subtitle(item, role, options), options.showHost && item.host,
-  ].filter(Boolean).join(' · '));
-  if (!menuChoice && item.confirmationCount > 0) {
-    if (meta.textContent) meta.append(' · ');
+  const context = [
+    metadata ?? subtitle(item, role, options), options.showHost && item.host,
+  ].filter(Boolean).join(' · ');
+  const meta = make('span', 'agent-meta');
+  if (item.confirmationCount > 0) {
+    if (context) meta.append(make('span', 'agent-meta-context', context), ' · ');
     meta.append(make('span', 'record-confirmation-count', t('confirmationCount', { count: item.confirmationCount })));
-  }
+  } else meta.textContent = context;
   const focusId = key + (pinnedSection ? '/pinned' : pinnedMember ? '/pinned-member' : '/row');
   const toggle = menuChoice ? null : disclosure(item, options, focusId + '/toggle');
   const canPin = sidebar && item.pane && !item.fixedPin && (!item.worker || item.worker.direction);
@@ -77,7 +78,7 @@ export function agentListItem(item, options) {
   });
   const primary = row.querySelector('.record-open');
   primary.dataset.record = key;
-  if (!menuChoice && options.unsentKey) {
+  if (options.unsentKey) {
     const badge = make('span', 'record-unsent', t('unsentBadge'));
     badge.dataset.unsentConversation = options.unsentKey;
     badge.hidden = !options.unsent;
