@@ -4715,7 +4715,9 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await mobile.terminal.getByText('legacy mode ready', { exact: true }).waitFor();
   await tapCell();
   await t.waitFor(() => assert.ok(sent.some((data) => data.startsWith('\x1b[M'))));
-  await request('input', { watch: liveWatch, data: '\x1b[M \xbf!', binary: true });
+  // The synthetic direct request bypasses the browser's ordered WebSocket
+  // queue, so wait for the preceding tap's mouse-up to release the pane.
+  await t.waitFor(() => request('input', { watch: liveWatch, data: '\x1b[M \xbf!', binary: true }));
   await tmux('send-keys', '-t', pane.pane, 'Enter');
   await t.waitFor(async () => {
     const bytes = (await readFile(join(directory, 'mouse'), 'utf8')).trim().replace(/\s+/g, ' ');
