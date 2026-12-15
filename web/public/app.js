@@ -2475,15 +2475,14 @@ function showConversationSwitcher() {
       const draftKey = agent && unsentKey(record);
       const metadata = [
         agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane,
-        item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && state?.label !== t('done') && t('done'),
         !item.chat && t('openTerminal'),
       ].filter(Boolean).join(' · ');
       const fingerprint = JSON.stringify([item.title, item.role, record.kind, record.host, record.confirmationCount,
-        Boolean(item.owner), metadata, state, draftKey]);
+        metadata, state, draftKey]);
       const entry = rows.get(key);
       if (entry?.fingerprint === fingerprint) return entry.row;
       const row = agentListItem(record, {
-        t, key, current, state, metadata, title: item.title, nested: Boolean(item.owner), menuChoice: true,
+        t, key, current, state, metadata, title: item.title, nested: item.role === AgentRole.Executor, menuChoice: true,
         showHost: true, icon: agentTag(record.kind),
         unsentKey: draftKey, unsent: draftKey && chatState.hasUnsent(draftKey),
         open() {

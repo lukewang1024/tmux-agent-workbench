@@ -6383,7 +6383,7 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
   }
 });
 
-test('the conversation switcher shares Sidebar Agent badges and live statuses on the hosting machine', {
+test('the conversation switcher aligns Executor roles and shares Sidebar badges and live statuses', {
   skip: !playwright, timeout: 65_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
@@ -6395,7 +6395,7 @@ test('the conversation switcher shares Sidebar Agent badges and live statuses on
   const owner = { id: 'owner', title: 'Parent direction', kind: 'claude', state: 'idle', direction,
     pane: pane(3, { directionExpert: true }), expert: true, chat: true };
   const hosted = { ...owner, id: 'hosted', title: 'Hosted Executor', state: 'working', expert: false,
-    pane: pane(3, { directionSubowner: true, directionHostOwner: 'local' }) };
+    pane: pane(3, { directionSubowner: true, directionHostOwner: 'local', directionComplete: true }) };
   const peerAgent = (index, title, state, markers) => ({
     ...hosted, id: 'peer-agent-' + index, title, state,
     pane: pane(index, { directionHostOwner: 'local', directionParent: hosted.pane.pane, ...markers }),
@@ -6412,7 +6412,15 @@ test('the conversation switcher shares Sidebar Agent badges and live statuses on
       id: '@3', panes: agents.map(({ pane }) => pane),
     }] }],
   });
+  const plainDirection = randomUUID();
+  const plainMembers = ['Plain direction', 'First window Executor', 'Second window Executor'].map((title, index) => ({
+    ...owner, id: 'plain-' + index, title, direction: plainDirection, expert: index === 0,
+    pane: pane(index + 8, { direction: plainDirection, directionExpert: index === 0, session: '$8', window: '@' + (index + 8) }),
+  }));
   const local = node('local', 'Owner machine', [owner], { idle: '#4466aa', working: '#aa2222' });
+  local.agents.push(...plainMembers);
+  local.sessions.push({ id: '$8', title: plainMembers[0].title, pane: plainMembers[0].pane,
+    windows: plainMembers.map(({ pane }) => ({ id: pane.window, panes: [pane] })) });
   for (const width of [1440, 320, 390]) {
     const mobile = width < 768;
     const peer = node('peer', 'Hosting machine', [hosted, reviewer, finished], { working: '#cc8833', blocked: '#aa3355' });
@@ -6437,6 +6445,8 @@ test('the conversation switcher shares Sidebar Agent badges and live statuses on
     const sidebarRow = (title) => groups.locator('.record-row').filter({ has: page.getByText(title, { exact: true }) });
     const sheet = page.locator('#sheet-body');
     const switcher = page.getByRole('button', { name: 'Switch conversation in Parent direction', exact: true });
+    const menuIndent = () => sheet.locator('.record-row').evaluateAll((rows) => rows.map((row) =>
+      row.querySelector('.agent-tag').getBoundingClientRect().left - row.getBoundingClientRect().left));
     const itemLayout = (item) => item.evaluate((row) => {
       const box = row.getBoundingClientRect();
       const dot = row.querySelector('.state-dot');
@@ -6456,6 +6466,15 @@ test('the conversation switcher shares Sidebar Agent badges and live statuses on
       await act(page.getByRole('button', { name: 'View options', exact: true }));
       await act(page.getByRole('group', { name: 'Tree layout', exact: true })
         .getByText('Separate tree for each machine', { exact: true }));
+      await act(sidebarRow(plainMembers[0].title).locator('.record-open'));
+      await act(page.getByRole('button', { name: 'Switch conversation in Plain direction', exact: true }));
+      await sheet.getByRole('button', { name: /Second window Executor.*Idle/ }).waitFor();
+      const [ownerIndent, executorIndent, secondIndent] = await menuIndent();
+      assert.ok(executorIndent > ownerIndent);
+      assert.equal(secondIndent, executorIndent);
+      await page.keyboard.press('Escape');
+      if (mobile) await act(page.locator('#back'));
+
       await act(sidebarRow(owner.title).locator('.direction-toggle'));
       const hostedRow = sidebarRow(hosted.title);
       await act(hostedRow.locator('.direction-toggle'));
@@ -6480,7 +6499,8 @@ test('the conversation switcher shares Sidebar Agent badges and live statuses on
       assert.ok(Math.abs(rightGap - switcherLayout.actionPadding) <= 1);
       assert.equal(await sheet.locator('.item-menu, .team-toggle, .pin-grip').count(), 0);
       assert.equal(await currentRow.locator('.record-state').getAttribute('data-tooltip'), 'Working');
-      assert.ok(await sheet.locator('.direction-member-row').count() > 0);
+      assert.deepEqual(await menuIndent(), [executorIndent, executorIndent, executorIndent]);
+      assert.doesNotMatch((await sheet.locator('.agent-meta').allTextContents()).join(' '), /\bDone\b/);
       assert.doesNotMatch(await sheet.innerText(), /Current conversation|Under Hosted Executor/);
       await blocked.getByText('Unsent', { exact: true }).waitFor();
       assert.match(await blocked.innerText(), /Hosting machine/);
