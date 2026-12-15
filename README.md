@@ -951,6 +951,10 @@ the retained pane. For an uncertain startup, inspect its private
 sent, use a new request ID or a different name. A starting pane is not proof
 that its task has run. If it needs login or startup input, resolve it and run
 `direction finish-launch --pane PANE`.
+On older Web clients, open **Sessions** and select `Recovery PANE` for the
+retained Executor's instructions. The recovery window does not send a task.
+If the window cannot be created or its identity is uncertain, inspect the
+original pane and launch record before retrying.
 
 ```sh
 tmux-agent-workbench kanban route ID --revision REV --pane %123 \

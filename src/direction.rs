@@ -1410,12 +1410,15 @@ fn start_legacy_launch(
                         })?;
                         let retry_title = format!("retry {} · {}", saved.pane, state.name);
                         let inspect_title = format!("inspect {} · {}", saved.pane, state.name);
+                        let help_title =
+                            format!("Sessions: Recovery {} · {}", saved.pane, state.name);
                         let current_title = tmux(
                             &tmux_command,
                             &["display-message", "-p", "-t", &saved.pane, "#{window_name}"],
                         );
                         if current_title.as_deref() == Ok(retry_title.as_str())
                             || current_title.as_deref() == Ok(state.name.as_str())
+                            || current_title.as_deref() == Ok(help_title.as_str())
                         {
                             let _ = tmux(
                                 &tmux_command,
@@ -1641,6 +1644,7 @@ fn start_legacy_launch(
             agent_pid: None,
             agent_started_at: None,
             finished_at: None,
+            guidance: None,
         };
         crate::state_file::update::<Option<LegacyLaunch>, _>(
             &std::path::Path::new(directory).join("legacy-launch.json"),
@@ -1753,15 +1757,20 @@ fn start_legacy_launch(
     })();
     if let Err(error) = setup {
         let state_file = std::path::Path::new(directory).join("legacy-launch.json");
+        let mut reserved_guidance = None;
         let _ = crate::state_file::update::<Option<LegacyLaunch>, _>(&state_file, |value| {
             if let Some(state) = value {
                 if state.phase != "retryable" {
                     state.phase = "uncertain".into();
                 }
                 state.error = Some(error.clone());
+                reserved_guidance = reserve_legacy_guidance(&tmux_command, state);
             }
             Ok(())
         });
+        if let Some(token) = reserved_guidance {
+            let _ = materialize_legacy_guidance(&tmux_command, &state_file, directory, token);
+        }
         let current: Option<LegacyLaunch> =
             crate::state_file::read(&state_file).unwrap_or_default();
         if let Some(state) = current {
@@ -1778,7 +1787,11 @@ fn start_legacy_launch(
             if current_title.as_deref() == Ok(name)
                 || current_title.as_deref() == Ok(inspect_title.as_str())
             {
-                let title = format!("{action} {pane} · {name}");
+                let title = if state.guidance.as_ref().is_some_and(|g| !g.pane.is_empty()) {
+                    format!("Sessions: Recovery {pane} · {name}")
+                } else {
+                    format!("{action} {pane} · {name}")
+                };
                 let _ = tmux(&tmux_command, &["rename-window", "-t", &pane, &title]);
             }
         }
@@ -1935,6 +1948,7 @@ pub fn legacy_launch_worker(
         None
     };
     let agent_started_at = agent_pid.and_then(launch_process_started_at);
+    let mut reserved_guidance = None;
     let already_complete = crate::state_file::update::<Option<LegacyLaunch>, _>(&file, |value| {
         let current = value
             .as_mut()
@@ -1957,9 +1971,23 @@ pub fn legacy_launch_worker(
         } else {
             None
         };
+        if outcome.is_err() {
+            recover_legacy_guidance(&tmux_command, &directory, current);
+            reserved_guidance = reserve_legacy_guidance(&tmux_command, current);
+        }
         Ok(false)
     })?;
+    #[cfg(debug_assertions)]
+    if reserved_guidance.is_some()
+        && std::env::var("WORKBENCH_TEST_GUIDANCE_FAULT").as_deref() == Ok("after-reservation")
+    {
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+    if let Some(guide_token) = reserved_guidance {
+        let _ = materialize_legacy_guidance(&tmux_command, &file, &directory, guide_token);
+    }
     if already_complete {
+        let _ = clear_legacy_guidance(&tmux_command, &file);
         return Ok(());
     }
     if let Err(error) = outcome {
@@ -1982,7 +2010,15 @@ pub fn legacy_launch_worker(
                 if current_name.as_deref() == Ok(state.name.as_str())
                     || current_name.as_deref() == Ok(inspect_title.as_str())
                 {
-                    let title = format!("retry {pane} · {}", state.name);
+                    let title = if value
+                        .as_ref()
+                        .and_then(|s| s.guidance.as_ref())
+                        .is_some_and(|g| !g.pane.is_empty())
+                    {
+                        format!("Sessions: Recovery {pane} · {}", state.name)
+                    } else {
+                        format!("retry {pane} · {}", state.name)
+                    };
                     let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
                 }
                 let _ = tmux(
@@ -2025,7 +2061,15 @@ pub fn legacy_launch_worker(
                 if current_name.as_deref() == Ok(state.name.as_str())
                     || current_name.as_deref() == Ok(inspect_title.as_str())
                 {
-                    let title = format!("finish-launch {pane} · {}", state.name);
+                    let title = if value
+                        .as_ref()
+                        .and_then(|s| s.guidance.as_ref())
+                        .is_some_and(|g| !g.pane.is_empty())
+                    {
+                        format!("Sessions: Recovery {pane} · {}", state.name)
+                    } else {
+                        format!("finish-launch {pane} · {}", state.name)
+                    };
                     let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
                 }
                 let _ = tmux(
@@ -2057,7 +2101,16 @@ pub fn legacy_launch_worker(
             .as_deref()
                 == Ok(state.name.as_str())
             {
-                let title = format!("inspect {pane} · {}", state.name);
+                let guidance = crate::state_file::read::<Option<LegacyLaunch>>(&file)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.guidance)
+                    .is_some_and(|g| !g.pane.is_empty());
+                let title = if guidance {
+                    format!("Sessions: Recovery {pane} · {}", state.name)
+                } else {
+                    format!("inspect {pane} · {}", state.name)
+                };
                 let _ = tmux(&tmux_command, &["rename-window", "-t", pane, &title]);
             }
             let _ = tmux(
@@ -2078,6 +2131,7 @@ pub fn legacy_launch_worker(
         }
         return Err(error);
     }
+    let _ = clear_legacy_guidance(&tmux_command, &file);
     let inspect_title = format!("inspect {pane} · {}", state.name);
     if tmux(
         &tmux_command,
@@ -2390,6 +2444,330 @@ struct LegacyLaunch {
     agent_started_at: Option<u64>,
     #[serde(default)]
     finished_at: Option<u64>,
+    #[serde(default)]
+    guidance: Option<LegacyGuidance>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LegacyGuidance {
+    pane: String,
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    session_name: String,
+    pid: u32,
+    started_at: u64,
+    title: String,
+    token: Uuid,
+}
+
+fn reserve_legacy_guidance(tmux_command: &Tmux, state: &mut LegacyLaunch) -> Option<Uuid> {
+    let replace = state
+        .guidance
+        .as_ref()
+        .is_none_or(|guide| !guide.pane.is_empty() && !legacy_guidance_active(tmux_command, guide));
+    if !replace {
+        return None;
+    }
+    let guide = LegacyGuidance {
+        pane: String::new(),
+        session: String::new(),
+        session_name: String::new(),
+        pid: 0,
+        started_at: 0,
+        title: String::new(),
+        token: Uuid::new_v4(),
+    };
+    let token = guide.token;
+    state.guidance = Some(guide);
+    Some(token)
+}
+
+fn guidance_session_name(pane: &str, token: Uuid) -> String {
+    format!("Recovery {pane} {}", &token.simple().to_string()[..8])
+}
+
+// Recover only a uniquely tagged pane in the expected session and directory.
+// An unresolved reservation without such evidence stays protected.
+fn recover_legacy_guidance(tmux_command: &Tmux, directory: &str, state: &mut LegacyLaunch) {
+    let Some(token) = state
+        .guidance
+        .as_ref()
+        .filter(|guide| guide.pane.is_empty())
+        .map(|guide| guide.token)
+    else {
+        return;
+    };
+    let Ok(rows) = tmux(
+        tmux_command,
+        &[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{pane_start_command}",
+        ],
+    ) else {
+        return;
+    };
+    let mut found = rows.lines().filter_map(|row| {
+        let mut fields = row.split('\t');
+        let (pane, session, session_name, pid, cwd, marker) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        if !id(pane, '%')
+            || !id(session, '$')
+            || pane == state.pane
+            || session_name != guidance_session_name(&state.pane, token)
+            || cwd != directory
+            || !marker.contains(&token.to_string())
+        {
+            return None;
+        }
+        let pid = pid.parse::<u32>().ok()?;
+        let started_at = launch_process_started_at(pid)?;
+        Some(LegacyGuidance {
+            pane: pane.into(),
+            session: session.into(),
+            session_name: session_name.into(),
+            pid,
+            started_at,
+            title: format!("Recovery {}", state.pane),
+            token,
+        })
+    });
+    if let Some(guide) = found.next().filter(|_| found.next().is_none()) {
+        state.guidance = Some(guide);
+    }
+}
+
+fn materialize_legacy_guidance(
+    tmux_command: &Tmux,
+    file: &std::path::Path,
+    directory: &str,
+    token: Uuid,
+) -> Result<(), String> {
+    crate::state_file::update::<Option<LegacyLaunch>, _>(file, |value| {
+        let Some(current) = value.as_mut() else {
+            return Ok(());
+        };
+        if current.phase == "complete"
+            || !current
+                .guidance
+                .as_ref()
+                .is_some_and(|guide| guide.token == token && guide.pane.is_empty())
+        {
+            return Ok(());
+        }
+        // The reservation was persisted before new-window. If Core dies
+        // during allocation, retain it rather than duplicating a window.
+        let _ = show_legacy_guidance(tmux_command, directory, current);
+        Ok(())
+    })
+}
+
+fn legacy_guidance_active(tmux_command: &Tmux, guide: &LegacyGuidance) -> bool {
+    let identity = tmux(
+        tmux_command,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            &guide.pane,
+            "#{pane_id}\t#{session_id}\t#{pane_pid}\t#{pane_start_command}",
+        ],
+    );
+    let expected = format!("{}\t{}\t{}\t", guide.pane, guide.session, guide.pid);
+    identity
+        .as_deref()
+        .is_ok_and(|value| value.starts_with(&expected) && value.contains(&guide.token.to_string()))
+        && launch_process_started_at(guide.pid) == Some(guide.started_at)
+}
+
+// Old Web clients cannot read launch options and replace Core errors with a
+// generic message. Keep guidance in a separate terminal, never in the Agent's
+// running TUI or its input buffer. Call while holding the launch-record lock.
+fn show_legacy_guidance(
+    tmux_command: &Tmux,
+    directory: &str,
+    state: &mut LegacyLaunch,
+) -> Result<(), String> {
+    let token = state
+        .guidance
+        .as_ref()
+        .filter(|guide| guide.pane.is_empty())
+        .ok_or("The recovery window reservation changed")?
+        .token;
+    let session = tmux(
+        tmux_command,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            &state.pane,
+            "#{pane_id}\t#{session_id}",
+        ],
+    )?;
+    if session != format!("{}\t{}", state.pane, state.session) {
+        return Err("The Executor session changed; inspect it before retrying".into());
+    }
+    let reason: String = state
+        .error
+        .as_deref()
+        .unwrap_or("Startup needs attention")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(72)
+        .collect();
+    // Old Web may crop, rather than reflow, an 80-column tmux pane on a
+    // phone. Keep these lines short even when the terminal is not resized.
+    let mut wrapped_reason = String::new();
+    let mut line_len = 0;
+    for word in reason.split_whitespace() {
+        let chars = word.chars().collect::<Vec<_>>();
+        for chunk in chars.chunks(24) {
+            if line_len > 0 && line_len + 1 + chunk.len() > 24 {
+                wrapped_reason.push('\n');
+                line_len = 0;
+            }
+            if line_len > 0 {
+                wrapped_reason.push(' ');
+                line_len += 1;
+            }
+            wrapped_reason.extend(chunk);
+            line_len += chunk.len();
+        }
+    }
+    if state
+        .error
+        .as_deref()
+        .is_some_and(|error| error.chars().filter(|c| !c.is_control()).count() > 72)
+    {
+        wrapped_reason.push_str("…");
+    }
+    let action = format!(
+        "May be sent. Inspect pane.\nIf waiting: resolve prompt;\nopen Sessions > New Shell:\ntmux-agent-workbench \\\n  direction finish-launch \\\n  --pane {}\nBefore-start failure:\nfix cause; retry creation.",
+        state.pane
+    );
+    let message = format!(
+        "Recovery for {}\nInitial issue:\n{}\n{}\n",
+        state.pane, wrapped_reason, action
+    );
+    let title = format!("Recovery {}", state.pane);
+    // Keep a unique marker in the start command. No option write targets a
+    // pane that might have disappeared and fallen back to a different pane.
+    let script = format!(
+        "WB_RECOVERY_TOKEN={}; printf '%s\\n' {}; while :; do sleep 3600; done",
+        shell_quote(&token.to_string()),
+        shell_quote(&message)
+    );
+    let command = format!("exec /bin/sh -c {}", shell_quote(&script));
+    let session_name = guidance_session_name(&state.pane, token);
+    let mut args = vec![
+        "new-session",
+        "-d",
+        "-P",
+        "-F",
+        "#{session_id}\t#{pane_id}",
+        "-s",
+        &session_name,
+        "-n",
+        &title,
+        "-c",
+        directory,
+    ];
+    let environment = launch_environment();
+    for assignment in &environment {
+        args.extend(["-e", assignment]);
+    }
+    args.push(&command);
+    let created = tmux(tmux_command, &args)?;
+    let (guide_session, pane) = created
+        .split_once('\t')
+        .filter(|(session, pane)| id(session, '$') && id(pane, '%'))
+        .ok_or("Could not identify the recovery session")?;
+    let (guide_session, pane) = (guide_session.to_owned(), pane.to_owned());
+    #[cfg(debug_assertions)]
+    if std::env::var("WORKBENCH_TEST_GUIDANCE_FAULT").as_deref() == Ok("after-window") {
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+    let identity = tmux(
+        tmux_command,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            &pane,
+            "#{pane_id}\t#{session_id}\t#{pane_pid}\t#{pane_start_command}",
+        ],
+    )?;
+    let mut fields = identity.splitn(4, '\t');
+    if fields.next() != Some(pane.as_str()) || fields.next() != Some(guide_session.as_str()) {
+        return Err("The recovery window changed; inspect the session".into());
+    }
+    let pid = fields
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or("Could not identify the recovery window")?;
+    if !fields
+        .next()
+        .is_some_and(|command| command.contains(&token.to_string()))
+    {
+        return Err("The recovery window changed; inspect the session".into());
+    }
+    let started_at =
+        launch_process_started_at(pid).ok_or("Could not identify the recovery window process")?;
+    state.guidance = Some(LegacyGuidance {
+        pane,
+        session: guide_session,
+        session_name,
+        pid,
+        started_at,
+        title,
+        token,
+    });
+    Ok(())
+}
+
+// Never close a window the user renamed, replaced, or added panes to.
+fn clear_legacy_guidance(tmux_command: &Tmux, file: &std::path::Path) -> Result<(), String> {
+    crate::state_file::update::<Option<LegacyLaunch>, _>(file, |value| {
+        let Some(state) = value.as_mut().filter(|state| state.phase == "complete") else {
+            return Ok(());
+        };
+        if let Some(directory) = file.parent().and_then(|path| path.to_str()) {
+            recover_legacy_guidance(tmux_command, directory, state);
+        }
+        let Some(guide) = state.guidance.clone() else {
+            return Ok(());
+        };
+        let identity = tmux(
+            tmux_command,
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &guide.pane,
+                "#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_pid}\t#{window_name}\t#{window_panes}\t#{pane_start_command}",
+            ],
+        );
+        let expected = format!(
+            "{}\t{}\t{}\t{}\t{}\t1\t",
+            guide.pane, guide.session, guide.session_name, guide.pid, guide.title
+        );
+        if identity.as_deref().is_ok_and(|value| {
+            value.starts_with(&expected) && value.contains(&guide.token.to_string())
+        }) && launch_process_started_at(guide.pid) == Some(guide.started_at)
+        {
+            tmux(tmux_command, &["kill-pane", "-t", &guide.pane])?;
+            state.guidance = None;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3490,12 +3868,14 @@ fn finish_legacy_record(
             .map(|value| value.as_secs());
         Ok(state.name.clone())
     })?;
+    let _ = clear_legacy_guidance(tmux_command, &file);
     let current = tmux(
         tmux_command,
         &["display-message", "-p", "-t", pane, "#{window_name}"],
     );
     if current.as_deref() == Ok(format!("finish-launch {pane} · {name}").as_str())
         || current.as_deref() == Ok(format!("inspect {pane} · {name}").as_str())
+        || current.as_deref() == Ok(format!("Sessions: Recovery {pane} · {name}").as_str())
     {
         let _ = tmux(tmux_command, &["rename-window", "-t", pane, &name]);
     }
