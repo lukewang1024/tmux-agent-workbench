@@ -724,10 +724,31 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 wait(original_ready, 'original Executor did not become idle',
                      diagnostic=lambda: command('continue', task, '--preview'))
                 if tool == 'codex':
-                    args = follow_args()
-                    current = success(command('continue', task, *args))
+                    hook(pane, native, 'UserPromptSubmit')
+                    busy = success(command('continue', task, '--preview'))
+                    assert busy['target']['status'] == 'waiting', busy
+                    hook(pane, native, 'Stop')
+                    wait(original_ready, 'busy historical Executor did not become idle')
+
+                    request = str(uuid.uuid4())
+                    args = ('--title', task['title'], '--description', 'New work only', '--request-id', request)
+                    review = success(actor(owner, 'kanban', 'intake', *args))
+                    assert review['status'] == 'review-history' and review['preferred']['id'] == task['id'], review
+                    assert review['original']['status'] == 'ready' and len(review['candidates']) == 1, review
+                    failure(actor(owner, 'kanban', 'create', '--title', task['title'],
+                                  '--description', 'New work only'), 'Start with kanban intake')
+                    related = success(actor(owner, 'kanban', 'intake', '--title', tool + ' searchable history next',
+                                            '--preview'))
+                    assert related['status'] == 'review-history' and related['preferred'] is None, related
+                    assert related['candidates'][0]['match'] == 'shared-title-terms'
+                    failure(actor(pane, 'kanban', 'intake', '--title', 'Unauthorized intake', '--preview'),
+                            'Only a direction Owner')
+
+                    intake_request = ('kanban', 'intake', '--task', str(task['id']), '--revision', str(task['revision']),
+                                      '--request-id', request, '--description', 'New work only')
+                    current = success(actor(owner, *intake_request))
                     assert current['status'] == 'reused' and current['executor']['thread'] == original['thread'], current
-                    assert success(command('continue', task, *args))['repeated']
+                    assert success(actor(owner, *intake_request))['repeated']
                     assert len([row for row in task_notices(task['id']) if 'New work only' in row[4]]) == 1
                     task = success(command('update', current, '--state', 'review', '--note', 'Review recorded outcome'))
                     task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
@@ -748,6 +769,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     return plan if plan['status'] == 'restorable' else None
                 wait(restorable, 'closed original did not become recoverable', diagnostic=lambda: command('continue', task, '--preview'))
                 args = follow_args()
+                if tool == 'codex':
+                    closed_history = success(actor(owner, 'kanban', 'intake', '--title', task['title'], '--preview'))
+                    assert closed_history['original']['status'] == 'restorable', closed_history
                 if tool == 'traex':
                     missing = root / 'missing-auth'
                     missing.touch()
@@ -791,6 +815,15 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 assert 'Old instruction' not in delivered[0], delivered
                 print('PASS historical task search, closed-session recovery, and deduplication for ' + tool)
 
+            fresh_request = ('kanban', 'intake', '--title', 'Unrelated invoice validation',
+                             '--description', 'Define a new invoice check', '--request-id', str(uuid.uuid4()))
+            fresh = success(actor(owner, *fresh_request))
+            assert fresh['status'] == 'created', fresh
+            retried = success(actor(owner, *fresh_request))
+            assert retried['status'] == 'existing-card' and retried['id'] == fresh['id'], retried
+            assert not success(actor(owner, 'kanban', 'show', str(fresh['id'])))['executor']
+            print('PASS Owner intake searches first, prioritizes original sessions, and reuses its new-card receipt')
+
             missing = card('Fallback without history')
             unassigned = success(command('continue', missing, '--preview'))
             assert unassigned['target']['status'] == 'unavailable', unassigned
@@ -820,6 +853,39 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             notices = [row for row in task_notices(task['id']) if 'New work only' in row[4]]
             assert len(notices) == 1 and 'Old instruction' not in notices[0][4]
             print('PASS no-history feedback, diagnosed recovery failure, and recorded fallback without replay')
+
+            hosted_direction = str(uuid.uuid4())
+            hosted = success(result(run([core, 'direction', 'add-hosted-subdirection',
+                                         '--owner-node', 'owner-node', '--direction', hosted_direction,
+                                         '--name', 'Past paired Executor', '--request-id', str(uuid.uuid4()),
+                                         '--profile={"tool":"codex"}'])))['pane']
+            previous, native = ready_executor(hosted, 'codex')
+            target = {'mode': 'continue-target', 'executor': {
+                'thread': previous['thread'], 'title': previous['title'], 'direction': hosted_direction,
+            }, 'direction': hosted_direction, 'hostOwner': 'owner-node', 'launch': False}
+            previous_session = location(hosted).split(':', 1)[0]
+
+            def paired(launch):
+                return success(result(run([core, 'web-kanban-call'], input=json.dumps({**target, 'launch': launch}))))
+
+            assert paired(False)['status'] == 'ready'
+            tmux('kill-pane', '-t', hosted)
+            assert previous_session not in tmux('list-sessions', '-F', '#{session_id}').splitlines()
+            wait(lambda: paired(False)['status'] == 'restorable',
+                 'paired Inventory did not observe the end of the original host', diagnostic=lambda: paired(False))
+            restoring = paired(True)
+            assert restoring['status'] == 'starting', restoring
+            assert paired(True) == restoring
+            resumed = restoring['pane']
+            assert ready(resumed)['argv'] == ['resume', native]
+            assert tmux('display-message', '-pt', resumed, '#{@workbench_direction_host_owner}') == 'owner-node'
+            assert tmux('display-message', '-pt', resumed, '#{@workbench_direction_subdirection_owner}') == hosted_direction
+            register(resumed, session_id=native)
+            hook(resumed, native, 'Stop')
+            verified = paired(False)
+            assert verified['status'] == 'ready' and verified['resumed'], verified
+            assert verified['executor']['thread'] == previous['thread']
+            print('PASS paired Core recreates the original hosted direction after its last pane has closed')
 
         try:
             tmux('-f', '/dev/null', 'new-session', '-ds', 'unmanaged', 'sleep 180')

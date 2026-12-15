@@ -45,6 +45,29 @@ pub enum Command {
         #[arg(long)]
         unreviewed: bool,
     },
+    /// Review related history before opening a new card or continuing a selected card.
+    Intake {
+        #[arg(long, required_unless_present = "task")]
+        title: Option<String>,
+        #[arg(long, required_unless_present = "preview")]
+        description: Option<String>,
+        #[arg(long, required_unless_present = "preview")]
+        request_id: Option<Uuid>,
+        #[arg(long, requires = "revision", conflicts_with = "separate")]
+        task: Option<u64>,
+        #[arg(long, requires = "task")]
+        revision: Option<u64>,
+        /// Check history and the original Executor without opening a card or session.
+        #[arg(long)]
+        preview: bool,
+        /// Open a separate card after reviewing the historical candidates.
+        #[arg(long, conflicts_with = "preview")]
+        separate: bool,
+        #[arg(long, requires_all = ["task", "fallback_thread"], conflicts_with = "preview")]
+        fallback_pane: Option<String>,
+        #[arg(long, requires = "fallback_pane")]
+        fallback_thread: Option<Uuid>,
+    },
     /// Search your historical cards, including completed tasks.
     Search {
         query: String,
@@ -209,7 +232,7 @@ pub(crate) enum ActorRole {
     Retrospective,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Actor {
     pub role: ActorRole,
     pub direction: Option<Uuid>,
@@ -1029,10 +1052,66 @@ fn run_command(
     command: Command,
     actor: Actor,
 ) -> Result<Value, String> {
-    if shared::routes_command(paths, &command)? {
-        return shared::proxy(paths, shared::Request::command(actor, command));
+    let command = match command {
+        Command::Intake {
+            task: Some(id),
+            revision: Some(revision),
+            preview,
+            request_id,
+            description,
+            fallback_pane,
+            fallback_thread,
+            ..
+        } => Command::Continue {
+            id,
+            revision,
+            choice: continuation::Choice {
+                preview,
+                request_id,
+                note: description,
+                fallback_pane,
+                fallback_thread,
+            },
+        },
+        command => command,
+    };
+    let intake = matches!(&command, Command::Intake { .. });
+    let run = |command| {
+        if shared::routes_command(paths, &command)? {
+            return shared::proxy(paths, shared::Request::command(actor.clone(), command));
+        }
+        run_as(
+            paths,
+            command,
+            actor.clone(),
+            server,
+            shared::Inputs::default(),
+        )
+    };
+    let mut result = run(command)?;
+    if intake
+        && let Some(candidate) = result["preferred"].as_object()
+        && let (Some(id), Some(revision)) = (
+            candidate.get("id").and_then(Value::as_u64),
+            candidate.get("revision").and_then(Value::as_u64),
+        )
+    {
+        result["original"] = match run(Command::Continue {
+            id,
+            revision,
+            choice: continuation::Choice {
+                preview: true,
+                request_id: None,
+                note: None,
+                fallback_pane: None,
+                fallback_thread: None,
+            },
+        }) {
+            Ok(plan) => plan["target"].clone(),
+            Err(reason) => json!({"status": "waiting", "reason": reason}),
+        };
     }
-    run_as(paths, command, actor, server, shared::Inputs::default())
+    Ok(result)
 }
 
 pub fn read_operator(
@@ -1408,6 +1487,18 @@ fn create_task(
     source: Option<String>,
     assignment: Option<(Owner, Option<Executor>)>,
 ) -> Result<Task, String> {
+    create_task_checked(path, actor, title, description, source, assignment, true)
+}
+
+fn create_task_checked(
+    path: &Path,
+    actor: &Actor,
+    title: &str,
+    description: &str,
+    source: Option<String>,
+    assignment: Option<(Owner, Option<Executor>)>,
+    review_history: bool,
+) -> Result<Task, String> {
     let title = text(title, 240, "a title")?;
     if title.chars().any(char::is_control) {
         return Err("use a single-line title".into());
@@ -1449,6 +1540,19 @@ fn create_task(
                 return Err("this source key is unavailable".into());
             }
             return Err(format!("source key already belongs to task {}", prior.id));
+        }
+        if review_history
+            && actor.role == ActorRole::Owner
+            && let Some(prior) = board.tasks.values().rev().find(|task| {
+                task.primary(actor)
+                    && continuation::normalized_title(&task.title)
+                        == continuation::normalized_title(&title)
+            })
+        {
+            return Err(format!(
+                "Task {} already has this title. Start with kanban intake to review and continue it or choose a separate card.",
+                prior.id,
+            ));
         }
         if let Some((_, Some(executor))) = &assignment {
             board.ensure_executor_available(executor, None)?;
@@ -1523,6 +1627,32 @@ fn run_as(
     match command {
         Command::DispatchPolicy => Ok(json!(routing::Policy::load(paths)?)),
         Command::DispatchStats => Ok(routing::stats(&load()?, &actor)),
+        Command::Intake {
+            title: Some(title),
+            description,
+            request_id,
+            task: None,
+            revision: None,
+            preview,
+            separate,
+            fallback_pane: None,
+            fallback_thread: None,
+        } => continuation::intake(
+            paths,
+            server,
+            &actor,
+            inputs.owner,
+            continuation::Intake {
+                title,
+                description,
+                request_id,
+                preview,
+                separate,
+            },
+        ),
+        Command::Intake { .. } => Err(
+            "Choose a task and revision from the Owner CLI, or enter a title for intake.".into(),
+        ),
         Command::Search { query, before } => continuation::search(&load()?, &actor, &query, before),
         Command::Continue {
             id,

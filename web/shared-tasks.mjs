@@ -199,7 +199,7 @@ export class SharedTasks {
         const { direction, name, session } = await this.#call(target, { mode: 'owner', direction: command.direction });
         call.owner = { direction, name, ...(session && { session }), ...(target && { node: target }) };
       }
-      if (command.command === 'create' && actor.role === 'owner' && actor.node) {
+      if (['create', 'intake'].includes(command.command) && actor.role === 'owner' && actor.node && !command.preview) {
         const { direction, name } = await this.#call(actor.node, { mode: 'owner', direction: actor.direction });
         call.owner = { direction, name, node: actor.node };
         if (command.executor != null) {

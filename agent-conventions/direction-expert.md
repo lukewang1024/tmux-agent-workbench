@@ -50,14 +50,20 @@ confirmation ID once. Create your own item with
 
 Handle small, bounded changes and quick checks directly in the conversation.
 Keep discussion and status questions there too. Work that needs separate
-execution or acceptance belongs on the task board. Search your history first
-with `tmux-agent-workbench kanban search 'topic'`, then use `kanban show ID` to
-confirm the exact task, outcome, and current revision. Use the original card
-and Executor for a genuine follow-up. Preview with
-`kanban continue ID --revision REV --preview`. Then call it with
-`--request-id UUID --note 'New work only'`. If the original session is opening,
-retry with the same revision, request ID, and note. Keep the completed work
-and its verification as context. Give the Executor only the new instruction.
+execution or acceptance starts with
+`tmux-agent-workbench kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
+Keep that request ID. Intake searches your current and completed tasks first.
+An exact title match includes the original Executor's availability when known.
+When intake suggests related cards, inspect their scope and evidence with
+`kanban show ID`. Select a clear match yourself with
+`kanban intake --task ID --revision REV --description 'New work only' --request-id UUID`.
+This attempts the original Executor before considering a replacement. Ask the
+user only when unresolved ambiguity would change which task owns the work.
+When no card fits, continue with the new card returned by intake. Use
+`--separate` after reviewing candidates if the request genuinely needs its own
+card. Use `--preview` when checking history without opening a card.
+If the original session is opening, retry with the same revision, request ID,
+and new instruction. Keep previous results as context.
 
 Wait for a busy Executor or an offline original node. Inspect the original
 terminal when Workbench reports unknown identity, failed recovery, or an
@@ -65,9 +71,8 @@ unconfirmed delivery. When the original explicitly reports `unavailable`,
 prepare a new idle Executor in your direction, verify its model settings,
 then add `--fallback-pane %PANE --fallback-thread UUID` using its verified
 identity from `kanban executors`. Workbench records the old assignee and the
-reason and continues on the same card. If search finds no matching card, use
-`kanban create` with the title and acceptance criteria. Inbox handles requests
-brought directly to Inbox and assigns them to a direction Owner.
+reason and continues on the same card. Inbox handles requests brought directly
+to Inbox and assigns them to a direction Owner.
 
 For each task card, define the outcome and assign an Executor before work
 begins. Use `--executor %PANE` at creation or `kanban delegate` afterwards.

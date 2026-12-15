@@ -869,11 +869,16 @@ in the card's history and its Owner and Executor assignments are retained.
 
 #### Continue work from an earlier task
 
-Direction Owners can search their own cards, including completed cards, with
-`kanban search 'service or task title'`. Open the exact result using
-`kanban show ID` and preview its Executor with
-`kanban continue ID --revision REV --preview`. Confirm a follow-up with
-`kanban continue ID --revision REV --request-id UUID --note 'New scope and acceptance'`.
+Owners start a new request with
+`kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
+Intake checks visible current and completed cards before creating a task. If
+it finds related cards, it returns the candidates and checks the original
+Executor's availability for a unique exact title match. Inspect the candidate
+with `kanban show ID` and choose a clear match with
+`kanban intake --task ID --revision REV --request-id UUID --description 'New scope and acceptance'`.
+If none of the candidates fit, explicitly open a separate card with
+`--separate`. Use `kanban search 'service or task title'` to check other terms,
+or `kanban continue ID --revision REV --preview` for an exact card.
 When Workbench returns `starting`, repeat the same confirmation after the
 original session has initialized. Codex and TraeX reopen by exact session ID.
 An AGY Workbench terminal uses its original ACP conversation and appends to
@@ -886,8 +891,7 @@ for diagnosis. After fixing credentials or CLI support, close that failed
 recovery pane and rerun the same request. If the preview explicitly returns
 `unavailable`, launch a new Executor using the normal dispatch flow, verify
 that it is idle, and add `--fallback-pane %PANE --fallback-thread UUID`.
-Workbench records the replacement and the reason on the same card. Use
-`kanban create` when search finds no related task.
+Workbench records the replacement and the reason on the same card.
 
 If `deliveryPending` persists, inspect the Executor's terminal and queue
 before sending additional instructions. The Workbench message uses a single

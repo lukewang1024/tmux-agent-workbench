@@ -52,6 +52,8 @@ struct SavedExecutor {
     pane: String,
     #[serde(default)]
     host_owner: String,
+    #[serde(default)]
+    subdirection_owner: bool,
 }
 
 fn archive(paths: &Paths, direction: Uuid, thread: Uuid) -> PathBuf {
@@ -112,6 +114,7 @@ pub(super) fn remember(
             server: server.key.clone(),
             pane: role.pane.clone(),
             host_owner: host_owner(&tmux, &role.session).ok()?,
+            subdirection_owner: role.role() == Role::SubdirectionOwner,
         })
     })();
     if let Some(found) = found {
@@ -215,6 +218,7 @@ fn legacy_session(
         server: server.key.clone(),
         pane: String::new(),
         host_owner: host.into(),
+        subdirection_owner: !host.is_empty(),
     })
 }
 
@@ -421,6 +425,22 @@ fn launch_saved(
             &direction.to_string(),
         ],
     );
+    let mark = mark.and_then(|_| {
+        if saved.subdirection_owner {
+            super::tmux(
+                tmux,
+                &[
+                    "set-option",
+                    "-p",
+                    "-t",
+                    &pane,
+                    SUBDIRECTION_OPTION,
+                    &direction.to_string(),
+                ],
+            )?;
+        }
+        Ok(())
+    });
     if let Err(error) = mark {
         let _ = super::tmux(tmux, &["kill-pane", "-t", &pane]);
         return Err(error);
@@ -525,13 +545,18 @@ pub(crate) fn continue_executor(
         .map(|session| members(&tmux, session))
         .transpose()?
         .unwrap_or_default();
+    let rows = super::tmux(
+        &tmux,
+        &["list-panes", "-a", "-F", "#{pane_id}\t#{pane_dead}"],
+    )?;
+    let live_panes = rows
+        .lines()
+        .filter_map(|line| line.strip_suffix("\t0"))
+        .collect::<HashSet<_>>();
     let thread = executor.thread.to_string();
     let mut observed = snap.agents.iter().filter(|agent| {
         !agent.exited
-            && (Some(agent.target.session_id.as_str()) != session.as_deref()
-                || panes
-                    .iter()
-                    .any(|(pane, dead, _)| pane == &agent.target.pane_id && !dead))
+            && live_panes.contains(agent.target.pane_id.as_str())
             && (agent
                 .verified_session_id
                 .as_deref()
@@ -607,7 +632,7 @@ pub(crate) fn continue_executor(
     }
     // A missing binding during login, refresh or a provider upgrade is not
     // evidence that a still-present pane has stopped.
-    if panes.iter().any(|(id, dead, _)| id == &saved.pane && !dead) {
+    if live_panes.contains(saved.pane.as_str()) {
         return Ok(waiting(
             "The original pane is still alive without verified session identity. Inspect it before retrying.",
         ));

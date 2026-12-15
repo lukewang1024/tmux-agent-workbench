@@ -965,3 +965,33 @@ test('historical follow-ups resolve the original node before considering any rep
   await shared.run(request);
   assert.deepEqual(operations.map(({ mode }) => mode), ['continue-authorize', 'run']);
 });
+
+test('the default intake forwards the verified paired Owner when a new card may be opened', async (t) => {
+  const directory = await scratch(t);
+  const direction = randomUUID();
+  const actor = { role: 'owner', title: 'Owner', direction, thread: randomUUID() };
+  const calls = [];
+  const peer = [];
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: [] };
+      calls.push(input);
+      return { status: 'review-history' };
+    },
+  }, (node) => ({
+    async request(method, input) {
+      peer.push({ node, method, input });
+      return { direction, name: 'Verified Owner' };
+    },
+  }), () => ['owner-node'], directory);
+  t.after(() => shared.stop());
+  const command = { command: 'intake', title: 'Related task', description: 'New instructions',
+    requestId: randomUUID(), preview: true };
+  await shared.run({ mode: 'run', actor, command }, 'owner-node');
+  assert.equal(peer.length, 0);
+  assert.equal(calls.at(-1).actor.node, 'owner-node');
+  assert.equal(calls.at(-1).owner, undefined);
+  await shared.run({ mode: 'run', actor, command: { ...command, preview: false } }, 'owner-node');
+  assert.deepEqual(peer, [{ node: 'owner-node', method: 'kanban-call', input: { mode: 'owner', direction } }]);
+  assert.deepEqual(calls.at(-1).owner, { direction, name: 'Verified Owner', node: 'owner-node' });
+});

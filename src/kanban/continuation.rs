@@ -6,19 +6,19 @@ use crate::direction::ContinuationTarget;
 pub struct Choice {
     /// Check the original Executor without starting a session or changing the card.
     #[arg(long)]
-    preview: bool,
+    pub(super) preview: bool,
     /// Stable request ID. Reuse it and the original revision on retries.
     #[arg(long, required_unless_present = "preview")]
-    request_id: Option<Uuid>,
+    pub(super) request_id: Option<Uuid>,
     /// The new work only. The card's original assignment is kept as history.
     #[arg(long, required_unless_present = "preview")]
-    note: Option<String>,
+    pub(super) note: Option<String>,
     /// Use this verified idle replacement only when original recovery is unavailable.
     #[arg(long, requires = "fallback_thread", conflicts_with = "preview")]
-    fallback_pane: Option<String>,
+    pub(super) fallback_pane: Option<String>,
     /// Verified thread in the replacement pane (from kanban executors).
     #[arg(long, requires = "fallback_pane")]
-    fallback_thread: Option<Uuid>,
+    pub(super) fallback_thread: Option<Uuid>,
 }
 
 impl Choice {
@@ -67,6 +67,199 @@ pub(super) struct Receipt {
 pub(super) struct Observation {
     original: Option<ContinuationTarget>,
     replacement: Option<Executor>,
+}
+
+pub(super) struct Intake {
+    pub title: String,
+    pub description: Option<String>,
+    pub request_id: Option<Uuid>,
+    pub preview: bool,
+    pub separate: bool,
+}
+
+fn intake_source(actor: &Actor, request: Uuid) -> Option<String> {
+    Some(format!(
+        "owner/{}/{}/intake/{request}",
+        actor.node.as_deref().unwrap_or("local"),
+        actor.direction?
+    ))
+}
+
+fn claim_request(
+    paths: &Paths,
+    actor: &Actor,
+    request: Uuid,
+    task: Option<u64>,
+) -> Result<(), String> {
+    let direction = actor.direction.expect("checked direction Owner");
+    let path = paths
+        .state_dir
+        .join("kanban")
+        .join("intake-requests")
+        .join(direction.to_string())
+        .join(format!("{request}.json"));
+    state_file::update(
+        &path,
+        |claimed: &mut Option<(Option<String>, Option<u64>)>| {
+            let intended = (actor.node.clone(), task);
+            if claimed.as_ref().is_some_and(|prior| *prior != intended) {
+                return Err(
+                    "This intake request ID already belongs to another decision in this direction."
+                        .into(),
+                );
+            }
+            *claimed = Some(intended);
+            Ok(())
+        },
+    )
+}
+
+pub(super) fn normalized_title(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn matching_terms(title: &str) -> BTreeSet<String> {
+    let mut terms = BTreeSet::new();
+    for word in title.split(|ch: char| !ch.is_alphanumeric()) {
+        if word.is_ascii() {
+            if word.len() >= 4 {
+                terms.insert(word.to_lowercase());
+            }
+        } else {
+            let characters: Vec<_> = word.to_lowercase().chars().collect();
+            terms.extend(characters.windows(2).map(|pair| pair.iter().collect()));
+        }
+    }
+    terms
+}
+
+pub(super) fn intake(
+    paths: &Paths,
+    server: Option<&ServerIdentity>,
+    actor: &Actor,
+    paired_owner: Option<Owner>,
+    request: Intake,
+) -> Result<Value, String> {
+    let direction = actor
+        .direction
+        .filter(|_| actor.role == ActorRole::Owner)
+        .ok_or("Only a direction Owner can accept new work into its task history.")?;
+    let title = text(&request.title, 240, "an intake title")?;
+    let description = request
+        .description
+        .map(|value| text(&value, 6000, "goal and acceptance criteria"))
+        .transpose()?;
+    if request.separate && request.preview {
+        return Err("Use separate after reviewing the candidate tasks.".into());
+    }
+    if !request.preview && (request.request_id.is_none() || description.is_none()) {
+        return Err("Supply a stable request ID, goal, and acceptance criteria.".into());
+    }
+    let path = board_path(paths);
+    // Keep history search and card creation ordered across concurrent Owner
+    // requests, including when the board lives on a paired gateway.
+    let _lock = if request.preview {
+        None
+    } else {
+        Some(state_file::lock(
+            &paths
+                .state_dir
+                .join("kanban")
+                .join(format!("intake-{direction}.lock")),
+        )?)
+    };
+    let board: State = state_file::read(&path)?;
+    if let Some(source) = request
+        .request_id
+        .and_then(|request_id| intake_source(actor, request_id))
+    {
+        if let Some(prior) = board
+            .tasks
+            .values()
+            .find(|task| task.source.as_ref() == Some(&source) && task.primary(actor))
+        {
+            if prior.title != title
+                || description
+                    .as_deref()
+                    .is_some_and(|text| text != prior.description)
+            {
+                return Err("This intake request ID already belongs to different inputs.".into());
+            }
+            return Ok(
+                json!({"status": "existing-card", "id": prior.id, "revision": prior.revision, "state": prior.state}),
+            );
+        }
+        if board.tasks.values().any(|task| {
+            task.primary(actor)
+                && task
+                    .continuations
+                    .iter()
+                    .any(|receipt| receipt.choice.request_id == request.request_id)
+        }) {
+            return Err(
+                "This request already continues a card. Retry with the original task and revision."
+                    .into(),
+            );
+        }
+    }
+    if !request.separate {
+        let normalized = normalized_title(&title);
+        let terms = matching_terms(&normalized);
+        let mut candidates: Vec<_> = board
+            .tasks
+            .values()
+            .filter(|task| task.primary(actor))
+            .filter_map(|task| {
+                let candidate = normalized_title(&task.title);
+                let exact = candidate == normalized;
+                let matched = matching_terms(&candidate).intersection(&terms).count();
+                (exact || matched >= 2 && matched * 3 >= terms.len() * 2)
+                    .then_some((exact, matched, task))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(exact, matched, task)| {
+            std::cmp::Reverse((*exact, *matched, task.id))
+        });
+        if let Some((exact, _, first)) = candidates.first() {
+            let preferred = (*exact && candidates.iter().skip(1).all(|(exact, _, _)| !exact))
+                .then(|| json!({"id": first.id, "revision": first.revision}));
+            let candidates = candidates.iter().take(12).map(|(exact, _, task)| json!({
+                "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
+                "executor": task.executor, "preview": card_preview(&task.description),
+                "match": if *exact { "same-title" } else { "shared-title-terms" },
+            })).collect::<Vec<_>>();
+            return Ok(
+                json!({"status": "review-history", "candidates": candidates, "preferred": preferred}),
+            );
+        }
+    }
+    if request.preview {
+        return Ok(json!({"status": "new-task", "candidates": []}));
+    }
+    let mut owner = if actor.node.is_none() {
+        shared::local_owner(server.ok_or("Select the Workbench direction.")?, direction)?
+    } else {
+        paired_owner
+            .filter(|owner| owner.direction == direction && owner.node == actor.node)
+            .ok_or("Reconnect the Owner's paired node before creating a card.")?
+    };
+    owner.session.clear();
+    let id = request.request_id.expect("checked intake request ID");
+    claim_request(paths, actor, id, None)?;
+    let task = create_task_checked(
+        &path,
+        actor,
+        &title,
+        &description.expect("checked intake scope"),
+        Some(format!("intake/{id}")),
+        Some((owner, None)),
+        !request.separate,
+    )?;
+    Ok(json!({"status": "created", "id": task.id, "revision": task.revision, "state": task.state}))
 }
 
 pub(super) fn search(
@@ -176,11 +369,18 @@ struct Intent {
     note: String,
 }
 
-fn reserve(paths: &Paths, task: u64, revision: u64, choice: &Choice) -> Result<(), String> {
+fn reserve(
+    paths: &Paths,
+    actor: &Actor,
+    task: u64,
+    revision: u64,
+    choice: &Choice,
+) -> Result<(), String> {
     if choice.preview {
         return Ok(());
     }
     let request_id = choice.request_id.expect("validated request ID");
+    claim_request(paths, actor, request_id, Some(task))?;
     let note = choice.note.as_deref().expect("validated instruction");
     let path = paths
         .state_dir
@@ -240,7 +440,7 @@ pub(super) fn authorize_bridge(
         return Ok(json!({"recorded": true}));
     }
     check_task(paths, server, &board, task, revision)?;
-    reserve(paths, id, revision, &choice)?;
+    reserve(paths, actor, id, revision, &choice)?;
     let owner = task.owner.as_ref().expect("authorized task Owner");
     let direction = task
         .executor
@@ -290,7 +490,7 @@ pub(super) fn run(
         return Ok(response(&task, receipt, true));
     }
     check_task(paths, server, &board, task, revision)?;
-    reserve(paths, id, revision, &choice)?;
+    reserve(paths, actor, id, revision, &choice)?;
     let owner = task.owner.as_ref().expect("authorized task Owner");
     let server_required = || server.ok_or("Connect to the original Workbench node and retry.");
     let target = if let Some(reason) = original(task, &board) {
