@@ -18,6 +18,7 @@ use crate::ui_language::text as tr;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const CHANGED: &str = "The close target changed. Refresh the list and try again.";
+const STILL_RUNNING: &str = "The Agent is still running after close. Wait and try again.";
 pub(crate) const UNVERIFIED: &str = "Only idle or done agents can be closed.";
 
 const PANE_FORMAT: &str =
@@ -126,19 +127,60 @@ impl Target<'_> {
     fn execute(&self, paths: &Paths, server: &ServerIdentity, observe: bool) -> Result<()> {
         let tmux = Tmux::new(server.clone());
         let agent = self.validate(paths, &tmux, observe)?;
-        crate::direction::with_user_close(paths, server, self.pane, || self.close(&tmux, agent))
+        crate::direction::with_user_close(paths, server, self.pane, || {
+            self.close(paths, &tmux, agent)
+        })
     }
 
-    fn close(&self, tmux: &Tmux, agent: Option<AgentProcess>) -> Result<()> {
+    fn close(&self, paths: &Paths, tmux: &Tmux, agent: Option<AgentProcess>) -> Result<()> {
         if self.agent.is_some() {
             let agent = agent.ok_or(CHANGED)?;
             let pid = libc::pid_t::try_from(agent.fingerprint.pid)?;
             if pid <= 0 || read_pane(tmux, self.pane)?.key != self.key || !is_live_agent(&agent) {
                 return Err(CHANGED.into());
             }
+            // A pin belongs to the window. Keep it if another Agent is using it.
+            let unpin = self.unpin_if_last_agent(paths, tmux, &agent).ok().flatten();
             // The process fingerprint belongs to the confirmed live pane.
             if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
+            }
+            // Do not hide a process that ignored or has not yet handled SIGTERM.
+            for _ in 0..40 {
+                if !is_live_agent(&agent) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if is_live_agent(&agent) {
+                return Err(STILL_RUNNING.into());
+            }
+            if let Some((window, panes)) = unpin.filter(|candidate| {
+                self.unpin_if_last_agent(paths, tmux, &agent)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(candidate)
+            }) {
+                // Recheck the pane identity and window shape inside tmux; a changed
+                // target keeps its pin rather than touching a replacement window.
+                let fields: Vec<_> = self.key.split('.').collect();
+                let condition = format!(
+                    "#{{&&:#{{==:#{{window_id}},{window}}},#{{&&:#{{==:#{{window_panes}},{panes}}},#{{==:#{{pid}}.#{{start_time}}.#{{pane_id}}.#{{pane_pid}},{}.{}.{}.{}}}}}}}",
+                    fields[0], fields[1], self.pane, fields[3],
+                );
+                let _ = tmux.output_with_timeout(
+                    &[
+                        "if-shell",
+                        "-F",
+                        "-t",
+                        self.pane,
+                        &condition,
+                        &format!("set-option -w -u -t {window} @agent_focus"),
+                        "",
+                    ],
+                    Duration::from_secs(2),
+                );
             }
         } else {
             let fields: Vec<_> = self.key.split('.').collect();
@@ -163,6 +205,70 @@ impl Target<'_> {
             }
         }
         Ok(())
+    }
+
+    fn unpin_if_last_agent(
+        &self,
+        paths: &Paths,
+        tmux: &Tmux,
+        closing: &AgentProcess,
+    ) -> Result<Option<(String, usize)>> {
+        let rows = tmux.output_with_timeout(
+            &[
+                "list-panes",
+                "-t",
+                self.pane,
+                "-F",
+                "#{window_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{@agent_focus}",
+            ],
+            Duration::from_secs(2),
+        )?;
+        let mut window = None;
+        let mut roots = Vec::new();
+        let mut count = 0;
+        for row in rows.lines() {
+            let parts: Vec<_> = row.split('|').collect();
+            let [id, pane, root, dead, focus] = parts.as_slice() else {
+                return Ok(None);
+            };
+            if !id.starts_with('@')
+                || !id[1..].bytes().all(|b| b.is_ascii_digit())
+                || !valid_pane_id(pane)
+                || window.as_ref().is_some_and(|previous| previous != id)
+            {
+                return Ok(None);
+            }
+            window = Some((*id).to_owned());
+            count += 1;
+            if *focus != "1" {
+                return Ok(None);
+            }
+            if *dead == "0" {
+                roots.push((*pane, root.parse::<u32>()?));
+            }
+        }
+        let live = read_pane(tmux, self.pane)?;
+        if live.key != self.key
+            || !roots
+                .iter()
+                .any(|(pane, root)| *pane == self.pane && *root == live.root)
+        {
+            return Ok(None);
+        }
+        let aliases = ManifestSet::load(&paths.manifests_dir())?.aliases();
+        let mut tree = ProcessTree::default();
+        let processes = tree.agents_for_roots(
+            &roots.iter().map(|(_, root)| *root).collect::<Vec<_>>(),
+            &aliases,
+        );
+        if !tree.only_agent_in_pane(live.root, &aliases, Some(closing))
+            || roots
+                .iter()
+                .any(|(_, root)| *root != live.root && processes.contains_key(root))
+        {
+            return Ok(None);
+        }
+        Ok(window.map(|window| (window, count)))
     }
 
     fn confirm(&self, paths: &Paths, server: &ServerIdentity, client: &str) -> Result<()> {
@@ -283,6 +389,7 @@ pub(crate) fn report(server: &ServerIdentity, client: &str, error: &str) {
     let message = match error {
         CHANGED => tr(CHANGED, "关闭目标已变化，请刷新列表后重试。"),
         UNVERIFIED => tr(UNVERIFIED, "只能关闭空闲或已完成的智能体。"),
+        STILL_RUNNING => tr(STILL_RUNNING, "智能体仍在运行，请稍后重试。"),
         _ => tr("Could not close the target.", "无法关闭所选目标。"),
     };
     let _ = Tmux::new(server.clone()).output_with_timeout(

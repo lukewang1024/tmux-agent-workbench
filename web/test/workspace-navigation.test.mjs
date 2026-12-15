@@ -8447,3 +8447,60 @@ test('message filters persist across active and archived conversations on deskto
     } finally { await context.close(); }
   }
 });
+
+test('closing a pinned Agent with real tmux keeps its shell and stays closed after refresh', {
+  skip: !playwright || !process.env.WORKBENCH_TEST_CORE || !process.env.WORKBENCH_TEST_AGENT,
+  timeout: 80_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-close-pinned-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  try {
+    await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'sandbox', '/bin/sh');
+    const local = new LocalNode({ socket, core: process.env.WORKBENCH_TEST_CORE, observeSnapshot: true });
+    local.env.XDG_STATE_HOME = join(directory, 'state');
+    local.env.XDG_CONFIG_HOME = join(directory, 'config');
+    local.env.XDG_RUNTIME_DIR = join(directory, 'runtime');
+    await import('node:fs/promises').then(({ mkdir }) => mkdir(local.env.XDG_RUNTIME_DIR, { mode: 0o700 }));
+    const { origin, browser } = await fixture(t, undefined, { local });
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      const pane = await tmux('new-window', '-dPF', '#{pane_id}', '-t', 'sandbox', '-n', 'Close fixture', '/bin/sh', '-i');
+      const window = await tmux('display-message', '-p', '-t', pane, '#{window_id}');
+      await tmux('set-option', '-wt', window, '@agent_focus', '1');
+      await tmux('send-keys', '-t', pane, '-l', process.env.WORKBENCH_TEST_AGENT);
+      await tmux('send-keys', '-t', pane, 'Enter');
+      let entry;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const data = await local.catalog(true);
+        entry = data.pinnedAgents.find((item) => item.pane?.pane === pane && item.kind === 'codex');
+        if (entry) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.ok(entry, 'fixture Agent should be detected and pinned');
+      const page = await browser.newPage({ viewport, isMobile: viewport.width < 500, hasTouch: viewport.width < 500, serviceWorkers: 'block' });
+      try {
+        await page.goto(origin + '/agents');
+        const row = page.locator('.pinned-records .record-row').filter({ hasText: entry.title });
+        await row.waitFor();
+        await row.locator('.item-menu').click();
+        const sheet = page.locator('#overlay');
+        await sheet.getByRole('button', { name: 'Close Agent', exact: true }).click();
+        const confirm = sheet.locator('.sheet-actions').getByRole('button', { name: 'Close Agent', exact: true });
+        await confirm.and(sheet.locator('button:enabled')).waitFor();
+        const [response] = await Promise.all([page.waitForResponse('**/api/close'), confirm.click()]);
+        assert.ok(response.ok(), await response.text());
+        await row.waitFor({ state: 'detached' });
+        assert.equal(await tmux('show-option', '-wqv', '-t', window, '@agent_focus'), '');
+        assert.equal(await tmux('display-message', '-p', '-t', pane, '#{pane_id}'), pane);
+        await page.reload();
+        await page.locator('#groups').waitFor();
+        assert.equal(await page.locator('.pinned-records .record-row').filter({ hasText: entry.title }).count(), 0);
+      } finally { await page.close(); }
+      await tmux('kill-window', '-t', window);
+    }
+  } finally {
+    try { await tmux('kill-server'); } catch {}
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -75,3 +75,61 @@ test('an Agent close hides its temporary Terminal pin without hiding other pins 
   assert.equal(changes.observe([{ ...live, agents: [replacement], pinnedAgents: [replacement, other] }]), true);
   assert.deepEqual(changes.view()[0].pinnedAgents, [replacement, other]);
 });
+
+
+test('closed Agent stays hidden across delayed stale catalogs and reconnect until confirmed', () => {
+  const changes = new WorkspaceChanges();
+  const payload = { node: machine.id, scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window };
+  const terminal = { id: pane.window, kind: 'shell', pane };
+  const oldNow = Date.now;
+  let now = 1000;
+  Date.now = () => now;
+  try {
+    changes.observe([{ ...machine, pinnedAgents: [agent] }]);
+    changes.commit(changes.begin('close', payload));
+    now += 60_000;
+    changes.observe([{ ...machine, catalogStale: true, pinnedAgents: [agent] }]);
+    assert.deepEqual(changes.view()[0].pinnedAgents, []);
+    changes.observe([{ ...machine, agents: [], pinnedAgents: [terminal] }]);
+    assert.deepEqual(changes.view()[0].pinnedAgents, []);
+    const replacement = { ...agent, id: 'agent-2' };
+    changes.observe([{ ...machine, agents: [replacement], pinnedAgents: [replacement] }]);
+    assert.deepEqual(changes.view()[0].pinnedAgents, [replacement]);
+  } finally { Date.now = oldNow; }
+});
+
+
+test('a failed explicit repin does not revive a closed Agent fallback', () => {
+  const changes = new WorkspaceChanges();
+  const terminal = { id: pane.window, kind: 'shell', pane };
+  changes.observe([{ ...machine, agents: [], pinnedAgents: [terminal] }]);
+  changes.commit(changes.begin('close', { node: machine.id, scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window }));
+  const payload = { node: machine.id, scope: 'agent', target: pane.window, pane: pane.key, pinned: true };
+  const failed = changes.begin('pin', payload);
+  changes.rollback(failed);
+  assert.deepEqual(changes.view()[0].pinnedAgents, []);
+  const successful = changes.begin('pin', payload);
+  changes.commit(successful);
+  assert.deepEqual(changes.view()[0].pinnedAgents, [terminal]);
+});
+
+
+test('a confirmed still-live Agent reappears when close does not complete', () => {
+  const changes = new WorkspaceChanges();
+  const oldNow = Date.now;
+  let now = 1000;
+  Date.now = () => now;
+  try {
+    const live = { ...machine, pinnedAgents: [agent] };
+    changes.observe([live]);
+    changes.commit(changes.begin('close', { node: machine.id, scope: 'agent', agent: agent.id, pane: pane.key, window: pane.window }));
+    now += 60_000;
+    changes.observe([{ ...live, catalogStale: true }]);
+    assert.deepEqual(changes.view()[0].agents, []);
+    changes.observe([{ ...live, agents: [] }]);
+    assert.deepEqual(changes.view()[0].pinnedAgents, [agent]);
+    changes.observe([live]);
+    assert.deepEqual(changes.view()[0].agents, [agent]);
+    assert.deepEqual(changes.view()[0].pinnedAgents, [agent]);
+  } finally { Date.now = oldNow; }
+});

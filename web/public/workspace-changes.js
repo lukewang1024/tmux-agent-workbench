@@ -97,6 +97,13 @@ export class WorkspaceChanges {
 
   commit(edit) {
     if (!this.#edits.has(edit)) return false;
+    // A successful deliberate pin supersedes an earlier close of the window.
+    if (edit.kind === 'pin' && edit.payload.scope === 'agent' && edit.payload.pinned) {
+      for (const close of this.#edits) {
+        if (close.kind === 'close' && close.payload.node === edit.payload.node
+            && close.payload.window === edit.payload.target) this.#edits.delete(close);
+      }
+    }
     edit.expires = Date.now() + catalogConfirmationMs;
     return true;
   }
@@ -108,7 +115,13 @@ export class WorkspaceChanges {
     let changed = false;
     const now = Date.now();
     for (const edit of this.#edits) {
-      if (edit.expires && (now >= edit.expires || observed(catalog.find(({ id }) => id === edit.payload.node), edit))) {
+      const machine = catalog.find(({ id }) => id === edit.payload.node);
+      const stillLive = edit.kind === 'close' && edit.payload.scope === 'agent'
+        && machine?.snapshotAvailable && !machine.catalogStale
+        && (machine.agents?.some(closesAgent(edit.payload))
+          || machine.pinnedAgents?.some(closesAgent(edit.payload)));
+      if (edit.expires && ((now >= edit.expires && (edit.kind !== 'close' || stillLive))
+          || observed(machine, edit))) {
         this.#edits.delete(edit);
         changed = true;
       }

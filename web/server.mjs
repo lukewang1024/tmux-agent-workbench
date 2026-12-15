@@ -335,6 +335,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const machine = node(grantNode(session, id, write));
     try {
       const result = await machine.request(method, args);
+      if (write && method === 'close-target' && catalogNode(id) === machine) catalogs.confirmClose(id, args);
       grantNode(session, id, write);
       return result;
     } finally {

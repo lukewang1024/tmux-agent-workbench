@@ -743,7 +743,8 @@ export class LocalNode {
       await this.coreCommand(args);
     } catch (error) {
       const reason = (error.stderr || '').trim().replace(/^tmux-agent-workbench: /, '');
-      if (reason === 'Only idle or done agents can be closed.'
+      if (reason === 'The Agent is still running after close. Wait and try again.'
+          || reason === 'Only idle or done agents can be closed.'
           || reason === 'The close target changed. Refresh the list and try again.') {
         throw new Failure(409, reason);
       }

@@ -101,6 +101,26 @@ export class WorkspaceCatalog {
     return orderedAgentPins(pins, undefined, true);
   }
 
+  confirmClose(id, target) {
+    if (target?.scope !== 'agent' || typeof target.agent !== 'string' || typeof target.pane !== 'string') return;
+    const matches = (item) => item.id === target.agent && item.pane?.key === target.pane;
+    for (const entry of this.#nodes.get(id)?.filters.values() || []) {
+      const previous = entry.lastGood?.payload;
+      if (!previous) continue;
+      // Only derive the Window from a cached record with the exact Pane identity.
+      const original = previous.agents?.find(matches) || previous.pinnedAgents?.find(matches);
+      const shell = previous.pinnedAgents?.find((item) => item.kind === 'shell' && item.pane?.key === target.pane);
+      const window = original?.pane?.window || shell?.pane?.window;
+      const pinMatches = (item) => matches(item) || (item.kind === 'shell' && window && item.id === window);
+      const payload = { ...previous,
+        ...(previous.agents && { agents: previous.agents.filter((item) => !matches(item)) }),
+        ...(previous.pinnedAgents && { pinnedAgents: previous.pinnedAgents.filter((item) => !pinMatches(item)) }),
+      };
+      entry.lastGood = { ...entry.lastGood, payload };
+      if (entry.latest === previous) entry.latest = payload;
+    }
+  }
+
   invalidate(id) {
     for (const entry of this.#nodes.get(id)?.filters.values() || []) {
       entry.next = 0;
