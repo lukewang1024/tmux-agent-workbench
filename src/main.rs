@@ -3656,7 +3656,11 @@ fn ensure_server_runtime(
         let runtime_revision = response
             .result
             .as_ref()
-            .and_then(|value| value.get("runtime_revision"))
+            .and_then(|value| {
+                value
+                    .get("implementation_runtime_revision")
+                    .or_else(|| value.get("runtime_revision"))
+            })
             .and_then(|value| value.as_u64());
         // Attaching a client or opening an Agent switcher must not replace a
         // compatible daemon (and its live sidebars) during a rolling upgrade.
@@ -3680,13 +3684,11 @@ fn ensure_server_runtime(
             && runtime_revision == Some(u64::from(tmux_agent_workbench::DAEMON_RUNTIME_REVISION))
             && daemon_pid.is_some_and(running_executable_matches)
         {
-            let pid = daemon_pid
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".into());
+            let pid = daemon_pid.expect("verified daemon PID");
+            tmux_agent_workbench::layout::handoff_sidebars(paths, server, pid)?;
             if announce {
                 println!("daemon already running (pid {pid})");
             }
-            tmux_agent_workbench::layout::handoff_sidebars(paths, server)?;
             return Ok(());
         }
         let _ = exchange(
@@ -3699,12 +3701,12 @@ fn ensure_server_runtime(
             },
             Duration::from_millis(500),
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while socket.exists() && Instant::now() < deadline {
             tmux_agent_workbench::compat::sleep(Duration::from_millis(25));
         }
         if socket.exists() {
-            return Err("old daemon did not exit during upgrade handoff".into());
+            return Err("old daemon did not exit within 30 seconds during upgrade handoff; inspect its PID before retrying".into());
         }
     }
 
@@ -3722,23 +3724,31 @@ fn ensure_server_runtime(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    command.spawn()?;
+    let daemon_pid = command.spawn()?.id();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Ok(value) = call(
             &socket,
             &Request::new("daemon.status", serde_json::Value::Null),
             Duration::from_millis(250),
         ) {
-            if announce {
-                println!("daemon running (pid {})", value["pid"]);
+            if value["pid"].as_u64() == Some(u64::from(daemon_pid))
+                && value
+                    .get("implementation_runtime_revision")
+                    .or_else(|| value.get("runtime_revision"))
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(tmux_agent_workbench::DAEMON_RUNTIME_REVISION))
+            {
+                tmux_agent_workbench::layout::handoff_sidebars(paths, server, daemon_pid)?;
+                if announce {
+                    println!("daemon running (pid {daemon_pid})");
+                }
+                return Ok(());
             }
-            tmux_agent_workbench::layout::handoff_sidebars(paths, server)?;
-            return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("daemon did not become ready within 3 seconds".into());
+            return Err("daemon did not become ready within 15 seconds".into());
         }
         tmux_agent_workbench::compat::sleep(Duration::from_millis(25));
     }

@@ -27,6 +27,7 @@ pub struct Detector {
     last_classification: HashMap<String, CachedClassification>,
     next_capture: HashMap<String, Instant>,
     next_process_scan: Instant,
+    observed_process_inventory: bool,
     next_foreground_probe: Instant,
     client_inventory: Option<String>,
     attached_sessions: HashSet<String>,
@@ -85,6 +86,7 @@ impl Detector {
             last_classification: HashMap::new(),
             next_capture: HashMap::new(),
             next_process_scan: Instant::now(),
+            observed_process_inventory: false,
             next_foreground_probe: Instant::now(),
             client_inventory: None,
             attached_sessions: HashSet::new(),
@@ -294,6 +296,9 @@ impl Detector {
                 }
             }
             let scan = scanned_panes.map(|panes| self.scan_processes(manifests, now_ms, panes));
+            if scan.as_ref().is_some_and(Result::is_ok) {
+                self.observed_process_inventory = true;
+            }
             if scan.as_ref().is_some_and(Result::is_err) {
                 let instances: Vec<_> = self.pane_instances.values().cloned().collect();
                 for instance in instances {
@@ -475,6 +480,16 @@ impl Detector {
         self.surface_inventory
             .as_ref()
             .filter(|_| self.surface_is_fresh())
+    }
+
+    // Readiness records that an inventory was actually observed at least once;
+    // the short cache TTL is for consumers, not for startup history.
+    pub(crate) fn has_observed_surface_inventory(&self) -> bool {
+        self.surface_inventory.is_some()
+    }
+
+    pub(crate) fn has_observed_process_inventory(&self) -> bool {
+        self.observed_process_inventory
     }
 
     pub(crate) fn surface_sampled_at(&self) -> Option<Instant> {
