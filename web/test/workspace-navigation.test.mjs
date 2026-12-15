@@ -3929,6 +3929,91 @@ test('a created Terminal opens the authoritative pane once its Session appears',
   } finally { await page.close(); }
 });
 
+test('terminal input across devices reports ownership and waits for an admitted write on takeover', {
+  skip: !playwright, timeout: 30_000,
+}, async (t) => {
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5',
+    windowName: 'Shell', windowIndex: 1, index: 0, cols: 160, rows: 56 };
+  const session = { id: pane.session, title: 'Shared shell', pane, agentCount: 0,
+    windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const admitted = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const newWrite = Promise.withResolvers();
+  const completeNewWrite = Promise.withResolvers();
+  let watches = 0;
+  const { origin, browser } = await fixture(t, async (method, args) => {
+    if (method === 'open') return { watch: ++watches, initial: '', seq: 0, cols: pane.cols, rows: pane.rows };
+    if (method === 'read') return { seq: args.after };
+    if (method === 'input') {
+      if (args.watch === 1) {
+        admitted.resolve(args.data);
+        await complete.promise;
+      } else {
+        newWrite.resolve(args.data);
+        await completeNewWrite.promise;
+      }
+    }
+    return {};
+  });
+  async function open(options = {}) {
+    const page = await browser.newPage({ serviceWorkers: 'block', ...options });
+    page.setDefaultTimeout(5500);
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{
+      id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [],
+    }] } }));
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    await page.locator('#groups .pane-row').click();
+    return page.locator('#term');
+  }
+  const desktop = await open({ viewport: { width: 1280, height: 800 } });
+  const phone = await open({ viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+  const control = (terminal, name) => terminal.getByRole('button', { name, exact: true });
+  const send = async (terminal, text) => {
+    await terminal.locator('[data-terminal-form] input').fill(text);
+    await control(terminal, 'Send').click();
+  };
+  try {
+    await control(phone, 'Enable input').waitFor();
+    const screen = phone.locator('.terminal-screen');
+    await settleTerminalLayout(screen.page());
+    const geometry = await screen.evaluate((element) => {
+      const surface = element.querySelector('.terminal-surface');
+      const grid = surface.querySelector('.xterm-screen');
+      return { width: surface.clientWidth - grid.clientWidth, height: surface.clientHeight - grid.clientHeight };
+    });
+    assert.ok(geometry.width >= 0 && geometry.width <= 21, JSON.stringify(geometry));
+    assert.ok(geometry.height >= 0 && geometry.height < 30, JSON.stringify(geometry));
+    assert.deepEqual(await screen.evaluate((element) => [element.scrollLeft, element.scrollTop]), [0, 0]);
+    await control(desktop, 'Enable input').click();
+    await control(desktop, 'Release input').waitFor();
+    await control(phone, 'Take control').waitFor();
+    assert.equal(await control(phone, 'Enable input').count(), 0);
+    assert.equal(await phone.locator('[data-terminal-state]').textContent(), 'In use · Take over');
+    await send(desktop, 'old write');
+    assert.equal(await admitted.promise, 'old write\r');
+
+    await control(phone, 'Take control').tap();
+    assert.equal(await control(phone, 'Enabling input…').isDisabled(), true);
+    await control(desktop, 'Input busy').waitFor();
+    for (const terminal of [desktop, phone]) assert.equal(await terminal.locator('.terminal-input-row').isVisible(), false);
+    complete.resolve();
+    await control(phone, 'Release input').waitFor();
+    await control(desktop, 'Take control').waitFor();
+    await send(phone, 'new write');
+    assert.equal(await newWrite.promise, 'new write\r');
+    await control(phone, 'Release input').tap();
+    assert.equal(await control(phone, 'Releasing input…').isDisabled(), true);
+    assert.equal(await phone.locator('.terminal-input-row').isVisible(), false);
+    completeNewWrite.resolve();
+    await control(desktop, 'Enable input').waitFor();
+    await control(phone, 'Enable input').waitFor();
+  } finally {
+    complete.resolve();
+    completeNewWrite.resolve();
+  }
+});
+
 test('the two-row Terminal shortcuts send Termux keys and respect the input lease', {
   skip: !playwright, timeout: 30_000,
 }, async (t) => {
@@ -3991,31 +4076,24 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
   const side = desktop.locator('#link-panel .side-terminal');
   const enable = (terminal) => terminal.getByRole('button', { name: 'Enable input' });
   const release = (terminal) => terminal.getByRole('button', { name: 'Release input' });
-  const checkInputLayout = async (terminal, writable) => {
+  const checkInputLayout = async (terminal, writable, occupied = false) => {
     const row = terminal.locator('.terminal-input-row');
     const keyboard = terminal.locator('.keys');
-    assert.equal(await terminal.locator('.terminal-bar [data-terminal-control]').count(), 0);
+    const toggle = terminal.locator('.terminal-bar [data-terminal-control]');
+    assert.equal(await terminal.locator('.terminal-bar [data-terminal-control]').count(), 1);
+    assert.equal(await terminal.locator('.terminal-input-row [data-terminal-control]').count(), 0);
+    const label = writable ? 'Input enabled' : occupied ? 'In use · Take over' : 'Viewing';
+    assert.equal(await toggle.locator('[data-terminal-state]').textContent(), label);
     assert.equal(await keyboard.isVisible(), writable);
-    assert.equal(await row.locator('form').isVisible(), writable);
-    // Read the rectangles together so the panel cannot finish resizing
-    // between measurements of the row and its controls.
-    const layout = await terminal.evaluate((element) => {
-      const bounds = (selector) => element.querySelector(selector).getBoundingClientRect().toJSON();
-      return {
-        row: bounds('.terminal-input-row'),
-        toggle: bounds('.terminal-input-toggle'),
-        keyboard: bounds('.keys'),
-        send: bounds('.term-entry button'),
-      };
-    });
-    assert.equal(layout.toggle.right, layout.row.right);
+    assert.equal(await row.isVisible(), writable);
     if (writable) {
+      // Read together so a pending panel resize cannot invalidate the comparison.
+      const layout = await terminal.evaluate((element) => {
+        const bounds = (selector) => element.querySelector(selector).getBoundingClientRect().toJSON();
+        return { row: bounds('.terminal-input-row'), keyboard: bounds('.keys'), send: bounds('.term-entry button') };
+      });
       assert.ok(layout.keyboard.bottom <= layout.row.top);
-      assert.equal(layout.send.top, layout.toggle.top);
-      assert.ok(layout.send.right <= layout.toggle.left);
-    } else {
-      assert.equal(layout.toggle.width, layout.row.width);
-      assert.ok(layout.toggle.height >= 44);
+      assert.equal(layout.send.right, layout.row.right);
     }
   };
   const touch = await phone.context().newCDPSession(phone);
@@ -4047,9 +4125,9 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await desktop.locator('#groups').getByText(agent.title, { exact: true }).click();
     assert.equal(await desktop.locator('#toggle-link-panel').isVisible(), false);
     await desktop.locator('#chat-header-terminal').click();
-    await enable(side).waitFor();
+    await side.getByRole('button', { name: 'Take control' }).waitFor();
     await desktop.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
-    await checkInputLayout(side, false);
+    await checkInputLayout(side, false, true);
 
     const expected = [
       ['Esc', '\x1b', '\x03'], ['Tab', '\t', '\x19'], ['`', '`', '~'], ['$', '$', '%'], ['\\', '\\', '|'],
@@ -4697,11 +4775,11 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
     return [line.getCell(1).getWidth(), line.getCell(3).getWidth(), line.getCell(7).getChars(), joined.getCell(7).getChars()];
   }), [2, 2, '│', '│']);
   const terminalTab = page.locator('#link-panel [role="tab"][id="' + await terminal.getAttribute('aria-labelledby') + '"]');
-  function point(col, row) {
-    return terminal.locator('.xterm-screen').evaluate((element, { col, row }) => {
+  function point(col, row, columnOffset = .5) {
+    return terminal.locator('.xterm-screen').evaluate((element, { col, row, columnOffset }) => {
       const { x, y, width, height } = element.getBoundingClientRect();
-      return [x + (col + .5) * width / window.testTerminal.cols, y + (row + .5) * height / window.testTerminal.rows];
-    }, { col, row });
+      return [x + (col + columnOffset) * width / window.testTerminal.cols, y + (row + .5) * height / window.testTerminal.rows];
+    }, { col, row, columnOffset });
   }
   const continuation = await point(5, 1);
   await page.mouse.move(...continuation);
@@ -4710,7 +4788,8 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   assert.equal(await terminal.isVisible(), true);
 
   // A plain drag across a URL still selects text for the browser's copy command.
-  await page.mouse.move(...await point(4, 0));
+  // xterm selects the next character when the pointer enters the right half of a cell.
+  await page.mouse.move(...await point(4, 0, .25));
   await page.mouse.down();
   await page.mouse.move(...await point(14, 0), { steps: 5 });
   await page.mouse.up();
@@ -4902,6 +4981,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   assert.equal(requests.length, 0);
 
   await enable();
+  await page.waitForFunction(() => window.testTerminal.cols < 90);
   await waitForFit();
   const narrow = await geometry();
   assert.deepEqual(await webGeometry(), narrow);
@@ -4928,6 +5008,7 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   assert.deepEqual(await webGeometry(), wide);
   assert.ok(wide[0] > narrow[0]);
   await page.setViewportSize({ width: 390, height: 710 });
+  await page.waitForFunction((cols) => window.testTerminal.cols < cols, wide[0]);
   await waitForFit();
   const phone = await geometry();
   await settleTerminalLayout(page);

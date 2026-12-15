@@ -279,7 +279,10 @@
           <div class="panel terminal-panel" id="term" aria-label="{{terminal}}" hidden>
             <div class="terminal">
               <div class="terminal-bar">
-                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button><span id="term-state" class="terminal-state" data-terminal-state>{{connecting}}</span>
+                <button class="picker-button" id="terminal-pane" type="button" aria-label="{{sessionPanes}}"></button>
+                <button class="terminal-input-toggle" id="control" type="button" data-terminal-control disabled aria-pressed="false">
+                  <span class="dot off" aria-hidden="true"></span><span id="term-state" data-terminal-state aria-live="polite">{{connecting}}</span>
+                </button>
                 <button class="row-action terminal-fit" type="button" data-terminal-fit aria-label="{{terminalFit}}" data-tooltip="{{terminalFit}}" hidden>
                   <svg class="glyph" aria-hidden="true"><use href="#icon-fit-diagram"></use></svg>
                 </button>
@@ -290,13 +293,11 @@
               <div class="terminal-screen" id="term-screen" data-terminal-screen aria-label="{{paneOutput}}"></div>
             </div>
             <div class="keys" role="group" aria-label="{{terminalShortcuts}}" hidden></div>
-            <div class="terminal-input-row">
+            <div class="terminal-input-row" hidden>
               <form class="term-entry" id="term-form" data-terminal-form hidden>
                 <input id="term-input" autocomplete="off" enterkeyhint="send" aria-label="{{terminalText}}" placeholder="{{terminalCommand}}">
                 <button class="primary" type="submit">{{send}}</button>
               </form>
-              <button type="button" class="secondary terminal-input-toggle" id="control" data-terminal-control
-                      aria-pressed="false" disabled>{{enableInput}}</button>
             </div>
           </div>
           <div class="detail-empty" id="detail-empty" hidden></div>

@@ -423,12 +423,27 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (holder.chatOperation) {
       return new Failure(409, 'Another chat operation is still running. Wait for it to finish, then retry.', 'chat_operation_busy');
     }
-    if (holder.socket.readyState !== WebSocket.OPEN) {
+    if (holder.handoff || holder.socket.readyState !== WebSocket.OPEN) {
       return new Failure(409, 'Terminal input is still finishing. Wait a moment, then retry.', 'terminal_input_finishing');
     }
     return new Failure(409, 'A terminal has input control. Release it in that terminal, then retry.', 'terminal_input_busy');
   }
   const browserSockets = new Set();
+  function terminalControl(lease) {
+    const holder = leases.get(lease);
+    if (!holder) return null;
+    return holder.handoff || holder.socket?.readyState !== WebSocket.OPEN ? 'busy' : holder.controlId;
+  }
+
+  function notifyTerminalControl(lease, revoked) {
+    const holder = leases.get(lease);
+    const control = terminalControl(lease);
+    for (const viewer of browserSockets) {
+      if (viewer === holder) continue;
+      if (viewer === revoked) viewer.revoke(control);
+      else if (viewer.lease === lease) viewer.controlChanged(control);
+    }
+  }
   const peers = new WebSocketServer({ noServer: true, maxPayload: nodeReplyLimit, perMessageDeflate: false });
   const browser = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024, perMessageDeflate: false });
   let fabricUntil = 0;
@@ -1501,11 +1516,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (holder) throw inputConflict(holder);
       const operation = { chatOperation };
       leases.set(lease, operation);
+      notifyTerminalControl(lease);
       try {
         return json(res, await requestNode(req, session, input.node,
           attached ? 'prompt-with-images' : chatOperation, input, true));
       } finally {
-        if (leases.get(lease) === operation) leases.delete(lease);
+        if (leases.get(lease) === operation) {
+          leases.delete(lease);
+          notifyTerminalControl(lease);
+        }
       }
     }
     if (path === '/api/panes' && method === 'POST') {
@@ -1655,6 +1674,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const log = (event, status) => audit.record({ event: 'terminal.' + event, node: machineId, actor: principal, client: source, status });
     const pane = request.searchParams.get('pane');
     const sidePanel = request.searchParams.get('panel') === 'preview';
+    const observeControl = request.searchParams.get('control') === '1';
     const lease = machineId + ':' + pane;
     let watch;
     let panelResizeSupported = false;
@@ -1676,8 +1696,21 @@ export async function startServer({ local, localName, store, listen, origin, cer
         else socket.send(JSON.stringify(packet));
       }
     };
-    const report = (error) => send({ error: errorMessage(error, 'Terminal unavailable.') });
-    const release = () => { if (leases.get(lease) === client) leases.delete(lease); };
+    const report = (error, action) => send({ error: errorMessage(error, 'Terminal unavailable.'),
+      ...(observeControl && action && { action, code: error instanceof Failure ? error.code : undefined,
+        ...(action === 'take' && { control: terminalControl(lease) }) }) });
+    const release = () => {
+      if (leases.get(lease) !== client) return false;
+      leases.delete(lease);
+      return true;
+    };
+    if (observeControl) {
+      client.lease = lease;
+      client.controlChanged = (control) => { if (watch && valid()) send({ control }); };
+    }
+    client.revoke = (control) => {
+      if (valid()) send({ writable: false, ...(observeControl && { control }) });
+    };
 
     const loop = setInterval(async () => {
       if (!valid()) { socket.close(4001, 'Session expired'); return; }
@@ -1699,9 +1732,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
       limits.forget('terminal.message', connection);
       log('close', code);
       browserSockets.delete(client);
+      if (leases.get(lease) === client) notifyTerminalControl(lease);
       // A disconnected client can still have a terminal write in progress.
       void writes.then(() => {
-        release();
+        if (release()) notifyTerminalControl(lease);
         closeWatch?.();
       });
     });
@@ -1728,34 +1762,66 @@ export async function startServer({ local, localName, store, listen, origin, cer
         if (packet.type === 'take') {
           if (closingTargets.has(machineId + '/' + pane)) throw new Failure(409, 'This target is already closing.');
           const holder = leases.get(lease);
-          if (holder && holder !== client) throw inputConflict(holder);
-          leases.set(lease, client);
-          log('input-enabled', 200);
-          send({ writable: true });
+          const takeover = holder && holder !== client;
+          if (takeover && (!observeControl || !packet.takeover || terminalControl(lease) === 'busy')) throw inputConflict(holder);
+          if (takeover && packet.takeover !== holder.controlId) {
+            throw new Failure(409, 'Terminal control changed. Check the input status and try again.', 'terminal_control_changed');
+          }
+          if (holder !== client) {
+            // Reserve the lease before waiting, so queued input from the old
+            // controller cannot start and no other viewer can claim it.
+            const pending = takeover && holder.pendingWrite;
+            client.controlId = randomUUID();
+            client.handoff = Boolean(pending);
+            leases.set(lease, client);
+            notifyTerminalControl(lease, takeover ? holder : null);
+            if (pending) {
+              await pending.catch(() => {});
+              client.handoff = false;
+              if (socket.readyState !== WebSocket.OPEN || !valid()) {
+                if (release()) notifyTerminalControl(lease);
+                return;
+              }
+              try {
+                grantNode(session, machineId, true);
+              } catch (error) {
+                if (release()) notifyTerminalControl(lease);
+                throw error;
+              }
+              notifyTerminalControl(lease);
+            }
+          }
+          log(takeover ? 'input-taken-over' : 'input-enabled', 200);
+          send({ writable: true, ...(observeControl && { control: client.controlId }) });
         } else if (packet.type === 'release') {
-          const owned = leases.get(lease) === client;
-          release();
+          const owned = release();
           if (owned) log('input-released', 200);
-          send({ writable: false });
+          send({ writable: false, ...(observeControl && { control: terminalControl(lease) }) });
+          if (owned) notifyTerminalControl(lease);
         } else if (packet.type === 'input' || packet.type === 'resize') {
-          if (leases.get(lease) !== client) throw new Failure(403, 'Enable terminal input first.');
+          if (leases.get(lease) !== client) throw new Failure(403, 'Enable terminal input first.', 'terminal_input_required');
           if (packet.type === 'input') {
             // Older connectors forward data verbatim. Keep the Enter in the
             // wire bytes and let newer ones deliver it as a separate key.
             const submit = packet.submit === true && typeof packet.data === 'string';
             const data = submit ? packet.data + '\r' : packet.data;
-            await node(machineId).request('input', {
+            client.pendingWrite = Promise.resolve(node(machineId).request('input', {
               watch, data, bracketed: packet.bracketed === true, submit,
               ...(packet.literal === true && { literal: true }),
               ...(packet.binary === true && { binary: true }),
-            });
+            }));
           } else if (!sidePanel || panelResizeSupported) {
-            await node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows });
+            client.pendingWrite = Promise.resolve(node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows }));
+          }
+          try {
+            await client.pendingWrite;
+          } finally {
+            client.pendingWrite = undefined;
           }
         }
       }).catch((error) => {
         if (packet.type === 'take') log('input-denied', error.status || 502);
-        report(error);
+        report(error, packet.type);
       }).finally(() => { queued--; });
     });
 
@@ -1771,7 +1837,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       sequence = opened.seq;
       log('open', 200);
       send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable,
-        panelResizable: opened.panelResizable });
+        panelResizable: opened.panelResizable, ...(observeControl && { control: terminalControl(lease),
+          canControl: access(session).role !== 'viewer' }) });
     }).catch((error) => {
       log('open', error.status || 502);
       report(error);
