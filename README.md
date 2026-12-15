@@ -882,11 +882,16 @@ with `kanban show ID` and choose a clear match with
 If none of the candidates fit, explicitly open a separate card with
 `--separate`. Use `kanban search 'service or task title'` to check other terms,
 or `kanban continue ID --revision REV --preview` for an exact card.
-When Workbench returns `starting`, repeat the same confirmation after the
-original session has initialized. Codex and TraeX reopen by exact session ID.
+`starting` means Workbench opened a recovery pane and is waiting for the
+original session to verify. Workbench can finish that request in the background
+for two minutes. If the terminal still needs attention, inspect it and retry
+with the original request ID and revision. Codex and TraeX reopen by exact session ID.
 An AGY Workbench terminal uses its original ACP conversation and appends to
 the existing Workbench history. The task becomes active again only after
-Workbench verifies the Executor and records the new instruction.
+Workbench verifies the Executor and records the new instruction. A
+`delivery-pending` response means the instruction is recorded and the
+transport has yet to acknowledge it. Keep the original request ID and verify
+an uncertain delivery before submitting any additional instruction.
 
 When the original is busy, ambiguous, or its node is offline, inspect that
 session before continuing. A recovery that exits leaves its pane available
