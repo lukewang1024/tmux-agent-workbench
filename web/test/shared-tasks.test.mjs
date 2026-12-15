@@ -1065,6 +1065,40 @@ test('a slow paired recovery leaves the task outbox available on subsequent poll
   assert.equal(observations, 1);
 });
 
+test('paired follow-ups retain their pane fence across connector upgrades', { timeout: 2500 }, async (t) => {
+  const notice = { node: 'executor-node', task: 42, key: randomUUID(), follow_up: true, follow_up_pane: '%28' };
+  const attempts = [];
+  const acknowledged = [];
+  let legacy = true;
+  const shared = new SharedTasks({
+    async kanbanCall(input) {
+      if (input.mode === 'pending') return { deliveries: acknowledged.length ? [] : [notice] };
+      acknowledged.push(input);
+      return {};
+    },
+  }, (node) => ({
+    async request(method, input) {
+      assert.equal(method, 'kanban-call');
+      requirePeerTaskCall(input, node);
+      attempts.push(input);
+      if (legacy && input.mode !== 'queue') throw new Failure(400, 'Unsupported peer task operation.');
+      return { queued: true };
+    },
+  }), () => [notice.node], await scratch(t));
+  t.after(() => shared.stop());
+  assert.throws(() => requirePeerTaskCall({ mode: 'queue-follow-up', notice }, 'another-node'), /another node/);
+  shared.schedule();
+  await eventually(() => attempts.length > 0);
+  assert.deepEqual(acknowledged, []);
+
+  legacy = false;
+  shared.schedule();
+  await eventually(() => acknowledged.length > 0);
+  const request = { mode: 'queue-follow-up', notice };
+  assert.deepEqual(attempts, [request, request]);
+  assert.deepEqual(acknowledged, [{ mode: 'ack', task: notice.task, key: notice.key }]);
+});
+
 test('the default intake forwards the verified paired Owner when a new card may be opened', async (t) => {
   const directory = await scratch(t);
   const direction = randomUUID();

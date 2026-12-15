@@ -5,7 +5,7 @@ import { Failure, nodeName, readJson, writeJson } from './state.mjs';
 
 export const taskRequestLimit = 16 * 1024;
 const roles = new Set(['inbox', 'retrospective', 'owner', 'worker', 'observer']);
-const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'confirmations', 'answer-confirmation',
+const peerModes = new Set(['directions', 'executors', 'owner', 'executor', 'queue', 'queue-follow-up', 'confirmations', 'answer-confirmation',
   'dispatch-target', 'dispatch-owner', 'continue-target', 'continue-fallback']);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
@@ -17,7 +17,7 @@ export function requirePeerTaskCall(input, node) {
   if (!isObject(input) || !peerModes.has(input.mode)) {
     throw new Failure(400, 'Unsupported peer task operation.');
   }
-  if (input.mode === 'queue' && input.notice?.node !== node) {
+  if (['queue', 'queue-follow-up'].includes(input.mode) && input.notice?.node !== node) {
     throw new Failure(403, 'The delivery is addressed to another node.');
   }
 }
@@ -382,7 +382,10 @@ export class SharedTasks {
                 : { mode: 'retry-local', task: notice.task, key: notice.key });
               continue;
             }
-            const result = await this.#call(targetNode(notice.node), { mode: 'queue', notice });
+            // Older connectors must reject this operation instead of silently
+            // dropping the required pane check when they deserialize a notice.
+            const mode = notice.follow_up_pane === undefined ? 'queue' : 'queue-follow-up';
+            const result = await this.#call(targetNode(notice.node), { mode, notice });
             if (result?.queued !== true) continue;
             await this.local.kanbanCall(notice.handoff
               ? { mode: 'ack-handoff', key: notice.key }

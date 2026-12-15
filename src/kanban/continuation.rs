@@ -838,7 +838,7 @@ fn response(task: &Task, receipt: &Receipt, repeated: bool) -> Value {
         "repeated": repeated,
         "delivery": task.delivery_status(),
         "deliveryPending": pending,
-        "deliveryReason": pending.then_some("The original Executor was verified, but transport has not confirmed the follow-up. Keep the same request ID and check the original terminal before manually sending anything."),
+        "deliveryReason": pending.then_some("The Executor's terminal was verified, but transport has not confirmed delivery. Keep the same request ID and check that terminal and its Workbench version before manually sending anything."),
 
     })
 }

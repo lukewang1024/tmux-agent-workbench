@@ -208,6 +208,9 @@ pub(super) enum Request {
     Queue {
         notice: Notice,
     },
+    QueueFollowUp {
+        notice: Notice,
+    },
     AckHandoff {
         key: Uuid,
     },
@@ -1215,7 +1218,17 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             let task = dispatch_notice(&path, paths, Some(tmux()?), task.clone(), Some(key))?;
             Ok(json!({ "queued": !task.pending_notices().any(|notice| notice.key == Some(key)) }))
         }
-        Request::Queue { notice } => receive(paths, tmux()?, notice),
+        Request::Queue { notice } if notice.follow_up_pane.is_none() => {
+            receive(paths, tmux()?, notice)
+        }
+        Request::QueueFollowUp { notice }
+            if notice.follow_up && notice.follow_up_pane.is_some() =>
+        {
+            receive(paths, tmux()?, notice)
+        }
+        Request::Queue { .. } | Request::QueueFollowUp { .. } => {
+            Err("a pane-bound follow-up requires the matching queue operation".into())
+        }
         Request::Ack { task, key } => ack(paths, task, key),
         Request::AckHandoff { key } => ack_handoff(paths, key),
     }
