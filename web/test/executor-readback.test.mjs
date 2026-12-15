@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { claudeAuthentication, localReadback, terminalReadback } from '../executor-readback.mjs';
+import { claudeAuthentication, localDeliver, localReadback, terminalReadback } from '../executor-readback.mjs';
 
 const line = '──────────────────────────';
 
@@ -20,6 +20,19 @@ test('terminal startup readback preserves unknown fields and rejects overlays', 
   assert.equal(terminalReadback('claude', { text: 'Accessing workspace:\n❯ No, exit', cursor: 1, x: 1 }).inputReady, false);
   assert.equal(terminalReadback('claude', { ...screen, text: screen.text.replace('❯', '❯ draft'), x: 7 }).inputReady, false);
   assert.equal(terminalReadback('claude', { ...screen, text: screen.text.replace(line, 'Not logged in · run /login\n' + line), cursor: 3 }).authenticated, false);
+});
+
+test('TraeX first screen reads only the verified idle placeholder and footer', () => {
+  const banner = '  █ ◆ ◆ █  TRAE CLI (v0.221.0)';
+  const prompt = '\x1b[1m❯\x1b[0m \x1b[2mExplain this codebase\x1b[0m';
+  const rows = [banner, '', line, prompt, line, '  DeepSeek-V4-Pro medium · /tmp/work', '  ? for shortcuts'];
+  const screen = { text: rows.join('\n'), cursor: 3, x: 2 };
+  assert.deepEqual(terminalReadback('traex', screen), {
+    inputReady: true, model: 'DeepSeek-V4-Pro', effort: 'medium', permission: null, authenticated: null,
+  });
+  assert.equal(terminalReadback('traex', { ...screen, text: screen.text.replace(prompt, '❯ Explain this codebase') }).inputReady, false);
+  assert.equal(terminalReadback('traex', { ...screen, text: screen.text.replace(banner, 'TRAE CLI (v0.220.0)') }).inputReady, false);
+  assert.equal(terminalReadback('traex', { ...screen, text: screen.text.replace(banner, banner + '\nHooks need review'), cursor: 4 }).inputReady, false);
 });
 
 test('Claude authentication checks the launched process environment', { skip: process.platform !== 'linux' }, async (t) => {
@@ -48,10 +61,18 @@ test('ACP readback binds the status to the process marker and private socket', a
   await mkdir(directory);
   const pid = process.pid;
   const id = randomUUID();
+  const deliveryId = randomUUID();
+  const message = 'first line\nsecond line\nthird line';
   const socket = join(directory, `${pid}.sock`);
   const server = createServer((client) => client.once('data', (data) => {
-    assert.deepEqual(JSON.parse(data), { thread: id, method: 'status' });
-    client.end(JSON.stringify({ inputReady: true, model: 'model', permission: { id: 'default' } }) + '\n');
+    const request = JSON.parse(data);
+    if (request.method === 'send') {
+      assert.deepEqual(request, { thread: id, method: 'send', text: message, deliveryId });
+      client.end(JSON.stringify({ accepted: true }) + '\n');
+    } else {
+      assert.deepEqual(request, { thread: id, method: 'status' });
+      client.end(JSON.stringify({ inputReady: true, model: 'model', permission: { id: 'default' } }) + '\n');
+    }
   }));
   await new Promise((resolve, reject) => server.once('error', reject).listen(socket, resolve));
   await chmod(socket, 0o600);
@@ -63,5 +84,7 @@ test('ACP readback binds the status to the process marker and private socket', a
   assert.deepEqual(await localReadback('antigravity', state, pid, state), {
     inputReady: true, model: 'model', effort: null, permission: 'default', authenticated: null,
   });
+  assert.deepEqual(await localDeliver('antigravity', state, pid, state, message, deliveryId), { accepted: true });
+  await assert.rejects(localDeliver('antigravity', state, pid, '/different', message, deliveryId));
   await assert.rejects(localReadback('antigravity', state, pid, '/different'));
 });

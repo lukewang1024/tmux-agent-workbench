@@ -922,7 +922,14 @@ its live configuration before the first instruction; if startup needs input,
 resolve it in the retained Executor and run `direction finish-launch --pane PANE`.
 Claude uses a startup reader when available to hold known expired logins for
 `finish-launch`; unknown settings remain unverified. If the reader is unavailable,
-Claude retains its existing launch path. Other supported CLIs retain their existing
+Claude retains its existing launch path. TraeX 0.221.0 and AGY 1.5.29 use a
+verified empty session and live readback before the first instruction when the
+matching Workbench reader is available. A known disagreement retains the launch;
+fields the CLI does not expose remain unknown. Unknown versions and older or
+missing readers retain the existing launch path and mark its first turn unverified.
+If a supported CLI's current screen cannot be recognized safely, inspect its
+retained terminal and use `finish-launch` after resolving the startup issue.
+Other supported CLIs retain their existing
 launch path and Workbench attempts to read their status after launch; their
 first-turn configuration is unverified.
 Unknown or unavailable fields are not inferred from the selected arguments.

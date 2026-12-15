@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { conversationAdapter } from './conversation-adapters.mjs';
 import { sessionControl } from './local-agent-session.mjs';
 import { readOpenCodeStatus } from './opencode-session.mjs';
+import { border, frame, stripStyle, traeTop } from './terminal-composer.mjs';
 
 const run = promisify(execFile);
 const customAuth = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
@@ -47,10 +48,30 @@ export async function claudeAuthentication(pid, cwd) {
   }
 }
 
+function traexFirstScreen(screen) {
+  const raw = screen.text.split('\n');
+  const rows = raw.map(stripStyle);
+  if (!rows.some((row) => /\bTRAE CLI \(v0\.221\.0\)/.test(row)) || screen.x !== 2) return null;
+  if (rows.some((row) => /Hooks need review|Sign in to use TRAE CLI|Do you trust|^\s*[◆◈❖⋄✧✦]\s+\S/i.test(row))) return null;
+  const box = frame({ raw, rows, cursor: screen.cursor, x: screen.x }, traeTop, border);
+  if (!box || box.lines.length !== 1 || !/^❯(?:\s|$)/u.test(box.lines[0])) return null;
+  const text = box.lines[0].slice(1).trim();
+  const dim = /❯(?:\x1b\[[\d;:]*m)*[ \u00a0](?:\x1b\[[\d;:]*m)*\x1b\[(?:0;)?2(?:;\d+)*m/u;
+  if (text && !dim.test(raw[box.before + 1])) return null;
+  const [status, help] = box.footer.trimStart().split('\n');
+  const match = /^(\S+)\s+(none|minimal|low|medium|high|xhigh|max|ultra)\s+·\s+(?:\/|~|[A-Za-z]:[\\/])/i.exec(status);
+  if (!match || !/^\s*\? for shortcuts\s*$/i.test(help || '')) return null;
+  return { inputReady: true, model: match[1], effort: match[2].toLowerCase(), permission: null, authenticated: null };
+}
+
 export function terminalReadback(kind, screen) {
   const adapter = conversationAdapter(kind);
   if (!adapter?.read) return null;
   const input = adapter.read(screen);
+  if (kind === 'traex' && !input) {
+    const startup = traexFirstScreen(screen);
+    if (startup) return startup;
+  }
   const settings = kind === 'opencode' ? readOpenCodeStatus(screen) : adapter.controls?.read?.(screen);
   const permission = adapter.permissions?.read(screen) || settings?.permission;
   const nearby = screen.text.split('\n').slice(Math.max(0, screen.cursor - 4), screen.cursor + 5).join('\n');
@@ -64,7 +85,7 @@ export function terminalReadback(kind, screen) {
   };
 }
 
-export async function localReadback(kind, state, pid, cwd) {
+async function localSource(kind, state, pid, cwd) {
   const profile = { antigravity: 'agy-acp', dsh: 'dsh-live', pi: 'pi-live' }[kind];
   if (!profile) throw new Error('Unsupported local session');
   const directory = join(state, profile);
@@ -75,7 +96,11 @@ export async function localReadback(kind, state, pid, cwd) {
       || !info.isSocket() || info.uid !== process.getuid?.() || (info.mode & 0o077)) {
     throw new Error('The ACP session identity could not be verified.');
   }
-  const settings = await sessionControl({ id: marker.id, socket }, 'status');
+  return { id: marker.id, socket };
+}
+
+export async function localReadback(kind, state, pid, cwd) {
+  const settings = await sessionControl(await localSource(kind, state, pid, cwd), 'status');
   return {
     inputReady: settings.inputReady === true,
     model: settings.model || null,
@@ -83,4 +108,9 @@ export async function localReadback(kind, state, pid, cwd) {
     permission: settings.permission?.id || null,
     authenticated: null,
   };
+}
+
+export async function localDeliver(kind, state, pid, cwd, text, deliveryId) {
+  if (kind !== 'antigravity') throw new Error('Unsupported provider');
+  return sessionControl(await localSource(kind, state, pid, cwd), 'send', { text, deliveryId });
 }

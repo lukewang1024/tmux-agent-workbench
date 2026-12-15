@@ -2831,14 +2831,17 @@ fn live_readback(
             "-p",
             "-t",
             pane,
-            "#{cursor_y} #{cursor_x} #{pane_in_mode}",
+            "#{cursor_y} #{cursor_x} #{pane_in_mode} #{cursor_flag} #{bracket_paste_flag}",
         ],
     )
     .ok()?;
     let mut parts = position.split_whitespace();
     let cursor = parts.next()?.parse::<usize>().ok()?;
     let column = parts.next()?.parse::<usize>().ok()?;
-    if parts.next()? != "0" {
+    if parts.next()? != "0" || parts.next()? != "1" {
+        return None;
+    }
+    if kind == "traex" && parts.next()? != "1" {
         return None;
     }
     let screen = tmux(tmux_command, &["capture-pane", "-p", "-e", "-t", pane]).ok()?;
@@ -2849,7 +2852,7 @@ fn live_readback(
             "-p",
             "-t",
             pane,
-            "#{cursor_y} #{cursor_x} #{pane_in_mode}",
+            "#{cursor_y} #{cursor_x} #{pane_in_mode} #{cursor_flag} #{bracket_paste_flag}",
         ],
     )
     .ok()?;
@@ -2883,6 +2886,43 @@ fn live_readback(
     serde_json::from_slice(&output.stdout).ok()
 }
 
+fn deliver_live_acp(paths: &Paths, directory: &str, pid: u32, prompt: &str) -> Result<(), String> {
+    let helper = live_readback_helper().ok_or("The Executor session helper is unavailable")?;
+    let request = json!({"action": "deliver", "kind": "antigravity", "pid": pid,
+        "cwd": directory, "state": paths.state_dir, "text": prompt,
+        "deliveryId": Uuid::new_v4().to_string()});
+    let request_path =
+        std::path::Path::new(directory).join(format!(".delivery-{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&request_path)
+        .map_err(|error| error.to_string())?;
+    let written = serde_json::to_writer(&mut file, &request).map_err(|error| error.to_string());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&request_path);
+        return Err(error);
+    }
+    let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+    let mut command = crate::command::new(&node);
+    command.arg(helper).arg(&request_path);
+    let output = crate::manager_session::command_output(&mut command, Duration::from_secs(6));
+    let _ = fs::remove_file(&request_path);
+    let accepted = output
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .and_then(|value| value.get("accepted").and_then(Value::as_bool))
+        == Some(true);
+    if accepted {
+        Ok(())
+    } else {
+        Err("The task may have been accepted by the Executor; inspect it before retrying".into())
+    }
+}
+
 fn live_readback_matches(
     actual: &Value,
     expected: &crate::kanban::routing::Profile,
@@ -2892,8 +2932,10 @@ fn live_readback_matches(
         if wanted.is_empty() {
             return true;
         }
+        // Missing fields remain unknown in the receipt. Only a known
+        // disagreement may block an otherwise safe, ready composer.
         let Some(value) = actual.get(field).and_then(Value::as_str) else {
-            return expected.cli == "claude";
+            return true;
         };
         if expected.cli == "claude" && field == "model" {
             // A CLI alias such as `opus` may be displayed as `Opus 5.5`.
@@ -2957,7 +2999,19 @@ mod live_readback_tests {
     use super::*;
 
     #[test]
-    fn explicit_settings_require_live_confirmation() {
+    fn unknown_versions_keep_the_existing_launch_path() {
+        assert!(supported_staged_version(
+            "traex",
+            "traecli 0.221.0\ninstallation: internal\n"
+        ));
+        assert!(supported_staged_version("antigravity", "1.5.29\n"));
+        assert!(!supported_staged_version("traex", "other 0.221.0\n"));
+        assert!(!supported_staged_version("traex", "traecli 0.220.0\n"));
+        assert!(!supported_staged_version("antigravity", "1.5.30\n"));
+    }
+
+    #[test]
+    fn known_mismatches_block_and_unknown_settings_remain_partial() {
         let mut expected = crate::kanban::routing::Profile {
             cli: "traex".into(),
             model: "model-a".into(),
@@ -2965,8 +3019,13 @@ mod live_readback_tests {
             speed: String::new(),
         };
         let actual = json!({"inputReady": true, "model": "model-a", "effort": null, "permission": "full-access"});
-        assert!(!live_readback_matches(
+        assert!(live_readback_matches(
             &actual,
+            &expected,
+            Some("full-access")
+        ));
+        assert!(!live_readback_matches(
+            &json!({"inputReady": true, "model": "model-a", "effort": "low", "permission": "full-access"}),
             &expected,
             Some("full-access")
         ));
@@ -3246,6 +3305,47 @@ mod live_readback_tests {
     }
 }
 
+// Only versions for which the empty-session/readback protocol has been
+// validated are staged. Older and unknown versions keep their existing launch
+// path and its explicitly unverified receipt.
+fn supported_staged_cli(cli: &str) -> bool {
+    let executable = match cli {
+        "traex" => "traex",
+        "antigravity" => "agy",
+        _ => return false,
+    };
+    let mut command = crate::command::new(executable);
+    command.arg("--version");
+    crate::manager_session::command_output(&mut command, Duration::from_secs(3))
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .is_some_and(|output| supported_staged_version(cli, &output))
+}
+
+fn supported_staged_version(cli: &str, output: &str) -> bool {
+    let first = output.lines().next().unwrap_or("").trim();
+    matches!(
+        (cli, first),
+        ("traex", "traecli 0.221.0") | ("antigravity", "1.5.29")
+    )
+}
+
+fn live_helper_supports(capability: &str) -> bool {
+    let Some(helper) = live_readback_helper() else {
+        return false;
+    };
+    let node = std::env::var("TMUX_AGENT_WORKBENCH_NODE").unwrap_or_else(|_| "node".into());
+    let mut command = crate::command::new(&node);
+    command.arg(helper).arg("--capabilities");
+    crate::manager_session::command_output(&mut command, Duration::from_secs(3))
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .and_then(|value| value.get(capability).and_then(Value::as_u64))
+        == Some(1)
+}
+
 fn start_member(
     paths: &Paths,
     tmux_command: &Tmux,
@@ -3307,11 +3407,16 @@ fn start_member(
     let expected = profile
         .executor_codex_profile()
         .or_else(|| profile.executor_live_profile());
-    // Claude can detect expired first-party credentials in the launched
-    // process environment. Without its reader, retain the old launch path.
+    // Preserve the old launch path for missing readers and unknown provider
+    // versions; its receipt records that first-turn settings were not checked.
     let staged = expected.as_ref().is_some_and(|profile| {
         profile.cli == "codex"
-            || (profile.cli == "claude"
+            || ((profile.cli == "claude" || supported_staged_cli(&profile.cli))
+                && match profile.cli.as_str() {
+                    "antigravity" => live_helper_supports("acpDelivery"),
+                    "traex" => live_helper_supports("traexFirstScreen"),
+                    _ => true,
+                }
                 && live_readback_helper().is_some()
                 && LaunchSettings::executor_live_runtime_available())
     });
@@ -3804,6 +3909,18 @@ fn verify_and_deliver_launch(
         pending.phase = "delivering".into();
         Ok(())
     })?;
+    if expected.cli == "antigravity" {
+        // The ACP terminal is line-oriented; a tmux paste can split a
+        // multi-line Workbench envelope. Its local session control accepts the
+        // entire message in one request and rejects drafts or active turns.
+        deliver_live_acp(paths, directory, live_pid, prompt)?;
+        return crate::state_file::update::<Option<PendingLaunch>, _>(&pending_path, |value| {
+            let pending = value.as_mut().ok_or("The pending launch is unavailable")?;
+            pending.phase = "complete".into();
+            pending.prompt.clear();
+            Ok(())
+        }).map_err(|error| format!("Task delivery may have been accepted in {pane}; inspect the Executor before retrying: {error}"));
+    }
     let file = std::path::Path::new(directory).join(format!(".launch-{}", Uuid::new_v4()));
     let mut output = OpenOptions::new()
         .create_new(true)
