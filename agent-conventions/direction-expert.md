@@ -52,10 +52,13 @@ Handle small, bounded changes and quick checks directly in the conversation.
 Keep discussion and status questions there too. Work that needs separate
 execution or acceptance starts with
 `tmux-agent-workbench kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
-Keep that request ID. Intake searches your current and completed tasks first.
-An exact title match includes the original Executor's availability when known.
-When intake suggests related cards, inspect their scope and evidence with
-`kanban show ID`. Select a clear match yourself with
+Keep that request ID. Give intake distinctive keywords in the title and goal.
+Intake searches the titles, descriptions, and recorded notes of your current
+and completed cards. Its candidates include matching terms and evidence, even
+when titles differ. A unique exact title match includes the original
+Executor's availability when known. Use `kanban search 'keywords'` to check
+alternate terms when the initial candidates miss relevant context. Inspect
+the candidate with `kanban show ID`. Select a clear match yourself with
 `kanban intake --task ID --revision REV --description 'New work only' --request-id UUID`.
 This attempts the original Executor before considering a replacement. Ask the
 user only when unresolved ambiguity would change which task owns the work.

@@ -122,11 +122,47 @@ pub(super) fn normalized_title(title: &str) -> String {
         .to_lowercase()
 }
 
-fn matching_terms(title: &str) -> BTreeSet<String> {
+fn matching_terms(input: &str) -> BTreeSet<String> {
+    const GENERIC: &[&str] = &[
+        "about",
+        "acceptance",
+        "accepted",
+        "after",
+        "before",
+        "change",
+        "could",
+        "from",
+        "into",
+        "only",
+        "please",
+        "result",
+        "should",
+        "task",
+        "that",
+        "this",
+        "update",
+        "verified",
+        "verify",
+        "with",
+        "work",
+        "would",
+        "用户",
+        "任务",
+        "需求",
+        "需要",
+        "要求",
+        "继续",
+        "可以",
+        "更新",
+        "完成",
+        "检查",
+        "验收",
+    ];
     let mut terms = BTreeSet::new();
-    for word in title.split(|ch: char| !ch.is_alphanumeric()) {
+    for word in input.split(|ch: char| !ch.is_alphanumeric()) {
         if word.is_ascii() {
-            if word.len() >= 4 {
+            if word.len() >= 4 || word.len() >= 2 && word.bytes().any(|byte| byte.is_ascii_digit())
+            {
                 terms.insert(word.to_lowercase());
             }
         } else {
@@ -134,7 +170,63 @@ fn matching_terms(title: &str) -> BTreeSet<String> {
             terms.extend(characters.windows(2).map(|pair| pair.iter().collect()));
         }
     }
+    terms.retain(|term| !GENERIC.contains(&term.as_str()));
     terms
+}
+
+fn matching_keywords(input: &str, query: &BTreeSet<String>) -> BTreeSet<String> {
+    matching_terms(input).intersection(query).cloned().collect()
+}
+
+struct Candidate<'a> {
+    task: &'a Task,
+    same_title: bool,
+    score: usize,
+    keywords: BTreeSet<String>,
+    fields: Vec<&'static str>,
+    history_preview: Option<&'a str>,
+}
+
+fn evaluate<'a>(task: &'a Task, title: &str, query: &BTreeSet<String>) -> Option<Candidate<'a>> {
+    let same_title = normalized_title(&task.title) == title;
+    let title_hits = matching_keywords(&task.title, query);
+    let description_hits = matching_keywords(&task.description, query);
+    let mut history_hits = BTreeSet::new();
+    let mut history_preview = None;
+    for note in task
+        .history
+        .iter()
+        .rev()
+        .filter_map(|event| event.note.as_deref())
+    {
+        let hit = matching_keywords(note, query);
+        if !hit.is_empty() {
+            history_preview.get_or_insert(note);
+            history_hits.extend(hit);
+        }
+    }
+    let score = title_hits.len() * 4 + description_hits.len() * 3 + history_hits.len() * 2;
+    let mut fields = Vec::new();
+    if same_title || !title_hits.is_empty() {
+        fields.push("title");
+    }
+    if !description_hits.is_empty() {
+        fields.push("description");
+    }
+    if !history_hits.is_empty() {
+        fields.push("history");
+    }
+    let mut keywords = title_hits;
+    keywords.extend(description_hits);
+    keywords.extend(history_hits);
+    (same_title || keywords.len() >= 2).then_some(Candidate {
+        task,
+        same_title,
+        score,
+        keywords,
+        fields,
+        history_preview,
+    })
 }
 
 pub(super) fn intake(
@@ -208,32 +300,42 @@ pub(super) fn intake(
     }
     if !request.separate {
         let normalized = normalized_title(&title);
-        let terms = matching_terms(&normalized);
+        let mut terms = matching_terms(&normalized);
+        if let Some(description) = &description {
+            terms.extend(matching_terms(description));
+        }
         let mut candidates: Vec<_> = board
             .tasks
             .values()
             .filter(|task| task.primary(actor))
-            .filter_map(|task| {
-                let candidate = normalized_title(&task.title);
-                let exact = candidate == normalized;
-                let matched = matching_terms(&candidate).intersection(&terms).count();
-                (exact || matched >= 2 && matched * 3 >= terms.len() * 2)
-                    .then_some((exact, matched, task))
-            })
+            .filter_map(|task| evaluate(task, &normalized, &terms))
             .collect();
-        candidates.sort_unstable_by_key(|(exact, matched, task)| {
-            std::cmp::Reverse((*exact, *matched, task.id))
+        candidates.sort_unstable_by_key(|candidate| {
+            std::cmp::Reverse((candidate.same_title, candidate.score, candidate.task.id))
         });
-        if let Some((exact, _, first)) = candidates.first() {
-            let preferred = (*exact && candidates.iter().skip(1).all(|(exact, _, _)| !exact))
-                .then(|| json!({"id": first.id, "revision": first.revision}));
-            let candidates = candidates.iter().take(12).map(|(exact, _, task)| json!({
-                "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
-                "executor": task.executor, "preview": card_preview(&task.description),
-                "match": if *exact { "same-title" } else { "shared-title-terms" },
-            })).collect::<Vec<_>>();
+        if let Some(first) = candidates.first() {
+            let preferred = (first.same_title
+                && candidates
+                    .iter()
+                    .skip(1)
+                    .all(|candidate| !candidate.same_title))
+            .then(|| json!({"id": first.task.id, "revision": first.task.revision}));
+            let total = candidates.len();
+            let candidates = candidates.iter().take(12).map(|candidate| {
+                let task = candidate.task;
+                let label = if candidate.same_title { "same-title" }
+                    else if candidate.fields == ["title"] { "shared-title-terms" }
+                    else { "shared-task-content" };
+                json!({
+                    "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
+                    "executor": task.executor, "preview": card_preview(&task.description),
+                    "match": label, "matchedFields": candidate.fields,
+                    "keywords": candidate.keywords.iter().take(12).collect::<Vec<_>>(),
+                    "historyPreview": candidate.history_preview.map(card_preview),
+                })
+            }).collect::<Vec<_>>();
             return Ok(
-                json!({"status": "review-history", "candidates": candidates, "preferred": preferred}),
+                json!({"status": "review-history", "candidates": candidates, "total": total, "preferred": preferred}),
             );
         }
     }
@@ -275,27 +377,47 @@ pub(super) fn search(
         .values()
         .rev()
         .filter(|task| task.visible(actor) && before.is_none_or(|id| task.id < id))
-        .filter(|task| {
+        .filter_map(|task| {
             let title = task.title.to_lowercase();
             let description = task.description.to_lowercase();
             let source = task.source.as_deref().unwrap_or_default().to_lowercase();
             let id = task.id.to_string();
-            terms.iter().all(|term| {
+            let notes = task
+                .history
+                .iter()
+                .rev()
+                .filter_map(|event| event.note.as_deref())
+                .map(|note| (note, note.to_lowercase()))
+                .collect::<Vec<_>>();
+            let matched = terms.iter().all(|term| {
                 title.contains(term)
                     || description.contains(term)
                     || source.contains(term)
                     || term.trim_start_matches('#') == id
+                    || notes.iter().any(|(_, note)| note.contains(term))
+            });
+            matched.then(|| {
+                (
+                    task,
+                    notes
+                        .iter()
+                        .find(|(_, note)| terms.iter().any(|term| note.contains(term)))
+                        .map(|(note, _)| card_preview(note)),
+                )
             })
         })
         .take(51)
         .collect();
     let more = hits.len() > 50;
     hits.truncate(50);
-    let next = more.then(|| hits.last().expect("populated search page").id);
-    Ok(json!({ "tasks": hits.into_iter().map(|task| json!({
+    let next = more.then(|| hits.last().expect("populated search page").0.id);
+    Ok(
+        json!({ "tasks": hits.into_iter().map(|(task, history)| json!({
         "id": task.id, "revision": task.revision, "title": task.title, "state": task.state,
         "executor": task.executor, "owner": task.owner, "preview": card_preview(&task.description),
-    })).collect::<Vec<_>>(), "next": next }))
+        "historyPreview": history,
+    })).collect::<Vec<_>>(), "next": next }),
+    )
 }
 
 fn read_task<'a>(board: &'a State, actor: &Actor, id: u64) -> Result<&'a Task, String> {

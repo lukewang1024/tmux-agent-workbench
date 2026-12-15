@@ -871,9 +871,12 @@ in the card's history and its Owner and Executor assignments are retained.
 
 Owners start a new request with
 `kanban intake --title 'Topic' --description 'Goal and acceptance' --request-id UUID`.
-Intake checks visible current and completed cards before creating a task. If
-it finds related cards, it returns the candidates and checks the original
-Executor's availability for a unique exact title match. Inspect the candidate
+Intake checks titles, descriptions, and historical notes on visible current
+and completed cards before creating a task. It ranks candidates by shared
+terms and shows the matching fields, keywords, and an excerpt. A unique
+exact title match includes the original Executor's availability. Matching
+uses terms in the title and goal. Check alternate keywords when the same
+work used different wording. Inspect the candidate
 with `kanban show ID` and choose a clear match with
 `kanban intake --task ID --revision REV --request-id UUID --description 'New scope and acceptance'`.
 If none of the candidates fit, explicitly open a separate card with

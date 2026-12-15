@@ -697,9 +697,9 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                 found = wait(find, 'verified Executor was absent')
                 return found, native
 
-            def card(title, pane=None):
+            def card(title, pane=None, description='Old instruction with a unique marker'):
                 return success(actor(owner, 'kanban', 'create', '--title', title,
-                                     '--description', 'Old instruction with a unique marker',
+                                     '--description', description,
                                      *(['--executor', pane] if pane else [])))
 
             def follow_args():
@@ -708,11 +708,17 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
             for tool in ('codex', 'traex', 'antigravity'):
                 pane = spawn(tool + ' historical Executor', tool)
                 original, native = ready_executor(pane, tool)
-                task = card(tool + ' searchable history', pane)
+                old_scope = 'Old instruction with a unique marker'
+                if tool == 'codex':
+                    old_scope += ' about credential escrow'
+                task = card(tool + ' searchable history', pane, old_scope)
                 assert task['delivery']['queuedAt'], task
                 task = success(command('update', task, '--state', 'in-progress', pane=pane))
                 task = success(command('update', task, '--state', 'review', '--note', 'Review recorded outcome'))
-                task = success(command('update', task, '--state', 'done', '--note', 'Accepted historical result'))
+                completion = 'Accepted historical result'
+                if tool == 'codex':
+                    completion += ' with a reproduced projection drift'
+                task = success(command('update', task, '--state', 'done', '--note', completion))
                 hits = success(actor(owner, 'kanban', 'search', tool + ' history'))['tasks']
                 assert [item['id'] for item in hits] == [task['id']] and hits[0]['state'] == 'done', hits
                 assert not success(actor(outsider, 'kanban', 'search', tool + ' history'))['tasks']
@@ -740,7 +746,20 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                     related = success(actor(owner, 'kanban', 'intake', '--title', tool + ' searchable history next',
                                             '--preview'))
                     assert related['status'] == 'review-history' and related['preferred'] is None, related
-                    assert related['candidates'][0]['match'] == 'shared-title-terms'
+                    assert 'title' in related['candidates'][0]['matchedFields'], related
+                    assert 'searchable' in related['candidates'][0]['keywords'], related
+                    content = success(actor(owner, 'kanban', 'intake', '--title', 'Release safeguards',
+                                            '--description', 'Investigate credential escrow and projection drift',
+                                            '--request-id', str(uuid.uuid4())))
+                    assert content['status'] == 'review-history' and content['preferred'] is None, content
+                    evidence = content['candidates'][0]
+                    assert evidence['id'] == task['id'] and evidence['matchedFields'] == ['description', 'history'], evidence
+                    assert {'escrow', 'projection', 'drift'}.issubset(evidence['keywords']), evidence
+                    assert 'projection drift' in evidence['historyPreview'], evidence
+                    by_keyword = success(actor(owner, 'kanban', 'search', 'escrow drift'))['tasks']
+                    assert [hit['id'] for hit in by_keyword] == [task['id']], by_keyword
+                    assert 'projection drift' in by_keyword[0]['historyPreview'], by_keyword
+                    assert not success(actor(outsider, 'kanban', 'search', 'escrow drift'))['tasks']
                     failure(actor(pane, 'kanban', 'intake', '--title', 'Unauthorized intake', '--preview'),
                             'Only a direction Owner')
 
@@ -859,7 +878,7 @@ process.exitCode = queue.queued ? 2 : queue.active ? 3 : 0;
                                          '--owner-node', 'owner-node', '--direction', hosted_direction,
                                          '--name', 'Past paired Executor', '--request-id', str(uuid.uuid4()),
                                          '--profile={"tool":"codex","model":"gpt-6.1-terra",'
-                                         '"effort":"high","speed":"standard"}'])))['pane']
+                                         '"effort":"high","no_fast":true}'])))['pane']
             previous, native = ready_executor(hosted, 'codex')
             target = {'mode': 'continue-target', 'executor': {
                 'thread': previous['thread'], 'title': previous['title'], 'direction': hosted_direction,

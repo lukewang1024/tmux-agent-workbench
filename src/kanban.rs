@@ -1487,7 +1487,16 @@ fn create_task(
     source: Option<String>,
     assignment: Option<(Owner, Option<Executor>)>,
 ) -> Result<Task, String> {
-    create_task_checked(path, actor, title, description, source, assignment, true)
+    let review_history = source.is_none();
+    create_task_checked(
+        path,
+        actor,
+        title,
+        description,
+        source,
+        assignment,
+        review_history,
+    )
 }
 
 fn create_task_checked(
