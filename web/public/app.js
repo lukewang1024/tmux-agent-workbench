@@ -4,7 +4,7 @@ import { accessForm, accessLabel } from './access-settings.js?v=WORKBENCH_CACHE_
 import { AgentRole, DirectionMemberKind, LaunchRole, agentRole, agentRoleLabel, agentRoleTitle, directionWindowTitle, isDirectionOwner } from './agent-roles.js?v=WORKBENCH_CACHE_VERSION';
 import { actionMenuAnchor, mountSheet, openContextMenu } from './action-menu.js?v=WORKBENCH_CACHE_VERSION';
 import { agentListItem } from './agent-list-item.js?v=WORKBENCH_CACHE_VERSION';
-import { preserveRecordListFocus, recordListItem, recordStateBadge } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
+import { preserveRecordListFocus, recordListItem } from './record-list-item.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQuestion } from './chat-question.js?v=WORKBENCH_CACHE_VERSION';
 import { mountChatQueue } from './chat-queue.js?v=WORKBENCH_CACHE_VERSION';
 import { confirmationBoard } from './confirmation-board.js?v=WORKBENCH_CACHE_VERSION';
@@ -2455,46 +2455,38 @@ function showConversationSwitcher() {
     if (target) showSubdirectionForm(target, trigger, latest.machine.id);
   });
   add.prepend(glyph('plus'));
+  add.dataset.listItemFocus = 'add-executor';
 
   function render(currentChats) {
     const { machine, members, pane, direction } = currentChats;
     const nextRows = members.map((item) => {
       const key = item.pane.key;
       const current = key === pane;
-      let entry = rows.get(key);
-      if (!entry) {
-        const row = choice('', '', () => {
+      const agent = item.agent || machine.agents?.find((agent) => agent.stale && !agent.exited
+        && agent.pane?.key === key && agent.pane.session === item.pane.session);
+      const state = agent && recordState(agent, machine);
+      const metadata = [
+        agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
+        item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && state?.label !== t('done') && t('done'),
+        !item.chat && t('openTerminal'), current && t(direction ? 'currentConversation' : 'currentWindow'),
+      ].filter(Boolean).join(' · ');
+      const fingerprint = JSON.stringify([item.title, item.role, agent?.kind, Boolean(item.owner), metadata, state]);
+      const entry = rows.get(key);
+      if (entry?.fingerprint === fingerprint) return entry.row;
+      const row = agentListItem({ ...item.agent, pane: item.pane }, {
+        t, key, current, state, metadata, title: item.title, nested: Boolean(item.owner), menuChoice: true,
+        icon: agentTag(agent?.kind),
+        open() {
           closeSheet();
           const latest = conversationSwitcher();
           if (current || route !== originRoute || activeKey !== from || latest?.pane !== chats.pane) return;
           const target = latest.members.find((member) => member.pane.key === key);
           if (!target) { toast(t(direction ? 'directionChatUnavailable' : 'noSessionPane')); return; }
           openDirectionMember(latest.machine, target);
-        });
-        row.classList.add('direction-chat-row');
-        row.setAttribute('aria-current', String(current));
-        if (current) row.append(glyph('check'));
-        entry = { row };
-        rows.set(key, entry);
-      }
-      const title = agentRoleTitle(t, item.title, item.role);
-      const agent = item.agent || machine.agents?.find((agent) => agent.stale && !agent.exited
-        && agent.pane?.key === key && agent.pane.session === item.pane.session);
-      const state = agent && recordState(agent, machine);
-      const detail = [
-        agentRoleLabel(t, item.role), item.repeatedTitle && item.pane.pane, item.owner && t('directionUnderOwner', { owner: item.owner }),
-        item.kind === DirectionMemberKind.SubdirectionOwner && item.pane.directionComplete && state?.label !== t('done') && t('done'),
-        !item.chat && t('openTerminal'), current && t(direction ? 'currentConversation' : 'currentWindow'),
-      ].filter(Boolean).join(' · ');
-      const fingerprint = JSON.stringify([title, detail, state]);
-      if (entry.fingerprint !== fingerprint) {
-        entry.row.querySelector('.choice').textContent = title;
-        const subtitle = entry.row.querySelector('small');
-        subtitle.textContent = detail;
-        if (state) subtitle.prepend(recordStateBadge(state, { showLabel: true }), detail ? ' · ' : '');
-        entry.fingerprint = fingerprint;
-      }
-      return entry.row;
+        },
+      });
+      rows.set(key, { row, fingerprint });
+      return row;
     });
     if (switcherDirection(currentChats)) nextRows.push(add);
     return nextRows;
@@ -2505,17 +2497,14 @@ function showConversationSwitcher() {
     const title = switcherLabel(latest);
     if (sheetTitle.textContent !== title) sheetTitle.textContent = title;
     const next = render(latest);
-    const focused = document.activeElement;
-    const focusWasInList = sheetBody.contains(focused);
+    const current = rows.get(latest.pane)?.row.querySelector('.record-open');
+    const restoreFocus = preserveRecordListFocus(sheetBody, undefined, current);
     const keep = new Set(next);
     for (const row of [...sheetBody.children]) if (!keep.has(row)) row.remove();
     next.forEach((row, index) => {
       if (sheetBody.children[index] !== row) sheetBody.insertBefore(row, sheetBody.children[index] || null);
     });
-    if (focusWasInList && document.activeElement !== focused) {
-      (keep.has(focused) ? focused : next.find((row) => row.getAttribute('aria-current') === 'true') || next[0])
-        ?.focus({ preventScroll: true });
-    }
+    restoreFocus();
   };
 }
 

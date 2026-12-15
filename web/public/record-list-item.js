@@ -1,17 +1,10 @@
 import { button, glyph, make } from './dom.js?v=WORKBENCH_CACHE_VERSION';
 
-export function recordStateBadge({ label, color }, { showLabel = false } = {}) {
+function recordStateBadge(label) {
   const badge = make('span', 'record-state');
-  badge.style.setProperty('--state-color', color);
-  const dot = make('span', 'state-dot');
-  dot.setAttribute('aria-hidden', 'true');
-  badge.append(dot);
-  if (showLabel) {
-    badge.append(make('span', 'record-state-label', label));
-  } else {
-    badge.setAttribute('aria-hidden', 'true');
-    if (label) badge.dataset.tooltip = label;
-  }
+  badge.setAttribute('aria-hidden', 'true');
+  if (label) badge.dataset.tooltip = label;
+  badge.append(make('span', 'state-dot'));
   return badge;
 }
 
@@ -22,7 +15,7 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
   const focused = invoker || document.activeElement;
   const key = root.contains(focused) ? focused.dataset.listItemFocus : undefined;
   return () => {
-    if (!key || focused.isConnected) return;
+    if (!key) return;
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement) return;
     const control = root.querySelector('[data-list-item-focus="' + CSS.escape(key) + '"]') || fallback;
@@ -32,7 +25,7 @@ export function preserveRecordListFocus(root, dismissMenu, fallback) {
 
 export function recordListItem({
   className = '', openClass = '', title, subtitle, detail, icon, open, href, current,
-  state, grip, menu, disclosure, expanded, focusId,
+  state, grip, menu, disclosure, expanded, focusId, menuChoice,
 }) {
   const row = make('div', 'record-row ' + className);
   const primary = href ? make('a', 'record-open ' + openClass) : button('', 'record-open ' + openClass, open);
@@ -45,6 +38,7 @@ export function recordListItem({
     });
   }
   if (current) primary.setAttribute('aria-current', 'true');
+  if (menuChoice) primary.dataset.menuChoice = '';
   if (typeof expanded === 'boolean') primary.setAttribute('aria-expanded', String(expanded));
   if (focusId) primary.dataset.listItemFocus = focusId;
   primary.dataset.tooltipOverflow = '.record-copy b, .agent-meta';
@@ -72,7 +66,7 @@ export function recordListItem({
     }
     if (state) {
       row.style.setProperty('--state-color', state.color);
-      actions.append(recordStateBadge(state));
+      actions.append(recordStateBadge(state.label));
       if (state.label) primary.append(make('span', 'sr-only', state.label));
     }
     row.append(actions);

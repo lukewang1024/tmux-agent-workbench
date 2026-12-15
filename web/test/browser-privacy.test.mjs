@@ -585,12 +585,15 @@ test('Command-W closes the focused preview tab or chat view and keeps the chat d
   } finally { await harness.context.close(); }
 });
 
-test('Agents show the right panel button only while a preview can be reopened', { skip: !playwright, timeout: 30_000 }, async (t) => {
+test('Agent detail actions flow to the right as panels and their controls appear or disappear', {
+  skip: !playwright, timeout: 55_000,
+}, async (t) => {
   const { origin, browser } = await fixture(t);
-  for (const mobile of [false, true]) {
-    const harness = await browserFixture(browser, origin, mobile ? {
-      viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
-    } : {});
+  for (const width of [1440, 1000, 320, 390]) {
+    const mobile = width < 768;
+    const harness = await browserFixture(browser, origin, {
+      viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile,
+    });
     try {
       const { page, errors } = await harness.page();
       await openChat(page, origin);
@@ -599,22 +602,52 @@ test('Agents show the right panel button only while a preview can be reopened', 
       const terminal = page.locator('#chat-header-terminal');
       const menu = page.locator('#chat-menu');
       const link = page.locator('#messages').getByRole('link', { name: 'Workspace Markdown', exact: true });
+      const actionLayout = () => page.locator('.detail-bar').evaluate((header) => {
+        const gap = parseFloat(getComputedStyle(header).columnGap);
+        const right = header.getBoundingClientRect().right - parseFloat(getComputedStyle(header).paddingRight);
+        const buttons = [...header.querySelectorAll(':scope > button:not(#back)')];
+        return { gap, right, buttons: buttons.filter((button) => button.getClientRects().length)
+          .map((button) => ({ id: button.id, ...button.getBoundingClientRect().toJSON() })) };
+      });
+      const assertFlow = ({ gap, right, buttons }) => {
+        assert.ok(Math.abs(buttons.at(-1).right - right) < 1);
+        for (let i = 1; i < buttons.length; i++) assert.ok(Math.abs(buttons[i].left - buttons[i - 1].right - gap) < 1);
+      };
       await toggle.waitFor({ state: 'hidden' });
+      assert.equal(await toggle.evaluate((button) => button.getClientRects().length), 0);
       assert.equal(await page.getByRole('button', { name: 'Open right panel', exact: true }).count(), 0);
-      assert.equal(await terminal.isVisible(), true);
       await menu.waitFor();
-      const anchor = await menu.boundingBox();
+      assert.equal(await terminal.isVisible(), width >= 360);
+      const emptyLayout = await actionLayout();
+      assertFlow(emptyLayout);
+      assert.equal(emptyLayout.buttons.at(-1).id, 'chat-menu');
+
+      const back = page.locator('#detail #back');
+      await back.evaluate((button) => { button.hidden = true; });
+      try {
+        assert.equal(await back.evaluate((button) => button.getClientRects().length), 0);
+        assertFlow(await actionLayout());
+      } finally { await back.evaluate((button) => { button.hidden = false; }); }
 
       if (mobile) await link.tap();
       else await link.press('Enter');
       await panel.getByRole('heading', { name: 'File preview' }).waitFor();
+      if (width === 1000) {
+        await page.locator('#workspace[data-layout="preview"]').waitFor();
+        assert.equal(await page.locator('#list').isVisible(), false);
+        assertFlow(await actionLayout());
+      }
       if (mobile) await panel.getByRole('button', { name: 'Back to conversation' }).tap();
       else await page.keyboard.press('Escape');
       await panel.waitFor({ state: 'hidden' });
       const reopen = page.getByRole('button', { name: 'Open right panel', exact: true });
       await reopen.waitFor();
       assert.equal(await reopen.getAttribute('aria-expanded'), 'false');
-      assert.deepEqual(await menu.boundingBox(), anchor);
+      const withPreview = await actionLayout();
+      assertFlow(withPreview);
+      assert.equal(withPreview.buttons.at(-1).id, 'toggle-link-panel');
+      assert.ok(Math.abs(emptyLayout.buttons.at(-1).right - withPreview.buttons.at(-2).right
+        - withPreview.buttons.at(-1).width - withPreview.gap) < 1);
       if (mobile) await reopen.tap();
       else await reopen.press('Enter');
       await panel.getByRole('heading', { name: 'File preview' }).waitFor();
@@ -630,7 +663,8 @@ test('Agents show the right panel button only while a preview can be reopened', 
       await page.goForward();
       assert.equal(await panel.isVisible(), false);
       assert.equal(await toggle.isVisible(), false);
-      assert.equal(await terminal.isVisible(), true);
+      assert.equal(await terminal.isVisible(), width >= 360);
+      assertFlow(await actionLayout());
       assert.deepEqual(errors, []);
     } finally { await harness.context.close(); }
   }

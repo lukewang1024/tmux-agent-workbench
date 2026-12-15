@@ -6232,11 +6232,11 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
       await click(page.locator('#groups').getByText(claude.title, { exact: true }));
       const switcher = page.getByRole('button', { name: 'Switch window in Agent-Showcase' });
       await click(switcher);
-      const choices = page.locator('#overlay .direction-chat-row');
+      const choices = page.locator('#overlay .record-row');
       assert.equal(await choices.count(), 3);
-      assert.match(await choices.and(page.locator('[aria-current="true"]')).innerText(), /1: Claude Code.*Current window/s);
-      await choices.and(page.getByRole('button', { name: /1: Claude Code Idle/ })).waitFor();
-      const terminalChoice = choices.and(page.getByRole('button', { name: '3: Build shell Open terminal', exact: true }));
+      assert.match(await choices.locator('[aria-current="true"]').innerText(), /1: Claude Code.*Current window/s);
+      await choices.getByRole('button', { name: /1: Claude Code.*Current window.*Idle/ }).waitFor();
+      const terminalChoice = choices.filter({ has: page.getByRole('button', { name: '3: Build shell Open terminal', exact: true }) });
       await terminalChoice.waitFor();
       assert.equal(await terminalChoice.locator('.record-state').count(), 0);
       await click(choices.getByText('2: OpenCode', { exact: true }));
@@ -6270,8 +6270,8 @@ test('ordinary Sessions switch sibling windows from chat and from the terminal',
   }
 });
 
-test('the conversation switcher reflects Sidebar statuses on the hosting machine while open', {
-  skip: !playwright, timeout: 45_000,
+test('the conversation switcher uses Sidebar Agent items and reflects live statuses on the hosting machine', {
+  skip: !playwright, timeout: 65_000,
 }, async (t) => {
   const { origin, browser } = await fixture(t);
   const direction = randomUUID();
@@ -6298,12 +6298,13 @@ test('the conversation switcher reflects Sidebar statuses on the hosting machine
     }] }],
   });
   const local = node('local', 'Owner machine', [owner], { idle: '#4466aa', working: '#aa2222' });
-  for (const mobile of [false, true]) {
+  for (const width of [1440, 320, 390]) {
+    const mobile = width < 768;
     const peer = node('peer', 'Hosting machine', [hosted, reviewer, finished], { working: '#cc8833', blocked: '#aa3355' });
     let remote = { ...peer, terminatedAgents: [archived] };
     let ownerMachine = local;
     const page = await browser.newPage({ serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile,
-      viewport: mobile ? { width: 320, height: 680 } : { width: 1440, height: 900 } });
+      viewport: { width, height: mobile ? 680 : 900 } });
     page.setDefaultTimeout(6500);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error));
@@ -6318,7 +6319,20 @@ test('the conversation switcher reflects Sidebar statuses on the hosting machine
     const sidebarRow = (title) => groups.locator('.record-row').filter({ has: page.getByText(title, { exact: true }) });
     const sheet = page.locator('#sheet-body');
     const switcher = page.getByRole('button', { name: 'Switch conversation in Parent direction', exact: true });
-    const badgeColor = (row) => row.locator('.state-dot').evaluate((dot) => getComputedStyle(dot).backgroundColor);
+    const itemLayout = (item) => item.evaluate((row) => {
+      const box = row.getBoundingClientRect();
+      const dot = row.querySelector('.state-dot');
+      const point = dot.getBoundingClientRect();
+      const tag = row.querySelector('.agent-tag').getBoundingClientRect();
+      const title = row.querySelector('.record-open b');
+      return {
+        height: box.height, tagWidth: tag.width, titleSize: getComputedStyle(title).fontSize,
+        dotWidth: point.width, dotHeight: point.height, dotY: point.top - box.top,
+        dotColor: getComputedStyle(dot).backgroundColor, rightGap: box.right - point.right,
+        actionPadding: parseFloat(getComputedStyle(dot.closest('.record-actions')).paddingInlineEnd),
+        followsCopy: point.left > tag.right,
+      };
+    });
     try {
       await page.goto(origin + '/agents');
       await act(page.getByRole('button', { name: 'View options', exact: true }));
@@ -6328,29 +6342,43 @@ test('the conversation switcher reflects Sidebar statuses on the hosting machine
       const hostedRow = sidebarRow(hosted.title);
       await act(hostedRow.locator('.direction-toggle'));
       await sidebarRow(archived.title).getByRole('button', { name: /Archived Executor.*Terminated/ }).waitFor();
+      const { rightGap: sidebarGap, ...sidebarLayout } = await itemLayout(hostedRow);
+      assert.ok(sidebarGap > 0);
+      assert.equal(sidebarLayout.dotColor, 'rgb(204, 136, 51)');
       await act(hostedRow.getByRole('button', { name: /Hosted Executor.*Working/ }));
       if (mobile) await act(switcher);
       else await switcher.press('Enter');
-      const current = sheet.getByRole('button', { name: /Hosted Executor Working.*Current conversation/ });
-      const blocked = sheet.getByRole('button', { name: /Transfer reviewer Blocked · Hook review/ });
+      const currentButton = page.getByRole('button', { name: /Hosted Executor.*Current conversation.*Working/ });
+      const current = sheet.locator('.record-row').filter({ has: currentButton }).getByRole('button');
+      const blocked = sheet.getByRole('button', { name: /Transfer reviewer.*Blocked · Hook review/ });
       await current.waitFor();
       assert.equal(await current.getAttribute('aria-current'), 'true');
-      assert.equal(await badgeColor(current), 'rgb(204, 136, 51)');
-      assert.equal(await badgeColor(current), await badgeColor(hostedRow));
+      const currentRow = sheet.locator('.record-row').filter({ has: currentButton });
+      const { rightGap, ...switcherLayout } = await itemLayout(currentRow);
+      assert.deepEqual(switcherLayout, sidebarLayout);
+      assert.ok(Math.abs(rightGap - switcherLayout.actionPadding) <= 1);
+      assert.equal(await sheet.locator('.item-menu, .team-toggle, .pin-grip, .record-unsent').count(), 0);
+      assert.equal(await currentRow.locator('.record-state').getAttribute('data-tooltip'), 'Working');
+      assert.ok(await sheet.locator('.direction-member-row').count() > 0);
       const done = sheet.getByRole('button', { name: /Finished Executor.* Done/ });
       await done.waitFor();
       assert.equal(await done.getByText('Done', { exact: true }).count(), 1);
       assert.equal(await sheet.getByText(archived.title, { exact: true }).count(), 0);
       if (mobile) {
         const row = await done.boundingBox();
-        assert.ok(row.width <= 320 && row.height >= 43);
+        assert.ok(row.width <= width && row.height >= 43);
       } else {
+        await current.dispatchEvent('contextmenu', { button: 2 });
+        await current.waitFor();
         assert.equal(await current.evaluate((row) => row === document.activeElement), true);
         await page.keyboard.press('End');
         assert.equal(await blocked.evaluate((row) => row === document.activeElement), true);
+        await page.keyboard.press('Home');
+        assert.equal(await current.evaluate((row) => row === document.activeElement), true);
+        await page.keyboard.press('End');
       }
       remote = { ...remote, agents: [hosted, { ...reviewer, state: 'idle', blockedReason: undefined }, finished] };
-      const idle = sheet.getByRole('button', { name: /Transfer reviewer Idle/ });
+      const idle = sheet.getByRole('button', { name: /Transfer reviewer.*Idle/ });
       await idle.waitFor();
       if (mobile) await act(idle);
       else {
@@ -6369,7 +6397,7 @@ test('the conversation switcher reflects Sidebar statuses on the hosting machine
       await idle.waitFor();
       ownerMachine = local;
       remote = { ...remote, catalogStale: true };
-      await sheet.getByRole('button', { name: /Transfer reviewer Snapshot delayed/ }).waitFor();
+      await sheet.getByRole('button', { name: /Transfer reviewer.*Snapshot delayed/ }).waitFor();
       remote = { id: 'peer', name: peer.name, state: 'offline', terminatedAgents: [archived] };
       await sheet.getByRole('button', { name: /Transfer reviewer/ }).waitFor({ state: 'hidden' });
       await switcher.waitFor({ state: 'hidden' });

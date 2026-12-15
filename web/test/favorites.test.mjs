@@ -651,6 +651,7 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.ok(await add(b.page).evaluate((button) => button.parentElement.lastElementChild === button));
   const toolbarBeforePreview = await add(b.page).boundingBox();
   const kanbanBeforePreview = await toolbar(b.page).locator('#kanban-trigger').boundingBox();
+  assert.equal(await toggle(b.page).evaluate((button) => button.getClientRects().length), 0);
   await add(b.page).tap();
   assert.equal(await add(b.page).getAttribute('aria-expanded'), 'true');
   assert.equal(await popup(b.page).getAttribute('data-presentation'), 'bottom');
@@ -809,7 +810,10 @@ test('desktop and mobile owners add, open, remove, and resync favorites through 
   assert.equal(await toggle(b.page).getAttribute('aria-expanded'), 'false');
   assert.equal(await toggle(b.page).getAttribute('aria-label'), 'Open right panel');
   assert.deepEqual(await add(b.page).boundingBox(), toolbarBeforePreview);
-  assert.deepEqual(await toolbar(b.page).locator('#kanban-trigger').boundingBox(), kanbanBeforePreview);
+  const kanbanWithPreview = await toolbar(b.page).locator('#kanban-trigger').boundingBox();
+  const previewToggle = await toggle(b.page).boundingBox();
+  const actionGap = await toggle(b.page).evaluate((button) => parseFloat(getComputedStyle(button.parentElement).columnGap));
+  assert.ok(Math.abs(kanbanBeforePreview.x - kanbanWithPreview.x - previewToggle.width - actionGap) < 1);
   await favorite(b.page, manual).tap();
   await b.page.goBack();
   await favorite(b.page, manual).waitFor();

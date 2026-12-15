@@ -34,7 +34,7 @@ export function openContextMenu(event, element, show) {
 
 export function mountSheet(dialog, { root } = {}) {
   const panel = dialog.querySelector('.sheet');
-  const choices = () => [...panel.querySelectorAll('.sheet-row:not(:disabled)')]
+  const choices = () => [...panel.querySelectorAll(':is(.sheet-row, [data-menu-choice]):not(:disabled)')]
     .filter((row) => row.closest('dialog') === dialog && row.getClientRects().length);
   const isPopover = () => dialog.matches(':popover-open');
   const isOpen = () => dialog.open || isPopover();
