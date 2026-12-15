@@ -1369,11 +1369,12 @@ test('each Agent closes after one compact mobile confirmation with task and stat
       assert.equal(requests.length, before);
       if (current.state === 'idle') {
         assert.equal(await confirm.isDisabled(), true);
-        const pendingGeometry = await modal.locator('.sheet-actions').boundingBox();
+        const details = modal.locator('.close-agent-review');
+        const pendingHeight = (await details.boundingBox()).height;
         preview.resolve();
         await modal.getByText('#47 Waiting for review', { exact: true }).waitFor();
         await confirm.and(modal.locator('button:enabled')).waitFor();
-        assert.deepEqual(await modal.locator('.sheet-actions').boundingBox(), pendingGeometry);
+        assert.ok((await details.boundingBox()).height > pendingHeight);
         assert.match(await modal.locator('#close-agent-tasks-heading').textContent(), /Review 1.*To do 14/i);
         const list = modal.locator('.close-agent-tasks');
         assert.equal(await list.locator('li').count(), 15);
@@ -1401,6 +1402,117 @@ test('each Agent closes after one compact mobile confirmation with task and stat
       assert.equal(requests.at(-1).pane, current.pane.key);
     }
   } finally { await page.close(); }
+});
+
+test('Close Executor grows from one loading line to fit its review on desktop and touch', {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const member = { id: 'agent-123456789012345678901234', title: 'Review Executor', state: 'idle',
+    direction: 'fixture-direction', kind: 'codex', canClose: true,
+    pane: { key: '1.2.3.4', pane: '%3', session: '$2', window: '@6' } };
+  const { origin, browser } = await fixture(t, (method) => method === 'catalog'
+    ? { snapshotAvailable: true, agents: [member], sidebar: {} } : {});
+  const empty = { token: 'review-token', state: 'idle', taskCount: 0, executorCount: 0 };
+  const task = (id) => ({ id, state: 'todo', title: 'Open card ' + id });
+  for (const width of [1440, 320, 390]) {
+    const mobile = width < 768;
+    const page = await browser.newPage({ viewport: { width, height: mobile ? 600 : 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block', reducedMotion: 'reduce' });
+    page.setDefaultTimeout(5500);
+    const responses = [];
+    await page.route('**/api/close', async (route) => {
+      assert.equal(route.request().postDataJSON().previewAgent, true);
+      const response = await responses.shift().promise;
+      return route.fulfill(response);
+    });
+    const sheet = page.locator('#overlay');
+    const trigger = page.locator('#groups .item-menu');
+    const details = sheet.locator('.close-agent-review');
+    const pending = details.getByRole('status');
+    const actions = sheet.locator('.sheet-actions');
+    const cancel = actions.getByRole('button', { name: 'Cancel', exact: true });
+    const close = actions.getByRole('button', { name: 'Close Executor', exact: true });
+    const act = (control) => mobile ? control.tap() : control.press('Enter');
+    const measure = () => details.evaluate((review) => {
+      const panel = review.closest('.sheet');
+      return { height: review.clientHeight, content: review.scrollHeight, panel: panel.clientHeight,
+        bottom: panel.getBoundingClientRect().bottom, viewport: innerHeight };
+    });
+    async function openReview() {
+      const response = Promise.withResolvers();
+      responses.push(response);
+      const request = page.waitForRequest('**/api/close');
+      await act(trigger);
+      await act(sheet.getByRole('button', { name: 'Close Executor', exact: true }));
+      await request;
+      await pending.getByText('Checking Agent and tasks…').waitFor();
+      assert.equal(await close.isDisabled(), true);
+      assert.ok(await cancel.evaluate((button) => document.activeElement === button));
+      return response;
+    }
+    const ready = () => close.and(actions.locator(':enabled')).waitFor();
+    const dismiss = async () => {
+      await page.keyboard.press('Escape');
+      await sheet.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement?.matches('#groups .item-menu'));
+    };
+    try {
+      await page.goto(origin + '/agents');
+      let response = await openReview();
+      const loading = await measure();
+      assert.equal(loading.height, Math.round((await pending.boundingBox()).height));
+      assert.ok(loading.height < 30);
+      response.resolve({ json: empty });
+      await ready();
+      const short = await measure();
+      assert.equal(short.height, short.content);
+      assert.ok(short.panel < loading.panel + 50);
+      assert.ok(await cancel.evaluate((button) => document.activeElement === button));
+      await dismiss();
+
+      response = await openReview();
+      response.resolve({ json: { ...empty, taskCount: undefined } });
+      await details.getByText('The task board is unavailable.', { exact: true }).waitFor();
+      assert.ok((await measure()).height > short.height);
+      await dismiss();
+
+      response = await openReview();
+      response.resolve({ json: { ...empty, taskCount: 1, tasks: [task(1)] } });
+      await details.getByText('#1 Open card 1', { exact: true }).waitFor();
+      const single = await measure();
+      assert.ok(single.height > short.height);
+      assert.equal(single.height, single.content);
+      await dismiss();
+
+      response = await openReview();
+      const cards = Array.from({ length: 18 }, (_, index) => task(index + 1));
+      response.resolve({ json: { ...empty, taskCount: cards.length, tasks: cards } });
+      await details.getByText('#18 Open card 18', { exact: true }).waitFor();
+      const long = await measure();
+      assert.ok(long.height > single.height && long.height < long.content);
+      assert.ok(long.bottom <= long.viewport + 1);
+      await details.press('End');
+      await page.waitForFunction(() => document.querySelector('.close-agent-review').scrollTop > 0);
+      await dismiss();
+
+      const late = await openReview();
+      await dismiss();
+      response = await openReview();
+      const oldResponse = page.waitForResponse('**/api/close');
+      late.resolve({ json: { ...empty, taskCount: cards.length, tasks: cards } });
+      await oldResponse;
+      assert.equal(await close.isDisabled(), true);
+      const error = 'Could not check the Executor. ' + 'Try again later. '.repeat(7).trimEnd();
+      response.resolve({ status: 503, json: { error } });
+      await pending.getByText(error, { exact: true }).waitFor();
+      assert.ok((await measure()).height > loading.height);
+      assert.equal(await close.isDisabled(), true);
+      await dismiss();
+    } finally {
+      for (const response of responses) response.resolve({ json: empty });
+      await page.close();
+    }
+  }
 });
 
 test('closing a direction confirms its current Executors and hides only manually closed records', {

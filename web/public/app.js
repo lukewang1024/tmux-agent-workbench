@@ -1456,7 +1456,8 @@ async function showAgentClose(title, machine, payload, action, question) {
   const heading = t(question);
   const target = make('p', 'sheet-target', title + ' · ' + machine);
   const details = make('div', 'close-agent-review');
-  const pending = make('p', 'sheet-copy', t('checkingAgentClose'));
+  const pending = activityStatus(t('checkingAgentClose'));
+  pending.classList.add('close-agent-loading');
   details.append(pending);
   details.tabIndex = 0;
   const cancel = button(t('cancel'), 'secondary', closeSheet);
@@ -1471,7 +1472,10 @@ async function showAgentClose(title, machine, payload, action, question) {
   cancel.focus();
   try { review = await api('/api/close', 'POST', { ...payload, previewAgent: true }); }
   catch (error) {
-    if (pending.isConnected && mainSheet.isOpen) pending.textContent = error.message;
+    if (pending.isConnected && mainSheet.isOpen) {
+      pending.classList.remove('close-agent-loading');
+      pending.textContent = error.message;
+    }
     return;
   }
   if (!pending.isConnected || !mainSheet.isOpen) return;
