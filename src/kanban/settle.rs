@@ -183,8 +183,10 @@ impl ExecutionChecks {
             return Ok(());
         }
         self.next_check = Some(time + CHECK_INTERVAL);
-        if let Some(server) = server {
-            super::continuation::advance_local(paths, server)?;
+        if let Some(server) = server
+            && let Err(error) = super::continuation::advance_local(paths, server)
+        {
+            eprintln!("tmux-agent-workbench: pending follow-ups: {error}");
         }
         if self.last_observation.replace(time).is_some_and(|previous| {
             time.duration_since(previous) > Duration::from_millis(RECENT_ACTIVITY_MS)

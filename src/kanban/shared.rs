@@ -1189,9 +1189,14 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
             deliveries.extend(pending_handoffs(&board, &transfers).map(|notice| json!(notice)));
             let mut pending = json!({ "deliveries": deliveries });
             if let Ok(server) = tmux() {
-                let continuations = continuation::pending(paths, server, true)?;
-                if !continuations.is_empty() {
-                    pending["continuations"] = json!(continuations);
+                match continuation::pending(paths, server, true) {
+                    Ok(continuations) if !continuations.is_empty() => {
+                        pending["continuations"] = json!(continuations);
+                    }
+                    Err(error) => {
+                        eprintln!("tmux-agent-workbench: pending paired follow-ups: {error}")
+                    }
+                    _ => {}
                 }
             }
             Ok(pending)

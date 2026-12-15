@@ -697,7 +697,8 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                 )?;
                 match &target {
                     ContinuationTarget::Ready { pane, .. }
-                        if job.pane.as_ref().is_none_or(|expected| expected == pane) => {}
+                        if job.expires_at > now()
+                            && job.pane.as_ref().is_none_or(|expected| expected == pane) => {}
                     ContinuationTarget::Unavailable { .. } => {
                         return forget(
                             paths,
