@@ -2,9 +2,10 @@ import { AgentRole, agentRole, agentRoleLabel, agentRoleTitle, isDirectionOwner 
 import { parseQuotedPrompt, quotedPrompt, validQuote } from './chat-quote.js?v=WORKBENCH_CACHE_VERSION';
 
 const draftPrefix = 'workbench-chat-v1/draft/';
+const unsentBadgePrefix = 'workbench-chat-v1/unsent-badge/';
 const deliveryPrefix = 'workbench-chat-v1/delivery/';
 const settingsPrefix = 'workbench-chat-v1/settings/';
-const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix].some((prefix) => key.startsWith(prefix));
+const privateStorageKey = (key) => [draftPrefix, deliveryPrefix, settingsPrefix, unsentBadgePrefix].some((prefix) => key.startsWith(prefix));
 
 // Older connectors advertised only machine-wide Codex controls. The explicit
 // conversation contract takes precedence, including an empty capability list.
@@ -256,7 +257,7 @@ export class ChatState {
     if (unsent === this.#unsent.has(key)) return;
     if (unsent) this.#unsent.add(key);
     else this.#unsent.delete(key);
-    this.#onUnsentChange?.();
+    this.#onUnsentChange?.(key);
   }
 
   draft(key) { return this.#drafts.get(key)?.text || ''; }

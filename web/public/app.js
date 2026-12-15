@@ -248,6 +248,8 @@ const selectedTaskStates = new Set();
 const legacyHiddenMachines = new Set();
 let onlyUnsent = false;
 let unsentPaintScheduled = false;
+const unsentBadgeKeys = new Set();
+const unsentBadgePrefix = 'workbench-chat-v1/unsent-badge/';
 let agentTreeMode;
 const expandedTeams = new Set();
 const expandedSessions = new Set();
@@ -713,16 +715,40 @@ function unsentKey(item) {
   return item.sessionRecord || item.terminatedAt || item.exited ? '' : conversationKey(item);
 }
 
+function clearUnsentBadge(key) {
+  unsentBadgeKeys.delete(key);
+  try { localStorage.removeItem(unsentBadgePrefix + key); } catch {}
+}
+
+function rememberedUnsentBadge(key) {
+  try { return unsentBadgeKeys.has(key) || localStorage.getItem(unsentBadgePrefix + key) === '1'; }
+  catch { return unsentBadgeKeys.has(key); }
+}
+
+function rememberUnsentBadge(key) {
+  if (unsentBadgeKeys.has(key)) return;
+  unsentBadgeKeys.add(key);
+  try { localStorage.setItem(unsentBadgePrefix + key, '1'); } catch {}
+}
+
 function showUnsentBadge(key) {
+  if (!key) return false;
+  if (!chatState.hasUnsent(key)) { clearUnsentBadge(key); return false; }
   const foreground = route === 'agents' && active && (opened || !mobile.matches) ? unsentKey(active) : '';
-  return Boolean(key && key !== foreground && chatState.hasUnsent(key));
+  if (key !== foreground) {
+    rememberUnsentBadge(key);
+    return true;
+  }
+  return rememberedUnsentBadge(key);
 }
 
 function matchesUnsent(item) {
   return matchesSelection(selectedAgentStates, item.state) && chatState.hasUnsent(unsentKey(item));
 }
 
-function refreshUnsentAgents() {
+function refreshUnsentAgents(key) {
+  if (key && !chatState.hasUnsent(key)) clearUnsentBadge(key);
+  if (!key) unsentBadgeKeys.clear();
   if (!signedIn || unsentPaintScheduled) return;
   unsentPaintScheduled = true;
   queueMicrotask(() => {
@@ -746,7 +772,9 @@ function promoteChats(nodes) {
       const key = conversationKey(item);
       const target = chatTarget(item);
       const promote = (previous, thread) => {
+        const remembered = previous !== key && chatState.hasUnsent(previous) && rememberedUnsentBadge(previous);
         chatState.promote(previous, key);
+        if (remembered && chatState.hasUnsent(key)) rememberUnsentBadge(key);
         chatSession.promote(previous, key, target, thread);
       };
       promote(recordKey(item), null);

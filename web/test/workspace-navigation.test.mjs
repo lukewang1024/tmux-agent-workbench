@@ -6941,7 +6941,7 @@ test('the conversation switcher aligns Executor roles and shares Sidebar badges 
       assert.equal(await draft.inputValue(), 'Draft for peer');
       await act(switcher);
       const currentReviewer = sheet.getByRole('button', { name: /Transfer reviewer.*Idle/ });
-      assert.equal(await currentReviewer.locator('.record-unsent:not([hidden])').count(), 0);
+      await currentReviewer.locator('.record-unsent:not([hidden])').waitFor();
       await page.keyboard.press('Escape');
       await draft.fill('');
       await act(switcher);
@@ -7915,13 +7915,16 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       await row(worker.title).locator('.record-open').click();
       const input = page.locator('#chat-input');
       assert.equal(await input.inputValue(), 'Saved draft');
-      assert.equal(await badge(worker.title).count(), 0);
+      await badge(worker.title).waitFor();
       await row(pinned.title).locator('.record-open').click();
       await badge(worker.title).waitFor();
-      assert.equal(await badge(pinned.title).count(), 0);
+      await badge(pinned.title).waitFor();
       await row(worker.title).locator('.record-open').click();
       assert.equal(await input.inputValue(), 'Saved draft');
-      assert.equal(await badge(worker.title).count(), 0);
+      await badge(worker.title).waitFor();
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector('#chat-input')?.value === 'Saved draft');
+      await badge(worker.title).waitFor();
       await input.fill('');
       await row(worker.title).waitFor({ state: 'detached' });
       assert.equal(await input.isVisible(), true);
@@ -7930,6 +7933,15 @@ test('Agents show and filter unsent input across pinned and collapsed conversati
       await messages.getByRole('button', { name: 'Has unsent input, 1', exact: true }).click();
       await row(clean.title).waitFor();
       assert.equal(await trigger.getAttribute('data-filtered'), null);
+      await trigger.click();
+      await input.fill('New draft');
+      assert.equal(await badge(worker.title).count(), 0);
+      await row(clean.title).locator('.record-open').click();
+      await badge(worker.title).waitFor();
+      await row(worker.title).locator('.record-open').click();
+      await badge(worker.title).waitFor();
+      await input.fill('');
+      await badge(worker.title).waitFor({ state: 'detached' });
     } finally { await page.close(); }
   }
 });

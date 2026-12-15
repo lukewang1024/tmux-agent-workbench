@@ -400,6 +400,9 @@ test('unsent input follows drafts, failed deliveries, and a promoted conversatio
   assert.equal(restored.hasUnsent(thread), false);
   restored.restore('Unconfirmed');
   assert.equal(restored.hasUnsent(thread), false);
+  storage.setItem('workbench-chat-v1/unsent-badge/' + thread, '1');
+  restored.forget();
+  assert.equal(storage.getItem('workbench-chat-v1/unsent-badge/' + thread), undefined);
 });
 
 test('a restored image delivery matches the saved Codex caption and leaves one history message', () => {
