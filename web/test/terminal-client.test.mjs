@@ -208,3 +208,36 @@ test('active tmux clients fit the pane while preserving window borders and other
   assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '100x35');
   local.watchClose(fixed.watch);
 });
+
+test('terminal fitting resolves inherited session defaults and rejects an unavailable value', { timeout: 25_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-default-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'inherited', '-x', '100', '-y', '35', '/bin/sh');
+  await tmux('set-option', '-g', 'default-size', '137x44');
+  await tmux('set-option', '-u', '-t', 'inherited', 'default-size');
+  assert.equal(await tmux('show-options', '-v', '-t', 'inherited', 'default-size'), '');
+  assert.equal(await tmux('display-message', '-p', '-t', 'inherited', '#{default-size}'), '137x44');
+  await tmux('new-session', '-d', '-s', 'other', '-x', '111', '-y', '37', '/bin/sh');
+  const pane = (await local.panes()).find((entry) => entry.pane === id);
+  const other = await tmux('display-message', '-p', '-t', 'other', '#{window_width}x#{window_height}');
+  const opened = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(opened.watch, 40, 20);
+  assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'), '40x20');
+  assert.equal(await tmux('display-message', '-p', '-t', 'other', '#{window_width}x#{window_height}'), other);
+  const created = await tmux('new-window', '-dPF', '#{window_id}', '-t', 'inherited:', '/bin/sh');
+  assert.equal(await tmux('display-message', '-p', '-t', created, '#{window_width}x#{window_height}'), '137x44');
+  local.watchClose(opened.watch);
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{window_width}x#{window_height}'), '100x35'));
+  const again = await local.watchOpen(pane.key, false, true);
+  const call = local.tmux.bind(local);
+  for (const invalid of ['', '80x']) {
+    local.tmux = (args, ...rest) => args[0] === 'display-message' && args.at(-1) === '#{default-size}' ? Promise.resolve(invalid) : call(args, ...rest);
+    await assert.rejects(local.watchResize(again.watch, 40, 20), /default size could not be verified/);
+    assert.equal(await tmux('display-message', '-p', '-t', id, '#{window_width}x#{window_height}'), '100x35');
+  }
+  local.watchClose(again.watch);
+});

@@ -2950,7 +2950,9 @@ export class LocalNode {
     if (!await this.prepareTerminalClient(watch, pane) || watch.closed) return;
     const windowFormat = '#{W:#{window_id}/#{window_width}/#{window_height}/#{window_active};}';
     const snapshot = (await this.tmux(['display-message', '-p', '-t', pane.session, windowFormat])).trim();
-    const defaultSize = (await this.tmux(['show-options', '-v', '-t', pane.session, 'default-size'])).trim();
+    // The session may inherit its default from the global option. The tmux
+    // format resolves both local and inherited values, just like the guard below.
+    const defaultSize = (await this.tmux(['display-message', '-p', '-t', pane.session, '#{default-size}'])).trim();
     if (!/^\d+x\d+$/.test(defaultSize)) throw new Failure(409, 'The tmux default size could not be verified.');
     const windows = snapshot.split(';').filter(Boolean).map((entry) => {
       const [window, width, height, active] = entry.split('/');
