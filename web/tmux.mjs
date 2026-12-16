@@ -713,10 +713,10 @@ export class LocalNode {
     return pane;
   }
 
-  async verify(target, location = target.pane, sidePanel = false, restoreModes = false) {
+  async verify(target, location = target.pane, sidePanel = false, restoreModes = false, viewer = undefined) {
     let current;
     try {
-      const format = [sidePanel && panelResizeAllowed, restoreModes && terminalFlagsFormat, paneFormat].filter(Boolean).join('|');
+      const format = [sidePanel && (viewer?.exclusive ? this.exclusivePanelResizeAllowed(viewer) : panelResizeAllowed), restoreModes && terminalFlagsFormat, paneFormat].filter(Boolean).join('|');
       const fields = (await this.tmux(['display-message', '-p', '-t', location, format])).trimEnd().split('|');
       const panelResizable = sidePanel && fields.shift() === '1';
       const flags = restoreModes && fields.splice(0, terminalFlags.length);
@@ -2626,7 +2626,7 @@ export class LocalNode {
   }
 
   async screen(watch, current, includeHistory = false) {
-    current ??= await this.verify(watch.pane, undefined, true, true);
+    current ??= await this.verify(watch.pane, undefined, true, true, watch);
     const capture = ['capture-pane', '-p', '-e', '-t', current.pane];
     let text;
     let captureSeq;
@@ -2678,12 +2678,14 @@ export class LocalNode {
   async watchOpen(key, sidePanel, exclusive = false) {
     if (this.watches.size >= 20) throw new Failure(429, 'Too many open terminals.');
     const pane = await this.pane(key);
+    let requiresActiveSize = false;
     if (exclusive) {
       const version = (await this.tmux(['display-message', '-p', '#{version}'])).trim();
       if (!tmuxVersionAtLeast(version, 3, 2)) {
         throw new Failure(409, 'This tmux version cannot attach a safe observer. Update tmux to 3.2 or newer.', 'terminal_version_unsupported');
       }
       exclusive = supportsTerminalClientVersion(version);
+      requiresActiveSize = exclusive && !tmuxVersionAtLeast(version, 3, 8);
     }
     if (exclusive) {
       let attached;
@@ -2766,6 +2768,7 @@ export class LocalNode {
           throw new Failure(409, 'This tmux Session is already being viewed. Close the other terminal view and try again.', 'terminal_view_busy');
         }
         watch.exclusive = true;
+        watch.requiresActiveSize = requiresActiveSize;
         watch.clientName = client[1];
       }
       return { watch: id, ...await this.screen(watch, undefined, true), ...(watch.exclusive && { exclusiveView: true }) };
@@ -2806,7 +2809,7 @@ export class LocalNode {
     let panelResizable;
     if (Date.now() - watch.checked >= 1200) {
       watch.checked = Date.now();
-      const current = await this.verify(watch.pane, undefined, true, true);
+      const current = await this.verify(watch.pane, undefined, true, true, watch);
       const changed = current.rows !== watch.pane.rows || current.cols !== watch.pane.cols
         || current.terminalMode !== watch.pane.terminalMode;
       if (current.panelResizable !== watch.pane.panelResizable) panelResizable = current.panelResizable;
@@ -2858,8 +2861,12 @@ export class LocalNode {
   terminalClientGuard(watch) {
     const [server, start, pane, process] = watch.pane.key.split('.');
     const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-    const identity = `#{==:#{pid}/#{start_time}/#{pane_id}/#{pane_pid},${server}/${start}/%${pane}/${process}}`;
+    const identity = `#{==:#{pid}/#{start_time}/#{s/^%//:pane_id}/#{pane_pid},${server}/${start}/${pane}/${process}}`;
     return `#{&&:${ownClient},${identity}}`;
+  }
+
+  exclusivePanelResizeAllowed(watch) {
+    return `#{&&:#{&&:#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}},#{!=:#{window-size},manual}},${this.terminalClientGuard(watch)}}`;
   }
 
   async guardedTerminalCommand(watch, pane, command) {
@@ -2903,7 +2910,7 @@ export class LocalNode {
   }
 
   async prepareTerminalClient(watch, pane) {
-    if (watch.restoreHook) return;
+    if (watch.restoreHook) return true;
     const pid = watch.stream.pid;
     if (!Number.isSafeInteger(pid) || pid < 1 || !/^client-\d+$/.test(watch.clientName || '')) {
       throw new Failure(409, 'The terminal client identity could not be verified. Reopen it.');
@@ -2915,24 +2922,33 @@ export class LocalNode {
     const token = secret();
     const policy = (await this.tmux(['show-options', '-wqv', '-t', pane.window, 'window-size'])).trim();
     const effective = policy || (await this.tmux(['show-options', '-gv', 'window-size'])).trim();
+    const originalSize = (await this.tmux(['display-message', '-p', '-t', pane.pane, '#{window_width}x#{window_height}'])).trim();
+    if (!/^\d+x\d+$/.test(originalSize)) throw new Failure(409, 'The original tmux window size could not be verified.');
+    const [originalWidth, originalHeight] = originalSize.split('x').map(Number);
     if (!['largest', 'smallest', 'manual', 'latest'].includes(effective)) throw new Failure(409, 'The tmux window size policy is unavailable.');
+    if (effective === 'manual') { watch.checked = 0; return false; }
     const restorePolicy = policy ? `set-option -w -t ${pane.window} window-size ${policy}` : `set-option -wu -t ${pane.window} window-size`;
     const unchanged = `#{&&:#{==:#{${ownerOption}},${token}},#{&&:#{==:#{window_width}x#{window_height},#{${sizeOption}}},#{&&:#{==:#{session_attached},0},#{==:#{window-size},${effective}}}}}`;
-    const restore = `resize-window -t ${pane.window} -x ${pane.cols} -y ${pane.rows} ; ${restorePolicy}`;
+    const restore = `resize-window -t ${pane.window} -x ${originalWidth} -y ${originalHeight} ; ${restorePolicy}`;
     const cleanup = `set-hook -u -t ${tmuxArg(pane.session)} ${hookName} ; if-shell -F -t ${pane.pane} ${tmuxArg(unchanged)} ${tmuxArg(restore)} ; set-option -pqu -t ${pane.pane} ${ownerOption} ; set-option -pqu -t ${pane.pane} ${sizeOption}`;
     const hook = `if-shell -F ${tmuxArg(`#{==:#{hook_client},${watch.clientName}}}`)} ${tmuxArg(cleanup)}`;
     const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${pid}},o,c},}}}`;
-    const guard = `#{&&:${panelResizeAllowed},#{&&:${ownClient},#{&&:#{==:#{${ownerOption}},},#{==:#{${hookName}},}}}}`;
-    const install = `set-hook -t ${tmuxArg(pane.session)} ${hookName} ${tmuxArg(hook)} ; set-option -p -t ${pane.pane} ${ownerOption} ${token} ; set-option -p -t ${pane.pane} ${sizeOption} ${pane.cols}x${pane.rows}`;
+    const guard = `#{&&:${panelResizeAllowed},#{&&:${ownClient},#{&&:#{==:#{${ownerOption}},},#{&&:#{==:#{${hookName}},},#{&&:#{==:#{window_width}x#{window_height},${originalSize}},#{==:#{window-size},${effective}}}}}}}`;
+    const install = `set-hook -t ${tmuxArg(pane.session)} ${hookName} ${tmuxArg(hook)} ; set-option -p -t ${pane.pane} ${ownerOption} ${token} ; set-option -p -t ${pane.pane} ${sizeOption} ${originalSize}`;
     await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, install]);
     const owner = (await this.tmux(['show-options', '-pqv', '-t', pane.pane, ownerOption])).trim();
-    if (owner !== token) throw new Failure(409, 'The tmux Session is in use or its size cannot be safely restored.', 'terminal_view_busy');
+    if (owner !== token) {
+      const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
+      const current = await this.verify(watch.pane, undefined, true, true, watch);
+      if (own === '1' && !current.panelResizable) { watch.checked = 0; return false; }
+      throw new Failure(409, 'The tmux Session is in use or its size cannot be safely restored.', 'terminal_view_busy');
+    }
     watch.restoreHook = { token, ownerOption, sizeOption, hookName };
+    return true;
   }
 
   async resizeTerminalClient(watch, pane, cols, rows) {
-    await this.prepareTerminalClient(watch, pane);
-    if (watch.closed) return;
+    if (!await this.prepareTerminalClient(watch, pane) || watch.closed) return;
     const windowFormat = '#{W:#{window_id}/#{window_width}/#{window_height}/#{window_active};}';
     const snapshot = (await this.tmux(['display-message', '-p', '-t', pane.session, windowFormat])).trim();
     const defaultSize = (await this.tmux(['show-options', '-v', '-t', pane.session, 'default-size'])).trim();
@@ -2947,20 +2963,29 @@ export class LocalNode {
     if (!windows.length || !windows.some((window) => window.active) || !windows.some((window) => window.window === pane.window)) {
       throw new Failure(409, 'The tmux Session changed. Reopen the terminal.');
     }
+    const target = windows.find((window) => window.window === pane.window);
+    const extraWidth = Number(target.width) - pane.cols;
+    const extraHeight = Number(target.height) - pane.rows;
+    if (extraWidth < 0 || extraWidth > 10 || extraHeight < 0 || extraHeight > 10) {
+      throw new Failure(409, 'The tmux window layout changed. Reopen the terminal.');
+    }
+    const windowCols = cols + extraWidth;
+    const windowRows = rows + extraHeight;
     windows.sort((a, b) => Number(b.active) - Number(a.active));
     const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-    const guard = `#{&&:${panelResizeAllowed},#{&&:${ownClient},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}`;
+    const guard = `#{&&:${this.exclusivePanelResizeAllowed(watch)},#{&&:${ownClient},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}`;
     const preserve = windows.map(({ window, width, height }) => `refresh-client -t ${watch.clientName} -C ${window}:${width}x${height}`);
-    const resize = `set-option -p -t ${pane.pane} ${watch.restoreHook.sizeOption} ${cols}x${rows} ; refresh-client -t ${watch.clientName} -C ${pane.window}:${cols}x${rows}`;
+    const resize = `set-option -p -t ${pane.pane} ${watch.restoreHook.sizeOption} ${windowCols}x${windowRows} ; refresh-client -t ${watch.clientName} -C ${pane.window}:${windowCols}x${windowRows}`;
     const ok = 'WORKBENCH_VIEW_RESIZED';
-    const commands = [...preserve, `refresh-client -t ${watch.clientName} -C ${defaultSize}`, resize, `display-message -p ${ok}`].join(' ; ');
+    const commands = [...preserve, `refresh-client -t ${watch.clientName} -C ${defaultSize}`,
+      ...(watch.requiresActiveSize ? [`refresh-client -t ${watch.clientName} -f !ignore-size`] : []), resize, `display-message -p ${ok}`].join(' ; ');
     const result = await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, commands, 'display-message -p WORKBENCH_VIEW_BUSY']);
     if (!result.includes(ok)) {
       // A split or linked window can appear after the initial check. Keep the
       // view open if this client still owns the session; the next read will
       // report that fitting is unavailable. Other clients remain a conflict.
       const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
-      const current = await this.verify(watch.pane, undefined, true, true);
+      const current = await this.verify(watch.pane, undefined, true, true, watch);
       if (own === '1' && !current.panelResizable) { watch.checked = 0; return; }
       throw new Failure(409, 'The tmux Session changed or another client attached. Reopen the terminal.', 'terminal_view_busy');
     }
@@ -2991,7 +3016,7 @@ export class LocalNode {
       } else throw new Failure(409, 'This screen does not support interactive scrolling.');
       const [server, start, pane, process] = watch.pane.key.split('.');
       const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-      const identity = `#{==:#{pid}/#{start_time}/#{pane_id}/#{pane_pid},${server}/${start}/%${pane}/${process}}`;
+      const identity = `#{==:#{pid}/#{start_time}/#{s/^%//:pane_id}/#{pane_pid},${server}/${start}/${pane}/${process}}`;
       const modes = `#{==:#{alternate_on}/#{mouse_standard_flag}/#{mouse_button_flag}/#{mouse_all_flag}/#{mouse_sgr_flag}/${target.terminalMode || ''},${alternate}/${standard}/${drag}/${move}/${sgr}/#{pane_mode}}`;
       const guard = `#{&&:${ownClient},#{&&:${identity},${modes}}}`;
       const result = await this.tmux(['if-shell', '-F', '-t', target.pane, guard,
@@ -3004,7 +3029,7 @@ export class LocalNode {
 
   async watchResize(id, cols, rows) {
     const watch = this.watchFor(id);
-    const pane = await this.verify(watch.pane, undefined, true);
+    const pane = await this.verify(watch.pane, undefined, true, false, watch);
     if (!Number.isInteger(cols) || !Number.isInteger(rows)
          || cols < 24 || cols > 360 || rows < 6 || rows > 160) return {};
     if (watch.exclusive) {

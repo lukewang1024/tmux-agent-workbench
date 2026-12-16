@@ -159,3 +159,34 @@ test('an unsupported real tmux is rejected before attaching', { timeout: 15_000 
   assert.equal(await old('display-message', '-p', '-t', 'fixture', '#{session_attached}'), '0');
   assert.equal(await old('display-message', '-p', '-t', 'fixture', '#{window_width}x#{window_height}'), '100x35');
 });
+
+test('active tmux clients fit the pane while preserving window borders and other windows', { timeout: 20_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-active-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const paneId = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh');
+  const window = await tmux('display-message', '-p', '-t', paneId, '#{window_id}');
+  await tmux('set-option', '-w', '-t', window, 'pane-border-status', 'top');
+  const other = await tmux('new-window', '-dPF', '#{window_id}', '-t', 'fixture:', '/bin/sh');
+  await tmux('resize-window', '-t', other, '-x', '120', '-y', '40');
+  const pane = (await local.panes()).find((entry) => entry.pane === paneId);
+  assert.equal(pane.rows, 34);
+  const opened = await local.watchOpen(pane.key, false, true);
+  local.watches.get(opened.watch).requiresActiveSize = true;
+  await local.watchResize(opened.watch, 40, 20);
+  assert.equal(await tmux('display-message', '-p', '-t', paneId, '#{pane_width}x#{pane_height}|#{window_width}x#{window_height}'), '40x20|40x21');
+  assert.equal(await tmux('display-message', '-p', '-t', other, '#{window_width}x#{window_height}'), '120x40');
+  local.watchClose(opened.watch);
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', paneId, '#{window_width}x#{window_height}|#{pane_height}'), '100x35|34'));
+  assert.equal(await tmux('show-options', '-wqv', '-t', window, 'window-size'), '');
+  assert.equal(await tmux('display-message', '-p', '-t', other, '#{window_width}x#{window_height}'), '120x40');
+  await tmux('set-option', '-w', '-t', window, 'window-size', 'manual');
+  const fixed = await local.watchOpen(pane.key, false, true);
+  assert.equal(fixed.panelResizable, false, 'a user-fixed window must stay fixed');
+  await local.watchResize(fixed.watch, 50, 20);
+  assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '100x35');
+  local.watchClose(fixed.watch);
+});

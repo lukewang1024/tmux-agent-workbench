@@ -349,7 +349,7 @@
     "terminalWidthBusy": "Input is being released by another device. Swipe to view and try again shortly.",
     "terminalWidthTakeControl": "Another device controls input. Swipe to view, or take control to fit this terminal.",
     "terminalWidthUnavailable": "This machine cannot safely fit this terminal. Swipe to view it, or update Workbench on this machine.",
-    "terminalWidthShared": "This window is shared or split. Swipe to view it; detach other clients or move this pane to its own window to fit.",
+    "terminalWidthShared": "This window is shared or split, or its size is fixed. Swipe to view it; detach other clients or move this pane to its own window to fit.",
     "terminalWidthEnableInput": "Enable input to fit this terminal to your screen. Swipe to view it in the meantime.",
     "terminalText": "Type terminal input",
     "terminalCommand": "Command",

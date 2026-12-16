@@ -349,7 +349,7 @@
     "terminalWidthBusy": "其他设备正在释放输入。可先滑动查看，稍后重试。",
     "terminalWidthTakeControl": "其他设备正在控制输入。可滑动查看，或接管输入以适配终端。",
     "terminalWidthUnavailable": "此机器暂不能安全适配该终端。可滑动查看，或更新此机器上的 Workbench。",
-    "terminalWidthShared": "此窗口正在共享或包含多个窗格。可滑动查看；断开其他客户端或将此窗格移至独立窗口后可适配。",
+    "terminalWidthShared": "此窗口正在共享、包含多个窗格或已固定尺寸。可滑动查看；断开其他客户端或将此窗格移至独立窗口后可适配。",
     "terminalWidthEnableInput": "启用输入后可将终端适配屏幕；现在可滑动查看。",
     "terminalText": "输入终端文字",
     "terminalCommand": "输入命令",
