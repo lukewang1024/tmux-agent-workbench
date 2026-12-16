@@ -5151,7 +5151,11 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   });
   await mobile.links.tap();
   await mobile.sheet.getByRole('link', { name: preview, exact: true }).tap();
-  await phone.getByRole('tab', { name: 'docs.github.com', selected: true }).waitFor();
+  const compact = phone.locator('#link-tab-trigger');
+  if (await compact.isVisible()) {
+    await compact.getByText('docs.github.com', { exact: true }).waitFor();
+    assert.equal(await compact.locator('.link-tab-kind use').getAttribute('href'), '#icon-link');
+  } else await phone.getByRole('tab', { name: 'docs.github.com', selected: true }).waitFor();
   assert.equal(await phone.locator('#open-link-browser').getAttribute('href'), preview);
   await phone.close();
 });
