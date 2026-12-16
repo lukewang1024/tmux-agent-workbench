@@ -36,6 +36,22 @@ test('exclusive tmux client resizes only its window and restores size after disc
   assert.equal(await tmux('display-message', '-p', '-t', other, '#{window_width}x#{window_height}'), '120x40');
   const created = await tmux('new-window', '-dPF', '#{window_id}', '-t', 'fixture:', '/bin/sh');
   assert.equal(await tmux('display-message', '-p', '-t', created, '#{window_width}x#{window_height}'), '130x42');
+  const originalTmux = local.tmux.bind(local);
+  let sibling;
+  local.tmux = async (args, ...rest) => {
+    if (!sibling && args[0] === 'if-shell' && args.some((arg) => String(arg).includes('WORKBENCH_VIEW_RESIZED'))) {
+      sibling = await tmux('split-window', '-dPF', '#{pane_id}', '-t', paneId, '/bin/sh');
+    }
+    return originalTmux(args, ...rest);
+  };
+  await local.watchResize(opened.watch, 48, 20);
+  assert.ok(sibling, 'the split must occur between the size check and the guarded tmux command');
+  local.tmux = originalTmux;
+  await local.watchResize(opened.watch, 48, 20);
+  const splitFrame = await local.watchRead(opened.watch, opened.seq);
+  assert.equal(splitFrame.panelResizable, false, 'a new split must keep the viewer open and report the fit limit');
+  assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '40x20');
+  await tmux('kill-pane', '-t', sibling);
   local.watchClose(opened.watch);
   await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '100x35'), { timeout: 5000, interval: 50 });
   assert.equal(await tmux('show-options', '-wqv', '-t', window, 'window-size'), '');

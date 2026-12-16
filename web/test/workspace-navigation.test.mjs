@@ -5106,8 +5106,11 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow[0]);
   await waitForFit();
   assert.deepEqual(await page.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 1560, height: 900 });
+  const fullscreenCols = await page.evaluate(() => window.testTerminal.cols);
   await actions.getByRole('button', { name: 'Exit full screen' }).click();
-  await page.waitForFunction(([cols, rows]) => window.testTerminal.cols === cols && window.testTerminal.rows === rows, narrow);
+  await page.waitForFunction((cols) => window.testTerminal.cols < cols, fullscreenCols);
+  await waitForFit();
+  await t.waitFor(async () => assert.deepEqual(await webGeometry(), await geometry()));
   assert.equal(await tmux('show-options', '-wqv', '-t', first.window, 'window-size'), '');
   await terminal.locator('[data-terminal-form] input').fill('history');
   await terminal.locator('[data-terminal-form] button[type="submit"]').click();
@@ -6536,6 +6539,10 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await desktop.locator('#toggle-link-panel[data-tool-pending]').click();
     await screen(desktop).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#toggle-link-panel').tap();
+    await toolPanel(phone).getByText(/already open on another client/i).waitFor();
+    await desktop.locator('#close-link-panel').click();
+    await desktop.locator('#link-panel').waitFor({ state: 'hidden' });
+    await toolPanel(phone).getByRole('button', { name: /Retry/i }).tap();
     await screen(phone).getByText('Password:', { exact: false }).waitFor();
     await phone.locator('#link-panel #link-tabs .link-tab-close').tap();
     await toolPanel(phone).waitFor({ state: 'detached' });
@@ -6550,7 +6557,6 @@ test('an interactive inspect pane opens in its own conversation and accepts hidd
     await input.fill(testInput);
     await toolPanel(phone).getByRole('button', { name: 'Send', exact: true }).tap();
     await screen(phone).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
-    await screen(desktop).getByText('Accepted. Waiting for shortcut keys.', { exact: false }).waitFor();
     assert.equal(await readFile(receipt, 'utf8'), 'accepted');
     assert.equal((await tmux('capture-pane', '-pt', paneId)).includes(testInput), false);
     assert.equal((await tmux('capture-pane', '-pt', owner)).includes(testInput), false);

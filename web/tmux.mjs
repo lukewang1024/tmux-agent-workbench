@@ -2955,7 +2955,15 @@ export class LocalNode {
     const ok = 'WORKBENCH_VIEW_RESIZED';
     const commands = [...preserve, `refresh-client -t ${watch.clientName} -C ${defaultSize}`, resize, `display-message -p ${ok}`].join(' ; ');
     const result = await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, commands, 'display-message -p WORKBENCH_VIEW_BUSY']);
-    if (!result.includes(ok)) throw new Failure(409, 'The tmux Session changed or another client attached. Reopen the terminal.', 'terminal_view_busy');
+    if (!result.includes(ok)) {
+      // A split or linked window can appear after the initial check. Keep the
+      // view open if this client still owns the session; the next read will
+      // report that fitting is unavailable. Other clients remain a conflict.
+      const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
+      const current = await this.verify(watch.pane, undefined, true, true);
+      if (own === '1' && !current.panelResizable) { watch.checked = 0; return; }
+      throw new Failure(409, 'The tmux Session changed or another client attached. Reopen the terminal.', 'terminal_view_busy');
+    }
     watch.checked = 0;
   }
 
@@ -3000,7 +3008,12 @@ export class LocalNode {
     if (!Number.isInteger(cols) || !Number.isInteger(rows)
          || cols < 24 || cols > 360 || rows < 6 || rows > 160) return {};
     if (watch.exclusive) {
-      if (!pane.panelResizable) throw new Failure(409, 'This tmux Session is shared or has multiple Panes. Its size cannot be changed safely.', 'terminal_view_busy');
+      if (!pane.panelResizable) {
+        const own = (await this.tmux(['display-message', '-p', '-t', pane.pane, this.terminalClientGuard(watch)])).trim();
+        if (own !== '1') throw new Failure(409, 'Another client attached or this terminal changed. Reopen it.', 'terminal_view_busy');
+        watch.checked = 0;
+        return {};
+      }
       if (pane.cols !== cols || pane.rows !== rows) await this.resizeTerminalClient(watch, pane, cols, rows);
       return {};
     }
