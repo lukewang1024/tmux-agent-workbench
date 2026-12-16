@@ -246,6 +246,25 @@ export class TerminalView {
     const fit = new window.FitAddon.FitAddon();
     const current = { key, node, pane, xterm, fit, magnification: 1, writable: false, ready: false, modifiers: {} };
     this.#current = current;
+    const overlay = document.createElement('div');
+    overlay.className = 'terminal-initial';
+    const spinner = document.createElement('span');
+    spinner.className = 'operation-pending';
+    spinner.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.setAttribute('role', 'status');
+    label.textContent = this.#options.translate('terminalFitting');
+    const show = document.createElement('button');
+    show.type = 'button';
+    show.className = 'row-action';
+    show.textContent = this.#options.translate('terminalShowCurrentSize');
+    show.hidden = true;
+    current.initial = { overlay, spinner, label, show, written: false };
+    show.addEventListener('click', () => this.#finishInitial(current));
+    overlay.append(spinner, label, show);
+    this.#screen.setAttribute('data-initializing', '');
+    this.#screen.setAttribute('aria-busy', 'true');
+    this.#screen.append(overlay);
     xterm.loadAddon(fit);
     xterm.loadAddon(new window.UnicodeGraphemesAddon.UnicodeGraphemesAddon());
     // tmux answers CSI 6 n itself, but also includes the query in control-mode output.
@@ -397,6 +416,9 @@ export class TerminalView {
     this.#fullscreen(false);
     this.#fitButton.hidden = true;
     this.#screen.removeAttribute('data-zoomed');
+    this.#screen.removeAttribute('data-initializing');
+    this.#screen.removeAttribute('aria-busy');
+    if (current.initial) { clearTimeout(current.initial.timer); cancelAnimationFrame(current.initial.frame); }
     this.#selectedText = '';
     this.#copyButton.hidden = true;
     this.#screen.removeAttribute('data-fixed-grid');
@@ -437,6 +459,16 @@ export class TerminalView {
     current.panelResizable = undefined;
     current.control = current.canControl = undefined;
     current.requestedSize = undefined;
+    if (current.initial) {
+      clearTimeout(current.initial.timer);
+      cancelAnimationFrame(current.initial.frame);
+      current.initial.timer = current.initial.frame = undefined;
+      current.initial.written = false;
+      current.initial.overlay.hidden = false;
+      current.initial.spinner.hidden = false;
+      current.initial.show.hidden = true;
+      current.initial.label.textContent = this.#options.translate('terminalFitting');
+    }
     this.#paint('connecting');
     const url = new URL('/api/terminal', location.href);
     url.search = new URLSearchParams({ node: current.node, pane: current.pane.key, control: '1', exclusive: '1' });
@@ -460,6 +492,10 @@ export class TerminalView {
           current.viewBusy = true;
           this.#widthHint.hidden = false;
           this.#widthHint.textContent = this.#options.translate(packet.code === 'terminal_version_unsupported' ? 'terminalVersionUnsupported' : 'terminalViewBusy');
+          if (current.initial) {
+            current.initial.spinner.hidden = true;
+            current.initial.overlay.hidden = true;
+          }
           this.#retryView.hidden = false;
           current.socket.close(4009, 'Terminal view occupied');
           return;
@@ -501,6 +537,18 @@ export class TerminalView {
         current.xterm.write(decode(packet.initial), () => {
           if (this.#current !== current || current.socket !== socket || !current.ready) return;
           current.viewport.layoutChanging();
+          if (current.initial) {
+            current.initial.written = true;
+            if (!current.initial.timer && current.initial.show.hidden) current.initial.timer = setTimeout(() => {
+              if (this.#current !== current || !current.initial) return;
+              current.initial.timer = undefined;
+              if (current.ready) {
+                current.initial.label.textContent = this.#options.translate('terminalFittingSlow');
+                current.initial.show.hidden = false;
+              }
+            }, 3000);
+            this.#scheduleFit(current);
+          }
           if (this.#links) this.#links.disabled = false;
         });
         this.#paint(current.writable ? 'inputEnabled' : 'watching');
@@ -535,6 +583,11 @@ export class TerminalView {
       current.writable = current.ready = current.taking = false;
       current.control = undefined;
       current.xterm.options.disableStdin = true;
+      if (current.initial && !current.viewBusy) {
+        current.initial.spinner.hidden = true;
+        current.initial.show.hidden = true;
+        current.initial.label.textContent = this.#options.translate('disconnected');
+      }
       this.#paint('disconnected');
       this.#scheduleFit(current);
       if (event.code === 4001) this.#options.requirePasskey();
@@ -591,6 +644,34 @@ export class TerminalView {
     const current = this.#current;
     const color = current?.ready ? this.#options.agentColor(current.node, current.pane) : '';
     this.#control.style.setProperty('--state-color', color);
+  }
+
+  #finishInitial(current) {
+    if (this.#current !== current || !current.initial) return;
+    clearTimeout(current.initial.timer);
+    cancelAnimationFrame(current.initial.frame);
+    current.initial.overlay.remove();
+    current.initial = undefined;
+    this.#screen.removeAttribute('data-initializing');
+    this.#screen.removeAttribute('aria-busy');
+  }
+
+  #revealInitial(current, dimensions) {
+    const initial = current.initial;
+    if (!initial?.written || initial.frame) return;
+    const width = this.#screen.clientWidth, height = this.#screen.clientHeight;
+    initial.frame = requestAnimationFrame(() => {
+      initial.frame = requestAnimationFrame(() => {
+        initial.frame = undefined;
+        if (this.#current !== current || current.initial !== initial || !current.ready) return;
+        if (width !== this.#screen.clientWidth || height !== this.#screen.clientHeight
+            || (dimensions && (dimensions.cols !== current.xterm.cols || dimensions.rows !== current.xterm.rows))) {
+          this.#scheduleFit(current);
+          return;
+        }
+        this.#finishInitial(current);
+      });
+    });
   }
 
   #scheduleFit(current) {
@@ -742,10 +823,11 @@ export class TerminalView {
     }
     if (fixedMobile || awaitingMobileResize) this.#sizeZoomSurface(current);
     const dimensions = canResize && current.fitTarget;
-    if (!dimensions) return;
+    if (!dimensions) { this.#revealInitial(current); return; }
     const { cols, rows } = dimensions;
     const size = cols + 'x' + rows;
-    if (size === current.requestedSize || (cols === xterm.cols && rows === xterm.rows)) return;
+    if (cols === xterm.cols && rows === xterm.rows) { this.#revealInitial(current, dimensions); return; }
+    if (size === current.requestedSize) return;
     current.resizeTimer = setTimeout(() => {
       if (this.#current === current && this.#send({ type: 'resize', cols, rows })) {
         current.requestedSize = size;

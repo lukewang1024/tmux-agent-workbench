@@ -9469,3 +9469,154 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
     } finally { await page.close(); }
   }
 });
+
+test('Sessions and Agent previews reveal the first terminal frame at the real tmux size', { skip: !playwright, timeout: 60_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-initial-frame-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh', '-i');
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const title = 'Initial terminal fixture';
+  const session = { id: pane.session, title, pane, windows: [{ id: pane.window, index: pane.windowIndex, title, panes: [pane] }] };
+  const agent = { id: 'fixture', title, kind: 'claude', state: 'idle', chat: true, conversation: 'terminal', pane };
+  const original = local.request.bind(local);
+  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  const { origin, browser } = await fixture(t, undefined, { local });
+  for (const side of [false, true]) for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+      } }));
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }] } }));
+      await page.goto(origin + (side ? '/agents' : '/sessions'));
+      await page.locator('#groups').getByText(title, { exact: true }).click();
+      await page.evaluate(() => {
+        window.initialFrames = [];
+        window.captureInitial = true;
+        const frame = () => {
+          if (!window.captureInitial) return;
+          const xterm = window.testTerminal;
+          if (xterm?.element) window.initialFrames.push({ cols: xterm.cols, rows: xterm.rows,
+            visibility: getComputedStyle(xterm.element).visibility, font: xterm.options.fontSize });
+          requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+      });
+      if (side && !await page.locator('#chat-header-terminal').isVisible()) {
+        await page.locator('#chat-menu').filter({ visible: true }).first().click();
+        await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+      } else if (side) await page.locator('#chat-header-terminal').click();
+      if (!side) await page.locator('#groups .pane-row').click();
+      const screen = side ? page.locator('#link-panel .terminal-screen') : page.locator('#term-screen');
+      await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+      await page.waitForTimeout(250);
+      const expected = await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}');
+      const frames = await page.evaluate(() => { window.captureInitial = false; return window.initialFrames; });
+      const shown = frames.filter((frame) => frame.visibility === 'visible');
+      assert.ok(frames.some((frame) => frame.visibility === 'hidden'), 'initial grid stays hidden while size is pending');
+      assert.ok(shown.length && shown.every((frame) => `${frame.cols}x${frame.rows}` === expected && frame.font >= (side ? 13.9 : 12.9)), JSON.stringify({ side, mobile, expected, shown }));
+      assert.equal(await screen.getAttribute('aria-busy'), null);
+      assert.ok(await screen.evaluate((element) => element.classList.contains('scrollable')));
+    } finally { await page.close(); }
+    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'), { timeout: 5000, interval: 50 });
+  }
+});
+
+test('a delayed initial resize offers the actual grid and old nodes remain readable', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35, windowName: 'Delayed', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Delayed initial fixture', pane, windows: [{ id: pane.window, index: 1, title: 'Delayed', panes: [pane] }] };
+  for (const oldNode of [false, true]) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    try {
+      const resizes = [];
+      let terminalSocket;
+      await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+      } }));
+      await page.routeWebSocket('**/api/terminal?*', (socket) => {
+        terminalSocket = socket;
+        socket.send(JSON.stringify({ initial: Buffer.from('Readable screen').toString('base64'), cols: 100, rows: 35,
+          panelResizable: !oldNode, ...(!oldNode && { exclusiveView: true }), writable: false }));
+        socket.onMessage((message) => { const packet = JSON.parse(message); if (packet.type === 'resize') resizes.push(packet); });
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+      await page.goto(origin + '/sessions');
+      await page.locator('#groups').getByText(session.title, { exact: true }).click();
+      await page.locator('#groups .pane-row').click();
+      const screen = page.locator('#term-screen');
+      if (oldNode) {
+        await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+        assert.deepEqual(resizes, []);
+        assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), true);
+        assert.equal(await screen.evaluate((element) => getComputedStyle(element).scrollbarWidth), 'thin');
+        const colors = await screen.evaluate((element) => {
+          const bar = element.querySelector('.xterm-scrollable-element > .scrollbar');
+          const slider = bar?.querySelector('.slider');
+          const probe = document.createElement('span');
+          probe.style.backgroundColor = 'var(--scrollbar-thumb)';
+          element.append(probe);
+          const result = { track: bar && getComputedStyle(bar).backgroundColor,
+            thumb: slider && getComputedStyle(slider).backgroundColor, expected: getComputedStyle(probe).backgroundColor };
+          probe.remove();
+          return result;
+        });
+        assert.equal(colors.track, 'rgba(0, 0, 0, 0)');
+        assert.equal(colors.thumb, colors.expected, 'xterm uses the shared scrollbar thumb');
+      } else {
+        await t.waitFor(() => assert.ok(resizes.length));
+        const stale = resizes[0];
+        await page.setViewportSize({ width: 700, height: 390 });
+        await t.waitFor(() => assert.ok(resizes.some((size) => size.cols !== stale.cols)), { timeout: 5000, interval: 50 });
+        terminalSocket.send(JSON.stringify({ initial: Buffer.from('Readable screen').toString('base64'), cols: stale.cols, rows: stale.rows, panelResizable: true }));
+        await page.waitForTimeout(150);
+        assert.equal(await screen.getAttribute('aria-busy'), 'true');
+        assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'hidden', 'stale resize acknowledgement must not reveal the old grid after rotation');
+        await screen.getByRole('button', { name: 'Show current size' }).waitFor();
+        await screen.getByRole('button', { name: 'Show current size' }).tap();
+        await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+        assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'visible');
+      }
+    } finally { await page.close(); }
+  }
+});
+
+test('an initial disconnect keeps the placeholder until the retried grid is ready', { skip: !playwright, timeout: 20_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35, windowName: 'Reconnect', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Reconnect fixture', pane, windows: [{ id: pane.window, index: 1, title: 'Reconnect', panes: [pane] }] };
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  let connections = 0;
+  try {
+    await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+      Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+    } }));
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      const attempt = ++connections;
+      socket.send(JSON.stringify({ initial: Buffer.from('Reconnect screen').toString('base64'), cols: 100, rows: 35,
+        panelResizable: true, exclusiveView: true, writable: false }));
+      socket.onMessage((message) => {
+        const packet = JSON.parse(message);
+        if (packet.type === 'resize' && attempt > 1) socket.send(JSON.stringify({ initial: Buffer.from('Reconnect screen').toString('base64'),
+          cols: packet.cols, rows: packet.rows, panelResizable: true }));
+      });
+      if (attempt === 1) setTimeout(() => socket.close({ code: 1000, reason: 'test reconnect' }), 250);
+    });
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+    await page.goto(origin + '/sessions');
+    await page.locator('#groups').getByText(session.title, { exact: true }).click();
+    await page.locator('#groups .pane-row').click();
+    const screen = page.locator('#term-screen');
+    await screen.locator('.terminal-initial [role="status"]').getByText('Disconnected', { exact: true }).waitFor();
+    assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'hidden');
+    await t.waitFor(() => assert.ok(connections > 1), { timeout: 6000, interval: 50 });
+    await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+    assert.ok(await page.evaluate(() => window.testTerminal.cols < 80));
+    assert.equal(await screen.getAttribute('aria-busy'), null);
+  } finally { await page.close(); }
+});
