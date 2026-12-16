@@ -418,7 +418,7 @@ export class TerminalView {
     this.#screen.removeAttribute('data-zoomed');
     this.#screen.removeAttribute('data-initializing');
     this.#screen.removeAttribute('aria-busy');
-    if (current.initial) { clearTimeout(current.initial.timer); cancelAnimationFrame(current.initial.frame); }
+    if (current.initial) { clearTimeout(current.initial.timer); clearTimeout(current.initial.measureRetry); cancelAnimationFrame(current.initial.frame); }
     this.#selectedText = '';
     this.#copyButton.hidden = true;
     this.#screen.removeAttribute('data-fixed-grid');
@@ -461,8 +461,9 @@ export class TerminalView {
     current.requestedSize = undefined;
     if (current.initial) {
       clearTimeout(current.initial.timer);
+      clearTimeout(current.initial.measureRetry);
       cancelAnimationFrame(current.initial.frame);
-      current.initial.timer = current.initial.frame = undefined;
+      current.initial.timer = current.initial.measureRetry = current.initial.frame = undefined;
       current.initial.written = false;
       current.initial.overlay.hidden = false;
       current.initial.spinner.hidden = false;
@@ -649,11 +650,23 @@ export class TerminalView {
   #finishInitial(current) {
     if (this.#current !== current || !current.initial) return;
     clearTimeout(current.initial.timer);
+    clearTimeout(current.initial.measureRetry);
     cancelAnimationFrame(current.initial.frame);
     current.initial.overlay.remove();
     current.initial = undefined;
     this.#screen.removeAttribute('data-initializing');
     this.#screen.removeAttribute('aria-busy');
+  }
+
+  #retryInitialMeasurement(current) {
+    const initial = current.initial;
+    if (!initial?.written || !initial.show.hidden || initial.measureRetry) return;
+    initial.measureRetry = setTimeout(() => {
+      initial.measureRetry = undefined;
+      if (this.#current !== current || current.initial !== initial) return;
+      current.fitKey = undefined;
+      this.#scheduleFit(current);
+    }, 100);
   }
 
   #revealInitial(current, dimensions) {
@@ -736,6 +749,12 @@ export class TerminalView {
     let canResize = current.ready && resizable && (!current.release || current.exclusiveView) && this.#options.available()
       && (current.exclusiveView ? current.canControl !== false : current.writable);
     const normalFontSize = this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize;
+    // An unmeasured font and an unready fit addon cannot safely determine the
+    // first frame, even when a shared or older node cannot be resized.
+    if (current.initial?.written && !cellDimensions(xterm, normalFontSize) && !fit.proposeDimensions()) {
+      this.#retryInitialMeasurement(current);
+      return;
+    }
     const padding = getComputedStyle(this.#screen);
     const available = { clientWidth: this.#screen.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight),
       clientHeight: this.#screen.clientHeight - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom) };
@@ -823,7 +842,11 @@ export class TerminalView {
     }
     if (fixedMobile || awaitingMobileResize) this.#sizeZoomSurface(current);
     const dimensions = canResize && current.fitTarget;
-    if (!dimensions) { this.#revealInitial(current); return; }
+    if (!dimensions) {
+      if (!canResize) this.#revealInitial(current);
+      else this.#retryInitialMeasurement(current);
+      return;
+    }
     const { cols, rows } = dimensions;
     const size = cols + 'x' + rows;
     if (cols === xterm.cols && rows === xterm.rows) { this.#revealInitial(current, dimensions); return; }
