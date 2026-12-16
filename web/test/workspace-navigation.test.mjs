@@ -5169,7 +5169,9 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   assert.deepEqual(await screen.evaluate((element) => [window.testTerminal.buffer.active.viewportY, element.scrollTop]), [0, 0]);
   await enable();
   await waitForFit();
-  assert.deepEqual(await webGeometry(), await geometry(second));
+  // tmux acknowledges the new client size asynchronously. Verify convergence,
+  // not the transient gap between the browser fit and the tmux response.
+  await t.waitFor(async () => assert.deepEqual(await webGeometry(), await geometry(second)), { timeout: 5000, interval: 50 });
   assert.equal(await tmux('show-options', '-wqv', '-t', second.window, 'window-size'), 'smallest');
 
   await tmux('select-window', '-t', second.window);
