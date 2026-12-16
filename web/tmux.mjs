@@ -3020,7 +3020,15 @@ export class LocalNode {
       const guard = `#{&&:${ownClient},#{&&:${identity},${modes}}}`;
       const result = await this.tmux(['if-shell', '-F', '-t', target.pane, guard,
         [...Array(steps).fill(command), 'display-message -p WORKBENCH_SCROLL_OK'].join(' ; '), 'display-message -p WORKBENCH_SCROLL_BUSY']);
-      if (!result.includes('WORKBENCH_SCROLL_OK')) throw new Failure(409, 'The terminal changed or another client attached. Reopen it.', 'terminal_view_busy');
+      if (!result.includes('WORKBENCH_SCROLL_OK')) {
+        // The user or application may leave copy/mouse mode while a touch
+        // packet is queued. Drop that stale scroll without disconnecting the
+        // sole viewer; an actual client or identity change remains a conflict.
+        const own = (await this.tmux(['display-message', '-p', '-t', target.pane, this.terminalClientGuard(watch)])).trim();
+        if (own !== '1') throw new Failure(409, 'The terminal changed or another client attached. Reopen it.', 'terminal_view_busy');
+        watch.checked = 0;
+        return {};
+      }
       if (target.terminalMode) watch.checked = 0;
       return {};
     } finally { this.terminalControls.delete(watch.pane.key); }

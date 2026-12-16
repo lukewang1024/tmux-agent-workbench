@@ -72,6 +72,9 @@ test('exclusive tmux client resizes only its window and restores size after disc
     await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '90x30'));
     await assert.rejects(local.watchResize(again.watch, 38, 19), /shared|multiple|changed/);
     await assert.rejects(local.watchInput(again.watch, 'DO_NOT_SEND', { literal: true }), /Another client attached/);
+    await tmux('copy-mode', '-t', paneId);
+    await assert.rejects(local.watchScroll(again.watch, 'up', 1, 1, 1), /another client attached/i);
+    await tmux('send-keys', '-t', paneId, '-X', 'cancel');
     assert.doesNotMatch(await tmux('capture-pane', '-p', '-t', paneId), /DO_NOT_SEND/);
     local.watchClose(again.watch);
     await t.waitFor(async () => assert.equal(await tmux('show-options', '-pqv', '-t', paneId, '@workbench_web_view_owner'), ''));
@@ -139,6 +142,21 @@ test('exclusive resize preserves output on both sides of a screen capture', { ti
   assert.ok(snapshot.initial);
   const last = await local.watchRead(opened.watch, snapshot.seq);
   assert.match(Buffer.from(last.data, 'base64').toString(), /after-capture-unique/);
+  await tmux('copy-mode', '-t', paneId);
+  const originalTmux = local.tmux.bind(local);
+  let cancelled = false;
+  local.tmux = async (args, ...rest) => {
+    if (!cancelled && args[0] === 'if-shell' && args.some((arg) => String(arg).includes('WORKBENCH_SCROLL_OK'))) {
+      cancelled = true;
+      await tmux('send-keys', '-t', paneId, '-X', 'cancel');
+    }
+    return originalTmux(args, ...rest);
+  };
+  await local.watchScroll(opened.watch, 'up', 1, 1, 1);
+  assert.ok(cancelled, 'copy mode must exit between verification and scrolling');
+  local.tmux = originalTmux;
+  await local.watchInput(opened.watch, 'STILL_CONNECTED', { literal: true });
+  await t.waitFor(async () => assert.match(await tmux('capture-pane', '-p', '-t', paneId), /STILL_CONNECTED/));
 });
 
 
