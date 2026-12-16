@@ -170,6 +170,11 @@ pub(super) enum Request {
         #[serde(default)]
         skip: bool,
     },
+    SetRelation {
+        task: u64,
+        target: u64,
+        linked: bool,
+    },
     SetStatus {
         task: u64,
         revision: u64,
@@ -266,9 +271,20 @@ pub(super) fn proxy(paths: &Paths, request: Request) -> Result<Value, String> {
     let response: Response =
         serde_json::from_slice(&bytes).map_err(|_| "invalid reply from the shared Tasks bridge")?;
     response.result.ok_or_else(|| {
-        response
+        let error = response
             .error
-            .unwrap_or_else(|| "shared Tasks request failed".into())
+            .unwrap_or_else(|| "shared Tasks request failed".into());
+        if matches!(
+            request,
+            Request::Run {
+                command: Command::Relate { .. },
+                ..
+            }
+        ) && error.contains("unknown variant `relate`")
+        {
+            return "update Workbench on the task board host to edit relations".into();
+        }
+        error
     })
 }
 
@@ -980,6 +996,16 @@ pub fn run_bridge(paths: &Paths, input: &str) -> Result<Value, String> {
     let server = ServerIdentity::discover();
     let tmux = || server.as_ref().map_err(|error| error.to_string());
     match request {
+        Request::SetRelation {
+            task,
+            target,
+            linked,
+        } => {
+            if is_connector(paths)? {
+                return Err("task relations must be changed on the board host".into());
+            }
+            relations::change(&board_path(paths), None, task, target, linked)
+        }
         Request::Run {
             actor,
             command,

@@ -9132,3 +9132,99 @@ test('terminal actions keep short Chinese labels and accessible transition statu
     assert.ok(Math.abs(after.x - bounds.x) < 1 && Math.abs(after.width - bounds.width) < 1, JSON.stringify({ bounds, after }));
   } finally { await page.close(); }
 });
+
+test('related task cards support desktop and touch navigation in the board and workspace', {
+  skip: !playwright, timeout: 35_000,
+}, async (t) => {
+  const core = process.env.WORKBENCH_TEST_CORE;
+  for (const mobile of [false, true]) {
+    const tasks = [
+      { id: 1, title: 'Document field changes', state: 'todo', revision: 1 },
+      { id: 2, title: 'Verify historical card', state: 'done', revision: 2 },
+    ];
+    let linked = false;
+    const request = (method, args) => {
+      if (method === 'snapshot') return { agents: [], sessions: [] };
+      if (method === 'tasks') return { tasks };
+      if (method === 'kanban') {
+        if (!args.id) return { tasks: tasks.filter((task) => !args.state || task.state === args.state), next: null };
+        const card = tasks.find(({ id }) => id === Number(args.id));
+        const relatedTasks = linked ? tasks.filter((task) => task !== card)
+          .map(({ id, title, state }) => ({ id, title, state, nodes: ['local'] })) : [];
+        return { ...card, relatedTasks };
+      }
+      return {};
+    };
+    let local;
+    if (core) {
+      const directory = await mkdtemp(join(tmpdir(), 'wb-related-cards-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const { mkdir } = await import('node:fs/promises');
+      local = new LocalNode({ socket: join(directory, 'unused.sock'), core });
+      local.env.XDG_STATE_HOME = join(directory, 'state');
+      local.env.XDG_CONFIG_HOME = join(directory, 'config');
+      local.env.XDG_RUNTIME_DIR = join(directory, 'runtime');
+      const board = join(local.env.XDG_STATE_HOME, 'tmux-agent-workbench', 'kanban');
+      await mkdir(local.env.XDG_RUNTIME_DIR, { mode: 0o700 });
+      await mkdir(board, { recursive: true, mode: 0o700 });
+      const cards = tasks.map((task) => ({ ...task, description: 'Existing card', history: [] }));
+      await writeFile(join(board, 'tasks.json'), JSON.stringify({
+        tasks: Object.fromEntries(cards.map((task) => [task.id, task])), retrospectives: [],
+      }));
+    } else {
+      local = { request, cleanup() {}, close() {}, kanbanCall(input) {
+        assert.equal(input.mode, 'set-relation');
+        assert.deepEqual([input.task, input.target].sort(), [1, 2]);
+        linked = input.linked;
+        return { changed: true };
+      } };
+    }
+    const { origin, browser } = await fixture(t, undefined, { local });
+    const page = await browser.newPage({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block',
+    });
+    const activate = (element) => mobile ? element.tap() : element.click();
+    page.setDefaultTimeout(5000);
+    try {
+      for (const mode of ['split', 'link', 'board']) {
+        const split = mode === 'split';
+        const prefix = split ? '/tasks/' : mode === 'link' ? '/kanban/' : '/tasks?board=1&task=';
+        if (mode === 'board') {
+          await page.goto(origin + '/tasks?board=1');
+          await activate(page.locator('#kanban-board-dialog').getByText('Document field changes', { exact: true }));
+        } else await page.goto(origin + prefix + '1');
+        const details = page.locator(split ? '#task-view' : '#kanban-task-dialog[open]');
+        await activate(details.getByRole('button', { name: 'Add related task' }));
+        const search = details.getByRole('searchbox', { name: 'Search by title or task number' });
+        await search.fill('document');
+        await details.getByText('No matching tasks').waitFor();
+        await search.fill(mobile ? '＃２' : 'historical');
+        const candidate = details.getByRole('button', { name: /Verify historical card/ });
+        if (mobile) await candidate.tap();
+        else {
+          await candidate.waitFor();
+          await search.press('Enter');
+        }
+        const other = details.getByRole('link', { name: /Verify historical card.*Done/ });
+        await activate(other);
+        await page.waitForURL(origin + prefix + '2');
+        const previous = details.getByRole('link', { name: /Document field changes.*To do/ });
+        await previous.waitFor();
+        await page.goBack();
+        await other.waitFor();
+        assert.equal(page.url(), origin + prefix + '1');
+        await page.goForward();
+        await previous.waitFor();
+        assert.equal(page.url(), origin + prefix + '2');
+        await activate(details.getByRole('button', { name: 'Remove relation to Document field changes' }));
+        await previous.waitFor({ state: 'detached' });
+        await page.goBack();
+        await details.getByRole('button', { name: 'Add related task' }).waitFor();
+        await other.waitFor({ state: 'detached' });
+      }
+    } finally {
+      await page.close();
+    }
+  }
+});

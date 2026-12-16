@@ -1021,6 +1021,20 @@ Graded routing requires a capable Core and Connector on paired machines.
 This version verifies Codex Executors. Legacy clients can continue using
 `kanban delegate` and `kanban create --executor` for initial assignments.
 
+#### Related tasks
+
+Open a task card in Workbench Web to see its related tasks and jump to either
+card. A Web Owner can search by title or task number, then add or remove a
+relation from either card. Completed tasks can still be linked. If a related
+card is deleted, its link becomes an unavailable entry that you can remove.
+
+From the CLI, run `kanban relate ID TARGET` or add `--remove` to unlink an
+existing pair. Both cards must be visible to your CLI role, and you must be
+allowed to edit relations on the source card. Use `kanban show ID` to read
+the relations. On a shared board, the gateway stores them even when a task's
+assigned machine is offline. Updating the gateway enables Web editing.
+Update a connector's CLI to edit relations from that machine.
+
 #### Shared Tasks across paired machines
 
 Use `--shared-tasks` when starting `tmux-agent-workbench web serve` on the machine

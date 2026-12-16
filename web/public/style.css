@@ -348,6 +348,24 @@ button:disabled { opacity: .51; cursor: default; }
 .kanban-task-fields { grid-area: fields; align-self: start; display: grid; gap: 10px; margin: 0; padding-inline-start: 14px; border-inline-start: 1px solid var(--line); }
 .kanban-task-fields dt { color: var(--muted); font-size: 12px; }
 .kanban-task-fields dd { margin: 2px 0 0; }
+.kanban-relations-field { grid-column: 1 / -1; min-width: 0; }
+.kanban-relation-list { display: grid; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.kanban-relation { display: flex; align-items: center; gap: 3px; }
+.kanban-relation-info { flex: 1; min-width: 0; }
+a.kanban-relation-info { display: grid; align-content: center; color: var(--accent); }
+.kanban-relation-info small, .kanban-relation-results small { display: block; color: var(--muted); }
+.kanban-relations .plain { min-height: 36px; color: var(--accent); text-align: start; }
+.kanban-relations .kanban-relation-remove { flex: none; display: grid; place-items: center; width: 36px; padding: 0; color: var(--muted); }
+.kanban-relation-picker { display: grid; gap: 4px; }
+.kanban-relation-picker[hidden], .kanban-relations .plain[hidden] { display: none; }
+.kanban-relation-picker input { min-width: 0; padding: 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--quiet); color: var(--ink); font-size: 16px; }
+.kanban-relation-results { max-height: 250px; overflow: auto; }
+.kanban-relation-results .search-result { display: block; overflow-wrap: anywhere; }
+.kanban-relation-hint { margin: 0; color: var(--muted); font-size: 12px; }
+@media (pointer: coarse) {
+  .kanban-relations .plain, a.kanban-relation-info { min-height: 44px; }
+  .kanban-relations .kanban-relation-remove { width: 44px; }
+}
 .kanban-task-source { overflow-wrap: anywhere; }
 a.kanban-task-source { color: var(--accent); }
 .kanban-task-delivery time { display: block; color: var(--muted); font-size: 12px; }

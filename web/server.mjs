@@ -553,8 +553,20 @@ export async function startServer({ local, localName, store, listen, origin, cer
     }));
   }
 
+  function withTaskRelations(session, card) {
+    if (!Array.isArray(card.relatedTasks)) return card;
+    const grant = access(session);
+    const relatedTasks = card.relatedTasks.flatMap(({ id, title, state, nodes, executionNode, missing }) => {
+      if (grant.role !== 'owner' && !nodes?.some((node) => canReadPairedNode(grant, node))) return [];
+      const offline = executionNode && executionNode !== 'local'
+        && canReadPairedNode(grant, executionNode) && !catalogNode(executionNode);
+      return [missing ? { id, missing: true } : { id, title, state, ...(offline && { offline: true }) }];
+    });
+    return { ...card, relatedTasks };
+  }
+
   async function taskDetail(req, session, id) {
-    if (!tasks) return requestNode(req, session, 'local', 'kanban', { id });
+    if (!tasks) return withTaskRelations(session, await requestNode(req, session, 'local', 'kanban', { id }));
     const { confirmations, confirmationSkip, ...card } = await readSharedTask(session, id);
     const replies = await linkedConfirmations(req, session, remoteTaskNodes(session, card), Number(id));
     const items = replies.flatMap((reply) => reply.status === 'fulfilled' ? reply.value : []);
@@ -562,9 +574,9 @@ export async function startServer({ local, localName, store, listen, origin, cer
     if (items.length) {
       const linked = [...(localAccess ? confirmations ?? [] : []), ...items]
         .sort((left, right) => Number(right.createdAt ?? 0) - Number(left.createdAt ?? 0));
-      return { ...card, confirmations: linked, confirmationSkip: true };
+      return withTaskRelations(session, { ...card, confirmations: linked, confirmationSkip: true });
     }
-    return localAccess ? { ...card, confirmations, confirmationSkip } : card;
+    return withTaskRelations(session, localAccess ? { ...card, confirmations, confirmationSkip } : card);
   }
 
   async function answerTaskConfirmation(req, session, input) {
@@ -1395,6 +1407,19 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const kanbanTask = path.match(/^\/api\/kanban\/([0-9]+)$/);
     if (kanbanTask && method === 'GET') {
       return json(res, await taskDetail(req, session, kanbanTask[1]));
+    }
+    const taskRelation = path.match(/^\/api\/kanban\/([1-9][0-9]*)\/relations\/([1-9][0-9]*)$/);
+    if (taskRelation && ['POST', 'DELETE'].includes(method)) {
+      requireOwner(session);
+      const [, taskId, targetId] = taskRelation;
+      const task = Number(taskId);
+      const target = Number(targetId);
+      if (!Number.isSafeInteger(task) || !Number.isSafeInteger(target) || task === target) {
+        throw new Failure(400, 'Choose two different tasks.');
+      }
+      const result = await local.kanbanCall({ mode: 'set-relation', task, target, linked: method === 'POST' });
+      requireOwner(session);
+      return json(res, result);
     }
     const taskStatus = path.match(/^\/api\/kanban\/([1-9][0-9]*)\/status$/);
     if (taskStatus && method === 'POST') {

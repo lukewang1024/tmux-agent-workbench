@@ -673,16 +673,16 @@ function actionSheet(title, actions, anchor, trigger, { position } = {}) {
   showSheet(title, actions, { anchor, trigger, position, menu: true, adaptive: !position });
 }
 
-function closeSheet() {
+function closeSheet({ preserveLocation = false } = {}) {
   closeChatActivity();
   messageFilterSheet.close();
   if (kanbanTaskSheet.isOpen) {
     kanbanTaskSheet.close();
-    setKanbanTaskLocation(null);
+    if (!preserveLocation) setKanbanTaskLocation(null);
   }
   if (kanbanBoardSheet.isOpen) {
     kanbanBoardSheet.close();
-    setBoardLocation(false);
+    if (!preserveLocation) setBoardLocation(false);
   }
   pickerSheet.close();
   mainSheet.close();
@@ -4475,14 +4475,14 @@ function setBoardLocation(open) {
   if (url.href !== location.href) history.replaceState(history.state, '', url);
 }
 
-function setKanbanTaskLocation(id) {
+function setKanbanTaskLocation(id, method = 'replaceState') {
   const url = new URL(location.href);
   if (route === 'kanban' && parseWorkspacePath(url.pathname)?.task) {
     if (id) url.pathname = kanbanTaskHref(id);
     else url.pathname = taskHref(taskSelection);
   } else if (id != null) url.searchParams.set('task', id);
   else url.searchParams.delete('task');
-  if (url.href !== location.href) history.replaceState(history.state, '', url);
+  if (url.href !== location.href) history[method](history.state, '', url);
 }
 
 function taskDetail(task, heading, split = false) {
@@ -4492,6 +4492,13 @@ function taskDetail(task, heading, split = false) {
     readTask: (id) => api('/api/kanban/' + id),
     adjustStatus: accessRole === 'owner' ? showTaskStatusEditor : null,
     routeTask: accessRole === 'owner' ? showTaskDispatch : null,
+    listRelationCandidates: accessRole === 'owner' ? async () => (await api('/api/kanban/index')).tasks : null,
+    writeRelation: accessRole === 'owner' ? (target, linked) =>
+      api('/api/kanban/' + task.id + '/relations/' + target, linked ? 'POST' : 'DELETE') : null,
+    openRelatedTask(related) {
+      if (split) selectTask(String(related.id), related.title);
+      else showKanbanTask(related, kanbanTaskSheet.invoker, { scoped: true, linked: true });
+    },
     isCurrent: () => signedIn && !disconnected && (split
       ? route === 'kanban' && taskSelection === String(task.id)
       : kanbanTaskSheet.isOpen),
@@ -4626,9 +4633,9 @@ function paintTasks(title) {
   }
 }
 
-function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse, scoped = false } = {}) {
-  if (!localAccess && !(scoped && sharedDirections)) { toast(t('kanbanTaskError')); return; }
-  kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
+function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConfirmationId, reuse, scoped = false, linked = false } = {}) {
+  if (!localAccess && !(scoped && signedIn)) { toast(t('kanbanTaskError')); return; }
+  if (!linked) kanbanConfirmationReturn = returnConfirmationId ? { id: returnConfirmationId, revision: viewRevision } : null;
   const taskBody = byId('kanban-task-body');
   if ((confirmationId || reuse) && kanbanTaskView?.id === String(task.id) && taskBody.contains(kanbanTaskView.panel)) {
     kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
@@ -4645,7 +4652,7 @@ function showKanbanTask(task, trigger, { confirmationId, initialTask, returnConf
   taskBody.scrollTop = 0;
   trigger?.focus({ preventScroll: true });
   kanbanTaskSheet.open({ trigger, drawer: mobile.matches });
-  setKanbanTaskLocation(task.id);
+  setKanbanTaskLocation(task.id, linked ? 'pushState' : 'replaceState');
   if (confirmationId) details.focusConfirmation(confirmationId);
   details.open(initialTask);
 }
@@ -4712,7 +4719,7 @@ function openWorkbenchLink(url, trigger) {
     return true;
   }
   if (task) {
-    showKanbanTask({ id: task, title: t('kanbanNotice', { id: task }) }, trigger);
+    showKanbanTask({ id: task, title: t('kanbanNotice', { id: task }) }, trigger, { scoped: true });
     return true;
   }
   const direction = url.searchParams.get('direction');
@@ -6481,7 +6488,7 @@ window.addEventListener('popstate', (event) => {
   viewRevision++;
   pendingWorkspaceView = null;
   workspaceSearch.close();
-  closeSheet();
+  closeSheet({ preserveLocation: true });
   appSettings.close();
   const leftFavorites = route === 'favorites';
   if (!saved) {

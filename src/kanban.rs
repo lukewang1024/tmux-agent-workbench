@@ -14,6 +14,7 @@ use crate::{agent_message, direction, paths::Paths, server::ServerIdentity, stat
 pub(crate) mod classification;
 mod continuation;
 mod popup;
+mod relations;
 pub(crate) mod routing;
 mod settle;
 mod shared;
@@ -85,6 +86,14 @@ pub enum Command {
     },
     /// Read a card, including its history and current revision.
     Show { id: u64 },
+    /// Add a relation to another visible task, or remove it from both cards.
+    Relate {
+        id: u64,
+        target: u64,
+        #[arg(long)]
+        #[serde(default)]
+        remove: bool,
+    },
     /// List living direction owners that Inbox can assign to.
     Directions,
     /// List eligible Executors on a paired machine (or this machine).
@@ -1033,14 +1042,33 @@ pub(crate) fn run_on_host(
 
 pub fn run(paths: &Paths, command: Command) -> Result<Value, String> {
     let server = ServerIdentity::discover().ok();
-    if let Some(result) = direction::caller_rpc(
+    let hosted = direction::caller_rpc(
         paths,
         server.as_ref(),
         "kanban.run",
         json!({ "client_pid": std::process::id(), "command": &command }),
-    )? && !result.is_null()
-    {
-        return Ok(result);
+    );
+    match hosted {
+        Ok(Some(result)) if !result.is_null() => {
+            if !matches!(command, Command::Show { .. })
+                || result.get("relatedTasks").is_some()
+                || !relations::relation_path(&board_path(paths)).is_file()
+                || shared::is_connector(paths)?
+            {
+                return Ok(result);
+            }
+            // A daemon kept alive during a rolling upgrade may read a card
+            // without its relations. Read it with the updated local CLI.
+        }
+        Err(error)
+            if matches!(command, Command::Relate { .. })
+                && error.starts_with("unknown variant `relate`,") =>
+        {
+            // This reply occurs before execution on a legacy daemon. The
+            // established caller lookup still verifies the Agent identity.
+        }
+        Err(error) => return Err(error),
+        _ => {}
     }
     let actor = direction::kanban_actor(paths, server.as_ref())?;
     run_command(paths, server.as_ref(), command, actor)
@@ -1137,7 +1165,7 @@ pub fn read_operator(
             unreviewed: false,
         },
     };
-    run_as(
+    let mut result = run_as(
         paths,
         command,
         Actor::observer(),
@@ -1146,7 +1174,11 @@ pub fn read_operator(
             node,
             ..Default::default()
         },
-    )
+    )?;
+    if id.is_some() && result.get("relatedTasks").is_none() {
+        result["relatedTasks"] = json!([]);
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -1850,15 +1882,24 @@ fn run_as(
                 .collect();
             Ok(json!({ "tasks": tasks, "next": next }))
         }
+        Command::Relate { id, target, remove } => {
+            relations::change(&path, Some(&actor), id, target, !remove)
+        }
         Command::Show { id } => {
-            let mut board = load()?;
+            let board_guard = state_file::lock(&path.with_extension("lock"))?;
+            let board = load()?;
             let reviewed = board.reviews();
             let task = board
                 .tasks
-                .remove(&id)
+                .get(&id)
                 .filter(|task| task.visible(&actor))
                 .ok_or("task not found")?;
-            let mut value = as_json(task)?;
+            let mut value = as_json(task.clone())?;
+            let related = relations::read(&path, &board, &actor, id)?;
+            drop(board_guard);
+            if !related.is_empty() {
+                value["relatedTasks"] = json!(related);
+            }
             value["retrospective"] = json!(reviewed.get(&id));
             if let Some(server) = server {
                 let confirmations = crate::confirmations::Board::new(paths, server);

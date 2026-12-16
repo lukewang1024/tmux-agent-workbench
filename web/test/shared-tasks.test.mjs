@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { Auth } from '../auth.mjs';
@@ -1127,4 +1128,119 @@ test('the default intake forwards the verified paired Owner when a new card may 
   await shared.run({ mode: 'run', actor, command: { ...command, preview: false } }, 'owner-node');
   assert.deepEqual(peer, [{ node: 'owner-node', method: 'kanban-call', input: { mode: 'owner', direction } }]);
   assert.deepEqual(calls.at(-1).owner, { direction, name: 'Verified Owner', node: 'owner-node' });
+});
+
+test('relations remain on the authoritative board across real connector versions', {
+  skip: !process.env.WORKBENCH_TEST_CORE || !process.env.WORKBENCH_TEST_LEGACY_CORE || !process.env.WORKBENCH_TEST_LEGACY_WEB,
+  timeout: 30_000,
+}, async (t) => {
+  const path = await scratch(t);
+  const core = process.env.WORKBENCH_TEST_CORE;
+  const legacy = process.env.WORKBENCH_TEST_LEGACY_CORE;
+  const { runConnector: oldConnector } = await import(pathToFileURL(process.env.WORKBENCH_TEST_LEGACY_WEB));
+  async function node(id, core) {
+    const local = new LocalNode({ core, socket: join(path, id + '.tmux.sock') });
+    local.env.XDG_STATE_HOME = join(path, id, 'state');
+    local.env.XDG_RUNTIME_DIR = join(path, id, 'runtime');
+    local.env.XDG_CONFIG_HOME = join(path, id, 'config');
+    await mkdir(local.env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
+    return local;
+  }
+  const local = await node('gateway', core);
+  const legacyLocal = await node('gateway', legacy);
+  const peer = await node('peer', core);
+  const legacyPeer = await node('peer', legacy);
+  const direction = randomUUID();
+  const actor = { role: 'owner', direction, thread: randomUUID(), title: 'Peer Owner' };
+  const task = (id, title, state, owner = null) => ({
+    id, title, state, owner, revision: 1, description: 'Existing card', source: null,
+    executor: null, history: [], delivery: null,
+  });
+  const owner = { direction, name: 'Peer Owner', session: '$2', node: 'peer' };
+  const tasks = [
+    task(1, 'Local source card', 'backlog'),
+    task(2, 'Peer historical card', 'done', owner),
+    task(3, 'Peer active card', 'todo', owner),
+  ];
+  const boardPath = join(local.env.XDG_STATE_HOME, 'tmux-agent-workbench', 'kanban');
+  await mkdir(boardPath, { recursive: true, mode: 0o700 });
+  await writeFile(join(boardPath, 'tasks.json'), JSON.stringify({
+    tasks: Object.fromEntries(tasks.map((task) => [task.id, task])), retrospectives: [],
+  }));
+  const store = new Store(join(path, 'web'));
+  const config = store.enroll(store.issue('node', 'peer'));
+  const origin = 'https://workbench.example';
+  store.writeKeys([
+    { id: 'owner' },
+    { id: 'local', grant: { role: 'operator', nodes: ['local'] } },
+    { id: 'viewer', grant: { role: 'viewer', nodes: ['peer'] } },
+  ]);
+  const auth = new Auth(store, new URL(origin));
+  const cookies = new Map(store.keys().map(({ id }) => [id, auth.issueSession(id).split(';')[0]]));
+  const server = await startServer({ local, localName: 'gateway', store, sharedTasks: true, listen: '127.0.0.1:0', origin });
+  config.gateway = 'http://127.0.0.1:' + server.address.port;
+  const request = (path, principal = 'owner', method = 'GET', requestOrigin = origin) =>
+    fetch(config.gateway + '/api/kanban' + path, {
+      method, headers: { Cookie: cookies.get(principal), ...(requestOrigin && { Origin: requestOrigin }) },
+    });
+  const related = async (id, principal) => {
+    const response = await request('/' + id, principal);
+    assert.equal(response.status, 200);
+    return (await response.json()).relatedTasks;
+  };
+  const startPeer = (run, node) => {
+    const controller = new AbortController();
+    const connection = run(config, node, controller.signal, { sharedTasks: true });
+    return async () => { controller.abort(); await connection; };
+  };
+  let stopPeer = startPeer(oldConnector, legacyPeer);
+  try {
+    assert.equal((await request('/1/relations/1', 'owner', 'POST')).status, 400);
+    assert.equal((await request('/1/relations/999', 'owner', 'POST')).status, 404);
+    assert.equal((await request('/1/relations/2', 'local', 'POST')).status, 403);
+    assert.equal((await request('/2/relations/1', 'viewer', 'DELETE')).status, 403);
+    assert.equal((await request('/1/relations/2', 'owner', 'POST', null)).status, 403);
+    assert.equal((await request('/1/relations/2', 'owner', 'POST')).status, 200);
+    await eventually(async () => (await related(1))[0]?.offline !== true);
+    assert.deepEqual(await related(1), [{ id: 2, title: 'Peer historical card', state: 'done' }]);
+    assert.deepEqual(await related(1, 'local'), []);
+    assert.deepEqual(await related(2, 'viewer'), []);
+    assert.equal((await request('/2', 'local')).status, 403);
+    const { socket: legacySocket } = await legacyPeer.kanbanBridgeInfo();
+    const oldView = await socketRequest(legacySocket, JSON.stringify({
+      mode: 'run', actor: { role: 'observer', title: 'Legacy operator' }, command: { command: 'show', id: 2 },
+    }) + '\n');
+    assert.equal(oldView.result.title, 'Peer historical card');
+    const oldRead = await legacyLocal.kanban({ id: 1 });
+    assert.equal(oldRead.relatedTasks, undefined);
+
+    // Rewrite the old board concurrently with a new relation. The old write
+    // still applies, and the independently stored relation remains visible.
+    const updateStatus = legacyLocal.kanbanCall({
+      mode: 'set-status', task: 3, revision: 1, state: 'in-progress', actor: 'Old Core', note: 'Continue work',
+    });
+    const change = request('/2/relations/3', 'owner', 'POST');
+    assert.equal((await updateStatus).state, 'in-progress');
+    assert.equal((await change).status, 200);
+    assert.deepEqual(await related(2, 'viewer'), [{ id: 3, title: 'Peer active card', state: 'in-progress' }]);
+    await stopPeer();
+    assert.deepEqual(await related(1), [{ id: 2, title: 'Peer historical card', state: 'done', offline: true }]);
+
+    stopPeer = startPeer(runConnector, peer);
+    const { socket } = await peer.kanbanBridgeInfo();
+    await eventually(() => stat(socket).catch(() => null));
+    const run = (command) => socketRequest(socket, JSON.stringify({ mode: 'run', actor, command }) + '\n');
+    assert.deepEqual((await run({ command: 'relate', id: 3, target: 2 })).result, { changed: false });
+    assert.match((await run({ command: 'relate', id: 3, target: 1 })).error, /related task not found/);
+    assert.deepEqual((await run({ command: 'relate', id: 3, target: 2, remove: true })).result, { changed: true });
+    assert.deepEqual(await related(2, 'viewer'), []);
+
+    await legacyLocal.coreCommand(['web-task-delete', '2'], { useTmux: false });
+    assert.deepEqual(await related(1), [{ id: 2, missing: true }]);
+    assert.equal((await request('/1/relations/2', 'owner', 'DELETE')).status, 200);
+    assert.deepEqual(await related(1), []);
+  } finally {
+    try { await stopPeer(); }
+    finally { await server.close(); }
+  }
 });

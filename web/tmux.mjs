@@ -380,6 +380,12 @@ export class LocalNode {
     } catch (error) {
       const reason = error.stderr?.trim().replace(/^tmux-agent-workbench: /, '');
       if (input.mode === 'answer-confirmation') throw taskConfirmationFailure(reason);
+      if (input.mode === 'set-relation') {
+        if (/^(?:related )?task not found$/.test(reason || '')) throw new Failure(404, 'Task not found.');
+        if (/unknown variant.*set-relation/i.test(reason || '')) {
+          throw new Failure(409, 'Update Workbench on the task board host to edit relations.');
+        }
+      }
       if (input.mode === 'set-status' && reason?.includes('current revision')) {
         throw new Failure(409, 'The task changed. Refresh and try again.');
       }

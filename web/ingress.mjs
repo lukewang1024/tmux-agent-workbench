@@ -25,6 +25,7 @@ export function auditRoute(path, method) {
   if (method === 'DELETE' && /^\/api\/tasks\/[0-9]+$/.test(path)) return 'http.tasks.delete';
   if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/confirmations$/.test(path)) return 'http.kanban.confirmations';
   if (method === 'POST' && /^\/api\/kanban\/[0-9]+\/status$/.test(path)) return 'http.kanban.status';
+  if (['POST', 'DELETE'].includes(method) && /^\/api\/kanban\/[0-9]+\/relations\/[0-9]+$/.test(path)) return 'http.kanban.relations';
   const name = path.slice(5);
   if (!path.startsWith('/api/')) return null;
   return ((method === 'GET' && reads.has(name)) || (['POST', 'PUT', 'DELETE'].includes(method) && writes.has(name)))
