@@ -4708,7 +4708,17 @@ test('a fixed side Terminal keeps the bottom visible line and follows new output
         await settleTerminalLayout(page);
         await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
       }
-      await screen.evaluate(() => window.testTerminal.scrollToBottom());
+      await screen.evaluate((element) => { element.scrollTop = element.scrollHeight; window.testTerminal.scrollToBottom(); });
+      if (mobile) {
+        // Finish a real pan at the bottom so the fixed-grid viewport records
+        // the user's visible row before the next layout change.
+        const box = await screen.boundingBox();
+        const touch = await page.context().newCDPSession(page);
+        const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id: 1 };
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y - 10 }] });
+        await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      }
       await settleTerminalLayout(page);
       await page.setViewportSize({ width, height: 620 });
       await settleTerminalLayout(page);
@@ -5386,6 +5396,7 @@ test('paired TraeX chat follows the visible sign-in picker on desktop and mobile
       // A side Terminal can resize the detached tmux window during the
       // previous viewport's run. Start each viewport with the same fixture.
       await tmux('resize-window', '-t', pane.window, '-x', '90', '-y', '34');
+      await tmux('set-option', '-wu', '-t', pane.window, 'window-size');
       await show('picker');
       const deadline = Date.now() + 2_000;
       let screen;
