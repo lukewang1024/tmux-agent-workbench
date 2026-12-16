@@ -147,7 +147,8 @@ test('an unsupported real tmux is rejected before attaching', { timeout: 15_000 
   const socket = join(directory, 'tmux.sock');
   const run = promisify(execFile);
   const old = async (...args) => (await run('/usr/bin/tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
-  if (!/^tmux 2\./.test(await old('-V'))) { await rm(directory, { recursive: true, force: true }); return t.skip('system tmux is not the legacy fixture'); }
+  const version = await old('-V').catch(() => '');
+  if (!/^tmux 2\./.test(version)) { await rm(directory, { recursive: true, force: true }); return t.skip('system tmux is not the legacy fixture'); }
   await symlink('/usr/bin/tmux', join(directory, 'tmux'));
   const local = new LocalNode({ socket });
   local.env.PATH = directory + ':' + process.env.PATH;
