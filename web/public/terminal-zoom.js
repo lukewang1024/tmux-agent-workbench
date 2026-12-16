@@ -25,6 +25,7 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
     event.stopPropagation();
   };
   screen.addEventListener('touchstart', (event) => {
+    observePan();
     if (event.touches.length === 2) {
       pinch = { ...touchPair(event.touches), scale: magnification() };
       pan = undefined;
@@ -76,12 +77,18 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
   screen.addEventListener('touchcancel', end, capture);
   screen.addEventListener('wheel', (event) => {
     if (event.ctrlKey || event.metaKey) {
+      observePan();
       own(event);
       const factor = Math.exp(-event.deltaY * (event.deltaMode === 1 ? 0.04 : 0.002));
       zoom(magnification() * factor, { x: event.clientX, y: event.clientY });
       return;
     }
-    if (magnification() === 1) return;
+    if (magnification() === 1) {
+      observePan();
+      requestAnimationFrame(() => { if (!signal.aborted) observePan(); });
+      return;
+    }
+    observePan();
     const amount = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? screen.clientHeight : 1;
     const top = screen.scrollTop;
     const left = screen.scrollLeft;
@@ -91,6 +98,7 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
   }, capture);
   screen.addEventListener('keydown', (event) => {
     if ((!event.ctrlKey && !event.metaKey) || event.altKey || !['+', '=', '-', '0'].includes(event.key)) return;
+    observePan();
     own(event);
     zoom(event.key === '0' ? 1 : magnification() * (event.key === '-' ? 1 / 1.2 : 1.2), center(screen));
   }, capture);

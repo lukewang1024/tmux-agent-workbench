@@ -321,7 +321,7 @@ export class TerminalView {
             }
           }
         });
-      }, () => current.viewport.observe());
+      }, () => current.viewport.userMoved());
     current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
     window.addEventListener('resize', () => this.#scheduleFit(current), { signal: current.events.signal });

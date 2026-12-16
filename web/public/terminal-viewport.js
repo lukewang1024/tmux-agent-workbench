@@ -49,6 +49,15 @@ export class TerminalViewport {
 
   observe() { this.#lastOffset = this.#offset(); }
 
+  userMoved() {
+    // A pending resize must not undo a newer scroll or pan by the user.
+    this.#anchor?.marker?.dispose();
+    this.#anchor = undefined;
+    cancelAnimationFrame(this.#frame);
+    this.#frame = undefined;
+    this.observe();
+  }
+
   #capture() {
     const { terminal } = this;
     const buffer = terminal.buffer.active;
