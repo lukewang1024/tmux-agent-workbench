@@ -798,6 +798,7 @@ a.kanban-task-source { color: var(--accent); }
 }
 /* The DOM renderer clips each row at its cell grid. Keep room for fallback
    glyphs and fractional text advances at the right edge. Fit reserves it as padding. */
+.terminal-panel:not([data-controlling]) .xterm { user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
 .terminal-screen .xterm-rows > div { box-sizing: content-box; padding-inline-end: var(--terminal-glyph-overhang); }
 .terminal-screen strong { color: var(--terminal-caret); font-weight: 600; }
 .cursor { background: var(--terminal-caret); color: var(--terminal); padding-inline: 2px; }

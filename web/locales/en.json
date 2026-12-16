@@ -317,6 +317,8 @@
     "sendUnconfirmed": "Delivery was interrupted. Retry if the message did not arrive.",
     "connecting": "Connecting",
     "paneOutput": "Pane output",
+    "terminalCopy": "Copy selection",
+    "terminalCopyFailed": "Couldn’t copy the selection.",
     "terminalLinks": "Links",
     "terminalLinkFollow": "Ctrl- or ⌘-click to open this link",
     "terminalFullscreen": "Full screen",

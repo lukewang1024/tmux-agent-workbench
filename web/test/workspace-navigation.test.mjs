@@ -8868,6 +8868,14 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 100 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
+  await assert.rejects(readFile(received), { code: 'ENOENT' });
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+  const controlled = { ...point, id: 3 };
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [controlled] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...controlled, y: controlled.y + 100 }] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await t.waitFor(async () => assert.deepEqual(await readFile(received), Buffer.from('\x1b[A')), { timeout: 5000, interval: 50 });
   await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
   const second = { ...point, id: 2 };
@@ -8999,7 +9007,9 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [copyPoint] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...copyPoint, y: copyPoint.y + 120 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  await t.waitFor(async () => assert.ok(Number(await tmux('display-message', '-p', '-t', id, '#{scroll_position}')) > copyBefore));
+  await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
+  assert.equal(Number(await tmux('display-message', '-p', '-t', id, '#{scroll_position}')), copyBefore,
+    'viewing a tmux copy-mode screen must not send scroll commands');
   await tmux('send-keys', '-t', id, '-X', 'cancel');
   await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-tmux-mode'));
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
@@ -9313,6 +9323,133 @@ test('responsive tmux terminal keeps a stable grid and hides transient scrollbar
       await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'),
         await page.evaluate(() => `${window.testTerminal.cols}x${window.testTerminal.rows}`)), { timeout: 5000, interval: 100 });
       assert.ok(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), 'restored grid remains readable');
+    } finally { await page.close(); }
+  }
+});
+
+test('Viewing selects and copies locally and never sends interactive scroll input', { skip: !playwright, timeout: 60_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-view-selection-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh', '-i');
+  await tmux('send-keys', '-t', id, "i=0; while [ $i -lt 180 ]; do i=$((i + 1)); printf 'selectable-line-%03d lorem ipsum content\\n' $i; done", 'Enter');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const session = { id: pane.session, title: 'Selection probe', pane, windows: [{ id: pane.window, index: pane.windowIndex, title: 'Selection probe', panes: [pane] }] };
+  const calls = [];
+  const original = local.request.bind(local);
+  local.request = (method, args) => {
+    if (['input', 'scroll'].includes(method)) calls.push(method);
+    return ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  };
+  const { origin, browser } = await fixture(t, undefined, { local });
+  for (const mobile of [false, true]) {
+    const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      await page.addInitScript(() => {
+        const NativeSocket = window.WebSocket;
+        window.WebSocket = class extends NativeSocket {
+          constructor(url, ...args) { super(url, ...args); if (String(url).includes('/api/terminal')) window.terminalSocket = this; }
+        };
+        // Prevent any access to the machine's clipboard during the test.
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copiedText = text; } } });
+        document.addEventListener('copy', (event) => { window.nativeCopy = window.getSelection().toString(); event.preventDefault(); }, true);
+        Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+          Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+        } });
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+      await page.goto(origin + '/sessions');
+      await page.locator('#groups').getByText(session.title, { exact: true }).click();
+      await page.locator('#groups .pane-row').click();
+      await sessionActions(page).getByRole('button', { name: 'Enable input' }).waitFor();
+      await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
+      await page.waitForTimeout(500);
+      let grid = await page.locator('#term-screen .xterm-screen').boundingBox();
+      const touch = mobile ? await page.context().newCDPSession(page) : null;
+      async function selectText(id) {
+        if (mobile) {
+          const point = { x: grid.x + 50, y: grid.y + 100, id };
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+          await page.waitForTimeout(700);
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, x: point.x + 90 }] });
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        } else {
+          await page.mouse.move(grid.x + 30, grid.y + 100);
+          await page.mouse.down();
+          await page.mouse.move(grid.x + 180, grid.y + 100, { steps: 12 });
+          await page.mouse.up();
+        }
+        const text = await page.evaluate(() => getSelection().toString());
+        assert.ok(text, 'drag selects visible terminal text');
+        return text;
+      }
+      async function scroll(id) {
+        if (mobile) {
+          const point = { x: grid.x + 80, y: grid.y + 150, id };
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 150 }] });
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        } else {
+          await page.mouse.move(grid.x + 80, grid.y + 150);
+          await page.mouse.wheel(0, -250);
+        }
+      }
+      const selected = await selectText(1);
+      if (!mobile) {
+        await page.keyboard.press('Control+c');
+        assert.equal(await page.evaluate(() => window.nativeCopy), selected);
+      }
+      await page.evaluate(() => new Promise((resolve) => window.testTerminal.write('\r\nnew live output', resolve)));
+      await sessionActions(page).getByRole('button', { name: 'Copy selection' }).click();
+      assert.equal(await page.evaluate(() => window.copiedText), selected, 'live output must not erase selected text before copying');
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        document.execCommand = (command) => { window.fallbackCopy = command === 'copy' ? document.activeElement.value : ''; return command === 'copy'; };
+      });
+      await sessionActions(page).getByRole('button', { name: 'Copy selection' }).click();
+      assert.equal(await page.evaluate(() => window.fallbackCopy), selected, 'older browsers can copy using the user action');
+      const before = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+      await scroll(2);
+      await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, before);
+      assert.deepEqual(calls, []);
+      await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1000h\\033[?1006h'");
+      await tmux('send-keys', '-t', id, 'Enter');
+      await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode !== 'none');
+      await selectText(3);
+      await page.evaluate(() => window.testTerminal.scrollToBottom());
+      const mouseBefore = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+      await scroll(4);
+      await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, mouseBefore);
+      assert.deepEqual(calls, [], 'viewing never sends mouse or scroll input');
+      await page.evaluate(() => window.terminalSocket.send(JSON.stringify({ type: 'scroll', direction: 'up', steps: 1, x: 1, y: 1 })));
+      await page.waitForTimeout(300);
+      assert.deepEqual(calls, [], 'server rejects scroll without an input lease');
+      await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1000l\\033[?1006l\\033[?1049hALT-SCREEN'");
+      await tmux('send-keys', '-t', id, 'Enter');
+      await page.waitForFunction(() => window.testTerminal.buffer.active.type === 'alternate');
+      await scroll(5);
+      await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
+      assert.deepEqual(calls, []);
+      await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1049l'");
+      await tmux('send-keys', '-t', id, 'Enter');
+      await page.waitForFunction(() => window.testTerminal.buffer.active.type === 'normal');
+      if (mobile) {
+        const columns = await page.evaluate(() => window.testTerminal.cols);
+        await page.setViewportSize({ width: 700, height: 390 });
+        await page.waitForFunction((before) => window.testTerminal.cols > before, columns);
+        grid = await page.locator('#term-screen .xterm-screen').boundingBox();
+        await selectText(7);
+        assert.deepEqual(calls, [], 'landscape selection stays local');
+      }
+      await page.evaluate(() => window.testTerminal.clear());
+      assert.equal(await page.evaluate(() => window.testTerminal.buffer.active.baseY), 0);
+      await scroll(6);
+      assert.deepEqual(calls, [], 'an empty local history never sends terminal commands');
     } finally { await page.close(); }
   }
 });

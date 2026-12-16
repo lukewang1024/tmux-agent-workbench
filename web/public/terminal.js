@@ -4,6 +4,7 @@ import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './termin
 import { mountTerminalLinks, terminalLinks } from './terminal-links.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalViewport } from './terminal-viewport.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalZoom } from './terminal-zoom.js?v=WORKBENCH_CACHE_VERSION';
+import { mountTerminalSelection } from './terminal-selection.js?v=WORKBENCH_CACHE_VERSION';
 
 const terminalFontSize = 13;
 const sideTerminalFontSize = 14;
@@ -21,6 +22,16 @@ const physicalKeys = new Map([
 ]);
 
 function decode(data) { return Uint8Array.from(atob(data), (character) => character.charCodeAt(0)); }
+
+function legacyCopy(text) {
+  const input = document.createElement('textarea');
+  input.value = text;
+  input.readOnly = true;
+  input.style.cssText = 'position:fixed;inset:0 auto auto -10000px;opacity:0';
+  document.body.append(input);
+  try { input.select(); return document.execCommand('copy'); }
+  finally { input.remove(); }
+}
 
 function setFontSize(xterm, size) {
   if (xterm.options.fontSize === size && xterm.element.style.fontSize) return;
@@ -91,6 +102,8 @@ export class TerminalView {
   #keys;
   #links;
   #fitButton;
+  #copyButton;
+  #selectedText;
   #widthHint;
   #retryView;
   #fullscreenButton;
@@ -122,6 +135,16 @@ export class TerminalView {
     this.#control = root.querySelector('[data-terminal-control]');
     this.#links = root.querySelector('[data-terminal-links]');
     this.#fitButton = root.querySelector('[data-terminal-fit]');
+    this.#copyButton = root.querySelector('[data-terminal-copy]');
+    this.#copyButton.addEventListener('pointerdown', (event) => event.preventDefault());
+    this.#copyButton.addEventListener('click', async () => {
+      const text = this.#selectedText;
+      if (!text) return;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else if (!legacyCopy(text)) throw new Error('Clipboard unavailable');
+      } catch { this.#options.reportError(this.#options.translate('terminalCopyFailed')); }
+    });
     this.#fullscreenButton = root.querySelector('[data-terminal-fullscreen]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
@@ -269,13 +292,32 @@ export class TerminalView {
     }, { capture: true });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.events = new AbortController();
+    const viewing = () => !current.writable || Boolean(current.release);
+    const selection = mountTerminalSelection(this.#screen, viewing, current.events.signal);
+    document.addEventListener('pointerdown', (event) => {
+      if (this.#current !== current || this.#copyButton.contains(event.target)) return;
+      this.#selectedText = '';
+      this.#copyButton.hidden = true;
+    }, { capture: true, signal: current.events.signal });
+    document.addEventListener('selectionchange', () => {
+      if (this.#current !== current) return;
+      const selected = document.getSelection();
+      const rows = current.grid.querySelector('.xterm-rows');
+      if (viewing() && selected && !selected.isCollapsed && rows?.contains(selected.anchorNode) && rows.contains(selected.focusNode)) {
+        this.#selectedText = selected.toString();
+        this.#copyButton.hidden = !this.#selectedText;
+      }
+      // A live repaint can remove selected text nodes. Keep the captured text
+      // available until the user starts another gesture or leaves Viewing.
+    }, { signal: current.events.signal });
     mountTerminalZoom(this.#screen, () => current.magnification,
       (size, point, previous) => this.#zoom(current, size, point, previous), current.events.signal,
       (pixels, clientX, clientY) => {
-        const localHistory = !current.terminalMode && current.xterm.buffer.active.type === 'normal' && current.xterm.modes.mouseTrackingMode === 'none';
+        const localHistory = !current.terminalMode && current.xterm.buffer.active.type === 'normal' && (viewing() || current.xterm.modes.mouseTrackingMode === 'none');
+        if (localHistory && current.scrollNotice) { current.scrollNotice = false; this.#scheduleFit(current); }
         const kind = localHistory ? 'history' : current.exclusiveView ? 'exclusive' : 'legacy';
         if (current.scrollKind !== kind) { current.scrollPixels = 0; current.scrollKind = kind; }
-        if (!localHistory && ((!current.exclusiveView && (!current.writable || current.release)) || current.canControl === false)) {
+        if (!localHistory && (viewing() || current.canControl === false)) {
           current.scrollNotice = true;
           this.#widthHint.hidden = false;
           this.#widthHint.textContent = this.#options.translate(current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired');
@@ -305,7 +347,7 @@ export class TerminalView {
         current.scrollFrame = requestAnimationFrame(() => {
           current.scrollFrame = undefined;
           if (this.#current !== current) return;
-          if (!current.terminalMode && current.xterm.buffer.active.type === 'normal' && current.xterm.modes.mouseTrackingMode === 'none') {
+          if (!current.terminalMode && current.xterm.buffer.active.type === 'normal' && (viewing() || current.xterm.modes.mouseTrackingMode === 'none')) {
             const rowHeight = current.grid.offsetHeight / current.xterm.rows;
             const rows = rowHeight && Math.trunc(current.scrollPixels / rowHeight);
             if (rows) {
@@ -321,7 +363,7 @@ export class TerminalView {
             }
           }
         });
-      }, () => current.viewport.userMoved());
+      }, () => current.viewport.userMoved(), selection, viewing);
     current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
     window.addEventListener('resize', () => this.#scheduleFit(current), { signal: current.events.signal });
@@ -349,6 +391,8 @@ export class TerminalView {
     this.#fullscreen(false);
     this.#fitButton.hidden = true;
     this.#screen.removeAttribute('data-zoomed');
+    this.#selectedText = '';
+    this.#copyButton.hidden = true;
     this.#screen.removeAttribute('data-fixed-grid');
     this.#screen.removeAttribute('data-resize-pending');
     this.#screen.removeAttribute('data-responsive');
@@ -495,7 +539,12 @@ export class TerminalView {
   #paint(message) {
     const current = this.#current;
     const writable = current.writable && !current.release;
+    if (current.lastWritable !== writable) {
+      current.lastWritable = writable;
+      if (!writable) { clearTimeout(current.scrollTimer); current.scrollTimer = undefined; current.scrollPixels = 0; }
+    }
     this.#root.toggleAttribute('data-controlling', writable);
+    if (writable) { this.#selectedText = ''; this.#copyButton.hidden = true; }
     const occupied = current.ready && !writable && current.control;
     const available = current.ready && current.canControl !== false && !current.taking && !current.release;
     const t = this.#options.translate;
@@ -621,7 +670,7 @@ export class TerminalView {
       : !current.exclusiveView && mobile ? 'terminalWidthUnavailable'
       : current.panelResizable === undefined && (mobile || this.#options.sidePanel || !current.resizable)
         ? 'terminalWidthUnavailable' : 'terminalWidthEnableInput';
-    this.#widthHint.hidden = !fixedMobile;
+    this.#widthHint.hidden = !fixedMobile && !current.scrollNotice;
     if (!this.#widthHint.hidden) this.#widthHint.textContent = this.#options.translate(hint);
     this.#screen.toggleAttribute('data-responsive', Boolean(current.exclusiveView && canResize));
     this.#screen.toggleAttribute('data-fixed-grid', fixedMobile);
@@ -707,7 +756,7 @@ export class TerminalView {
   #send(packet) {
     const current = this.#current;
     if (!this.#options.available() || current?.socket?.readyState !== WebSocket.OPEN) return false;
-    if ((!current.writable || current.release) && (packet.type === 'input' || (packet.type === 'resize' && !current.exclusiveView))) return false;
+    if ((!current.writable || current.release) && (packet.type === 'input' || packet.type === 'scroll' || (packet.type === 'resize' && !current.exclusiveView))) return false;
     if (packet.type === 'input' && packet.data.length) {
       // Split paste into bounded chunks without bisecting Unicode code points.
       const characters = Array.from(packet.data);

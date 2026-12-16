@@ -12,7 +12,7 @@ function touchPair(touches) {
   };
 }
 
-export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHistory = () => {}, observePan = () => {}) {
+export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHistory = () => {}, observePan = () => {}, selection, viewing = () => false) {
   let pinch;
   let pan;
   let gestureScale;
@@ -25,6 +25,7 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
     event.stopPropagation();
   };
   screen.addEventListener('touchstart', (event) => {
+    selection?.start(event);
     observePan();
     if (event.touches.length === 2) {
       pinch = { ...touchPair(event.touches), scale: magnification() };
@@ -36,6 +37,7 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
     }
   }, capture);
   screen.addEventListener('touchmove', (event) => {
+    if (selection?.move(event)) { own(event); return; }
     if (pinch) {
       own(event);
       if (event.touches.length !== 2 || !pinch.distance) return;
@@ -70,7 +72,7 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
     }
   }, capture);
   const end = (event) => {
-    if (pinch || pan?.moving) own(event);
+    if (selection?.end() || pinch || pan?.moving) own(event);
     if (!event.touches.length) pinch = pan = undefined;
   };
   screen.addEventListener('touchend', end, capture);
@@ -81,6 +83,15 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
       own(event);
       const factor = Math.exp(-event.deltaY * (event.deltaMode === 1 ? 0.04 : 0.002));
       zoom(magnification() * factor, { x: event.clientX, y: event.clientY });
+      return;
+    }
+    if (viewing()) {
+      observePan();
+      const amount = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? screen.clientHeight : 1;
+      const top = screen.scrollTop;
+      if (magnification() > 1 || screen.hasAttribute('data-fixed-grid')) screen.scrollBy(event.deltaX * amount, event.deltaY * amount);
+      if (screen.scrollTop === top && event.deltaY) scrollHistory(event.deltaY * amount, event.clientX, event.clientY);
+      own(event);
       return;
     }
     if (magnification() === 1) {

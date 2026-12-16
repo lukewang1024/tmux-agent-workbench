@@ -43,7 +43,7 @@ const browserModules = ['access-settings.js', 'action-menu.js', 'agent-list-item
   'confirmation-board.js', 'connection.js', 'creation-progress.js', 'direction-chats.js', 'direction-forest.js', 'dispatch-form.js', 'dom.js', 'favorite-url.js', 'favorites.js', 'file-preview.js', 'image-viewer.js',
   'kanban-board.js', 'launch-fields.js', 'link-actions.js', 'link-panel.js', 'link-policy.js', 'link-preview.js', 'link-tabs.js', 'mermaid-preview.js', 'message-filter.js', 'message-fold.js', 'message-tools.js',
   'new-agent-form.js', 'notifications.js', 'passkey-auth.js', 'picker.js', 'pin-order.js', 'push-route.js', 'push-settings.js', 'reader-preview.js', 'record-list-item.js', 'scrollable.js', 'settings-dialog.js', 'shortcuts.js',
-  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
+  'state-filters.js', 'subdirection-form.js', 'task-list.js', 'terminal-keys.js', 'terminal-links.js', 'terminal-viewport.js', 'terminal-selection.js', 'terminal-zoom.js', 'terminal.js', 'tooltips.js', 'usage-settings.js', 'workspace-changes.js', 'workspace-detail.js', 'workspace-layout.js', 'workspace-route.js', 'workspace-search.js'];
 const browserSignIn = '/browser-sign-in';
 const diagramRenderer = '/mermaid-renderer.html';
 const diagramScript = '/mermaid-renderer.js';
@@ -1831,7 +1831,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
           send({ writable: false, ...(observeControl && { control: terminalControl(lease) }) });
           if (owned) notifyTerminalControl(lease);
         } else if (packet.type === 'input' || packet.type === 'resize' || packet.type === 'scroll') {
-          if (leases.get(lease) !== client && !(['resize', 'scroll'].includes(packet.type) && exclusiveView)) throw new Failure(403, 'Enable terminal input first.', 'terminal_input_required');
+          if (leases.get(lease) !== client && !(packet.type === 'resize' && exclusiveView)) throw new Failure(403, 'Enable terminal input first.', 'terminal_input_required');
           if (packet.type === 'input') {
             // Older connectors forward data verbatim. Keep the Enter in the
             // wire bytes and let newer ones deliver it as a separate key.
