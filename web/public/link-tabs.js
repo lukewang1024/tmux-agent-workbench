@@ -53,7 +53,7 @@ export function mountLinkTabs(slot, { t, selectTab, closeTab, onTabMenu, onHold 
       });
       title.replaceChildren(glyph(tabIcon(tab.source)), make('span', 'link-tab-label', tab.label));
       title.dataset.tooltip = tab.url?.href || tab.source.entry || tab.source.path || '';
-      title.dataset.tooltipOverflow = '';
+      title.dataset.tooltipOverflow = '.link-tab-label';
       if (vertical) {
         title.setAttribute('aria-current', String(current));
       } else {
