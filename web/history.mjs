@@ -834,6 +834,19 @@ export class History {
     return threads;
   }
 
+  async recoveredCodexSource(id, process, env) {
+    if (!await sameProcess(process)) return null;
+    const get = await processEnvironment(process.pid, env);
+    const configured = get('CODEX_HOME');
+    const home = get('HOME');
+    const root = configured && isAbsolute(configured) ? configured
+      : home && isAbsolute(home) ? join(home, '.codex') : this.root;
+    const history = root === this.root ? this : new History(root);
+    const filename = await history.locate(id);
+    if (!await sameProcess(process)) return null;
+    return { id, filename };
+  }
+
   async activeClaudeTranscripts(agents, env) {
     const eligible = agents.filter(({ hook_session_id, process }) => hasThread(hook_session_id)
       && Number.isInteger(process?.pid) && process.pid > 0 && Number.isSafeInteger(process.started_at_ticks));

@@ -893,6 +893,10 @@ Workbench verifies the Executor and records the new instruction. A
 transport has yet to acknowledge it. Keep the original request ID and verify
 an uncertain delivery before submitting any additional instruction.
 
+When a named Codex conversation has no lifecycle binding yet, Workbench can
+verify the resumed thread from its terminal title. Use Codex's `/title` picker
+to include **Thread ID** as the last item after the app name and status.
+
 When the original is busy, ambiguous, or its node is offline, inspect that
 session before continuing. A recovery that exits leaves its pane available
 for diagnosis. After fixing credentials or CLI support, close that failed

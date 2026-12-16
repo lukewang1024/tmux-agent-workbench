@@ -1261,6 +1261,7 @@ fn codex_task_progress(
     title: &str,
     thread_name: Option<&str>,
 ) -> Option<crate::model::TaskProgress> {
+    let title = codex_title_without_identity(title);
     if !title.to_ascii_lowercase().starts_with("codex | ")
         || thread_name.is_some_and(|name| title.trim_end().ends_with(name))
     {
@@ -1277,6 +1278,7 @@ fn codex_task_progress(
 }
 
 fn codex_thread_name_from_pane_title(title: &str) -> Option<String> {
+    let title = codex_title_without_identity(title);
     let (app, rest) = title.trim().split_once(" | ")?;
     if !app.trim().eq_ignore_ascii_case("codex") {
         return None;
@@ -1305,6 +1307,15 @@ fn codex_thread_name_from_pane_title(title: &str) -> Option<String> {
         && name.chars().count() <= 128
         && !name.chars().any(char::is_control))
     .then(|| name.to_owned())
+}
+
+fn codex_title_without_identity(title: &str) -> &str {
+    if crate::state_machine::codex_title_identity(title).is_some()
+        && let Some((label, _)) = title.rsplit_once(" | ")
+    {
+        return label;
+    }
+    title
 }
 
 fn codex_title_state(value: &str) -> bool {
@@ -1534,11 +1545,19 @@ mod tests {
         for title in [
             "Codex | Working | Layout | 2/5",
             "codex | Working ⠦ Layout 2/5 tasks",
+            "codex | Ready | Layout | 2/5 | 01a153e9-75cb-7151-99f4-2ab4d...",
         ] {
             let progress = codex_task_progress(title, Some("Layout")).unwrap();
             assert_eq!(progress.completed, 2);
             assert_eq!(progress.total, 5);
         }
+        assert_eq!(
+            codex_thread_name_from_pane_title(
+                "codex | Ready | Layout | 2/5 | 01a153e9-75cb-7151-99f4-2ab4d..."
+            )
+            .as_deref(),
+            Some("Layout")
+        );
         for title in [
             "Codex | Ready | Layout",
             "Codex | Working | Layout | 6/5",

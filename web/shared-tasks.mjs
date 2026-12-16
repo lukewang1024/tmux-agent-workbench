@@ -255,7 +255,7 @@ export class SharedTasks {
             ...(ownerNode !== executionNode && executorDirection === owner.direction && { hostOwner: ownerNode ?? 'local' }),
           });
           if (pendingRecovery && (this.#stopped || original?.status !== 'ready' || pendingRecovery.expiresAt <= Date.now()
-              || (pendingRecovery.pane !== null && original.pane !== pendingRecovery.pane))) return;
+              || original.resumed !== true || original.pane !== pendingRecovery.pane)) return;
           const replacement = choice.fallbackPane && (!executor || original.status === 'unavailable')
             ? await this.#call(ownerNode, { mode: 'continue-fallback', direction: owner.direction,
               pane: choice.fallbackPane, thread: choice.fallbackThread }) : undefined;

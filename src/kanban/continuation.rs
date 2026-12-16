@@ -514,13 +514,14 @@ fn pending_path(paths: &Paths, server: &ServerIdentity) -> std::path::PathBuf {
         .join(format!("continuations-{}.json", server.key))
 }
 
-fn prepare(
+fn remember_pane(
     paths: &Paths,
     server: Option<&ServerIdentity>,
     task: &Task,
     executor: &Executor,
     actor: &Actor,
     choice: &Choice,
+    pane: &str,
 ) -> Result<(), String> {
     let Some(server) = server.filter(|_| !choice.preview) else {
         return Ok(());
@@ -530,6 +531,7 @@ fn prepare(
     let matches = |job: &Pending| {
         job.revision == task.revision
             && job.choice.request_id == choice.request_id
+            && job.pane.as_deref() == Some(pane)
             && job.expires_at > time
     };
     if state_file::read::<BTreeMap<u64, Pending>>(&path)?
@@ -547,36 +549,12 @@ fn prepare(
                 actor: actor.clone(),
                 choice: choice.clone(),
                 executor: executor.clone(),
-                pane: None,
+                pane: Some(pane.to_owned()),
                 expires_at: time + RECOVERY_WINDOW_MS,
             },
         );
         Ok(())
     })
-}
-
-fn remember_pane(
-    paths: &Paths,
-    server: Option<&ServerIdentity>,
-    task: u64,
-    choice: &Choice,
-    pane: &str,
-) -> Result<(), String> {
-    if let Some(server) = server {
-        state_file::update(
-            &pending_path(paths, server),
-            |jobs: &mut BTreeMap<u64, Pending>| {
-                if let Some(job) = jobs
-                    .get_mut(&task)
-                    .filter(|job| job.choice.request_id == choice.request_id)
-                {
-                    job.pane = Some(pane.to_owned());
-                }
-                Ok(())
-            },
-        )?;
-    }
-    Ok(())
 }
 
 fn forget(
@@ -657,7 +635,8 @@ pub(super) fn pending(
                 )?;
                 continue;
             }
-        } else if task.revision != job.revision
+        } else if job.pane.is_none()
+            || task.revision != job.revision
             || task.executor.as_ref() != Some(&job.executor)
             || job.expires_at <= now()
         {
@@ -696,9 +675,11 @@ pub(super) fn advance_local(paths: &Paths, server: &ServerIdentity) -> Result<()
                     false,
                 )?;
                 match &target {
-                    ContinuationTarget::Ready { pane, .. }
-                        if job.expires_at > now()
-                            && job.pane.as_ref().is_none_or(|expected| expected == pane) => {}
+                    ContinuationTarget::Ready {
+                        pane,
+                        resumed: true,
+                        ..
+                    } if job.expires_at > now() && job.pane.as_ref() == Some(pane) => {}
                     ContinuationTarget::Unavailable { .. } => {
                         return forget(
                             paths,
@@ -810,9 +791,6 @@ pub(super) fn authorize_bridge(
         .executor
         .as_ref()
         .filter(|_| original(task, &board).is_none());
-    if let Some(executor) = executor {
-        prepare(paths, server, task, executor, actor, &choice)?;
-    }
     let direction = task
         .executor
         .as_ref()
@@ -875,7 +853,6 @@ pub(super) fn run(
         }
     } else {
         let executor = task.executor.as_ref().expect("original Executor exists");
-        prepare(paths, server, task, executor, actor, &choice)?;
         let direction = executor.direction.unwrap_or(owner.direction);
         if let Some(verified) = observation
             .as_ref()
@@ -905,7 +882,11 @@ pub(super) fn run(
         return make_plan();
     }
     if let ContinuationTarget::Starting { pane } = &target {
-        remember_pane(paths, server, id, &choice, pane)?;
+        let executor = task
+            .executor
+            .as_ref()
+            .expect("recovering original Executor");
+        remember_pane(paths, server, task, executor, actor, &choice, pane)?;
         let mut plan = make_plan()?;
         plan["status"] = json!("starting");
         plan["requestId"] = json!(choice.request_id);
@@ -998,6 +979,11 @@ pub(super) fn run(
         _ => return make_plan(),
     };
     executor.title = text(&executor.title, 240, "an Executor title")?;
+    if let Some(previous) = task.executor.as_ref() {
+        // Once this request records a receipt, the local daemon can retry its
+        // durable notice if the immediate transport attempt is interrupted.
+        remember_pane(paths, server, task, previous, actor, &choice, &pane)?;
+    }
     let task = edit(&path, id, revision, Some(&executor), |task| {
         // The Executor may read the card as soon as its queue accepts the
         // envelope. Reserve the work and write the outbox in the same edit.

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::kanban::Executor;
+use crate::tmux::TmuxSource;
 
 pub(crate) const RESUME_OPTION: &str = "@workbench_continuation_thread";
 const RESUME_STARTED_OPTION: &str = "@workbench_continuation_started";
@@ -623,6 +624,19 @@ pub(crate) fn continue_executor(
             ));
         }
         let pane = &agent.target.pane_id;
+        let resumed = recovery.is_some_and(|member| &member.pane == pane);
+        if resumed && agent.kind == AgentKind::Codex {
+            // Codex retains the original title while displaying a read-only
+            // recovery screen if another app still owns the thread.
+            let screen = tmux
+                .capture_bottom(pane, 18, 4096)
+                .map_err(|error| error.to_string())?;
+            if screen.contains("This conversation is open in another app") {
+                return Ok(waiting(
+                    "Codex opened the original history in read-only mode because another app owns the thread. Close the other view before retrying.",
+                ));
+            }
+        }
         let checked = match verified_kanban_executor(paths, server, Some(direction), pane) {
             Ok(checked) if checked.thread == executor.thread => checked,
             _ => {
@@ -631,7 +645,6 @@ pub(crate) fn continue_executor(
                 ));
             }
         };
-        let resumed = recovery.is_some_and(|member| &member.pane == pane);
         return Ok(ContinuationTarget::Ready {
             executor: checked,
             pane: pane.clone(),

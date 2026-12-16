@@ -513,6 +513,7 @@ export class LocalNode {
       }
     }
     const threadCandidates = [];
+    const recoveryCandidates = [];
     const traeCandidates = [];
     const claudeCandidates = [];
     const sessionCandidates = [];
@@ -523,10 +524,16 @@ export class LocalNode {
       if (!target) continue;
       const adapter = conversationAdapter(agent.kind);
       const hookThread = !agent.exited && !agent.stale && adapter?.hookThread;
-      const thread = hookThread && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
       const observedProcess = Number.isInteger(agent.process?.pid) && agent.process.pid > 0
         && Number.isSafeInteger(agent.process.started_at_ticks) && agent.process.started_at_ticks > 0;
-      if (hookThread && observedProcess) threadCandidates.push(agent);
+      const hooked = hookThread && hasThread(agent.hook_session_id) ? agent.hook_session_id : null;
+      const recovered = hookThread && observedProcess && !hooked && hasThread(agent.verified_session_id)
+        ? agent.verified_session_id : null;
+      // A hookless recovery needs the history from its receiving profile.
+      // Wait for that source instead of falling back to the gateway profile.
+      const thread = hooked;
+      if (recovered) recoveryCandidates.push(agent);
+      else if (hookThread && observedProcess) threadCandidates.push(agent);
       const terminalChat = adapter?.mode === 'terminal' && observedProcess && !agent.exited && !agent.stale && !agent.relay_focus;
       if (terminalChat && adapter.history === 'trae') traeCandidates.push(agent);
       if (terminalChat && adapter.history === 'claude') claudeCandidates.push(agent);
@@ -579,7 +586,7 @@ export class LocalNode {
       if (observedProcess) this.agentProcesses.set(record, agent.process);
       agents.push(record);
     }
-    if (threadCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
+    if (threadCandidates.length || recoveryCandidates.length || traeCandidates.length || claudeCandidates.length || sessionCandidates.length) {
       let task = this.recentThreads.get(data);
       if (!task) {
         const profiles = this.readTraeProfiles(traeCandidates);
@@ -593,14 +600,19 @@ export class LocalNode {
             return [agent.instance_id, source];
           })).then((sessions) => new Map(sessions)),
           profiles,
+          Promise.all(recoveryCandidates.map(async (agent) => {
+            const source = await this.history.recoveredCodexSource(agent.verified_session_id, agent.process, this.env)
+              .catch(() => null);
+            return [agent.instance_id, source];
+          })).then((sources) => new Map(sources)),
         ]);
         this.recentThreads.set(data, task);
       }
-      const [threads, rollouts, claude, sessions, profiles] = await task;
+      const [threads, rollouts, claude, sessions, profiles, recovered] = await task;
       for (const agent of agents) {
         const profile = agent.kind === 'trae' && profiles[this.agentProcesses.get(agent)?.pid];
         if (profile) this.agentTraeProfiles.set(agent, profile);
-        const rollout = rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
+        const rollout = recovered.get(agent.id) || rollouts.get(agent.id) || claude.get(agent.id) || sessions.get(agent.id);
         const thread = threads.get(agent.id) || rollout?.id;
         if (!thread) continue;
         if (rollout) this.agentHistories.set(agent, rollout);

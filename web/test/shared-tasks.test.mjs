@@ -974,7 +974,7 @@ test('the gateway settles a pending recovery only on its recorded pane and witho
   const original = { thread: randomUUID(), node: 'executor-node', direction };
   const job = { task: 42, revision: 3, actor, pane: '%28', expiresAt: Date.now() + 10_000,
     choice: { note: 'New work', requestId: randomUUID(), fallbackPane: '%31', fallbackThread: randomUUID() } };
-  let observed = { status: 'ready', pane: '%29' };
+  let observed = { status: 'ready', pane: '%29', resumed: true };
   let expireDuringObservation = false;
   let resumed = Promise.withResolvers();
   const applied = [];
@@ -1006,7 +1006,14 @@ test('the gateway settles a pending recovery only on its recorded pane and witho
   await delay(0);
   assert.deepEqual(applied, []);
 
-  observed = { status: 'ready', pane: '%28' };
+  observed = { status: 'ready', pane: '%28', resumed: false };
+  resumed = Promise.withResolvers();
+  shared.schedule();
+  await resumed.promise;
+  await delay(0);
+  assert.deepEqual(applied, []);
+
+  observed = { status: 'ready', pane: '%28', resumed: true };
   expireDuringObservation = true;
   resumed = Promise.withResolvers();
   shared.schedule();
