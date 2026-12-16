@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+import { once } from 'node:events';
+import { LocalNode, supportsTerminalClientVersion } from '../tmux.mjs';
+
+test('older or unknown tmux versions do not enable per-window client resizing', () => {
+  assert.equal(supportsTerminalClientVersion('3.2a'), false);
+  assert.equal(supportsTerminalClientVersion('3.3a'), true);
+  assert.equal(supportsTerminalClientVersion('4.0'), true);
+  assert.equal(supportsTerminalClientVersion('unknown'), false);
+});
+
+test('exclusive tmux client resizes only its window and restores size after disconnect', { timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-client-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const paneId = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh');
+  const window = await tmux('display-message', '-p', '-t', paneId, '#{window_id}');
+  const other = await tmux('new-window', '-dPF', '#{window_id}', '-t', 'fixture:', '/bin/sh');
+  await tmux('resize-window', '-t', other, '-x', '120', '-y', '40');
+  await tmux('set-option', '-t', 'fixture', 'default-size', '130x42');
+  const pane = (await local.panes()).find((entry) => entry.pane === paneId);
+  const opened = await local.watchOpen(pane.key, false, true);
+  assert.equal(opened.exclusiveView, true);
+  await assert.rejects(local.watchOpen(pane.key, false, true), /already being viewed/);
+  await local.watchResize(opened.watch, 40, 20);
+  assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '40x20');
+  assert.equal(await tmux('display-message', '-p', '-t', other, '#{window_width}x#{window_height}'), '120x40');
+  const created = await tmux('new-window', '-dPF', '#{window_id}', '-t', 'fixture:', '/bin/sh');
+  assert.equal(await tmux('display-message', '-p', '-t', created, '#{window_width}x#{window_height}'), '130x42');
+  local.watchClose(opened.watch);
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '100x35'), { timeout: 5000, interval: 50 });
+  assert.equal(await tmux('show-options', '-wqv', '-t', window, 'window-size'), '');
+  assert.equal(await tmux('show-options', '-pqv', '-t', paneId, '@workbench_web_view_owner'), '');
+  const next = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(next.watch, 55, 25);
+  local.watches.get(next.watch).stream.kill('SIGKILL');
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '100x35'), { timeout: 5000, interval: 50 });
+  assert.equal(await tmux('show-options', '-wqv', '-t', window, 'window-size'), '');
+  local.watchClose(next.watch);
+  const again = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(again.watch, 45, 22);
+  const native = spawn('tmux', ['-S', socket, '-C', 'attach-session', '-t', 'fixture'], { stdio: ['pipe', 'ignore', 'ignore'] });
+  try {
+    await t.waitFor(async () => assert.ok((await tmux('list-clients', '-F', '#{client_pid}')).split('\n').includes(String(native.pid))));
+    const client = (await tmux('list-clients', '-F', '#{client_pid}|#{client_name}')).split('\n').map((line) => line.split('|')).find(([pid]) => pid === String(native.pid))[1];
+    await tmux('refresh-client', '-t', client, '-C', window + ':90x30');
+    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '90x30'));
+    await assert.rejects(local.watchResize(again.watch, 38, 19), /shared|multiple|changed/);
+    await assert.rejects(local.watchInput(again.watch, 'DO_NOT_SEND', { literal: true }), /Another client attached/);
+    assert.doesNotMatch(await tmux('capture-pane', '-p', '-t', paneId), /DO_NOT_SEND/);
+    local.watchClose(again.watch);
+    await t.waitFor(async () => assert.equal(await tmux('show-options', '-pqv', '-t', paneId, '@workbench_web_view_owner'), ''));
+    assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '90x30');
+    await assert.rejects(local.watchOpen(pane.key, false, true), /already being viewed/);
+  } finally { native.stdin.end(); await new Promise((resolve) => native.once('exit', resolve)); }
+  const inherited = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(inherited.watch, 50, 22);
+  await tmux('set-option', '-w', '-t', window, 'window-size', 'smallest');
+  local.watchClose(inherited.watch);
+  await t.waitFor(async () => assert.equal(await tmux('show-options', '-pqv', '-t', paneId, '@workbench_web_view_owner'), ''));
+  assert.equal(await tmux('show-options', '-wqv', '-t', window, 'window-size'), 'smallest');
+  await tmux('set-option', '-wu', '-t', window, 'window-size');
+  await tmux('resize-window', '-t', window, '-x', '100', '-y', '35');
+  await tmux('set-option', '-wu', '-t', window, 'window-size');
+  const childSource = `import { LocalNode } from ${JSON.stringify(new URL('../tmux.mjs', import.meta.url).href)};
+    const node = new LocalNode({ socket: process.env.WB_TEST_SOCKET });
+    const pane = (await node.panes()).find((item) => item.pane === process.env.WB_TEST_PANE);
+    const view = await node.watchOpen(pane.key, false, true);
+    await node.watchResize(view.watch, 42, 21);
+    console.log('READY');
+    setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+    env: { ...process.env, WB_TEST_SOCKET: socket, WB_TEST_PANE: paneId }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const [data] = await once(child.stdout, 'data');
+    assert.match(data.toString(), /READY/);
+    assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '42x21');
+    child.kill('SIGKILL');
+    await once(child, 'exit');
+    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', window, '#{window_width}x#{window_height}'), '100x35'), { timeout: 5000, interval: 50 });
+    assert.equal(await tmux('show-options', '-wqv', '-t', window, 'window-size'), '');
+  } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }
+});
+
+test('exclusive resize preserves output on both sides of a screen capture', { timeout: 20_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-terminal-order-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const paneId = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh');
+  const pane = (await local.panes()).find((entry) => entry.pane === paneId);
+  const opened = await local.watchOpen(pane.key, false, true);
+  await local.watchResize(opened.watch, 40, 20);
+  const watch = local.watches.get(opened.watch);
+  const capture = local.controlCapture.bind(local);
+  let inserted = false;
+  local.controlCapture = async (...args) => {
+    if (inserted) return capture(...args);
+    inserted = true;
+    await tmux('send-keys', '-t', paneId, "printf 'before-capture-unique\\n'", 'Enter');
+    await t.waitFor(() => assert.ok(watch.seq > opened.seq));
+    const result = await capture(...args);
+    const boundary = watch.seq;
+    await tmux('send-keys', '-t', paneId, "printf 'after-capture-unique\\n'", 'Enter');
+    await t.waitFor(() => assert.ok(watch.seq > boundary));
+    return result;
+  };
+  const first = await local.watchRead(opened.watch, opened.seq);
+  assert.match(Buffer.from(first.data, 'base64').toString(), /before-capture-unique/);
+  const snapshot = await local.watchRead(opened.watch, first.seq);
+  assert.ok(snapshot.initial);
+  const last = await local.watchRead(opened.watch, snapshot.seq);
+  assert.match(Buffer.from(last.data, 'base64').toString(), /after-capture-unique/);
+});
+
+
+test('an unsupported real tmux is rejected before attaching', { timeout: 15_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-old-tmux-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const old = async (...args) => (await run('/usr/bin/tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  if (!/^tmux 2\./.test(await old('-V'))) { await rm(directory, { recursive: true, force: true }); return t.skip('system tmux is not the legacy fixture'); }
+  await symlink('/usr/bin/tmux', join(directory, 'tmux'));
+  const local = new LocalNode({ socket });
+  local.env.PATH = directory + ':' + process.env.PATH;
+  t.after(async () => { local.close(); await old('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  await old('-f', '/dev/null', 'new-session', '-d', '-s', 'fixture', '-x', '100', '-y', '35', '/bin/sh');
+  local.pane = async () => ({ session: 'fixture' });
+  await assert.rejects(local.watchOpen('fixture', false, true), (error) => error.code === 'terminal_version_unsupported');
+  assert.equal(await old('display-message', '-p', '-t', 'fixture', '#{session_attached}'), '0');
+  assert.equal(await old('display-message', '-p', '-t', 'fixture', '#{window_width}x#{window_height}'), '100x35');
+});

@@ -92,6 +92,7 @@ export class TerminalView {
   #links;
   #fitButton;
   #widthHint;
+  #retryView;
   #fullscreenButton;
   #options;
   #root;
@@ -105,6 +106,18 @@ export class TerminalView {
     this.#widthHint.setAttribute('role', 'status');
     this.#widthHint.hidden = true;
     this.#screen.before(this.#widthHint);
+    this.#retryView = document.createElement('button');
+    this.#retryView.type = 'button';
+    this.#retryView.className = 'terminal-view-retry';
+    this.#retryView.textContent = options.translate('terminalViewRetry');
+    this.#retryView.hidden = true;
+    this.#widthHint.after(this.#retryView);
+    this.#retryView.addEventListener('click', () => {
+      if (!this.#current) return;
+      this.#current.viewBusy = false;
+      this.#retryView.hidden = true;
+      this.resume();
+    });
     this.#status = root.querySelector('[data-terminal-state]');
     this.#control = root.querySelector('[data-terminal-control]');
     this.#links = root.querySelector('[data-terminal-links]');
@@ -259,17 +272,71 @@ export class TerminalView {
     mountTerminalZoom(this.#screen, () => current.magnification,
       (size, point, previous) => this.#zoom(current, size, point, previous), current.events.signal,
       (pixels, clientX, clientY) => {
-        if (current.xterm.buffer.active.type === 'normal' && current.xterm.modes.mouseTrackingMode === 'none') {
-          const rowHeight = current.grid.offsetHeight / current.xterm.rows;
-          if (rowHeight) current.xterm.scrollLines(Math.sign(pixels) * Math.max(1, Math.round(Math.abs(pixels) / rowHeight)));
-        } else {
-          current.grid.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true,
-            deltaY: pixels, clientX, clientY }));
+        const localHistory = !current.terminalMode && current.xterm.buffer.active.type === 'normal' && current.xterm.modes.mouseTrackingMode === 'none';
+        const kind = localHistory ? 'history' : current.exclusiveView ? 'exclusive' : 'legacy';
+        if (current.scrollKind !== kind) { current.scrollPixels = 0; current.scrollKind = kind; }
+        if (!localHistory && ((!current.exclusiveView && (!current.writable || current.release)) || current.canControl === false)) {
+          current.scrollNotice = true;
+          this.#widthHint.hidden = false;
+          this.#widthHint.textContent = this.#options.translate(current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired');
+          return;
         }
+        current.scrollPixels = (current.scrollPixels || 0) + pixels;
+        current.scrollPoint = { clientX, clientY };
+        if (kind === 'exclusive') {
+          const flush = () => {
+            current.scrollTimer = undefined;
+            if (this.#current !== current || current.scrollKind !== 'exclusive' || current.canControl === false) return;
+            const bounds = current.grid.getBoundingClientRect();
+            const rowHeight = bounds.height / current.xterm.rows;
+            const lines = rowHeight && Math.min(4, Math.trunc(Math.abs(current.scrollPixels) / rowHeight));
+            if (!lines || !bounds.width) return;
+            const direction = current.scrollPixels < 0 ? 'up' : 'down';
+            current.scrollPixels -= Math.sign(current.scrollPixels) * lines * rowHeight;
+            const x = Math.max(0, Math.min(current.xterm.cols - 1, Math.floor((current.scrollPoint.clientX - bounds.left) / bounds.width * current.xterm.cols)));
+            const y = Math.max(0, Math.min(current.xterm.rows - 1, Math.floor((current.scrollPoint.clientY - bounds.top) / bounds.height * current.xterm.rows)));
+            this.#send({ type: 'scroll', direction, steps: lines, x, y });
+            if (Math.abs(current.scrollPixels) >= rowHeight) current.scrollTimer = setTimeout(flush, 80);
+          };
+          if (!current.scrollTimer) current.scrollTimer = setTimeout(flush, 80);
+          return;
+        }
+        if (current.scrollFrame) return;
+        current.scrollFrame = requestAnimationFrame(() => {
+          current.scrollFrame = undefined;
+          if (this.#current !== current) return;
+          if (!current.terminalMode && current.xterm.buffer.active.type === 'normal' && current.xterm.modes.mouseTrackingMode === 'none') {
+            const rowHeight = current.grid.offsetHeight / current.xterm.rows;
+            const rows = rowHeight && Math.trunc(current.scrollPixels / rowHeight);
+            if (rows) {
+              current.scrollPixels -= rows * rowHeight;
+              current.xterm.scrollLines(rows);
+            }
+          } else {
+            const deltaY = current.scrollPixels;
+            current.scrollPixels = 0;
+            if (current.writable && !current.release && deltaY) {
+              current.grid.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true,
+                deltaY, ...current.scrollPoint }));
+            }
+          }
+        });
       }, () => current.viewport.observe());
     current.observer = new ResizeObserver(() => this.#scheduleFit(current));
     current.observer.observe(this.#screen);
     window.addEventListener('resize', () => this.#scheduleFit(current), { signal: current.events.signal });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        current.suspended = true;
+        clearTimeout(current.retry);
+        clearTimeout(current.scrollTimer);
+        current.scrollPixels = 0;
+        current.socket?.close();
+      } else {
+        current.suspended = false;
+        if (!current.viewBusy) this.resume();
+      }
+    }, { signal: current.events.signal });
     this.#scheduleFit(current);
     this.#paint('connecting');
     this.resume();
@@ -283,15 +350,22 @@ export class TerminalView {
     this.#fitButton.hidden = true;
     this.#screen.removeAttribute('data-zoomed');
     this.#screen.removeAttribute('data-fixed-grid');
+    this.#screen.removeAttribute('data-resize-pending');
+    this.#screen.removeAttribute('data-tmux-mode');
     this.#widthHint.hidden = true;
+    this.#retryView.hidden = true;
     this.#keys.update(false);
     this.#form.hidden = true;
     this.#form.parentElement.hidden = true;
     if (this.#links) this.#links.disabled = true;
     this.#finishRelease(current, false);
     clearTimeout(current.retry);
+    clearInterval(current.heartbeat);
     clearTimeout(current.resizeTimer);
+    clearTimeout(current.resizeRetry);
+    clearTimeout(current.scrollTimer);
     cancelAnimationFrame(current.fitFrame);
+    cancelAnimationFrame(current.scrollFrame);
     current.events.abort();
     current.observer.disconnect();
     current.viewport.reset();
@@ -303,7 +377,7 @@ export class TerminalView {
 
   resume() {
     const current = this.#current;
-    if (!current || !this.#options.available()
+    if (!current || document.hidden || current.viewBusy || !this.#options.available()
         || [WebSocket.OPEN, WebSocket.CONNECTING].includes(current.socket?.readyState)) return;
     clearTimeout(current.retry);
     this.#finishRelease(current, false);
@@ -313,7 +387,7 @@ export class TerminalView {
     current.requestedSize = undefined;
     this.#paint('connecting');
     const url = new URL('/api/terminal', location.href);
-    url.search = new URLSearchParams({ node: current.node, pane: current.pane.key, control: '1' });
+    url.search = new URLSearchParams({ node: current.node, pane: current.pane.key, control: '1', exclusive: '1' });
     if (this.#options.sidePanel) url.searchParams.set('panel', 'preview');
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(url);
@@ -330,6 +404,14 @@ export class TerminalView {
         this.#scheduleFit(current);
       }
       if (packet.error) {
+        if (['terminal_view_busy', 'terminal_version_unsupported'].includes(packet.code)) {
+          current.viewBusy = true;
+          this.#widthHint.hidden = false;
+          this.#widthHint.textContent = this.#options.translate(packet.code === 'terminal_version_unsupported' ? 'terminalVersionUnsupported' : 'terminalViewBusy');
+          this.#retryView.hidden = false;
+          current.socket.close(4009, 'Terminal view occupied');
+          return;
+        }
         if (!packet.action || packet.action === 'take') {
           current.taking = false;
           if (current.ready) this.#paint(current.writable ? 'inputEnabled' : 'watching');
@@ -344,10 +426,19 @@ export class TerminalView {
         current.requestedSize = undefined;
         this.#scheduleFit(current);
       }
+      if (Object.hasOwn(packet, 'terminalMode')) {
+        current.terminalMode = packet.terminalMode || undefined;
+        this.#screen.toggleAttribute('data-tmux-mode', Boolean(current.terminalMode));
+      }
       if (typeof packet.initial === 'string') {
         const redraw = current.ready;
         current.ready = true;
         current.resizable = packet.resizable;
+        if (!redraw) {
+          current.exclusiveView = packet.exclusiveView === true;
+          clearInterval(current.heartbeat);
+          if (current.exclusiveView) current.heartbeat = setInterval(() => this.#send({ type: 'heartbeat' }), 5000);
+        }
         if (redraw) current.viewport.layoutChanging();
         else current.viewport.reset();
         current.xterm.resize(Math.max(1, packet.cols), Math.max(1, packet.rows));
@@ -364,9 +455,15 @@ export class TerminalView {
         this.#scheduleFit(current);
         if (current.takeOnReady) this.takeInput();
       }
+      if (packet.geometry && Number.isInteger(packet.geometry.cols) && Number.isInteger(packet.geometry.rows)) {
+        current.viewport.layoutChanging();
+        current.xterm.resize(Math.max(1, packet.geometry.cols), Math.max(1, packet.geometry.rows));
+        this.#scheduleFit(current);
+      }
       if (packet.data) current.xterm.write(decode(packet.data));
       if (typeof packet.writable === 'boolean') {
         current.writable = packet.writable;
+        if (current.writable) current.scrollNotice = false;
         current.taking = false;
         if (!current.writable) this.#finishRelease(current, true);
         const canInput = current.writable && !current.release;
@@ -382,13 +479,14 @@ export class TerminalView {
     socket.addEventListener('close', (event) => {
       if (this.#current !== current || current.socket !== socket) return;
       this.#finishRelease(current, false);
+      clearInterval(current.heartbeat);
       current.writable = current.ready = current.taking = false;
       current.control = undefined;
       current.xterm.options.disableStdin = true;
       this.#paint('disconnected');
       this.#scheduleFit(current);
       if (event.code === 4001) this.#options.requirePasskey();
-      else current.retry = setTimeout(() => this.resume(), 2000);
+      else if (!current.suspended && !current.viewBusy && event.code !== 4009) current.retry = setTimeout(() => this.resume(), 2000);
     });
   }
 
@@ -479,7 +577,7 @@ export class TerminalView {
 
   #fit(current) {
     clearTimeout(current.resizeTimer);
-    if (this.#current !== current) return;
+    if (this.#current !== current || current.viewBusy) return;
     if (current.magnification !== 1) {
       this.#sizeZoomSurface(current);
       return;
@@ -487,9 +585,10 @@ export class TerminalView {
     const { surface, fit, xterm } = current;
     if (!surface.clientWidth || !surface.clientHeight) return;
     const mobile = this.#options.mobile.matches;
-    const resizable = typeof current.panelResizable === 'boolean' ? current.panelResizable
-      : (!mobile && !this.#options.sidePanel && current.resizable);
-    let canResize = current.ready && resizable && current.writable && !current.release && this.#options.available();
+    const resizable = current.exclusiveView ? current.panelResizable
+      : (!mobile && !this.#options.sidePanel && (current.panelResizable ?? current.resizable));
+    let canResize = current.ready && resizable && !current.release && this.#options.available()
+      && (current.exclusiveView ? current.canControl !== false : current.writable);
     const normalFontSize = this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize;
     const padding = getComputedStyle(this.#screen);
     const available = { clientWidth: this.#screen.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight),
@@ -497,16 +596,22 @@ export class TerminalView {
     const minimum = mobile && canResize && gridCapacity({ surface: available, xterm }, minimumMobileFontSize);
     const tooSmall = minimum && (minimum.cols < mobileColumns || minimum.rows < minimumRows);
     if (tooSmall) canResize = false;
+    const proposedMobile = mobile && canResize && gridCapacity({ surface: available, xterm }, normalFontSize);
+    const awaitingMobileResize = proposedMobile && (proposedMobile.cols < xterm.cols || proposedMobile.rows < xterm.rows);
     const fixedMobile = current.ready && mobile && !canResize;
-    const hint = tooSmall ? 'terminalWidthTooSmall' : current.canControl === false ? 'terminalWidthViewOnly'
+    const hint = current.scrollNotice ? (current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired')
+      : tooSmall ? 'terminalWidthTooSmall' : current.canControl === false ? 'terminalWidthViewOnly'
       : current.panelResizable === false ? 'terminalWidthShared'
+      : current.control === 'busy' ? 'terminalWidthBusy'
+      : current.control && !current.writable ? 'terminalWidthTakeControl'
+      : !current.exclusiveView && mobile ? 'terminalWidthUnavailable'
       : current.panelResizable === undefined && (mobile || this.#options.sidePanel || !current.resizable)
-        ? 'terminalWidthUnavailable' : current.control === 'busy' ? 'terminalWidthBusy'
-          : current.control && !current.writable ? 'terminalWidthTakeControl' : 'terminalWidthEnableInput';
+        ? 'terminalWidthUnavailable' : 'terminalWidthEnableInput';
     this.#widthHint.hidden = !fixedMobile;
-    if (fixedMobile) this.#widthHint.textContent = this.#options.translate(hint);
+    if (!this.#widthHint.hidden) this.#widthHint.textContent = this.#options.translate(hint);
     this.#screen.toggleAttribute('data-fixed-grid', fixedMobile);
-    if (!fixedMobile) {
+    this.#screen.toggleAttribute('data-resize-pending', Boolean(awaitingMobileResize));
+    if (!fixedMobile && !awaitingMobileResize) {
       surface.style.removeProperty('width');
       surface.style.removeProperty('height');
     }
@@ -517,22 +622,23 @@ export class TerminalView {
       current.fitTarget = undefined;
       current.viewport.layoutChanging();
       let fontSize = normalFontSize;
-      if (fixedMobile) {
+      if (fixedMobile && !canResize) {
         fontSize = normalFontSize;
       } else if (!canResize) {
         if (!cellDimensions(xterm, 20)) xterm.options.lineHeight = 1;
         fontSize = fitGridFont(current, xterm.cols, xterm.rows, 20);
       } else {
         const minCols = mobile ? mobileColumns : minimumColumns;
-        let proposed = gridCapacity(current, normalFontSize);
+        let proposed = mobile ? proposedMobile : gridCapacity(current, normalFontSize);
         if (!proposed) {
           xterm.options.lineHeight = 1;
           setFontSize(xterm, normalFontSize);
           proposed = fit.proposeDimensions();
         }
         if (proposed && (proposed.cols < minCols || proposed.rows < minimumRows)) {
-          fontSize = fitGridFont(current, minCols, minimumRows, normalFontSize);
-          proposed = gridCapacity(current, fontSize) || fit.proposeDimensions();
+          const fitting = mobile ? { ...current, surface: available } : current;
+          fontSize = fitGridFont(fitting, minCols, minimumRows, normalFontSize);
+          proposed = gridCapacity(fitting, fontSize) || fit.proposeDimensions();
         }
         if (proposed) {
           current.fitTarget = {
@@ -540,7 +646,7 @@ export class TerminalView {
             rows: Math.max(minimumRows, Math.min(160, proposed.rows)),
           };
           // Fit the old grid until tmux acknowledges the requested size.
-          if (proposed.cols < xterm.cols || proposed.rows < xterm.rows) {
+          if (!mobile && (proposed.cols < xterm.cols || proposed.rows < xterm.rows)) {
             fontSize = fitGridFont(current, xterm.cols, xterm.rows, fontSize);
           }
         }
@@ -564,7 +670,7 @@ export class TerminalView {
       }
       xterm.options.lineHeight = lineHeight;
     }
-    if (fixedMobile) this.#sizeZoomSurface(current);
+    if (fixedMobile || awaitingMobileResize) this.#sizeZoomSurface(current);
     const dimensions = canResize && current.fitTarget;
     if (!dimensions) return;
     const { cols, rows } = dimensions;
@@ -573,6 +679,12 @@ export class TerminalView {
     current.resizeTimer = setTimeout(() => {
       if (this.#current === current && this.#send({ type: 'resize', cols, rows })) {
         current.requestedSize = size;
+        clearTimeout(current.resizeRetry);
+        current.resizeRetry = setTimeout(() => {
+          if (this.#current !== current || current.requestedSize !== size) return;
+          current.requestedSize = undefined;
+          this.#scheduleFit(current);
+        }, 1200);
       }
     }, 80);
   }
@@ -580,7 +692,7 @@ export class TerminalView {
   #send(packet) {
     const current = this.#current;
     if (!this.#options.available() || current?.socket?.readyState !== WebSocket.OPEN) return false;
-    if ((!current.writable || current.release) && ['input', 'resize'].includes(packet.type)) return false;
+    if ((!current.writable || current.release) && (packet.type === 'input' || (packet.type === 'resize' && !current.exclusiveView))) return false;
     if (packet.type === 'input' && packet.data.length) {
       // Split paste into bounded chunks without bisecting Unicode code points.
       const characters = Array.from(packet.data);

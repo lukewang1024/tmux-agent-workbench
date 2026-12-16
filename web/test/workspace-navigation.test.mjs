@@ -4381,7 +4381,10 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     });
     await phone.clock.runFor(600);
     await sendTouch('touchEnd');
-    await phone.evaluate(() => { delete document.hidden; });
+    await phone.evaluate(() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); });
+    await enable(primaryActions).waitFor();
+    await enable(primaryActions).click();
+    await release(primaryActions).waitFor();
     want.push('[');
     for (const modifier of ['Ctrl', 'Alt', 'Shift']) {
       await start(modifier);
@@ -4443,11 +4446,12 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     await desktop.mouse.up();
     await enable(primaryActions).tap();
     await release(primaryActions).waitFor();
+    const resumedWatch = watches;
     await phone.evaluate(() => window.clipboardFixture.resolve('stale clipboard'));
     await key(primary, '/').tap();
     await waitForWrites(want.length + 4);
     assert.deepEqual(writes.map(({ data }) => data), [...want, '\x12', '\r', '/', '/']);
-    assert.equal(writes.at(-1).watch, 1);
+    assert.equal(writes.at(-1).watch, resumedWatch);
   } finally {
     await phone.close();
     await desktop.close();
@@ -5092,13 +5096,8 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   await open();
   await checkScreen('First pane');
   await separator.press('Home');
-  await checkFixedGrid();
-  assert.deepEqual(await geometry(), [90, 34]);
-  assert.deepEqual(await webGeometry(), [90, 34]);
-  assert.equal(requests.length, 0);
-
-  await enable();
   await page.waitForFunction(() => window.testTerminal.cols < 90);
+  await enable();
   await waitForFit();
   const narrow = await geometry();
   assert.deepEqual(await webGeometry(), narrow);
@@ -5138,17 +5137,16 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
 
   await actions.getByRole('button', { name: 'Release input' }).click();
   await actions.getByRole('button', { name: 'Enable input' }).waitFor();
-  const requestCount = requests.length;
   await page.evaluate(() => window.testTerminal.scrollToTop());
   await page.setViewportSize({ width: 1560, height: 900 });
   await page.locator('#close-link-panel').click();
+  await t.waitFor(async () => assert.deepEqual(await geometry(), [90, 34]));
   await open();
-  await checkScreen('First pane');
-  assert.deepEqual(await geometry(), phone);
-  assert.equal(requests.length, requestCount);
+  await waitForFit();
+  assert.deepEqual(await webGeometry(), await geometry());
   await page.locator('#detail-direction').click();
   await page.locator('#overlay .record-row').getByRole('button', { name: /Second/ }).click();
-  await checkScreen('Second pane');
+  await page.waitForFunction(() => window.testTerminal?.buffer.active.getLine(window.testTerminal.buffer.active.baseY)?.translateToString(true) === 'Second pane');
   assert.deepEqual(await screen.evaluate((element) => [window.testTerminal.buffer.active.viewportY, element.scrollTop]), [0, 0]);
   await enable();
   await waitForFit();
@@ -5162,33 +5160,16 @@ test('the side Terminal fits an independent tmux window and preserves a shared w
   const exited = once(external, 'exit');
   try {
     external.stdin.write('refresh-client -C 110x31\n');
-    await waitForGrid([110, 31]);
-    const sharedRequestCount = requests.length;
-    await separator.press('Home');
-    await checkFixedGrid();
-    await page.setViewportSize({ width: 320, height: 530 });
-    await page.waitForFunction(() => window.testTerminal.options.fontSize >= 14);
-    await terminal.getByText(/This window is shared or split/).waitFor();
-    assert.equal(await screen.evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft > 0; }), true);
-    await enterFullScreen.click();
-    await page.waitForFunction(() => window.testTerminal.options.fontSize >= 14);
-    assert.equal(await screen.evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft > 0; }), true);
-    assert.deepEqual(await page.locator('#link-panel').boundingBox(), { x: 0, y: 0, width: 320, height: 530 });
-    await actions.getByRole('button', { name: 'Exit full screen' }).click();
-    await page.setViewportSize({ width: 1560, height: 900 });
-    await tmux('send-keys', '-t', second.pane, 'Enter');
-    await checkScreen('Second pane', '31 110');
+    await terminal.getByText(/already open on another client/i).waitFor();
     assert.deepEqual(await geometry(second), [110, 31]);
-    assert.equal(requests.length, sharedRequestCount);
-    external.stdin.write('refresh-client -C 84x23\n');
-    await waitForGrid([84, 23]);
-    assert.deepEqual(await geometry(second), [84, 23]);
   } finally {
     external.stdin.end();
     await exited;
   }
+  await terminal.getByRole('button', { name: /Retry/i }).click();
   await waitForFit();
   assert.deepEqual(await webGeometry(), await geometry(second));
+
 });
 
 test('the Codex composer waits for native input and Terminal adapts to the available header width', {
@@ -8537,10 +8518,7 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   await page.locator('#groups .pane-row').click();
   const terminal = page.locator('#term');
   const screen = page.locator('#term-screen');
-  await terminal.getByText(/Enable input to fit this terminal/).waitFor();
-  assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 13), true);
-  assert.equal(await screen.evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft > 0; }), true);
-  assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}'), '100');
+  await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.options.fontSize >= 12.9);
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
   try { await page.waitForFunction(() => window.testTerminal.cols < 80 && window.testTerminal.options.fontSize >= 12.9); }
   catch (error) { console.error('fixture geometry', await page.evaluate(() => ({ cols: window.testTerminal.cols, rows: window.testTerminal.rows, font: window.testTerminal.options.fontSize, hint: document.querySelector('.terminal-width-hint')?.textContent, state: document.querySelector('#term-state')?.textContent, width: document.querySelector('#term-screen')?.clientWidth })), await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}').catch(() => '<pane unavailable>')); throw error; }
@@ -8562,27 +8540,39 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 150 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, initialHistory, { timeout: 3000 });
+  await page.evaluate(() => window.testTerminal.scrollToBottom());
+  const pixelStart = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+  const p = { ...point, id: 2 };
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [p] });
+  for (let delta = 1; delta <= 80; delta++) {
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...p, y: p.y + delta }] });
+  }
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, pixelStart);
+  const rowsMoved = pixelStart - await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+  assert.ok(rowsMoved <= 10, '80 pixels of touch movement should not jump ' + rowsMoved + ' lines');
+  await settleTerminalLayout(page);
   await page.evaluate(() => window.testTerminal.scrollToLine(15));
   const anchor = await screen.evaluate(lastVisibleTerminalRow);
   assert.match(anchor, /^history-\d{3}$/);
   await page.setViewportSize({ width: 700, height: 390 });
   await page.waitForFunction((cols) => window.testTerminal.cols > cols, narrow);
   await settleTerminalLayout(page);
-  assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor);
+  await t.waitFor(async () => assert.equal(await screen.evaluate(lastVisibleTerminalRow), anchor), { timeout: 3000, interval: 25 });
   const wide = Number(await tmux('display-message', '-p', '-t', id, '#{pane_width}'));
   assert.ok(wide > narrow);
   const external = spawn('tmux', ['-S', socket, '-C', 'attach-session', '-t', pane.session], { stdio: ['pipe', 'ignore', 'ignore'] });
   const exited = once(external, 'exit');
   try {
     external.stdin.write('refresh-client -C 110x31\n');
-    await page.waitForFunction(() => window.testTerminal.cols === 110);
-    await terminal.getByText(/This window is shared or split/).waitFor();
-    assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 13), true);
+    await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}'), '110'));
+    await terminal.getByText('This tmux Session is already open on another client. Close that view, then retry.', { exact: true }).waitFor();
     await page.setViewportSize({ width: 320, height: 530 });
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}'), '110');
-    assert.equal(await screen.evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft > 0; }), true);
   } finally { external.stdin.end(); await exited; }
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0'));
+  await terminal.getByRole('button', { name: 'Retry terminal', exact: true }).tap();
   await page.waitForFunction(() => window.testTerminal.cols < 80);
   const fitted = await tmux('display-message', '-p', '-t', id, '#{pane_width} #{pane_height}');
   await page.setViewportSize({ width: 200, height: 530 });
@@ -8623,8 +8613,7 @@ test('mobile Agent terminal preview reflows safely and keeps shared output reada
   await page.locator('#chat-header-terminal').click();
   const terminal = page.locator('#link-panel .side-terminal');
   const screen = terminal.locator('.terminal-screen');
-  await terminal.getByText(/Enable input to fit this terminal/).waitFor();
-  assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 14), true);
+  await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.options.fontSize >= 13.9);
   await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
   await page.waitForFunction(() => window.testTerminal.cols < 80 && window.testTerminal.options.fontSize >= 13.9);
   assert.ok(Number(await tmux('display-message', '-p', '-t', id, '#{pane_width}')) < 80);
@@ -8738,7 +8727,7 @@ test('mobile terminal explains the current input control before fitting', {
   socket.send(JSON.stringify({ control: 'busy' }));
   await terminal.getByText(/Input is being released by another device/).waitFor();
   socket.send(JSON.stringify({ control: null }));
-  await terminal.getByText(/Enable input to fit this terminal/).waitFor();
+  await terminal.getByText(/This machine cannot safely fit this terminal/).waitFor();
   await page.close();
 });
 
@@ -8777,9 +8766,9 @@ test('mobile fitted Terminal swipes reach interactive applications and respect i
   await page.waitForFunction(() => window.testTerminal?.buffer.active.type === 'alternate');
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
-  const box = await screen.boundingBox();
   const touch = await page.context().newCDPSession(page);
   async function swipe(id) {
+    const box = await screen.boundingBox();
     const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id };
     await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
     await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 100 }] });
@@ -8803,8 +8792,12 @@ test('mobile fitted Terminal swipes reach interactive applications and respect i
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   inputs.length = 0;
-  await swipe(3);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  const unavailable = page.getByText('Enable input to scroll this interactive screen.', { exact: true });
+  for (let attempt = 0; attempt < 8 && !await unavailable.isVisible(); attempt++) {
+    await swipe(3 + attempt);
+    await settleTerminalLayout(page);
+  }
+  await unavailable.waitFor();
   assert.deepEqual(inputs, []);
   await page.close();
 });
@@ -8822,7 +8815,7 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
   const pane = (await local.panes()).find((item) => item.pane === id);
   const session = { id: pane.session, title: 'Touch TUI', pane, windows: [{ id: pane.window, index: pane.windowIndex, title: 'Touch TUI', panes: [pane] }] };
   const original = local.request.bind(local);
-  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input'].includes(method) ? original(method, args) : {};
+  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
   const { origin, browser } = await fixture(t, undefined, { local });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
   await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
@@ -8836,11 +8829,14 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
   await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
   await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
   const received = join(directory, 'received');
+  const receivedMouse = join(directory, 'received-mouse');
   const program = join(directory, 'tui.py');
-  await writeFile(program, `import os, tty\ntty.setraw(0)\nos.write(1, b'\\x1b[?1049hTouch interactive')\ndata = os.read(0, 3)\nopen(${JSON.stringify(received)}, 'wb').write(data)\n`);
+  await writeFile(program, `import os, tty\ntty.setraw(0)\nos.write(1, b'\\x1b[?1049hTouch interactive')\ndata = os.read(0, 3)\nopen(${JSON.stringify(received)}, 'wb').write(data)\nos.write(1, b'\\x1b[?1000h\\x1b[?1006h')\ndata = b''\nwhile len(data) < 100 and not data.endswith(b'M'):\n    data += os.read(0, 1)\nopen(${JSON.stringify(receivedMouse)}, 'wb').write(data)\n`);
   await tmux('send-keys', '-l', '-t', id, `python3 '${program}'`);
   await tmux('send-keys', '-t', id, 'Enter');
   await page.waitForFunction(() => window.testTerminal?.buffer.active.type === 'alternate');
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).tap();
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
   const box = await page.locator('#term-screen').boundingBox();
   const touch = await page.context().newCDPSession(page);
   const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id: 1 };
@@ -8848,5 +8844,155 @@ test('mobile touch scroll reaches an interactive program through real tmux', {
   await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 100 }] });
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await t.waitFor(async () => assert.deepEqual(await readFile(received), Buffer.from('\x1b[A')), { timeout: 5000, interval: 50 });
+  await page.waitForFunction(() => window.testTerminal.modes.mouseTrackingMode === 'vt200');
+  const second = { ...point, id: 2 };
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [second] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...second, y: second.y + 100 }] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await t.waitFor(async () => assert.ok((await readFile(receivedMouse)).includes(Buffer.from('\x1b[<64;'))), { timeout: 5000, interval: 50 });
+  await page.close();
+});
+
+test('mobile input keeps the old grid readable while resize is pending', { skip: !playwright, timeout: 20_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35,
+    windowName: 'Delayed terminal', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Delayed terminal', pane, windows: [{ id: pane.window, index: 1, title: pane.windowName, panes: [pane] }] };
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+    Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+  } }));
+  let resize;
+  await page.routeWebSocket('**/api/terminal?*', (socket) => {
+    socket.send(JSON.stringify({ initial: Buffer.from('Readable old screen').toString('base64'), cols: 100, rows: 35, resizable: true, panelResizable: true, exclusiveView: true, writable: false }));
+    socket.onMessage((message) => { const packet = JSON.parse(message); if (packet.type === 'take') socket.send(JSON.stringify({ writable: true })); if (packet.type === 'resize') resize = packet; });
+  });
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  await page.goto(origin + '/sessions');
+  await page.locator('#groups').getByText(session.title, { exact: true }).click();
+  await page.locator('#groups .pane-row').click();
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
+  await t.waitFor(() => assert.ok(resize));
+  assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 13), true);
+  assert.equal(await page.locator('#term-screen').evaluate((screen) => screen.scrollWidth > screen.clientWidth), true);
+  await page.close();
+});
+
+test('exclusive mobile tmux view fits while read-only and restores on close', { skip: !playwright, timeout: 40_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-exclusive-view-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { timeout: 5000 })).stdout.trim();
+  const local = new LocalNode({ socket });
+  t.after(async () => { local.close(); await tmux('kill-server').catch(() => {}); await rm(directory, { recursive: true, force: true }); });
+  const id = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', 'sandbox', '-n', 'Exclusive', '-x', '100', '-y', '35', '/bin/sh', '-i');
+  await tmux('send-keys', '-t', id, "i=0; while [ $i -lt 160 ]; do i=$((i + 1)); printf 'old-%03d\\n' $i; done", 'Enter');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const pane = (await local.panes()).find((item) => item.pane === id);
+  const session = { id: pane.session, title: 'Exclusive', pane, windows: [{ id: pane.window, index: pane.windowIndex, title: 'Exclusive', panes: [pane] }] };
+  const original = local.request.bind(local);
+  local.request = (method, args) => ['open', 'read', 'resize', 'close', 'input', 'scroll'].includes(method) ? original(method, args) : {};
+  const { origin, browser } = await fixture(t, undefined, { local });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  page.setDefaultTimeout(10000);
+  await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+    Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+  } }));
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  await page.goto(origin + '/sessions');
+  await page.locator('#groups').getByText(session.title, { exact: true }).click();
+  await page.locator('#groups .pane-row').click();
+  await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.options.fontSize >= 12.9);
+  assert.ok(Number(await tmux('display-message', '-p', '-t', id, '#{pane_width}')) < 80);
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  const desktop = await browser.newPage({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+  desktop.setDefaultTimeout(10000);
+  await desktop.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  await desktop.goto(origin + '/sessions');
+  await desktop.locator('#groups').getByText(session.title, { exact: true }).click();
+  await desktop.locator('#groups .pane-row').click();
+  await desktop.getByText('This tmux Session is already open on another client. Close that view, then retry.', { exact: true }).waitFor();
+  await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
+  await t.waitFor(async () => assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'), '100x35'), { timeout: 5000, interval: 50 });
+  await desktop.getByRole('button', { name: 'Retry terminal', exact: true }).click();
+  await desktop.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  await page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: false, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
+  await page.getByText('This tmux Session is already open on another client. Close that view, then retry.', { exact: true }).waitFor();
+  await desktop.close();
+  await t.waitFor(async () => assert.equal((await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}')), '0'), { timeout: 5000, interval: 50 });
+  await page.getByRole('button', { name: 'Retry terminal', exact: true }).tap();
+  await page.waitForFunction(() => window.testTerminal?.cols < 80 && window.testTerminal.buffer.active.baseY > 60);
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
+  await page.evaluate(() => window.testTerminal.scrollToBottom());
+  const bottom = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+  const screen = page.locator('#term-screen');
+  const box = await screen.boundingBox();
+  const touch = await page.context().newCDPSession(page);
+  const point = { x: box.x + box.width / 2, y: box.y + box.height / 2, id: 1 };
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 120 }] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, bottom);
+  async function measureSwipe(touchId, label) {
+    await settleTerminalLayout(page);
+    await page.evaluate(() => window.testTerminal.scrollToBottom());
+    await settleTerminalLayout(page);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const startLine = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+    await page.evaluate(() => {
+      window.touchProbe = { start: 0, initial: window.testTerminal.buffer.active.viewportY, frames: [], firstMove: 0, stop: false };
+      const screen = document.querySelector('#term-screen');
+      screen.addEventListener('touchstart', (event) => { window.touchProbe.startY = event.touches[0].clientY; }, { once: true });
+      const movement = (event) => { const p = window.touchProbe; if (!p.start && Math.abs(event.touches[0].clientY - p.startY) >= 18) { p.start = performance.now(); document.removeEventListener('touchmove', movement, true); } };
+      document.addEventListener('touchmove', movement, true);
+      const frame = (time) => { const p = window.touchProbe; p.frames.push(time); if (p.start && !p.firstMove && window.testTerminal.buffer.active.viewportY < p.initial) p.firstMove = time; if (!p.stop) requestAnimationFrame(frame); };
+      requestAnimationFrame(frame);
+    });
+    const bounds = await screen.boundingBox();
+    const pixelPoint = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, id: touchId };
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [pixelPoint] });
+    for (let delta = 1; delta <= 80; delta++) await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...pixelPoint, y: pixelPoint.y + delta }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForFunction(() => window.touchProbe.firstMove > 0);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const motion = await page.evaluate(() => {
+      const p = window.touchProbe; p.stop = true;
+      const gaps = p.frames.slice(1).map((value, i) => value - p.frames[i]).sort((a, b) => a - b);
+      return { latency: Math.max(0, p.firstMove - p.start), p95: gaps[Math.floor(gaps.length * .95)] || 0, moved: p.initial - window.testTerminal.buffer.active.viewportY, rowHeight: document.querySelector('#term-screen .xterm-screen').offsetHeight / window.testTerminal.rows, base: window.testTerminal.buffer.active.baseY, initial:p.initial, scrollTop:document.querySelector('#term-screen').scrollTop };
+    });
+    assert.ok(motion.moved > 0 && motion.moved <= 10, JSON.stringify(motion));
+    assert.ok(motion.latency < 250 && motion.p95 < 100, JSON.stringify(motion));
+    console.log('touch motion ' + label + ' latency/p95/lines:', JSON.stringify(motion));
+    assert.ok(startLine > 10);
+  }
+  await measureSwipe(2, 'view');
+  await tmux('copy-mode', '-t', id);
+  await page.waitForFunction(() => document.querySelector('#term-screen').hasAttribute('data-tmux-mode'));
+  const copyBefore = Number(await tmux('display-message', '-p', '-t', id, '#{scroll_position}'));
+  const copyPoint = { ...point, id: 4 };
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [copyPoint] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...copyPoint, y: copyPoint.y + 120 }] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await t.waitFor(async () => assert.ok(Number(await tmux('display-message', '-p', '-t', id, '#{scroll_position}')) > copyBefore));
+  await tmux('send-keys', '-t', id, '-X', 'cancel');
+  await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-tmux-mode'));
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).tap();
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+  await measureSwipe(3, 'input');
+  await sessionActions(page).getByRole('button', { name: 'Release input', exact: true }).tap();
+  await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+  const before = await page.evaluate(() => window.testTerminal.cols);
+  await page.setViewportSize({ width: 700, height: 390 });
+  await page.waitForFunction((cols) => window.testTerminal.cols > cols, before);
+  // A frozen tab cannot send a heartbeat or a visibility event. Its viewer
+  // expires server-side and the tmux hook restores the previous size.
+  await touch.send('Emulation.setScriptExecutionDisabled', { value: true });
+  try {
+    await t.waitFor(async () => {
+      assert.equal(await tmux('display-message', '-p', '-t', pane.session, '#{session_attached}'), '0');
+      assert.equal(await tmux('display-message', '-p', '-t', id, '#{pane_width}x#{pane_height}'), '100x35');
+    }, { timeout: 22000, interval: 200 });
+  } finally { await touch.send('Emulation.setScriptExecutionDisabled', { value: false }); }
   await page.close();
 });

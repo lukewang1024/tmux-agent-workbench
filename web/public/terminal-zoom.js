@@ -16,6 +16,9 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
   let pinch;
   let pan;
   let gestureScale;
+  let movement;
+  let movementFrame;
+  signal.addEventListener('abort', () => cancelAnimationFrame(movementFrame), { once: true });
   const capture = { capture: true, passive: false, signal };
   const own = (event) => {
     if (event.cancelable) event.preventDefault();
@@ -44,13 +47,24 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
       const y = pan.y - clientY;
       if (!pan.moving && Math.hypot(x, y) < 5) return;
       own(event);
-      const fixed = magnification() > 1 || screen.hasAttribute('data-fixed-grid');
-      const top = screen.scrollTop;
-      if (fixed) screen.scrollBy(x, y);
-      if (Math.abs(y) > Math.abs(x) && (!fixed || screen.scrollTop === top)) {
-        scrollHistory(y, clientX, clientY);
-      }
-      if (magnification() === 1 && screen.hasAttribute('data-fixed-grid')) observePan();
+      if (!movement) movement = { x: 0, y: 0, clientX, clientY };
+      movement.x += x;
+      movement.y += y;
+      movement.clientX = clientX;
+      movement.clientY = clientY;
+      if (!movementFrame) movementFrame = requestAnimationFrame(() => {
+        movementFrame = undefined;
+        const next = movement;
+        movement = undefined;
+        if (!next || signal.aborted) return;
+        const fixed = magnification() > 1 || screen.hasAttribute('data-fixed-grid') || screen.hasAttribute('data-resize-pending');
+        const top = screen.scrollTop;
+        if (fixed) screen.scrollBy(next.x, next.y);
+        if (Math.abs(next.y) > Math.abs(next.x) && (!fixed || screen.scrollTop === top)) {
+          scrollHistory(next.y, next.clientX, next.clientY);
+        }
+        if (magnification() === 1 && screen.hasAttribute('data-fixed-grid')) observePan();
+      });
       pan = { x: clientX, y: clientY, moving: true };
     }
   }, capture);

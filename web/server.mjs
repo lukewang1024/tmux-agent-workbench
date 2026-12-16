@@ -1676,6 +1676,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
     const pane = request.searchParams.get('pane');
     const sidePanel = request.searchParams.get('panel') === 'preview';
     const observeControl = request.searchParams.get('control') === '1';
+    const exclusiveRequested = request.searchParams.get('exclusive') === '1';
+    let exclusiveView = false;
     const lease = machineId + ':' + pane;
     let watch;
     let panelResizeSupported = false;
@@ -1685,6 +1687,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
     let queued = 0;
     let writes = Promise.resolve();
     let lastTouch = Date.now();
+    let lastHeartbeat = Date.now();
     const valid = () => {
       if (session === localSession) return true;
       const grant = auth.authorization(session);
@@ -1698,8 +1701,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
       }
     };
     const report = (error, action) => send({ error: errorMessage(error, 'Terminal unavailable.'),
-      ...(observeControl && action && { action, code: error instanceof Failure ? error.code : undefined,
-        ...(action === 'take' && { control: terminalControl(lease) }) }) });
+      ...(error instanceof Failure && error.code && { code: error.code }),
+      ...(observeControl && action && { action, ...(action === 'take' && { control: terminalControl(lease) }) }) });
     const release = () => {
       if (leases.get(lease) !== client) return false;
       leases.delete(lease);
@@ -1715,6 +1718,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
 
     const loop = setInterval(async () => {
       if (!valid()) { socket.close(4001, 'Session expired'); return; }
+      if (exclusiveView && Date.now() - lastHeartbeat > 15_000) { socket.close(4010, 'Terminal viewer timed out'); return; }
       if (!watch || reading || socket.readyState !== WebSocket.OPEN) return;
       reading = true;
       try {
@@ -1723,7 +1727,7 @@ export async function startServer({ local, localName, store, listen, origin, cer
         if (valid() && (result.initial || result.data || typeof result.panelResizable === 'boolean')) send(result);
       } catch (error) {
         report(error);
-        socket.close(1011, 'Terminal connection lost');
+        socket.close(error instanceof Failure && error.code === 'terminal_view_busy' ? 4009 : 1011, 'Terminal connection lost');
       } finally { reading = false; }
     }, 120);
 
@@ -1747,13 +1751,15 @@ export async function startServer({ local, localName, store, listen, origin, cer
       let packet;
       try { packet = JSON.parse(data); } catch { socket.close(1002, 'Invalid terminal message'); return; }
       if (!watch || !packet || typeof packet !== 'object') return;
+      lastHeartbeat = Date.now();
+      if (packet.type === 'heartbeat') return;
       if (++queued > 32) {
         socket.close(1008, 'Too much terminal input');
         return;
       }
       writes = writes.then(async () => {
         if (socket.readyState !== WebSocket.OPEN || !valid()) return;
-        if (['take', 'input', 'resize'].includes(packet.type)) {
+        if (['take', 'input', 'resize', 'scroll'].includes(packet.type)) {
           grantNode(session, machineId, true);
           if (session !== localSession && Date.now() - lastTouch >= 15_000) {
             if (!auth.session(req)) { socket.close(4001, 'Session expired'); return; }
@@ -1799,8 +1805,8 @@ export async function startServer({ local, localName, store, listen, origin, cer
           if (owned) log('input-released', 200);
           send({ writable: false, ...(observeControl && { control: terminalControl(lease) }) });
           if (owned) notifyTerminalControl(lease);
-        } else if (packet.type === 'input' || packet.type === 'resize') {
-          if (leases.get(lease) !== client) throw new Failure(403, 'Enable terminal input first.', 'terminal_input_required');
+        } else if (packet.type === 'input' || packet.type === 'resize' || packet.type === 'scroll') {
+          if (leases.get(lease) !== client && !(['resize', 'scroll'].includes(packet.type) && exclusiveView)) throw new Failure(403, 'Enable terminal input first.', 'terminal_input_required');
           if (packet.type === 'input') {
             // Older connectors forward data verbatim. Keep the Enter in the
             // wire bytes and let newer ones deliver it as a separate key.
@@ -1811,6 +1817,10 @@ export async function startServer({ local, localName, store, listen, origin, cer
               ...(packet.literal === true && { literal: true }),
               ...(packet.binary === true && { binary: true }),
             }));
+          } else if (packet.type === 'scroll') {
+            if (!exclusiveView) throw new Failure(409, 'This terminal cannot scroll without input on this node.');
+            client.pendingWrite = Promise.resolve(node(machineId).request('scroll', { watch, direction: packet.direction,
+              steps: packet.steps, x: packet.x, y: packet.y }));
           } else if (!sidePanel || panelResizeSupported) {
             client.pendingWrite = Promise.resolve(node(machineId).request('resize', { watch, cols: packet.cols, rows: packet.rows }));
           }
@@ -1830,20 +1840,22 @@ export async function startServer({ local, localName, store, listen, origin, cer
       if (!valid()) throw new Failure(401, 'Session expired.');
       if (typeof pane !== 'string' || !/^\d+(?:\.\d+){3}$/.test(pane)) throw new Failure(400, 'Invalid Pane.');
       const target = node(machineId);
-      const opened = await target.request('open', { pane, ...(sidePanel && { sidePanel: true }) });
+      const opened = await target.request('open', { pane, ...(sidePanel && { sidePanel: true }), ...(exclusiveRequested && { exclusive: true }) });
       closeWatch = () => Promise.resolve(target.request('close', { watch: opened.watch })).catch(() => {});
       if (!valid() || socket.readyState !== WebSocket.OPEN) { closeWatch(); return; }
       watch = opened.watch;
       panelResizeSupported = typeof opened.panelResizable === 'boolean';
+      exclusiveView = opened.exclusiveView === true;
       sequence = opened.seq;
       log('open', 200);
       send({ initial: opened.initial, rows: opened.rows, cols: opened.cols, resizable: opened.resizable,
-        panelResizable: opened.panelResizable, ...(observeControl && { control: terminalControl(lease),
+        panelResizable: opened.panelResizable, ...(Object.hasOwn(opened, 'terminalMode') && { terminalMode: opened.terminalMode }),
+        ...(exclusiveView && { exclusiveView: true }), ...(observeControl && { control: terminalControl(lease),
           canControl: access(session).role !== 'viewer' }) });
     }).catch((error) => {
       log('open', error.status || 502);
       report(error);
-      socket.close(1011, 'Terminal unavailable');
+      socket.close(error instanceof Failure && error.code === 'terminal_view_busy' ? 4009 : 1011, 'Terminal unavailable');
     });
   }
 
