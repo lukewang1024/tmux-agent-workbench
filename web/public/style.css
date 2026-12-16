@@ -792,10 +792,17 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-input-row, .term-entry { display: flex; gap: 4px; }
 .terminal-input-toggle {
   display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 5px;
-  min-inline-size: min(84px, 32vw); max-inline-size: min(124px, 42vw);
+  position: relative; inline-size: min(108px, 32vw);
   padding-inline: 6px; font-size: 11px; white-space: nowrap;
 }
 .terminal-input-toggle [data-terminal-state] { overflow: hidden; text-overflow: ellipsis; }
+.terminal-input-toggle[data-pending] > * { opacity: 0; }
+.terminal-input-toggle[data-pending]::after {
+  content: ''; position: absolute; width: 12px; height: 12px; border: 2px solid currentColor;
+  border-right-color: transparent; border-radius: 50%;
+}
+:root[data-motion="full"] .terminal-input-toggle[data-pending]::after { animation: sending .7s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .terminal-input-toggle[data-pending]::after { animation: none; } }
 .term-entry { flex: 1; min-width: 0; }
 .term-entry input { width: 100%; min-width: 0; min-height: 33px; padding: 0 7px; border: 1px solid var(--line); border-radius: 6px; }
 .term-entry button { flex: none; padding-inline: 9px; }

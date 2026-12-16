@@ -4007,7 +4007,7 @@ test('terminal tab actions are compact and borderless and follow the pane agent 
       await toolbar.getByRole('button', { name: 'Enable input' }).waitFor();
       assert.equal(await dot.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(23, 103, 51)');
       const viewingWidth = await checkAlignment();
-      assert.ok(viewingWidth >= 84 && viewingWidth <= 96);
+      assert.ok(viewingWidth >= 84 && viewingWidth <= 109);
       const dockedHeader = await terminalHeaderGeometry(header);
       await click(toolbar.getByRole('button', { name: 'Full screen', exact: true }));
       assert.deepEqual(await terminalHeaderGeometry(header), dockedHeader);
@@ -4099,7 +4099,7 @@ test('terminal input across devices reports ownership and waits for an admitted 
     await control(desktop, 'Release input').waitFor();
     await control(phone, 'Take control').waitFor();
     assert.equal(await control(phone, 'Enable input').count(), 0);
-    assert.equal(await sessionActions(phone.page()).locator('[data-terminal-state]').textContent(), 'In use · Take over');
+    assert.equal(await sessionActions(phone.page()).locator('[data-terminal-state]').textContent(), 'Viewing');
     await send(desktop, 'old write');
     assert.equal(await admitted.promise, 'old write\r');
 
@@ -4194,7 +4194,7 @@ test('the two-row Terminal shortcuts send Termux keys and respect the input leas
     const toggle = actions.locator('[data-terminal-control]');
     assert.equal(await toggle.count(), 1);
     assert.equal(await terminal.locator('.terminal-input-row [data-terminal-control]').count(), 0);
-    const label = writable ? 'Input enabled' : occupied ? 'In use · Take over' : 'Viewing';
+    const label = writable ? 'Controlling' : 'Viewing';
     assert.equal(await toggle.locator('[data-terminal-state]').textContent(), label);
     assert.equal(await keyboard.isVisible(), writable);
     assert.equal(await row.isVisible(), writable);
@@ -4877,13 +4877,16 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await page.context().route('http://example.test/**', (route) => route.fulfill({ body: 'External link fixture' }));
   const { terminal, actions, links, sheet } = await openTerminal(page);
   assert.equal(await links.textContent(), '');
-  assert.equal(await links.locator('svg use').getAttribute('href'), '#icon-link');
+  assert.equal(await links.locator('svg use').getAttribute('href'), '#icon-terminal-chain-link');
+  assert.equal(await links.getAttribute('aria-label'), 'Links');
+  assert.equal(await links.getAttribute('data-tooltip'), 'Links');
   await links.hover();
   const tooltip = page.locator('#workbench-tooltip');
   await tooltip.waitFor();
-  assert.equal(await tooltip.getAttribute('data-wide'), '');
+  assert.equal(await tooltip.getAttribute('data-wide'), null);
+  assert.equal(await tooltip.textContent(), 'Links');
   const tooltipBounds = await tooltip.boundingBox();
-  assert.ok(tooltipBounds.width > 325 && tooltipBounds.x + tooltipBounds.width <= 1560);
+  assert.ok(tooltipBounds.width < 180 && tooltipBounds.x + tooltipBounds.width <= 1560);
   assert.equal(await terminal.locator('.xterm-rows > div').filter({ hasText: /WWW界$/ }).evaluate((row) => {
     const cell = row.lastElementChild.getBoundingClientRect();
     const right = Math.min(row.getBoundingClientRect().right, row.closest('.terminal-screen').getBoundingClientRect().right);
@@ -9012,4 +9015,115 @@ test('exclusive mobile tmux view fits while read-only and restores on close', { 
     }, { timeout: 22000, interval: 200 });
   } finally { await touch.send('Emulation.setScriptExecutionDisabled', { value: false }); }
   await page.close();
+});
+
+test('terminal input transitions keep the state button and rendering stable', { skip: !playwright, timeout: 45_000 }, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 40, rows: 30, windowName: 'Switch', windowIndex: 1, index: 0 };
+  const session = { id: pane.session, title: 'Switch fixture', pane, windows: [{ id: pane.window, index: 1, title: 'Switch', panes: [pane] }] };
+  for (const viewport of [{ width: 390, height: 844 }, { width: 700, height: 390 }, { width: 1440, height: 900 }]) {
+    const mobile = viewport.width < 800;
+    const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    try {
+      await page.addInitScript(() => Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+        Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+      } }));
+      await page.routeWebSocket('**/api/terminal?*', (socket) => {
+        socket.send(JSON.stringify({ initial: Buffer.from('Ready').toString('base64'), cols: 40, rows: 30,
+          panelResizable: true, exclusiveView: true, writable: false }));
+        socket.onMessage((message) => {
+          const packet = JSON.parse(message);
+          if (packet.type === 'take' || packet.type === 'release') setTimeout(() => socket.send(JSON.stringify({ writable: packet.type === 'take' })), 500);
+          if (packet.type === 'resize') setTimeout(() => socket.send(JSON.stringify({ initial: Buffer.from('Ready').toString('base64'),
+            cols: packet.cols, rows: packet.rows, panelResizable: true })), 80);
+        });
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+        state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+      await page.goto(origin + '/sessions');
+      await page.locator('#groups').getByText('Switch fixture', { exact: true }).click();
+      await page.locator('#groups .pane-row').click();
+      const actions = sessionActions(page);
+      const button = actions.locator('[data-terminal-control]');
+      await actions.getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+      await page.waitForTimeout(900);
+      async function transition(from, to, pending) {
+        const original = await button.boundingBox();
+        await page.evaluate(() => {
+          window.switchSamples = [];
+          window.captureSwitch = true;
+          const tick = () => {
+            if (!window.captureSwitch) return;
+            const screen = document.querySelector('#term-screen');
+            const button = document.querySelector('#detail-terminal-actions [data-terminal-control]');
+            const rect = button.getBoundingClientRect();
+            window.switchSamples.push({ fixed: screen.hasAttribute('data-fixed-grid'), font: window.testTerminal.options.fontSize,
+              cols: window.testTerminal.cols, rows: window.testTerminal.rows, left: rect.left, width: rect.width,
+              pending: button.hasAttribute('data-pending'), opacity: getComputedStyle(button.querySelector('[data-terminal-state]')).opacity });
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        });
+        await actions.getByRole('button', { name: from, exact: true }).click();
+        const waiting = actions.getByRole('button', { name: pending, exact: true });
+        await waiting.waitFor();
+        assert.equal(await waiting.getAttribute('aria-busy'), 'true');
+        assert.equal(await waiting.locator('[data-terminal-state]').getAttribute('aria-live'), 'polite');
+        await actions.getByRole('button', { name: to, exact: true }).waitFor();
+        await page.waitForTimeout(900);
+        const samples = await page.evaluate(() => { window.captureSwitch = false; return window.switchSamples; });
+        assert.ok(samples.some((sample) => sample.pending && sample.opacity === '0'));
+        assert.ok(samples.every((sample) => !sample.fixed), JSON.stringify(samples));
+        assert.equal(new Set(samples.map((sample) => sample.font)).size, 1, JSON.stringify(samples));
+        assert.ok(samples.every((sample) => Math.abs(sample.left - original.x) < 1 && Math.abs(sample.width - original.width) < 1));
+        assert.ok(new Set(samples.map((sample) => sample.rows)).size <= 2, JSON.stringify(samples));
+      }
+      assert.equal(await button.locator('[data-terminal-state]').textContent(), 'Viewing');
+      await transition('Enable input', 'Release input', 'Enabling input…');
+      assert.equal(await button.locator('[data-terminal-state]').textContent(), 'Controlling');
+      await transition('Release input', 'Enable input', 'Releasing input…');
+      assert.equal(await button.locator('[data-terminal-state]').textContent(), 'Viewing');
+    } finally { await page.close(); }
+  }
+});
+
+test('terminal actions keep short Chinese labels and accessible transition status on narrow screens', { skip: !playwright, timeout: 25_000 }, async (t) => {
+  const { origin, browser } = await fixture(t, undefined, { locale: 'zh-CN' });
+  const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 80, rows: 24 };
+  const agent = { id: 'fixture', title: '终端夹具', kind: 'claude', state: 'idle', chat: true, conversation: 'terminal', pane };
+  const page = await browser.newPage({ viewport: { width: 320, height: 700 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+  try {
+    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture',
+      state: 'online', snapshotAvailable: true, agents: [agent] }] } }));
+    await page.routeWebSocket('**/api/terminal?*', (socket) => {
+      socket.send(JSON.stringify({ initial: Buffer.from('Ready').toString('base64'), cols: 80, rows: 24, panelResizable: false, writable: false }));
+      socket.onMessage((message) => {
+        const packet = JSON.parse(message);
+        if (packet.type === 'take' || packet.type === 'release') setTimeout(() => socket.send(JSON.stringify({ writable: packet.type === 'take' })), 300);
+      });
+    });
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).tap();
+    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').tap();
+    else { await page.locator('#chat-menu').filter({ visible: true }).first().tap(); await page.getByText('打开终端', { exact: true }).filter({ visible: true }).last().tap(); }
+    const actions = previewActions(page);
+    const button = actions.locator('[data-terminal-control]');
+    const links = actions.getByRole('button', { name: '链接', exact: true });
+    await links.waitFor();
+    assert.equal(await links.getAttribute('data-tooltip'), '链接');
+    assert.equal(await links.locator('svg use').getAttribute('href'), '#icon-terminal-chain-link');
+    await actions.getByRole('button', { name: '启用输入', exact: true }).waitFor();
+    assert.equal(await button.locator('[data-terminal-state]').textContent(), '观看中');
+    await page.locator('#link-panel').evaluate((panel) => Promise.all(panel.getAnimations().map((animation) => animation.finished)));
+    const bounds = await button.boundingBox();
+    await actions.getByRole('button', { name: '启用输入', exact: true }).tap();
+    const waiting = actions.getByRole('button', { name: '正在启用输入…', exact: true });
+    await waiting.waitFor();
+    assert.equal(await waiting.getAttribute('aria-busy'), 'true');
+    assert.equal(await waiting.locator('[data-terminal-state]').evaluate((span) => getComputedStyle(span).opacity), '0');
+    await actions.getByRole('button', { name: '释放输入', exact: true }).waitFor();
+    assert.equal(await button.locator('[data-terminal-state]').textContent(), '控制中');
+    const after = await button.boundingBox();
+    assert.ok(Math.abs(after.x - bounds.x) < 1 && Math.abs(after.width - bounds.width) < 1, JSON.stringify({ bounds, after }));
+  } finally { await page.close(); }
 });

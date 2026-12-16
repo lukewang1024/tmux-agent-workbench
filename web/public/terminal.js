@@ -502,15 +502,20 @@ export class TerminalView {
     else if (occupied === 'busy') state = 'terminalInputBusy';
     else if (occupied) state = available ? 'terminalInputTakeover' : 'terminalInputHeld';
     const status = t(state);
+    const pending = Boolean(current.release || current.taking);
+    const visibleState = current.ready && !pending ? t(writable ? 'inputEnabled' : 'watching') : status;
     const action = t(writable ? 'releaseInput' : occupied && occupied !== 'busy' ? 'takeTerminalControl' : 'enableInput');
     this.updateAgentColor();
-    if (this.#status.textContent !== status) this.#status.textContent = status;
+    if (this.#status.textContent !== visibleState) this.#status.textContent = visibleState;
     this.#control.disabled = !available || (!writable && occupied === 'busy');
     this.#control.setAttribute('aria-label', this.#control.disabled ? status : action);
-    this.#control.dataset.tooltip = this.#control.disabled ? status
+    if (pending) delete this.#control.dataset.tooltip;
+    else this.#control.dataset.tooltip = this.#control.disabled ? status
       : occupied && !writable ? t('terminalTakeoverHint') : action;
     if (this.#links && !current.ready) this.#links.disabled = true;
     this.#control.setAttribute('aria-pressed', String(writable));
+    this.#control.toggleAttribute('data-pending', pending);
+    this.#control.setAttribute('aria-busy', String(pending));
     this.#form.parentElement.hidden = !writable;
     this.#form.hidden = !writable;
     if (writable) current.inputLease ??= {};
@@ -587,7 +592,7 @@ export class TerminalView {
     const mobile = this.#options.mobile.matches;
     const resizable = current.exclusiveView ? current.panelResizable
       : (!mobile && !this.#options.sidePanel && (current.panelResizable ?? current.resizable));
-    let canResize = current.ready && resizable && !current.release && this.#options.available()
+    let canResize = current.ready && resizable && (!current.release || current.exclusiveView) && this.#options.available()
       && (current.exclusiveView ? current.canControl !== false : current.writable);
     const normalFontSize = this.#options.sidePanel ? sideTerminalFontSize : terminalFontSize;
     const padding = getComputedStyle(this.#screen);
@@ -597,7 +602,9 @@ export class TerminalView {
     const tooSmall = minimum && (minimum.cols < mobileColumns || minimum.rows < minimumRows);
     if (tooSmall) canResize = false;
     const proposedMobile = mobile && canResize && gridCapacity({ surface: available, xterm }, normalFontSize);
-    const awaitingMobileResize = proposedMobile && (proposedMobile.cols < xterm.cols || proposedMobile.rows < xterm.rows);
+    const proposedDesktop = !mobile && canResize && current.exclusiveView && gridCapacity(current, normalFontSize);
+    const proposedGrid = proposedMobile || proposedDesktop;
+    const awaitingMobileResize = proposedGrid && (proposedGrid.cols < xterm.cols || proposedGrid.rows < xterm.rows);
     const fixedMobile = current.ready && mobile && !canResize;
     const hint = current.scrollNotice ? (current.canControl === false ? 'terminalScrollViewOnly' : 'terminalScrollInputRequired')
       : tooSmall ? 'terminalWidthTooSmall' : current.canControl === false ? 'terminalWidthViewOnly'
@@ -646,7 +653,7 @@ export class TerminalView {
             rows: Math.max(minimumRows, Math.min(160, proposed.rows)),
           };
           // Fit the old grid until tmux acknowledges the requested size.
-          if (!mobile && (proposed.cols < xterm.cols || proposed.rows < xterm.rows)) {
+          if (!mobile && !current.exclusiveView && (proposed.cols < xterm.cols || proposed.rows < xterm.rows)) {
             fontSize = fitGridFont(current, xterm.cols, xterm.rows, fontSize);
           }
         }
@@ -794,10 +801,9 @@ export function mountSideTerminal(template, options, { node, pane, tool }) {
   links.disabled = true;
   links.className = 'row-action terminal-links';
   links.setAttribute('aria-label', options.translate('terminalLinks'));
-  links.append(glyph('link'));
+  links.append(glyph('terminal-chain-link'));
   links.dataset.terminalLinks = '';
-  links.dataset.tooltip = options.translate('terminalLinksTooltip');
-  links.dataset.tooltipWide = '';
+  links.dataset.tooltip = options.translate('terminalLinks');
   links.setAttribute('aria-haspopup', 'dialog');
   links.setAttribute('aria-expanded', 'false');
   page.querySelector('[data-terminal-fit]').before(links);
