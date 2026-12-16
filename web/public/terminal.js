@@ -3,6 +3,7 @@ import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalKeys, terminalKeyInput, terminalTextInput } from './terminal-keys.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalLinks, terminalLinks } from './terminal-links.js?v=WORKBENCH_CACHE_VERSION';
 import { TerminalViewport } from './terminal-viewport.js?v=WORKBENCH_CACHE_VERSION';
+import { observeManualScroll } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalZoom } from './terminal-zoom.js?v=WORKBENCH_CACHE_VERSION';
 import { mountTerminalSelection } from './terminal-selection.js?v=WORKBENCH_CACHE_VERSION';
 
@@ -161,8 +162,12 @@ export class TerminalView {
     this.#links?.addEventListener('click', () => {
       if (this.#current?.ready) options.showLinks(terminalLinks(this.#current.xterm), this.#links);
     });
+    this.#input.addEventListener('input', (event) => {
+      if (event.isTrusted) this.#activity();
+    });
     this.#form.addEventListener('submit', (event) => {
       event.preventDefault();
+      if (event.isTrusted) this.#activity();
       if (this.#sendKeys(this.#input.value, true)) this.#input.value = '';
     });
     this.#form.addEventListener('pointerdown', (event) => {
@@ -313,6 +318,20 @@ export class TerminalView {
     }, { capture: true });
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.events = new AbortController();
+    const options = { capture: true, signal: current.events.signal };
+    observeManualScroll(this.#screen, () => this.#activity(current), current.events.signal);
+    this.#screen.addEventListener('pointerdown', (event) => {
+      if (event.isTrusted && event.button === 0 && event.target.closest('.xterm-scrollable-element > .scrollbar')) {
+        this.#activity(current);
+      }
+    }, options);
+    for (const type of ['input', 'paste', 'keydown']) {
+      this.#screen.addEventListener(type, (event) => {
+        if (!event.isTrusted || !current.writable || current.release) return;
+        if (type === 'keydown' && (event.metaKey || (event.key.length !== 1 && !physicalKeys.has(event.key)))) return;
+        this.#activity(current);
+      }, options);
+    }
     const viewing = () => !current.writable || Boolean(current.release);
     xterm.onSelectionChange(() => {
       if (this.#current === current && viewing() && xterm.hasSelection()) {
@@ -897,6 +916,10 @@ export class TerminalView {
     return true;
   }
 
+  #activity(current = this.#current) {
+    if (current?.ready && this.#current === current) this.#options.onActivity?.(current.node, current.pane);
+  }
+
   #sendKeys(data, submit = false) {
     const current = this.#current;
     if (!current?.writable) return false;
@@ -966,10 +989,12 @@ export class TerminalView {
     const current = this.#current;
     if (!current?.writable || current.release || !this.#options.available()) return false;
     if (key === 'Paste') {
+      if (event.isTrusted) this.#activity(current);
       void this.#pasteFromClipboard(current);
       return true;
     }
     if (!this.#keys.isModifier(key)) {
+      if (event.isTrusted) this.#activity(current);
       return this.#writeKeys(this.#keyInput(current, key, event));
     }
     const name = key.toLowerCase();

@@ -387,6 +387,7 @@ impl Tmux {
                 "#{pane_id}",
                 "#{pane_index}",
                 "#{@workbench_selected_implies_focused}",
+                "#{client_control_mode}",
             ]
             .join(&separator)
         );
@@ -544,13 +545,18 @@ impl Tmux {
                     .push_str(line);
             } else if let Some(row) = value.strip_prefix(&format!("C{separator}")) {
                 let fields: Vec<_> = row.split(&separator).collect();
-                if fields.len() != 11 {
+                if fields.len() != 12 {
                     return Err(TmuxError::InvalidRow(row.to_owned()));
                 }
-                visibility_rows.push_str(&format!(
-                    "{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}\n",
-                    fields[8], fields[1], fields[2], fields[10]
-                ));
+                // A control connection over pipes (such as Workbench Web)
+                // has no terminal to see the pane. Keep it in the inventory
+                // without letting it mark an Agent's attention as seen.
+                if fields[11] != "1" || !fields[0].is_empty() {
+                    visibility_rows.push_str(&format!(
+                        "{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}{FIELD_SEPARATOR}{}\n",
+                        fields[8], fields[1], fields[2], fields[10]
+                    ));
+                }
                 client_rows.push_str(&fields[..10].join(&FIELD_SEPARATOR.to_string()));
                 client_rows.push('\n');
             } else if let Some(row) = value.strip_prefix(&format!("P{separator}")) {

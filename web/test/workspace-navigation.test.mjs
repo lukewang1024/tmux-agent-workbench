@@ -9857,3 +9857,264 @@ test('an unmeasured first terminal stays covered and retries when metrics appear
     } finally { await page.close(); }
   }
 });
+
+async function scrollCompletionView(page, target, mobile) {
+  const { x, y, width, height } = await target.boundingBox();
+  const point = { x: x + width / 2, y: y + height / 2 };
+  if (!mobile) {
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.wheel(0, -180);
+    return;
+  }
+  const touch = await page.context().newCDPSession(page);
+  try {
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, y: point.y + 100 }] });
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } finally {
+    await touch.detach();
+  }
+}
+
+for (const mobile of [false, true]) test('active chat acknowledges only the observed completion on ' + (mobile ? 'touch' : 'desktop'), {
+  skip: !playwright, timeout: 45_000,
+}, async (t) => {
+  const { origin, browser } = await fixture(t);
+  const agent = (index, title) => ({
+    id: 'agent-' + String(index).repeat(24), pane: { key: '1.2.3.' + index, pane: '%' + index, window: '@3', session: '$2' },
+    title, kind: 'codex', state: 'working', chat: true, thread: randomUUID(),
+  });
+  const active = agent(4, 'Active completion');
+  const background = agent(5, 'Background completion');
+  const initialEvent = randomUUID() + '.1';
+  const laterEvent = randomUUID() + '.2';
+  const sendEvent = randomUUID() + '.3';
+  function finish(agent, event) { Object.assign(agent, { state: 'done', completion: event }); }
+  const requests = [];
+  let pending = Promise.withResolvers();
+  let sent = false;
+  const pages = [];
+  t.after(async () => {
+    pending?.resolve();
+    await Promise.all(pages.map((page) => page.close()));
+  });
+  for (let index = 0; index < 2; index++) {
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(8500);
+    await page.addInitScript(() => Object.defineProperty(document, 'hidden', { value: false }));
+    pages.push(page);
+    await page.route('**/api/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/api/session') return route.continue();
+      if (path === '/api/workspace') return route.fulfill({ json: { nodes: [{
+        id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, agents: [active, background],
+      }] } });
+      if (path === '/api/history') return route.fulfill({ json: { messages: Array.from({ length: 32 }, (_, id) => ({
+        id, role: id % 2 ? 'assistant' : 'user', text: 'Item in history ' + id,
+      })), before: null } });
+      if (path === '/api/attention') {
+        const { agent, event, pane, node } = route.request().postDataJSON();
+        requests.push({ index, event });
+        assert.equal(node, 'local');
+        assert.equal(agent, active.id);
+        assert.equal(pane, active.pane.key);
+        if (pending) await pending.promise;
+        if (active.completion === event && active.state === 'done') {
+          active.state = 'idle';
+          delete active.completion;
+        }
+      }
+      if (path === '/api/prompt') {
+        assert.equal(route.request().postDataJSON().text, 'Continue');
+        sent = true;
+        active.state = 'working';
+        delete active.completion;
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(origin + '/agents');
+    const row = page.locator('#groups').getByText(active.title, { exact: true });
+    if (mobile) await row.tap();
+    else await row.click();
+    await page.locator('[data-history-id="31"]').waitFor();
+  }
+  const [page, watcher] = pages;
+  await page.bringToFront();
+  const history = page.locator('#history');
+  const count = (page) => page.locator('#notification-count');
+  const badges = async (expected) => {
+    await t.waitFor(async () => assert.deepEqual(await Promise.all(pages.map((page) => count(page).textContent())),
+      [String(expected), String(expected)]), { timeout: 8500 });
+  };
+  // Prepare a draft before completion. Its submission is tested separately.
+  await page.locator('#chat-input').fill('Continue');
+  finish(active, initialEvent);
+  finish(background, randomUUID() + '.1');
+  await badges(2);
+  await history.evaluate((element) => { element.scrollTop = 120; });
+  assert.deepEqual(requests, [], 'programmatic scrolling and polling do not mark either agent as read');
+  await scrollCompletionView(page, history, mobile);
+  await t.waitFor(() => assert.deepEqual(requests, [{ index: 0, event: initialEvent }]));
+  await page.locator('#chat-input').fill('Editing while the acknowledgement is pending');
+  assert.equal(requests.length, 1, 'scroll and input share one pending acknowledgement');
+
+  await watcher.bringToFront();
+  await scrollCompletionView(watcher, watcher.locator('#history'), mobile);
+  await t.waitFor(() => assert.deepEqual(requests.at(-1), { index: 1, event: initialEvent }));
+  await page.bringToFront();
+  const updated = page.waitForResponse(async (response) => new URL(response.url()).pathname === '/api/workspace'
+    && (await response.json()).nodes[0].agents[0].completion === laterEvent);
+  finish(active, laterEvent);
+  pending.resolve();
+  pending = null;
+  await updated;
+  assert.equal(active.completion, laterEvent);
+  await page.locator('#chat-input').fill('Continue');
+  await t.waitFor(() => assert.equal(active.state, 'idle'));
+  await badges(1);
+  assert.deepEqual(requests, [{ index: 0, event: initialEvent }, { index: 1, event: initialEvent }, { index: 0, event: laterEvent }]);
+  assert.equal(background.state, 'done');
+
+  const send = page.locator('#send');
+  finish(active, sendEvent);
+  // Wait for the catalog, rather than a toast: an Idle -> Done snapshot
+  // can legitimately miss the intervening Working sample.
+  await page.waitForResponse(async (response) => new URL(response.url()).pathname === '/api/workspace'
+    && (await response.json()).nodes[0].agents[0].completion === sendEvent);
+  pending = Promise.withResolvers();
+  if (mobile) await send.tap();
+  else await send.click();
+  await t.waitFor(() => {
+    assert.equal(sent, true, 'sending does not wait for the read receipt');
+    assert.deepEqual(requests.at(-1), { index: 0, event: sendEvent });
+  });
+  pending.resolve();
+  pending = null;
+  assert.equal(active.state, 'working');
+  assert.equal(background.state, 'done');
+});
+
+test('chat and terminal retire real tmux completion events while an unrelated Agent stays done', {
+  skip: !playwright || !process.env.WORKBENCH_TEST_CORE || !process.env.WORKBENCH_TEST_AGENT,
+  timeout: 65_000,
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'wb-active-completion-'));
+  const socket = join(directory, 'tmux.sock');
+  const run = promisify(execFile);
+  const core = process.env.WORKBENCH_TEST_CORE;
+  const agent = process.env.WORKBENCH_TEST_AGENT;
+  const { mkdir } = await import('node:fs/promises');
+  const runtime = join(directory, 'runtime');
+  await mkdir(runtime, { mode: 0o700 });
+  const local = new LocalNode({ socket, core });
+  Object.assign(local.env, { XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(directory, 'state'),
+    XDG_CONFIG_HOME: join(directory, 'config'), TMUX_AGENT_WORKBENCH_TMUX_SOCKET: socket, WORKBENCH_FIXTURE_SECONDS: '120' });
+  const tmux = async (...args) => (await run('tmux', ['-S', socket, ...args], { env: local.env, timeout: 5000 })).stdout.trim();
+  let daemon, controller, connector;
+  t.after(async () => {
+    controller?.abort();
+    await connector;
+    local.close();
+    if (daemon && daemon.exitCode === null && daemon.signalCode === null) {
+      const closed = once(daemon, 'exit');
+      daemon.kill();
+      await closed;
+    }
+    await tmux('kill-server').catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  });
+  const panes = [];
+  for (const title of ['Foreground', 'Unopened']) {
+    const pane = await tmux('-f', '/dev/null', 'new-session', '-dPF', '#{pane_id}', '-s', title, '-x', '90', '-y', '27',
+      '/bin/sh', '-c', 'seq 90; exec "$1"', 'completion-fixture', agent);
+    const pid = Number(await tmux('display-message', '-p', '-t', pane, '#{pane_pid}'));
+    panes.push({ pane, pid, title, thread: randomUUID() });
+  }
+  const [visible, background] = panes;
+  daemon = spawn(core, ['daemon', 'run'], { env: local.env, stdio: 'ignore' });
+  const native = async () => JSON.parse(await local.coreCommand(['snapshot', '--json'])).agents;
+  const status = async ({ pane }, state) => t.waitFor(async () => {
+    const entry = (await native()).find((entry) => entry.target.pane_id === pane);
+    assert.equal(entry?.display_state, state);
+    return entry;
+  }, { timeout: 6000 });
+  const hook = (entry, event) => local.coreCommand(['hook', 'ingest', 'codex', event], {
+    input: JSON.stringify({ session_id: entry.thread, agent_pid: entry.pid }),
+  });
+  for (const entry of panes) {
+    await t.waitFor(async () => assert.ok((await native()).some((agent) => agent.target.pane_id === entry.pane)), { timeout: 6000 });
+    await hook(entry, 'SessionStart');
+  }
+  const { origin, browser, store } = await fixture(t);
+  const config = store.enroll(store.issue('node', 'completion-peer'));
+  config.gateway = origin;
+  controller = new AbortController();
+  connector = runConnector(config, local, controller.signal);
+  let lastEvent;
+  for (const view of ['chat', 'session', 'preview', 'thumb']) {
+    const mobile = view === 'session';
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1440, height: 850 },
+      isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
+    page.setDefaultTimeout(10000);
+    const samples = [];
+    page.on('response', (response) => {
+      if (new URL(response.url()).pathname !== '/api/workspace') return;
+      void response.json().then(({ nodes }) => {
+        samples.push(nodes.find(({ id }) => id === 'completion-peer')?.agents?.map(({ title, state, completion }) => ({ title, state, completion })));
+      }).catch(() => {});
+    });
+    try {
+      await hook(visible, 'UserPromptSubmit');
+      const working = await status(visible, 'working');
+      const catalog = await local.catalog(true);
+      const target = catalog.agents.find(({ id }) => id === working.instance_id);
+      assert.ok(target?.chat);
+      await page.goto(origin + (view === 'session' ? '/sessions' : '/agents'));
+      const groups = page.locator('#groups');
+      if (view === 'session') {
+        await groups.getByText(visible.title, { exact: true }).tap();
+        await groups.locator('.pane-row').first().tap();
+        await sessionActions(page).getByRole('button', { name: 'Enable input', exact: true }).waitFor();
+      } else {
+        await groups.locator('[data-record^="completion-peer/' + target.id + '/"]').first().click();
+        if (view === 'preview' || view === 'thumb') {
+          await page.locator('#chat-header-terminal').click();
+          await previewActions(page).getByRole('button', { name: 'Enable input', exact: true }).click();
+          await previewActions(page).getByRole('button', { name: 'Release input', exact: true }).waitFor();
+        } else await page.locator('#chat-input').waitFor();
+      }
+      await hook(visible, 'Stop');
+      const done = await status(visible, 'done');
+      if (view === 'chat') {
+        await hook(background, 'UserPromptSubmit');
+        await status(background, 'working');
+        await hook(background, 'Stop');
+        await status(background, 'done');
+      }
+      await page.waitForResponse(async (response) => new URL(response.url()).pathname === '/api/workspace'
+        && (await response.json()).nodes.find(({ id }) => id === 'completion-peer')
+          ?.agents?.some((agent) => agent.completion === done.attention.id));
+      if (lastEvent) {
+        await local.acknowledgeDone({ pane: target.pane.key, agent: target.id, event: lastEvent });
+        assert.equal((await status(visible, 'done')).attention.id, done.attention.id);
+      }
+      lastEvent = done.attention.id;
+      const attention = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/attention');
+      if (view === 'chat') await page.locator('#chat-input').fill('Typing acknowledges the open conversation');
+      else if (view === 'session') await scrollCompletionView(page, page.locator('#term-screen'), mobile);
+      else if (view === 'thumb') await page.locator('#link-panel .side-terminal .scrollbar.vertical .slider').click();
+      else await page.locator('#link-panel .side-terminal .xterm-helper-textarea').press('x');
+      const response = await attention;
+      assert.equal(response.status(), 200);
+      assert.equal(response.request().postDataJSON().event, done.attention.id);
+      assert.equal(response.request().postDataJSON().node, 'completion-peer');
+      assert.equal((await status(visible, 'idle')).attention.seen, true);
+      assert.equal((await status(background, 'done')).attention.seen, false);
+    } catch (error) {
+      throw new Error(view + ': ' + error.message + ' (catalog samples ' + JSON.stringify(samples) + ')', { cause: error });
+    } finally {
+      await page.close();
+    }
+  }
+});

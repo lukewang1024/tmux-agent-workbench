@@ -58,6 +58,24 @@ def main():
                     assert identity == first_identity, snapshots
                 first_identity = identity
 
+            watcher = subprocess.Popen(
+                ["tmux", "-S", socket, "-C", "attach-session", "-f", "ignore-size", "-t", "observe"],
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                for _ in range(40):
+                    if str(watcher.pid) in tmux("list-clients", "-F", "#{client_pid}").splitlines():
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("control connection did not attach")
+                assert all(not agent["visible"] for agent in observe()["agents"]), (
+                    "a pipe-only tmux control client must not mark its pane visible"
+                )
+            finally:
+                watcher.terminate()
+                watcher.wait(timeout=5)
+
             window, session = tmux("display-message", "-p", "-t", first,
                                    "#{window_id} #{session_id}").split()
             tmux("set-option", "-wt", window, "@agent_focus", "1")

@@ -790,7 +790,8 @@ export class LocalNode {
     }
     const [target, data] = await Promise.all([this.pane(pane), this.snapshot(true)]);
     const entry = data.agents.find(({ instance_id, target: location }) => instance_id === agent && location.pane_id === target.pane);
-    if (entry?.display_state !== 'done' || entry.attention?.kind !== 'done' || entry.attention.seen || entry.attention.id !== event) return {};
+    if (entry?.display_state !== 'done' || entry.exited || entry.stale
+        || entry.attention?.kind !== 'done' || entry.attention.seen || entry.attention.id !== event) return {};
     try {
       await this.coreCommand(['attention', 'ack', event]);
     } catch {

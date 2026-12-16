@@ -41,7 +41,7 @@ import { mountPushSettings } from './push-settings.js?v=WORKBENCH_CACHE_VERSION'
 import { mountBrandingSettings } from './branding-settings.js?v=WORKBENCH_CACHE_VERSION';
 import { mountSettings } from './settings-dialog.js?v=WORKBENCH_CACHE_VERSION';
 import { mountUsageSettings } from './usage-settings.js?v=WORKBENCH_CACHE_VERSION';
-import { mountScrollableContainer } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
+import { mountScrollableContainer, observeManualScroll } from './scrollable.js?v=WORKBENCH_CACHE_VERSION';
 import { shortcuts } from './shortcuts.js?v=WORKBENCH_CACHE_VERSION';
 import { changeSelection, matchesSelection, mountStateFilters } from './state-filters.js?v=WORKBENCH_CACHE_VERSION';
 import { subdirectionForm } from './subdirection-form.js?v=WORKBENCH_CACHE_VERSION';
@@ -290,6 +290,7 @@ let suggestionItems = [];
 let suggestionPreview;
 let composingPrompt = false;
 const stopRequests = new Map();
+const pendingCompletionReads = new Set();
 const terminalModeRequests = new Map();
 let settingsEditor = null;
 const terminalPanel = byId('term');
@@ -297,7 +298,7 @@ const detailTerminalActions = byId('detail-terminal-actions');
 const sideTerminalTemplate = terminalPanel.cloneNode(true);
 const terminalView = new TerminalView(terminalPanel, {
   translate: t, mobile, available: () => !disconnected, requirePasskey, agentColor: terminalAgentColor,
-  reportError: toast,
+  reportError: toast, onActivity: acknowledgeTerminalActivity,
 });
 detailTerminalActions.append(terminalPanel.querySelector('.terminal-actions'));
 let suppressHoldClick = false;
@@ -2315,6 +2316,7 @@ function openRecord(item, { target = route, node = scope, confirmationContext, f
   };
   if (!changesWorkspace && opened && key === activeKey && !confirmationContext) {
     focusDetail();
+    acknowledgeOpened(item, selectedPane.get(key) || item.pane?.key);
     return;
   }
   const backAgent = route === 'agents' && target === 'agents' && key !== activeKey
@@ -2390,17 +2392,46 @@ function openSearchResult({ node, id, pane, route: target, name }) {
   openRecord(item);
 }
 
-async function acknowledgeOpened(item, pane) {
-  const machine = machines.find(({ id }) => id === item.node);
-  const agent = item.sessionRecord
-    ? machine?.agents?.find((record) => record.pane.key === pane && record.completion && !record.exited)
-    : item;
-  if (agent?.pane) notifications.readAgent(item.node, agent.id, agent.pane.key);
-  if (!canWrite() || !agent?.completion) return;
+function acknowledgeOpened(item, pane) {
+  acknowledgeCompletion(item.node, pane, item.sessionRecord ? undefined : item.id, true);
+}
+
+function acknowledgeChatActivity(view = chatSession.view) {
+  if (!view || view !== chatSession.view || route !== 'agents' || (mobile.matches && (!opened || rightPanel.isOpen))) return;
+  const { node, pane, agent } = view.target;
+  acknowledgeCompletion(node, pane, agent);
+}
+
+function acknowledgeTerminalActivity(node, pane) {
+  acknowledgeCompletion(node, pane.key);
+}
+
+async function acknowledgeCompletion(node, pane, id, explicit = false) {
+  if (!signedIn || disconnected || document.hidden) return;
+  const machine = onlineMachine(node);
+  if (!machine?.snapshotAvailable || machine.catalogStale) return;
+  const agent = machine.agents?.find((record) => (!id || record.id === id) && record.pane?.key === pane
+    && !record.exited && !record.stale && record.state === 'done' && record.completion);
+  if (!agent) return;
+  if (!canWrite()) {
+    // Viewing with a read-only passkey can clear this browser's notice.
+    notifications.readAgent(node, agent.id, pane);
+    return;
+  }
+  const event = agent.completion;
+  const key = JSON.stringify([node, agent.id, pane, event]);
+  if (pendingCompletionReads.has(key)) return;
+  pendingCompletionReads.add(key);
   try {
-    await api('/api/attention', 'POST', { node: item.node, pane: agent.pane.key, agent: agent.id, event: agent.completion });
+    // Take the event from this view before sending. A late request may only
+    // retire this completion, even if another turn has already started.
+    await api('/api/attention', 'POST', { node, pane, agent: agent.id, event });
     await refresh(true);
-  } catch (error) { if (signedIn && !disconnected) toast(error.message); }
+  } catch (error) {
+    if (explicit && signedIn && !disconnected && error.name !== 'AbortError') toast(error.message);
+  } finally {
+    pendingCompletionReads.delete(key);
+  }
 }
 
 function conversationSwitcher() {
@@ -5105,6 +5136,7 @@ async function send(text = chatInput.value, retry = null) {
   const quote = retry ? retry.quote : chatState.draftQuote(key);
   if (!text.trim() && !images.length) return;
   if (images.length && !imageContext()) { toast(t('imageAttachmentUnavailable')); return; }
+  acknowledgeChatActivity(view);
   const features = activeFeatures();
   if (!retry && !quote && !images.length && features.commands
       && /^\/[a-z][a-z0-9-]*(?: +[^\x00-\x1f\x7f]*)?$/i.test(text.trim())) return runSlash(text, view);
@@ -6081,12 +6113,17 @@ kanbanTaskDialog.addEventListener('close', () => {
   kanbanConfirmationReturn = null;
   if (origin?.revision === viewRevision) showChatActivity(origin.id);
 });
-byId('previous-message').addEventListener('click', jumpToPreviousMessage);
-byId('chat-to-bottom').addEventListener('click', ({ currentTarget }) => {
+byId('previous-message').addEventListener('click', (event) => {
+  if (event.isTrusted) acknowledgeChatActivity();
+  jumpToPreviousMessage();
+});
+byId('chat-to-bottom').addEventListener('click', ({ currentTarget, isTrusted }) => {
+  if (isTrusted) acknowledgeChatActivity();
   if (document.activeElement === currentTarget) byId('history').focus({ preventScroll: true });
   chatScroll.follow();
   paintMessageNavigation();
 });
+observeManualScroll(byId('history'), () => acknowledgeChatActivity());
 byId('history').addEventListener('scroll', () => {
   loadEarlierAtTop();
   paintMessageNavigation();
@@ -6228,6 +6265,7 @@ function showTerminalLinks(urls, trigger) {
 function mountChatTerminal(source) {
   return mountSideTerminal(sideTerminalTemplate, {
     translate: t, mobile, available: () => !disconnected, requirePasskey, agentColor: terminalAgentColor,
+    onActivity: acknowledgeTerminalActivity,
     showLinks: showTerminalLinks,
     openLink(href) {
       if (!rightPanel.openWebLink(new URL(href))) window.open(href, '_blank', 'noopener,noreferrer');
@@ -6329,6 +6367,7 @@ const composerUsesNativeLineBreak = bindTextareaEnter(chatInput, submitComposer)
 chatInput.addEventListener('input', (event) => {
   const view = chatSession.view;
   if (!view) return;
+  if (event.isTrusted) acknowledgeChatActivity(view);
   const pinBottom = composerUsesNativeLineBreak() && event.inputType === 'insertLineBreak'
     && chatInput.selectionEnd === chatInput.value.length;
   suggestionPreview = undefined;
