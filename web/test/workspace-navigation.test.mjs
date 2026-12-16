@@ -3952,6 +3952,7 @@ test('a created Terminal opens the authoritative pane once its Session appears',
     await page.locator('#term').waitFor();
     assert.deepEqual(await taken.promise, { type: 'take' });
     await sessionActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+    assert.equal(await page.locator('#term-screen').getAttribute('data-history'), null, 'no history does not force a scrollbar');
     assert.equal(await page.locator('#detail-session-pane').evaluate((button) => button.value), pane.key);
     await progress.waitFor({ state: 'hidden' });
     assert.equal(writes, 1);
@@ -4057,7 +4058,8 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
       return send.call(this, data);
     };
   });
-  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+  const agent = { id: 'shortcut-agent', title: 'Shortcut agent', kind: 'codex', state: 'idle', chat: true, conversation: 'terminal', pane };
+  await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [agent] }] } }));
   try {
     for (const [key, destination] of [['1', 'agents'], ['2', 'kanban'], ['3', 'sessions'], ['4', 'favorites']]) {
       await page.goto(origin + '/sessions');
@@ -4070,6 +4072,18 @@ test('workspace shortcuts escape the focused terminal without entering the pane'
       await page.keyboard.press('Meta+' + key);
       await page.waitForFunction((expected) => document.querySelector('.workspace')?.dataset.module === expected, destination);
     }
+    await page.goto(origin + '/agents');
+    await page.locator('#groups').getByText(agent.title, { exact: true }).click();
+    if (await page.locator('#chat-header-terminal').isVisible()) await page.locator('#chat-header-terminal').click();
+    else {
+      await page.locator('#chat-menu').filter({ visible: true }).first().click();
+      await page.getByText('Open terminal', { exact: true }).filter({ visible: true }).last().click();
+    }
+    await previewActions(page).getByRole('button', { name: 'Enable input' }).click();
+    await previewActions(page).getByRole('button', { name: 'Release input' }).waitFor();
+    await page.locator('#link-panel .xterm-helper-textarea').focus();
+    await page.keyboard.press('Meta+3');
+    await page.waitForFunction(() => document.querySelector('.workspace')?.dataset.module === 'sessions');
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });
@@ -9408,6 +9422,7 @@ test('responsive tmux terminal keeps a stable grid and visible history scrollbar
       await actions.getByRole('button', { name: 'Release input' }).waitFor();
       await tmux('send-keys', '-t', id, "i=0; while [ $i -lt 160 ]; do i=$((i + 1)); printf 'probe-%03d\\n' $i; done", 'Enter');
       await page.waitForFunction(() => window.testTerminal.buffer.active.baseY > 60);
+      await page.locator('#term-screen[data-history]').waitFor();
       await page.waitForTimeout(600);
       if (!mobile) {
         const thumb = page.locator('#term-screen .xterm-scrollable-element > .scrollbar.vertical > .slider');
@@ -9586,12 +9601,14 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1000l\\033[?1006l\\033[?1049hALT-SCREEN'");
       await tmux('send-keys', '-t', id, 'Enter');
       await page.waitForFunction(() => window.testTerminal.buffer.active.type === 'alternate');
+      await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-history'));
       await scroll(5);
       await page.getByText('Enable input to scroll this interactive screen.', { exact: true }).waitFor();
       assert.deepEqual(calls, []);
       await tmux('send-keys', '-l', '-t', id, "printf '\\033[?1049l'");
       await tmux('send-keys', '-t', id, 'Enter');
       await page.waitForFunction(() => window.testTerminal.buffer.active.type === 'normal');
+      await page.waitForFunction(() => document.querySelector('#term-screen').hasAttribute('data-history'));
       if (mobile) {
         const columns = await page.evaluate(() => window.testTerminal.cols);
         await page.setViewportSize({ width: 700, height: 390 });
@@ -9602,6 +9619,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       }
       await page.evaluate(() => window.testTerminal.clear());
       assert.equal(await page.evaluate(() => window.testTerminal.buffer.active.baseY), 0);
+      await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-history'));
       await scroll(6);
       assert.deepEqual(calls, [], 'an empty local history never sends terminal commands');
     } finally { await page.close(); }

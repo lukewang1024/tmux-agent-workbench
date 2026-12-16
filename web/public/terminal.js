@@ -296,6 +296,15 @@ export class TerminalView {
     xterm.onBinary((data) => {
       if (this.#current === current) this.#send({ type: 'input', data, binary: true });
     });
+    const updateHistory = () => {
+      if (this.#current !== current) return;
+      const hasHistory = xterm.buffer.active.baseY > 0;
+      if (this.#screen.hasAttribute('data-history') !== hasHistory) this.#screen.toggleAttribute('data-history', hasHistory);
+    };
+    xterm.onWriteParsed(updateHistory);
+    xterm.onResize(updateHistory);
+    xterm.onScroll(updateHistory);
+    xterm.buffer.onBufferChange(updateHistory);
     xterm.element.addEventListener('paste', (event) => {
       if (!event.clipboardData) return;
       event.preventDefault();
@@ -424,6 +433,7 @@ export class TerminalView {
     this.#screen.removeAttribute('data-fixed-grid');
     this.#screen.removeAttribute('data-resize-pending');
     this.#screen.removeAttribute('data-responsive');
+    this.#screen.removeAttribute('data-history');
     this.#root.removeAttribute('data-controlling');
     this.#screen.removeAttribute('data-tmux-mode');
     this.#widthHint.hidden = true;

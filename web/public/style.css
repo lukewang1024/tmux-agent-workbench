@@ -783,7 +783,7 @@ a.kanban-task-source { color: var(--accent); }
 .terminal-initial button { margin-inline-start: 6px; }
 /* Match the shared scrollbar's transparent track and muted thumb. */
 .terminal-screen .xterm-scrollable-element > .scrollbar { background: transparent !important; }
-.terminal-screen .xterm-scrollable-element > .scrollbar.vertical { opacity: 1 !important; pointer-events: auto !important; transition: none !important; }
+.terminal-screen[data-history] .xterm-scrollable-element > .scrollbar.vertical { opacity: 1 !important; pointer-events: auto !important; transition: none !important; }
 .terminal-screen .xterm-scrollable-element > .scrollbar > .slider { background: var(--scrollbar-thumb) !important; border-radius: 8px; }
 @media (forced-colors: active) { .terminal-screen.scrollable .xterm-scrollable-element > .scrollbar > .slider { background: CanvasText !important; } }
 
