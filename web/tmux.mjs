@@ -2932,8 +2932,7 @@ export class LocalNode {
     const restore = `resize-window -t ${pane.window} -x ${originalWidth} -y ${originalHeight} ; ${restorePolicy}`;
     const cleanup = `set-hook -u -t ${tmuxArg(pane.session)} ${hookName} ; if-shell -F -t ${pane.pane} ${tmuxArg(unchanged)} ${tmuxArg(restore)} ; set-option -pqu -t ${pane.pane} ${ownerOption} ; set-option -pqu -t ${pane.pane} ${sizeOption}`;
     const hook = `if-shell -F ${tmuxArg(`#{==:#{hook_client},${watch.clientName}}}`)} ${tmuxArg(cleanup)}`;
-    const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${pid}},o,c},}}}`;
-    const guard = `#{&&:${panelResizeAllowed},#{&&:${ownClient},#{&&:#{==:#{${ownerOption}},},#{&&:#{==:#{${hookName}},},#{&&:#{==:#{window_width}x#{window_height},${originalSize}},#{==:#{window-size},${effective}}}}}}}`;
+    const guard = `#{&&:${panelResizeAllowed},#{&&:${this.terminalClientGuard(watch)},#{&&:#{==:#{${ownerOption}},},#{&&:#{==:#{${hookName}},},#{&&:#{==:#{window_width}x#{window_height},${originalSize}},#{==:#{window-size},${effective}}}}}}}`;
     const install = `set-hook -t ${tmuxArg(pane.session)} ${hookName} ${tmuxArg(hook)} ; set-option -p -t ${pane.pane} ${ownerOption} ${token} ; set-option -p -t ${pane.pane} ${sizeOption} ${originalSize}`;
     await this.tmux(['if-shell', '-F', '-t', pane.pane, guard, install]);
     const owner = (await this.tmux(['show-options', '-pqv', '-t', pane.pane, ownerOption])).trim();
@@ -2973,7 +2972,7 @@ export class LocalNode {
     const windowRows = rows + extraHeight;
     windows.sort((a, b) => Number(b.active) - Number(a.active));
     const ownClient = `#{m/r:^o$,#{L:#{?#{==:#{client_session},#{session_name}},#{?#{==:#{client_pid},${watch.stream.pid}},o,c},}}}`;
-    const guard = `#{&&:${this.exclusivePanelResizeAllowed(watch)},#{&&:${ownClient},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}`;
+    const guard = `#{&&:${this.exclusivePanelResizeAllowed(watch)},#{&&:${ownClient},#{&&:#{==:#{${watch.restoreHook.ownerOption}},${watch.restoreHook.token}},#{&&:#{==:#{pane_width}x#{pane_height},${pane.cols}x${pane.rows}},#{&&:#{==:${windowFormat},${snapshot}},#{==:#{default-size},${defaultSize}}}}}}}`;
     const preserve = windows.map(({ window, width, height }) => `refresh-client -t ${watch.clientName} -C ${window}:${width}x${height}`);
     const resize = `set-option -p -t ${pane.pane} ${watch.restoreHook.sizeOption} ${windowCols}x${windowRows} ; refresh-client -t ${watch.clientName} -C ${pane.window}:${windowCols}x${windowRows}`;
     const ok = 'WORKBENCH_VIEW_RESIZED';
