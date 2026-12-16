@@ -89,8 +89,12 @@ export function mountTerminalZoom(screen, magnification, zoom, signal, scrollHis
       observePan();
       const amount = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? screen.clientHeight : 1;
       const top = screen.scrollTop;
-      if (magnification() > 1 || screen.hasAttribute('data-fixed-grid')) screen.scrollBy(event.deltaX * amount, event.deltaY * amount);
-      if (screen.scrollTop === top && event.deltaY) scrollHistory(event.deltaY * amount, event.clientX, event.clientY);
+      const horizontal = event.deltaX || (event.shiftKey ? event.deltaY : 0);
+      const vertical = event.shiftKey ? 0 : event.deltaY;
+      if (magnification() > 1 || screen.hasAttribute('data-fixed-grid') || screen.hasAttribute('data-resize-pending')) {
+        screen.scrollBy(horizontal * amount, vertical * amount);
+      }
+      if (screen.scrollTop === top && vertical) scrollHistory(vertical * amount, event.clientX, event.clientY);
       own(event);
       return;
     }

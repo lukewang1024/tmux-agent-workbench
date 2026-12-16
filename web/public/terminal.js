@@ -137,14 +137,7 @@ export class TerminalView {
     this.#fitButton = root.querySelector('[data-terminal-fit]');
     this.#copyButton = root.querySelector('[data-terminal-copy]');
     this.#copyButton.addEventListener('pointerdown', (event) => event.preventDefault());
-    this.#copyButton.addEventListener('click', async () => {
-      const text = this.#selectedText;
-      if (!text) return;
-      try {
-        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
-        else if (!legacyCopy(text)) throw new Error('Clipboard unavailable');
-      } catch { this.#options.reportError(this.#options.translate('terminalCopyFailed')); }
-    });
+    this.#copyButton.addEventListener('click', () => { void this.#copySelection(); });
     this.#fullscreenButton = root.querySelector('[data-terminal-fullscreen]');
     this.#form = root.querySelector('[data-terminal-form]');
     this.#input = this.#form.querySelector('input');
@@ -293,7 +286,20 @@ export class TerminalView {
     xterm.attachCustomKeyEventHandler((event) => this.#physicalKey(current, event));
     current.events = new AbortController();
     const viewing = () => !current.writable || Boolean(current.release);
-    const selection = mountTerminalSelection(this.#screen, viewing, current.events.signal);
+    xterm.onSelectionChange(() => {
+      if (this.#current === current && viewing() && xterm.hasSelection()) {
+        this.#selectedText = xterm.getSelection();
+        this.#copyButton.hidden = !this.#selectedText;
+      }
+    });
+    const selection = mountTerminalSelection(this.#screen, viewing, current.events.signal,
+      () => current.xterm.modes.mouseTrackingMode !== 'none');
+    this.#screen.addEventListener('keydown', (event) => {
+      if (!viewing() || !this.#selectedText || !(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'c') return;
+      event.preventDefault();
+      event.stopPropagation();
+      void this.#copySelection();
+    }, { capture: true, signal: current.events.signal });
     document.addEventListener('pointerdown', (event) => {
       if (this.#current !== current || this.#copyButton.contains(event.target)) return;
       this.#selectedText = '';
@@ -788,6 +794,15 @@ export class TerminalView {
     }
     this.#keys.update(true, modifiers);
     return true;
+  }
+
+  async #copySelection() {
+    const text = this.#selectedText;
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else if (!legacyCopy(text)) throw new Error('Clipboard unavailable');
+    } catch { this.#options.reportError(this.#options.translate('terminalCopyFailed')); }
   }
 
   #physicalKey(current, event) {

@@ -1,6 +1,6 @@
 // Touch scrolling starts immediately; holding still selects locally instead.
 // The selection uses rendered text and never sends mouse input to tmux.
-export function mountTerminalSelection(screen, viewing, signal) {
+export function mountTerminalSelection(screen, viewing, signal, nativeMouse = () => false) {
   let timer;
   let start;
   let selecting = false;
@@ -39,7 +39,7 @@ export function mountTerminalSelection(screen, viewing, signal) {
     }
   }, { capture: true, signal });
   screen.addEventListener('mousedown', (event) => {
-    if (viewing() && event.button === 0) event.stopPropagation();
+    if (viewing() && nativeMouse() && event.button === 0) event.stopPropagation();
   }, { capture: true, signal });
   return {
     start(event) {

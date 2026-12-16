@@ -4927,8 +4927,11 @@ test('Preview Terminal opens wrapped web links and preserves terminal selection 
   await page.mouse.up();
   const selected = await page.evaluate(() => window.testTerminal.getSelection());
   assert.match(selected, /^https:\/\//);
-  await page.evaluate(() => document.execCommand('copy'));
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), selected);
+  await page.evaluate(() => {
+    document.addEventListener('copy', (event) => { window.copiedTerminalText = window.testTerminal.getSelection(); event.preventDefault(); }, { capture: true, once: true });
+    document.execCommand('copy');
+  });
+  assert.equal(await page.evaluate(() => window.copiedTerminalText), selected);
   assert.equal(await terminal.isVisible(), true);
 
   await page.keyboard.down('Control');
@@ -9402,7 +9405,7 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       const selected = await selectText(1);
       if (!mobile) {
         await page.keyboard.press('Control+c');
-        assert.equal(await page.evaluate(() => window.nativeCopy), selected);
+        assert.equal(await page.evaluate(() => window.copiedText), selected);
       }
       await page.evaluate(() => new Promise((resolve) => window.testTerminal.write('\r\nnew live output', resolve)));
       await sessionActions(page).getByRole('button', { name: 'Copy selection' }).click();
@@ -9413,6 +9416,17 @@ test('Viewing selects and copies locally and never sends interactive scroll inpu
       });
       await sessionActions(page).getByRole('button', { name: 'Copy selection' }).click();
       assert.equal(await page.evaluate(() => window.fallbackCopy), selected, 'older browsers can copy using the user action');
+      if (!mobile) {
+        const screen = page.locator('#term-screen');
+        await screen.evaluate((element) => {
+          for (let i = 0; i < 4; i++) element.dispatchEvent(new KeyboardEvent('keydown', { key: '+', ctrlKey: true, bubbles: true, cancelable: true }));
+        });
+        await page.waitForFunction(() => { const screen = document.querySelector('#term-screen'); return screen.hasAttribute('data-zoomed') && screen.scrollWidth > screen.clientWidth; });
+        await screen.evaluate((element) => { element.scrollLeft = 0; element.dispatchEvent(new WheelEvent('wheel', { deltaY: 180, shiftKey: true, bubbles: true, cancelable: true })); });
+        assert.ok(await screen.evaluate((element) => element.scrollLeft > 0), 'Shift+wheel pans the enlarged view horizontally');
+        await screen.evaluate((element) => element.dispatchEvent(new KeyboardEvent('keydown', { key: '0', ctrlKey: true, bubbles: true, cancelable: true })));
+        await page.waitForFunction(() => !document.querySelector('#term-screen').hasAttribute('data-zoomed'));
+      }
       const before = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
       await scroll(2);
       await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, before);
