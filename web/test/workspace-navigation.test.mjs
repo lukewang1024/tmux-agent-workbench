@@ -9625,60 +9625,69 @@ test('an unmeasured first terminal stays covered and retries when metrics appear
   const { origin, browser } = await fixture(t);
   const pane = { key: '1.2.3.4', pane: '%3', window: '@4', session: '$5', cols: 100, rows: 35, windowName: 'Measure', windowIndex: 1, index: 0 };
   const session = { id: pane.session, title: 'Measurement fixture', pane, windows: [{ id: pane.window, index: 1, title: 'Measure', panes: [pane] }] };
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
-  try {
-    await page.addInitScript(() => {
-      window.metricsReady = false;
-      const NativeCanvas = window.OffscreenCanvas;
-      window.OffscreenCanvas = class extends NativeCanvas {
-        getContext(...args) {
-          const context = super.getContext(...args);
-          if (!context || args[0] !== '2d') return context;
-          return new Proxy(context, {
-            get(target, key) {
-              if (key === 'measureText' && !window.metricsReady) return () => ({ width: 0 });
-              const value = Reflect.get(target, key, target);
-              return typeof value === 'function' ? value.bind(target) : value;
-            },
-            set(target, key, value) { return Reflect.set(target, key, value, target); },
-          });
-        }
-      };
-      Object.defineProperty(window, 'FitAddon', { configurable: true, set(addon) {
-        Object.defineProperty(window, 'FitAddon', { configurable: true, value: { ...addon, FitAddon: class extends addon.FitAddon {
-          proposeDimensions() { return undefined; }
-        } } });
-      } });
-      Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
-        Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
-      } });
-    });
-    let sizes = 0;
-    await page.routeWebSocket('**/api/terminal?*', (socket) => {
-      socket.send(JSON.stringify({ initial: Buffer.from('Waiting for metrics').toString('base64'), cols: 100, rows: 35,
-        panelResizable: true, exclusiveView: true, writable: false }));
-      socket.onMessage((message) => {
-        const packet = JSON.parse(message);
-        if (packet.type === 'resize') {
-          sizes++;
-          socket.send(JSON.stringify({ initial: Buffer.from('Waiting for metrics').toString('base64'),
-            cols: packet.cols, rows: packet.rows, panelResizable: true }));
-        }
+  for (const resizable of [true, false]) {
+    const page = await browser.newPage({ viewport: resizable ? { width: 390, height: 844 } : { width: 1440, height: 900 }, isMobile: resizable, hasTouch: resizable, serviceWorkers: 'block' });
+    try {
+      await page.addInitScript(() => {
+        window.metricsReady = false;
+        const NativeCanvas = window.OffscreenCanvas;
+        window.OffscreenCanvas = class extends NativeCanvas {
+          getContext(...args) {
+            const context = super.getContext(...args);
+            if (!context || args[0] !== '2d') return context;
+            return new Proxy(context, {
+              get(target, key) {
+                if (key === 'measureText' && !window.metricsReady) return () => ({ width: 0 });
+                const value = Reflect.get(target, key, target);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
+              set(target, key, value) { return Reflect.set(target, key, value, target); },
+            });
+          }
+        };
+        Object.defineProperty(window, 'FitAddon', { configurable: true, set(addon) {
+          Object.defineProperty(window, 'FitAddon', { configurable: true, value: { ...addon, FitAddon: class extends addon.FitAddon {
+            proposeDimensions() { return undefined; }
+          } } });
+        } });
+        Object.defineProperty(window, 'Terminal', { configurable: true, set(Terminal) {
+          Object.defineProperty(window, 'Terminal', { value: class extends Terminal { constructor(options) { super(options); window.testTerminal = this; } } });
+        } });
       });
-    });
-    await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
-    await page.goto(origin + '/sessions');
-    await page.locator('#groups').getByText(session.title, { exact: true }).click();
-    await page.locator('#groups .pane-row').click();
-    const screen = page.locator('#term-screen');
-    await screen.locator('.terminal-initial').waitFor({ state: 'visible' });
-    await page.waitForTimeout(500);
-    assert.equal(await screen.getAttribute('aria-busy'), 'true');
-    assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'hidden');
-    assert.equal(sizes, 0);
-    await page.evaluate(() => { window.metricsReady = true; });
-    await t.waitFor(() => assert.ok(sizes > 0), { timeout: 5000, interval: 50 });
-    await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
-    assert.ok(await page.evaluate(() => window.testTerminal.cols < 80));
-  } finally { await page.close(); }
+      let sizes = 0;
+      await page.routeWebSocket('**/api/terminal?*', (socket) => {
+        socket.send(JSON.stringify({ initial: Buffer.from('Waiting for metrics').toString('base64'), cols: 100, rows: 35,
+          panelResizable: resizable, ...(resizable && { exclusiveView: true }), writable: false }));
+        socket.onMessage((message) => {
+          const packet = JSON.parse(message);
+          if (packet.type === 'resize') {
+            sizes++;
+            socket.send(JSON.stringify({ initial: Buffer.from('Waiting for metrics').toString('base64'),
+              cols: packet.cols, rows: packet.rows, panelResizable: true }));
+          }
+        });
+      });
+      await page.route('**/api/workspace*', (route) => route.fulfill({ json: { nodes: [{ id: 'local', name: 'Fixture', state: 'online', snapshotAvailable: true, sessions: [session], agents: [] }] } }));
+      await page.goto(origin + '/sessions');
+      await page.locator('#groups').getByText(session.title, { exact: true }).click();
+      await page.locator('#groups .pane-row').click();
+      const screen = page.locator('#term-screen');
+      await screen.locator('.terminal-initial').waitFor({ state: 'visible' });
+      await page.waitForTimeout(500);
+      assert.equal(await screen.getAttribute('aria-busy'), 'true');
+      assert.equal(await screen.locator('.xterm').evaluate((element) => getComputedStyle(element).visibility), 'hidden');
+      assert.equal(sizes, 0);
+      assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), true);
+      if (resizable) {
+        await page.evaluate(() => { window.metricsReady = true; });
+        await t.waitFor(() => assert.ok(sizes > 0), { timeout: 5000, interval: 50 });
+        await screen.locator('.terminal-initial').waitFor({ state: 'detached' });
+        assert.ok(await page.evaluate(() => window.testTerminal.cols < 80));
+      } else {
+        await screen.getByRole('button', { name: 'Show current size' }).click();
+        assert.equal(await page.evaluate(() => window.testTerminal.options.fontSize >= 12.9), true,
+          'the explicit fallback keeps a readable font even without metrics');
+      }
+    } finally { await page.close(); }
+  }
 });

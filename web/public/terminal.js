@@ -737,6 +737,9 @@ export class TerminalView {
     // Keep the last readable grid while a socket reconnects. Fitting an old
     // tmux grid into a transiently short viewport can shrink it to a speck.
     if (this.#current !== current || current.viewBusy || !current.ready) return;
+    // Wait for the first snapshot before measuring. A fallback fit without
+    // usable metrics can otherwise shrink the as-yet invisible grid to 1px.
+    if (current.initial && !current.initial.written) return;
     if (current.magnification !== 1) {
       this.#sizeZoomSurface(current);
       return;
