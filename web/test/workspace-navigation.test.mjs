@@ -8561,7 +8561,12 @@ test('mobile main Terminal reflows a detached tmux window and keeps a shared win
   await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await page.waitForFunction((line) => window.testTerminal.buffer.active.viewportY < line, initialHistory, { timeout: 3000 });
   await page.evaluate(() => window.testTerminal.scrollToBottom());
+  // Xterm may synchronize the viewport on a later animation frame. Start
+  // the fine-grained gesture only after it has reached the actual live edge.
+  await page.waitForFunction(() => window.testTerminal.buffer.active.viewportY === window.testTerminal.buffer.active.baseY);
+  await settleTerminalLayout(page);
   const pixelStart = await page.evaluate(() => window.testTerminal.buffer.active.viewportY);
+  assert.ok(pixelStart > 10);
   const p = { ...point, id: 2 };
   await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [p] });
   for (let delta = 1; delta <= 80; delta++) {
